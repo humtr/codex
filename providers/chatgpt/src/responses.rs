@@ -457,7 +457,13 @@ async fn handle_responses_inner(
         .as_ref()
         .is_some_and(|(r, _, _, _)| r.purpose == Purpose::Compaction)
     {
-        TurnPlan::prepare_compaction(&planning_body, prior.as_ref(), &resp_id, adoption_prefix)?
+        TurnPlan::prepare_compaction(
+            &planning_body,
+            prior.as_ref(),
+            &resp_id,
+            adoption_prefix,
+            evidence,
+        )?
     } else if original.is_some() {
         TurnPlan::prepare_bound(
             &planning_body,

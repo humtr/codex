@@ -4560,6 +4560,244 @@ wire_api = "responses"
     }
 
     #[tokio::test]
+    async fn imported_context_can_compact_before_recording_the_new_user() {
+        use std::sync::atomic::Ordering;
+        for reason in ["context_limit", "comp_hash_changed", "model_downshift"] {
+            let root = std::env::temp_dir()
+                .join(format!("import-compact-{}", config::random_hex(6).unwrap()));
+            config::ensure_private_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let state = root.join("state");
+            config::ensure_private_dir(&state).unwrap();
+            let rollout = root.join("source.jsonl");
+            let index = root.join("state.sqlite");
+            let db = rusqlite::Connection::open(&index).unwrap();
+            db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,model_provider TEXT NOT NULL);").unwrap();
+            db.execute(
+                "INSERT INTO threads VALUES(?1,?2,?3)",
+                [
+                    "import-compact",
+                    rollout.to_str().unwrap(),
+                    "fixture-provider",
+                ],
+            )
+            .unwrap();
+            drop(db);
+            let mut history = producer_history(Default::default());
+            let route = history.producer_routes.get_mut("fixture").unwrap();
+            route.clean_wire_only = false;
+            route.persistent = Some(crate::producer::PersistentRoute {
+                owner: None,
+                sqlite_index: Some(index),
+                sqlite_home: Some(root.clone()),
+                sessions_root: root.clone(),
+                model_provider: "fixture-provider".into(),
+            });
+            let persistent = route.persistent.clone().unwrap();
+            let authority = crate::producer::ProducerAuthority::from_route("fixture", route);
+            let store = Arc::new(crate::session::ResponseThreadMap::open(&state).unwrap());
+            let driver =
+                MockDriver::new(json!({"state":"settled","assistant_text":"compact result"}));
+            let router = original_fixture_router(store.clone(), driver.clone(), history.clone());
+            let item = |id: &str, turn: &str, text: &str, kind: &str, provenance: &str| {
+                json!({
+                "type":"message","id":id,"role":"user","content":[{"type":"input_text","text":text}],
+                "internal_chat_message_metadata_passthrough":{"turn_id":turn,"content_item_kinds":[kind],
+                    "content_item_metadata":[{"provenance":{"type":provenance}}]}})
+            };
+            let wire = |item: &Value| {
+                let mut item = item.clone();
+                item.as_object_mut()
+                    .unwrap()
+                    .remove("internal_chat_message_metadata_passthrough");
+                item
+            };
+            let old = item(
+                "old-user",
+                "old-turn",
+                "Historical action",
+                "user.text",
+                "user",
+            );
+            let answer = json!({"type":"message","id":"old-answer","role":"assistant","content":[{"type":"output_text","text":"Historical answer"}]});
+            let mut rows = vec![
+                json!({"type":"session_meta","payload":{"id":"import-compact","session_id":"import-compact","model_provider":"fixture-provider","thread_source":"user","context_window":{"window_id":"window-1"}}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"old-turn"}}),
+                json!({"type":"turn_context","payload":{"turn_id":"old-turn","cwd":"/obsolete-cwd"}}),
+                json!({"type":"response_item","payload":old}),
+                json!({"type":"response_item","payload":answer}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"old-turn"}}),
+            ];
+            let write = |rows: &[Value]| {
+                std::fs::write(
+                    &rollout,
+                    rows.iter()
+                        .map(|row| format!("{row}\n"))
+                        .collect::<String>(),
+                )
+                .unwrap()
+            };
+            write(&rows);
+            let frontier = persistent.capture_context("import-compact").unwrap();
+            store
+                .adopt_producer_context(authority, frontier.clone())
+                .unwrap();
+            let mut metadata = stock_meta("import-compact", "new-turn", "user");
+            metadata["request_kind"] = json!("compaction");
+            metadata["compaction"] = json!({"trigger":"auto","reason":reason,"implementation":"responses","phase":"pre_turn","strategy":"memento"});
+            let compact = json!({"model":"gpt-6-2","reasoning":{"effort":"high"},"stream":false,"input":[
+                wire(&old), answer,
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"Summarize the existing context only."}]}
+            ]});
+            let send = |metadata: Value, body: Value| {
+                let router = router.clone();
+                async move {
+                    let response = oneshot(
+                        router,
+                        producer_request("ignored")
+                            .header("x-codex-turn-metadata", metadata.to_string())
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await;
+                    let status = response.status();
+                    let value: Value = serde_json::from_slice(
+                        &to_bytes(response.into_body(), 1_048_576).await.unwrap(),
+                    )
+                    .unwrap();
+                    (status, value)
+                }
+            };
+            let start =
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"new-turn"}});
+            rows.push(start.clone());
+            write(&rows);
+            assert_ne!(
+                send(metadata.clone(), compact.clone()).await.0,
+                StatusCode::OK
+            );
+            rows.pop();
+            // Current settings own cwd even when the old model compacts for
+            // a new model. An ancestor snapshot cannot replace that owner.
+            rows.extend([
+                json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"import-compact","thread_settings":{"cwd":root,"model":"different-current-model"}}}),
+                json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"ancestor","thread_settings":{"cwd":"/wrong-ancestor","model":"gpt-6-2"}}}),
+                start,
+            ]);
+            write(&rows);
+            let fresh = item(
+                "new-user",
+                "new-turn",
+                "Only this new action",
+                "user.text",
+                "user",
+            );
+            rows.push(json!({"type":"response_item","payload":fresh}));
+            write(&rows);
+            assert_ne!(
+                send(metadata.clone(), compact.clone()).await.0,
+                StatusCode::OK
+            );
+            rows.pop();
+            write(&rows);
+            let evidence = persistent
+                .evidence(&metadata, &compact, Some((frontier, true)))
+                .await
+                .unwrap();
+            assert_eq!(evidence.cwd, root.to_str().unwrap());
+            assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
+            let (status, checkpoint) = send(metadata.clone(), compact.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{reason}: {checkpoint}");
+            let sent = driver.last_send.lock().unwrap().clone().unwrap();
+            assert_eq!(sent["model"], "gpt-6-2");
+            assert_eq!(sent["reasoning_effort"], "high");
+            let messages = sent["native_candidate"]["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0]["role"], "developer");
+            let quoted: Vec<Value> =
+                serde_json::from_str(messages[0]["parts"][1].as_str().unwrap()).unwrap();
+            assert_eq!(quoted.len(), 2);
+            assert_eq!(quoted[0]["id"], "old-user");
+            assert_eq!(quoted[1]["id"], "old-answer");
+            assert_eq!(messages[1]["role"], "user");
+            assert_eq!(messages[1]["hidden"], true);
+            assert_eq!(
+                messages[1]["parts"],
+                json!(["Summarize the existing context only."])
+            );
+            assert_eq!(send(metadata.clone(), compact.clone()).await.1, checkpoint);
+            assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+            let disk: Value = serde_json::from_slice(
+                &std::fs::read(state.join("response_threads.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(disk["originals"][0]["covered"], json!([]));
+            let summary = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\ncompact result";
+            let summary_item = item(
+                "summary",
+                "new-turn",
+                summary,
+                "compaction.summary",
+                "harness",
+            );
+            let replacement = vec![old.clone(), summary_item.clone()];
+            rows.extend([
+                json!({"type":"compacted","payload":{"previous_window_id":"window-1","window_id":"window-2","compaction_response_id":checkpoint["id"],"message":summary,"replacement_history":replacement,
+                    "replacement_history_metadata":[{"client_authored":false,"retained_source":{"complete":true,"id":{"message_id":"old-user","turn_id":"old-turn","role":"user"}}},{"client_authored":false}]}}),
+                json!({"type":"turn_context","payload":{"turn_id":"new-turn","cwd":root}}),
+                json!({"type":"response_item","payload":fresh}),
+            ]);
+            write(&rows);
+            let mut resumed = stock_meta("import-compact", "new-turn", "user");
+            resumed["context_window_id"] = json!("window-2");
+            let (status, answer) = send(
+                resumed,
+                json!({"stream":false,"input":[wire(&old),wire(&summary_item),wire(&fresh)]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{reason}: {answer}");
+            let sent = driver.last_send.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                sent["native_candidate"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                sent["native_candidate"]["messages"][0]["parts"],
+                json!(["Only this new action"])
+            );
+            assert_eq!(
+                sent["native_candidate"]["parent_message_id"],
+                "fixture-head-1"
+            );
+            assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 2);
+            drop(router);
+            drop(driver);
+            drop(store);
+            let reopened = Arc::new(crate::session::ResponseThreadMap::open(&state).unwrap());
+            let restarted =
+                MockDriver::new(json!({"state":"settled","assistant_text":"must not execute"}));
+            let router = original_fixture_router(reopened, restarted.clone(), history);
+            let response = oneshot(
+                router,
+                producer_request("ignored")
+                    .header("x-codex-turn-metadata", metadata.to_string())
+                    .body(Body::from(compact.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            let retained: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap())
+                    .unwrap();
+            assert_eq!(retained, checkpoint);
+            assert_eq!(restarted.fixture_calls.load(Ordering::SeqCst), 0);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn utility_input_uses_common_typed_projection_without_silent_loss() {
         let driver = MockDriver::new(json!({"state":"settled","assistant_text":"unused"}));
         let threads = Arc::new(crate::responses::ResponseThreadMap::default());

@@ -686,7 +686,7 @@ Import does not mark an existing corpus unused, broaden admission to other
 threads, replace a current native binding or original, or advance an
 already recorded frontier. The configured exact-index lookup and contained
 read are shared by capture and request use. Use revalidates the inode,
-complete original byte prefix and digest. The first admitted request must
+complete original byte prefix and digest. The first ordinary request must
 have a new task start, matching turn context and positively joined new
 input after that frontier. A historical request, changed prefix, intervening
 task, or already published output is rejected before effect. Existing
@@ -696,6 +696,22 @@ binding without exact original/head authority cannot be converted by
 context import; it requires actual original-head reconciliation or a
 separately authorized distinct child context. No binding is overwritten
 and no historical success is manufactured.
+
+A first resumed task may compact before recording its new user input.
+Declared Responses/memento pre-turn compaction uses the new matching task
+start and the latest current-thread settings saved before that start as
+its cwd authority; an ancestor snapshot or request text is not a substitute.
+The settings' model is not a selection rule: upstream can summarize with
+the previous model when the current model or compaction compatibility hash
+changes. The common purpose decoder accepts the source-defined automatic
+reasons `context_limit`, `comp_hash_changed` and `model_downshift`.
+Its source history uses the same ordered context-only projection. Core's
+request-local final summary directive is the sole hidden current user
+message; no historical user becomes an admitted execution. New user or
+output records after the captured frontier cannot retroactively qualify
+that initial compaction. The completed original, summary digest, replacement
+window and following new user input use the existing compaction adoption
+owner. Unavailable summary output does not authorize another dispatch.
 
 Every submitted historical user, assistant, tool, reasoning-summary and
 developer item must join its saved source in order. They are transmitted

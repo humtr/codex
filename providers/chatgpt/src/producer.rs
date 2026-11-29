@@ -305,8 +305,10 @@ impl Purpose {
                 || c.len() != 5
                 || !matches!(
                     (c["trigger"].as_str(), c["reason"].as_str()),
-                    (Some("auto"), Some("context_limit"))
-                        | (Some("manual"), Some("user_requested"))
+                    (
+                        Some("auto"),
+                        Some("context_limit" | "comp_hash_changed" | "model_downshift")
+                    ) | (Some("manual"), Some("user_requested"))
                 )
                 || !matches!(
                     c["phase"].as_str(),
@@ -1373,6 +1375,7 @@ impl ImportedContext {
         let mut offset = 0;
         let mut started = false;
         let mut turn_context = false;
+        let checkpoint = meta["request_kind"] == "compaction";
         for line in bytes.split_inclusive(|b| *b == b'\n') {
             offset += line.len() as u64;
             if line.iter().all(u8::is_ascii_whitespace) {
@@ -1424,7 +1427,9 @@ impl ImportedContext {
             for raw in source {
                 if initial
                     && !old
-                    && (!started || !matches!(raw["role"].as_str(), Some("user" | "developer")))
+                    && (checkpoint
+                        || !started
+                        || !matches!(raw["role"].as_str(), Some("user" | "developer")))
                 {
                     // A task that already sampled or published output is
                     // not a new grant, even when that output is omitted.
@@ -1451,7 +1456,7 @@ impl ImportedContext {
                 active.push((raw, canonical, retained));
             }
         }
-        if initial && (!started || !turn_context) {
+        if initial && (!started || (!checkpoint && !turn_context)) {
             return Err(provenance_unavailable());
         }
         Ok(Self { captured, active })
@@ -1473,9 +1478,10 @@ impl ImportedContext {
     /// independent authority to promote context into current input.
     fn align(
         &self,
-        body: &Value,
+        source: &[Value],
         frontier: &ContextFrontier,
         initial: bool,
+        checkpoint: bool,
     ) -> Result<ContextAlignment> {
         use std::collections::{HashMap, HashSet};
         #[derive(Default)]
@@ -1515,9 +1521,6 @@ impl ImportedContext {
                 anonymous.entry(key).or_default().push(index, *old);
             }
         }
-        let source = body["input"]
-            .as_array()
-            .ok_or_else(provenance_unavailable)?;
         let wire = source
             .iter()
             .filter_map(|raw| match crate::turn::canonical_item(raw) {
@@ -1608,12 +1611,15 @@ impl ImportedContext {
                 }
             } else {
                 current = true;
-                if initial && !matches!(canonical["role"].as_str(), Some("user" | "developer")) {
+                if initial
+                    && (checkpoint
+                        || !matches!(canonical["role"].as_str(), Some("user" | "developer")))
+                {
                     return Err(contradiction());
                 }
             }
         }
-        if initial && !current {
+        if initial && !checkpoint && !current {
             return Err(provenance_unavailable());
         }
         Ok(ContextAlignment {
@@ -1637,6 +1643,13 @@ fn join_rollout(
 ) -> Result<ProducerEvidence> {
     use std::collections::{HashMap, HashSet};
     type UserFact = (Value, CoveredItem, bool, usize);
+    fn source_cwd(value: &Value) -> Result<String> {
+        value
+            .as_str()
+            .filter(|s| s.starts_with('/') && s.len() <= 4096 && !s.chars().any(char::is_control))
+            .map(str::to_owned)
+            .ok_or_else(provenance_unavailable)
+    }
     fn add_user(
         items: &mut HashMap<String, UserFact>,
         seq: &mut usize,
@@ -1707,6 +1720,21 @@ fn join_rollout(
         .filter(|s| token(s))
         .ok_or_else(provenance_unavailable)?;
     let compacting = meta["request_kind"] == "compaction";
+    let wire = body["input"]
+        .as_array()
+        .ok_or_else(provenance_unavailable)?;
+    // Core adds the compaction directive to its request-local history clone;
+    // it is not a recorded genuine user input. The remaining source history
+    // shares the same ordered provenance projection as ordinary requests.
+    let source = if compacting {
+        let (checkpoint, source) = wire.split_last().ok_or_else(provenance_unavailable)?;
+        if checkpoint["role"] != "user" || checkpoint.get("id").is_some() {
+            return Err(provenance_unavailable());
+        }
+        source
+    } else {
+        wire.as_slice()
+    };
     let declared = meta.as_object().ok_or_else(provenance_unavailable)?;
     let utility = Purpose::from_metadata(declared)?.utility();
     let imported = context
@@ -1717,7 +1745,7 @@ fn join_rollout(
             imported
                 .as_ref()
                 .expect("context source")
-                .align(body, frontier, initial)
+                .align(source, frontier, initial, compacting)
         })
         .transpose()?;
     let context_indices = alignment
@@ -1731,6 +1759,8 @@ fn join_rollout(
     let mut current_window = None;
     let mut prior_turns = false;
     let mut started = false;
+    let mut settings_cwd = None;
+    let mut started_cwd = None;
     let mut items: HashMap<String, UserFact> = HashMap::new();
     let mut active_ids: Option<HashSet<String>> = None;
     let mut seq = 0usize;
@@ -1796,20 +1826,21 @@ fn join_rollout(
                 if !meta["root_turn_id"].is_null() && p["root_turn_id"] != meta["root_turn_id"] {
                     return Err(contradiction());
                 }
-                let c = p["cwd"]
-                    .as_str()
-                    .filter(|s| {
-                        s.starts_with('/') && s.len() <= 4096 && !s.chars().any(char::is_control)
-                    })
-                    .ok_or_else(provenance_unavailable)?;
-                if cwd.as_deref().is_some_and(|old| old != c) {
+                let c = source_cwd(&p["cwd"])?;
+                if cwd.as_ref().is_some_and(|old| old != &c) {
                     return Err(contradiction());
                 }
-                cwd = Some(c.to_owned());
+                cwd = Some(c);
+            }
+            Some("event_msg")
+                if p["type"] == "thread_settings_applied" && p["thread_id"] == thread =>
+            {
+                settings_cwd = Some(source_cwd(&p["thread_settings"]["cwd"])?);
             }
             Some("event_msg") if source_event(&row) == Some("started") => {
                 if p["turn_id"] == turn {
                     started = true;
+                    started_cwd = settings_cwd.clone();
                 } else {
                     prior_turns = true;
                 }
@@ -1938,18 +1969,6 @@ fn join_rollout(
     if !identity || !started || current_window.as_deref() != Some(window) {
         return Err(provenance_unavailable());
     }
-    let wire = body["input"]
-        .as_array()
-        .ok_or_else(provenance_unavailable)?;
-    let source = if compacting {
-        let (checkpoint, source) = wire.split_last().ok_or_else(provenance_unavailable)?;
-        if checkpoint["role"] != "user" || checkpoint.get("id").is_some() {
-            return Err(provenance_unavailable());
-        }
-        source
-    } else {
-        wire.as_slice()
-    };
     // Only a producer base developer item outside rollout history may
     // precede exact replacement history. Its immutable fingerprint is
     // compared with the admitted source window in the store.
@@ -2042,7 +2061,16 @@ fn join_rollout(
     }
     Ok(ProducerEvidence {
         physical: None,
-        cwd: cwd.ok_or_else(provenance_unavailable)?,
+        // Pre-turn compaction precedes the current TurnContext and user
+        // records. The latest leaf-owned settings observed before its task
+        // start owns cwd; its model is deliberately not a selection signal.
+        cwd: cwd
+            .or_else(|| {
+                (compacting && meta["compaction"]["phase"] == "pre_turn")
+                    .then_some(started_cwd)
+                    .flatten()
+            })
+            .ok_or_else(provenance_unavailable)?,
         window: window.to_owned(),
         first_turn: !prior_turns,
         users,

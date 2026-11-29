@@ -1992,9 +1992,7 @@ impl ResponseThreadMap {
             .rev()
             .find(|o| o.request.same_thread(request))
         else {
-            if evidence.is_some_and(|e| e.context_import.is_some())
-                && request.purpose != Purpose::Compaction
-            {
+            if evidence.is_some_and(|e| e.context_import.is_some()) {
                 return Ok(None);
             }
             if request.purpose == Purpose::Compaction
