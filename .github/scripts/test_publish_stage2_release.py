@@ -88,7 +88,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             repo="owner/repo",
             tag="termux-codex-mcp",
             component="termux-codex-mcp",
-            source_sha=self.sha_new,
+            source_sha=self.sha_old,
             dist=self.dist,
             tarball="comp.tar.gz",
             title="Test",
@@ -107,19 +107,19 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "invalid"):
             p2.enforce_existing_release_guards({"assets": [{"name": "SHA256SUMS"}, {"name": "SHA256SUMS.sig"}]})
 
-    def test_existing_release_moves_lightweight_tag_and_verifies_readback(self):
+    def test_same_source_release_verifies_signed_readback_and_preserves_tag(self):
         prev_dir = self.root / "prev-same"
         prev_dir.mkdir()
         (prev_dir / "comp.tar.gz").write_bytes(b"old")
         rs_mod.sign_release(
             component="termux-chatgpt-mcp",
             sequence=2,
-            commit=self.sha_old,
+            commit=self.sha_new,
             dist=prev_dir,
             files=["comp.tar.gz"],
             private_key=self.priv,
         )
-        tag_sha = {"sha": self.sha_old}
+        tag_sha = {"sha": self.sha_new}
         uploaded = {}
         fault = None
         alternate = {}
@@ -130,8 +130,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             if argv[:2] == ["gh", "api"] and "git/ref/tags/" in argv[2]:
                 return FakeProc(0, json.dumps({"object": {"type": "commit", "sha": tag_sha["sha"]}}))
             if argv[:4] == ["gh", "api", "-X", "PATCH"]:
-                tag_sha["sha"] = self.sha_new
-                return FakeProc(0, "{}")
+                raise AssertionError("publisher must not mutate Git refs")
             if argv[:3] == ["gh", "release", "upload"]:
                 for tok in argv[4:]:
                     if tok.startswith("--"):
@@ -192,6 +191,54 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                           for name in (p.tarball, "SHA256SUMS", "SHA256SUMS.sig")})
         with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "readback identity mismatch"):
             p.publish()
+
+    def test_different_source_tag_is_preserved_before_release_mutations(self):
+        for existing in (True, False):
+            for annotated in (True, False):
+                with self.subTest(existing=existing, annotated=annotated):
+                    calls = []
+                    def fake_gh(argv):
+                        calls.append(argv)
+                        if argv[:2] != ["gh", "api"] or "-X" in argv:
+                            raise AssertionError(f"no mutation or asset operation expected: {argv}")
+                        if "releases/tags/" in argv[2]:
+                            return FakeProc(0, "{}") if existing else FakeProc(1, stderr="HTTP 404")
+                        if "git/ref/tags/" in argv[2]:
+                            return FakeProc(0, json.dumps({"object": {
+                                "type": "tag" if annotated else "commit", "sha": self.sha_old}}))
+                        if annotated and "git/tags/" in argv[2]:
+                            return FakeProc(0, json.dumps({"object": {"type": "commit", "sha": self.sha_old}}))
+                        raise AssertionError(argv)
+                    p = pub_mod.Stage2Publisher(
+                        repo="owner/repo", tag="component", component="termux-chatgpt-mcp",
+                        source_sha=self.sha_new, dist=self.dist, tarball="comp.tar.gz",
+                        title="Test", notes="Notes", sequence=3, signing_key=self.priv,
+                        public_key=self.pub, runner=fake_gh,
+                    )
+                    with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "preserve it and use a new tag"):
+                        p.publish()
+                    self.assertTrue(calls)
+
+    def test_existing_manifest_must_match_the_unchanged_tag_source(self):
+        prev = self.root / "previous"
+        prev.mkdir()
+        (prev / "comp.tar.gz").write_bytes(b"old")
+        rs_mod.sign_release(component="termux-chatgpt-mcp", sequence=2, commit=self.sha_old,
+                            dist=prev, files=["comp.tar.gz"], private_key=self.priv)
+        def fake_gh(argv):
+            self.assertEqual(argv[:3], ["gh", "release", "download"])
+            name = argv[argv.index("--pattern") + 1]
+            (Path(argv[argv.index("--dir") + 1]) / name).write_bytes((prev / name).read_bytes())
+            return FakeProc(0)
+        p = pub_mod.Stage2Publisher(
+            repo="owner/repo", tag="component", component="termux-chatgpt-mcp",
+            source_sha=self.sha_new, dist=self.dist, tarball="comp.tar.gz",
+            title="Test", notes="Notes", sequence=3, signing_key=self.priv,
+            public_key=self.pub, runner=fake_gh,
+        )
+        with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "signed release source differs"):
+            p.enforce_existing_release_guards({"assets": [
+                {"name": "SHA256SUMS"}, {"name": "SHA256SUMS.sig"}]})
 
 
 if __name__ == "__main__":

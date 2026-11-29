@@ -5,6 +5,7 @@ All SIGKILL targets are Popen children of this harness. This is an actual
 filesystem/process-boundary test using deterministic shims, not a power cut or
 a test of official upstream archive acquisition.
 """
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -158,6 +159,14 @@ case "$TEST_HOOK:$op" in
         while [ ! -f "$HOME/release-shim" ] && [ "$x" -lt 160 ]; do sleep 0.05; x=$((x+1)); done
         exit 0 ;;
     esac ;;
+  component-floor-before:mv)
+    case "${3:-}" in
+      */components/termux-orch.sequence)
+        : > "$HOME/hit"
+        x=0
+        while [ ! -f "$HOME/release-shim" ] && [ "$x" -lt 160 ]; do sleep 0.05; x=$((x+1)); done
+        exec "$real" "$@" ;;
+    esac ;;
   updated-after:mv|swapped-after:mv|committing-after:mv|sequence-after:mv|key-after:mv)
     phase=${TEST_HOOK%-after}
     hit=0
@@ -235,6 +244,21 @@ exec "$real" "$@"
                 self.fail(f"missing updater admission receipt: {self.log.read_text()}")
             time.sleep(0.02)
         return receipt
+
+    def await_component_admission_idle(self, timeout=12):
+        root = self.home / ".local/share/codex/components"
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            limit = time.monotonic() + timeout
+            while time.monotonic() < limit:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError:
+                    time.sleep(0.02)
+            self.fail("owned companion helper did not release its admission lease")
+        finally:
+            os.close(fd)
 
     def await_updater_quiescent(self, receipt, timeout=12):
         values = dict(line.split("=", 1) for line in receipt.read_text().splitlines())
@@ -637,7 +661,7 @@ exit 22
             (release_dir / "release-public-key.pem").write_bytes(rot_pub.read_bytes())
             (release_dir / "release-public-key.pem.sig").write_bytes(rot_sig.read_bytes())
 
-    def _install_curl_shim(self, release_dir: Path):
+    def _install_curl_shim(self, release_dir: Path, *, tagged=False):
         curl = self.shims / "curl"
         curl.write_text(
             "#!/bin/sh\n"
@@ -652,8 +676,10 @@ exit 22
             "  esac\n"
             "done\n"
             "name=${url##*/}\n"
-            f"src='{release_dir}/'\"$name\"\n"
-            "[ -f \"$src\" ] || exit 22\n"
+            'printf \'%s\\n\' "$url" >> "$HOME/curl-calls"\n'
+            + ('dir=${url%/*}; tag=${dir##*/}\n' if tagged else '')
+            + f"src='{release_dir}/'\"{'$tag/' if tagged else ''}$name\"\n"
+            + "[ -f \"$src\" ] || exit 22\n"
             "cp \"$src\" \"$out\"\n"
         )
         curl.chmod(0o755)
@@ -662,6 +688,12 @@ exit 22
         return subprocess.run(
             ["/bin/sh", str(INSTALL), "--prefix", str(self.prefix),
              "--release", "wrapper", "--skip-upstream", *args],
+            env=self.env, capture_output=True, text=True,
+        )
+
+    def _run_component_stage(self, *args):
+        return subprocess.run(
+            ["/bin/sh", str(INSTALL), "--prefix", str(self.prefix), "--stage-only", *args],
             env=self.env, capture_output=True, text=True,
         )
 
@@ -930,30 +962,35 @@ exit 22
             ("termux-chatgpt-mcp", "termux-chatgpt-mcp", "termux-chatgpt-mcp-aarch64-linux-android.tar.gz", 5, None),
             ("termux-orch", "termux-orch", "termux-orch-aarch64-linux-android.tar.gz", 10, None),
         ]
+        release_tags = {"codex-ext": "codex-ext-source-b", "chatgpt-provider": "provider-source-b"}
         for tag, bin_name, tb, seq, extras in components:
-            self._build_signed_component_dir(rel / tag, tag, bin_name, tb, priv, seq, commit_hex, extras)
+            self._build_signed_component_dir(rel / release_tags.get(tag, tag), tag, bin_name,
+                                             tb, priv, seq, commit_hex, extras)
 
-        curl = self.shims / "curl"
-        curl.write_text(
-            "#!/bin/sh\n"
-            "out=''; url=''\n"
-            "while [ $# -gt 0 ]; do\n"
-            "  case $1 in\n"
-            "    --output) out=$2; shift 2 ;;\n"
-            "    --proto|--proto-redir|--connect-timeout|--max-time|--max-filesize) shift 2 ;;\n"
-            "    -*) shift ;;\n"
-            "    *) url=$1; shift ;;\n"
-            "  esac\n"
-            "done\n"
-            "name=${url##*/}; dir=${url%/*}; tag=${dir##*/}\n"
-            f"src='{rel}/'\"$tag/$name\"\n"
-            "[ -f \"$src\" ] || exit 22\n"
-            "cp \"$src\" \"$out\"\n"
+        self._install_curl_shim(rel, tagged=True)
+
+        # The same signed admission path can stage every component before a
+        # Wrapper install, without selecting even a first generation.
+        original_wrapper = (self.prefix / "bin/codex").stat().st_ino
+        staged_all = self._run_component_stage(
+            "--all", "--require-signed",
+            "--component-release", "codex-ext=codex-ext-source-b",
+            "--component-release", "chatgpt-provider=provider-source-b",
+            "--verify-key", str(pub), "--key-sha256", pub_sha,
         )
-        curl.chmod(0o755)
+        self.assertEqual(staged_all.returncode, 0, staged_all.stderr)
+        self.assertTrue(self.old_bytes())
+        self.assertEqual((self.prefix / "bin/codex").stat().st_ino, original_wrapper)
+        self.assertFalse((self.prefix / "bin/codex-ext").exists())
+        self.assertFalse((self.prefix / "bin/cdx").exists())
+        self.assertEqual(list((self.home / ".local/lib/codex").rglob("current")), [])
+        self.assertFalse((self.home / ".codex/chatgpt.config.toml").exists())
 
         r = self._run_release_install(
             "--all", "--no-services", "--no-setup",
+            "--component-release", "codex-ext=codex-ext-source-b",
+            "--component-release", "chatgpt-provider=provider-source-b",
+            "--component-release", "chatgpt-provider=provider-source-b",
             "--verify-key", str(pub), "--key-sha256", pub_sha,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -975,12 +1012,47 @@ exit 22
             (self.home / ".local/lib/codex/transport/tunnel-client/current/scripts/runit_service.py").is_file()
         )
 
+        # A later supervisor/CDX generation can also be staged without moving
+        # shared runner selection, previous links, or installed prefix binaries.
+        roots = [self.home / ".local/lib/codex" / component
+                 for component in ("ext", "transport/tunnel-client")]
+        for component in roots:
+            (component / "previous").symlink_to("generations/retained-rollback")
+        links = {path: (path.lstat().st_ino, os.readlink(path))
+                 for component in roots for path in (component / "current", component / "previous")}
+        binaries = {path: (path.lstat().st_ino, path.read_bytes())
+                    for path in (self.prefix / "bin/codex", self.prefix / "bin/codex-ext", self.prefix / "bin/cdx")}
+        for tag, bin_name, tb, seq, extras in components:
+            if tag in ("codex-ext", "tunnel-client"):
+                self._build_signed_component_dir(rel / (tag + "-source-c"), tag, bin_name,
+                                                 tb, priv, seq + 1, "c" * 40, extras)
+        staged = self._run_component_stage(
+            "--components", "codex-ext,tunnel-client", "--require-signed",
+            "--component-release", "codex-ext=codex-ext-source-c",
+            "--component-release", "tunnel-client=tunnel-client-source-c",
+        )
+        self.assertEqual(staged.returncode, 0, staged.stderr)
+        self.assertEqual(links, {path: (path.lstat().st_ino, os.readlink(path)) for path in links})
+        self.assertEqual(binaries, {path: (path.lstat().st_ino, path.read_bytes()) for path in binaries})
+        self.assertEqual((self.home / ".local/share/codex/components/tunnel-client.sequence").read_text().strip(), "6")
+
         # A signed Provider update without an activation owner only
         # stages the new generation; it must not overwrite current or
         # consume the verified prior rollback selection.
         provider = self.home / ".local/lib/codex/providers/chatgpt"
         prior_provider = os.readlink(provider / "current")
         tag, name, archive, _, extras = next(c for c in components if c[0] == "chatgpt-provider")
+        # Release names are locators, never the signed component authority.
+        self._build_signed_component_dir(rel / "wrong-component", "termux-orch", name,
+                                         archive, priv, 13, "c" * 40, extras)
+        rejected = self._run_release_install(
+            "--components", tag, "--component-release", "chatgpt-provider=wrong-component",
+            "--no-services", "--no-setup",
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("unexpected SHA256SUMS component header", rejected.stderr)
+        self.assertEqual(os.readlink(provider / "current"), prior_provider)
+        self.assertEqual((self.home / ".local/share/codex/components/chatgpt-provider.sequence").read_text().strip(), "12")
         self._build_signed_component_dir(rel / tag, tag, name, archive, priv, 13, "c" * 40, extras)
         staged = self._run_release_install("--components", tag, "--no-services", "--no-setup")
         self.assertEqual(staged.returncode, 0, staged.stderr)
@@ -1011,6 +1083,227 @@ exit 22
         self.assertEqual(os.readlink(self.home / ".local/lib/codex/mcp/termux-orch/current"), previous_link)
         self.assertFalse(self.has_lock())
 
+    def test_component_release_selectors_fail_before_install_effects(self):
+        calls = self.root / "network-called"
+        curl = self.shims / "curl"
+        curl.write_text(f"#!/bin/sh\n: > '{calls}'\nexit 99\n")
+        curl.chmod(0o755)
+        cases = [
+            ("--components", "termux-orch", "--component-release", "termux-orch"),
+            ("--components", "termux-orch", "--component-release", "=source-a"),
+            ("--components", "termux-orch", "--component-release", "unknown=source-a"),
+            ("--components", "termux-orch", "--component-release", "codex-ext tunnel-client=source-a"),
+            ("--components", "termux-orch", "--component-release", "termux-orch="),
+            ("--components", "termux-orch", "--component-release", "termux-orch=../escape"),
+            ("--components", "termux-orch", "--component-release", "termux-orch=bad/tag"),
+            ("--components", "termux-orch", "--component-release", "termux-orch=bad tag"),
+            ("--components", "termux-orch", "--component-release", "termux-orch=tag?query"),
+            ("--components", "termux-orch", "--component-release", "termux-orch=tag=extra"),
+            ("--components", "termux-orch", "--component-release", "termux-orch=source-a",
+             "--component-release", "termux-orch=source-b"),
+            ("--components", "termux-orch", "--component-release", "codex-ext=source-a"),
+            ("--component-release", "termux-orch=source-a"),
+            ("--wrapper-only", "--component-release", "termux-orch=source-a"),
+            ("--all", "--recover", "--component-release", "termux-orch=source-a"),
+        ]
+        for flags in cases:
+            with self.subTest(flags=flags):
+                result = self._run_release_install(*flags)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(calls.exists())
+                self.assertTrue(self.old_bytes())
+                self.assertFalse(self.has_lock())
+                self.assertEqual(list(self.temp.iterdir()), [])
+
+        for flags in [(), ("--all", "--release", "wrapper"), ("--all", "--build"),
+                      ("--all", "--binary", str(self.new)), ("--all", "--version", "0.1.0"),
+                      ("--all", "--setup"), ("--all", "--recover"),
+                      ("--components", "termux-orch", "--wrapper-only"),
+                      ("--all", "--login-method", "device")]:
+            with self.subTest(stage_flags=flags):
+                result = self._run_component_stage(*flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(calls.exists())
+                self.assertTrue(self.old_bytes())
+                self.assertFalse(self.has_lock())
+                self.assertEqual(list(self.temp.iterdir()), [])
+
+    def test_component_staging_recovery_never_replays_or_replaces_wrapper(self):
+        # Only the dead owner's established staging receipt may be released.
+        # A stage-only invocation itself must not recover an earlier transaction.
+        lock = self.prefix / "bin/.codex-install.lock"
+        lock.mkdir()
+        (lock / "owner").write_text("pid=2147483647\nstart=1\nboot=prior-boot\n")
+        digest = hashlib.sha256(self.old.read_bytes()).hexdigest()
+        (lock / "transaction").write_text(
+            f"format=codex-install-v2\nphase=components_staging\nold_sha={digest}\nnew_sha={digest}\n"
+            "state_before=none\nskip_upstream=1\nrequested_version=none\n"
+            "signed_sequence=none\nsigned_key_sha=none\n"
+            "signed_previous_sequence=none\nsigned_previous_key_sha=none\n")
+        original = (self.prefix / "bin/codex").stat().st_ino
+        retained = [self.prefix / "bin/.codex.tmp.2147483647",
+                    self.prefix / "bin/.codex.previous.2147483647"]
+        for path in retained:
+            path.write_bytes(b"not-created-by-this-staging-operation")
+        blocked = self._run_component_stage("--components", "termux-orch")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertTrue((lock / "transaction").is_file())
+        result = self.recover()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("without replaying installation", result.stdout)
+        self.assertFalse(lock.exists())
+        self.assertTrue(self.old_bytes())
+        self.assertEqual((self.prefix / "bin/codex").stat().st_ino, original)
+        for path in retained:
+            self.assertEqual(path.read_bytes(), b"not-created-by-this-staging-operation")
+        self.assertFalse((self.home / "update-started").exists())
+
+    def _component_admission_pair(self):
+        priv, pub, pin = self._gen_key("companion-admission")
+        releases = self.root / "companion-releases"
+        for tag, sequence, commit in (("lower", 10, "a" * 40), ("higher", 11, "b" * 40)):
+            self._build_signed_component_dir(
+                releases / tag, "termux-orch", "termux-orch",
+                "termux-orch-aarch64-linux-android.tar.gz", priv, sequence, commit)
+        self._install_curl_shim(releases, tagged=True)
+        other_prefix = self.root / "other-prefix"
+        (other_prefix / "bin").mkdir(parents=True)
+        shutil.copyfile(self.old, other_prefix / "bin/codex")
+
+        def command(prefix, tag):
+            return ["sh", str(INSTALL), "--prefix", str(prefix), "--stage-only",
+                    "--components", "termux-orch", "--component-release", f"termux-orch={tag}",
+                    "--verify-key", str(pub), "--key-sha256", pin]
+
+        return command(self.prefix, "lower"), command(other_prefix, "higher")
+
+    def test_shared_component_admission_serializes_distinct_prefixes(self):
+        lower, higher = self._component_admission_pair()
+        owner = self.prefix / "bin/.codex-install.lock"
+        other_owner = self.root / "other-prefix/bin/.codex-install.lock"
+        state = self.home / ".local/share/codex/components"
+        floor = state / "termux-orch.sequence"
+        with self.log.open("w") as output:
+            proc = subprocess.Popen(lower, env=dict(self.env, TEST_HOOK="component-floor-before"),
+                                    stdout=output, stderr=subprocess.STDOUT)
+            self.addCleanup(self.cleanup_process, proc)
+            self.await_marker("hit")
+            retained = {name: (owner / name).read_bytes() for name in ("owner", "transaction")}
+            state_inode = state.stat().st_ino
+            blocked = subprocess.run(higher, env=self.env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("shared companion admission is busy", blocked.stderr)
+            self.assertFalse(floor.exists())
+            self.assertFalse(other_owner.exists())
+            self.assertEqual(retained, {name: (owner / name).read_bytes() for name in retained})
+            (self.home / "release-shim").touch()
+            self.assertEqual(proc.wait(timeout=10), 0, self.log.read_text())
+        self.assertEqual(floor.read_text().strip(), "10")
+        admitted = subprocess.run(higher, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(admitted.returncode, 0, admitted.stderr)
+        self.assertEqual(floor.read_text().strip(), "11")
+        rejected = subprocess.run(lower, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("sequence rollback rejected", rejected.stderr)
+        self.assertEqual(floor.read_text().strip(), "11")
+        self.assertEqual(state.stat().st_ino, state_inode)
+        self.assertFalse(owner.exists())
+        self.assertFalse(other_owner.exists())
+        self.assertTrue(self.old_bytes())
+
+    def test_shared_component_admission_survives_parent_kill_until_helper_exit(self):
+        lower, higher = self._component_admission_pair()
+        owner = self.prefix / "bin/.codex-install.lock"
+        floor = self.home / ".local/share/codex/components/termux-orch.sequence"
+        with self.log.open("w") as output:
+            proc = subprocess.Popen(lower, env=dict(self.env, TEST_HOOK="component-floor-before"),
+                                    stdout=output, stderr=subprocess.STDOUT)
+            self.addCleanup(self.cleanup_process, proc)
+            self.await_marker("hit")
+            retained = {name: (owner / name).read_bytes() for name in ("owner", "transaction")}
+            proc.kill()  # Only the Popen-owned parent; keep its owned helper alive.
+            self.assertEqual(proc.wait(timeout=4), -signal.SIGKILL)
+            blocked = subprocess.run(higher, env=self.env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("shared companion admission is busy", blocked.stderr)
+            recovery = self.recover()
+            self.assertNotEqual(recovery.returncode, 0)
+            self.assertIn("shared companion admission is busy", recovery.stderr)
+            self.assertEqual(retained, {name: (owner / name).read_bytes() for name in retained})
+            self.assertFalse(floor.exists())
+            (self.home / "release-shim").touch()
+            self.await_component_admission_idle()
+        self.assertEqual(floor.read_text().strip(), "10")
+        downloads = (self.home / "curl-calls").read_bytes()
+        recovered = self.recover()
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertFalse(owner.exists())
+        self.assertEqual((self.home / "curl-calls").read_bytes(), downloads)
+        self.assertEqual(floor.read_text().strip(), "10")
+        admitted = subprocess.run(higher, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(admitted.returncode, 0, admitted.stderr)
+        self.assertEqual(floor.read_text().strip(), "11")
+        self.assertTrue(self.old_bytes())
+
+    def test_shared_component_admission_rejects_unsafe_directory(self):
+        state = self.home / ".local/share/codex/components"
+        state.parent.mkdir(parents=True)
+        retained = self.root / "unrelated-directory"
+        retained.mkdir(mode=0o755)
+        sentinel = retained / "retain"
+        sentinel.write_text("unrelated")
+        state.symlink_to(retained, target_is_directory=True)
+        before = (retained.stat().st_ino, retained.stat().st_mode)
+        blocked = self._run_component_stage("--components", "termux-orch")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("must be a real directory", blocked.stderr)
+        self.assertEqual((retained.stat().st_ino, retained.stat().st_mode), before)
+        self.assertEqual(sentinel.read_text(), "unrelated")
+        self.assertTrue(state.is_symlink())
+        self.assertFalse(self.has_lock())
+
+        # Inject an independently reported foreign UID before chmod/open.
+        state.unlink()
+        state.mkdir(mode=0o755)
+        state.chmod(0o755)
+        real_stat = shutil.which("stat")
+        stat_shim = self.shims / "stat"
+        stat_shim.write_text(
+            '#!/bin/sh\nif [ "${3:-}" = "$HOME/.local/share/codex/components" ]; then\n'
+            f"  printf '1:2:{os.geteuid() + 1}\\n'; exit 0\nfi\nexec '{real_stat}' \"$@\"\n")
+        stat_shim.chmod(0o755)
+        before = state.stat().st_mode
+        blocked = self._run_component_stage("--components", "termux-orch")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("has another owner", blocked.stderr)
+        self.assertEqual(state.stat().st_mode, before)
+        self.assertEqual(list(state.iterdir()), [])
+        self.assertFalse(self.has_lock())
+        self.assertTrue(self.old_bytes())
+
+    def test_companion_flock_dependency_does_not_affect_standalone_wrapper(self):
+        limited = self.root / "without-flock"
+        limited.mkdir()
+        for name in ("awk", "cat", "chmod", "cp", "dirname", "id", "mkdir", "mv",
+                     "rm", "rmdir", "sed", "sh", "sha256sum", "stat", "sync", "tr"):
+            target = shutil.which(name)
+            self.assertIsNotNone(target, name)
+            (limited / name).symlink_to(target)
+        env = dict(self.env, PATH=str(limited))
+        blocked = subprocess.run(
+            ["/bin/sh", str(INSTALL), "--prefix", str(self.prefix), "--stage-only",
+             "--components", "termux-orch"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("flock is required for shared companion admission", blocked.stderr)
+        self.assertFalse((self.home / ".local/share/codex/components").exists())
+        self.assertTrue(self.old_bytes())
+        self.assertFalse(self.has_lock())
+        standalone = subprocess.run(
+            ["/bin/sh", str(INSTALL), "--prefix", str(self.prefix), "--binary", str(self.new),
+             "--wrapper-only", "--skip-upstream"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(standalone.returncode, 0, standalone.stderr)
+        self.assertEqual((self.prefix / "bin/codex").read_bytes(), self.new.read_bytes())
+
     def test_component_floor_survives_kill_after_selection(self):
         priv, pub, pub_sha = self._gen_key("component-floor")
         rel = self.root / "component-release"
@@ -1019,24 +1312,7 @@ exit 22
         asset = "termux-orch-aarch64-linux-android.tar.gz"
         tag_dir = rel / tag
         self._build_signed_component_dir(tag_dir, tag, tag, asset, priv, 10, "a" * 40)
-        curl = self.shims / "curl"
-        curl.write_text(
-            "#!/bin/sh\n"
-            "out=''; url=''\n"
-            "while [ $# -gt 0 ]; do\n"
-            "  case $1 in\n"
-            "    --output) out=$2; shift 2 ;;\n"
-            "    --proto|--proto-redir|--connect-timeout|--max-time|--max-filesize) shift 2 ;;\n"
-            "    -*) shift ;;\n"
-            "    *) url=$1; shift ;;\n"
-            "  esac\n"
-            "done\n"
-            "name=${url##*/}; dir=${url%/*}; tag=${dir##*/}\n"
-            f"src='{rel}/'\"$tag/$name\"\n"
-            "[ -f \"$src\" ] || exit 22\n"
-            "cp \"$src\" \"$out\"\n"
-        )
-        curl.chmod(0o755)
+        self._install_curl_shim(rel, tagged=True)
         flags = ("--components", tag, "--no-services", "--no-setup")
         installed = self._run_release_install(*flags, "--verify-key", str(pub), "--key-sha256", pub_sha)
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1060,6 +1336,7 @@ exit 22
             self.assertNotEqual(new_link, old_link)
             self.interrupt(proc)
         self.assertEqual(floor.read_text().strip(), "11")
+        self.await_component_admission_idle()
         recovered = self.recover()
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assertFalse(self.has_lock())

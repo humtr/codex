@@ -34,7 +34,7 @@ on:
         type: string
         default: ''
       publish_release:
-        description: Publish wrapper GitHub Release assets
+        description: Publish signed wrapper GitHub Release assets
         type: boolean
         default: false
       release_tag:
@@ -46,7 +46,7 @@ on:
         type: boolean
         default: true
       release_sequence:
-        description: Monotonic signed release sequence (used when CODEX_SIGNING_KEY secret is set)
+        description: Monotonic signed release sequence (defaults to the workflow run number)
         type: string
         default: ''
 
@@ -54,8 +54,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: wrapper-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/wrapper' || github.ref == 'refs/heads/rewrite/wrapper' || github.event_name == 'pull_request' }}
+  # A later verification event must never cancel a dispatched publication.
+  # Publishers from all refs serialize at the release job's exact-tag boundary.
+  group: wrapper-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'verify' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/wrapper' || github.ref == 'refs/heads/rewrite/wrapper' || github.event_name == 'pull_request') }}
 
 jobs:
   verify:
@@ -67,16 +69,15 @@ jobs:
       source_sha: ${{ github.sha }}
       check_upstream: ${{ inputs.check_upstream == true }}
       qualify_upstream: >-
-        ${{ inputs.qualify_upstream == true || github.ref == 'refs/tags/wrapper' ||
-            startsWith(github.ref, 'refs/tags/wrapper-') || startsWith(github.ref, 'refs/tags/v') ||
+        ${{ inputs.qualify_upstream == true ||
             (github.event_name == 'workflow_dispatch' && inputs.publish_release == true) }}
       upstream_version: ${{ inputs.upstream_version || '' }}
       previous_version: ${{ inputs.previous_version || '' }}
 
   release:
-    name: Publish wrapper GitHub Release
+    name: Publish signed wrapper GitHub Release
     needs: verify
-    if: github.ref == 'refs/tags/wrapper' || startsWith(github.ref, 'refs/tags/wrapper-') || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -84,7 +85,7 @@ jobs:
     # Dispatches from different refs may target the SAME Release tag. Keep one
     # publisher per tag globally without cancelling a partially uploaded job.
     concurrency:
-      group: wrapper-publish-${{ github.repository }}-${{ inputs.release_tag || github.ref_name }}
+      group: wrapper-publish-${{ github.repository }}-${{ inputs.release_tag }}
       cancel-in-progress: false
     steps:
       - name: Checkout exact publishing source
@@ -110,34 +111,21 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_SEQUENCE: ${{ inputs.release_sequence }}
           CODEX_SIGNING_KEY: ${{ secrets.CODEX_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          key_file=""
+          [ -n "${CODEX_SIGNING_KEY:-}" ] || { echo "CODEX_SIGNING_KEY secret is required" >&2; exit 1; }
+          key_file="$RUNNER_TEMP/release-signing-key.pem"
           trap 'rm -f "$key_file"' EXIT
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            tag="$INPUT_TAG"
-          else
-            tag="$REF_NAME"
-          fi
-          flags=(--repo "$GITHUB_REPOSITORY" --tag "$tag"
-                 --source-sha "$GITHUB_SHA" --dist "$RUNNER_TEMP/dist")
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            flags+=(--dispatch)
-            if [ "$INPUT_PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
-          elif [[ "$tag" == *-* ]]; then
-            flags+=(--prerelease)
-          fi
-          if [ -n "${CODEX_SIGNING_KEY:-}" ]; then
-            key_file="$RUNNER_TEMP/release-signing-key.pem"
-            umask 077
-            printf '%s\n' "$CODEX_SIGNING_KEY" > "$key_file"
-            seq="${INPUT_SEQUENCE:-$GITHUB_RUN_NUMBER}"
-            flags+=(--signing-key "$key_file" --sequence "$seq")
-          fi
+          umask 077
+          printf '%s\n' "$CODEX_SIGNING_KEY" > "$key_file"
+          seq="${INPUT_SEQUENCE:-$GITHUB_RUN_NUMBER}"
+          flags=(--repo "$GITHUB_REPOSITORY" --tag "$INPUT_TAG" --dispatch
+                 --source-sha "$GITHUB_SHA" --dist "$RUNNER_TEMP/dist"
+                 --signing-key "$key_file" --sequence "$seq"
+                 --public-key release/release-public-key.pem)
+          if [ "$INPUT_PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
           PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/publish_wrapper_release.py "${flags[@]}"

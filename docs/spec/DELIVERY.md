@@ -66,6 +66,13 @@ publication, and device activation remain strictly separate states.
   `.github/scripts/publish_stage2_release.py`), which enforce component identity
   matching, strict monotonic `sequence`, peeled Git tag verification, and mandatory
   post-upload signed readback against the pinned repository public key.
+  Branch and tag events run verification only. Publication requires a signing
+  key and sequence; there is no unsigned output or implicit legacy-release
+  migration. An existing unsigned or incomplete release is preserved. A
+  verification event cannot cancel an in-progress dispatched publication;
+  publishers serialize at the exact release-tag boundary. Release installation
+  instructions name that exact tag and repository, without silently selecting
+  the canonical tag.
 
 The release builder complete output boundary is durable: final file modes are set before the corresponding final file synchronization, the complete staging tree is synchronized bottom-up, the no-replace output publication is atomic, and the output parent is synchronized before the build reports success. A failed publication leaves no accepted output.
 
@@ -258,10 +265,33 @@ with zero reliance on legacy `install-online.sh`, `bootstrap/codex-bootstrap`, o
 install.sh [--prefix <DIR>] [--binary <PATH>] [--build] [--release <TAG>] \
   [--repo <OWNER/REPO>] [--verify-key <PEM>] [--key-sha256 <HEX>] [--require-signed] \
   [--version <X.Y.Z>] [--skip-upstream] [--all | --wrapper-only | --components <CSV>] \
+  [--component-release <COMPONENT=TAG>]... \
+  [--stage-only] \
   [--no-services] [--setup | --setup-only | --no-setup] \
   [--login-method <device|browser|api-key|skip>] [--help]
 install.sh --prefix <DIR> --recover
 ```
+
+- `--component-release COMPONENT=TAG` selects an exact companion Release tag
+  without adding the component to the install plan. Each selector must name a
+  component explicitly selected by `--components` or `--all`; it is incompatible
+  with recovery or setup-only. Identical repeated selectors are idempotent;
+  conflicting ones fail before any installation. Tags use the publisher's
+  single-segment token grammar, never URLs or paths. Unspecified companions use
+  their canonical tags. The selector changes only the download location: signed
+  component identity, monotonic admission, immutable generation validation and
+  service activation remain under their existing owners.
+- `--stage-only` uses that same signed companion admission path, resource lock
+  and installer receipt, without a Wrapper installation transaction. It
+  requires explicit `--components` or `--all`, retains verified immutable
+  generations and their component admission floors, and changes no Wrapper or
+  companion prefix executable, current/previous selection, profile or service.
+  It never runs setup, upstream update, or implicit recovery. Wrapper source,
+  upstream-version, setup and recovery flags conflict with this mode. A dead
+  `components_staging` receipt can be released by explicit `--recover` after
+  verifying its original owner and unchanged Wrapper bytes; recovery never
+  replays component installation. `--no-services` retains its existing meaning
+  and may still select generations; staging is the explicit no-selection mode.
 
 - When `--binary`, `--build`, and `--release` are omitted and the installer runs
   from a regular script file (`[ -f "$0" ]`), it looks beside the script for an
@@ -283,7 +313,7 @@ install.sh --prefix <DIR> --recover
 - On Android AArch64, `install.sh` runs a non-mutating `/system/bin/linker64`
   `update --help` sanity probe on the staged binary before atomically publishing it to
   `$PREFIX/bin/codex`.
-- A single exclusive installer writer uses `.codex-install.lock` and stores a synced owner identity plus
+- A single exclusive installer writer per PREFIX uses `.codex-install.lock` and stores a synced owner identity plus
   a phased SHA-256 receipt for the prior/new executable and the original
   `activation-state`, and a verified same-directory previous executable before
   renaming the candidate into place. The standalone executable commit and the
@@ -291,6 +321,24 @@ install.sh --prefix <DIR> --recover
   Installer owns the binary and install receipt; the Wrapper updater owns the
   generation pointer and its separate activation journal. Neither may guess
   the other's commit status or replay an uncertain updater.
+- Companion admission additionally holds a nonblocking exclusive kernel lock
+  on the existing `$HOME/.local/share/codex/components` directory inode. The
+  directory must be real and owned by the invoking user; validate its identity
+  before and after opening/locking. Always acquire PREFIX ownership before
+  this HOME lock. Both normal installation and staging hold it through the
+  companion batch, including floor reads, immutable generation publication,
+  floor commits and selection. Different PREFIX values cannot bypass the
+  shared authority. Check the optional `flock` utility before companion effects;
+  Wrapper-only installation does not depend on it.
+- The existing PREFIX transaction records `components_installing` or
+  `components_staging`; there is no second companion ledger or stale lock file.
+  Filesystem helpers inherit the kernel lease, so killing the installer cannot
+  authorize another writer while an admitted helper remains. Close only the
+  installer's descriptor after the batch and before setup; never force-unlock
+  an inherited lease or unlink another owner's lock. Recovery verifies the
+  original receipt and acquires the same HOME lock before releasing a component
+  transaction, without replaying installation. Contention preserves the
+  original receipt and all other PREFIX ownership.
 - Unless `--skip-upstream` was requested:
   - When the existing active generation passes `codex wrapper status --verify
     --json` (valid descriptor, compatibility with `(wrapper_api_identity,
@@ -897,9 +945,12 @@ boundaries as specified in SPEC.
 The standalone Wrapper publisher runs only after the exact source SHA's CI
 packaging and smoke qualification. It must verify the real Git tag's peeled
 commit (including annotated tags), its verified source commit, and each local
-asset's actual SHA-256 before mutation. Existing lightweight tags may be moved
-only by explicitly authorized publication, never to conceal a failed update;
-a mismatched annotated tag is preserved and requires manual reconciliation.
+asset's actual SHA-256 before mutation. Both publishers preserve existing Git
+tag refs, including lightweight tags. A changed source requires a new tag.
+An existing release may be signed again only for the same peeled source commit
+with a higher sequence, and its previous signed manifest must agree with that
+source. A mismatched or unverified existing release requires reconciliation;
+publication never moves its tag to conceal the contradiction.
 Tag readback must succeed before upload and after all asset readbacks. Upload
 or tag API failures cannot be suppressed or retried blindly.
 

@@ -102,6 +102,12 @@ to verify Ed25519-signed GitHub Release `SHA256SUMS.sig` manifests. Wrapper and
 the release builder use built-in SHA-256, so ordinary `codex update --upstream`
 runs without `openssl-tool`.
 
+Signed companion installation, staging and interrupted-admission recovery also
+use `flock` from Termux `util-linux` (`pkg install util-linux` if it is missing).
+This serializes shared-home component generations and admission floors even
+when installers use different prefixes. Wrapper-only installation and ordinary
+Wrapper execution do not require this companion dependency.
+
 (`clang`/`rust` are only needed if you build the wrapper from source on-device.)
 
 ## Installing the Stage 1 Wrapper
@@ -153,6 +159,8 @@ Useful installer options (`./install.sh --help`):
 - `--prefix <DIR>`: override `$PREFIX` (defaults to `$PREFIX` or `/data/data/com.termux/files/usr`).
 - `--release <TAG>`: download signed `SHA256SUMS`, `SHA256SUMS.sig`, and `codex-wrapper-aarch64-linux-android.tar.gz` from a specific GitHub Release tag (defaults to `wrapper` rather than `/releases/latest`).
 - `--all` / `--wrapper-only` / `--components <CSV>`: install the documented Android release bundle, limit to Wrapper, or select components (`codex-ext`, `tunnel-client`, `termux-shell-mcp`, `termux-codex-mcp`, `chatgpt-provider`, `termux-chatgpt-mcp`, `termux-orch`). Bundle installation may enroll/activate configured services.
+- `--component-release <COMPONENT=TAG>`: choose an exact Release tag for a companion already selected by `--components` or `--all`; repeat for different components. For example, `--components termux-orch --component-release termux-orch=termux-orch-source-abc123` uses the ordinary signed installer with that immutable release. Unspecified companions retain their canonical component tags. The tag changes only the download location; signed component identity, sequence, artifact verification and service policy remain enforced. Conflicting duplicate selectors and unselected components fail before installation.
+- `--stage-only --components <CSV>` (or `--all`): verify and retain companion generations and their admission sequence floors without replacing the Wrapper or prefix tools, moving any `current`/`previous` link, generating profiles, or running services/setup. Use this to prepare a compatible Provider rollback pair or a signed supervisor helper while retaining current selections. It requires explicit components and rejects Wrapper source, upstream-version, recovery and setup requests. An interrupted staging operation uses the existing installer receipt; inspect it and run `--recover` before continuing. Staging changes stored artifacts and admission floors; it is not read-only.
 - `--no-services`: suppress service enrollment/restart; component selection links can still change. This is not a read-only option. Existing stateful Provider updates are staged without changing its selection. Provider activation requires the compatible supervisor and a verified rollback pair for a state-format transition; see [SUPERVISION](docs/spec/SUPERVISION.md#3-safe-rebinding-and-automatic-rollback).
 - `--setup` / `--setup-only` / `--no-setup` / `--login-method <device|browser|api-key|skip>`: run guided account, `cdx` profile, ChatGPT Desktop AppHost, and tunnel setup, including **Device Code login** (`codex login --device-auth`, or `cdx use <ACCOUNT> login --device-auth` for additional profiles).
 - `--verify-key <PEM>` / `--key-sha256 <HEX>` / `--require-signed`: override or strictly pin the Ed25519 public key used to verify `SHA256SUMS.sig`.
@@ -414,10 +422,11 @@ Every push or pull request on `main`, `wrapper`, or `rewrite/wrapper` runs:
    with `publish_release=true`, exact source qualification and the pinned
    Ed25519 signature with monotonic sequence. The complete signed bundle and
    uploaded-byte/source-tag readback are required by [DELIVERY](docs/spec/DELIVERY.md).
-   The current Wrapper workflow still has tag-triggered and optional-signing
-   paths; do not use them as authorization or accept unsigned output. This
-   known source gap is not evidence of a prior unsigned release. A mismatched
-   annotated tag requires manual reconciliation.
+   Branch and tag events only verify. The publisher requires signing and
+   preserves every existing tag's source commit: choose a new release tag
+   for a different source. Same-source signing or key rotation requires a
+   higher sequence and verified prior metadata; unsigned or mismatched
+   existing releases are preserved for reconciliation.
 
 Run the read-only upstream canary on `main` with the existing workflow.
 

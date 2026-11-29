@@ -48,6 +48,9 @@ Options:
   --all              Install all signed companion components & runit services too
   --wrapper-only     Install only the core Wrapper (+ upstream Codex unless --skip-upstream)
   --components <CSV> Install selected signed components (comma-separated list)
+  --component-release <COMPONENT=TAG>
+                     Choose an exact companion Release tag; repeat for components selected by --components/--all
+  --stage-only       Admit selected signed companions without replacing Wrapper, selecting generations, or running services/setup
   --no-services      Stage companion binaries/generations without enrolling runit services
   --setup            Run interactive account, profile, ChatGPT & tunnel setup wizard
   --setup-only       Skip binary installation and run only the setup wizard
@@ -456,6 +459,50 @@ install_record_owner() {
   publish_install_file "$install_lock/owner.next" "$install_lock/owner"
 }
 
+# PREFIX owns the executable transaction; HOME owns companion generations and
+# admission floors. Always acquire in that order. Lock the existing directory
+# inode, not another owner record. Foreground filesystem helpers inherit fd 9,
+# so killing the installer cannot admit another writer while its helper lives.
+acquire_component_admission() {
+  [ "$component_admission_open" -eq 0 ] || return 0
+  ca_mode=$1
+  ca_dir="$HOME/.local/share/codex/components"
+  if [ ! -e "$ca_dir" ] && [ ! -L "$ca_dir" ] && [ "$ca_mode" = recover ]; then
+    return 0
+  fi
+  ca_flock=$(find_tool flock) || fail 'flock is required for shared companion admission (Termux util-linux)'
+  ca_stat=$(find_tool stat) || fail 'stat is required for shared companion admission'
+  if [ "$ca_mode" = install ] && [ ! -e "$ca_dir" ] && [ ! -L "$ca_dir" ]; then
+    mkdir -p "$ca_dir"
+  fi
+  [ -d "$ca_dir" ] && [ ! -L "$ca_dir" ] ||
+    fail "shared companion admission directory must be a real directory: $ca_dir"
+  ca_identity=$("$ca_stat" -c '%d:%i:%u' "$ca_dir") || fail 'cannot identify companion admission directory'
+  case $ca_identity in
+    *":$(id -u)") ;;
+    *) fail "shared companion admission directory has another owner: $ca_dir" ;;
+  esac
+  exec 9<"$ca_dir"
+  component_admission_open=1
+  "$ca_flock" -n -x 9 || fail "shared companion admission is busy or unavailable: $ca_dir"
+  [ ! -L "$ca_dir" ] &&
+    [ "$("$ca_stat" -Lc '%d:%i:%u' "/proc/$$/fd/9")" = "$ca_identity" ] &&
+    [ "$("$ca_stat" -c '%d:%i:%u' "$ca_dir")" = "$ca_identity" ] ||
+    fail 'shared companion admission directory changed while acquiring its lock'
+  if [ "$ca_mode" = install ]; then
+    chmod 0700 "$ca_dir"
+  fi
+}
+
+release_component_admission() {
+  if [ "$component_admission_open" -eq 1 ]; then
+    # Close only our descriptor. Explicit LOCK_UN would also release an
+    # inherited helper's lease on the same open file description.
+    exec 9<&-
+    component_admission_open=0
+  fi
+}
+
 qualified_generation_status() {
   state=$(activation_state_file)
   [ -f "$state" ] && [ ! -L "$state" ] || return 1
@@ -608,7 +655,8 @@ recover_install_lock() {
   fi
   validate_signed_journal
   if ! { valid_sha_or_none "$before_sha" && valid_sha_or_none "$candidate_sha" &&
-         valid_sha_or_none "$state_before_sha" && [ "$candidate_sha" != none ]; }; then
+         valid_sha_or_none "$state_before_sha" &&
+         { [ "$candidate_sha" != none ] || [ "$recovered_phase" = components_staging ]; }; }; then
     fail 'invalid digest in install transaction'
   fi
   case $skip_upstream in 0|1) ;; *) fail 'invalid install transaction mode' ;; esac
@@ -625,6 +673,16 @@ recover_install_lock() {
     *) fail 'installed executable differs from both recorded SHA-256 values' ;;
   esac
   case $recovered_phase in
+    components_staging|components_installing) acquire_component_admission recover ;;
+  esac
+  case $recovered_phase in
+    components_staging)
+      [ "$before_sha" = "$candidate_sha" ] && [ "$skip_upstream" -eq 1 ] &&
+        [ -z "$upstream_version" ] && [ "$state_before_sha" = none ] &&
+        [ "$signed_sequence" = none ] && [ "$signed_key_sha" = none ] ||
+        fail 'invalid component staging transaction'
+      note 'recovered component staging lock without replaying installation'
+      ;;
     preparing|ready|swapped)
       [ "$(activation_snapshot)" = "$state_before_sha" ] ||
         fail 'activation state changed before updater admission; manual reconciliation required'
@@ -655,7 +713,7 @@ recover_install_lock() {
       persist_signed_release_state
       note 'reconciled already activated generation; updater was not replayed'
       ;;
-    committing|committed)
+    committing|committed|components_installing)
       [ "$actual_sha" = "$candidate_sha" ] || fail 'committed Wrapper executable mismatch'
       if [ "$recovered_phase" = committing ]; then
         persist_signed_release_state
@@ -671,8 +729,11 @@ recover_install_lock() {
   case $recovered_phase in
     updating|updated|committing) write_install_phase committed ;;
   esac
-  remove_owned_install_file "$recovered_tmp"
-  remove_owned_install_file "$recovered_backup"
+  if [ "$recovered_phase" != components_staging ]; then
+    remove_owned_install_file "$recovered_tmp"
+    remove_owned_install_file "$recovered_backup"
+  fi
+  release_component_admission
   clear_install_lock || fail 'install lock contains unknown assets; refusing to remove'
   rmdir "$recovery_gate" || fail 'cannot release installer recovery gate'
   recovery_gate_owned=0
@@ -695,6 +756,8 @@ recover_only=0
 all_components=0
 wrapper_only=0
 selected_components=''
+component_releases=''
+stage_only=0
 no_services=0
 setup_mode='auto'
 setup_only=0
@@ -724,9 +787,44 @@ validate_component_list() {
   printf '%s\n' "$parsed"
 }
 
+record_component_release() {
+  case $1 in
+    *=*) cr_component=${1%%=*}; cr_tag=${1#*=} ;;
+    *) fail '--component-release requires COMPONENT=TAG' ;;
+  esac
+  case $cr_component in
+    ''|*[!A-Za-z0-9-]*) fail "invalid component in --component-release: $cr_component" ;;
+  esac
+  case " $ALL_COMPONENTS " in
+    *" $cr_component "*) ;;
+    *) fail "unknown component in --component-release: $cr_component" ;;
+  esac
+  validate_simple_token 'component release tag' "$cr_tag"
+  case $cr_tag in
+    */*) fail 'component release tag must not contain a slash' ;;
+  esac
+  for cr_entry in $component_releases; do
+    if [ "${cr_entry%%=*}" = "$cr_component" ]; then
+      [ "${cr_entry#*=}" = "$cr_tag" ] || fail "conflicting release tags for $cr_component"
+      return 0
+    fi
+  done
+  component_releases="${component_releases:+$component_releases }$cr_component=$cr_tag"
+}
+
+component_release_tag() {
+  for crt_entry in $component_releases; do
+    if [ "${crt_entry%%=*}" = "$1" ]; then
+      printf '%s\n' "${crt_entry#*=}"
+      return 0
+    fi
+  done
+  printf '%s\n' "$1"
+}
+
 while [ "$#" -gt 0 ]; do
   case $1 in
-    --prefix|--binary|--release|--repo|--verify-key|--key-sha256|--version|--components|--login-method)
+    --prefix|--binary|--release|--repo|--verify-key|--key-sha256|--version|--components|--component-release|--login-method)
       require_value "$1" "${2:-}" ;;
   esac
   case $1 in
@@ -793,6 +891,14 @@ while [ "$#" -gt 0 ]; do
       selected_components=$(validate_component_list "$2")
       shift 2
       ;;
+    --component-release)
+      record_component_release "$2"
+      shift 2
+      ;;
+    --stage-only)
+      stage_only=1
+      shift
+      ;;
     --no-services)
       no_services=1
       shift
@@ -833,6 +939,31 @@ if [ "$wrapper_only" -eq 1 ] && { [ "$all_components" -eq 1 ] || [ -n "$selected
 fi
 if [ "$setup_only" -eq 1 ] && { [ -n "$source_mode" ] || [ "$recover_only" -eq 1 ] || [ "$all_components" -eq 1 ] || [ -n "$selected_components" ]; }; then
   fail '--setup-only cannot be combined with install or recovery flags'
+fi
+if [ -n "$component_releases" ]; then
+  [ "$recover_only" -eq 0 ] && [ "$setup_only" -eq 0 ] ||
+    fail '--component-release cannot be combined with recovery or setup-only'
+  for cr_selection in $component_releases; do
+    cr_name=${cr_selection%%=*}
+    if [ "$all_components" -ne 1 ]; then
+      case " $selected_components " in
+        *" $cr_name "*) ;;
+        *) fail "--component-release $cr_name requires that component in --components or --all" ;;
+      esac
+    fi
+  done
+fi
+if [ "$stage_only" -eq 1 ]; then
+  if [ -n "$source_mode" ] || [ -n "$upstream_version" ] || [ "$recover_only" -eq 1 ] ||
+     [ "$wrapper_only" -eq 1 ] || [ "$setup_only" -eq 1 ] || [ "$setup_mode" = always ] ||
+     [ -n "$login_method" ]; then
+    fail '--stage-only cannot be combined with Wrapper source, upstream, recovery, or setup requests'
+  fi
+  [ "$all_components" -eq 1 ] || [ -n "$selected_components" ] ||
+    fail '--stage-only requires explicit --components or --all'
+  skip_upstream=1
+  no_services=1
+  setup_mode=never
 fi
 
 if [ -z "${HOME:-}" ] || [ ! -d "$HOME" ]; then
@@ -883,6 +1014,7 @@ install_lock=''
 recovery_gate=''
 lock_owned=0
 recovery_gate_owned=0
+component_admission_open=0
 swap_pending=0
 install_committed=0
 signed_commit_started=0
@@ -916,6 +1048,7 @@ finish_install() {
     printf '%s\n' "codex install: signed commit incomplete; preserving $install_lock for explicit --recover" >&2
     result=1
   fi
+  release_component_admission
   if [ "$swap_pending" -eq 0 ] || [ "$install_committed" -eq 1 ]; then
     remove_owned_install_file "$backup_bin"
     remove_owned_install_file "$staged_tmp"
@@ -975,7 +1108,7 @@ if [ "$recover_only" -eq 1 ]; then
   exit 0
 fi
 
-if [ "$require_signed" -eq 1 ] && [ "$source_mode" != release ]; then
+if [ "$require_signed" -eq 1 ] && [ "$source_mode" != release ] && [ "$stage_only" -ne 1 ]; then
   fail '--require-signed is supported only with --release; local bundle/binary/build sources have no signature proof'
 fi
 
@@ -1285,6 +1418,7 @@ matches_regular_file() {
 
 install_signed_component() {
   ic_tag=$1
+  ic_release=$(component_release_tag "$ic_tag")
   ic_spec=$(component_specs "$ic_tag")
   ic_comp=${ic_spec%%:*}
   ic_bin=$ic_tag
@@ -1299,13 +1433,13 @@ install_signed_component() {
   ic_work="$work/comp-$ic_tag"
   mkdir -p "$ic_work/extract"
   chmod 0700 "$ic_work" "$ic_work/extract"
-  ic_url="https://github.com/$repo/releases/download/$ic_tag"
+  ic_url="https://github.com/$repo/releases/download/$ic_release"
   ic_sums="$ic_work/SHA256SUMS"
   ic_sig="$ic_work/SHA256SUMS.sig"
   ic_tb="$ic_work/$ic_asset"
   ic_tb_sha="$ic_work/$ic_asset.sha256"
 
-  note "downloading signed $ic_tag ($repo)"
+  note "downloading signed $ic_tag from release $ic_release ($repo)"
   fetch_release_manifest "$ic_url" "$ic_work"
   verify_ed25519_sig "$ic_openssl" "$component_verify_key_path" "$ic_sums" "$ic_sig"
   ic_seq=$(verify_component_sums_headers "$ic_sums" "$ic_tag")
@@ -1422,6 +1556,11 @@ install_signed_component() {
   printf '%s\n' "$ic_seq" > "$ic_seq_tmp"
   chmod 0600 "$ic_seq_tmp"
   publish_install_file "$ic_seq_tmp" "$ic_seq_file"
+
+  if [ "$stage_only" -eq 1 ]; then
+    note "staged verified $ic_tag generation $ic_gen (sequence $ic_seq); selection unchanged"
+    return 0
+  fi
 
   if [ "$ic_tag" = 'codex-ext' ]; then
     install_atomic_prefix_binary "$ic_gen_dir/bin/codex-ext" codex-ext
@@ -1674,9 +1813,17 @@ maybe_run_components_and_setup() {
   fi
 
   if [ -n "$mr_list" ]; then
+    acquire_component_admission install
+    if [ "$stage_only" -ne 1 ]; then
+      write_install_phase components_installing
+    fi
     for mr_tag in $mr_list; do
       install_signed_component "$mr_tag"
     done
+    if [ "$stage_only" -ne 1 ]; then
+      write_install_phase committed
+    fi
+    release_component_admission
   fi
 
   mr_setup=0
@@ -1698,6 +1845,32 @@ maybe_run_components_and_setup() {
 
 if [ "$setup_only" -eq 1 ]; then
   run_setup_wizard
+  exit 0
+fi
+
+if [ "$stage_only" -eq 1 ]; then
+  # Reuse the installer's one serialization and recovery receipt. Staging has
+  # no Wrapper transaction to recover or selection to restore; never reconcile
+  # an earlier install as a side effect of this explicitly limited operation.
+  if [ -e "$recovery_gate" ] || [ -L "$recovery_gate" ]; then
+    fail "unsettled installer recovery: $recovery_gate"
+  fi
+  mkdir -p "$dest_dir"
+  if ! mkdir "$install_lock" 2>/dev/null; then
+    fail "installation in progress or unsettled; inspect and --recover before staging: $install_lock"
+  fi
+  lock_owned=1
+  owner_pid=$$
+  install_record_owner
+  install_format=codex-install-v2
+  signed_sequence=none
+  signed_key_sha=none
+  signed_previous_sequence=none
+  signed_previous_key_sha=none
+  before_sha=$(digest_or_none "$dest_bin")
+  candidate_sha=$before_sha
+  write_install_phase components_staging
+  maybe_run_components_and_setup
   exit 0
 fi
 
