@@ -475,8 +475,9 @@ acquire_component_admission() {
   if [ "$ca_mode" = install ] && [ ! -e "$ca_dir" ] && [ ! -L "$ca_dir" ]; then
     mkdir -p "$ca_dir"
   fi
-  [ -d "$ca_dir" ] && [ ! -L "$ca_dir" ] ||
+  if [ ! -d "$ca_dir" ] || [ -L "$ca_dir" ]; then
     fail "shared companion admission directory must be a real directory: $ca_dir"
+  fi
   ca_identity=$("$ca_stat" -c '%d:%i:%u' "$ca_dir") || fail 'cannot identify companion admission directory'
   case $ca_identity in
     *":$(id -u)") ;;
@@ -485,10 +486,11 @@ acquire_component_admission() {
   exec 9<"$ca_dir"
   component_admission_open=1
   "$ca_flock" -n -x 9 || fail "shared companion admission is busy or unavailable: $ca_dir"
-  [ ! -L "$ca_dir" ] &&
-    [ "$("$ca_stat" -Lc '%d:%i:%u' "/proc/$$/fd/9")" = "$ca_identity" ] &&
-    [ "$("$ca_stat" -c '%d:%i:%u' "$ca_dir")" = "$ca_identity" ] ||
+  if [ -L "$ca_dir" ] ||
+     [ "$("$ca_stat" -Lc '%d:%i:%u' "/proc/$$/fd/9")" != "$ca_identity" ] ||
+     [ "$("$ca_stat" -c '%d:%i:%u' "$ca_dir")" != "$ca_identity" ]; then
     fail 'shared companion admission directory changed while acquiring its lock'
+  fi
   if [ "$ca_mode" = install ]; then
     chmod 0700 "$ca_dir"
   fi
@@ -677,10 +679,11 @@ recover_install_lock() {
   esac
   case $recovered_phase in
     components_staging)
-      [ "$before_sha" = "$candidate_sha" ] && [ "$skip_upstream" -eq 1 ] &&
-        [ -z "$upstream_version" ] && [ "$state_before_sha" = none ] &&
-        [ "$signed_sequence" = none ] && [ "$signed_key_sha" = none ] ||
+      if [ "$before_sha" != "$candidate_sha" ] || [ "$skip_upstream" -ne 1 ] ||
+         [ -n "$upstream_version" ] || [ "$state_before_sha" != none ] ||
+         [ "$signed_sequence" != none ] || [ "$signed_key_sha" != none ]; then
         fail 'invalid component staging transaction'
+      fi
       note 'recovered component staging lock without replaying installation'
       ;;
     preparing|ready|swapped)
@@ -941,8 +944,9 @@ if [ "$setup_only" -eq 1 ] && { [ -n "$source_mode" ] || [ "$recover_only" -eq 1
   fail '--setup-only cannot be combined with install or recovery flags'
 fi
 if [ -n "$component_releases" ]; then
-  [ "$recover_only" -eq 0 ] && [ "$setup_only" -eq 0 ] ||
+  if [ "$recover_only" -ne 0 ] || [ "$setup_only" -ne 0 ]; then
     fail '--component-release cannot be combined with recovery or setup-only'
+  fi
   for cr_selection in $component_releases; do
     cr_name=${cr_selection%%=*}
     if [ "$all_components" -ne 1 ]; then
