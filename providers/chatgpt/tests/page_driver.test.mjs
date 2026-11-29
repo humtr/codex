@@ -180,8 +180,13 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
           mapping: {
             n1: { parent: null, message: { id: "m1", author: { role: "user" }, content: { content_type: "text", parts: ["Hi"] } } },
             n2: { parent: "n1", message: { id: "m2", author: { role: "assistant" }, content: { content_type: "thoughts", parts: ["PRIVATE_THOUGHT_MUST_NOT_LEAK"] } } },
+            hiddenUser:{parent:"n2",message:{id:"hu",author:{role:"user"},metadata:{is_visually_hidden_from_conversation:true},content:{content_type:"text",parts:["HIDDEN_USER"]}}},
+            hiddenAssistant:{parent:"hiddenUser",message:{id:"ha",author:{role:"assistant"},metadata:{is_user_visible:false},content:{content_type:"text",parts:["HIDDEN_ASSISTANT"]}}},
+            raw:{parent:"hiddenAssistant",message:{id:"raw",author:{role:"assistant"},channel:"analysis",content:{content_type:"text",parts:["RAW_ANALYSIS"]}}},
+            developer:{parent:"raw",message:{id:"dev",author:{role:"developer"},content:{content_type:"text",parts:["DEVELOPER_CONTEXT"]}}},
+            tool:{parent:"developer",message:{id:"tool",author:{role:"tool"},content:{content_type:"text",parts:["TOOL_RESULT"]}}},
             n3: {
-              parent: "n2",
+              parent: "tool",
               message: {
                 id: "m3",
                 author: { role: "assistant" },
@@ -224,8 +229,12 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
   assert.equal(list.next_cursor, "1");
 
   const rd = await driver.readChat({ chat_id: "conv-12345678" });
-  assert.equal(rd.messages.length, 2);
-  assert.ok(!JSON.stringify(rd).includes("PRIVATE_THOUGHT_MUST_NOT_LEAK"));
+  assert.deepEqual(Array.from(rd.messages,m=>m.id),["m1","m3"]);
+  assert.equal(rd.user_turn_count,1);
+  assert.equal(rd.current_node,"n3");
+  for (const marker of ["PRIVATE_THOUGHT_MUST_NOT_LEAK","HIDDEN_USER","HIDDEN_ASSISTANT","RAW_ANALYSIS","DEVELOPER_CONTEXT","TOOL_RESULT"]) {
+    assert.ok(!JSON.stringify(rd).includes(marker),marker);
+  }
 
   const ren = await driver.renameChat({ chat_id: "conv-12345678", title: "New Title",title_attempt_id:"a".repeat(64),title_nonce:"1".repeat(32) });
   assert.equal(ren.state, "ok", JSON.stringify(ren));
@@ -307,6 +316,7 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
           message: {
             id: `msg-partial-${idx}`,
             author: { role: "assistant" },
+            channel: "final",
             content: { content_type: "text", parts: [text] },
           },
         });
@@ -1567,7 +1577,7 @@ test("legacy user pin verifies the native AppHost account instead of using membe
   assert.equal(startCalls.length, 1);
 });
 
-test("streaming publishes AppHost thought headings, titles, recaps, commentary, revisions, and answers cleanly", async () => {
+test("streaming projects only public summaries, titles, recaps, commentary and answers", async () => {
   let callbacks;
   let ready;
   const started = new Promise((resolve) => { ready = resolve; });
@@ -1596,7 +1606,7 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
     summary, content: "PRIVATE_THOUGHT_BODY", finished,
   });
 
-  // 1. Input messages never leak; full reasoning (thoughts parts/summary+content, raw_cot, hidden, hide_all recap, analysis) is opened cleanly.
+  // 1. Input, raw thoughts, hidden groups, hidden recaps, and analysis are not public outputs.
   decoded(message("user-echo", { content_type: "text", parts: ["ECHO"] }), true);
   decoded(message("direct-parts", { content_type: "thoughts", parts: ["Direct thought line"] }, undefined, { status: "finished_successfully" }));
   decoded(message("raw", { content_type: "thoughts", thoughts: [thought("RAW_COT_HEADING", true)] },
@@ -1608,11 +1618,23 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   decoded({ ...message("analysis", { content_type: "text", parts: ["Full analysis reasoning"] },
     undefined, { status: "finished_successfully" }), channel: "analysis" });
 
-  // 2. Multi-step thoughts with full content: mutable update -> finish, fallback update after onDecodedEvent ignored.
+  // 2. A hidden identity cannot become visible through omitted metadata.
+  decoded(message("hidden-revision", {content_type:"thoughts", thoughts:[thought("HIDDEN_REVISION", true)]},
+    {is_visually_hidden_from_conversation:true}));
+  decoded(message("hidden-revision", {content_type:"thoughts", thoughts:[thought("HIDDEN_REVISION", true)]}));
+  decoded(message("late-hidden", {content_type:"text",parts:["UNKNOWN_MUTABLE"]}, undefined,
+    {status:"in_progress"}));
+  decoded(message("late-hidden", {content_type:"text",parts:["HIDDEN_MUTABLE"]},
+    {is_visually_hidden_from_conversation:true},{status:"finished_successfully"}));
+  decoded(message("late-hidden", {content_type:"text",parts:["HIDDEN_MUTABLE"]}, undefined,
+    {channel:"final",status:"finished_successfully"}));
+  decoded({...message("user-role", {content_type:"text",parts:["USER_ECHO"]}),author:{role:"user"}});
+  decoded({...message("tool-role", {content_type:"text",parts:["TOOL_ECHO"]}),author:{role:"tool"}});
+  // Public typed summary fields retain their normal mutable/committed lifecycle.
   decoded(message("think", {
     content_type: "thoughts",
     thoughts: [thought("Step 1 heading"), thought("Checking")],
-  }, { is_visually_hidden_from_conversation: true }));
+  }, { is_user_visible: true }));
   callbacks.onUpdate({
     type: "message",
     conversationId: "conv-test",
@@ -1649,15 +1671,10 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
     .filter((x) => x.kind === "item_upsert")
     .map((x) => [x.lane_id, x.item_id, x.item_kind, x.text, x.committed]);
   assert.deepEqual(itemEvents, [
-    ["lane", "thought:direct-parts", "reasoning_summary", "Direct thought line", true],
-    ["lane", "thought:raw:1", "reasoning_summary", "**RAW_COT_HEADING**\nPRIVATE_THOUGHT_BODY", true],
-    ["lane", "thought:hidden:1", "reasoning_summary", "**HIDDEN_HEADING**\nPRIVATE_THOUGHT_BODY", true],
-    ["lane", "recap:recap-hide", "reasoning_summary", "Thought for 3 seconds", true],
-    ["lane", "analysis:analysis", "reasoning_summary", "Full analysis reasoning", true],
-    ["lane", "thought:think:1", "reasoning_summary", "**Step 1 heading**\nPRIVATE_THOUGHT_BODY", true],
-    ["lane", "thought:think:2", "reasoning_summary", "**Checking**\nPRIVATE_THOUGHT_BODY", false],
-    ["lane", "thought:think:2", "reasoning_summary", "**Checking files**\nPRIVATE_THOUGHT_BODY", true],
-    ["lane", "thought:think:3", "reasoning_summary", "**Reviewing changes**\nLine A\nLine B", true],
+    ["lane", "thought:think:1", "reasoning_summary", "Step 1 heading", true],
+    ["lane", "thought:think:2", "reasoning_summary", "Checking", false],
+    ["lane", "thought:think:2", "reasoning_summary", "Checking files", true],
+    ["lane", "thought:think:3", "reasoning_summary", "Reviewing changes", true],
     ["lane", "title:titled:0", "reasoning_summary", "Reading metadata title", true],
     ["lane", "recap:recap", "reasoning_summary", "Visible recap", true],
     ["lane", "commentary:pre-1", "commentary", "Step 1 preamble", true],
@@ -1672,18 +1689,18 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   assert.equal(settled.account_id, "acc-1");
   assert.ok(!JSON.stringify(settled).includes("ECHO"));
   assert.ok(!JSON.stringify(settled).includes("DUPLICATE_ON_UPDATE"));
+  for (const marker of ["PRIVATE_THOUGHT_BODY", "Direct thought line", "RAW_COT_HEADING", "HIDDEN_HEADING",
+      "Thought for 3 seconds", "Full analysis reasoning", "HIDDEN_REVISION", "UNKNOWN_MUTABLE", "HIDDEN_MUTABLE", "USER_ECHO", "TOOL_ECHO"]) {
+    assert.ok(!JSON.stringify(streamUpdates).includes(marker), marker);
+    assert.ok(!JSON.stringify(settled).includes(marker), marker);
+  }
   assert.equal(settled.assistant_text, "  Final 한국어 🚀 answer\nLine 2");
   assert.deepEqual(
     JSON.parse(JSON.stringify(settled.items)).map((x) => [x.kind, x.text]),
     [
-      ["reasoning_summary", "Direct thought line"],
-      ["reasoning_summary", "**RAW_COT_HEADING**\nPRIVATE_THOUGHT_BODY"],
-      ["reasoning_summary", "**HIDDEN_HEADING**\nPRIVATE_THOUGHT_BODY"],
-      ["reasoning_summary", "Thought for 3 seconds"],
-      ["reasoning_summary", "Full analysis reasoning"],
-      ["reasoning_summary", "**Step 1 heading**\nPRIVATE_THOUGHT_BODY"],
-      ["reasoning_summary", "**Checking files**\nPRIVATE_THOUGHT_BODY"],
-      ["reasoning_summary", "**Reviewing changes**\nLine A\nLine B"],
+      ["reasoning_summary", "Step 1 heading"],
+      ["reasoning_summary", "Checking files"],
+      ["reasoning_summary", "Reviewing changes"],
       ["reasoning_summary", "Reading metadata title"],
       ["reasoning_summary", "Visible recap"],
       ["commentary", "Step 1 preamble"],
@@ -1732,11 +1749,44 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   nonStreamCallbacks.onComplete({reason:"done"});
   const nsSettled = await nsPromise;
   assert.deepEqual(JSON.parse(JSON.stringify(nsSettled.items)), [
-    { id: "thought:t1:1", kind: "reasoning_summary", text: "**Thinking step**\nPRIVATE_THOUGHT_BODY" },
+    { id: "thought:t1:1", kind: "reasoning_summary", text: "Thinking step" },
     { id: "mcp:mcp1", kind: "reasoning_summary", text: "Running TermuxShell.termux_shell" },
     { id: "answer:a1", kind: "answer", text: "Final NS" },
   ]);
   assert.equal(nonStreamEnv.streamUpdates.length, 0);
+});
+
+test("visibility contradiction keeps native completion and makes public output unavailable",async()=>{
+  let callbacks, ready;
+  const started = new Promise(resolve=>{ready=resolve;});
+  const {driver,streamUpdates}=createMockEnv({
+    apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"acc-1"}}},
+    completionBehavior(args){callbacks=args;ready();return {streamRequestId:"visibility"};},
+  });
+  const pending=driver.sendMessage({lane_id:"visibility-lane",prompt:"synthetic",push_events:true});
+  await started;
+  const emit=(id,text,metadata,status="finished_successfully")=>callbacks.onDecodedEvent({update:{
+    type:"message",conversationId:"visibility-chat",message:{id,author:{role:"assistant"},
+      channel:"final",status,metadata,content:{content_type:"text",parts:[text]}}}});
+  emit("original","Initially public",{is_user_visible:true});
+  emit("original","PRIVATE_RECLASSIFIED",{is_visually_hidden_from_conversation:true});
+  emit("terminal","Do not publish after contradiction",{is_user_visible:true});
+  callbacks.onComplete({reason:"done"});
+  const settled=await pending;
+  assert.equal(settled.state,"settled");
+  assert.equal(settled.native_completed,true);
+  assert.equal(settled.native_settlement.remote_head,"terminal");
+  assert.equal(settled.native_settlement.message_id,null);
+  assert.equal(settled.output_unavailable,true);
+  assert.equal(settled.assistant_text,"");
+  assert.deepEqual(Array.from(settled.items),[]);
+  const observed=await driver.observeChat({lane_id:"visibility-lane",local_only:true});
+  assert.equal(observed.output_unavailable,true);
+  assert.equal(observed.assistant_text,"");
+  for (const marker of ["PRIVATE_RECLASSIFIED","Do not publish after contradiction"]) {
+    assert.ok(!JSON.stringify(streamUpdates).includes(marker));
+    assert.ok(!JSON.stringify(settled).includes(marker));
+  }
 });
 
 test("MCP single-turn preserves developer role, one-turn metadata, hidden user preamble, and rejects legacy tool role", async () => {
@@ -2003,8 +2053,12 @@ test("live eligible snapshots grow before completion and retain revised settled 
       },
     },
   });
-  for (const text of ["Look", "Looking", "Looking now"]) update("r", "analysis", text);
-  update("r", "analysis", "Looking now", "finished_successfully");
+  const summary = (text, status = "in_progress") => callbacks.onDecodedEvent({update:{type:"message",
+    conversationId:"live-chat",message:{id:"r",author:{role:"assistant"},status,
+      metadata:{is_user_visible:true},content:{content_type:"thoughts",thoughts:[{summary:text,content:"PRIVATE_BODY"}]}}}});
+  for (const text of ["Look", "Looking", "Looking now"]) summary(text);
+  summary("Looking now", "finished_successfully");
+  update("private-analysis", "analysis", "PRIVATE_ANALYSIS", "finished_successfully");
   for (const text of ["한", "한국어", "한국어 🚀"]) update("a", "final", text);
   const live = streamUpdates.filter((e) => e.streamable && !e.committed);
   assert.deepEqual(live.map((e) => e.text), ["Looking", "Looking now", "한국어", "한국어 🚀"]);
@@ -2169,9 +2223,14 @@ test("continuation syncs advanced ChatGPT App current_node and surfaces missed t
               parent: "codex-asst-2",
               message: { id: "app-user-3", author: { role: "user" }, content: { content_type: "text", parts: ["Continued from phone"] } },
             },
+            "app-hidden": {
+              id: "app-hidden",
+              parent: "app-user-3",
+              message: { id: "app-hidden", author: { role: "user" }, metadata: { is_visually_hidden_from_conversation: true }, content: { content_type: "text", parts: ["Hidden sync preamble"] } },
+            },
             "app-asst-3": {
               id: "app-asst-3",
-              parent: "app-user-3",
+              parent: "app-hidden",
               message: { id: "app-asst-3", author: { role: "assistant" }, content: { content_type: "text", parts: ["Phone reply done"] } },
             },
           },
@@ -2226,6 +2285,7 @@ test("continuation syncs advanced ChatGPT App current_node and surfaces missed t
   assert.ok(syncItem, "expected commentary sync item for missed ChatGPT App turn");
   assert.match(syncItem.text, /Continued from phone/);
   assert.match(syncItem.text, /Phone reply done/);
+  assert.doesNotMatch(syncItem.text, /Hidden sync preamble/);
 });
 
 test("one conversation fetch serves concurrent reads and read admission fails fast at the burst and minute limits", async () => {

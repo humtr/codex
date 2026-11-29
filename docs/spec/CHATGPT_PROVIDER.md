@@ -372,16 +372,19 @@ product's final normal-delivery path.
       arbitrary script, network access, callbacks, tools, or UI actions.
       Controls are static unless an actual upstream-owned interaction exists.
       Raw AppHost history, reasoning and tool payloads are unchanged.
-    - Full AppHost reasoning emitted by the model (`thoughts[*]` entries with
-      `summary` + `content` / `chunks`, formatted as `**{summary}**\n{content}`
-      when both are present; `thoughts` `parts`/`content`; `channel === "analysis"`
-      text; `reasoning_recap` such as `Worked for Ns`; deduplicated
-      `metadata.{rich_reasoning_titles, reasoning_titles, reasoning_title}`)
-      emits simultaneously as `type: "reasoning"` (`summary_text`) for Codex's
-      live working status line and `Ctrl+T` transcript. The Provider never
-      synthesizes private reasoning, never leaks user echo messages or raw tool
-      payloads into reasoning, and keeps `readChat` focused on visible
-      `user`/`assistant` conversation history.
+    - One public-message classification governs stored history, continuation
+      synchronization, live events, and historical result recovery. Exclude hidden
+      messages regardless of role, private analysis, raw reasoning, user echoes
+      and connector payloads. Native lineage and input identity remain separate
+      from public display. Only public typed reasoning summaries
+      (`thoughts[*].summary`, explicitly visible direct summaries, visible
+      reasoning titles and recaps), public commentary, answers and metadata-only
+      tool progress are projected. Raw thought bodies, chunks and analysis
+      text are never projected. Withhold mutable text whose public status is
+      unconfirmed. A later visibility contradiction removes unpublished drafts;
+      a contradiction of already published output makes the public result
+      unavailable, without invalidating an independently established native
+      settlement or allowing the original effect to repeat.
   - `cdp.rs` delivers structured `StreamEvent` items through a per-lane
     non-blocking `LaneMailbox` that coalesces rapid mutable snapshots per item
     without stalling sibling lanes and queues committed/terminal events

@@ -3967,6 +3967,70 @@ wire_api = "responses"
     }
 
     #[tokio::test]
+    async fn public_visibility_failure_keeps_settled_prefix_in_both_response_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        for stream in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "public-visibility-failure-{}",
+                config::random_hex(8).unwrap()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let threads = Arc::new(crate::responses::ResponseThreadMap::open(&dir).unwrap());
+            let driver = MockDriver::new(json!({"state":"settled","chat_id":"chat-persistence",
+                "account_id":"account-fixture","remote_head":"head-persistence","items":[],"assistant_text":"",
+                "selection_durable":true,"output_unavailable":true,"output_error":"native_public_visibility_conflict"}));
+            let history = config::HistoryConfig {
+                project_id: Some("g-p-fixture".into()),
+                ..Default::default()
+            };
+            let body = json!({"stream":stream,"input":[{"role":"user","content":"Do not replay"}]});
+            let result = crate::responses::handle_responses(
+                driver.clone(),
+                &Default::default(),
+                &history,
+                threads.clone(),
+                Some("persistence".into()),
+                body.clone(),
+            )
+            .await;
+            if stream {
+                let bytes = to_bytes(result.unwrap().into_body(), 65536).await.unwrap();
+                let sse = std::str::from_utf8(&bytes).unwrap();
+                assert!(
+                    sse.contains("response.failed") && sse.contains("original_output_unavailable"),
+                    "{sse}"
+                );
+                assert!(!sse.contains("response.completed"));
+            } else {
+                assert_eq!(result.unwrap_err().code, "original_output_unavailable");
+            }
+            drop(threads);
+            let threads = Arc::new(crate::responses::ResponseThreadMap::open(&dir).unwrap());
+            let entry = threads.get("session:persistence").unwrap();
+            assert_eq!(entry.chat_id, "chat-persistence");
+            let binding = entry.native.unwrap();
+            assert_eq!(binding.remote_head.as_deref(), Some("head-persistence"));
+            assert!(binding.output_unavailable);
+            *driver.last_send.lock().unwrap() = None;
+            let err = crate::responses::handle_responses(
+                driver.clone(),
+                &Default::default(),
+                &history,
+                threads.clone(),
+                Some("persistence".into()),
+                body,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, "response_input_already_sent");
+            assert!(driver.last_send.lock().unwrap().is_none());
+            drop(threads);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn machine_output_preserves_bytes_without_diverting_session() {
         let raw = "{\n\"summary\":\"<badge>literal</badge> {item.value}\", \"next_action\":null}";
         let driver = MockDriver::new(json!({

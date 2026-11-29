@@ -773,6 +773,14 @@ impl ResponsesEncoder {
                     .unwrap_or("native selection was not durably established"),
             ));
         }
+        if settled["output_unavailable"] == true {
+            // The native effect remains settled. Fail only the public projection;
+            // the common caller commits the original with unavailable output.
+            return Err(ProviderError::unavailable(
+                "original_output_unavailable",
+                "the native result cannot be safely published",
+            ));
+        }
         let mut frames = self.flush_ready(assembly)?;
         let mut closing = vec![];
         self.close_open(&mut closing);

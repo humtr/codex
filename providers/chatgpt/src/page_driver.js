@@ -1193,45 +1193,42 @@
     return false;
   }
 
-  function isVisibleAssistantMessage(msg) {
+  // Public projection is independent of the raw native branch. All output
+  // consumers use this classification; role, recipient and visibility apply
+  // equally to stored messages and live events. Typed public summary fields
+  // are not permission to expose raw reasoning or connector payloads.
+  function publicMessageKind(msg) {
+    if (!msg || typeof msg !== "object") return null;
     const meta = msg.metadata;
-    return msg.author?.role === "assistant" &&
-      (!msg.recipient || msg.recipient === "all") &&
-      !meta?.is_visually_hidden_from_conversation &&
-      !meta?.is_visually_hidden_reasoning_group &&
-      meta?.summary_type !== "raw_cot";
+    if (meta?.is_visually_hidden_from_conversation ||
+        meta?.is_visually_hidden_reasoning_group || meta?.is_user_visible === false ||
+        meta?.summary_type === "raw_cot" ||
+        (msg.channel != null && !["final", "commentary"].includes(msg.channel))) return null;
+    const role = msg.author?.role;
+    if (role === "assistant" || role === "tool") {
+      const progress = extractMcpProgressLabel(msg);
+      if (progress) return {kind:"progress", text:progress};
+    }
+    if ((role !== "assistant" && role !== "user") ||
+        (msg.recipient != null && msg.recipient !== "all")) return null;
+    const type = msg.content?.content_type;
+    const reasoning = meta?.reasoning_recap_type !== "hide_all";
+    if (type === "thoughts" || type === "reasoning_recap") {
+      return role === "assistant" && reasoning ? {kind:type, reasoning} : null;
+    }
+    // Saved legacy text may omit content_type. Unknown typed payloads are not
+    // interchangeable with user-visible text.
+    if (type != null && type !== "text" && type !== "multimodal_text") return null;
+    if (role === "user") return {kind:"user"};
+    const commentary = msg.channel === "commentary" ||
+      meta?.is_thinking_preamble_message === true ||
+      msg.status === "finished_partial_completion" ||
+      (msg.status === "finished_successfully" && msg.end_turn === false);
+    return {kind:commentary ? "commentary" : "answer", reasoning};
   }
 
-  function canExposeReasoning(msg) {
-    const role = msg && msg.author && msg.author.role;
-    return Boolean(
-      msg &&
-      (role === "assistant" || role === "tool") &&
-      (!msg.recipient || msg.recipient === "all")
-    );
-  }
-
-  function formatThoughtEntry(thought) {
-    if (!thought || typeof thought !== "object") return "";
-    const heading = typeof thought.summary === "string" ? thought.summary.trim() : "";
-    let body = "";
-    if (typeof thought.content === "string" && thought.content.trim()) {
-      body = thought.content.trim();
-    } else if (Array.isArray(thought.chunks)) {
-      body = thought.chunks
-        .map((c) => (typeof c === "string" ? c : typeof c?.text === "string" ? c.text : ""))
-        .join("")
-        .trim();
-    }
-    if (heading && body) {
-      if (body === heading) return heading;
-      if (body.startsWith(heading)) {
-        const rest = body.slice(heading.length).trim();
-        return rest ? `**${heading}**\n${rest}` : heading;
-      }
-      return `**${heading}**\n${body}`;
-    }
-    return body || heading;
+  function publicConversationMessage(kind) {
+    return kind === "user" || kind === "answer" || kind === "commentary";
   }
 
   function extractVisibleReasoningTitles(msg) {
@@ -1268,20 +1265,16 @@
   }
 
   function extractTextFromMessage(msg) {
-    if (!msg || typeof msg !== "object") return null;
-    const role = msg.author && msg.author.role ? msg.author.role : "unknown";
-    const contentType = msg.content && msg.content.content_type ? msg.content.content_type : "";
-    if (contentType === "thoughts" || contentType === "reasoning_recap") return null;
-    if (role === "assistant" && (msg.channel === "analysis" ||
-      !isVisibleAssistantMessage(msg))) return null;
+    const kind = publicMessageKind(msg)?.kind;
+    if (!publicConversationMessage(kind)) return null;
     const text = (extractRawPartsText(msg) || "").trim();
     if (!text) return null;
     return {
       id: msg.id || null,
-      role,
+      role: kind === "user" ? "user" : "assistant",
       text: truncate(text),
       create_time: msg.create_time || null,
-      model: (msg.metadata && msg.metadata.model_slug) || null,
+      model: msg.metadata?.model_slug || null,
     };
   }
 
@@ -1304,7 +1297,7 @@
             typeof node.message.author.role !== "string")))) return null;
       if (node.message) {
         const extracted = extractTextFromMessage(node.message);
-        if (extracted && (extracted.role === "user" || extracted.role === "assistant")) {
+        if (extracted) {
           chain.push({ ...extracted, id: extracted.id || nodeId });
         }
       }
@@ -1346,7 +1339,7 @@
     if (i!==prepared.inputs.length) return null;
     const final=chain.at(-1);
     const successful=final?.author?.role==="assistant" && final.status==="finished_successfully" &&
-      final.end_turn===true && isVisibleAssistantMessage(final) && Boolean(modelToken(final.id));
+      final.end_turn===true && publicMessageKind(final)?.kind === "answer" && Boolean(modelToken(final.id));
     return {successful:Boolean(successful),message_id:successful?final.id:null,
       assistant_text:successful?(extractTextFromMessage(final)?.text||""):""};
   }
@@ -1367,7 +1360,7 @@
       const node = mapping[nodeId];
       if (node.message) {
         const extracted = extractTextFromMessage(node.message);
-        if (extracted && (extracted.role === "user" || extracted.role === "assistant")) {
+        if (extracted) {
           chain.push({ ...extracted, id: extracted.id || nodeId });
         }
       }
@@ -1911,7 +1904,7 @@
     const saved=matchedTurn?.settlement;
     const sameSelection=saved && ["account_id","user_id","project_id","catalog_scope","model","thinking_effort","scope","picker_verified"]
       .every(k=>(saved.selection?.[k]??null)===(durable.selection?.[k]??null));
-    if (durable.message_id && matchedTurn && !matchedTurn.generating && sameSelection &&
+    if (durable.message_id && matchedTurn && !matchedTurn.generating && !matchedTurn.publicOutputUnavailable && sameSelection &&
         saved.lane_id===lane && saved.chat_id===durable.chat_id &&
         saved.remote_head===durable.remote_head && saved.message_id===durable.message_id &&
         matchedTurn.messageId===durable.message_id && matchedTurn.lastNodeId===durable.remote_head) {
@@ -1944,8 +1937,7 @@
     }
     const msg=conv.mapping[durable.remote_head]?.message;
     if (!msg || msg.id!==durable.message_id || msg.status!=="finished_successfully" ||
-        (msg.end_turn!==true && msg.channel!=="final") || msg.channel==="commentary" ||
-        msg.metadata?.is_thinking_preamble_message || !isVisibleAssistantMessage(msg)) {
+        (msg.end_turn!==true && msg.channel!=="final") || publicMessageKind(msg)?.kind !== "answer") {
       return unavailable("durable_lane_output_unavailable");
     }
     const result=extractTextFromMessage(msg);
@@ -2032,7 +2024,8 @@
       if (exact && pending.prepared && matchedTurn.settlement) {
         return {...matchedTurn.settlement,native_settlement:matchedTurn.settlement,
           native_receipt_nonce:pending.nonce,native_recovered:!opts.local_only,
-          native_disposition_durable:false,assistant_text:matchedTurn.assistantText};
+          native_disposition_durable:false,assistant_text:matchedTurn.assistantText,
+          ...(matchedTurn.publicOutputUnavailable ? {output_unavailable:true,output_error:"native_public_visibility_conflict"} : {})};
       }
       const target=pending?.chat_id||matchedTurn?.chatId||requestedChatId;
       if (opts.local_only || opts.retained_only) {
@@ -2060,6 +2053,7 @@
         generating: true,
         message_id: matchedTurn.messageId,
         assistant_text: matchedTurn.assistantText,
+        ...(matchedTurn.publicOutputUnavailable ? {output_unavailable:true,output_error:"native_public_visibility_conflict"} : {}),
         ...(matchedTurn.dispatched ? { selection: matchedTurn.selection } : {}),
       };
     }
@@ -2082,6 +2076,7 @@
       return { state: matchedTurn.stopped ? "stopped" : "settled", lane_id: matchedTurn.laneId,
         chat_id: matchedTurn.chatId, generating: false, message_id: matchedTurn.messageId,
         assistant_text: matchedTurn.assistantText,
+        ...(matchedTurn.publicOutputUnavailable ? {output_unavailable:true,output_error:"native_public_visibility_conflict"} : {}),
         ...(matchedTurn.dispatched ? { selection: matchedTurn.selection,
           remote_head: matchedTurn.lastNodeId || matchedTurn.messageId || null } : {}),
         ...(matchedTurn.settlement ? {native_settlement:matchedTurn.settlement,
@@ -2670,6 +2665,7 @@
       messageId: null,
       lastNodeId: null,
       assistantText: "",
+      publicOutputUnavailable: false,
       items: new Map(),
       donePromise,
       resolveDone: () => {
@@ -2868,30 +2864,57 @@
       msg.end_turn === true
     );
 
+    // Native updates can omit earlier visibility metadata. A previously
+    // disqualified identity requires a new explicit visible declaration.
+    const nonPublicMessageKeys = new Set();
     const recordMessage = (msg) => {
       if (!msg || typeof msg !== "object" || turn.stopped || done) return;
       if (msg.id && msg.author?.role === "assistant") {
         turn.lastNodeId = msg.id;
       }
       const content = msg.content;
-      const contentType = content?.content_type;
       const msgKey = String(msg.id || turn.messageId || `anon_${turn.items.size}`);
       const msgCommitted = isMessageCommitted(msg);
-      const publicReasoning = msg.metadata?.summary_type !== "raw_cot" &&
-        !msg.metadata?.is_visually_hidden_reasoning_group &&
-        !msg.metadata?.is_visually_hidden_from_conversation &&
-        msg.metadata?.reasoning_recap_type !== "hide_all";
-
-      const mcpProgress = extractMcpProgressLabel(msg);
-      if (mcpProgress) {
+      const projection = publicMessageKind(msg);
+      if (!projection || projection.kind === "user") {
+        // A later hidden or internal snapshot must not be promoted by the
+        // generic draft/settlement path. Published visibility contradictions
+        // fail closed rather than commit or repeat the underlying effect.
+        if (msg.id) {
+          nonPublicMessageKeys.add(msgKey);
+          for (const item of turn.items.values()) {
+            if (item.msgKey !== msgKey) continue;
+            if (item.committed || item.streamable) {
+              turn.publicOutputUnavailable = true;
+            } else {
+              emitStream({kind:"item_remove",item_id:item.id});
+            }
+            turn.items.delete(item.id);
+          }
+          if (turn.publicOutputUnavailable) {
+            turn.items.clear();
+            turn.messageId = null;
+          } else if (turn.messageId === msg.id) {
+            turn.messageId = null;
+          }
+          syncDerivedAssistantText();
+        }
+        return;
+      }
+      if (turn.error || turn.publicOutputUnavailable) return;
+      if (nonPublicMessageKeys.has(msgKey)) {
+        if (msg.metadata?.is_user_visible !== true) return;
+        nonPublicMessageKeys.delete(msgKey);
+      }
+      const kind = projection.kind;
+      if (kind === "progress") {
         if (msg.author?.role === "assistant" || msgCommitted) {
-          upsertTextItem(`mcp:${msgKey}`, "reasoning_summary", mcpProgress, msgCommitted, msgKey, false, true);
+          upsertTextItem(`mcp:${msgKey}`, "reasoning_summary", projection.text, msgCommitted, msgKey, false, true);
         }
         return;
       }
 
-      if (contentType === "thoughts") {
-        if (!canExposeReasoning(msg)) return;
+      if (kind === "thoughts") {
         let emittedThought = false;
         if (Array.isArray(content.thoughts)) {
           const len = content.thoughts.length;
@@ -2901,73 +2924,48 @@
           }
           for (let i = 0; i < len; i++) {
             const entry = content.thoughts[i];
-            const formatted = formatThoughtEntry(entry);
-            if (!formatted) { removeDraft(turn.items.get(`thought:${msgKey}:${i + 1}`)); continue; }
+            const summary = typeof entry?.summary === "string" ? entry.summary.trim() : "";
+            if (!summary) { removeDraft(turn.items.get(`thought:${msgKey}:${i + 1}`)); continue; }
             emittedThought = true;
-            const thoughtCommitted = Boolean(
-              i + 1 < len || entry?.finished === true || msgCommitted
-            );
-            upsertTextItem(`thought:${msgKey}:${i + 1}`, "reasoning_summary", formatted, thoughtCommitted, msgKey, false, publicReasoning);
+            const thoughtCommitted = Boolean(i + 1 < len || entry.finished === true || msgCommitted);
+            upsertTextItem(`thought:${msgKey}:${i + 1}`, "reasoning_summary", summary, thoughtCommitted, msgKey, false, true);
           }
-        } else {
-          const direct = formatThoughtEntry({
-            summary: content.summary,
-            content: content.content,
-            chunks: content.chunks,
-          });
-          if (direct) {
+        } else if (msg.metadata?.is_user_visible === true && typeof content.summary === "string") {
+          const summary = content.summary.trim();
+          if (summary) {
             emittedThought = true;
-            upsertTextItem(`thought:${msgKey}`, "reasoning_summary", direct, msgCommitted, msgKey, false, publicReasoning);
-          } else {
-            const rawParts = extractRawPartsText(msg);
-            if (rawParts && rawParts.trim()) {
-              emittedThought = true;
-              upsertTextItem(`thought:${msgKey}`, "reasoning_summary", rawParts.trim(), msgCommitted, msgKey, false, publicReasoning);
-            }
+            upsertTextItem(`thought:${msgKey}`, "reasoning_summary", summary, msgCommitted, msgKey, false, true);
           }
         }
         if (!emittedThought) {
           const titles = extractVisibleReasoningTitles(msg);
           for (let i = 0; i < titles.length; i++) {
             const titleCommitted = Boolean(i + 1 < titles.length || msgCommitted);
-            upsertTextItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], titleCommitted, msgKey, false, publicReasoning);
+            upsertTextItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], titleCommitted, msgKey, false, true);
           }
         }
         return;
       }
 
-      if (contentType === "reasoning_recap") {
-        if (!canExposeReasoning(msg)) return;
-        const recap = typeof content.content === "string"
-          ? content.content
-          : extractRawPartsText(msg);
+      if (kind === "reasoning_recap") {
+        const recap = typeof content.content === "string" ? content.content : extractRawPartsText(msg);
         if (typeof recap === "string" && recap.trim()) {
-          upsertTextItem(`recap:${msgKey}`, "reasoning_summary", recap.trim(), msgCommitted, msgKey, false, publicReasoning);
+          upsertTextItem(`recap:${msgKey}`, "reasoning_summary", recap.trim(), msgCommitted, msgKey, false, true);
         }
         return;
       }
 
-      if (msg.channel === "analysis") {
-        if (!canExposeReasoning(msg) || msg.author?.role !== "assistant" ||
-            msg.metadata?.summary_type === "raw_cot" ||
-            msg.metadata?.is_visually_hidden_reasoning_group ||
-            msg.metadata?.is_visually_hidden_from_conversation) return;
-        const analysisText = extractRawPartsText(msg);
-        if (analysisText && analysisText.trim()) {
-          upsertTextItem(`analysis:${msgKey}`, "reasoning_summary", analysisText.trim(), msgCommitted, msgKey, false, publicReasoning);
-        }
-        return;
-      }
-
-      if (canExposeReasoning(msg)) {
+      // No raw analysis or thought bodies enter the public item pipeline.
+      // Without a public channel or explicit visibility a mutable text
+      // snapshot cannot authorize publication; wait for a qualified snapshot.
+      if (!msgCommitted && msg.channel == null && msg.metadata?.is_user_visible !== true) return;
+      if (projection.reasoning) {
         const titles = extractVisibleReasoningTitles(msg);
         for (let i = 0; i < titles.length; i++) {
           const titleCommitted = Boolean(i + 1 < titles.length || msgCommitted);
-          upsertTextItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], titleCommitted, msgKey, false, publicReasoning);
+          upsertTextItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], titleCommitted, msgKey, false, true);
         }
       }
-
-      if (!isVisibleAssistantMessage(msg)) return;
       const raw = extractRawPartsText(msg);
       if (raw === null) return;
       if (candidate && raw.length > MAX_TEXT_CHARS) {
@@ -2975,12 +2973,8 @@
         return;
       }
       if (msg.id) turn.messageId = msg.id;
-      const isCommentary =
-        msg.channel === "commentary" ||
-        msg.metadata?.is_thinking_preamble_message === true ||
-        msg.status === "finished_partial_completion" ||
-        (msg.status === "finished_successfully" && msg.end_turn === false);
-      const targetKind = isCommentary ? "commentary" : "answer";
+      const isCommentary = kind === "commentary";
+      const targetKind = kind;
       const targetCommitted = msgCommitted;
 
       // Enforce one canonical item per ChatGPT message key: once a message has
@@ -3312,7 +3306,7 @@
     // fetch only an assistant message strictly AFTER this turn's userMsgId so previous-turn text
     // can never leak into a tool-only or empty turn.
     const hasAnswerItem = [...turn.items.values()].some((item) => item.kind === "answer" && item.text);
-    if (!candidate && !hasAnswerItem && turn.chatId) {
+    if (!turn.publicOutputUnavailable && !candidate && !hasAnswerItem && turn.chatId) {
       const rd = await readChat({ chat_id: turn.chatId, limit: 10 });
       if (rd.state === "ok" && Array.isArray(rd.messages)) {
         const userIdx = rd.messages.findIndex((m) => m.id === userMsgId);
@@ -3359,6 +3353,7 @@
       ...(remoteHead ? { remote_head: remoteHead } : {}),
       ...(turn.settlement ? { native_settlement: turn.settlement } : {}),
       native_completed:turn.completed,
+      ...(turn.publicOutputUnavailable ? {output_unavailable:true,output_error:"native_public_visibility_conflict"} : {}),
       ...(temporaryCompletion(turn) ? {native_temporary_completion:temporaryCompletion(turn)} : {}),
       ...(turn.usage ? { usage: turn.usage } : {}),
       items: normalizedItems,
