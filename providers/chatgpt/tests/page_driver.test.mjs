@@ -1765,12 +1765,12 @@ test("visibility contradiction keeps native completion and makes public output u
   });
   const pending=driver.sendMessage({lane_id:"visibility-lane",prompt:"synthetic",push_events:true});
   await started;
-  const emit=(id,text,metadata,status="finished_successfully")=>callbacks.onDecodedEvent({update:{
+  const emit=(id,text,metadata,status="finished_successfully",end_turn=false)=>callbacks.onDecodedEvent({update:{
     type:"message",conversationId:"visibility-chat",message:{id,author:{role:"assistant"},
-      channel:"final",status,metadata,content:{content_type:"text",parts:[text]}}}});
+      channel:"final",status,end_turn,metadata,content:{content_type:"text",parts:[text]}}}});
   emit("original","Initially public",{is_user_visible:true});
   emit("original","PRIVATE_RECLASSIFIED",{is_visually_hidden_from_conversation:true});
-  emit("terminal","Do not publish after contradiction",{is_user_visible:true});
+  emit("terminal","Do not publish after contradiction",{is_user_visible:true},"finished_successfully",true);
   callbacks.onComplete({reason:"done"});
   const settled=await pending;
   assert.equal(settled.state,"settled");
@@ -1787,6 +1787,119 @@ test("visibility contradiction keeps native completion and makes public output u
     assert.ok(!JSON.stringify(streamUpdates).includes(marker));
     assert.ok(!JSON.stringify(settled).includes(marker));
   }
+});
+
+test("live and recovered native completion preserve the same receipt independently of public output", async () => {
+  for (const final of [
+    {metadata:{is_visually_hidden_from_conversation:true},content:{content_type:"text",parts:["PRIVATE_FINAL"]}},
+    {content:{content_type:"future_private_payload",parts:["UNSUPPORTED_FINAL"]}},
+    {content:{content_type:"reasoning_recap",content:"Public recap without final answer"}},
+    {channel:"commentary",content:{content_type:"text",parts:["Public commentary without final answer"]}},
+    {content:{content_type:"text",parts:[""]}},
+    {content:{content_type:"text",parts:["  \n  "]}},
+  ]) for (const earlierPublic of [false, true]) {
+    let args, ready;
+    const started=new Promise(resolve=>{ready=resolve;});
+    const suppressed=Boolean(final.metadata?.is_visually_hidden_from_conversation ||
+      final.content.content_type==="future_private_payload");
+    const emptyAnswer=final.content.content_type==="text" && !final.metadata && !final.channel;
+    const publicText=emptyAnswer?final.content.parts[0]:"";
+    const me={status:200,body:{id:"owner-user",account_id:"owner-account"}};
+    const live=createMockEnv({apiMap:{"GET /backend-api/me":me},
+      completionBehavior(a){args=a;ready();return {streamRequestId:"original-request"};}});
+    const pending=live.driver.sendMessage({prompt:"Original input",lane_id:"original-lane",
+      owner_receipt_nonce:"original-nonce",push_events:true,wait_ms:0});
+    await started;
+    const message={id:"native-head",author:{role:"assistant"},recipient:"all",channel:"final",
+      status:"finished_successfully",end_turn:true,...final};
+    const earlier={id:"earlier-public",author:{role:"assistant"},recipient:"all",channel:"final",
+      status:"finished_successfully",end_turn:false,
+      content:{content_type:"text",parts:["Earlier public progress"]}};
+    if (earlierPublic) {
+      args.onDecodedEvent({update:{type:"message",conversationId:"original-chat",message:earlier}});
+    }
+    args.onDecodedEvent({update:{type:"message",conversationId:"original-chat",message}});
+    args.onComplete({reason:"done"});
+    const result=await pending;
+    assert.equal(result.state,"settled");
+    assert.equal(Boolean(result.output_unavailable),suppressed);
+    assert.equal(result.items.some(i=>i.text.includes("without final answer")),!suppressed&&!emptyAnswer);
+    const finished=live.streamUpdates.filter(e=>e.kind==="native_finished");
+    assert.equal(finished.length,1);
+    const receipt=finished[0].receipt;
+    assert.equal(receipt.state,"settled");
+    assert.equal(receipt.message_id,emptyAnswer?"native-head":null);
+    assert.equal(receipt.remote_head,"native-head");
+    const retained=await live.driver.observeChat({lane_id:"original-lane",chat_id:"original-chat",local_only:true});
+    assert.equal(retained.state,"settled");
+    assert.equal(Boolean(retained.output_unavailable),suppressed);
+    assert.equal(retained.assistant_text,publicText);
+    assert.equal(live.streamUpdates.some(e=>e.kind==="item_upsert"),earlierPublic||(!suppressed&&(!emptyAnswer||Boolean(publicText))));
+
+    const prepared=live.streamUpdates.find(e=>e.kind==="native_prepared").prepared;
+    const parent=prepared.parent_id,input=args.request.messages[0];
+    const restored=createMockEnv({apiMap:{
+      "GET /backend-api/me":me,
+      "GET /backend-api/conversation/original-chat/stream_status":{status:200,body:{status:"COMPLETE"}},
+      "GET /backend-api/conversation/original-chat":{status:200,body:{current_node:"native-head",gizmo_id:null,
+        mapping:{[parent]:{parent:null,message:null},
+          [input.id]:{parent,message:input},
+          ...(earlierPublic?{"earlier-public":{parent:input.id,message:earlier}}:{}),
+          "native-head":{parent:earlierPublic?"earlier-public":input.id,message}}}},
+    }});
+    const recovered=await restored.driver.observeChat({lane_id:"original-lane",chat_id:"original-chat",
+      pending_native:{lane_id:"original-lane",nonce:"original-nonce",chat_id:"original-chat",
+        prepared,temporary:false,stop_confirmed:false}});
+    assert.equal(recovered.state,"settled",JSON.stringify(recovered));
+    assert.equal(recovered.native_recovered,true);
+    assert.equal(recovered.output_unavailable,true);
+    assert.equal(recovered.assistant_text,"");
+    assert.deepEqual(JSON.parse(JSON.stringify(recovered.native_settlement)),receipt);
+    assert.equal(restored.startCalls.length,0);
+    assert.equal(live.startCalls.length,1);
+  }
+});
+
+test("missing original output never imports a later conversation answer", async () => {
+  let request,reads=0;
+  const env=createMockEnv({
+    apiMap:{
+      "GET /backend-api/me":{status:200,body:{id:"owner-user",account_id:"owner-account"}},
+      "GET /backend-api/conversation/original-chat":{status:200,body:()=>{
+        reads++;
+        const input=request.messages[0];
+        return {current_node:"later-answer",gizmo_id:null,mapping:{
+          [input.id]:{parent:null,message:input},
+          "own-head":{parent:input.id,message:{id:"own-head",author:{role:"assistant"},
+            channel:"analysis",content:{content_type:"text",parts:["PRIVATE"]}}},
+          "later-input":{parent:"own-head",message:{id:"later-input",author:{role:"user"},
+            content:{content_type:"text",parts:["Someone else's next request"]}}},
+          "later-answer":{parent:"later-input",message:{id:"later-answer",author:{role:"assistant"},
+            channel:"final",status:"finished_successfully",end_turn:true,
+            content:{content_type:"text",parts:["UNRELATED_RESULT"]}}},
+        }};
+      }},
+    },
+    completionBehavior(args){
+      request=args.request;
+      queueMicrotask(()=>{
+        args.onDecodedEvent({update:{type:"message",conversationId:"original-chat",
+          message:{id:"own-head",author:{role:"assistant"},channel:"analysis",
+            content:{content_type:"text",parts:["PRIVATE"]}}}});
+        args.onComplete({reason:"done"});
+      });
+      return {streamRequestId:"original-request"};
+    },
+  });
+  const result=await env.driver.sendMessage({prompt:"Original input",lane_id:"original-lane",
+    owner_receipt_nonce:"original-nonce",wait_ms:1000});
+  assert.equal(result.state,"settled");
+  assert.equal(result.native_settlement.remote_head,"own-head");
+  assert.equal(result.native_settlement.message_id,null);
+  assert.equal(result.assistant_text,"");
+  assert.equal(JSON.stringify(result).includes("UNRELATED_RESULT"),false);
+  assert.equal(reads,0,"no latest-answer lookup without an exact public result identity");
+  assert.equal(env.startCalls.length,1);
 });
 
 test("MCP single-turn preserves developer role, one-turn metadata, hidden user preamble, and rejects legacy tool role", async () => {

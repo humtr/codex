@@ -385,6 +385,12 @@ product's final normal-delivery path.
       a contradiction of already published output makes the public result
       unavailable, without invalidating an independently established native
       settlement or allowing the original effect to repeat.
+      Live completion and exact prepared-branch recovery construct the same
+      native receipt. An exactly correlated terminal assistant message may
+      establish native completion even when its public content is hidden or
+      unsupported; retain its native head with no public message identity and
+      unavailable output. Missing live output may use only the exact original
+      settled head recovery, never the latest answer after an earlier input.
   - `cdp.rs` delivers structured `StreamEvent` items through a per-lane
     non-blocking `LaneMailbox` that coalesces rapid mutable snapshots per item
     without stalling sibling lanes and queues committed/terminal events
@@ -415,7 +421,13 @@ product's final normal-delivery path.
     deduplication across distinct message items. Compaction and
     ordinary structured requests retain their existing session routing and
     persistence; the bypass does not add schema enforcement. SSE and JSON share
-    the encoder; the committed Codex prefix uses exactly its emitted text, not
+    one native-disposition and final publication path as well as the encoder.
+    A settled native turn disarms cancellation before any output assembly or
+    projection; failure of either still commits the submitted input as
+    unavailable output before reporting failure. Positive terminal or
+    pre-dispatch refusal disarms cancellation; an unresolved result retains
+    cancellation of that exact lane. An unrecognized driver state cannot
+    establish successful completion. The committed Codex prefix uses exactly its emitted text, not
     a second projection. If a turn supplies only a user-visible summary with
     no answer, the same text is returned as the final
     answer. The stream emits 12-second SSE keepalives with a configurable

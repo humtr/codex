@@ -1231,6 +1231,31 @@
     return kind === "user" || kind === "answer" || kind === "commentary";
   }
 
+  // Native cessation and public visibility are different facts. The same
+  // terminal receipt is used by live completion and exact branch recovery;
+  // neither invents public output to establish a successful native effect.
+  function completedNativeMessage(msg) {
+    return msg?.author?.role === "assistant" && msg.status === "finished_successfully" &&
+      msg.end_turn === true && Boolean(modelToken(msg.id));
+  }
+
+  function publicAnswerIdentity(msg) {
+    // The identity does not depend on recoverable text. An empty answer,
+    // a public summary, and a private final have distinct projections but
+    // each native terminal head remains the same across completion/recovery.
+    return publicMessageKind(msg)?.kind === "answer" && modelToken(msg.id) ? msg.id : null;
+  }
+
+  function nativeSettlement(laneId, chatId, head, selection, state, messageId = null) {
+    if (typeof laneId !== "string" || !laneId || !modelToken(chatId) || !modelToken(head) ||
+        !["settled", "error", "stopped"].includes(state)) return null;
+    return {state, generating:false, selection_settled:state === "settled",
+      ...(state === "settled" ? {} : {terminal_turn:true}),
+      ...(state === "error" ? {error:"remote_stream_failed"} : {}),
+      lane_id:laneId, chat_id:chatId, remote_head:head,
+      message_id:state === "settled" ? messageId : null, selection};
+  }
+
   function extractVisibleReasoningTitles(msg) {
     const meta = msg && msg.metadata;
     if (!meta || typeof meta !== "object") return [];
@@ -1338,10 +1363,11 @@
     }
     if (i!==prepared.inputs.length) return null;
     const final=chain.at(-1);
-    const successful=final?.author?.role==="assistant" && final.status==="finished_successfully" &&
-      final.end_turn===true && publicMessageKind(final)?.kind === "answer" && Boolean(modelToken(final.id));
-    return {successful:Boolean(successful),message_id:successful?final.id:null,
-      assistant_text:successful?(extractTextFromMessage(final)?.text||""):""};
+    const successful=completedNativeMessage(final);
+    const messageId=successful ? publicAnswerIdentity(final) : null;
+    const answer=messageId ? extractTextFromMessage(final) : null;
+    return {successful, message_id:messageId,
+      assistant_text:answer?.text || "", output_unavailable:successful && !answer};
   }
 
   function extractMissedRemoteTurns(conv, afterNodeId) {
@@ -1877,17 +1903,16 @@
         observed.project_id!==prepared.selection.project_id || !observed.native_branch ||
         !modelToken(observed.current_node)) return reject();
     const branch=observed.native_branch;
-    let state,error;
+    let state;
     if (observed.remote_stream_status==="COMPLETE" && branch.successful) state="settled";
-    else if (observed.remote_stream_status==="FAILURE") {state="error";error="remote_stream_failed";}
+    else if (observed.remote_stream_status==="FAILURE") state="error";
     else if (observed.remote_stream_status==="COMPLETE" && pending.stop_confirmed===true) state="stopped";
     else return reject();
-    const receipt={state,generating:false,selection_settled:state==="settled",
-      ...(state==="settled"?{}:{terminal_turn:true}),...(error?{error}:{}),
-      lane_id:lane,chat_id:target,remote_head:observed.current_node,
-      message_id:state==="settled"?branch.message_id:null,selection:prepared.selection};
+    const receipt=nativeSettlement(lane,target,observed.current_node,prepared.selection,state,branch.message_id);
+    if (!receipt) return reject();
     return {...receipt,native_settlement:receipt,native_receipt_nonce:pending.nonce,native_recovered:true,
-      ...(state==="settled"?{assistant_text:branch.assistant_text}:{})};
+      ...(state==="settled"?{assistant_text:branch.assistant_text,
+        ...(branch.output_unavailable?{output_unavailable:true,output_error:"native_public_output_unavailable"}:{})}:{})};
   }
 
   async function observeHistoricalNative(durable,matchedTurn,lane,chat,localOnly) {
@@ -2674,9 +2699,8 @@
         turn.generating = false;
         if (turn.completed && turn.dispatched && !turn.error && !turn.stopped && !isTemporary &&
             modelToken(turn.chatId) && modelToken(turn.lastNodeId)) {
-          turn.settlement={state:"settled",generating:false,selection_settled:true,
-            lane_id:laneId,chat_id:turn.chatId,remote_head:turn.lastNodeId,
-            message_id:turn.messageId||null,selection};
+          turn.settlement=nativeSettlement(laneId,turn.chatId,turn.lastNodeId,selection,
+            "settled",turn.messageId||null);
         }
         if (!turn.dispatched && (turn.error || turn.stopped)) {
           turn.retainedRejection=turn.error ? {
@@ -2876,12 +2900,16 @@
       const msgKey = String(msg.id || turn.messageId || `anon_${turn.items.size}`);
       const msgCommitted = isMessageCommitted(msg);
       const projection = publicMessageKind(msg);
+      if (completedNativeMessage(msg) && !turn.publicOutputUnavailable && !turn.error) {
+        turn.messageId = publicAnswerIdentity(msg);
+      }
       if (!projection || projection.kind === "user") {
         // A later hidden or internal snapshot must not be promoted by the
         // generic draft/settlement path. Published visibility contradictions
         // fail closed rather than commit or repeat the underlying effect.
         if (msg.id) {
           nonPublicMessageKeys.add(msgKey);
+          if (completedNativeMessage(msg)) turn.publicOutputUnavailable = true;
           for (const item of turn.items.values()) {
             if (item.msgKey !== msgKey) continue;
             if (item.committed || item.streamable) {
@@ -2972,7 +3000,7 @@
         turn.error = { code: "native_content_bound", detail: "candidate answer exceeds supported item length" };
         return;
       }
-      if (msg.id) turn.messageId = msg.id;
+      if (msg.id && kind === "answer") turn.messageId = msg.id;
       const isCommentary = kind === "commentary";
       const targetKind = kind;
       const targetCommitted = msgCommitted;
@@ -3302,25 +3330,16 @@
       };
     }
 
-    // If settled with a server conversation_id, zero native tool calls, and empty stream answers,
-    // fetch only an assistant message strictly AFTER this turn's userMsgId so previous-turn text
-    // can never leak into a tool-only or empty turn.
+    // Missing live output can only be recovered from the exact settled head.
+    // Looking for the latest assistant after our input can cross a later user
+    // turn and create a second output authority. Reuse historical recovery.
     const hasAnswerItem = [...turn.items.values()].some((item) => item.kind === "answer" && item.text);
-    if (!turn.publicOutputUnavailable && !candidate && !hasAnswerItem && turn.chatId) {
-      const rd = await readChat({ chat_id: turn.chatId, limit: 10 });
-      if (rd.state === "ok" && Array.isArray(rd.messages)) {
-        const userIdx = rd.messages.findIndex((m) => m.id === userMsgId);
-        if (userIdx >= 0) {
-          const lastA = [...rd.messages.slice(userIdx + 1)]
-            .reverse()
-            .find((m) => m.role === "assistant");
-          if (lastA && lastA.text) {
-            const fid = `answer:${lastA.id || "fallback"}`;
-            turn.items.set(fid, { id: fid, kind: "answer", text: truncate(lastA.text), committed: true });
-            turn.messageId = lastA.id;
-            syncDerivedAssistantText();
-          }
-        }
+    if (!turn.publicOutputUnavailable && !candidate && !hasAnswerItem && turn.settlement?.message_id) {
+      const rd = await observeHistoricalNative(turn.settlement,null,laneId,turn.chatId,false);
+      if (rd.output_unavailable === false && rd.assistant_text) {
+        const fid = `answer:${turn.settlement.message_id}`;
+        turn.items.set(fid, {id:fid,kind:"answer",text:rd.assistant_text,committed:true});
+        syncDerivedAssistantText();
       }
     }
 

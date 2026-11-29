@@ -90,6 +90,17 @@ struct LaneQueue {
     closed: bool,
 }
 
+impl LaneQueue {
+    fn overflow(&mut self) {
+        self.overflowed = true;
+        self.closed = true;
+        self.mutable.clear();
+        self.mutable_order.clear();
+        self.mutable_bytes = 0;
+        self.committed.push_back(StreamEvent::Overflow);
+    }
+}
+
 struct LaneShared {
     queue: Mutex<LaneQueue>,
     notify: Notify,
@@ -135,8 +146,7 @@ impl LaneSender {
                 q.activity = true;
             }
             StreamEvent::Overflow => {
-                q.overflowed = true;
-                q.closed = true;
+                q.overflow();
             }
             StreamEvent::ItemUpsert {
                 ref item_id,
@@ -158,12 +168,7 @@ impl LaneSender {
                 if (!q.mutable.contains_key(item_id) && q.mutable.len() >= MAX_LANE_MUTABLE_IDS)
                     || next_bytes > MAX_LANE_MUTABLE_BYTES
                 {
-                    q.overflowed = true;
-                    q.closed = true;
-                    q.committed.push_back(StreamEvent::Overflow);
-                    q.mutable.clear();
-                    q.mutable_order.clear();
-                    q.mutable_bytes = 0;
+                    q.overflow();
                     drop(q);
                     self.shared.notify.notify_one();
                     return false;
@@ -214,9 +219,7 @@ impl LaneSender {
                 if q.committed.len() >= MAX_LANE_COMMITTED_EVENTS
                     || q.committed_bytes.saturating_add(event_bytes) > MAX_LANE_COMMITTED_BYTES
                 {
-                    q.overflowed = true;
-                    q.closed = true;
-                    q.committed.push_back(StreamEvent::Overflow);
+                    q.overflow();
                     drop(q);
                     self.shared.notify.notify_one();
                     return false;
@@ -230,9 +233,7 @@ impl LaneSender {
                 if q.committed.len() >= MAX_LANE_COMMITTED_EVENTS
                     || q.committed_bytes.saturating_add(event_bytes) > MAX_LANE_COMMITTED_BYTES
                 {
-                    q.overflowed = true;
-                    q.closed = true;
-                    q.committed.push_back(StreamEvent::Overflow);
+                    q.overflow();
                     drop(q);
                     self.shared.notify.notify_one();
                     return false;

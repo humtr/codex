@@ -622,6 +622,7 @@ mod tests {
         stream_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
         fixture_store: Mutex<Option<Arc<crate::session::ResponseThreadMap>>>,
         fixture_calls: std::sync::atomic::AtomicUsize,
+        fixture_stops: std::sync::atomic::AtomicUsize,
         fixture_project_posts: std::sync::atomic::AtomicUsize,
         fixture_project_reads: std::sync::atomic::AtomicUsize,
     }
@@ -635,6 +636,7 @@ mod tests {
                 stream_gate: Mutex::new(None),
                 fixture_store: Mutex::new(None),
                 fixture_calls: Default::default(),
+                fixture_stops: Default::default(),
                 fixture_project_posts: Default::default(),
                 fixture_project_reads: Default::default(),
             })
@@ -923,6 +925,8 @@ mod tests {
             })
         }
         fn stop_generation(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
+            self.fixture_stops
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
                 Ok(json!({
                     "state":"stopped",
@@ -2924,6 +2928,7 @@ wire_api = "responses"
             stream_gate: Mutex::new(None),
             fixture_store: Mutex::new(None),
             fixture_calls: Default::default(),
+            fixture_stops: Default::default(),
             fixture_project_posts: Default::default(),
             fixture_project_reads: Default::default(),
         });
@@ -4028,6 +4033,140 @@ wire_api = "responses"
             drop(threads);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn both_response_modes_use_native_disposition_for_cancellation() {
+        for (reply, error, stops) in [
+            (
+                json!({"state":"settled","output_unavailable":true}),
+                "original_output_unavailable",
+                0,
+            ),
+            (
+                json!({"state":"error","error":"fixture_rejection","pre_dispatch":true}),
+                "chatgpt_driver_failed",
+                0,
+            ),
+            (
+                json!({"state":"error","error":"fixture_failure","terminal_turn":true}),
+                "chatgpt_driver_failed",
+                0,
+            ),
+            (
+                json!({"state":"error","error":"fixture_uncertain","pre_dispatch":false}),
+                "chatgpt_driver_failed",
+                1,
+            ),
+            (
+                json!({"state":"in_progress"}),
+                "chatgpt_response_in_progress",
+                1,
+            ),
+            (
+                json!({"state":"future_state","assistant_text":"Not proof of completion"}),
+                "native_reconciliation_required",
+                1,
+            ),
+        ] {
+            for stream in [false, true] {
+                let driver = MockDriver::new(reply.clone());
+                let result = crate::responses::handle_responses(
+                    driver.clone(),
+                    &Default::default(),
+                    &Default::default(),
+                    Arc::new(crate::responses::ResponseThreadMap::default()),
+                    Some("native-outcome".into()),
+                    json!({"stream":stream,"input":"One original operation"}),
+                )
+                .await;
+                if stream {
+                    let bytes = to_bytes(result.unwrap().into_body(), 65536).await.unwrap();
+                    let text = std::str::from_utf8(&bytes).unwrap();
+                    assert!(text.contains(error), "{text}");
+                    assert!(!text.contains("response.completed"), "{text}");
+                } else {
+                    assert_eq!(result.unwrap_err().code, error);
+                }
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                assert_eq!(
+                    driver
+                        .fixture_stops
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    stops,
+                    "stream={stream}, reply={reply}"
+                );
+                assert_eq!(
+                    driver
+                        .fixture_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    1
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn settled_native_prefix_survives_stream_assembly_failure_and_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "native-assembly-{}",
+            config::random_hex(8).unwrap()
+        ));
+        config::ensure_private_dir(&dir).unwrap();
+        let threads = Arc::new(crate::responses::ResponseThreadMap::open(&dir).unwrap());
+        let driver = MockDriver::new(json!({"state":"settled","chat_id":"original-chat",
+            "account_id":"original-owner","remote_head":"original-head","assistant_text":"Native completed",
+            "test_snapshots":[{"event":{"kind":"overflow"},"delay_ms":0}]}));
+        let body = json!({"stream":true,"input":[{"role":"user","content":"Perform this once"}]});
+        let response = crate::responses::handle_responses(
+            driver.clone(),
+            &Default::default(),
+            &Default::default(),
+            threads.clone(),
+            Some("original".into()),
+            body.clone(),
+        )
+        .await
+        .unwrap();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("cdp_lane_overflow"), "{text}");
+        assert!(!text.contains("response.completed"));
+        tokio::task::yield_now().await;
+        assert_eq!(
+            driver
+                .fixture_stops
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        drop(threads);
+        let restored = Arc::new(crate::responses::ResponseThreadMap::open(&dir).unwrap());
+        let entry = restored.get("session:original").unwrap();
+        let native = entry.native.unwrap();
+        assert!(native.output_unavailable);
+        assert_eq!(native.remote_head.as_deref(), Some("original-head"));
+        assert_eq!(entry.input_len, native.request_input_len);
+        assert_eq!(entry.prefix_sha256, native.request_input_sha256);
+        let replay = crate::responses::handle_responses(
+            driver.clone(),
+            &Default::default(),
+            &Default::default(),
+            restored.clone(),
+            Some("original".into()),
+            body,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(replay.code, "response_input_already_sent");
+        assert_eq!(
+            driver
+                .fixture_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        drop(restored);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

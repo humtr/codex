@@ -21,6 +21,53 @@ pub const SSE_IDLE_MAX_SECS: u64 = 2 * 60 * 60;
 pub const SSE_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
 
+/// The native result controls cancellation independently of public output.
+/// A projection failure cannot turn a completed effect into a running turn,
+/// and an unknown result cannot be promoted to completion by an output field.
+pub enum DriverCompletion {
+    Settled,
+    Finished(ProviderError),
+    Unresolved(ProviderError),
+}
+
+impl DriverCompletion {
+    pub fn from_result(value: &Value) -> Self {
+        match value["state"].as_str() {
+            Some("settled") => Self::Settled,
+            Some("stopped") => Self::Finished(ProviderError::unavailable(
+                "chatgpt_generation_stopped",
+                "ChatGPT generation was stopped before completion",
+            )),
+            Some("error") => {
+                let error = classify_driver_error(
+                    value["error"].as_str().unwrap_or("driver_error"),
+                    value["detail"]
+                        .as_str()
+                        .unwrap_or("ChatGPT page driver failed"),
+                    value["retry_after"].as_str().map(ToOwned::to_owned),
+                );
+                if value["pre_dispatch"] == true
+                    || value["native_pre_dispatch_durable"] == true
+                    || value["native_disposition_durable"] == true
+                    || value["terminal_turn"] == true
+                {
+                    Self::Finished(error)
+                } else {
+                    Self::Unresolved(error)
+                }
+            }
+            Some("in_progress") => Self::Unresolved(ProviderError::unavailable(
+                "chatgpt_response_in_progress",
+                "ChatGPT response did not finish within the wait budget",
+            )),
+            _ => Self::Unresolved(ProviderError::unavailable(
+                "native_reconciliation_required",
+                "page driver returned no recognized native disposition",
+            )),
+        }
+    }
+}
+
 pub struct CancelTurnGuard {
     driver: Arc<dyn DriverBackend>,
     lane_id: Option<String>,
@@ -293,42 +340,21 @@ impl TurnAssembly {
         }
     }
 
+    #[cfg(test)]
     pub fn reconcile_settled(&mut self, driver_res: &Value) -> Result<()> {
+        match DriverCompletion::from_result(driver_res) {
+            DriverCompletion::Settled => self.reconcile_output(driver_res),
+            DriverCompletion::Finished(error) | DriverCompletion::Unresolved(error) => Err(error),
+        }
+    }
+
+    pub fn reconcile_output(&mut self, driver_res: &Value) -> Result<()> {
         if self.lane_overflowed {
             return Err(ProviderError::unavailable(
                 "cdp_lane_overflow",
                 "lane event queue exceeded its bounded capacity",
             ));
         }
-        let state = driver_res.get("state").and_then(Value::as_str);
-        if state == Some("error") {
-            let code = driver_res
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("driver_error");
-            let detail = driver_res
-                .get("detail")
-                .and_then(Value::as_str)
-                .unwrap_or("ChatGPT page driver failed");
-            let retry_after = driver_res
-                .get("retry_after")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            return Err(classify_driver_error(code, detail, retry_after));
-        }
-        if state == Some("in_progress") {
-            return Err(ProviderError::unavailable(
-                "chatgpt_response_in_progress",
-                "ChatGPT response did not finish within the wait budget",
-            ));
-        }
-        if state == Some("stopped") {
-            return Err(ProviderError::unavailable(
-                "chatgpt_generation_stopped",
-                "ChatGPT generation was stopped before completion",
-            ));
-        }
-
         self.items
             .retain(|item| item.state != ContentState::Mutable);
         let committed_ids: HashSet<String> = self

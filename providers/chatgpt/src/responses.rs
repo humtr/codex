@@ -21,8 +21,9 @@ use crate::session::{
 #[cfg(test)]
 use crate::stream::SSE_IDLE;
 use crate::stream::{
-    estimate_tokens, format_sse_frame, send_chunk, send_frames, CancelTurnGuard, MpscSseStream,
-    ResponsesEncoder, TurnAssembly, RESPONSES_WAIT_MS, SSE_KEEPALIVE_INTERVAL, SSE_LIMIT,
+    estimate_tokens, format_sse_frame, send_chunk, send_frames, CancelTurnGuard, DriverCompletion,
+    MpscSseStream, ResponsesEncoder, TurnAssembly, RESPONSES_WAIT_MS, SSE_KEEPALIVE_INTERVAL,
+    SSE_LIMIT,
 };
 use crate::turn::{
     build_utility_wire_messages, derive_auto_project_name, is_background_utility_request,
@@ -687,35 +688,62 @@ fn candidate_digest(messages: &[Value]) -> [u8; 32] {
     sha256_bytes(&serde_json::to_vec(&semantic).expect("JSON candidate"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn commit_projection(
-    threads: &ResponseThreadMap,
-    original: Option<&OriginalRequest>,
-    plan: Option<&TurnPlan>,
-    session: Option<&str>,
-    lane: &str,
-    settled: &Value,
-    response: Option<&Value>,
+// One terminal path for both HTTP delivery modes. This holds existing
+// request context only; durable effects and response bindings stay in the
+// response-state owner. Publication cannot precede that owner's commit.
+struct ResponseCompletion {
+    threads: Arc<ResponseThreadMap>,
+    original: Option<OriginalRequest>,
+    plan: Option<TurnPlan>,
+    session: Option<String>,
+    lane: String,
     project: Option<String>,
-) -> Result<()> {
-    let entry = plan
-        .map(|p| {
-            p.response_entry(
-                session,
-                lane,
-                settled,
-                response.map(|r| &r["output"]),
-                project,
-            )
-        })
-        .transpose()?
-        .flatten();
-    if let Some(request) = original {
-        threads.settle_original(request, response, entry)
-    } else if let Some(entry) = entry {
-        threads.record([entry])
-    } else {
-        Ok(())
+}
+
+impl ResponseCompletion {
+    fn finish(
+        &self,
+        cancel: &mut CancelTurnGuard,
+        assembly: &mut TurnAssembly,
+        encoder: &mut ResponsesEncoder,
+        settled: &Value,
+        projection_error: Option<ProviderError>,
+    ) -> Result<(Vec<Value>, Value)> {
+        match DriverCompletion::from_result(settled) {
+            DriverCompletion::Settled => cancel.disarm(),
+            DriverCompletion::Finished(error) => {
+                cancel.disarm();
+                return Err(error);
+            }
+            DriverCompletion::Unresolved(error) => return Err(error),
+        }
+        let finished = assembly
+            .reconcile_output(settled)
+            .and_then(|()| match projection_error {
+                Some(error) => Err(error),
+                None => encoder.finish(assembly, settled),
+            });
+        let response = finished.as_ref().ok().map(|(_, response)| response);
+        let entry = self
+            .plan
+            .as_ref()
+            .map(|plan| {
+                plan.response_entry(
+                    self.session.as_deref(),
+                    &self.lane,
+                    settled,
+                    response.map(|r| &r["output"]),
+                    self.project.clone(),
+                )
+            })
+            .transpose()?
+            .flatten();
+        if let Some(request) = &self.original {
+            self.threads.settle_original(request, response, entry)?;
+        } else if let Some(entry) = entry {
+            self.threads.record([entry])?;
+        }
+        finished
     }
 }
 
@@ -736,25 +764,26 @@ async fn dispatch_responses_turn(
     sse_idle: Duration,
 ) -> Result<Response> {
     let activation = threads.activation_permit()?;
+    let completion = ResponseCompletion {
+        threads,
+        original,
+        plan,
+        session: session_key,
+        lane: lane_id.clone(),
+        project: effective_project_id,
+    };
     if !stream {
         let _activation = activation;
         let _lease = lease;
         let mut cancel_guard = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
         let driver_res = driver.send_message(send_payload).await?;
-        assembly.reconcile_settled(&driver_res)?;
-        cancel_guard.disarm();
-        let finished = encoder.finish(&mut assembly, &driver_res);
-        commit_projection(
-            &threads,
-            original.as_ref(),
-            plan.as_ref(),
-            session_key.as_deref(),
-            &lane_id,
+        let (_, final_resp) = completion.finish(
+            &mut cancel_guard,
+            &mut assembly,
+            &mut encoder,
             &driver_res,
-            finished.as_ref().ok().map(|(_, response)| response),
-            effective_project_id,
+            None,
         )?;
-        let (_, final_resp) = finished?;
         return Ok((StatusCode::OK, Json(final_resp)).into_response());
     }
 
@@ -830,32 +859,15 @@ async fn dispatch_responses_turn(
             while let Ok(event) = event_rx.try_recv() {
                 assembly.apply_event(event);
             }
-            match assembly.reconcile_settled(&settled) {
-                Ok(()) => {
-                    cancel.disarm();
-                }
-                Err(err) => {
-                    if err.code != "chatgpt_response_in_progress" {
-                        cancel.disarm();
-                    }
-                    return Err(err);
-                }
-            }
-            let finished = match projection_error {
-                Some(err) => Err(err),
-                None => encoder.finish(&mut assembly, &settled),
-            };
-            commit_projection(
-                &threads,
-                original.as_ref(),
-                plan.as_ref(),
-                session_key.as_deref(),
-                &lane_id,
-                &settled,
-                finished.as_ref().ok().map(|(_, response)| response),
-                effective_project_id,
-            )?;
-            finished.map(|(frames, _)| frames)
+            completion
+                .finish(
+                    &mut cancel,
+                    &mut assembly,
+                    &mut encoder,
+                    &settled,
+                    projection_error,
+                )
+                .map(|(frames, _)| frames)
         })();
         let frames = match result {
             Ok(frames) => frames,
