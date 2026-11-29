@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -81,17 +81,53 @@ fn default_shell_path() -> Result<PathBuf, &'static str> {
     Err("termux_shell_binary_unavailable")
 }
 
-struct ProcessGroupGuard(Option<i32>);
+struct ProcessGroupGuard(Option<Child>);
+
+impl ProcessGroupGuard {
+    /// Observe without reaping: the owned leader must continue reserving
+    /// its PID/PGID until every possible group signal has been issued.
+    fn exited(&self) -> io::Result<bool> {
+        let child = self
+            .0
+            .as_ref()
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ECHILD))?;
+        loop {
+            let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id(),
+                    &mut status,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            } == 0
+            {
+                return Ok(unsafe { status.si_pid() } != 0);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    /// One cleanup for normal exit, timeout, observation failure and drop.
+    /// An ECHILD refuses signaling a numeric group whose ownership was lost.
+    fn finish(&mut self) -> io::Result<ExitStatus> {
+        self.exited()?;
+        let mut child = self.0.take().expect("verified owned child");
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        // Also cover a leader that moved out of its original group. Its
+        // PID is still reserved; no numeric signal is issued after wait.
+        let _ = child.kill();
+        child.wait()
+    }
+}
 
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            if pid > 0 {
-                // Terminate ONLY the child's private process group.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
+        if self.0.is_some() {
+            let _ = self.finish();
         }
     }
 }
@@ -199,7 +235,7 @@ fn run_shell_command(script: &str, cwd: &Path, timeout_ms: u64, shell: &Path) ->
         .stderr(Stdio::piped())
         .process_group(0);
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => {
             return json!({
@@ -211,15 +247,15 @@ fn run_shell_command(script: &str, cwd: &Path, timeout_ms: u64, shell: &Path) ->
     };
 
     let pid = child.id() as i32;
-    let group = ProcessGroupGuard((pid > 0).then_some(pid));
+    let mut group = ProcessGroupGuard(Some(child));
+    let child = group.0.as_mut().expect("owned child");
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     if StreamCapture::set_nonblocking(&stdout)
         .and_then(|()| StreamCapture::set_nonblocking(&stderr))
         .is_err()
     {
-        drop(group);
-        let _ = child.wait();
+        let _ = group.finish();
         return json!({"state":"delivery_unknown","executed":true,"error":"termux_shell_capture_failed"});
     }
     let stop = Arc::new(OnceLock::new());
@@ -228,37 +264,32 @@ fn run_shell_command(script: &str, cwd: &Path, timeout_ms: u64, shell: &Path) ->
 
     let started = Instant::now();
     let deadline = started + Duration::from_millis(timeout_ms);
-    let (exit_code, signal, timed_out) = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break (status.code(), status.signal(), false),
-            Ok(None) => {
+    let observed = loop {
+        match group.exited() {
+            Ok(true) => break Ok(false),
+            Ok(false) => {
                 if Instant::now() >= deadline {
-                    if pid > 0 {
-                        unsafe {
-                            libc::kill(-pid, libc::SIGKILL);
-                        }
-                    }
-                    let _ = child.wait();
-                    break (None, Some(libc::SIGKILL), true);
+                    break Ok(true);
                 }
                 thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => {
-                drop(group);
-                let _ = child.wait();
-                return json!({
-                    "state": "delivery_unknown",
-                    "executed": true,
-                    "error": "termux_shell_wait_failed"
-                });
-            }
+            Err(error) => break Err(error),
         }
     };
 
-    // Terminate ordinary surviving process-group descendants on command exit,
-    // then signal both readers concurrently before joining so detached writers
-    // share one grace window.
-    drop(group);
+    // Stop remaining group members before reaping their leader, then let
+    // both readers share one bounded drain window. Errors use the same owner.
+    let status = group.finish();
+    let (timed_out, status) = match (observed, status) {
+        (Ok(timed_out), Ok(status)) => (timed_out, status),
+        _ => {
+            return json!({
+                "state": "delivery_unknown",
+                "executed": true,
+                "error": "termux_shell_wait_failed"
+            });
+        }
+    };
     stdout.request_stop();
     let (out, out_truncated) = stdout.collect();
     let (err, err_truncated) = stderr.collect();
@@ -267,8 +298,8 @@ fn run_shell_command(script: &str, cwd: &Path, timeout_ms: u64, shell: &Path) ->
         "state": if timed_out { "timed_out" } else { "exited" },
         "executed": true,
         "pid": pid,
-        "exit_code": exit_code,
-        "signal": signal,
+        "exit_code": status.code(),
+        "signal": status.signal(),
         "timed_out": timed_out,
         "duration_ms": started.elapsed().as_millis() as u64,
         "stdout": String::from_utf8_lossy(&out),
@@ -530,6 +561,7 @@ mod tests {
     use super::*;
     use mcp_kit::{handle_message, serve_io};
     use std::fs::{self, DirBuilder};
+    use std::os::fd::FromRawFd;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -549,12 +581,132 @@ mod tests {
         default_shell_path().unwrap()
     }
 
+    fn capture_pipe() -> (fs::File, fs::File) {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) }
+    }
+
+    fn process_group(script: &str) -> ProcessGroupGuard {
+        ProcessGroupGuard(Some(
+            Command::new(sh())
+                .args(["-c", script])
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ))
+    }
+
+    fn wait_observed(group: &ProcessGroupGuard) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !group.exited().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn group_owner_retains_leader_until_cleanup_and_refuses_lost_ownership() {
+        let mut group = process_group("exit 7");
+        wait_observed(&group);
+        assert!(
+            group.exited().unwrap(),
+            "observation must not reap the leader"
+        );
+        assert_eq!(group.finish().unwrap().code(), Some(7));
+        assert!(
+            group.0.is_none(),
+            "reaping consumes all signaling authority"
+        );
+        assert_eq!(
+            group.finish().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+
+        let mut lost = process_group("exit 9");
+        wait_observed(&lost);
+        // Simulate a competing parent reaper: even the cleanup/error path
+        // must refuse signaling after the kernel says this child is gone.
+        assert_eq!(lost.0.as_mut().unwrap().wait().unwrap().code(), Some(9));
+        assert_eq!(
+            lost.exited().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert_eq!(
+            lost.finish().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        drop(lost);
+    }
+
+    #[test]
+    fn dropping_group_owner_after_parent_error_terminates_and_reaps_only_its_child() {
+        let mut sibling = process_group("sleep 30");
+        let failed = |group: ProcessGroupGuard| -> io::Result<()> {
+            let _owned = group;
+            Err(io::Error::other("fixture parent observation failed"))
+        };
+        let child = process_group("sleep 30");
+        let pid = child.0.as_ref().unwrap().id() as i32;
+        assert!(failed(child).is_err());
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert!(
+            !sibling.exited().unwrap(),
+            "another process group stays alive"
+        );
+        assert_eq!(sibling.finish().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn normal_exit_cleans_descendants_without_losing_original_exit_status() {
+        let root = fixture();
+        let child_pid = root.join("child.pid");
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; printf completed; exit 7",
+            child_pid.display()
+        );
+        let started = Instant::now();
+        let result = run_shell_command(&script, &root, 1000, &sh());
+        assert_eq!(result["state"], "exited");
+        assert_eq!(result["exit_code"], 7);
+        assert_eq!(result["signal"], Value::Null);
+        assert_eq!(result["stdout"], "completed");
+        assert!(!result["stdout_truncated"].as_bool().unwrap());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let pid: u32 = fs::read_to_string(&child_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
+        assert!(
+            stat.is_err()
+                || stat
+                    .unwrap()
+                    .rsplit_once(')')
+                    .unwrap()
+                    .1
+                    .trim_start()
+                    .starts_with('Z')
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn expired_capture_distinguishes_eof_from_a_detached_writer() {
-        use std::os::unix::net::UnixStream;
-
         for closed in [true, false] {
-            let (reader, writer) = UnixStream::pair().unwrap();
+            let (reader, writer) = capture_pipe();
             let mut writer = Some(writer);
             if closed {
                 drop(writer.take());
@@ -569,9 +721,8 @@ mod tests {
     #[test]
     fn capture_closes_reader_when_a_writer_outlives_the_command() {
         use std::io::Write;
-        use std::os::unix::net::UnixStream;
 
-        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let (reader, mut writer) = capture_pipe();
         StreamCapture::set_nonblocking(&reader).unwrap();
         let mut capture = StreamCapture::spawn(reader, Arc::new(OnceLock::new()));
         writer.write_all(b"captured before exit").unwrap();
