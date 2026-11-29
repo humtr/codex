@@ -303,7 +303,10 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
   enforces `max_wakeups` (default `20`), `max_wall_secs`,
   `max_concurrent_workers`, a per-account ChatGPT concurrency cap (default `2`
   active ChatGPT workers, configurable via `ORCH_MAX_CONCURRENT_CHATGPT`),
-  minimum wake-up cooldown, and `event_id` idempotency. On budget exhaustion,
+  minimum wake-up cooldown, and `event_id` idempotency. An unreadable Work
+  inventory cannot establish available ChatGPT participant capacity:
+  reject new launches before reservation or owner dispatch, rather than
+  treating an inventory error as an empty account. On budget exhaustion,
   `R` transitions the `Work` to `waiting_user` and notifies `F/Fn` instead of
   looping indefinitely.
   - **Local vs. remote polling separation:** Routine relay ticks use Shell

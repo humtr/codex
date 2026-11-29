@@ -352,10 +352,11 @@ impl OrchMcpHandler {
                 );
             }
             let cap = self.owners.max_concurrent_chatgpt();
-            let active_chatgpt: usize = self
-                .ledger
-                .list_works()
-                .unwrap_or_default()
+            let works = match self.ledger.list_works() {
+                Ok(works) => works,
+                Err(error) => return (fail("ledger_read_failed", error.to_string()), false),
+            };
+            let active_chatgpt: usize = works
                 .iter()
                 .filter(|w| !w.is_terminal() && w.account_id == work.account_id)
                 .map(|w| {

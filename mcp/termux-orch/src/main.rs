@@ -194,14 +194,7 @@ fn main() {
         }
         Some("status") => {
             let root = default_state_root();
-            let ledger = match Ledger::open(root.clone()) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("termux-orch status: failed to open ledger: {e}");
-                    std::process::exit(1);
-                }
-            };
-            let works = match ledger.list_works() {
+            let works = match Ledger::inspect_works(root.clone()) {
                 Ok(works) => works,
                 Err(err) => {
                     eprintln!("termux-orch status: {err}");
@@ -209,13 +202,18 @@ fn main() {
                 }
             };
             let active = works.iter().filter(|w| !w.is_terminal()).count();
+            let mut schemas = std::collections::BTreeMap::new();
+            for work in &works {
+                *schemas.entry(work.schema.as_str()).or_insert(0usize) += 1;
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "state_root": root.display().to_string(),
                     "total_works": works.len(),
-                    "active_works": active
+                    "active_works": active,
+                    "work_schemas": schemas
                 }))
                 .unwrap()
             );
@@ -1625,6 +1623,38 @@ mod tests {
         );
         assert!(cap_err, "{cap_res}");
         assert_eq!(cap_res["error"], "chatgpt_concurrency_limit", "{cap_res}");
+
+        // A malformed unrelated Work must not erase this account's two
+        // active participants. The same launch admission owner must fail
+        // before any new participant or remote owner call is created.
+        let corrupt = ledger.jobs_dir().join("work-invalid-inventory");
+        ledger::ensure_private_dir(&corrupt).unwrap();
+        fs::create_dir(corrupt.join("work.json")).unwrap();
+        assert!(ledger.list_works().is_err());
+        let before = ledger.load_work("work_rl_test_0001").unwrap();
+        let remote_before = owners.remote_chatgpt_calls();
+        let (bad_inventory, bad_inventory_err) = handler.call_tool(
+            "orch_dispatch",
+            &json!({
+                "action": "register_worker",
+                "work_id": "work_rl_test_0001",
+                "backend": "chatgpt",
+                "slug": "w3",
+                "task_summary": "w3",
+                "prompt": "run third worker",
+                "call_id": "cap-check-invalid-inventory"
+            }),
+        );
+        assert!(bad_inventory_err, "{bad_inventory}");
+        assert_eq!(
+            bad_inventory["error"], "ledger_read_failed",
+            "{bad_inventory}"
+        );
+        let after = ledger.load_work("work_rl_test_0001").unwrap();
+        assert_eq!(after.participants.len(), before.participants.len());
+        assert_eq!(after.last_seq, before.last_seq);
+        assert_eq!(owners.remote_chatgpt_calls(), remote_before);
+        fs::remove_dir_all(corrupt).unwrap();
 
         // 2. Five consecutive ticks must NOT hammer GET /control/chats/chat-lead-1 (at most 1 read).
         let relay = relay::RelayEngine::new(ledger.clone(), owners.clone());

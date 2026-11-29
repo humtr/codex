@@ -110,5 +110,16 @@ in `stopped` with no running service PID.
   does not establish compatibility. Orch relay startup validates the
   retained ledger before publishing readiness or accepting effects and
   reports processing errors as unready. The relay companion must publish a
-  fresh health URL and pass its own readiness check before the tunnel starts. Validate schema-changing upgrades
-  and rollback separately against disposable ledgers.
+  fresh health URL and pass its own readiness check before the tunnel starts.
+  The Orch reader probe must not create state directories or repair
+  permissions. A missing state root is empty; an existing root with
+  invalid, missing or non-private inventory directories is rejected.
+  Inspect the root with trailing separators and current-directory aliases
+  removed, reject parent traversal, and do not follow symlinks at the state
+  root, jobs directory or Work-directory boundary. The common Work
+  inventory rejects unsafe directory entries and nonregular Work snapshots;
+  an owned private Work directory without a snapshot may be an unfinished
+  admission and is not counted. Schema counts describe the same inspected
+  Work inventory, not a separate registry or a live quiescence guarantee.
+  Validate schema-changing upgrades and rollback separately against
+  disposable ledgers.

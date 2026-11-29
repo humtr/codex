@@ -1581,6 +1581,141 @@ fn mock_codex_rpc(
 }
 
 #[test]
+fn status_is_a_read_only_compatibility_probe_for_the_actual_work_inventory() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp_dir("orch-readonly-status");
+    let state = root.join("state");
+    let command = || {
+        let mut cmd = Command::new(bin_path());
+        cmd.env("ORCH_STATE_DIR", &state)
+            .env("ORCH_RECEIPT_DIR", root.join("receipts"))
+            .env("CHATGPT_PROVIDER_URL", "http://127.0.0.1:1")
+            .env("ORCH_NOTIFY_CMD", "true");
+        cmd
+    };
+    let empty = command().arg("status").output().unwrap();
+    assert!(empty.status.success());
+    let status: Value = serde_json::from_slice(&empty.stdout).unwrap();
+    assert_eq!(status["total_works"], 0);
+    assert_eq!(status["work_schemas"], json!({}));
+    assert!(!state.exists());
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!command().arg("status").output().unwrap().status.success());
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(!state.join("jobs").exists());
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!command().arg("status").output().unwrap().status.success());
+    assert!(!state.join("jobs").exists());
+    let mut mcp = Mcp::start(&mut command());
+    let created = mcp.call("orch_work", json!({
+        "action":"create","call_id":"status-inventory-create","title":"Status fixture",
+        "goal":"Read-only inspection","tier":"direct","delivery_mode":"notify_only","project_id":"offline"
+    }));
+    assert_eq!(created["state"], "ok", "{created}");
+    let work = state
+        .join("jobs")
+        .join(created["work_id"].as_str().unwrap())
+        .join("work.json");
+    let original = fs::read(&work).unwrap();
+    let schema = serde_json::from_slice::<Value>(&original).unwrap()["schema"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let status = command().arg("status").output().unwrap();
+    assert!(status.status.success());
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["total_works"], 1);
+    assert_eq!(status["work_schemas"][schema], 1);
+    assert_eq!(fs::read(&work).unwrap(), original);
+    drop(mcp);
+    // A real private root may be spelled with trailing separators, but
+    // that spelling must never bypass the final component's nofollow check.
+    use std::os::unix::fs::symlink;
+    let inspect = |path: &std::path::Path| {
+        command()
+            .env("ORCH_STATE_DIR", path)
+            .arg("status")
+            .output()
+            .unwrap()
+    };
+    let alias = root.join("alias");
+    symlink(&state, &alias).unwrap();
+    for spelling in [alias.clone(), alias.join(""), alias.join(".")] {
+        assert!(
+            !inspect(&spelling).status.success(),
+            "accepted alias {spelling:?}"
+        );
+    }
+    let dangling = root.join("dangling");
+    symlink(root.join("missing"), &dangling).unwrap();
+    assert!(!inspect(&dangling.join(".")).status.success());
+    assert!(!inspect(&state.join("../state")).status.success());
+    assert!(inspect(&state.join(".")).status.success());
+
+    let jobs = state.join("jobs");
+    let incomplete = jobs.join("work-incomplete");
+    fs::create_dir(&incomplete).unwrap();
+    fs::set_permissions(&incomplete, fs::Permissions::from_mode(0o700)).unwrap();
+    let probe = inspect(&state);
+    assert!(probe.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&probe.stdout).unwrap()["total_works"],
+        1
+    );
+    let bad = jobs.join("work-invalid");
+    symlink(&incomplete, &bad).unwrap();
+    assert!(
+        !inspect(&state).status.success(),
+        "symlink Work directory was omitted"
+    );
+    fs::remove_file(&bad).unwrap();
+    fs::write(&bad, b"not a directory").unwrap();
+    assert!(
+        !inspect(&state).status.success(),
+        "non-directory Work entry was omitted"
+    );
+    fs::remove_file(&bad).unwrap();
+    let bad_snapshot = incomplete.join("work.json");
+    fs::create_dir(&bad_snapshot).unwrap();
+    assert!(
+        !inspect(&state).status.success(),
+        "nonregular Work snapshot was omitted"
+    );
+    assert!(bad_snapshot.is_dir());
+    fs::remove_dir(&bad_snapshot).unwrap();
+    symlink(root.join("missing-snapshot"), &bad_snapshot).unwrap();
+    assert!(
+        !inspect(&state).status.success(),
+        "dangling snapshot was omitted"
+    );
+    fs::remove_file(&bad_snapshot).unwrap();
+    fs::set_permissions(&incomplete, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !inspect(&state).status.success(),
+        "non-private incomplete Work was omitted"
+    );
+    assert_eq!(
+        fs::metadata(&incomplete).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    fs::set_permissions(&incomplete, fs::Permissions::from_mode(0o700)).unwrap();
+    let before = fs::read(&work).unwrap();
+    let real_jobs = state.join("jobs-real");
+    fs::rename(&jobs, &real_jobs).unwrap();
+    symlink(&real_jobs, &jobs).unwrap();
+    assert!(!inspect(&state).status.success(), "symlink jobs directory");
+    fs::remove_file(&jobs).unwrap();
+    fs::rename(&real_jobs, &jobs).unwrap();
+    assert_eq!(fs::read(&work).unwrap(), before);
+    assert!(inspect(&state).status.success());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn incompatible_ledger_never_publishes_ready_or_executes_requests() {
     let root = tmp_dir("orch-schema-readiness");
     let state = root.join("state");

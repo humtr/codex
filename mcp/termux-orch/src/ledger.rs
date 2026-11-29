@@ -15,7 +15,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1032,6 +1032,44 @@ impl Ledger {
         })
     }
 
+    /// Inspect the same retained Work inventory without initializing or
+    /// repairing the state root. Used by the status/activation reader.
+    pub fn inspect_works(state_root: PathBuf) -> io::Result<Vec<WorkRecord>> {
+        // O_NOFOLLOW protects the final component, not a preceding symlink
+        // followed by a trailing separator or ".". Normalize spelling
+        // without resolving symlinks or traversing a parent component.
+        if state_root
+            .components()
+            .any(|part| part == Component::ParentDir)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "parent traversal in state root",
+            ));
+        }
+        let state_root: PathBuf = state_root.components().collect();
+        if !matches!(
+            state_root.components().next_back(),
+            Some(Component::Normal(_))
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid state root",
+            ));
+        }
+        match fs::symlink_metadata(&state_root) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+            Ok(_) => (),
+        }
+        require_private_directory(&state_root)?;
+        Self {
+            root: state_root,
+            bounded_work_locks: false,
+        }
+        .list_works()
+    }
+
     pub fn with_bounded_locks(mut self) -> Self {
         self.bounded_work_locks = true;
         self
@@ -1159,16 +1197,31 @@ impl Ledger {
     pub fn list_work_ids(&self) -> io::Result<Vec<String>> {
         let mut ids = Vec::new();
         let jobs = self.jobs_dir();
-        if !jobs.is_dir() {
-            return Ok(ids);
-        }
+        require_private_directory(&jobs)?;
         for entry in fs::read_dir(&jobs)? {
             let entry = entry?;
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if is_safe_work_id(&name) && entry.path().join("work.json").is_file() {
-                ids.push(name);
+            if !is_safe_work_id(&name) {
+                continue;
+            }
+            // Do not interpret a linked/non-private Work directory as
+            // absence. The only skipped Work entry is a private directory
+            // whose snapshot genuinely does not exist yet.
+            let dir = entry.path();
+            require_private_directory(&dir)?;
+            let snapshot = dir.join("work.json");
+            match fs::symlink_metadata(&snapshot) {
+                Ok(meta) if meta.is_file() => ids.push(name),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("nonregular Work snapshot {}", snapshot.display()),
+                    ))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
             }
         }
         ids.sort();
@@ -1413,21 +1466,36 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
         Err(error) => return Err(error),
     }
-    let directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)?;
-    let metadata = directory.metadata()?;
-    if metadata.uid() != unsafe { libc::geteuid() } {
+    let directory = open_owned_directory(path)?;
+    if directory.metadata()?.mode() & 0o777 != 0o700 {
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn require_private_directory(path: &Path) -> io::Result<()> {
+    let directory = open_owned_directory(path)?;
+    if directory.metadata()?.mode() & 0o777 != 0o700 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("unsafe directory {}", path.display()),
         ));
     }
-    if metadata.mode() & 0o777 != 0o700 {
-        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
-    }
     Ok(())
+}
+
+fn open_owned_directory(path: &Path) -> io::Result<File> {
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    if directory.metadata()?.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unsafe directory {}", path.display()),
+        ));
+    }
+    Ok(directory)
 }
 
 pub(crate) fn read_private_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
