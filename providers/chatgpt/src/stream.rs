@@ -4,6 +4,7 @@
 use crate::cdp::{StreamEvent, StreamItemKind};
 use crate::driver::DriverBackend;
 use crate::error::{ProviderError, Result};
+use crate::output_format::OutputFormat;
 use axum::body::Bytes;
 use futures_util::Stream;
 use serde_json::{json, Value};
@@ -790,6 +791,7 @@ impl ResponsesEncoder {
         &mut self,
         assembly: &mut TurnAssembly,
         settled: &Value,
+        output_format: &OutputFormat,
     ) -> Result<(Vec<Value>, Value)> {
         if settled["selection_durable"] == false {
             return Err(ProviderError::unavailable(
@@ -807,6 +809,17 @@ impl ResponsesEncoder {
                 "the native result cannot be safely published",
             ));
         }
+        // Reconciliation commits all streamable items. Structured assembly
+        // preserves their bytes, and Answer is precisely the final_answer
+        // projection below. Validate that projection after native availability
+        // gates, before encoding can publish output or consume event sequences.
+        output_format.validate_answer(assembly.items.iter().filter_map(|item| {
+            if let AssembledContent::Answer(text) = &item.content {
+                Some(text.as_str())
+            } else {
+                None
+            }
+        }))?;
         let mut frames = self.flush_ready(assembly)?;
         let mut closing = vec![];
         self.close_open(&mut closing);

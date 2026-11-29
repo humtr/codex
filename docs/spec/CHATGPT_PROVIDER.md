@@ -420,7 +420,32 @@ product's final normal-delivery path.
     classification), and JSON-format responses bypass presentation and visible-text
     deduplication across distinct message items. Compaction and
     ordinary structured requests retain their existing session routing and
-    persistence; the bypass does not add schema enforcement. SSE and JSON share
+    persistence. `text.format` supports `text`, `json_object`, and `json_schema`.
+    The format is bounded to 64 KiB and validated before native or project
+    effects. JSON Schema compilation uses the declared draft and supports
+    local references; unavailable external references and invalid schemas fail
+    before dispatch. No schema retrieval through HTTP or the filesystem is
+    enabled, and regex compilation and backtracking are bounded. The requested
+    contract becomes a deterministic one-turn developer instruction through
+    the same input planner, without altering source input identities.
+    Before public delivery, the exact final-answer text must parse as one JSON
+    object for `json_object`, or satisfy the supplied schema for `json_schema`.
+    `strict: false` does not add requirements absent from the schema. Commentary
+    and reasoning summaries keep their separate phases and unchanged bytes;
+    they are not included in JSON validation. The Provider does not strip code
+    fences, repair JSON, coerce values or substitute another model.
+    Structured SSE emits start events and keepalives while buffering output
+    until final validation. Invalid output never emits output text, done, or
+    completed events. Validation failure preserves settled native evidence and
+    the submitted prefix with unavailable output, without another dispatch.
+    Historical successful output is checked again before delivery; a failed
+    check leaves the original record unchanged and cannot authorize replay.
+    The validator dependency preserves the existing JSON number parser and
+    original-call fingerprints; enabling alternate numeric parser features is
+    not a compatible schema-only change. Validators remain request-local and
+    add no persistent schema or ledger. Native selection and output-availability
+    failures retain their existing precedence over format validation.
+    SSE and JSON share
     one native-disposition and final publication path as well as the encoder.
     A settled native turn disarms cancellation before any output assembly or
     projection; failure of either still commits the submitted input as

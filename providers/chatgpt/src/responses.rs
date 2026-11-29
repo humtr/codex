@@ -12,6 +12,7 @@ use crate::cdp::lane_channel;
 use crate::config::{random_hex, HistoryConfig, McpConfig, ModelConfig};
 use crate::driver::DriverBackend;
 use crate::error::{ProviderError, Result};
+use crate::output_format::OutputFormat;
 use crate::producer::{OriginalRequest, ProducerEvidence, ProjectScope, Purpose};
 use crate::project::{self, OwnerIdentity};
 use crate::session::{
@@ -104,7 +105,12 @@ pub async fn handle_original_responses(
     body: Value,
     retry: bool,
 ) -> Result<Response> {
+    let output_format = OutputFormat::parse(&body)?;
     if let Some(result) = threads.inspect_original(&original, retry)? {
+        // Old successful publication is an immutable historical fact, not
+        // proof that its bytes satisfy a newly enforced output contract.
+        // Reject an invalid delivery without rewriting or redispatching it.
+        output_format.validate_response(&result)?;
         if body.get("stream").and_then(Value::as_bool).unwrap_or(true) {
             return Ok((
                 [
@@ -176,6 +182,7 @@ pub async fn handle_original_responses(
         Some((original, clean, route, evidence)),
         sse_idle,
         body,
+        output_format,
         retry,
     )
     .await
@@ -194,6 +201,7 @@ pub async fn handle_responses_with_metadata(
     sse_idle: Duration,
     body: Value,
 ) -> Result<Response> {
+    let output_format = OutputFormat::parse(&body)?;
     handle_responses_inner(
         driver,
         _model_cfg,
@@ -205,6 +213,7 @@ pub async fn handle_responses_with_metadata(
         None,
         sse_idle,
         body,
+        output_format,
         false,
     )
     .await
@@ -326,8 +335,10 @@ async fn handle_responses_inner(
     )>,
     sse_idle: Duration,
     body: Value,
+    output_format: OutputFormat,
     retry: bool,
 ) -> Result<Response> {
+    let planning_body = output_format.planning_body(&body)?;
     let requested_model = body.get("model").filter(|v| !v.is_null());
     let requested_effort = body
         .get("reasoning")
@@ -373,12 +384,8 @@ async fn handle_responses_inner(
     // Local compaction consumes its assistant summary as future context;
     // structured output is parsed by the caller, not displayed as Markdown.
     // Neither condition changes the existing conversation routing.
-    let preserve_text = utility
-        || is_compaction_request(turn_metadata.as_ref())
-        || matches!(
-            body["text"]["format"]["type"].as_str(),
-            Some("json_schema" | "json_object")
-        );
+    let preserve_text =
+        utility || is_compaction_request(turn_metadata.as_ref()) || output_format.structured();
     let assembly = TurnAssembly::new(preserve_text);
     let mut encoder =
         ResponsesEncoder::new(resp_id.clone(), model.unwrap_or(FOLLOW_LATEST).to_owned());
@@ -444,15 +451,15 @@ async fn handle_responses_inner(
         None => None,
     };
     let mut plan = if utility {
-        TurnPlan::prepare_utility(&body, prior.as_ref(), &resp_id, evidence)?
+        TurnPlan::prepare_utility(&planning_body, prior.as_ref(), &resp_id, evidence)?
     } else if original
         .as_ref()
         .is_some_and(|(r, _, _, _)| r.purpose == Purpose::Compaction)
     {
-        TurnPlan::prepare_compaction(&body, prior.as_ref(), &resp_id, adoption_prefix)?
+        TurnPlan::prepare_compaction(&planning_body, prior.as_ref(), &resp_id, adoption_prefix)?
     } else if original.is_some() {
         TurnPlan::prepare_bound(
-            &body,
+            &planning_body,
             prior.as_ref(),
             &resp_id,
             evidence,
@@ -463,7 +470,7 @@ async fn handle_responses_inner(
         )?
     } else {
         TurnPlan::prepare(
-            &body,
+            &planning_body,
             prior.as_ref(),
             &resp_id,
             evidence,
@@ -608,6 +615,7 @@ async fn handle_responses_inner(
         original.map(|(request, _, _, _)| request),
         assembly,
         encoder,
+        output_format,
         stream,
         sse_idle,
     )
@@ -652,6 +660,7 @@ struct ResponseCompletion {
     session: Option<String>,
     lane: String,
     project: Option<String>,
+    output_format: OutputFormat,
 }
 
 impl ResponseCompletion {
@@ -675,7 +684,7 @@ impl ResponseCompletion {
             .reconcile_output(settled)
             .and_then(|()| match projection_error {
                 Some(error) => Err(error),
-                None => encoder.finish(assembly, settled),
+                None => encoder.finish(assembly, settled, &self.output_format),
             });
         let response = finished.as_ref().ok().map(|(_, response)| response);
         let entry = self
@@ -714,6 +723,7 @@ async fn dispatch_responses_turn(
     original: Option<OriginalRequest>,
     mut assembly: TurnAssembly,
     mut encoder: ResponsesEncoder,
+    output_format: OutputFormat,
     stream: bool,
     sse_idle: Duration,
 ) -> Result<Response> {
@@ -725,6 +735,7 @@ async fn dispatch_responses_turn(
         session: session_key,
         lane: lane_id.clone(),
         project: effective_project_id,
+        output_format,
     };
     if !stream {
         let _activation = activation;
@@ -784,7 +795,10 @@ async fn dispatch_responses_turn(
                         Some(event) => {
                             idle.as_mut().reset(tokio::time::Instant::now() + sse_idle);
                             assembly.apply_event(event);
-                            if projection_error.is_none() {
+                            // Machine output is published only after the exact
+                            // completed final answer passes its request-local
+                            // contract. Starts and keepalives still flow.
+                            if projection_error.is_none() && !completion.output_format.structured() {
                                 match encoder.flush_ready(&mut assembly) {
                                     Ok(frames) => {
                                         if !frames.is_empty() && !send_frames(&tx, frames).await {
@@ -1082,6 +1096,7 @@ mod tests {
             .finish(
                 &mut assembly,
                 &json!({"usage": {"input_tokens": 100, "output_tokens": 25}}),
+                &OutputFormat::Text,
             )
             .unwrap();
         assert_eq!(final_resp["usage"]["total_tokens"], 125);
@@ -1112,7 +1127,9 @@ mod tests {
             frames.extend(enc.flush_ready(&mut assembly).unwrap());
         }
         assembly.reconcile_settled(&settled).unwrap();
-        let (tail, response) = enc.finish(&mut assembly, &settled).unwrap();
+        let (tail, response) = enc
+            .finish(&mut assembly, &settled, &OutputFormat::Text)
+            .unwrap();
         frames.extend(tail);
         let delta: String = frames
             .iter()
@@ -1145,7 +1162,7 @@ mod tests {
         nonstream.reconcile_settled(&settled).unwrap();
         let (_, nonstream_response) =
             ResponsesEncoder::new("resp_projection".into(), "gpt-6-2".into())
-                .finish(&mut nonstream, &settled)
+                .finish(&mut nonstream, &settled, &OutputFormat::Text)
                 .unwrap();
         assert_eq!(response, nonstream_response);
     }
@@ -1164,7 +1181,9 @@ mod tests {
         assert!(frames.iter().any(|f| f["delta"] == "Start"));
         let settled = json!({"state": "settled", "assistant_text": "Start and finish."});
         assembly.reconcile_settled(&settled).unwrap();
-        let (frames, response) = enc.finish(&mut assembly, &settled).unwrap();
+        let (frames, response) = enc
+            .finish(&mut assembly, &settled, &OutputFormat::Text)
+            .unwrap();
         assert!(frames.iter().any(|f| f["delta"] == " and finish."));
         assert_eq!(
             response["output"][0]["content"][0]["text"],
@@ -1206,7 +1225,7 @@ mod tests {
             };
             let settled = json!({"state":"settled","items":items});
             assembly.reconcile_settled(&settled).unwrap();
-            let result = enc.finish(&mut assembly, &settled);
+            let result = enc.finish(&mut assembly, &settled, &OutputFormat::Text);
             if succeeds {
                 let (_, response) = result.unwrap();
                 assert_eq!(

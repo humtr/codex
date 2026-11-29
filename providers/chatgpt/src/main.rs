@@ -12,6 +12,7 @@ mod driver;
 mod error;
 mod host;
 mod orch_wake;
+mod output_format;
 mod presentation;
 mod producer;
 mod producer_index;
@@ -615,6 +616,8 @@ mod tests {
 
     use std::time::Duration;
     use tower_like::oneshot;
+
+    mod structured_output;
 
     struct MockDriver {
         last_rename: Mutex<Option<Value>>,
@@ -3577,12 +3580,28 @@ wire_api = "responses"
             .into_iter()
             .enumerate()
         {
-            let metadata = stock_meta(&format!("utility-{i}"), "utility-turn", source).to_string();
+            let mut request_body = mem_body.clone();
+            let metadata = if source == "memory_consolidation" {
+                // The real phase-one producer is detached request_kind=memory;
+                // phase-two consolidation has a different enforced policy.
+                let turn = format!("memory-turn-{i}");
+                let metadata = json!({"request_kind":"memory","thread_source":source,
+                    "turn_id":turn,"root_turn_id":turn});
+                request_body["client_metadata"] = json!({
+                    "thread_id":"source-thread","session_id":"source-thread",
+                    "turn_id":turn,"root_turn_id":turn,
+                    "x-codex-installation-id":"fixture-install",
+                    "x-codex-window-id":"source-thread:0",
+                    "x-codex-turn-metadata":metadata.to_string()});
+                metadata
+            } else {
+                stock_meta(&format!("utility-{i}"), "utility-turn", source)
+            };
             let resp_mem = oneshot(
                 router.clone(),
                 producer_request("ignored")
-                    .header("x-codex-turn-metadata", metadata)
-                    .body(Body::from(mem_body.to_string()))
+                    .header("x-codex-turn-metadata", metadata.to_string())
+                    .body(Body::from(request_body.to_string()))
                     .unwrap(),
             )
             .await;
