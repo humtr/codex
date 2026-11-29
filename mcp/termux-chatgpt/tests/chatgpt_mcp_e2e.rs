@@ -258,6 +258,20 @@ fn start_mock_provider(
                             "connector replayed the original execute"
                         );
                     }
+                    if body_json["phase"] == "prepare" && body_json["title"] == "Lost prepare reply"
+                    {
+                        let id = body_json["title_attempt_id"].as_str().unwrap();
+                        assert!(
+                            !title_wire.prepared.contains_key(id),
+                            "connector repeated prepare"
+                        );
+                        assert_eq!(
+                            title_wire.admission("c1", &body_json).unwrap_err()["state"],
+                            "prepared"
+                        );
+                        drop(stream);
+                        continue;
+                    }
                     match title_wire.admission("c1", &body_json) {
                         Err(reply) => reply,
                         Ok(body) => {
@@ -286,10 +300,24 @@ fn start_mock_provider(
                 ("POST", "/control/projects") => json!({
                     "state": "ok",
                     "project_id": "p-new",
+                    "operation_id":body_json["operation_id"],
+                    "project_effect_settled":true,"project_receipt_durable":true,
                     "name": body_json["name"]
                 }),
                 ("POST", "/control/send") => {
                     let count = send_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    if body_json["prompt"] == "ambiguous-reject-fixture" {
+                        let resp =
+                            json!({"state":"error","error":"host_profile_busy","pre_dispatch":true,
+                            "lane_id":body_json["lane_id"]})
+                            .to_string();
+                        let _ = write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len());
+                        continue;
+                    }
+                    if body_json["prompt"] == "bare-415-fixture" {
+                        let _ = write!(stream, "HTTP/1.1 415 Unsupported Media Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
                     if body_json["prompt"] == "reject-fixture" {
                         let resp =
                             json!({"state":"stopped","error":"native_stopped_before_dispatch",
@@ -298,6 +326,34 @@ fn start_mock_provider(
                             "generating":false,"native_pre_dispatch_durable":true})
                             .to_string();
                         let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",resp.len());
+                        continue;
+                    }
+                    let fixture = match body_json["prompt"].as_str().unwrap_or("") {
+                        "native-reconciliation-fixture" => Some(
+                            json!({"state":"error","error":"native_reconciliation_required","pre_dispatch":false}),
+                        ),
+                        "admission-persistence-fixture" => Some(
+                            json!({"state":"error","error":"native_selection_owner","pre_dispatch":false,"admission_persistence_error":"native_reconciliation_required"}),
+                        ),
+                        "stop-persistence-fixture" => Some(
+                            json!({"state":"stopped","error":"native_reconciliation_required","native_stop_persistence_error":"native_reconciliation_required"}),
+                        ),
+                        "selection-persistence-fixture" => Some(
+                            json!({"state":"settled","native_completed":true,"generating":false,"native_disposition_durable":false,"selection_persistence_error":"native_selection_owner"}),
+                        ),
+                        "durable-failure-fixture" => Some(
+                            json!({"state":"error","error":"remote_stream_failed","native_disposition_durable":true,"terminal_turn":true,"generating":false}),
+                        ),
+                        "durable-success-fixture" => Some(
+                            json!({"state":"settled","native_disposition_durable":true,"native_completed":true,"generating":false,"assistant_text":"original"}),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(mut reply) = fixture {
+                        reply["lane_id"] = body_json["lane_id"].clone();
+                        reply["chat_id"] = json!(body_json["chat_id"].as_str().unwrap_or("c-new"));
+                        let resp = reply.to_string();
+                        let _ = write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",resp.len());
                         continue;
                     }
                     json!({
@@ -317,10 +373,14 @@ fn start_mock_provider(
                     "local_only":body_json["local_only"],
                     "generating": false
                 }),
-                ("POST", "/control/stop") => json!({
-                    "state": "stopped",
-                    "stopped": true
-                }),
+                ("POST", "/control/stop") => {
+                    if body_json["chat_id"] == "stop-uncertain" {
+                        json!({"state":"stopped","stopped":true,"chat_id":body_json["chat_id"],
+                            "lane_id":body_json["lane_id"],"native_stop_persistence_error":"native_reconciliation_required"})
+                    } else {
+                        json!({"state":"stopped","stopped":true})
+                    }
+                }
                 ("GET", "/control/viewer") => json!({
                     "state": "ok",
                     "available": true,
@@ -529,7 +589,7 @@ fn end_to_end_stdio_bridge_covers_all_six_tools_and_all_five_extensions() {
             json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"chatgpt_send","arguments":{"action":"observe","chat_id":"c1"}}}),
             json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"chatgpt_send","arguments":{"action":"stop"}}}),
             json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"chatgpt_catalog","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"project_create","arguments":{"name":"ProjX","instructions":"Be sharp"}}}}),
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"project_create","arguments":{"name":"ProjX","instructions":"Be sharp","call_id":"fixture-project-create"}}}}),
             json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"chat_rename","arguments":{"chat_id":"c1","title":"Renamed"}}}}),
             json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"viewer_url","arguments":{}}}}),
             json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"viewer_open","arguments":{}}}}),
@@ -677,6 +737,10 @@ fn missing_token_on_running_provider_and_401_do_not_misreport_or_poison_call_id(
     assert!(e401);
     assert_eq!(p401["executed"], false);
     assert_eq!(p401["http_status"], 401);
+    let receipt = rcpt.join(format!("{}.json", mcp_kit::sha256_hex(b"auth-retry-1")));
+    let released: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    assert_eq!(released["state"], "released");
+    assert_eq!(released["claim_generation"], 1);
 
     let r_ok = run_mcp_session(
         &url,
@@ -697,6 +761,199 @@ fn missing_token_on_running_provider_and_401_do_not_misreport_or_poison_call_id(
     assert!(!err2);
     assert_eq!(ok2["replayed_from_receipt"], true);
     assert_eq!(sends.load(Ordering::SeqCst), 1);
+    let settled: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+    assert_eq!(settled["fingerprint"], released["fingerprint"]);
+    assert_eq!(settled["claim_generation"], 2);
+    assert_ne!(settled["claim_token"], released["claim_token"]);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ambiguous_owner_refusal_and_lost_title_prepare_are_not_reissued() {
+    let root = temp_dir("ambiguous-receipts");
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let token_path = write_private_token(&root, token);
+    let rcpt = root.join("receipts");
+    let sends = Arc::new(AtomicUsize::new(0));
+    let (url, h) = start_mock_provider(token.to_owned(), Arc::clone(&sends), false);
+    for prompt in ["ambiguous-reject-fixture", "bare-415-fixture"] {
+        let args = json!({"action":"send","call_id":prompt,"prompt":prompt});
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"chatgpt_send","arguments":args}});
+        let first = run_mcp_session(&url, &token_path, &rcpt, std::slice::from_ref(&request));
+        let (first, error) = tool_payload(&first[0]);
+        assert!(error);
+        assert_eq!(first["state"], "delivery_unknown");
+        assert_eq!(first["error"], "chatgpt_owner_disposition_unconfirmed");
+        let second = run_mcp_session(&url, &token_path, &rcpt, &[request]);
+        let (second, _) = tool_payload(&second[0]);
+        assert_eq!(second["state"], "delivery_unknown");
+        assert_eq!(
+            second["error"],
+            "original_effect_unsettled_check_before_new_call"
+        );
+    }
+    assert_eq!(sends.load(Ordering::SeqCst), 2);
+    let title = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"chatgpt_call","arguments":{"action":"chat_rename",
+            "arguments":{"chat_id":"c1","title":"Lost prepare reply","call_id":"lost-prepare"}}}});
+    let first = run_mcp_session(&url, &token_path, &rcpt, std::slice::from_ref(&title));
+    assert_eq!(tool_payload(&first[0]).0["state"], "delivery_unknown");
+    let second = run_mcp_session(&url, &token_path, &rcpt, &[title]);
+    assert_eq!(tool_payload(&second[0]).0["state"], "delivery_unknown");
+    assert_eq!(
+        tool_payload(&second[0]).0["error"],
+        "original_effect_unsettled_check_before_new_call"
+    );
+    stop_mock_provider(&url, h);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn native_http_200_unresolved_dispositions_survive_restart_and_retention() {
+    use mcp_kit::{sha256_hex, ReceiptClaim, ReceiptStore};
+    let root = temp_dir("cg-native-uncertain");
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let token_path = write_private_token(&root, token);
+    let rcpt = root.join("receipts");
+    let sends = Arc::new(AtomicUsize::new(0));
+    let (url, handle) = start_mock_provider(token.to_owned(), Arc::clone(&sends), false);
+    let call = |id: &str, prompt: &str| {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"chatgpt_send","arguments":{"action":"send","call_id":id,"prompt":prompt}}});
+        tool_payload(&run_mcp_session(&url, &token_path, &rcpt, &[request])[0]).0
+    };
+    let lane = |id: &str| format!("mcp-{}", sha256_hex(id.as_bytes()));
+    let cases = [
+        ("native-reconciliation-fixture", "error"),
+        ("admission-persistence-fixture", "error"),
+        ("stop-persistence-fixture", "stopped"),
+        ("selection-persistence-fixture", "settled"),
+    ];
+    let mut original = Vec::new();
+    for (prompt, state) in cases {
+        let first = call(prompt, prompt);
+        assert_eq!(first["state"], "delivery_unknown", "{first}");
+        assert_eq!(first["observed_state"], state);
+        assert_eq!(first["lane_id"], lane(prompt));
+        assert_eq!(first["chat_id"], "c-new");
+        assert_eq!(first["replay_safe"], false);
+        assert_eq!(first["executed"], "unknown");
+        let path = rcpt.join(format!("{}.json", sha256_hex(prompt.as_bytes())));
+        let bytes = fs::read(&path).unwrap();
+        let record: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(record["state"], "pending", "{record}");
+        assert_eq!(record["outcome"], first);
+        original.push((prompt.to_owned(), prompt.to_owned(), path, bytes));
+    }
+    for (prompt, state) in [
+        ("durable-success-fixture", "settled"),
+        ("durable-failure-fixture", "error"),
+        ("reject-fixture", "stopped"),
+    ] {
+        let first = call(prompt, prompt);
+        assert_eq!(first["state"], state, "{first}");
+        let replay = call(prompt, prompt);
+        assert_eq!(replay["replayed_from_receipt"], true);
+        assert_eq!(replay["state"], state);
+        assert_eq!(replay["replay_safe"], true);
+    }
+    // Construct exact old schema envelopes in this private fixture; v2 was
+    // written by the pre-repair generic store, including the authentic digest.
+    let store = ReceiptStore::open(
+        rcpt.clone(),
+        "termux-chatgpt-mcp-receipt",
+        "chatgpt_call_id_payload_conflict",
+    )
+    .unwrap();
+    for (id, legacy) in [("legacy-native-error", true), ("v2-native-error", false)] {
+        let prompt = "native-reconciliation-fixture";
+        let fp = sha256_hex(
+            json!(["chatgpt-send", url, null, null, prompt, null, null])
+                .to_string()
+                .as_bytes(),
+        );
+        let outcome = json!({"state":"error","error":"native_reconciliation_required","pre_dispatch":false,"lane_id":lane(id),"replay_safe":true});
+        let path = store.receipt_path(id);
+        if legacy {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            write!(file,"{}",json!({"schema":"termux-chatgpt-mcp-receipt","state":"settled","fingerprint":fp,"outcome":outcome})).unwrap();
+            file.sync_all().unwrap();
+        } else {
+            let ReceiptClaim::Acquired(t) = store.claim(id, &fp, &[&fp]) else {
+                panic!("fixture claim");
+            };
+            store.commit(&t, &outcome).unwrap();
+        }
+        original.push((
+            id.to_owned(),
+            prompt.to_owned(),
+            path.clone(),
+            fs::read(path).unwrap(),
+        ));
+    }
+    // Age both ambiguous and genuine terminal records, then force actual
+    // compiled connector retention with more than 512 terminal envelopes.
+    for (id, _, path, _) in &original {
+        fs::File::open(path)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+            )
+            .unwrap();
+        assert_eq!(
+            call(id, "changed payload")["error"],
+            "chatgpt_call_id_payload_conflict"
+        );
+    }
+    let terminal_path = store.receipt_path("durable-success-fixture");
+    fs::File::open(&terminal_path)
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+        )
+        .unwrap();
+    for n in 0..512 {
+        let id = format!("fixture-{n}");
+        let ReceiptClaim::Acquired(t) = store.claim(&id, "fp", &["fp"]) else {
+            panic!("fixture claim");
+        };
+        store.commit(&t, &json!({"state":"settled"})).unwrap();
+    }
+    assert_eq!(
+        call("retention-trigger", "durable-success-fixture")["state"],
+        "settled"
+    );
+    for (id, prompt, path, bytes) in original {
+        let replay = call(&id, &prompt);
+        assert_eq!(replay["state"], "delivery_unknown", "{replay}");
+        assert_eq!(replay["lane_id"], lane(&id));
+        assert_eq!(replay["replay_safe"], false);
+        assert_eq!(replay["replayed_from_receipt"], true);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    assert_eq!(
+        call("durable-success-fixture", "durable-success-fixture")["error"],
+        "receipt_expired"
+    );
+    let stop = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"chatgpt_send","arguments":{"action":"stop","call_id":"native-reconciliation-fixture","chat_id":"stop-uncertain"}}});
+    let result = tool_payload(&run_mcp_session(&url, &token_path, &rcpt, &[stop])[0]).0;
+    assert_eq!(result["state"], "delivery_unknown");
+    assert_eq!(
+        result["native_stop_persistence_error"],
+        "native_reconciliation_required"
+    );
+    assert_eq!(result["lane_id"], lane("native-reconciliation-fixture"));
+    assert_eq!(sends.load(Ordering::SeqCst), 8);
+    stop_mock_provider(&url, handle);
+    fs::remove_dir_all(root).unwrap();
 }

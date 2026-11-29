@@ -12,7 +12,8 @@ use http_client::{
     HttpClientError, LoopbackEndpoint,
 };
 use mcp_kit::{
-    serve_stdio, sha256_hex, validate_call_id, ExtensionRegistry, ExtensionSpec, McpHandler,
+    receipt_transition_failure, receipt_uncertain, receipt_unresolved_observation, serve_stdio,
+    sha256_hex, validate_call_id, ExtensionRegistry, ExtensionSpec, McpHandler, PendingReceipt,
     ReceiptClaim, ReceiptStore, ToolDef,
 };
 use serde_json::{json, Map, Value};
@@ -30,6 +31,54 @@ const STATIC_TOOL_NAMES: &[&str] = &[
     "chatgpt_catalog",
     "chatgpt_call",
 ];
+// The Provider can return HTTP 200 after reservation, dispatch or a failed
+// durable rejection/settlement write (driver.rs). Those are observations of
+// the original attempt, not terminal receipts. A durable native rejection
+// has its own exact lane/scope validation at the send boundary.
+fn native_send_persistence_unconfirmed(outcome: &Value) -> bool {
+    outcome["error"] == "native_reconciliation_required"
+        || outcome["error"] == "durable_lane_identity_unconfirmed"
+        || outcome["native_disposition_durable"] == false
+        || outcome["conflicted"] == true
+        || [
+            "admission_persistence_error",
+            "native_stop_persistence_error",
+            "selection_persistence_error",
+        ]
+        .iter()
+        .any(|key| !outcome[*key].is_null())
+}
+
+fn native_send_unconfirmed(outcome: &Value) -> bool {
+    if native_send_persistence_unconfirmed(outcome) {
+        return true;
+    }
+    if outcome["native_pre_dispatch_durable"] == true {
+        return false;
+    }
+    match outcome["state"].as_str() {
+        // The current persistent Provider supplies native disposition
+        // evidence, and earlier successful send envelopes lack that field.
+        // An explicit incomplete/contradictory completion is not success.
+        Some("settled") => outcome["native_completed"] == false || outcome["generating"] == true,
+        Some("in_progress") => outcome["generating"] != true,
+        Some("error" | "stopped") => {
+            outcome["native_disposition_durable"] != true
+                || outcome["generating"] == true
+                || outcome["terminal_turn"] == false
+        }
+        _ => true,
+    }
+}
+
+fn historical_native_send_unconfirmed(outcome: &Value) -> bool {
+    // Title has a different owner receipt schema (title_attempt_id/nonce).
+    // Interpret only prior native send envelopes, not arbitrary error text.
+    outcome.get("title_attempt_id").is_none()
+        && (outcome["lane_id"].is_string() || native_send_persistence_unconfirmed(outcome))
+        && native_send_unconfirmed(outcome)
+}
+
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
 const DEFAULT_WAIT_MS: u64 = 30_000;
 const MAX_WAIT_MS: u64 = 300_000;
@@ -136,14 +185,15 @@ fn build_extension_registry() -> ExtensionRegistry {
     let specs = [
         ExtensionSpec::new(
             "project_create",
-            "Create a new ChatGPT Project with a name and optional custom instructions.",
+            "Create a new ChatGPT Project with a stable call_id, name and optional custom instructions. Retrieve only the original assigned project on exact retry.",
             json!({
                 "type": "object",
                 "properties": {
+                    "call_id": { "type": "string", "minLength": 1, "maxLength": 160 },
                     "name": { "type": "string", "minLength": 1, "maxLength": 120 },
                     "instructions": { "type": "string", "maxLength": 16384 }
                 },
-                "required": ["name"],
+                "required": ["name","call_id"],
                 "additionalProperties": false
             }),
             false,
@@ -370,6 +420,7 @@ impl TermuxChatGptServer {
             None => default_receipt_root()?,
         };
         ReceiptStore::open(root, RECEIPT_SCHEMA, "chatgpt_call_id_payload_conflict")
+            .map(|store| store.with_historical_unresolved(historical_native_send_unconfirmed))
     }
 
     fn control_call(
@@ -721,12 +772,19 @@ impl TermuxChatGptServer {
                 };
                 let lane_id = obj.get("call_id").and_then(Value::as_str).map(send_lane_id);
                 let body = json!({ "chat_id": chat_id, "lane_id": lane_id });
-                self.finish_control(self.control_call(
+                let observed = self.finish_control(self.control_call(
                     "POST",
                     "/control/stop",
                     Some(&body),
                     CONTROL_READ_TIMEOUT,
-                ))
+                ));
+                // Stop addresses the original lane; it is not a new send
+                // receipt or a capability to settle that earlier send.
+                if native_send_persistence_unconfirmed(&observed) {
+                    receipt_unresolved_observation(observed)
+                } else {
+                    observed
+                }
             }
             "send" => self.handle_send_dispatch(args, obj),
             other => fail(
@@ -784,7 +842,7 @@ impl TermuxChatGptServer {
         };
         let store = match self.open_receipt_store() {
             Ok(s) => s,
-            Err(code) => return fail(code, "cannot open chatgpt-send receipt directory"),
+            Err(code) => return receipt_uncertain(code),
         };
 
         // Exclude `wait_ms` from the payload fingerprint (matching `@TermuxCodex`) so retrying
@@ -832,7 +890,7 @@ impl TermuxChatGptServer {
         };
 
         // 3. Atomically claim durable `started` receipt strictly before dispatching POST /control/send.
-        let receipt_path = match store.claim(call_id, &fp, &[&fp]) {
+        let receipt_token = match store.claim(call_id, &fp, &[&fp]) {
             ReceiptClaim::Acquired(p) => p,
             ReceiptClaim::Existing(v) => return v,
             ReceiptClaim::Rejected(code) => {
@@ -865,6 +923,11 @@ impl TermuxChatGptServer {
             timeout,
         ) {
             Ok(resp) => {
+                let explicit_control_error = resp
+                    .json
+                    .as_ref()
+                    .and_then(|v| v["error"].as_str())
+                    .map(str::to_owned);
                 let mut outcome = if resp.status >= 200 && resp.status < 300 {
                     match resp.json {
                         Some(v) if v.is_object() => v,
@@ -898,20 +961,22 @@ impl TermuxChatGptServer {
                     })
                 };
 
-                // Unreserved pre-dispatch rejections may release the intent.
-                // A durable owner rejection closes this original lane: retain
-                // the receipt and require a new call_id for a new attempt.
-                let err_code = outcome.get("error").and_then(Value::as_str).unwrap_or("");
-                let is_pre_dispatch_rejection = matches!(resp.status, 400 | 401 | 403 | 415)
-                    || (outcome["state"] == "error" && outcome["pre_dispatch"] == true)
-                    || (resp.status >= 500
-                        && matches!(
-                            err_code,
-                            "host_rootfs_not_found"
-                                | "official_app_rootfs_required"
-                                | "host_profile_busy"
-                        ));
-                if outcome["native_pre_dispatch_durable"] == true {
+                // Only the actual control-handler pre-admission auth/format
+                // checks authorize reuse. A generic status or pre_dispatch
+                // hint can originate after other owner effects.
+                let is_pre_dispatch_rejection = matches!(
+                    (resp.status, explicit_control_error.as_deref()),
+                    (401, Some("control_auth_rejected"))
+                        | (415, Some("model_authority_generation_mismatch"))
+                        | (
+                            400,
+                            Some("invalid_arguments" | "invalid_lane_id" | "prompt_invalid")
+                        )
+                );
+                if native_send_persistence_unconfirmed(&outcome) {
+                    outcome["requested_lane_id"] = json!(lane_id);
+                    outcome = receipt_unresolved_observation(outcome);
+                } else if outcome["native_pre_dispatch_durable"] == true {
                     if outcome["lane_id"] != lane_id
                         || outcome.get("chat_id") != Some(&json!(chat_id))
                         || outcome.get("project_id") != Some(&json!(project_id))
@@ -919,30 +984,50 @@ impl TermuxChatGptServer {
                         || outcome["generating"] != false
                         || !matches!(outcome["state"].as_str(), Some("error" | "stopped"))
                     {
-                        return json!({"state":"delivery_unknown","executed":"unknown",
-                            "lane_id":lane_id,"error":"native_rejection_identity_unconfirmed"});
+                        outcome["requested_lane_id"] = json!(lane_id);
+                        outcome["receipt_error"] = json!("native_rejection_identity_unconfirmed");
+                        outcome = receipt_unresolved_observation(outcome);
+                    } else {
+                        outcome["executed"] = json!(false);
+                        outcome["retry_requires_new_call_id"] = json!(true);
                     }
-                    outcome["executed"] = json!(false);
-                    outcome["retry_requires_new_call_id"] = json!(true);
                 } else if is_pre_dispatch_rejection {
-                    let _ = store.release_intent(&receipt_path);
-                    if let Some(o) = outcome.as_object_mut() {
-                        o.insert("executed".to_owned(), json!(false));
-                        o.insert("lane_id".to_owned(), json!(lane_id));
-                    }
-                    return outcome;
+                    outcome["executed"] = json!(false);
+                    outcome["lane_id"] = json!(lane_id);
+                    return match store.release_not_sent(&receipt_token) {
+                        Ok(()) => outcome,
+                        Err(error) => receipt_transition_failure(
+                            "chatgpt_receipt_release_failed",
+                            error,
+                            outcome,
+                        ),
+                    };
+                } else if outcome["pre_dispatch"] == true || resp.status >= 400 {
+                    // No qualified disposition; preserve the original started
+                    // capability and the existing transport-loss behavior.
+                    return json!({"state":"delivery_unknown","executed":"unknown",
+                        "lane_id":lane_id,"error":"chatgpt_owner_disposition_unconfirmed",
+                        "observed_outcome":outcome,"replay_safe":false});
+                } else if outcome["lane_id"] != lane_id
+                    || chat_id.is_some_and(|chat| outcome["chat_id"] != chat)
+                    || native_send_unconfirmed(&outcome)
+                {
+                    outcome["requested_lane_id"] = json!(lane_id);
+                    outcome = receipt_unresolved_observation(outcome);
                 }
 
-                if let Some(o) = outcome.as_object_mut() {
-                    o.insert("replay_safe".to_owned(), json!(true));
+                if outcome["state"] != "delivery_unknown" {
+                    outcome["replay_safe"] = json!(true);
                 }
-                if let Err(err) = store.commit(&receipt_path, &fp, &outcome) {
-                    if let Some(o) = outcome.as_object_mut() {
-                        o.insert("receipt_error".to_owned(), json!(err));
-                        o.insert("replay_safe".to_owned(), json!(false));
-                    }
-                } else {
-                    store.compact_settled(512);
+                if let Err(err) = store.commit(&receipt_token, &outcome) {
+                    return receipt_transition_failure(
+                        "chatgpt_receipt_commit_failed",
+                        err,
+                        outcome,
+                    );
+                }
+                if let Err(err) = store.compact_settled(512) {
+                    outcome["receipt_retention_error"] = json!(err);
                 }
                 outcome
             }
@@ -960,13 +1045,20 @@ impl TermuxChatGptServer {
             Err(err @ (HttpClientError::Unavailable(_, _) | HttpClientError::Config(_, _))) => {
                 // Guaranteed pre-dispatch failure (zero bytes written to provider): release the
                 // freshly claimed intent (with parent fsync) so the caller's call_id is never poisoned.
-                let _ = store.release_intent(&receipt_path);
-                json!({
+                let observed = json!({
                     "state": "rejected",
                     "executed": false,
                     "error": err.code(),
                     "detail": err.detail()
-                })
+                });
+                match store.release_not_sent(&receipt_token) {
+                    Ok(()) => observed,
+                    Err(error) => receipt_transition_failure(
+                        "chatgpt_receipt_release_failed",
+                        error,
+                        observed,
+                    ),
+                }
             }
         }
     }
@@ -1013,7 +1105,7 @@ impl TermuxChatGptServer {
 
         match action {
             "project_create" => {
-                if check_allowed_keys(act_args, &["name", "instructions"]).is_err() {
+                if check_allowed_keys(act_args, &["name", "instructions", "call_id"]).is_err() {
                     return self
                         .registry
                         .validation_error(action, "unsupported_argument_key");
@@ -1032,13 +1124,32 @@ impl TermuxChatGptServer {
                         }
                     },
                 };
-                let body = json!({ "name": name.trim(), "instructions": instructions });
-                self.finish_control(self.control_call(
+                let Some(call_id) = act_args
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= 160 && !s.contains(' '))
+                else {
+                    return self.registry.validation_error(action, "call_id_invalid");
+                };
+                let operation_id = format!("mcp-project-{}", sha256_hex(call_id.as_bytes()));
+                let body = json!({ "operation_id":operation_id,"name": name.trim(), "instructions": instructions });
+                let result = self.finish_control(self.control_call(
                     "POST",
                     "/control/projects",
                     Some(&body),
                     CONTROL_READ_TIMEOUT,
-                ))
+                ));
+                if result["state"] == "ok"
+                    && (result["operation_id"] != operation_id
+                        || result["project_receipt_durable"] != true
+                        || result["project_effect_settled"] != true)
+                {
+                    return fail(
+                        "project_create_reconciliation_required",
+                        "original project receipt unavailable",
+                    );
+                }
+                result
             }
             "chat_rename" => self.handle_chat_rename(act_args),
             "viewer_url" => {
@@ -1153,7 +1264,7 @@ impl TermuxChatGptServer {
         };
         let store = match self.open_receipt_store() {
             Ok(s) => s,
-            Err(e) => return fail(e, "cannot open title transport receipt"),
+            Err(e) => return receipt_uncertain(e),
         };
         let fingerprint_for = |title: &str| {
             sha256_hex(
@@ -1165,27 +1276,35 @@ impl TermuxChatGptServer {
         // A recovered terminal disposition must be persisted before either
         // call-id replay or exact-token observation reports it. Both address
         // the same existing receipt, not a second registry.
-        let settle = |attempt: &str, fp: &str, pending: &Value, mut result: Value| {
+        let settle = |capability: &PendingReceipt, pending: &Value, mut result: Value| {
             if result["state"] == "pending" {
                 return result;
             }
             result["requested_title"] = pending["requested_title"].clone();
-            match store.settle_pending(attempt, fp, pending, &result) {
-                Ok(result) => {
-                    store.compact_settled(512);
+            match store.settle_pending(capability, &result) {
+                Ok(mut result) => {
+                    if let Err(err) = store.compact_settled(512) {
+                        result["receipt_retention_error"] = json!(err);
+                    }
                     result
                 }
-                Err(code) => fail(code, "title result transport receipt not committed"),
+                Err(code) => {
+                    receipt_transition_failure("chatgpt_title_receipt_commit_failed", code, result)
+                }
             }
         };
         let recover = |attempt: &str, fp: &str, pending: &Value, title: &str| {
+            let capability = match store.pending_receipt(attempt, fp, pending) {
+                Ok(capability) => capability,
+                Err(code) => return receipt_uncertain(code),
+            };
             let result = inspect(
                 attempt,
                 pending["title_nonce"].as_str().expect("validated nonce"),
                 Some(title),
                 "observe",
             );
-            settle(attempt, fp, pending, result)
+            settle(&capability, pending, result)
         };
         if args.contains_key("title_attempt_id") || args.contains_key("title_nonce") {
             if args.contains_key("title")
@@ -1283,7 +1402,7 @@ impl TermuxChatGptServer {
                 v
             }
             ReceiptClaim::Rejected(code) => fail(code, "cannot claim title transport receipt"),
-            ReceiptClaim::Acquired(receipt_path) => {
+            ReceiptClaim::Acquired(receipt_token) => {
                 let body = json!({"phase":"prepare","title_attempt_id":attempt,"title":title});
                 let prepared = self.finish_control(self.control_call(
                     "POST",
@@ -1297,27 +1416,27 @@ impl TermuxChatGptServer {
                     || prepared["title_attempt_id"] != attempt
                     || !hex(&prepared["title_nonce"], 32)
                 {
-                    // A prepare never invokes a write. No execute token was published.
-                    let _ = store.release_intent(&receipt_path);
-                    return if prepared["state"] == "error" {
-                        prepared
-                    } else {
-                        fail(
-                            "title_prepare_unconfirmed",
-                            "owner did not return an exact prepared token",
-                        )
-                    };
+                    // Prepare may already have admitted an owner token.
+                    // Losing or contradicting its reply is not retry authority.
+                    return json!({"state":"delivery_unknown","executed":"unknown",
+                        "error":"title_prepare_unconfirmed","title_attempt_id":attempt,
+                        "chat_id":chat_id,"observed_outcome":prepared});
                 }
                 let nonce = prepared["title_nonce"].as_str().unwrap();
                 let pending = json!({"state":"pending","error":"title_reconciliation_required","chat_id":chat_id,"title_attempt_id":attempt,"title_nonce":nonce,"requested_title":title});
-                if let Err(code) = store.commit(&receipt_path, &fingerprint, &pending) {
-                    return fail(
+                if let Err(code) = store.commit(&receipt_token, &pending) {
+                    return receipt_transition_failure(
+                        "chatgpt_title_pending_commit_failed",
                         code,
-                        "title token was not durably recorded; no execute issued",
+                        pending,
                     );
                 }
+                let capability = match store.pending_receipt(&attempt, &fingerprint, &pending) {
+                    Ok(capability) => capability,
+                    Err(code) => return receipt_uncertain(code),
+                };
                 let result = inspect(&attempt, nonce, Some(title), "execute");
-                settle(&attempt, &fingerprint, &pending, result)
+                settle(&capability, &pending, result)
             }
         }
     }

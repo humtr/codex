@@ -11,8 +11,9 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,11 +32,45 @@ pub fn extract_item_text(
     item["content"].as_array().map(|parts| {
         parts
             .iter()
+            .filter(|part| is_text_content_part(part))
             .filter_map(|part| part["text"].as_str())
             .filter(|text| accept_part(text))
             .collect::<Vec<_>>()
             .join("\n")
     })
+}
+
+// Supported legacy text content has an untyped text part or an explicit
+// text/output_text discriminator. Other typed parts are not assistant text.
+fn is_text_content_part(part: &Value) -> bool {
+    part.get("type")
+        .is_none_or(|kind| kind == "text" || kind == "output_text")
+}
+
+/// Coherent evidence from a single bound response. A nested nullable model
+/// is explicitly unavailable in the upstream Thread schema, not a second
+/// model choice. Effort null is a legitimate value, distinct from omission.
+fn bound_selection_field<'a>(bound: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    let outer = bound.get(key);
+    let nested = bound["thread"].get(key);
+    let valid = |value: &Value, nullable: bool| {
+        (nullable && value.is_null()) || value.as_str().is_some_and(|s| !s.trim().is_empty())
+    };
+    if outer.is_some_and(|v| !valid(v, key == "reasoningEffort"))
+        || nested.is_some_and(|v| !valid(v, key != "modelProvider"))
+    {
+        return Err(DaemonError::Protocol(format!(
+            "daemon malformed bound selection: {key}"
+        )));
+    }
+    if let (Some(a), Some(b)) = (outer, nested) {
+        if a != b && !(key == "model" && b.is_null()) {
+            return Err(DaemonError::Protocol(format!(
+                "daemon contradictory bound selection: {key}"
+            )));
+        }
+    }
+    Ok(outer.or(nested).and_then(Value::as_str))
 }
 
 /// Optional selection intent. This is protocol construction and validation
@@ -125,15 +160,13 @@ impl TurnIntent<'_> {
         bound: &Value,
         new_thread: bool,
     ) -> Result<()> {
+        let bound_provider = bound_selection_field(bound, "modelProvider")?;
+        let bound_model = bound_selection_field(bound, "model")?;
+        let bound_effort = bound_selection_field(bound, "reasoningEffort")?;
         if !self.needs_selection_evidence() {
             return Ok(());
         }
-        let field = |key: &str| {
-            bound[key]
-                .as_str()
-                .or_else(|| bound["thread"][key].as_str())
-        };
-        let provider = field("modelProvider")
+        let provider = bound_provider
             .filter(|s| !s.is_empty())
             .ok_or_else(|| DaemonError::Protocol("daemon bound provider is unavailable".into()))?;
         if self.provider.is_some_and(|requested| requested != provider) {
@@ -147,10 +180,10 @@ impl TurnIntent<'_> {
         if new_thread
             && (self
                 .model
-                .is_some_and(|requested| field("model") != Some(requested))
+                .is_some_and(|requested| bound_model != Some(requested))
                 || self
                     .effort
-                    .is_some_and(|requested| field("reasoningEffort") != Some(requested)))
+                    .is_some_and(|requested| bound_effort != Some(requested)))
         {
             return Err(DaemonError::Protocol(
                 "daemon did not bind requested new-thread model/effort".into(),
@@ -161,7 +194,7 @@ impl TurnIntent<'_> {
         }
         let model = self
             .model
-            .or_else(|| field("model"))
+            .or(bound_model)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| DaemonError::Protocol("daemon bound model is unavailable".into()))?;
         let mut cursor = None::<String>;
@@ -272,6 +305,460 @@ impl From<io::Error> for DaemonError {
 }
 
 pub type Result<T> = std::result::Result<T, DaemonError>;
+
+/// The admission owner resolves this once. A durable binding is never
+/// reinterpreted through a current profile label or environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CodexRoute {
+    Home { home: PathBuf, tmpdir: PathBuf },
+    Socket { path: PathBuf },
+}
+
+/// Non-secret evidence from the official account/read response. Upstream
+/// retains ownership of credentials; no synthetic account or user ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexAuthEvidence {
+    pub requires_openai_auth: bool,
+    pub account_type: Option<String>,
+    pub user_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexBinding {
+    pub route: CodexRoute,
+    pub reported_home: PathBuf,
+    pub auth: CodexAuthEvidence,
+}
+
+fn absolute_route_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        && !path.as_os_str().as_encoded_bytes().contains(&0)
+}
+
+/// Named profile path checking is shared; the entrypoints deliberately
+/// retain their different default/explicit-name and missing-profile policies.
+pub fn named_profile_home(
+    home: &Path,
+    name: &str,
+    require_existing: bool,
+) -> std::result::Result<PathBuf, String> {
+    if !absolute_route_path(home)
+        || name.is_empty()
+        || Path::new(name).components().count() != 1
+        || !matches!(
+            Path::new(name).components().next(),
+            Some(Component::Normal(_))
+        )
+        || name.contains('\0')
+    {
+        return Err("invalid codex profile path".to_owned());
+    }
+    let base = home.join(".local/share/codex/manager/profiles");
+    let pdir = base.join(name);
+    let dir = pdir.join("home");
+    let uid = unsafe { libc::geteuid() };
+    for check in [&base, &pdir, &dir] {
+        match fs::symlink_metadata(check) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() && m.uid() == uid => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !require_existing => (),
+            _ => {
+                return Err(format!(
+                    "unsafe or unavailable codex profile path: {}",
+                    check.display()
+                ))
+            }
+        }
+    }
+    Ok(dir)
+}
+
+#[derive(Debug)]
+pub enum CodexConnectError {
+    Route(&'static str),
+    RouteResolution(String),
+    Daemon(DaemonError),
+    OwnerEvidence(String),
+}
+
+impl fmt::Display for CodexConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Route(code) => f.write_str(code),
+            Self::RouteResolution(detail) | Self::OwnerEvidence(detail) => f.write_str(detail),
+            Self::Daemon(e) => write!(f, "codex_daemon_unavailable: {e}"),
+        }
+    }
+}
+
+impl CodexRoute {
+    pub fn home(home: &Path, tmpdir: &Path) -> std::result::Result<Self, String> {
+        if !absolute_route_path(home) || !absolute_route_path(tmpdir) {
+            return Err("codex_home_route_not_absolute".to_owned());
+        }
+        let home =
+            fs::canonicalize(home).map_err(|e| format!("codex_home_route_unavailable: {e}"))?;
+        let tmpdir =
+            fs::canonicalize(tmpdir).map_err(|e| format!("codex_tmpdir_route_unavailable: {e}"))?;
+        Ok(Self::Home { home, tmpdir })
+    }
+
+    pub fn socket(path: &Path) -> std::result::Result<Self, String> {
+        if !absolute_route_path(path) {
+            return Err("codex_socket_route_not_absolute".to_owned());
+        }
+        Ok(Self::Socket {
+            path: path.to_owned(),
+        })
+    }
+
+    fn connect(
+        &self,
+        timeout: Duration,
+        client_name: &str,
+        client_version: &str,
+    ) -> std::result::Result<DaemonClient, CodexConnectError> {
+        match self {
+            Self::Home { home, tmpdir } => {
+                if !absolute_route_path(home)
+                    || !absolute_route_path(tmpdir)
+                    || fs::canonicalize(home).ok().as_ref() != Some(home)
+                    || fs::canonicalize(tmpdir).ok().as_ref() != Some(tmpdir)
+                {
+                    return Err(CodexConnectError::Route("codex_home_route_changed"));
+                }
+                DaemonClient::connect(home, tmpdir, timeout, client_name, client_version)
+            }
+            Self::Socket { path } => {
+                if !absolute_route_path(path) {
+                    return Err(CodexConnectError::Route("codex_socket_route_not_absolute"));
+                }
+                DaemonClient::connect_socket_path(path, timeout, client_name, client_version)
+            }
+        }
+        .map_err(CodexConnectError::Daemon)
+    }
+
+    /// Connect and verify owner evidence on that very connection, before
+    /// returning a client usable for owner-scoped reads or effects.
+    pub fn connect_bound(
+        &self,
+        timeout: Duration,
+        client_name: &str,
+        client_version: &str,
+    ) -> std::result::Result<(DaemonClient, CodexBinding), CodexConnectError> {
+        let mut client = self.connect(timeout, client_name, client_version)?;
+        let binding = self
+            .connection_evidence(&mut client)
+            .map_err(CodexConnectError::OwnerEvidence)?;
+        Ok((client, binding))
+    }
+
+    fn connection_evidence(
+        &self,
+        client: &mut DaemonClient,
+    ) -> std::result::Result<CodexBinding, String> {
+        let reported_home = client
+            .reported_home()
+            .filter(|p| absolute_route_path(p))
+            .ok_or("codex_reported_home_unconfirmed")?
+            .to_path_buf();
+        if let Self::Home { home, .. } = self {
+            if fs::canonicalize(&reported_home).ok().as_ref() != Some(home) {
+                return Err("codex_reported_home_mismatch".to_owned());
+            }
+        }
+        let response = client
+            .call("account/read", json!({"refreshToken":false}))
+            .map_err(|e| format!("codex_authentication_unavailable: {e}"))?;
+        let auth = CodexAuthEvidence::from_response(&response)?;
+        Ok(CodexBinding {
+            route: self.clone(),
+            reported_home,
+            auth,
+        })
+    }
+}
+
+impl CodexAuthEvidence {
+    fn from_response(response: &Value) -> std::result::Result<Self, String> {
+        let malformed = || "codex_authentication_evidence_unconfirmed".to_owned();
+        let requires_openai_auth = response["requiresOpenaiAuth"]
+            .as_bool()
+            .ok_or_else(malformed)?;
+        let account_type = match response.get("account") {
+            None | Some(Value::Null) if !requires_openai_auth => None,
+            None | Some(Value::Null) => return Err("codex_authentication_required".to_owned()),
+            Some(account) => Some(
+                account["type"]
+                    .as_str()
+                    .filter(|s| matches!(*s, "apiKey" | "chatgpt" | "amazonBedrock" | "gcp"))
+                    .ok_or_else(malformed)?
+                    .to_owned(),
+            ),
+        };
+        let user_id = match response.get("userId") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(malformed)?
+                    .to_owned(),
+            ),
+        };
+        if account_type.as_deref() == Some("chatgpt") && user_id.is_none() {
+            return Err("codex_chatgpt_user_identity_unavailable".to_owned());
+        }
+        if account_type.is_none() && user_id.is_some() {
+            return Err(malformed());
+        }
+        Ok(Self {
+            requires_openai_auth,
+            account_type,
+            user_id,
+        })
+    }
+}
+
+impl CodexBinding {
+    pub fn connect(
+        &self,
+        timeout: Duration,
+        client_name: &str,
+        client_version: &str,
+    ) -> std::result::Result<DaemonClient, String> {
+        let (client, observed) = self
+            .route
+            .connect_bound(timeout, client_name, client_version)
+            .map_err(|e| e.to_string())?;
+        if observed != *self {
+            return Err("codex_bound_identity_mismatch".to_owned());
+        }
+        Ok(client)
+    }
+}
+
+/// Protocol-level target, not a profile/session policy. Loaded existing
+/// threads preserve their deliberate turn-level model and effort choices.
+#[derive(Clone, Copy)]
+pub enum ThreadTarget<'a> {
+    New { default_cwd: Option<&'a str> },
+    Resume(&'a str),
+    Loaded(&'a str),
+}
+
+/// The actual assigned identity must be synchronously persisted by the
+/// caller's rightful owner. This helper never owns a receipt or Work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignedIdentity<'a> {
+    Thread(&'a str),
+    Turn {
+        thread_id: &'a str,
+        turn_id: &'a str,
+    },
+}
+
+#[derive(Debug)]
+pub enum DispatchFailure {
+    Preflight(String),
+    ThreadUncertain(String),
+    ThreadRecord {
+        thread_id: String,
+        detail: String,
+    },
+    Selection {
+        thread_id: String,
+        thread_mutated: bool,
+        detail: String,
+    },
+    TurnUncertain {
+        thread_id: String,
+        detail: String,
+    },
+    TurnRecord {
+        thread_id: String,
+        turn_id: String,
+        detail: String,
+    },
+}
+
+impl fmt::Display for DispatchFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Preflight(detail) => write!(f, "codex_preflight_failed: {detail}"),
+            Self::ThreadUncertain(detail) => {
+                write!(f, "codex_thread_identity_unconfirmed: {detail}")
+            }
+            Self::ThreadRecord { thread_id, detail } => write!(
+                f,
+                "codex_thread_identity_persistence_unconfirmed: {thread_id}: {detail}"
+            ),
+            Self::Selection { detail, .. } => {
+                write!(f, "codex_selection_rejected_before_turn: {detail}")
+            }
+            Self::TurnUncertain { thread_id, detail } => {
+                write!(f, "codex_turn_identity_unconfirmed: {thread_id}: {detail}")
+            }
+            Self::TurnRecord {
+                thread_id,
+                turn_id,
+                detail,
+            } => write!(
+                f,
+                "codex_turn_identity_persistence_unconfirmed: {thread_id}/{turn_id}: {detail}"
+            ),
+        }
+    }
+}
+
+fn assigned_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| {
+        !id.is_empty() && id.len() <= 512 && id.trim() == *id && !id.chars().any(char::is_control)
+    })
+}
+
+/// Verify an exact official thread/read snapshot before interpreting its
+/// turn history. NotLoaded, malformed or a different thread is unavailable.
+pub fn exact_thread<'a>(raw: &'a Value, thread_id: &str) -> std::result::Result<&'a Value, String> {
+    let thread = &raw["thread"];
+    if assigned_id(&thread["id"]) != Some(thread_id) {
+        return Err("codex_observation_thread_mismatch".to_owned());
+    }
+    if !matches!(
+        thread["status"]["type"].as_str(),
+        Some("idle" | "active" | "systemError")
+    ) {
+        return Err("codex_thread_snapshot_unavailable".to_owned());
+    }
+    Ok(thread)
+}
+
+/// Exact turn lookup never substitutes a different turn for missing identity.
+pub fn exact_turn<'a>(thread: &'a Value, turn_id: &str) -> std::result::Result<&'a Value, String> {
+    let turns = thread["turns"]
+        .as_array()
+        .ok_or("codex_turn_history_unconfirmed")?;
+    let mut found = turns
+        .iter()
+        .filter(|t| assigned_id(&t["id"]) == Some(turn_id));
+    let turn = found.next().ok_or("codex_original_turn_unavailable")?;
+    if found.next().is_some()
+        || !matches!(
+            turn["status"].as_str(),
+            Some("completed" | "failed" | "interrupted" | "inProgress")
+        )
+    {
+        return Err("codex_original_turn_unconfirmed".to_owned());
+    }
+    Ok(turn)
+}
+
+/// Official agentMessage and the supported legacy assistant aliases.
+/// An explicitly non-assistant role on a legacy message is not output.
+pub fn is_assistant_item(item: &Value) -> bool {
+    match item["type"].as_str() {
+        Some("agentMessage") => true,
+        Some("assistantMessage" | "message") => item
+            .get("role")
+            .is_none_or(|role| role.is_null() || role == "assistant"),
+        _ => false,
+    }
+}
+
+/// A full item view is necessary but not sufficient for available assistant
+/// output. Validate output-bearing fields once, before any consumer selects
+/// text. Unknown typed non-output items remain opaque, never assistant text.
+/// An empty full view (or empty valid text) is available empty output.
+pub fn checked_turn_items(turn: &Value) -> Option<&[Value]> {
+    if turn.get("itemsView").is_some_and(|view| view != "full") {
+        return None;
+    }
+    let items = turn["items"].as_array()?;
+    for item in items {
+        if item["type"].as_str().is_none_or(str::is_empty) {
+            return None;
+        }
+        // Legacy role discriminators must not silently turn a malformed
+        // assistant item into an unrelated item. Known non-assistant
+        // generic message roles remain opaque.
+        if matches!(item["type"].as_str(), Some("assistantMessage" | "message")) {
+            if let Some(role) = item.get("role").filter(|role| !role.is_null()) {
+                let role = role.as_str().filter(|role| !role.is_empty())?;
+                if item["type"] == "assistantMessage" && role != "assistant" {
+                    return None;
+                }
+            }
+        }
+        if !is_assistant_item(item) {
+            continue;
+        }
+        let direct = match item.get("text") {
+            Some(Value::String(_)) => true,
+            None | Some(Value::Null) => false,
+            _ => return None,
+        };
+        // The stock agentMessage schema requires a string text, not a
+        // content fallback. Legacy aliases may have only content.
+        if item["type"] == "agentMessage" && !direct {
+            return None;
+        }
+        let content = match item.get("content") {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    if !part.is_object()
+                        || part
+                            .get("type")
+                            .is_some_and(|kind| kind.as_str().is_none_or(str::is_empty))
+                        || (is_text_content_part(part) && !part["text"].is_string())
+                    {
+                        return None;
+                    }
+                }
+                true
+            }
+            _ => return None,
+        };
+        if !direct && !content {
+            return None;
+        }
+    }
+    Some(items)
+}
+
+/// Resolve the current active target, including an optional explicit
+/// expected ID; a non-active or conflicting target is not a mutation grant.
+pub fn active_turn(
+    thread: &Value,
+    expected: Option<&str>,
+) -> std::result::Result<Option<String>, String> {
+    let turns = thread["turns"]
+        .as_array()
+        .ok_or("codex_turn_history_unconfirmed")?;
+    let mut found = turns.iter().filter(|t| t["status"] == "inProgress");
+    let Some(turn) = found.next() else {
+        return if thread["status"]["type"] == "idle" && expected.is_none() {
+            Ok(None)
+        } else {
+            Err("codex_active_turn_unconfirmed".to_owned())
+        };
+    };
+    let id = assigned_id(&turn["id"]).ok_or("codex_active_turn_unconfirmed")?;
+    if found.next().is_some()
+        || thread["status"]["type"] != "active"
+        || expected.is_some_and(|expected| expected != id)
+    {
+        return Err("codex_active_turn_unconfirmed".to_owned());
+    }
+    // Reject duplicate identities even if only one copy says inProgress.
+    exact_turn(thread, id)?;
+    Ok(Some(id.to_owned()))
+}
 
 /// Holds any open temporary directory FD required to keep `/proc/self/fd/<fd>/...` valid.
 pub struct ResolvedSocket {
@@ -792,6 +1279,154 @@ impl DaemonClient {
         ThreadSummary::from_thread_value(thread)
     }
 
+    /// Dispatch one official thread/turn sequence. RPC errors in a mutating
+    /// phase are not positive no-effect evidence. The callbacks are the
+    /// caller's durable boundaries and must succeed before proceeding.
+    pub fn dispatch_turn(
+        &mut self,
+        target: ThreadTarget<'_>,
+        intent: TurnIntent<'_>,
+        prompt: &str,
+        mut record: impl FnMut(AssignedIdentity<'_>) -> std::result::Result<(), String>,
+    ) -> std::result::Result<(String, String), DispatchFailure> {
+        use DispatchFailure as Failure;
+        intent.validate().map_err(Failure::Preflight)?;
+        let existing = match target {
+            ThreadTarget::New { .. } => None,
+            ThreadTarget::Resume(id) | ThreadTarget::Loaded(id) => Some(id),
+        };
+        let mutated = !matches!(target, ThreadTarget::Loaded(_));
+        let bound = match target {
+            ThreadTarget::New { default_cwd } => self.call(
+                "thread/start",
+                TurnIntent {
+                    cwd: intent.cwd.or(default_cwd),
+                    ..intent
+                }
+                .thread_start(),
+            ),
+            ThreadTarget::Resume(id) => self.call("thread/resume", intent.thread_resume(id)),
+            ThreadTarget::Loaded(id) => self.read_thread_raw(id, false),
+        }
+        .map_err(|e| {
+            if mutated {
+                Failure::ThreadUncertain(e.to_string())
+            } else {
+                Failure::Preflight(e.to_string())
+            }
+        })?;
+        let thread_id = assigned_id(&bound["thread"]["id"])
+            .filter(|id| {
+                existing.is_none_or(|expected| expected == *id)
+                    && bound
+                        .get("threadId")
+                        .is_none_or(|v| assigned_id(v) == Some(*id))
+            })
+            .ok_or_else(|| {
+                if mutated {
+                    Failure::ThreadUncertain("missing or mismatched thread identity".into())
+                } else {
+                    Failure::Preflight("codex_observation_thread_mismatch".into())
+                }
+            })?
+            .to_owned();
+        if !mutated {
+            exact_thread(&bound, &thread_id).map_err(Failure::Preflight)?;
+            // No mutation has happened, so failed read-only selection
+            // validation can release the exact original claim.
+            intent
+                .validate_bound(self, &bound, false)
+                .map_err(|e| Failure::Selection {
+                    thread_id: thread_id.clone(),
+                    thread_mutated: false,
+                    detail: e.to_string(),
+                })?;
+        }
+        record(AssignedIdentity::Thread(&thread_id)).map_err(|detail| Failure::ThreadRecord {
+            thread_id: thread_id.clone(),
+            detail,
+        })?;
+        if mutated {
+            intent
+                .validate_bound(self, &bound, existing.is_none())
+                .map_err(|e| Failure::Selection {
+                    thread_id: thread_id.clone(),
+                    thread_mutated: true,
+                    detail: e.to_string(),
+                })?;
+        }
+        let response = self
+            .call("turn/start", intent.turn_start(&thread_id, prompt))
+            .map_err(|e| Failure::TurnUncertain {
+                thread_id: thread_id.clone(),
+                detail: e.to_string(),
+            })?;
+        let turn_id = assigned_id(&response["turn"]["id"])
+            .filter(|id| {
+                response
+                    .get("turnId")
+                    .is_none_or(|v| assigned_id(v) == Some(*id))
+                    && response
+                        .get("threadId")
+                        .is_none_or(|v| assigned_id(v) == Some(thread_id.as_str()))
+            })
+            .ok_or_else(|| Failure::TurnUncertain {
+                thread_id: thread_id.clone(),
+                detail: "missing or mismatched turn identity".into(),
+            })?
+            .to_owned();
+        record(AssignedIdentity::Turn {
+            thread_id: &thread_id,
+            turn_id: &turn_id,
+        })
+        .map_err(|detail| Failure::TurnRecord {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            detail,
+        })?;
+        Ok((thread_id, turn_id))
+    }
+
+    pub fn steer_exact(&mut self, thread_id: &str, turn_id: &str, prompt: &str) -> Result<()> {
+        let response = self.call(
+            "turn/steer",
+            json!({
+                "threadId":thread_id, "expectedTurnId":turn_id,
+                "input":[{"type":"text","text":prompt}]
+            }),
+        )?;
+        if assigned_id(&response["turnId"]) != Some(turn_id)
+            || response
+                .get("threadId")
+                .is_some_and(|v| assigned_id(v) != Some(thread_id))
+        {
+            return Err(DaemonError::Protocol(
+                "steer acknowledgement identity unconfirmed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn interrupt_exact(&mut self, thread_id: &str, turn_id: &str) -> Result<()> {
+        let response = self.call(
+            "turn/interrupt",
+            json!({"threadId":thread_id,"turnId":turn_id}),
+        )?;
+        if !response.is_object()
+            || response
+                .get("threadId")
+                .is_some_and(|v| assigned_id(v) != Some(thread_id))
+            || response
+                .get("turnId")
+                .is_some_and(|v| assigned_id(v) != Some(turn_id))
+        {
+            return Err(DaemonError::Protocol(
+                "interrupt acknowledgement unconfirmed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn list_threads(&mut self, limit: u32, cursor: Option<&str>) -> Result<ThreadListPage> {
         let mut params = json!({ "limit": limit });
         if let Some(c) = cursor {
@@ -1209,6 +1844,151 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn pinned_route_and_nonsecret_auth_are_exact() {
+        let root = temp_dir("dr");
+        let home = root.join("home");
+        let tmp = root.join("tmp");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&tmp).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        let route = CodexRoute::home(&alias, &tmp).unwrap();
+        assert_eq!(route, CodexRoute::home(&home, &tmp).unwrap());
+        assert_eq!(serde_json::to_value(&route).unwrap()["kind"], "home");
+        let socket = CodexRoute::socket(&alias).unwrap();
+        assert_ne!(socket, route);
+        assert_eq!(serde_json::to_value(&socket).unwrap()["path"], json!(alias));
+        let replacement = root.join("replacement");
+        fs::rename(&home, &replacement).unwrap();
+        std::os::unix::fs::symlink(&replacement, &home).unwrap();
+        assert!(matches!(
+            route.connect(Duration::from_millis(1), "fixture", "1"),
+            Err(CodexConnectError::Route("codex_home_route_changed"))
+        ));
+        assert!(CodexRoute::socket(Path::new("relative")).is_err());
+        assert!(
+            CodexAuthEvidence::from_response(&json!({"requiresOpenaiAuth":true,
+            "account":{"type":"chatgpt"}}))
+            .is_err()
+        );
+        for kind in ["apiKey", "amazonBedrock", "gcp"] {
+            let evidence = CodexAuthEvidence::from_response(&json!({"requiresOpenaiAuth":true,
+                "account":{"type":kind}}))
+            .unwrap();
+            assert_eq!(evidence.account_type.as_deref(), Some(kind));
+            assert!(evidence.user_id.is_none());
+        }
+        let noauth =
+            CodexAuthEvidence::from_response(&json!({"requiresOpenaiAuth":false,"account":null}))
+                .unwrap();
+        assert!(noauth.account_type.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exact_observation_never_uses_newer_or_partial_turn_as_original() {
+        let mut raw = json!({"thread":{"id":"t","status":{"type":"active"},
+            "turns":[{"id":"original","status":"completed","items":[],"itemsView":"notLoaded"},
+            {"id":"new","status":"inProgress","items":[],"itemsView":"full"}]}});
+        let thread = exact_thread(&raw, "t").unwrap();
+        assert_eq!(
+            exact_turn(thread, "original").unwrap()["status"],
+            "completed"
+        );
+        assert!(checked_turn_items(exact_turn(thread, "original").unwrap()).is_none());
+        assert!(exact_turn(thread, "absent").is_err());
+        assert_eq!(active_turn(thread, None).unwrap().as_deref(), Some("new"));
+        assert!(active_turn(thread, Some("original")).is_err());
+        assert!(exact_thread(&raw, "wrong").is_err());
+        raw["thread"]["status"]["type"] = json!("notLoaded");
+        assert!(exact_thread(&raw, "t").is_err());
+        raw["thread"]["status"]["type"] = json!("active");
+        let duplicate = raw["thread"]["turns"][1].clone();
+        raw["thread"]["turns"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
+        assert!(active_turn(exact_thread(&raw, "t").unwrap(), None).is_err());
+    }
+
+    #[test]
+    fn checked_output_never_discards_malformed_recognized_assistant_items() {
+        for bad in [
+            json!({"type":"agentMessage"}),
+            json!({"type":"agentMessage","text":null}),
+            json!({"type":"agentMessage","text":3}),
+            json!({"type":"agentMessage","content":[{"text":"not official text"}]}),
+            json!({"type":"assistantMessage","content":[{"type":"text"}]}),
+            json!({"type":"message","role":"assistant","text":false}),
+            json!({"type":"message","role":4,"text":"malformed role"}),
+            json!({"type":"assistantMessage","role":"tool","text":"contradictory role"}),
+            json!({"type":"assistantMessage","content":[{"type":null,"text":"malformed part"}]}),
+            json!(null),
+        ] {
+            assert!(checked_turn_items(
+                &json!({"items":[{"type":"agentMessage","text":"partial"},bad]})
+            )
+            .is_none());
+        }
+        for items in [
+            json!([]),
+            json!([{"type":"reasoning","text":"private"},{"type":"userMessage","content":[{"text":"user"}]},{"type":"commandExecution","text":"tool"}]),
+            json!([{"type":"agentMessage","text":""},{"type":"assistantMessage","content":[{"type":"output_text","text":"visible"},{"type":"reasoning","text":"private"}]}]),
+        ] {
+            assert!(checked_turn_items(&json!({"items":items})).is_some());
+        }
+        assert_eq!(
+            extract_item_text(
+                &json!({"content":[{"type":"output_text","text":"visible"},{"type":"reasoning","text":"private"}]}),
+                |_| true,
+                |_| true
+            ),
+            Some("visible".into())
+        );
+        assert!(!is_assistant_item(
+            &json!({"type":"message","role":"user","text":"user"})
+        ));
+        assert!(!is_assistant_item(
+            &json!({"type":"reasoning","text":"private"})
+        ));
+        assert!(checked_turn_items(&json!({"itemsView":"summary","items":[]})).is_none());
+    }
+
+    #[test]
+    fn bound_selection_distinguishes_omission_nullable_model_and_explicit_null_effort() {
+        assert_eq!(
+            bound_selection_field(&json!({"model":"m","thread":{"model":null}}), "model").unwrap(),
+            Some("m")
+        );
+        assert_eq!(
+            bound_selection_field(
+                &json!({"thread":{"reasoningEffort":"high"}}),
+                "reasoningEffort"
+            )
+            .unwrap(),
+            Some("high")
+        );
+        assert_eq!(
+            bound_selection_field(
+                &json!({"reasoningEffort":null,"thread":{"reasoningEffort":null}}),
+                "reasoningEffort"
+            )
+            .unwrap(),
+            None
+        );
+        assert!(bound_selection_field(
+            &json!({"reasoningEffort":null,"thread":{"reasoningEffort":"high"}}),
+            "reasoningEffort"
+        )
+        .is_err());
+        assert!(bound_selection_field(
+            &json!({"modelProvider":"p","thread":{"modelProvider":null}}),
+            "modelProvider"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn item_text_preserves_caller_fallback_and_part_policies() {
         let item = json!({"text":"","content":[{"text":""},{"text":"first"},{"text":17},{"text":" "},{"text":"last"},{"text":""}]});
         assert_eq!(
@@ -1294,7 +2074,7 @@ mod tests {
 
     #[test]
     fn mock_ws_daemon_rpc_notifications_ping_fragmentation_and_busy_detection() {
-        let root = temp_dir("codex-dc-ws");
+        let root = temp_dir("dw");
         let tmp_sub = root.join("tmp");
         let home = root.join("home");
         fs::create_dir_all(tmp_sub.join("10593")).unwrap();

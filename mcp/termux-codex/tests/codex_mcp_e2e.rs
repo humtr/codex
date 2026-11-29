@@ -28,7 +28,7 @@ fn temp_dir(prefix: &str) -> PathBuf {
 
 #[test]
 fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions() {
-    let root = temp_dir("termux-codex-e2e");
+    let root = temp_dir("ce");
     let home = root.join("home");
     let tmp = root.join("tmp");
     let rcpt = root.join("rcpt");
@@ -48,6 +48,7 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
     let turn_start_count = Arc::new(AtomicUsize::new(0));
     let turn_count_srv = Arc::clone(&turn_start_count);
 
+    let reported_home = fs::canonicalize(&codex_home).unwrap();
     // Mock official app-server daemon handling multiple sequential connections!
     let server = thread::spawn(move || {
         let mut active_steer_phase = false;
@@ -79,10 +80,16 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                 let method = msg["method"].as_str().unwrap_or("");
                 let id = msg.get("id").and_then(Value::as_u64);
                 let resp = match method {
-                    "initialize" => {
-                        Some(json!({"id": id, "result": {"userAgent": "mock/0.171.0"}}))
-                    }
+                    "initialize" => Some(
+                        json!({"id": id, "result": {"userAgent": "mock/0.171.0", "codexHome":reported_home}}),
+                    ),
                     "initialized" => None,
+                    "account/read" => {
+                        assert_eq!(msg["params"]["refreshToken"], false);
+                        Some(
+                            json!({"id":id,"result":{"requiresOpenaiAuth":true,"account":{"type":"chatgpt"},"userId":"fixture-owner"}}),
+                        )
+                    }
                     "thread/loaded/list" => {
                         Some(json!({"id": id, "result": {"data": ["tid-1"], "nextCursor": null}}))
                     }
@@ -169,6 +176,10 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                                     }
                                 }
                             }))
+                        } else if tid == "tid-interrupt" {
+                            Some(
+                                json!({"id":id,"result":{"thread":{"id":tid,"status":{"type":"active","activeFlags":[]},"turns":[{"id":"turn-int-live","status":"inProgress","items":[]}]}}}),
+                            )
                         } else {
                             Some(json!({
                                 "id": id,
@@ -190,10 +201,11 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                     "turn/steer" => {
                         assert_eq!(msg["params"]["expectedTurnId"], "turn-live-9");
                         active_steer_phase = true;
-                        Some(json!({"id": id, "result": {}}))
+                        Some(json!({"id": id, "result": {"turnId":"turn-live-9"}}))
                     }
                     "turn/interrupt" => {
-                        assert_eq!(msg["params"]["turnId"], "turn-live-9");
+                        assert_eq!(msg["params"]["threadId"], "tid-interrupt");
+                        assert_eq!(msg["params"]["turnId"], "turn-int-live");
                         Some(json!({"id": id, "result": {}}))
                     }
                     "thread/name/set" => Some(json!({"id": id, "result": {}})),
@@ -231,7 +243,7 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
         // Steer with auto-resolved expected_turn_id
         json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"steer","call_id":"c-steer-1","thread_id":"tid-steer","prompt":"change course","wait_ms":1000}}}),
         // Interrupt with explicit turn_id
-        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"interrupt","call_id":"c-int-1","thread_id":"tid-steer","turn_id":"turn-live-9"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"interrupt","call_id":"c-int-1","thread_id":"tid-interrupt","turn_id":"turn-int-live"}}}),
         // Extension catalog + call (thread_rename + account_usage)
         json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"thread_rename","arguments":{"thread_id":"tid-new-1","name":"Renamed"}}}}),
         json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"account_usage","arguments":{}}}}),
@@ -263,10 +275,12 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
         )
         .unwrap();
     for index in 0..512 {
-        let path = store.receipt_path(&format!("retention-fixture-{index}"));
-        store
-            .commit(&path, "fixture", &json!({"state":"settled"}))
-            .unwrap();
+        let id = format!("retention-fixture-{index}");
+        let mcp_kit::ReceiptClaim::Acquired(token) = store.claim(&id, "fixture", &["fixture"])
+        else {
+            panic!("fixture claim failed");
+        };
+        store.commit(&token, &json!({"state":"settled","thread_id":"fixture","turn_id":"fixture","turn_status":"completed","executed":true})).unwrap();
     }
     writeln!(stdin, "{}", reqs[5]).unwrap();
     let mut expired = reqs[4].clone();
@@ -389,7 +403,7 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
 
     // 2) Stopped daemon returns codex_daemon_not_running WITHOUT poisoning call_id;
     //    starting the daemon afterward allows the SAME call_id to succeed!
-    let root = temp_dir("termux-codex-neg");
+    let root = temp_dir("cn");
     let home = root.join("home");
     let tmp = root.join("tmp");
     let rcpt = root.join("rcpt");
@@ -475,6 +489,7 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
     )
     .unwrap();
 
+    let reported_home = fs::canonicalize(&codex_home).unwrap();
     let srv = thread::spawn(move || {
         for (conn_idx, conn) in listener.incoming().take(2).enumerate() {
             let stream = conn.unwrap();
@@ -504,10 +519,16 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
                 let method = msg["method"].as_str().unwrap_or("");
                 let id = msg.get("id").and_then(Value::as_u64);
                 let resp = match method {
-                    "initialize" => {
-                        Some(json!({"id": id, "result": {"userAgent": "mock/0.171.0"}}))
-                    }
+                    "initialize" => Some(
+                        json!({"id": id, "result": {"userAgent": "mock/0.171.0", "codexHome":reported_home}}),
+                    ),
                     "initialized" => None,
+                    "account/read" => {
+                        assert_eq!(msg["params"]["refreshToken"], false);
+                        Some(
+                            json!({"id":id,"result":{"requiresOpenaiAuth":true,"account":{"type":"chatgpt"},"userId":"fixture-owner"}}),
+                        )
+                    }
                     "thread/start" => {
                         Some(json!({"id": id, "result": {"thread": {"id": "tid-rec"}}}))
                     }
@@ -568,6 +589,782 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+// These fixtures run the actual compiled stdio MCP and the stock WebSocket
+// request/response shapes, never a real inference engine or account.
+fn fixture_call(
+    root: &std::path::Path,
+    configured: Option<&std::path::Path>,
+    args: Value,
+) -> Value {
+    fixture_tool_call(root, configured, "codex_turn", args)
+}
+
+fn fixture_tool_call(
+    root: &std::path::Path,
+    configured: Option<&std::path::Path>,
+    tool: &str,
+    args: Value,
+) -> Value {
+    let mut command = Command::new(bin());
+    command
+        .env("HOME", root.join("home"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("TERMUX_CODEX_RECEIPT_DIR", root.join("rcpt"))
+        .env_remove("CODEX_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !root.join("home").is_dir() {
+        command.env_remove("HOME");
+    }
+    if let Some(home) = configured {
+        command.env("CODEX_HOME", home);
+    }
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+    )
+    .unwrap();
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}})).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reply: Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap()).unwrap();
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+fn fixture_listener(root: &std::path::Path, home: &std::path::Path) -> UnixListener {
+    fs::create_dir_all(home.join("app-server-control")).unwrap();
+    fs::create_dir_all(root.join("tmp")).unwrap();
+    let sock = root.join("tmp/s");
+    let listener = UnixListener::bind(&sock).unwrap();
+    std::os::unix::fs::symlink(
+        "/proc/self/fd/35/s",
+        home.join("app-server-control/app-server-control.sock"),
+    )
+    .unwrap();
+    listener
+}
+
+fn fixture_record(root: &std::path::Path, call: &str) -> Value {
+    let path = root
+        .join("rcpt")
+        .join(format!("{}.json", mcp_kit::sha256_hex(call.as_bytes())));
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn fixture_server(
+    listener: UnixListener,
+    count: usize,
+    home: PathBuf,
+    respond: impl FnMut(usize, &Value) -> Option<Value> + Send + 'static,
+) -> thread::JoinHandle<()> {
+    fixture_server_init(
+        listener,
+        count,
+        json!({"codexHome":home,"userAgent":"stock-protocol-fixture"}),
+        respond,
+    )
+}
+
+fn fixture_server_init(
+    listener: UnixListener,
+    count: usize,
+    init: Value,
+    mut respond: impl FnMut(usize, &Value) -> Option<Value> + Send + 'static,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        for index in 0..count {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        thread::sleep(std::time::Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("missing fixture connection {index}: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+                .unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut key = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                        key = v.trim().to_owned();
+                    }
+                }
+            }
+            write!(writer,"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",ws_accept(&key)).unwrap();
+            while let Some(msg) = read_ws_json(&mut reader) {
+                let reply = match msg["method"].as_str().unwrap() {
+                    "initialize" => {
+                        json!({"id":msg["id"],"result":init})
+                    }
+                    "initialized" => continue,
+                    _ => match respond(index, &msg) {
+                        Some(v) => v,
+                        None => break,
+                    },
+                };
+                send_ws_unmasked(&mut writer, reply.to_string().as_bytes());
+            }
+        }
+    })
+}
+
+#[test]
+fn every_live_standalone_entrypoint_requires_same_connection_owner_evidence() {
+    let calls = [
+        ("codex_status", json!({})),
+        ("codex_threads", json!({"action":"list"})),
+        ("codex_threads", json!({"action":"read","thread_id":"t"})),
+        (
+            "codex_threads",
+            json!({"action":"items","thread_id":"t","turn_id":"v"}),
+        ),
+        (
+            "codex_call",
+            json!({"action":"thread_rename","arguments":{"thread_id":"t","name":"new"}}),
+        ),
+        (
+            "codex_call",
+            json!({"action":"account_usage","arguments":{}}),
+        ),
+        ("codex_call", json!({"action":"models_list","arguments":{}})),
+    ];
+    for case in 0..14 {
+        let root = temp_dir("cb");
+        let home = root.join("home/.codex");
+        let listener = fixture_listener(&root, &home);
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        let init = match case {
+            0 => json!({"codexHome":other}),
+            1 => json!({"codexHome":12}),
+            2 => json!({}),
+            _ => json!({"codexHome":fs::canonicalize(&home).unwrap()}),
+        };
+        let mut checked_index = None;
+        let mut account_calls = 0;
+        let server = fixture_server_init(listener, calls.len(), init, move |index, msg| {
+            assert!(
+                case >= 3,
+                "wrong/malformed home must reject before account or domain RPC: {msg}"
+            );
+            let method = msg["method"].as_str().unwrap();
+            let result = if method == "account/read" {
+                assert_eq!(msg["params"]["refreshToken"], false);
+                assert_ne!(checked_index, Some(index));
+                account_calls += 1;
+                assert_eq!(account_calls, index + 1);
+                checked_index = Some(index);
+                match case {
+                    3 => json!({"requiresOpenaiAuth":true,"account":{"type":"chatgpt"}}),
+                    4 => {
+                        json!({"requiresOpenaiAuth":"true","account":{"type":"chatgpt"},"userId":"fixture"})
+                    }
+                    5 => json!({"requiresOpenaiAuth":true,"account":null}),
+                    6 => {
+                        json!({"requiresOpenaiAuth":true,"account":{"type":"chatgpt"},"userId":"fixture"})
+                    }
+                    7 => json!({"requiresOpenaiAuth":false,"account":null}),
+                    8 => json!({"requiresOpenaiAuth":true,"account":{"type":"apiKey"}}),
+                    9 => json!({"requiresOpenaiAuth":false,"account":{"type":"amazonBedrock"}}),
+                    10 => json!({"requiresOpenaiAuth":false,"account":{"type":"gcp"}}),
+                    11 => json!({"account":{"type":"apiKey"}}),
+                    12 => json!({"requiresOpenaiAuth":true,"account":{"type":42}}),
+                    _ => {
+                        json!({"requiresOpenaiAuth":true,"account":{"type":"chatgpt"},"userId":42})
+                    }
+                }
+            } else {
+                assert!(
+                    (6..=10).contains(&case),
+                    "bad auth must reject before domain RPC: {msg}"
+                );
+                assert_eq!(
+                    checked_index,
+                    Some(index),
+                    "domain RPC without same connection proof"
+                );
+                match method {
+                    "thread/loaded/list" => json!({"data":["t"]}),
+                    "thread/list" => json!({"data":[]}),
+                    "thread/read" => {
+                        json!({"thread":{"id":"t","status":{"type":"idle"},"turns":[]}})
+                    }
+                    "thread/items/list" => json!({"data":[]}),
+                    "modelProvider/list" => json!({"data":[]}),
+                    "config/read" => json!({"config":{}}),
+                    "thread/name/set" => {
+                        assert_eq!(msg["params"]["name"], "new");
+                        json!({"renamed":true})
+                    }
+                    "account/rateLimits/read" | "model/list" => json!({}),
+                    other => panic!("unexpected RPC {other}"),
+                }
+            };
+            Some(json!({"id":msg["id"],"result":result}))
+        });
+        for (tool, args) in &calls {
+            let out = fixture_tool_call(&root, Some(&home), tool, args.clone());
+            if !(6..=10).contains(&case) {
+                assert_eq!(
+                    out["error"], "codex_owner_preflight_failed",
+                    "{case} {tool} {out}"
+                );
+                assert!(
+                    out["data"].is_null()
+                        && out["loaded_threads"].is_null()
+                        && out["config"].is_null(),
+                    "{out}"
+                );
+            } else {
+                assert_eq!(out["state"], "ok", "{case} {tool} {out}");
+                if args["action"] == "thread_rename" {
+                    assert_eq!(out["data"]["renamed"], true);
+                }
+            }
+        }
+        server.join().unwrap();
+        // Catalog is local and invalid extension arguments are refused with no daemon.
+        assert!(
+            fixture_tool_call(&root, Some(&home), "codex_catalog", json!({}))["count"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        let invalid = fixture_tool_call(
+            &root,
+            Some(&home),
+            "codex_call",
+            json!({"action":"thread_rename","arguments":{"thread_id":"t"}}),
+        );
+        assert_eq!(invalid["state"], "rejected", "{invalid}");
+        assert!(invalid["expected_schema"].is_object());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn conflicting_bound_selection_preserves_prepared_thread_without_turn_or_replay() {
+    for case in 0..5 {
+        let root = temp_dir("cs");
+        let home = root.join("home/.codex");
+        let listener = fixture_listener(&root, &home);
+        let server = fixture_server(
+            listener,
+            1,
+            fs::canonicalize(&home).unwrap(),
+            move |_, msg| {
+                let result = match msg["method"].as_str().unwrap() {
+                    "account/read" => json!({"requiresOpenaiAuth":false}),
+                    "thread/start" => {
+                        let mut nested = json!({"id":"prepared","modelProvider":"p","model":"m","reasoningEffort":"high"});
+                        match case {
+                            0 | 4 => nested["modelProvider"] = json!("other"),
+                            1 => nested["model"] = json!("other"),
+                            2 => nested["reasoningEffort"] = json!("low"),
+                            _ => nested["reasoningEffort"] = Value::Null,
+                        }
+                        json!({"thread":nested,"modelProvider":"p","model":"m","reasoningEffort":"high"})
+                    }
+                    other => panic!("contradictory selection reached {other}"),
+                };
+                Some(json!({"id":msg["id"],"result":result}))
+            },
+        );
+        let mut args = json!({"action":"start","call_id":"conflict","prompt":"hello","wait_ms":0});
+        if case != 4 {
+            args["model_provider"] = json!("p");
+            args["model"] = json!("m");
+            args["reasoning_effort"] = json!("high");
+        }
+        let out = fixture_call(&root, Some(&home), args.clone());
+        assert_eq!(out["error"], "codex_selection_unconfirmed", "{out}");
+        assert_eq!(out["thread_id"], "prepared");
+        assert_eq!(out["thread_created"], true);
+        assert_eq!(out["executed"], false);
+        assert!(out["detail"]
+            .as_str()
+            .unwrap()
+            .contains("contradictory bound selection"));
+        let receipt = fixture_record(&root, "conflict");
+        assert_eq!(receipt["state"], "settled");
+        assert_eq!(receipt["progress"]["thread_id"], "prepared");
+        server.join().unwrap();
+        let replay = fixture_call(&root, None, args);
+        assert_eq!(replay["thread_id"], "prepared");
+        assert_eq!(replay["error"], "codex_selection_unconfirmed");
+        assert_eq!(replay["replayed_from_receipt"], true);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn coherent_optional_selection_and_loaded_explicit_change_are_supported() {
+    for case in 0..4 {
+        let root = temp_dir("cc");
+        let home = root.join("home/.codex");
+        let listener = fixture_listener(&root, &home);
+        let server = fixture_server(
+            listener,
+            1,
+            fs::canonicalize(&home).unwrap(),
+            move |_, msg| {
+                let result = match msg["method"].as_str().unwrap() {
+                    "account/read" => json!({"requiresOpenaiAuth":false}),
+                    "thread/start" if case < 2 => {
+                        json!({"thread":{"id":"t","modelProvider":"p","model":null,"reasoningEffort":null},"modelProvider":"p","model":"m","reasoningEffort":null})
+                    }
+                    "thread/loaded/list" if case >= 2 => {
+                        json!({"data":if case == 2 {vec!["t"]}else{vec![]}})
+                    }
+                    "thread/resume" if case == 3 => {
+                        json!({"thread":{"id":"t","modelProvider":"p","model":"old","reasoningEffort":"low"},"modelProvider":"p","model":"old","reasoningEffort":"low"})
+                    }
+                    "thread/read" if case == 2 && msg["params"]["includeTurns"] == false => {
+                        json!({"thread":{"id":"t","status":{"type":"idle"},"modelProvider":"p","model":"old","reasoningEffort":"low"}})
+                    }
+                    "model/list" => {
+                        assert_eq!(msg["params"]["modelProvider"], "p");
+                        json!({"data":[{"model":"m","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]})
+                    }
+                    "turn/start" => {
+                        if case >= 2 {
+                            assert_eq!(msg["params"]["model"], "m");
+                            assert_eq!(msg["params"]["effort"], "high");
+                        } else {
+                            assert!(msg["params"]["effort"].is_null());
+                        }
+                        json!({"turn":{"id":"v"}})
+                    }
+                    "thread/read" => {
+                        json!({"thread":{"id":"t","status":{"type":"idle"},"turns":[{"id":"v","status":"completed","items":[{"type":"userMessage","content":[]},{"type":"agentMessage","text":""},{"type":"reasoning","text":"private"}]}]}})
+                    }
+                    other => panic!("unexpected {other}"),
+                };
+                Some(json!({"id":msg["id"],"result":result}))
+            },
+        );
+        let mut args = json!({"action":"start","call_id":"coherent","prompt":"hello","wait_ms":0});
+        if case != 0 {
+            args["model"] = json!("m");
+        }
+        if case >= 2 {
+            args["thread_id"] = json!("t");
+            args["reasoning_effort"] = json!("high");
+        }
+        let out = fixture_call(&root, Some(&home), args);
+        assert_eq!(out["state"], "settled", "{case} {out}");
+        assert_eq!(out["assistant_text"], "");
+        assert_eq!(out["assistant_text_unavailable"], false);
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn terminal_malformed_assistant_output_stays_pending_until_original_is_repaired() {
+    let root = temp_dir("co");
+    let home = root.join("home/.codex");
+    let listener = fixture_listener(&root, &home);
+    let scope = root.clone();
+    let server = fixture_server(
+        listener,
+        3,
+        fs::canonicalize(&home).unwrap(),
+        move |index, msg| {
+            let result = match msg["method"].as_str().unwrap() {
+                "account/read" => json!({"requiresOpenaiAuth":false}),
+                "thread/start" if index == 0 => json!({"thread":{"id":"t"}}),
+                "turn/start" if index == 0 => json!({"turn":{"id":"v"}}),
+                "thread/read" => {
+                    assert_eq!(fixture_record(&scope, "output")["state"], "pending");
+                    let tail = match index {
+                        0 => json!({"type":"agentMessage","id":"second"}),
+                        1 => json!({"type":"agentMessage","id":"second","text":42}),
+                        _ => json!({"type":"agentMessage","id":"second","text":"repaired"}),
+                    };
+                    json!({"thread":{"id":"t","status":{"type":"idle"},"turns":[
+                        {"id":"v","status":"completed","itemsView":"full","items":[{"type":"agentMessage","id":"first","text":"first"},tail]},
+                        {"id":"newer","status":"completed","items":[{"type":"agentMessage","text":"WRONG"}]}
+                    ]}})
+                }
+                other => panic!("duplicate/unexpected effect {other}"),
+            };
+            Some(json!({"id":msg["id"],"result":result}))
+        },
+    );
+    let args = json!({"action":"start","call_id":"output","prompt":"hello","wait_ms":0});
+    for _ in 0..2 {
+        let out = fixture_call(&root, Some(&home), args.clone());
+        assert_eq!(out["state"], "delivery_unknown", "{out}");
+        assert_eq!(out["turn_status"], "completed");
+        assert_eq!(out["turn_id"], "v");
+        assert_eq!(out["assistant_text_unavailable"], true);
+        assert!(out["assistant_text"].is_null());
+        assert_eq!(fixture_record(&root, "output")["state"], "pending");
+    }
+    let out = fixture_call(&root, Some(&home), args.clone());
+    assert_eq!(out["state"], "settled", "{out}");
+    assert_eq!(out["assistant_text"], "first\nrepaired");
+    server.join().unwrap();
+    let replay = fixture_call(&root, None, args);
+    assert_eq!(replay["assistant_text"], out["assistant_text"]);
+    assert_eq!(replay["replayed_from_receipt"], true);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn original_pending_route_and_turn_survive_environment_change_and_later_turns() {
+    let root = temp_dir("cp");
+    let home = root.join("home/.codex");
+    let cwd = root.join("cwd");
+    fs::create_dir(&cwd).unwrap();
+    let listener = fixture_listener(&root, &home);
+    let scope = root.clone();
+    let server = fixture_server(
+        listener,
+        7,
+        fs::canonicalize(&home).unwrap(),
+        move |index, msg| {
+            let result = match msg["method"].as_str().unwrap() {
+                "account/read" => {
+                    assert_eq!(msg["params"]["refreshToken"], false);
+                    json!({"requiresOpenaiAuth":true,"account":{"type":"chatgpt"},"userId":if index==1 {"wrong-user"} else {"original-user"}})
+                }
+                "thread/start" if index == 0 => {
+                    let record = fixture_record(&scope, "original");
+                    assert_eq!(record["state"], "started");
+                    assert_eq!(
+                        record["progress"]["binding"]["auth"]["user_id"],
+                        "original-user"
+                    );
+                    assert_eq!(record["progress"]["binding"]["route"]["kind"], "home");
+                    json!({"thread":{"id":"t"}})
+                }
+                "turn/start" if index == 0 => {
+                    let record = fixture_record(&scope, "original");
+                    assert_eq!(record["state"], "started");
+                    assert_eq!(record["progress"]["phase"], "thread_bound");
+                    assert_eq!(record["progress"]["thread_id"], "t");
+                    assert_eq!(msg["params"]["threadId"], "t");
+                    json!({"turn":{"id":"original-turn"}})
+                }
+                "thread/read" if index != 1 => {
+                    let record = fixture_record(&scope, "original");
+                    assert_eq!(record["state"], "pending");
+                    assert_eq!(record["outcome"]["turn_id"], "original-turn");
+                    assert_eq!(msg["params"]["threadId"], "t");
+                    let original = json!({"id":"original-turn","status":if index==0 {"inProgress"} else {"completed"},
+                    "itemsView":if index==3 {"summary"} else {"full"},
+                    "items":[{"type":"agentMessage","text":"original output"}]});
+                    let newer = json!({"id":"newer","status":"completed","items":[{"type":"agentMessage","text":"WRONG output"}]});
+                    json!({"thread":{"id":if index==4 {"wrong-thread"} else {"t"},"status":{"type":if index==2 {"notLoaded"} else if index==0 {"active"} else {"idle"}},
+                    "turns":if index==5 {vec![newer]} else {vec![original,newer]},"model":"current-thread-model"}})
+                }
+                other => panic!("unexpected original or repeated mutation {index}: {other}"),
+            };
+            Some(json!({"id":msg["id"],"result":result}))
+        },
+    );
+    let args =
+        json!({"action":"start","call_id":"original","prompt":"hello","cwd":cwd,"wait_ms":0});
+    let first = fixture_call(&root, Some(&home), args.clone());
+    assert_eq!(first["state"], "in_progress", "{first}");
+    assert_eq!(first["turn_id"], "original-turn");
+    fs::remove_dir(&cwd).unwrap();
+    let changed = root.join("different-home");
+    let wrong = fixture_call(&root, Some(&changed), args.clone());
+    assert_eq!(wrong["state"], "delivery_unknown", "{wrong}");
+    assert_eq!(wrong["detail"], "codex_bound_identity_mismatch");
+    let notloaded = fixture_call(&root, Some(&changed), args.clone());
+    assert_eq!(notloaded["poll_error"], "codex_thread_snapshot_unavailable");
+    let summary = fixture_call(&root, Some(&changed), args.clone());
+    assert_eq!(
+        summary["poll_error"],
+        "codex_original_turn_output_unavailable"
+    );
+    let mismatch = fixture_call(&root, Some(&changed), args.clone());
+    assert_eq!(mismatch["state"], "delivery_unknown", "{mismatch}");
+    assert_eq!(mismatch["turn_id"], "original-turn");
+    let missing = fixture_call(&root, Some(&changed), args.clone());
+    assert_eq!(missing["poll_error"], "codex_original_turn_unavailable");
+    assert_eq!(fixture_record(&root, "original")["state"], "pending");
+    let mut changed_wait = args.clone();
+    changed_wait["wait_ms"] = json!(1);
+    let done = fixture_call(&root, Some(&changed), changed_wait);
+    assert_eq!(done["state"], "settled", "{done}");
+    assert_eq!(done["turn_id"], "original-turn");
+    assert_eq!(done["assistant_text"], "original output");
+    assert_eq!(done["thread_selection"]["scope"], "daemon_thread_snapshot");
+    server.join().unwrap();
+    fs::remove_dir_all(root.join("home")).unwrap();
+    let replay = fixture_call(&root, Some(&changed), args.clone());
+    assert_eq!(replay["state"], "settled", "{replay}");
+    assert_eq!(replay["assistant_text"], "original output");
+    assert_eq!(replay["replayed_from_receipt"], true);
+    let mut conflict = args;
+    conflict["prompt"] = json!("new intent");
+    assert_eq!(
+        fixture_call(&root, Some(&changed), conflict)["error"],
+        "codex_call_id_payload_conflict"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mutating_reply_and_publication_faults_never_grant_another_turn() {
+    for mode in [
+        "thread-error",
+        "thread-mismatch",
+        "thread-write",
+        "turn-lost",
+        "turn-malformed",
+        "turn-mismatch",
+        "turn-write",
+        "steer-mismatch",
+    ] {
+        let root = temp_dir("cf");
+        let home = root.join("home/.codex");
+        let listener = fixture_listener(&root, &home);
+        let scope = root.clone();
+        let server = fixture_server(
+            listener,
+            1,
+            fs::canonicalize(&home).unwrap(),
+            move |_, msg| {
+                let method = msg["method"].as_str().unwrap();
+                let result = match method {
+                    "account/read" => json!({"requiresOpenaiAuth":false,"account":null}),
+                    "thread/read" if mode == "steer-mismatch" => {
+                        json!({"thread":{"id":"t","status":{"type":"active"},"turns":[{"id":"active","status":"inProgress","items":[]}]}})
+                    }
+                    "turn/steer" if mode == "steer-mismatch" => {
+                        let r = fixture_record(&scope, "fault");
+                        assert_eq!(r["progress"]["turn_id"], "active");
+                        assert_eq!(msg["params"]["expectedTurnId"], "active");
+                        json!({"turnId":"wrong"})
+                    }
+                    "thread/start" => {
+                        let r = fixture_record(&scope, "fault");
+                        assert_eq!(r["progress"]["phase"], "reserved");
+                        if mode == "thread-error" {
+                            return Some(
+                                json!({"id":msg["id"],"error":{"code":-32603,"message":"fixture response lost"}}),
+                            );
+                        }
+                        if mode == "thread-write" {
+                            fs::rename(scope.join("rcpt"), scope.join("saved")).unwrap();
+                            fs::write(scope.join("rcpt"), b"fault").unwrap();
+                        }
+                        if mode == "thread-mismatch" {
+                            json!({"thread":{"id":"t"},"threadId":"contradictory"})
+                        } else {
+                            json!({"thread":{"id":"t"}})
+                        }
+                    }
+                    "turn/start" if mode.starts_with("turn-") => {
+                        assert_eq!(
+                            fixture_record(&scope, "fault")["progress"]["thread_id"],
+                            "t"
+                        );
+                        match mode {
+                            "turn-lost" => return None,
+                            "turn-malformed" => json!({"turn":{}}),
+                            "turn-mismatch" => json!({"turn":{"id":"u"},"threadId":"wrong"}),
+                            "turn-write" => {
+                                fs::rename(scope.join("rcpt"), scope.join("saved")).unwrap();
+                                fs::write(scope.join("rcpt"), b"fault").unwrap();
+                                json!({"turn":{"id":"u"}})
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    other => panic!("downstream or repeated effect after {mode}: {other}"),
+                };
+                Some(json!({"id":msg["id"],"result":result}))
+            },
+        );
+        let args = if mode == "steer-mismatch" {
+            json!({"action":"steer","call_id":"fault","thread_id":"t","prompt":"one","wait_ms":0})
+        } else {
+            json!({"action":"start","call_id":"fault","prompt":"one","wait_ms":0})
+        };
+        let first = fixture_call(&root, None, args.clone());
+        assert_eq!(first["state"], "delivery_unknown", "{mode}: {first}");
+        if mode == "thread-write" {
+            assert_eq!(first["thread_id"], "t");
+        }
+        if mode == "turn-write" {
+            assert_eq!(first["turn_id"], "u");
+        }
+        server.join().unwrap();
+        if mode.ends_with("-write") {
+            fs::remove_file(root.join("rcpt")).unwrap();
+            fs::rename(root.join("saved"), root.join("rcpt")).unwrap();
+        }
+        let record = fixture_record(&root, "fault");
+        assert_eq!(record["state"], "started");
+        let retry = fixture_call(&root, Some(&root.join("missing")), args);
+        assert_eq!(retry["state"], "delivery_unknown", "{mode}: {retry}");
+        assert_eq!(fixture_record(&root, "fault"), record);
+        if mode.starts_with("turn-") {
+            assert_eq!(retry["thread_id"], "t");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn initialize_home_mismatch_is_pre_effect_and_explicit_profile_history_is_local() {
+    let root = temp_dir("ch");
+    let home = root.join("home/.local/share/codex/manager/profiles/fixture/home");
+    let cwd = root.join("cwd");
+    fs::create_dir(&cwd).unwrap();
+    let wrong_home = root.join("wrong-home");
+    fs::create_dir(&wrong_home).unwrap();
+    let listener = fixture_listener(&root, &home);
+    let server = fixture_server(
+        listener,
+        1,
+        fs::canonicalize(&wrong_home).unwrap(),
+        |_, msg| panic!("mismatched initialize must not reach {}", msg["method"]),
+    );
+    let args = json!({"action":"start","call_id":"profile-local","profile":"fixture","prompt":"hello","cwd":cwd,"wait_ms":0});
+    let wrong = fixture_call(&root, Some(&wrong_home), args.clone());
+    assert_eq!(wrong["error"], "codex_owner_preflight_failed", "{wrong}");
+    assert!(
+        wrong["detail"]
+            .as_str()
+            .unwrap()
+            .contains("codex_reported_home_mismatch"),
+        "{wrong}"
+    );
+    assert!(!root
+        .join("rcpt")
+        .join(format!("{}.json", mcp_kit::sha256_hex(b"profile-local")))
+        .exists());
+    server.join().unwrap();
+    let socket = root.join("tmp/s");
+    fs::remove_file(&socket).unwrap();
+    let listener = UnixListener::bind(socket).unwrap();
+    let server = fixture_server(listener, 1, fs::canonicalize(&home).unwrap(), |_, msg| {
+        let result = match msg["method"].as_str().unwrap() {
+            "account/read" => {
+                json!({"requiresOpenaiAuth":true,"account":{"type":"chatgpt"},"userId":"fixture-owner"})
+            }
+            "thread/start" => json!({"thread":{"id":"t"}}),
+            "turn/start" => json!({"turn":{"id":"u"}}),
+            "thread/read" => {
+                json!({"thread":{"id":"t","status":{"type":"idle"},"turns":[{"id":"u","status":"completed","items":[{"type":"agentMessage","text":"local proof"}]}]}})
+            }
+            other => panic!("unexpected RPC: {other}"),
+        };
+        Some(json!({"id":msg["id"],"result":result}))
+    });
+    let done = fixture_call(&root, Some(&wrong_home), args.clone());
+    assert_eq!(done["state"], "settled", "{done}");
+    server.join().unwrap();
+    fs::remove_dir_all(&home).unwrap();
+    fs::remove_dir(&cwd).unwrap();
+    let replay = fixture_call(&root, Some(&wrong_home), args);
+    assert_eq!(replay["state"], "settled", "{replay}");
+    assert_eq!(replay["assistant_text"], "local proof");
+    assert_eq!(replay["replayed_from_receipt"], true);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn exact_legacy_history_replays_without_profile_or_cwd_and_unknown_legacy_stays_fenced() {
+    let root = temp_dir("cl");
+    fs::create_dir_all(root.join("home")).unwrap();
+    let profile = root.join("home/.local/share/codex/manager/profiles/removed/home");
+    let cwd = root.join("removed-cwd");
+    let store =
+        mcp_kit::ReceiptStore::open(root.join("rcpt"), "termux-codex-mcp-receipt", "conflict")
+            .unwrap();
+    let original = json!([
+        "termux-codex-turn",
+        profile.display().to_string(),
+        "start",
+        "removed",
+        null,
+        "legacy",
+        cwd,
+        null,
+        null,
+        null,
+        null,
+        null
+    ]);
+    let fp = mcp_kit::sha256_hex(original.to_string().as_bytes());
+    let terminal = json!({"state":"settled","executed":true,"thread_id":"t","turn_id":"u","turn_status":"completed","assistant_text":"legacy original"});
+    for (id, fingerprint, result) in [
+        ("exact", fp.clone(), terminal.clone()),
+        (
+            "unknown",
+            mcp_kit::sha256_hex(b"old environment"),
+            terminal.clone(),
+        ),
+        (
+            "false-terminal",
+            fp.clone(),
+            json!({"state":"error","executed":false,"error":"codex_turn_start_failed","thread_id":"t","replay_safe":true}),
+        ),
+        (
+            "old-pending",
+            fp.clone(),
+            json!({"state":"in_progress","executed":true,"thread_id":"t","turn_id":"u"}),
+        ),
+    ] {
+        let mcp_kit::ReceiptClaim::Acquired(token) = store.claim(id, &fingerprint, &[&fingerprint])
+        else {
+            panic!("seed");
+        };
+        store.commit(&token, &result).unwrap();
+    }
+    let args = |id| json!({"action":"start","call_id":id,"profile":"removed","cwd":cwd,"prompt":"legacy","wait_ms":0});
+    let exact = fixture_call(&root, None, args("exact"));
+    assert_eq!(exact["assistant_text"], "legacy original", "{exact}");
+    let unknown = fixture_call(&root, None, args("unknown"));
+    assert_eq!(unknown["error"], "receipt_legacy_identity_unconfirmed");
+    assert!(unknown.get("assistant_text").is_none());
+    let mut explicit = args("exact");
+    explicit["reasoning_effort"] = json!("high");
+    let unknown = fixture_call(&root, None, explicit);
+    assert_eq!(unknown["state"], "delivery_unknown");
+    assert!(unknown.get("assistant_text").is_none());
+    let false_terminal = fixture_call(&root, None, args("false-terminal"));
+    assert_eq!(false_terminal["state"], "delivery_unknown");
+    assert_eq!(false_terminal["replay_safe"], false);
+    let pending = fixture_call(&root, None, args("old-pending"));
+    assert_eq!(pending["error"], "codex_original_route_unconfirmed");
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn read_ws_json(reader: &mut BufReader<UnixStream>) -> Option<Value> {
