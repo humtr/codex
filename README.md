@@ -78,6 +78,14 @@ the matching `chatgpt-provider` build. Use
 `manager.py probe --provider-bin /path/to/chatgpt-provider` to test a local build
 with a temporary profile. See the [AppHost contract](docs/spec/CHATGPT_PROVIDER.md).
 
+The candidate Responses producer contract requires explicit local route
+configuration; `chatgpt-provider print-codex-profile --producer-route <id>`
+references a configured credential environment variable without printing its
+value. See the [producer route contract](docs/spec/CHATGPT_PROVIDER.md#23-configured-responses-producer-routes-candidate)
+for provisioning and limitations. This is not an instruction to change a live
+profile or activate an unsigned candidate.
+
+
 ## Requirements on Termux
 
 Stage 1 targets Android AArch64 (`aarch64-linux-android`, Android API 24+) inside

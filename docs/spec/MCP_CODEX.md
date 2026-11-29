@@ -3,11 +3,11 @@
 **Status:** Normative annex of [SPEC.md](../../SPEC.md).
 Source owner: [mcp/termux-codex](../../mcp/termux-codex/src/main.rs) over
 shared [crates/codex-daemon-client](../../crates/codex-daemon-client/src/lib.rs)
-and [crates/mcp-kit](../../crates/mcp-kit/src/lib.rs). The shared transport retains the daemon-reported
-`initialize.codexHome` for consumers that bind durable execution authority.
-Orchestration uses that identity and `account/read` evidence under its
-[original-route contract](ORCHESTRATION.md); the stateless Codex MCP does
-not create a second account or session registry.
+and [crates/mcp-kit](../../crates/mcp-kit/src/lib.rs). The shared daemon client owns the canonical route, non-secret connection
+evidence, exact original reconnect and thread/turn identity protocol used
+by both standalone Codex MCP and Orch. Neither creates a second account or
+session registry. The Work consumer retains its own
+[original-route contract](ORCHESTRATION.md).
 
 ---
 
@@ -42,6 +42,16 @@ not create a second account or session registry.
 
 ## 3. Daemon-owned selection and continuity
 
+Every live standalone owner-scoped RPC (status details, thread list/read/items,
+turn admission, and extensions) requires the canonical route and the same
+connection's reported home and account evidence. Local catalog and historical
+exact terminal reads do not connect. Missing, malformed or conflicting owner
+evidence refuses the live operation before any domain RPC; status may report
+safe local absence or unavailable owner verification, never another owner's
+threads, config or account. Do not start a daemon, refresh credentials or
+invent an account identity to satisfy a read. Extension calls remain
+non-idempotent.
+
 The official daemon owns its model, provider, effort, account/profile
 configuration and thread/turn semantics.
 The shared daemon client constructs `thread/start`, `thread/resume` and
@@ -53,7 +63,13 @@ resume settings; when a provider is explicitly requested, require that
 the daemon's bound thread reports that provider before starting a turn.
 Loaded resumes may ignore overrides. A new thread's explicit model and
 effort must also agree with the returned bound configuration before
-starting its first turn. For explicit model/effort intent,
+starting its first turn. When a bound response contains both effective and
+nested thread selection evidence, contradictory values are refused before
+turn admission, including when the intent omits selection. Absent fields are
+not conflicting values; a nullable nested model denotes unavailable model
+evidence, while an explicitly null effort is not an omitted effort. An
+existing thread may deliberately change model/effort at turn start after
+validation against its bound provider. For explicit model/effort intent,
 validate the exact requested choice against the daemon's provider-scoped
 `model/list` and bound thread model, including its advertised effort
 values, not a client-maintained enum. Never reinterpret a mismatch as a
@@ -79,25 +95,57 @@ upstream capabilities, not guessed fields.
 
 ## 4. Transport Deduplication & Partial Outage Isolation
 
-- `codex_turn` inspects existing `call_id` receipts first (so replays and
-  payload-conflict checks work even while a daemon is stopped), connects to the
-  daemon before claiming a brand-new `call_id` (so a stopped daemon returns
-  `codex_daemon_not_running` without poisoning the `call_id`), and writes an
-  atomic `0600` (`O_NOFOLLOW`, `fsync`) `started` receipt under
-  `$PREFIX/var/tmp/termux-codex-mcp-receipts` strictly before issuing any
-  mutating RPC. Retain the newest 512 full settled receipts; atomically compact older
-  settled receipts in place to durable fingerprints. An identical expired call
-  fails closed with `receipt_expired`; a different payload remains a conflict.
-  Previously pruned IDs cannot be recovered. Include selection intent in
-  the fingerprint; any receipt format change must reconcile previously
-  admitted identities and fail closed on conflict or uncertainty, not
-  authorize re-execution. Omitted effort retains the historical fingerprint;
-  an explicit effort adds its exact string and cannot replay an old receipt
-  whose effort was absent. A transport-lost resume stays uncertain rather
-  than reapplying a possibly accepted configuration override.
-- If the daemon disconnects mid-turn while `codex_turn` is polling, the bridge
-  breaks immediately instead of waiting out `wait_ms` and reports
-  `state: "delivery_unknown"` with `poll_error`.
+- Validate shape and stable logical intent (including explicit profile,
+  selection, cwd and requested target, excluding `wait_ms`), then inspect the
+  original receipt or conflict before mutable cwd, profile, auth or daemon
+  checks. An exact settled result needs no current home or daemon. Old
+  resolved-home fingerprints are compatible only when the original intent
+  and lexical route can be positively matched without consulting today's
+  mutable filesystem/environment. Otherwise preserve typed uncertainty,
+  not a new claim or historical result disclosure. Omitted effort matches
+  the old absent-effort fingerprint only; explicit effort is distinct.
+- New admissions resolve the profile at its entrypoint, freeze the canonical
+  Home/tmpdir or explicit Socket route and the same connection's
+  `initialize.codexHome` and non-secret `account/read` evidence
+  (`refreshToken:false`) in the existing receipt before mutation. ChatGPT
+  requires a returned stable user ID, not a guessed account; other upstream
+  authentication modes retain upstream authority. An unavailable preflight
+  before admission is a retryable no-effect refusal. A released original
+  must retain its exact frozen scope and cannot be rebound on retry.
+- The shared daemon protocol records the exact returned thread identity
+  (or exact loaded thread read) before `turn/start`, and the assigned turn
+  before polling. An uncertain mutating RPC, missing/mismatched response,
+  or failed durable identity write cannot authorize another mutation.
+  Generic JSON-RPC errors are not proof of no effect. A known partial
+  thread preparation followed by a positive selection refusal retains
+  that identity, not a second thread creation on retry.
+- Steer/interrupt resolve the exact currently active turn, checking an
+  explicit target when supplied. Freeze the target before submission.
+  Steer must acknowledge the same turn ID; interruption acknowledgement
+  is not terminal settlement of the underlying turn. The extension slot
+  remains non-idempotent; no turn receipt guarantee is implied for it.
+- A repeated identical pending request may observe only its original
+  positively assigned turn on the original bound route, with bounded
+  wait and paced polls. Missing, not-loaded, malformed or mismatched
+  observations remain unavailable; no latest-turn or marker substitution.
+  A terminal status alone does not establish output availability. Require the
+  full original item view and checked assistant text shapes before promoting
+  the original pending receipt. A malformed recognized assistant item leaves
+  the original pending and returns its known terminal status with unavailable
+  output, not a partial answer or a guessed active status. Empty valid
+  assistant output or no assistant items is available empty output. Official
+  agent messages require string text; supported legacy assistant aliases can
+  use direct text or text content parts. Non-assistant and private items are
+  not assistant output. Exact later reads may promote that original after
+  repair without another mutation. The returned bounded assistant text is
+  from that turn;
+  any model/effort snapshot is thread evidence, not engine evidence.
+  Compare the original pending capability under the receipt directory lock.
+  Keep unresolved receipts, compact only the oldest full terminal results
+  beyond 512 to permanent fingerprints. Expired/conflicting calls remain
+  fenced; previously pruned IDs cannot be recovered. The shared
+  [receipt capability](BRIDGE.md#2-common-mcp-policy-across-all-3-connectors)
+  owns atomic private persistence, phase checks and retention.
 - If the target profile's `codex app-server daemon` is stopped, `codex_status`
   returns `daemon_running: false` cleanly and other tools fail with structured
   `codex_daemon_not_running` errors without terminating the MCP worker.

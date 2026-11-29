@@ -310,8 +310,7 @@ product's final normal-delivery path.
   ChatGPT connectors (`TermuxShell`, `TermuxCodex`, `TermuxChatGPT`,
   `TermuxOrch`). The former local-tools/pending-calls executor is retired
   ([archive](../../providers/chatgpt/archive/local-tools/README.md)); there is
-  no implicit second executor. `TurnStrategy` is an execution seam, not
-  another selection policy. Both Responses modes use the selection authority
+  no implicit second executor. Both Responses modes use the selection authority
   above and report the actual admitted model, not merely a requested alias.
 - **Single-adapter streaming lifecycle (`Page Driver -> LaneMailbox -> TurnAssembly -> ResponsesEncoder`):**
   The Provider normalizes ChatGPT AppHost completions through one lifecycle
@@ -427,17 +426,20 @@ product's final normal-delivery path.
     `chatgpt.toml` files load cleanly.
   - Client disconnect before remote settlement cancels only that lane via
     `stop_generation` without recording continuation. Remote settlement
-    disarms cancellation, reconciles the final assembly, and persists up to 256
-    scoped continuation entries in `response_threads.json` (`0600`, atomic under
+    disarms cancellation, reconciles the final assembly, and persists the
+    scoped continuation and original disposition in `response_threads.json` (`0600`, atomic under
     `${XDG_STATE_HOME:-$HOME/.local/state}/codex/providers/chatgpt/`, or the
     configured state directory) **before** final SSE frame delivery so a local
     client disconnect after remote completion preserves the conversation pin and
-    rejects duplicate replay inputs (both array and string inputs) with
-    `response_input_already_sent`.
-  - Account, project and authoritative selection are checked before using a
-    stored conversation. An incompatible Codex input prefix can hand off to
-    a fresh ChatGPT conversation under the same account and effective selection;
-    the handoff never treats continuity as a new independent model choice.
+    prevents a repeated input operation from dispatching again. Schema v5
+    keeps current continuation bindings and original-operation identities
+    separately from bounded full public output (128 records, 32 KiB each).
+    Original, native and project identity collections use explicit pre-effect
+    quotas rather than FIFO eviction; unresolved reservations remain fenced.
+    Historical exact results precede current account, project and head checks.
+    If output is unavailable, return a typed original-output failure, not a
+    later answer or fresh effect. An incompatible prefix cannot authorize a
+    fresh ChatGPT conversation.
   - Persistence or schema changes must preserve original continuation and
     unsettled effect identities and receipts, reconcile against their actual
     owners and retain unknown outcomes. Require atomic migration, exclude
@@ -451,16 +453,16 @@ product's final normal-delivery path.
   `CompletionClient.startCompletionStream` request (identical to typing in the
   regular ChatGPT prompt box, preserving `Worked for Ns >` and expand/collapse
   in the ChatGPT App UI):
-  - User content, `agent_message` items, and authorized `developer` context
-    remain distinct. Unsupported content types (such as `input_image`) fail
+  - User content and authorized `developer` context remain distinct;
+    an `agent_message` is not a new human input grant. Unsupported content types (such as `input_image`) fail
     closed with HTTP 400 `native_content_unsupported`.
-  - Supported Codex `developer` messages travel as hidden AppHost `developer`
-    messages in input order. Codex's automatic machine-generated `role: "user"`
-    preambles (`# AGENTS.md instructions`, `<environment_context>`,
-    `<collaboration_mode>`, `<turn_aborted>`, `<subagent_notification>`) remain
-    `author.role = "user"` (zero privilege escalation) and are marked
-    `is_visually_hidden_from_conversation: true` so ChatGPT reads them while
-    showing only genuine human prompts in the conversation UI.
+  - Supported Codex `developer` messages travel in input order. A
+    configured persistent producer can positively join raw rollout records
+    to exact wire item IDs, roles, content, turn and typed provenance.
+    Harness-origin user context remains a hidden user message; genuine user
+    text containing the same markup remains visible. Unknown wire user
+    provenance is not guessed from prefixes. The current workspace comes
+    from the exact current rollout `turn_context.cwd`, not prompt text.
   - Request-level `instructions` travel on user turns as a trailing hidden
     `developer` message with `exclude_after_next_user_message: true` so they
     apply to the turn and expire on the next user message. When `[mcp]
@@ -482,40 +484,74 @@ product's final normal-delivery path.
     caches verified account identity (`GET /me`) and active connector summaries
     with bounded TTLs.
   - On client disconnect (`Ctrl+C`), `CancelTurnGuard` cancels only the active
-    lane without locking the session. When Codex compacts or resets history
-    without `previous_response_id`, the Provider hands off cleanly to a fresh
-    ChatGPT conversation.
-  - **Background utility isolation:** Codex background utility sub-sessions
-    (canonical `client_metadata["x-codex-turn-metadata"]`, compatibility
-    HTTP header, actual `subagent_kind` and `x-openai-subagent`
-    body/header provenance, `x-openai-memgen-request: true` header, or
-    recognized title/memory prompt signatures, including
-    `title_gen` (including the four-item concise single-line task title
-    signature), `memories`, `auto_review`/`guardian` and the upstream
-    `guardian_review` thread-source spelling) bypass the ordinary
-    session lease, project pinning and continuation persistence to avoid
-    `503 response_thread_busy`. Strip heavy Codex developer/AGENTS.md
-    boilerplate and omit MCP bridge guidance. Default to ChatGPT temporary
-    chats (`history_and_training_disabled: true`, `is_do_not_remember: true`)
-    without permanent sidebar chats or continuation entries. Optional
-    `history.utility_project_id` or `history.utility_project_name` can
-    select/create an isolated `project_v2` project. Apply the same model
-    selection authority as any other turn; utility classification is not
-    permission to force Instant, clear effort or substitute an unrelated model.
-    The upstream body provenance takes priority over its corresponding
-    compatibility header. Compaction/handoff evidence takes priority over
-    utility isolation. These fields classify context lifetime only; a
-    concrete model slug and effort are not proof of an explicit human pin.
-    A stock request lacking sufficient selection provenance must preserve
-    its actual supported wire intent or fail closed, not guess which
-    internal default was meant.
-  - **3-tier automatic project routing:** Continuing chats keep their bound
-    `project_id`. Fresh chats resolve in priority order: (1) explicit
-    `turn_metadata.project_id` / `history.project_id` / `history.project_name`,
-    (2) cached `listProjects()` match derived from Codex `<cwd>` (collapsing
-    `/tmp`, `$PREFIX/tmp`, `$HOME`, `/` to shared project `"Codex"`), or
-    (3) `createProject` for the derived name when `history.auto_project = true`
-    (default).
+    lane. An unresolved original remains fenced. A qualified compaction is
+    a distinct source-window operation on the current settled native head.
+    Its native summary and original public result are durable before terminal
+    publication. A subsequent effect requires exact replacement lineage
+    (`previous_window_id`, `window_id`, `compaction_response_id`, typed
+    retained items and summary); matching text or a new window alone is not
+    adoption. A wire-only route without that evidence cannot compact.
+  - **Utility isolation:** exact declared title and supported memory purposes
+    bypass ordinary presentation and use isolated temporary or explicitly
+    configured utility-project destinations. Literal title-like prompts are
+    ordinary content. Conflicting body/header metadata is rejected. Utility
+    purpose does not authorize a model override or fresh reattachment of an
+    uncertain child. Guardian/inline-review causal child adoption and memory
+    source qualification remain unqualified in this candidate and must not
+    be treated as complete.
+  - **Project authority:** continue on the original account/user/project.
+    A route may explicitly select unscoped, an existing ID, or an authorized
+    create-by-name policy. Automatic workspace naming requires qualified
+    current cwd. Complete pinned pagination must establish a unique match or
+    absence; incomplete/duplicate/failed lookup cannot authorize creation.
+    The same private Provider state reserves an original project operation
+    before POST, retains the returned assigned ID before pinned readback,
+    and never recovers a lost ID through a guessed name match.
+
+### 2.3 Configured Responses producer routes (candidate)
+
+`POST /v1/responses` requires a configured route and separate local credential.
+The route label alone is not authority. Use `x-codex-producer-route` and
+`x-codex-producer-token`; the latter comes from an operator-provisioned
+environment variable or a private same-UID credential file. The stock
+installation ID must match the configured producer. A non-stock client
+also provides a stable `x-codex-operation-id`; that identifier is not a
+model sampling or native lane ID. Retried original content must match.
+A route must represent an explicitly provisioned corpus; do not mark an
+existing or unknown corpus clean merely to bypass recovery.
+
+Example for a deliberately provisioned **new wire-only cohort**, not migration
+of existing sessions:
+
+```toml
+[history.producer_routes.local]
+credential_env = "CODEX_PROVIDER_LOCAL_TOKEN"
+scope = "new-local-cohort"
+installation_id = "actual-provisioned-installation-id"
+clean_wire_only = true
+admit_new_sessions = true
+
+[history.producer_routes.local.project_scope]
+kind = "unscoped"
+```
+
+The candidate `chatgpt-provider print-codex-profile --producer-route local`
+generates the route header and an environment-header reference, never the
+credential value. Provision the same secret in the trusted Provider and
+producer launch environments. File-credential routes require an explicit
+client header; the profile printer only supports the environment variant.
+Persistent routes instead configure `persistent.owner` (the exact official
+daemon route, reported home and auth evidence), `persistent.sessions_root`
+(the canonical physical sessions root, including a configured shared-home
+target), and `persistent.model_provider`. A bounded official thread read
+locates one exact rollout; failure does not downgrade to wire-only. The
+implementation does not read SQLite or scan homes. Owned fixture coverage
+does not qualify the production authenticated/default-daemon/Android paths.
+Exact legacy context adoption, positive retry of a refused Responses
+original, review-child continuity, and the Orch/title/project/public-output
+consumer grant/ACK composition remain required before full D7 acceptance. No live profile or installer
+migration is authorized by this source candidate.
+
 - **Local authenticated `/control/*` plane (for Slice 6 `@TermuxChatGPT`):**
   Every `/control/*` endpoint requires constant-time `Authorization: Bearer`
   authentication against `<state_dir>/control.token` (`0600`):
@@ -523,7 +559,25 @@ product's final normal-delivery path.
     `POST /control/host/restart`
   - `GET /control/chats`, `GET /control/chats/{id}`, `POST /control/chats/{id}/rename`
   - `GET /control/projects`, `GET /control/projects/{id}`, `POST /control/projects`
-    (optional `memory_scope`: `"unset"` or `"project_v2"` for project-only memory)
+    (create uses `application/vnd.codex.project-v1`, stable `operation_id`,
+    exact intent, optional paired owner pins and `memory_scope`: `"unset"`
+    or `"project_v2"`). A legacy unversioned mutation is refused.
+    An identical original returns its assigned, verified project receipt;
+    a lost assignment remains uncertain.
+  - Native control send may explicitly bind a consumer via
+    `application/vnd.codex.selection-v3`, with paired account/user pins,
+    strict project (including null), and an admitted consumer ID plus
+    digest of a private ACK key. The existing v1/v2 request contract
+    remains distinct. `GET /control/originals/{lane}` returns the exact
+    immutable terminal disposition and consumer receipt digest;
+    `POST /control/originals/{lane}` with
+    `application/vnd.codex.consumer-ack-v1` requires the same consumer,
+    receipt digest, private ACK key and durable consumer commit ID.
+    Identical ACK is idempotent; conflicting commit/key/digest is refused.
+    The consumer mark lives in the original native receipt or rejection,
+    not a separate authority. This is a native-disposition ACK primitive,
+    not a claim that Orch has migrated its lifecycle/public-result grants.
+    Stock Responses has no fabricated socket ACK.
   - Exact identity-sensitive chat/project reads accept both
     `expected_account_id` and `expected_user_id`. The owner verifies the
     current native account/user, uses the native expected-account header

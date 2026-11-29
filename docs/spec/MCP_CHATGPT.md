@@ -69,6 +69,13 @@ identities without the new lane cannot authorize a fallback effect. Excluding th
 wait budget from that fingerprint permits polling/retrieving the original
 outcome without repeating its model turn. An owner-correlated receipt
 describes what was established, not an inferred picker or inference engine.
+The `project_create` extension requires a stable `call_id` and sends its
+derived original operation ID using `application/vnd.codex.project-v1`.
+An unversioned legacy mutation is not a fallback. Success requires the
+matching original durable, settled project receipt; an echoed name or
+lost assigned ID does not authorize another create. Recover the same
+original call rather than generating a different ID.
+
 The explicit `chat_rename` extension uses the Provider's title-v2
 prepare/execute/observe contract. A caller can supply `call_id` with
 `chat_id` and `title`; otherwise the connector creates a unique attempt.
@@ -103,23 +110,31 @@ fingerprint; it is not a generic Provider operation lookup.
   `wait_ms` elapses before completion), that result is intentionally committed
   to the receipt so retries never duplicate the in-flight turn; callers follow
   up with `chatgpt_send(action="observe")`.
-- Guaranteed pre-dispatch rejections (`HTTP 400/401/403`, `login_required`,
-  `generation_already_active`, `completion_client_unavailable`,
-  `host_profile_busy`, `host_rootfs_not_found`, and pre-connect transport
-  errors that did not admit a durable lane) release the freshly claimed
-  `started` receipt (with parent `fsync`) and return `executed: false`.
-  A positive `native_pre_dispatch_durable` rejection instead closes the
-  exact admitted lane. Commit the terminal no-effect receipt, return
-  `executed: false, retry_requires_new_call_id: true`, and never dispatch
-  the same lane again. After loss of a reply, an exact-lane observation may
-  recover that historical rejection; a newly authorized attempt needs a
-  new call ID. Absence is not proof of rejection.
+- Positive pre-connect or configuration failure before request bytes, or an
+  explicit control HTTP authentication/format rejection before admission,
+  may release the exact common transport capability after durable
+  fingerprint-preserving release. A status or generic `pre_dispatch` hint
+  alone does not establish that a possible owner mutation was never
+  admitted. A positive `native_pre_dispatch_durable` rejection instead
+  closes the exact admitted lane. Commit the terminal no-effect receipt,
+  return `executed: false, retry_requires_new_call_id: true`, and never
+  dispatch the same lane again. After loss of a reply, an exact-lane
+  observation may recover that historical rejection; a newly authorized
+  attempt needs a new call ID. Absence is not proof of rejection.
+  HTTP 200 is not proof of owner settlement: a native reconciliation error,
+  failed admission/stop/selection persistence, contradictory identity or
+  unconfirmed terminal disposition retains the original observation and
+  exact call identity as unresolved, with `replay_safe: false`. A positive
+  durable rejection is distinct. Earlier false-terminal native send
+  envelopes are interpreted as unresolved without rewriting or retiring them.
+  An unconfirmed title prepare retains uncertainty; it is not permission
+  to reissue that original preparation.
 - If the local HTTP connection drops or times out mid-send after dispatch,
   `@TermuxChatGPT` leaves the `started` receipt unsettled and returns
   `state: "delivery_unknown"` — never silently resending a potentially accepted
   ChatGPT turn.
-- Current transport compacts older settled receipts beyond 512 entries
+- The common version-2 transport compacts older terminal receipts beyond 512 entries
   to expired identities, preserving both unsettled (`started`) receipts
-  and pending exact title transport tokens. Expiry never authorizes a
+  and pending/in-progress/uncertain outcomes, including exact title tokens. Expiry never authorizes a
   replay; use the original owner receipt for reconciliation. The [common transport contract](BRIDGE.md#2-common-mcp-policy-across-all-3-connectors)
   and the actual owner receipt govern safe reconciliation.

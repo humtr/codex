@@ -86,11 +86,14 @@ their meaning:
   Runtime looks for one exact name and creates a project if the name is absent.
   An explicit `project_id` selects an existing project and resolves ambiguous
   names. A call without a project ID or scope leaves the Work unscoped. Existing
-  Work bindings are preserved. An uncertain creation is reconciled by lookup
-  before any further create is allowed.
+  Work bindings are preserved. Uncertain creation is not reconciled by name
+  lookup. The Provider records the original operation and assigned ID before
+  scoped readback. Incomplete Orch bindings stay fenced until exact assigned
+  identity recovery; provisional Work and ACK migration remain dependent work.
   An explicit name that differs from the saved scope name fails before a
   project mutation. A pinned project ID is verified by direct lookup. A name
-  lookup without an ID must finish within the bounded discovery budget or
+  lookup without an ID must finish within the bounded discovery budget with
+  the same account/user pins on every page and exact unique readback, or
   require the caller to supply the ID.
 - **Deterministic Session Titles:** Whenever a ChatGPT chat or Codex thread is
   created or bound for a role, `R` automatically applies a uniform, human-readable
@@ -461,17 +464,38 @@ a successful model selection or a usable new Lead.
   independently of the readiness/dispatch phase. Another condition after
   explicit resumption cannot overwrite it. Uncertain managed dispatch
   retains the original route and marker; a contradictory owner or ambiguous
-  original receipt requires reconciliation, not a guessed latest turn. An
-  original marker recovered on the bound route can settle the exact turn.
+  original receipt requires reconciliation, not a guessed latest turn.
+  A marker cannot substitute for the daemon-assigned turn ID after an
+  uncertain mutating response; do not scan history to invent that identity.
 - **Codex participant settlement:** A newly dispatched Codex participant
-  records the returned turn ID. Settlement uses that turn's terminal state
-  and result. Older attached records can observe the latest turn in their
+  durably records the returned turn ID before further owner actions or
+  observation. Settlement uses that turn's terminal state
+  and result. A completed turn with unavailable or malformed assistant
+  output is not a successful participant/verifier or Lead round settlement.
+  For a managed worker or verifier, the existing participant slot durably
+  retains positive original completion bound to its exact participant,
+  dispatch, thread, turn and pinned Codex owner. Record that fact before
+  dependent settlement or notice even if an earlier reconciliation notice
+  exists. Missing or conflicting identity is not cessation evidence; a later
+  contradictory observation cannot erase known completion, authorize an
+  interrupt or settle a different owner outcome. Exact repaired original
+  output can still settle normally. Explicit cancellation can settle only
+  cancellation using the retained fact without a current owner RPC, even
+  after restart or logout. The fact neither releases claims nor substitutes
+  for the existing participant settlement event or verifier verdict. Older
+  records without the fact do not acquire it from notices or latest turns.
+  A positive terminal status still establishes cessation for cancellation,
+  independently of result availability. The shared daemon
+  client's checked output boundary distinguishes empty available output from
+  missing output. Older attached records can observe the latest turn in their
   bound thread.
 - **Model dispatch:** Register the participant or pending Lead and durable
-  request identity before the first turn. Codex records the new thread UUID
-  before `turn/start`. If relay obtains the Work lock and a pending Codex
-  intent still lacks a thread UUID, record failed dispatch and release its
-  worker reservation. New managed ChatGPT dispatch uses the Work's original
+  request identity before the first turn. The shared daemon client requires
+  the consumer's durable assigned-thread callback before `turn/start` and
+  its assigned-turn callback before returning success. A missing thread or
+  turn UUID after possible mutation is unresolved; retain its original
+  reservation and lineage. Only a positive pre-effect refusal establishes
+  a failed unstarted dispatch. New managed ChatGPT dispatch uses the Work's original
   verified native account and user, exact project (including unscoped) and
   request lane via selection-v2. The Work stores the paired user before
   any managed effect and uses the newer Work schema so an older reader
@@ -721,8 +745,29 @@ a successful model selection or a usable new Lead.
   overflow fails closed before unlinking full receipts;
   `orch_operation_receipt_expired` / payload conflict) so pruned `call_id`s
   never silently re-execute. Local MCP operation receipts separately compact
-  old settled results in place to permanent fingerprints (512 full results);
-  identical expired IDs fail closed with `receipt_expired`, conflicts remain
+  old terminal results in place to permanent fingerprints and outcome
+  digests (512 full terminal results) under the common version-2
+  [transport claim](BRIDGE.md#2-common-mcp-policy-across-all-3-connectors).
+  Pending or uncertain results are not retired. The local mutation producer
+  explicitly distinguishes a positively established refusal before a new
+  effect, a recorded outcome (including a recorded pending reservation), and
+  unresolved owner or persistence observations. A reservation, attempted
+  owner dispatch, event or projection write followed by an ambiguous error
+  retains the original claim and any known owner identity for reconciliation;
+  the absence of a committed response is not release authority. Historical
+  false-terminal local envelopes from these producers, including ambiguous
+  legacy migration errors without an action tag, are interpreted as unresolved
+  without changing their bytes or inventing owner identity or a promotion
+  token. Recovery of existing Work projections before new admission is not a
+  new participant effect. A proven pre-admission worker-capacity, workspace
+  or other no-effect refusal can release the exact attempt; its fingerprint
+  remains bound and only an identical retry may acquire a new capability
+  subject to current authority, limits and deadline. A pure
+  completion-gate refusal may release the exact attempt; a completion request
+  that persists independent-review state instead returns and retains the
+  original `pending`/`verification_required` observation, not another
+  admission of that request.
+  Identical expired IDs fail closed with `receipt_expired`, conflicts remain
   conflicts, and IDs deleted before this change cannot be recovered. A receipt can include a
   Work-level `pending` result for owner reconciliation. An identical retry
   retrieves the original full receipt only while it is retained. After
@@ -819,7 +864,7 @@ a successful model selection or a usable new Lead.
   Manual rollover can
   return `pending` while the relay reconciles that transaction. A missing
   replacement ID is recovered only from the original Provider lane (or the
-  original persisted Codex thread and exact marked turn). If the owner
+  original persisted Codex thread and assigned turn ID). If the owner
   cannot identify the effect, the original intent is retained and the Work
   pauses for user reconciliation. The relay does not scan other chats or
   resubmit the creation.

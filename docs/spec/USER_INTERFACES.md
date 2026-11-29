@@ -93,6 +93,12 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
   `0.171.0`; the version is evidence, not a required pin. A ChatGPT-backed
   selection follows the [Provider contract](CHATGPT_PROVIDER.md), not a
   separate profile-launcher model resolver.
+  The candidate Provider profile printer accepts `--producer-route <id>`
+  to emit an explicitly configured environment-header reference. Route
+  setup and new-corpus qualification are described in the
+  [Provider producer contract](CHATGPT_PROVIDER.md#23-configured-responses-producer-routes-candidate);
+  this does not change the Wrapper or launcher profile lifecycle.
+
 
 ### 2.2 Non-PTY launcher & in-TUI `!cdx switch` / `!cdx provider`
 

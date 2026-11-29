@@ -78,22 +78,54 @@ retired pre-rewrite (`0.167.x`) history consult
   Validation failures return exact `expected_schema` (or `available_actions`)
   so remote clients self-correct without connector refresh. `@TermuxShell`
   permanently exposes only its single static `termux_shell` tool.
-- **Transport deduplication receipts (not task DBs):** Mutating entrypoints
-  (`termux_shell`, `codex_turn`, `chatgpt_send(action="send")`) check
-  downstream reachability before claiming a brand-new `call_id`, persist an
-  atomic `0600` (`O_NOFOLLOW`, `fsync`) `started` intent before effect
-  dispatch, replay settled outcomes on identical retry, reject payload
-  mismatches with conflict errors, and return `state: "delivery_unknown"`
-  (never silently replaying) when transport drops mid-flight. Codex MCP and
-  local Orch mutations retain expired settled-call fingerprints in place after
-  full-result retention; old IDs deleted before this change cannot be recovered.
-  Shell and ChatGPT MCP currently prune old settled receipts rather than
-  compacting them; absent historical identity is not proof of non-execution.
-  Their full-result retention boundary and limitation are specified in their
-  annexes. A caller must never resubmit a possibly executed effect with a
-  new identity or rely on an expired/absent receipt as permission to replay.
-  Preserve the scope of the shared retention implementation and distinguish
-  observed receipt behavior from the product no-replay requirement.
+- **Transport deduplication receipts (not task DBs):** The existing private
+  connector receipt store owns a call ID, its exact accepted fingerprint and
+  an opaque, non-reused attempt capability. Validate request shape and recover
+  the historical identity before mutable effect preflight where the original
+  fingerprint permits. Admission durably reserves an intent before an effect.
+  Claim, release, commit, exact pending promotion and retirement serialize
+  under the same receipt directory lock; no lock spans the external effect.
+  A claim capability can change only its own fingerprint and started phase.
+  An owner that needs durable assigned identity before a later mutation may
+  reserve and advance bounded original progress in that same record, using
+  the claim nonce, generation, phase and exact previous progress digest.
+  Persist the assigned identity before the next RPC. A positively released
+  progress-bearing attempt retains its original scope; reclaim requires
+  that same frozen progress, not a newly resolved route.
+  Only a positively established, eligible no-effect failure can release that
+  capability; release retains the fingerprint and permits an exact retry with
+  a different attempt capability. An ambiguous write or release, missing or
+  malformed receipt, or lost effect response is not new execution authority.
+  Atomic private files and parent fsync precede admission and settlement.
+  Pending observations retain the exact original identity and payload;
+  a known owner terminal status with unavailable required public output
+  does not justify freezing a partial result as complete;
+  terminal promotion compares that original pending record, never overwrites
+  a contradictory terminal outcome, and cannot resurrect expired identity.
+  Terminal receipts retain a digest of the original outcome. The newest 512
+  full terminal results are retained, with older results compacted in place
+  to permanent fingerprint, disposition and result-digest identities.
+  Unresolved and pending receipts are not eligible for compaction. An
+  identical expired call returns `receipt_expired`; a different payload
+  remains a conflict. Previously deleted IDs cannot be reconstructed.
+  The version-2 receipt envelope preserves readable legacy started, settled,
+  pending and expired records and historical fingerprints. When an owner
+  recognizes an earlier falsely terminal settled envelope (legacy or version
+  2), the common store interprets it as an unresolved historical observation
+  after validating the original record. Inspection and retention preserve its
+  exact bytes, fingerprint and identity; no new claim or pending-promotion
+  capability is created, and the envelope is not compacted. Genuine terminal
+  outcomes remain eligible for retention. Older writers must
+  be drained before version-2 writes; an incompatible writer must not share
+  the receipt directory. These are transport receipts, not downstream owner
+  completion or consumer acknowledgements. Never replay a possible effect
+  because a receipt is absent or its public result has expired.
+  Responses producer routes and the Provider's original-operation records
+  are separate from connector transport claims but use the existing
+  `response_threads.json` owner, not another replay executor. Project create
+  uses the versioned Provider operation ID and scoped assignment receipt.
+  A historical public result is not a consumer acknowledgement.
+
 - **No secret or private-thought leakage:** No bridge exposes OAuth tokens,
   cookies, `control.token` contents, or private model reasoning. The Type 1
   Responses stream carries upstream user-visible reasoning summaries as

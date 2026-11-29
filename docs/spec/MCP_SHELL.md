@@ -36,20 +36,26 @@ independent recovery and automation plane even if every other component is down.
   `O_NOFOLLOW`, `0600` receipt files, at most
   `512 KiB + 8 KiB` including the receipt envelope,
   schema `termux-mcp-shell-receipt`).
-  - Before spawning a shell, the worker atomically commits a `state: "started"`
-    intent (`O_CREAT | O_EXCL | O_NOFOLLOW`, `fsync(file)`, `fsync(dir)`).
-  - Resending the same `call_id` with exact matching arguments returns the
-    original settled outcome (`replayed_from_receipt: true`) without executing
-    a second process; an unsettled or corrupt receipt returns
-    `state: "delivery_unknown"` and never re-executes.
-  - Reusing a `call_id` with different arguments returns
+  - Validate shape and use the historical command, supplied cwd and supplied
+    execution-timeout fingerprint before checking current HOME, cwd or shell
+    availability. Exact historical results remain readable after a cwd
+    disappears. A differing fingerprint is always a conflict.
+  - Before spawning a shell, durably acquire the common version-2
+    [transport claim](BRIDGE.md#2-common-mcp-policy-across-all-3-connectors).
+    An eligible positive pre-spawn validation failure releases only its
+    exact capability; the original fingerprint remains reserved.
+  - Resending an exact settled call returns its original outcome
+    (`replayed_from_receipt: true`) without executing a second process.
+    Unsettled or corrupt records return `state: "delivery_unknown"` without
+    re-executing. A different payload returns
     `termux_call_id_payload_conflict` (`executed: false`).
-  - The current transport retains the newest 512 settled receipts and
-    preserves unsettled intents. Older settled IDs may have been pruned;
-    deduplication cannot recover a deleted identity. Never intentionally
-    reuse an expired call ID or replay a possible effect merely because the
-    receipt is absent. A failed receipt commit reports the actual outcome
-    with `replay_safe=false`, not permission to repeat execution.
+  - Retain the newest 512 full terminal receipts; compact older identities
+    in place, preserving pending and unsettled receipts. An exact expired
+    call returns `receipt_expired`, never a new execution. Older identities
+    deleted by earlier releases cannot be reconstructed.
+  - A receipt commit failure reports `delivery_unknown`,
+    `replay_safe=false` and the bounded observed process outcome, not a
+    replay-safe success or permission to repeat execution.
 - **Process group & output bounds:**
   - Each invocation runs the resolved Termux shell (`$PREFIX/bin/sh`, with
     qualified host `/bin/sh` fallback) with `-c <command>` in a private
