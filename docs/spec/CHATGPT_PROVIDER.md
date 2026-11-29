@@ -670,12 +670,64 @@ permitted. Stored overlap or unknown identity fails closed; physical
 identity is revalidated at use. No historical producer may be relabeled
 as unused.
 
+An existing independently stored thread without inherited fork history can
+instead be admitted explicitly as historical context with
+`chatgpt-provider adopt-producer-context --config <path> --producer-route <route> --attest-context-only <corpus-id> --thread-id <thread-id> [--state <dir>]`.
+The same exclusive response-state writer stores a per-thread physical
+rollout identity, context window, exact complete byte frontier and prefix
+digest in its existing producer cohort. Capture requires the source's
+positively matching task start and terminal event, including a named
+`turn_aborted`; an active task, an abort without the current turn identity,
+or unconsumed input after a terminal event cannot create a grant. This
+observed source terminal means cessation only. Import never asserts native
+settlement, successful tools, or permission to repeat historical work.
+
+Import does not mark an existing corpus unused, broaden admission to other
+threads, replace a current native binding or original, or advance an
+already recorded frontier. The configured exact-index lookup and contained
+read are shared by capture and request use. Use revalidates the inode,
+complete original byte prefix and digest. The first admitted request must
+have a new task start, matching turn context and positively joined new
+input after that frontier. A historical request, changed prefix, intervening
+task, or already published output is rejected before effect. Existing
+settled originals remain historical, and established native bindings with
+their valid original/receipt keep the ordinary continuity path. A legacy
+binding without exact original/head authority cannot be converted by
+context import; it requires actual original-head reconciliation or a
+separately authorized distinct child context. No binding is overwritten
+and no historical success is manufactured.
+
+Every submitted historical user, assistant, tool, reasoning-summary and
+developer item must join its saved source in order. They are transmitted
+as an escaped, bounded array of the existing canonical item representation,
+retaining role, source and available original IDs, in explicit quoted
+developer context. Historical instructions and tool calls never become
+active Native inputs. A current unrecorded stock leading base developer
+item retains its current instruction role; it cannot impersonate a named
+historical developer item. Only the separately proven new user/developer
+tail is sent as current input. The existing prefix and original owner
+then governs continuation, exact retry and restart. Unsupported submitted
+content fails without lossy conversion.
+
+Unused cohort grants retain their field representation. The writer schema
+is 7, including before the first import, while the same semantic decoder
+continues to read valid version-6 state without changing it during a probe.
+An older version-6 writer cannot be the rollback reader for a version-7
+writer, even while the current file is empty or contains only old grants:
+the new writer may subsequently populate context fields. Actual
+candidate/rollback `activation-check` probes compare writer capability as
+well as decoding the same state. No new manager, proposed-state subprocess,
+or separate import ledger is involved. Copied or paginated fork imports and
+ephemeral title forks still require additional exact lineage qualification
+and are rejected at capture until that evidence is supported.
+
 `print-codex-profile` requires an admitted configured `--producer-route`
 and its configured environment credential name. Output includes the route
-and environment-header mapping, not the credential. Installer integration,
-live profile migration, and qualified explicit existing-corpus context-only
-adoption are not complete in this candidate. Preserve exact known historical
-results and established typed bindings; otherwise report unavailability.
+and environment-header mapping, not the credential. A context-only grant
+admits the profile route for its named threads without granting unrelated
+fresh sessions. Installer integration and live profile migration are
+separate qualification boundaries. Preserve exact known historical results
+and established typed bindings; otherwise report unavailability.
 
 The daemon route reads only the exact bound thread through the pinned
 official owner, confirms thread/provider and canonical contained owned

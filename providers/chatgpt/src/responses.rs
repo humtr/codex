@@ -156,7 +156,8 @@ pub async fn handle_original_responses(
     }
     let evidence = match &route.persistent {
         Some(persistent) if !original.detached_utility() => {
-            Some(persistent.evidence(&metadata, &body).await?)
+            let context = threads.producer_context_frontier(&original)?;
+            Some(persistent.evidence(&metadata, &body, context).await?)
         }
         _ => None,
     };

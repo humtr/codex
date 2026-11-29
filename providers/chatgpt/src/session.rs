@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub const MAX_RESPONSE_THREADS: usize = 256;
-pub const THREAD_SCHEMA_VERSION: u32 = 6;
+pub const THREAD_SCHEMA_VERSION: u32 = 7;
 const MAX_ORIGINAL_OPERATIONS: usize = 4096;
 const MAX_CURRENT_BINDINGS: usize = 4096;
 const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
@@ -1992,6 +1992,11 @@ impl ResponseThreadMap {
             .rev()
             .find(|o| o.request.same_thread(request))
         else {
+            if evidence.is_some_and(|e| e.context_import.is_some())
+                && request.purpose != Purpose::Compaction
+            {
+                return Ok(None);
+            }
             if request.purpose == Purpose::Compaction
                 || evidence.is_some_and(|e| e.adoption.is_some())
             {
@@ -2236,15 +2241,23 @@ impl ResponseThreadMap {
                         "same-turn additional batch requires positive producer provenance",
                     ));
                 }
-            } else if !clean
-                || !request
-                    .authority
-                    .as_ref()
-                    .is_some_and(|a| next.producer_cohorts.iter().any(|c| &c.authority == a))
-                || next
-                    .entries
-                    .iter()
-                    .any(|(key, _)| key == &request.thread_key)
+            } else if !request.authority.as_ref().is_some_and(|authority| {
+                next.producer_cohorts.iter().any(|cohort| {
+                    &cohort.authority == authority
+                        && ((clean && !cohort.context_only)
+                            || evidence.is_some_and(|(e, tail)| {
+                                e.context_import.as_ref().is_some_and(|proof| {
+                                    proof.prefix_len == tail
+                                        && cohort.contexts.contains(&proof.frontier)
+                                        && request.thread_key
+                                            == format!("session:{}", proof.frontier.thread_id)
+                                })
+                            }))
+                })
+            }) || next
+                .entries
+                .iter()
+                .any(|(key, _)| key == &request.thread_key)
             {
                 return Err(ProviderError::unavailable(
                     "producer_context_unavailable",
@@ -2252,6 +2265,12 @@ impl ResponseThreadMap {
                 ));
             }
             if let Some((e, tail_start)) = evidence {
+                if e.context_indices.iter().any(|index| *index >= tail_start) {
+                    return Err(ProviderError::bad_request(
+                        "producer_context_conflict",
+                        "historical context cannot be submitted as current input",
+                    ));
+                }
                 if request.window.as_deref() != Some(e.window.as_str()) {
                     return Err(ProviderError::bad_request(
                         "producer_provenance_conflict",
@@ -2336,7 +2355,11 @@ impl ResponseThreadMap {
     ) -> Result<()> {
         let cohort = crate::producer::ProducerCohort::capture(authority)?;
         self.update(|data| {
-            if data.producer_cohorts.contains(&cohort) {
+            if data
+                .producer_cohorts
+                .iter()
+                .any(|existing| existing.same_identity(&cohort) && !existing.context_only)
+            {
                 return Ok(false);
             }
             if data.producer_cohorts.iter().any(|c| c.overlaps(&cohort))
@@ -2375,18 +2398,131 @@ impl ResponseThreadMap {
             return Ok(false);
         }
         let cohort = crate::producer::ProducerCohort::capture(authority.clone())?;
-        if !data.producer_cohorts.contains(&cohort)
+        if !data
+            .producer_cohorts
+            .iter()
+            .any(|c| c.same_identity(&cohort))
             || data
                 .producer_cohorts
                 .iter()
-                .any(|c| c != &cohort && c.overlaps(&cohort))
+                .any(|c| !c.same_identity(&cohort) && c.overlaps(&cohort))
         {
             return Err(ProviderError::unavailable(
                 "producer_cohort_conflict",
                 "physical corpus changed",
             ));
         }
-        Ok(true)
+        Ok(data
+            .producer_cohorts
+            .iter()
+            .any(|c| c.same_identity(&cohort) && !c.context_only))
+    }
+
+    /// Import one exact source frontier through the existing state writer.
+    /// It never changes an existing original, native binding, or outcome.
+    pub fn adopt_producer_context(
+        &self,
+        authority: crate::producer::ProducerAuthority,
+        frontier: crate::producer::ContextFrontier,
+    ) -> Result<()> {
+        let mut cohort = crate::producer::ProducerCohort::capture(authority)?;
+        cohort.context_only = true;
+        cohort.contexts.push(frontier.clone());
+        if !cohort.valid() {
+            return Err(ProviderError::bad_request(
+                "producer_context_invalid",
+                "exact contained context frontier required",
+            ));
+        }
+        self.update(|data| {
+            let key = format!("session:{}", frontier.thread_id);
+            if data.entries.iter().any(|(current, _)| current == &key)
+                || data
+                    .originals
+                    .iter()
+                    .any(|original| original.request.thread_key == key)
+            {
+                return Err(ProviderError::unavailable(
+                    "producer_context_conflict",
+                    "an existing native binding or original cannot be replaced by context import",
+                ));
+            }
+            if let Some(existing) = data
+                .producer_cohorts
+                .iter_mut()
+                .find(|existing| existing.same_identity(&cohort))
+            {
+                if existing.contexts.contains(&frontier) {
+                    return Ok(false);
+                }
+                if existing
+                    .contexts
+                    .iter()
+                    .any(|old| old.thread_id == frontier.thread_id)
+                    || existing.contexts.len() >= 4096
+                {
+                    return Err(ProviderError::unavailable(
+                        "producer_context_conflict",
+                        "a context frontier cannot be advanced or replaced",
+                    ));
+                }
+                existing.contexts.push(frontier.clone());
+            } else {
+                if data
+                    .producer_cohorts
+                    .iter()
+                    .any(|existing| existing.overlaps(&cohort))
+                    || data.producer_cohorts.len() >= 256
+                {
+                    return Err(ProviderError::unavailable(
+                        "producer_cohort_conflict",
+                        "context import cannot replace an overlapping corpus authority",
+                    ));
+                }
+                data.producer_cohorts.push(cohort.clone());
+            }
+            data.reserve_room()?;
+            Ok(true)
+        })
+    }
+
+    pub fn producer_context_frontier(
+        &self,
+        request: &crate::producer::OriginalRequest,
+    ) -> Result<Option<(crate::producer::ContextFrontier, bool)>> {
+        let Some(authority) = &request.authority else {
+            return Ok(None);
+        };
+        let data = self.data.lock().map_err(|_| original_pending())?;
+        let Some(cohort) = data
+            .producer_cohorts
+            .iter()
+            .find(|c| &c.authority == authority)
+        else {
+            return Ok(None);
+        };
+        let captured = crate::producer::ProducerCohort::capture(authority.clone())?;
+        if !cohort.same_identity(&captured) {
+            return Err(ProviderError::unavailable(
+                "producer_cohort_conflict",
+                "physical corpus changed",
+            ));
+        }
+        Ok(cohort
+            .contexts
+            .iter()
+            .find(|context| request.thread_key == format!("session:{}", context.thread_id))
+            .map(|context| {
+                // Original identities are append-only and are not pruned
+                // when full output expires. Retrying changes the attempt,
+                // never this first admitted operation's request identity.
+                let initial = data
+                    .originals
+                    .iter()
+                    .find(|original| original.request.same_thread(request))
+                    .is_none_or(|original| original.request.same_operation(request));
+                (context.clone(), initial)
+            }))
     }
     pub fn profile_route_admitted(
         state_dir: &Path,
@@ -2395,7 +2531,10 @@ impl ResponseThreadMap {
         let (data, _, _) = Self::read_disk(&state_dir.join("response_threads.json"))
             .map_err(|e| ProviderError::internal("response_thread_map_open", e.to_string()))?;
         let cohort = crate::producer::ProducerCohort::capture(authority.clone())?;
-        Ok(data.producer_cohorts.contains(&cohort))
+        Ok(data
+            .producer_cohorts
+            .iter()
+            .any(|c| c.same_identity(&cohort)))
     }
     pub fn original_project(
         &self,
@@ -2691,18 +2830,23 @@ impl ResponseThreadMap {
                     ));
                 }
                 if let Ok(disk) = serde_json::from_slice::<ThreadFile>(&data) {
-                    if !matches!(disk.schema_version, 3 | 4 | 5 | THREAD_SCHEMA_VERSION)
+                    if !matches!(disk.schema_version, 3 | 4 | 5 | 6 | THREAD_SCHEMA_VERSION)
                         || (disk.schema_version < 5
                             && (!disk.originals.is_empty()
                                 || !disk.project_creates.is_empty()
                                 || !disk.native_conflicts.is_empty()))
-                        || (disk.schema_version < THREAD_SCHEMA_VERSION
+                        || (disk.schema_version < 6
                             && (!disk.producer_cohorts.is_empty()
                                 || disk.originals.iter().any(|o| {
                                     o.intent.is_some()
                                         || !o.attempts.is_empty()
                                         || o.temporary_completed.is_some()
                                 })))
+                        || (disk.schema_version < 7
+                            && disk
+                                .producer_cohorts
+                                .iter()
+                                .any(|c| c.context_only || !c.contexts.is_empty()))
                         || (disk.schema_version == 3
                             && (!disk.native_selections.is_empty()
                                 || !disk.native_admissions.is_empty()

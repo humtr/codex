@@ -398,8 +398,9 @@ impl ProducerAuthority {
     }
 }
 
-/// Positive operator enrollment of an unused corpus, not a property of
-/// the request, rollout's first task, or a mutable config boolean.
+/// Positive operator enrollment, never inferred from a request, first
+/// task, missing row, or a mutable configuration flag. Context imports
+/// extend this owner; they never certify the historical effects.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProducerCohort {
@@ -407,6 +408,10 @@ pub struct ProducerCohort {
     pub physical_root: Option<(u64, u64)>,
     #[serde(default)]
     pub physical_sqlite_home: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contexts: Vec<ContextFrontier>,
 }
 impl ProducerCohort {
     pub fn capture(authority: ProducerAuthority) -> Result<Self> {
@@ -452,12 +457,32 @@ impl ProducerCohort {
             authority,
             physical_root,
             physical_sqlite_home,
+            context_only: false,
+            contexts: Vec::new(),
         })
     }
     pub fn valid(&self) -> bool {
         self.authority.can_provision()
             && self.physical_root.is_some() == self.authority.persistent.is_some()
             && self.physical_sqlite_home.is_some() == self.authority.persistent.is_some()
+            && (!self.context_only || !self.contexts.is_empty())
+            && self.contexts.len() <= 4096
+            && self.contexts.iter().enumerate().all(|(i, context)| {
+                context.valid()
+                    && Some(context.physical.root) == self.physical_root
+                    && Some(context.physical.sqlite_home) == self.physical_sqlite_home
+                    && self.authority.persistent.as_ref().is_some_and(|route| {
+                        context.physical.path.starts_with(&route.sessions_root)
+                    })
+                    && !self.contexts[i + 1..]
+                        .iter()
+                        .any(|other| other.thread_id == context.thread_id)
+            })
+    }
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.authority == other.authority
+            && self.physical_root == other.physical_root
+            && self.physical_sqlite_home == other.physical_sqlite_home
     }
     pub fn overlaps(&self, other: &Self) -> bool {
         self.authority.route == other.authority.route
@@ -657,7 +682,7 @@ impl OriginalRequest {
                                 items
                                     .iter()
                                     .filter(|i| i["role"] == "user")
-                                    .map(|i| i["id"].as_str().filter(|s| token(s)))
+                                    .map(|i| i["id"].as_str().filter(|id| token(id)))
                                     .collect::<Option<Vec<_>>>()
                             })
                             .filter(|ids| !ids.is_empty());
@@ -669,7 +694,26 @@ impl OriginalRequest {
                                     .collect()
                             }
                             None if cfg.persistent.is_none() => "initial".to_owned(),
-                            None => return Err(invalid()),
+                            None => {
+                                // Previously rejected persistent mixed-ID
+                                // history can now be context-only imported.
+                                // Preserve every formerly admitted key,
+                                // including wire-only mixed-ID `initial`.
+                                let ids = body["input"]
+                                    .as_array()
+                                    .ok_or_else(invalid)?
+                                    .iter()
+                                    .filter(|item| item["role"] == "user")
+                                    .map(|item| item["id"].as_str().filter(|id| token(id)))
+                                    .collect::<Vec<_>>();
+                                if !ids.iter().any(Option::is_some) {
+                                    return Err(invalid());
+                                }
+                                sha256_bytes(&serde_json::to_vec(&ids).map_err(|_| invalid())?)
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect()
+                            }
                         }
                     } else {
                         "initial".to_owned()
@@ -785,6 +829,27 @@ mod tests {
         assert!(metadata(&h, &b).is_err());
         assert!(metadata(&h, &json!({"client_metadata":{"x-codex-turn-metadata":7}})).is_err());
     }
+
+    #[test]
+    fn existing_evidence_fingerprint_keeps_the_version_six_bytes() {
+        let evidence = ProducerEvidence {
+            physical: None,
+            cwd: "/fixture".into(),
+            window: "window".into(),
+            first_turn: true,
+            users: Vec::new(),
+            turn_id: "turn".into(),
+            base: None,
+            adoption: None,
+            hidden_indices: Default::default(),
+            context_import: None,
+            context_indices: Default::default(),
+        };
+        assert_eq!(
+            evidence.fingerprint(),
+            sha256_bytes(br#"[null,"/fixture","window",[],"turn",null,null,[]]"#)
+        );
+    }
 }
 
 /// A configured physical corpus and exact owner, not a path from the request.
@@ -858,6 +923,41 @@ pub struct PhysicalRollout {
     pub root: (u64, u64),
     pub sqlite_home: (u64, u64),
 }
+
+/// The exact source prefix explicitly admitted as historical context.
+/// This contains no conversation payload, native head, or success claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextFrontier {
+    pub thread_id: String,
+    pub window: String,
+    pub physical: PhysicalRollout,
+    pub end_byte: u64,
+    pub prefix_digest: [u8; 32],
+}
+impl ContextFrontier {
+    pub fn valid(&self) -> bool {
+        token(&self.thread_id)
+            && token(&self.window)
+            && self.physical.path.is_absolute()
+            && self.end_byte > 0
+            && self.end_byte <= MAX_ROLLOUT
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ContextImportProof {
+    pub frontier: ContextFrontier,
+    /// Canonical input preceding the genuinely new current-turn input.
+    pub prefix_len: usize,
+    /// A leading stock developer item is a current instruction, not a
+    /// historical assistant/tool record. It retains its existing role.
+    pub leading_developer: bool,
+    /// Existing canonical item representation with its proven source IDs.
+    /// This is request-local projection data, never a second state file.
+    pub history: Vec<Value>,
+}
+
 #[derive(Debug)]
 pub struct ProducerEvidence {
     pub physical: Option<PhysicalRollout>,
@@ -871,6 +971,8 @@ pub struct ProducerEvidence {
     pub base: Option<[u8; 32]>,
     pub adoption: Option<AdoptionProof>,
     pub hidden_indices: std::collections::HashSet<usize>,
+    pub context_import: Option<ContextImportProof>,
+    pub context_indices: std::collections::HashSet<usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -885,19 +987,26 @@ impl ProducerEvidence {
     pub fn fingerprint(&self) -> [u8; 32] {
         let mut hidden: Vec<_> = self.hidden_indices.iter().copied().collect();
         hidden.sort_unstable();
-        sha256_bytes(
-            &serde_json::to_vec(&(
-                &self.physical,
-                &self.cwd,
-                &self.window,
-                &self.users,
-                &self.turn_id,
-                self.base,
-                &self.adoption,
-                hidden,
-            ))
-            .expect("typed producer evidence"),
-        )
+        let mut context: Vec<_> = self.context_indices.iter().copied().collect();
+        context.sort_unstable();
+        let core = (
+            &self.physical,
+            &self.cwd,
+            &self.window,
+            &self.users,
+            &self.turn_id,
+            self.base,
+            &self.adoption,
+            hidden,
+        );
+        // Preserve frozen v6 intent hashes when no context is imported.
+        // Adding a capability must not rewrite an earlier original's proof.
+        let bytes = if self.context_import.is_none() && context.is_empty() {
+            serde_json::to_vec(&core)
+        } else {
+            serde_json::to_vec(&(core, &self.context_import, context))
+        };
+        sha256_bytes(&bytes.expect("typed producer evidence"))
     }
 }
 const MEMENTO_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\n";
@@ -924,26 +1033,128 @@ fn contradiction() -> ProviderError {
     )
 }
 
+const MAX_ROLLOUT: u64 = 64 * 1024 * 1024;
+
+struct RolloutSource {
+    physical: PhysicalRollout,
+    bytes: Vec<u8>,
+}
+
 impl PersistentRoute {
-    pub async fn evidence(&self, metadata: &Value, body: &Value) -> Result<ProducerEvidence> {
+    pub async fn evidence(
+        &self,
+        metadata: &Value,
+        body: &Value,
+        context: Option<(ContextFrontier, bool)>,
+    ) -> Result<ProducerEvidence> {
         let route = self.clone();
         let metadata = metadata.clone();
         let body = body.clone();
-        tokio::task::spawn_blocking(move || route.read_evidence(&metadata, &body))
-            .await
-            .map_err(|_| provenance_unavailable())?
+        tokio::task::spawn_blocking(move || {
+            route.read_evidence(
+                &metadata,
+                &body,
+                context
+                    .as_ref()
+                    .map(|(frontier, initial)| (frontier, *initial)),
+            )
+        })
+        .await
+        .map_err(|_| provenance_unavailable())?
     }
 
-    fn read_evidence(&self, metadata: &Value, body: &Value) -> Result<ProducerEvidence> {
-        use std::fs;
-        use std::io::Read;
-        use std::os::unix::fs::MetadataExt;
-        use std::time::{Duration, Instant};
-        let thread = metadata["thread_id"]
-            .as_str()
-            .filter(|s| token(s))
-            .ok_or_else(provenance_unavailable)?;
-        let path = if let Some(owner) = &self.owner {
+    /// Capture before future work. An operator imports this exact prefix,
+    /// without manufacturing an original execution or a native receipt.
+    pub fn capture_context(&self, thread: &str) -> Result<ContextFrontier> {
+        let source = self.read_rollout(thread)?;
+        let mut identity = false;
+        let mut window = None;
+        let mut active_turn: Option<String> = None;
+        let mut terminal = false;
+        let mut idle_tail_input = false;
+        for line in source
+            .bytes
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let row = strict_json(line).map_err(|_| contradiction())?;
+            let payload = &row["payload"];
+            match row["type"].as_str() {
+                Some("session_meta") => {
+                    if identity
+                        || payload["id"] != thread
+                        || payload["model_provider"] != self.model_provider
+                    {
+                        return Err(contradiction());
+                    }
+                    if !payload["forked_from_id"].is_null() || !payload["history_base"].is_null() {
+                        return Err(ProviderError::unavailable(
+                            "producer_context_lineage_unavailable",
+                            "context capture requires the exact inherited source frontier",
+                        ));
+                    }
+                    identity = true;
+                    window = payload["context_window"]["window_id"]
+                        .as_str()
+                        .map(str::to_owned);
+                }
+                Some("compacted") => {
+                    if payload["previous_window_id"].as_str() != window.as_deref() {
+                        return Err(contradiction());
+                    }
+                    window = payload["window_id"].as_str().map(str::to_owned);
+                    idle_tail_input |= terminal && active_turn.is_none();
+                }
+                Some("event_msg") if source_event(&row) == Some("started") => {
+                    let turn = payload["turn_id"]
+                        .as_str()
+                        .filter(|value| token(value))
+                        .ok_or_else(provenance_unavailable)?;
+                    if active_turn.is_some() {
+                        return Err(provenance_unavailable());
+                    }
+                    active_turn = Some(turn.to_owned());
+                    idle_tail_input = false;
+                }
+                Some("event_msg") if source_event(&row) == Some("terminal") => {
+                    let turn = payload["turn_id"]
+                        .as_str()
+                        .filter(|value| token(value))
+                        .ok_or_else(provenance_unavailable)?;
+                    if active_turn.as_deref() != Some(turn) {
+                        return Err(provenance_unavailable());
+                    }
+                    active_turn = None;
+                    terminal = true;
+                    idle_tail_input = false;
+                }
+                Some("response_item" | "turn_context") => {
+                    idle_tail_input |= terminal && active_turn.is_none();
+                }
+                _ => {}
+            }
+        }
+        let frontier = ContextFrontier {
+            thread_id: thread.to_owned(),
+            window: window
+                .filter(|value| token(value))
+                .ok_or_else(provenance_unavailable)?,
+            physical: source.physical,
+            end_byte: source.bytes.len() as u64,
+            prefix_digest: sha256_bytes(&source.bytes),
+        };
+        if !identity || !frontier.valid() || active_turn.is_some() || !terminal || idle_tail_input {
+            return Err(provenance_unavailable());
+        }
+        Ok(frontier)
+    }
+
+    fn rollout_path(&self, thread: &str) -> Result<std::path::PathBuf> {
+        use std::time::Duration;
+        if !token(thread) {
+            return Err(provenance_unavailable());
+        }
+        if let Some(owner) = &self.owner {
             let mut client = owner
                 .connect(
                     Duration::from_secs(3),
@@ -960,11 +1171,11 @@ impl PersistentRoute {
             if snapshot["modelProvider"] != self.model_provider {
                 return Err(contradiction());
             }
-            std::path::PathBuf::from(
+            Ok(std::path::PathBuf::from(
                 snapshot["path"]
                     .as_str()
                     .ok_or_else(provenance_unavailable)?,
-            )
+            ))
         } else {
             crate::producer_index::lookup_thread(
                 self.sqlite_index
@@ -975,8 +1186,17 @@ impl PersistentRoute {
                     .ok_or_else(provenance_unavailable)?,
                 thread,
                 &self.model_provider,
-            )?
-        };
+            )
+        }
+    }
+
+    /// All consumers use the same exact-index and physically contained
+    /// file read. No missing owner result selects another corpus or route.
+    fn read_rollout(&self, thread: &str) -> Result<RolloutSource> {
+        use std::fs;
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let path = self.rollout_path(thread)?;
         let root = fs::canonicalize(&self.sessions_root).map_err(|_| provenance_unavailable())?;
         let root_stat = fs::symlink_metadata(&root).map_err(|_| provenance_unavailable())?;
         let sqlite_home = self
@@ -990,12 +1210,8 @@ impl PersistentRoute {
             || sqlite_stat.uid() != unsafe { libc::geteuid() }
             || !root_stat.is_dir()
             || root_stat.uid() != unsafe { libc::geteuid() }
+            || root != self.sessions_root
         {
-            return Err(provenance_unavailable());
-        }
-        // Require the configured root to be its actual physical target;
-        // the owner path may be a shared-home link into that explicit root.
-        if !root.is_absolute() || root != self.sessions_root {
             return Err(provenance_unavailable());
         }
         let actual = fs::canonicalize(&path).map_err(|_| provenance_unavailable())?;
@@ -1005,53 +1221,77 @@ impl PersistentRoute {
         {
             return Err(contradiction());
         }
-        const MAX_ROLLOUT: u64 = 64 * 1024 * 1024;
+        let file = open_under_root(&root, &actual).map_err(|_| provenance_unavailable())?;
+        let before = file.metadata().map_err(|_| provenance_unavailable())?;
+        let mut bytes = Vec::new();
+        file.take(MAX_ROLLOUT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| provenance_unavailable())?;
+        let after = fs::symlink_metadata(&actual).map_err(|_| provenance_unavailable())?;
+        if !before.is_file()
+            || before.uid() != unsafe { libc::geteuid() }
+            || before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || before.len() != after.len()
+            || before.len() != bytes.len() as u64
+            || bytes.len() as u64 > MAX_ROLLOUT
+            || !bytes.ends_with(b"\n")
+        {
+            return Err(provenance_unavailable());
+        }
+        Ok(RolloutSource {
+            physical: PhysicalRollout {
+                path: actual,
+                device: before.dev(),
+                inode: before.ino(),
+                root: (root_stat.dev(), root_stat.ino()),
+                sqlite_home: (sqlite_stat.dev(), sqlite_stat.ino()),
+            },
+            bytes,
+        })
+    }
+
+    fn read_evidence(
+        &self,
+        metadata: &Value,
+        body: &Value,
+        context: Option<(&ContextFrontier, bool)>,
+    ) -> Result<ProducerEvidence> {
+        use std::time::{Duration, Instant};
+        let thread = metadata["thread_id"]
+            .as_str()
+            .filter(|s| token(s))
+            .ok_or_else(provenance_unavailable)?;
         let deadline = Instant::now() + Duration::from_millis(750);
         loop {
-            let file = open_under_root(&root, &actual).map_err(|_| provenance_unavailable())?;
-            let stat = file.metadata().map_err(|_| provenance_unavailable())?;
-            let now = fs::symlink_metadata(&actual).map_err(|_| provenance_unavailable())?;
-            if !stat.is_file()
-                || stat.uid() != unsafe { libc::geteuid() }
-                || stat.dev() != now.dev()
-                || stat.ino() != now.ino()
-                || stat.len() > MAX_ROLLOUT
-            {
-                return Err(provenance_unavailable());
-            }
-            let mut bytes = Vec::new();
-            file.take(MAX_ROLLOUT + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| provenance_unavailable())?;
-            if bytes.len() as u64 > MAX_ROLLOUT {
-                return Err(provenance_unavailable());
-            }
-            // The writer may be appending its last line. Never parse the
-            // incomplete suffix or regard missing records as a new user.
-            let complete = bytes
-                .iter()
-                .rposition(|b| *b == b'\n')
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            match join_rollout(&bytes[..complete], metadata, body, &self.model_provider) {
-                Ok(mut e) if complete == bytes.len() => {
-                    e.physical = Some(PhysicalRollout {
-                        path: actual.clone(),
-                        device: stat.dev(),
-                        inode: stat.ino(),
-                        root: (root_stat.dev(), root_stat.ino()),
-                        sqlite_home: (sqlite_stat.dev(), sqlite_stat.ino()),
-                    });
-                    return Ok(e);
+            let read = (|| {
+                let source = self.read_rollout(thread)?;
+                if let Some((frontier, initial)) = context {
+                    let end = usize::try_from(frontier.end_byte).map_err(|_| contradiction())?;
+                    if frontier.thread_id != thread
+                        || (initial && frontier.window != metadata["context_window_id"])
+                        || frontier.physical != source.physical
+                        || !source.bytes.get(..end).is_some_and(|prefix| {
+                            prefix.ends_with(b"\n")
+                                && sha256_bytes(prefix) == frontier.prefix_digest
+                        })
+                    {
+                        return Err(contradiction());
+                    }
                 }
-                Ok(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-                Ok(_) => return Err(provenance_unavailable()),
-                Err(e)
-                    if e.code == "producer_provenance_unavailable" && Instant::now() < deadline =>
+                let mut evidence =
+                    join_rollout(&source.bytes, metadata, body, &self.model_provider, context)?;
+                evidence.physical = Some(source.physical);
+                Ok(evidence)
+            })();
+            match read {
+                Err(error)
+                    if error.code == "producer_provenance_unavailable"
+                        && Instant::now() < deadline =>
                 {
-                    std::thread::sleep(Duration::from_millis(20))
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                Err(e) => return Err(e),
+                result => return result,
             }
         }
     }
@@ -1103,11 +1343,297 @@ fn open_under_root(
     Ok(dir)
 }
 
+/// Official v1 serialized names and v2 aliases share one event contract.
+/// A terminal event proves cessation only, never a successful old effect.
+fn source_event(row: &Value) -> Option<&'static str> {
+    if row["type"] != "event_msg" {
+        return None;
+    }
+    match row["payload"]["type"].as_str() {
+        Some("task_started" | "turn_started") => Some("started"),
+        Some("task_complete" | "turn_complete" | "turn_aborted") => Some("terminal"),
+        _ => None,
+    }
+}
+
+/// Project only the submitted historical records, in their saved order.
+/// Older records omitted by Codex are not reconstructed or executed here.
+struct ImportedContext {
+    captured: Vec<(Value, Value)>,
+    active: Vec<(Value, Value, bool)>,
+}
+struct ContextAlignment {
+    historical_users: std::collections::HashSet<usize>,
+    proof: Option<ContextImportProof>,
+}
+impl ImportedContext {
+    fn read(bytes: &[u8], meta: &Value, frontier: &ContextFrontier, initial: bool) -> Result<Self> {
+        let mut captured: Vec<(Value, Value)> = Vec::new();
+        let mut active = Vec::new();
+        let mut offset = 0;
+        let mut started = false;
+        let mut turn_context = false;
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            offset += line.len() as u64;
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let row = strict_json(line).map_err(|_| contradiction())?;
+            let p = &row["payload"];
+            let old = offset <= frontier.end_byte;
+            if initial {
+                match row["type"].as_str() {
+                    Some("event_msg") if source_event(&row) == Some("started") => {
+                        if old && p["turn_id"] == meta["turn_id"] {
+                            return Err(contradiction());
+                        }
+                        if !old {
+                            if started || p["turn_id"] != meta["turn_id"] {
+                                return Err(provenance_unavailable());
+                            }
+                            started = true;
+                        }
+                    }
+                    Some("turn_context") if p["turn_id"] == meta["turn_id"] => {
+                        if old {
+                            return Err(contradiction());
+                        }
+                        turn_context = true;
+                    }
+                    Some("event_msg") if !old && source_event(&row) == Some("terminal") => {
+                        return Err(provenance_unavailable());
+                    }
+                    Some("compacted") if !old => return Err(provenance_unavailable()),
+                    _ => {}
+                }
+            }
+            let source = if row["type"] == "response_item" {
+                vec![p.clone()]
+            } else if row["type"] == "compacted" {
+                active.clear();
+                if old {
+                    captured.clear();
+                }
+                p["replacement_history"]
+                    .as_array()
+                    .cloned()
+                    .ok_or_else(provenance_unavailable)?
+            } else {
+                continue;
+            };
+            for raw in source {
+                if initial
+                    && !old
+                    && (!started || !matches!(raw["role"].as_str(), Some("user" | "developer")))
+                {
+                    // A task that already sampled or published output is
+                    // not a new grant, even when that output is omitted.
+                    return Err(provenance_unavailable());
+                }
+                // Unsubmitted source kinds stay covered by the exact byte
+                // frontier; they are never silently converted into input.
+                // align() strictly canonicalizes every submitted wire item.
+                let canonical = match crate::turn::canonical_item(&raw) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => continue,
+                    Err(error) if !old => return Err(error),
+                    Err(_) => continue,
+                };
+                let retained = old
+                    || captured.iter().any(|(saved, value)| {
+                        saved.get("id").is_some()
+                            && saved.get("id") == raw.get("id")
+                            && value == &canonical
+                    });
+                if old {
+                    captured.push((raw.clone(), canonical.clone()));
+                }
+                active.push((raw, canonical, retained));
+            }
+        }
+        if initial && (!started || !turn_context) {
+            return Err(provenance_unavailable());
+        }
+        Ok(Self { captured, active })
+    }
+
+    /// Internal replacement records retain their actual source IDs. This
+    /// is lineage classification, not a second wire-input matcher.
+    fn captured_user(&self, item: &Value, canonical: &Value) -> bool {
+        canonical["role"] == "user"
+            && item.get("id").is_some()
+            && self
+                .captured
+                .iter()
+                .any(|(saved, value)| saved.get("id") == item.get("id") && value == canonical)
+    }
+
+    /// Decide each submitted item's origin once from its complete ordered
+    /// source alignment. Text membership and missing wire IDs confer no
+    /// independent authority to promote context into current input.
+    fn align(
+        &self,
+        body: &Value,
+        frontier: &ContextFrontier,
+        initial: bool,
+    ) -> Result<ContextAlignment> {
+        use std::collections::{HashMap, HashSet};
+        #[derive(Default)]
+        struct Matches {
+            positions: Vec<usize>,
+            captured: Vec<usize>,
+        }
+        impl Matches {
+            fn push(&mut self, index: usize, old: bool) {
+                self.positions.push(index);
+                self.captured
+                    .push(self.captured.last().copied().unwrap_or(0) + usize::from(old));
+            }
+            fn origin(&self, first: usize, last: usize) -> Result<bool> {
+                let old =
+                    self.captured[last] - first.checked_sub(1).map_or(0, |i| self.captured[i]);
+                if old == 0 {
+                    Ok(false)
+                } else if old == last - first + 1 {
+                    Ok(true)
+                } else {
+                    Err(provenance_unavailable())
+                }
+            }
+        }
+        let mut all: HashMap<Vec<u8>, Matches> = HashMap::new();
+        let mut anonymous: HashMap<Vec<u8>, Matches> = HashMap::new();
+        let mut named: HashMap<(&str, Vec<u8>), Matches> = HashMap::new();
+        let mut ids = HashSet::new();
+        for (index, (raw, value, old)) in self.active.iter().enumerate() {
+            let key = serde_json::to_vec(value).expect("canonical source item");
+            all.entry(key.clone()).or_default().push(index, *old);
+            if let Some(id) = raw["id"].as_str() {
+                ids.insert(id);
+                named.entry((id, key)).or_default().push(index, *old);
+            } else {
+                anonymous.entry(key).or_default().push(index, *old);
+            }
+        }
+        let source = body["input"]
+            .as_array()
+            .ok_or_else(provenance_unavailable)?;
+        let wire = source
+            .iter()
+            .filter_map(|raw| match crate::turn::canonical_item(raw) {
+                Ok(Some(canonical)) => Some(Ok((raw, canonical))),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut groups = Vec::new();
+        let mut leading_developer = false;
+        for (index, (raw, canonical)) in wire.iter().enumerate() {
+            let key = serde_json::to_vec(canonical).expect("canonical wire item");
+            let group = match raw["id"].as_str() {
+                Some(id) if ids.contains(id) => named.get(&(id, key)),
+                Some(_) => anonymous.get(&key),
+                None => all.get(&key),
+            };
+            if index == 0
+                && raw.get("id").is_none()
+                && canonical["role"] == "developer"
+                && group.is_none()
+            {
+                leading_developer = true;
+            } else {
+                groups.push(group.ok_or_else(provenance_unavailable)?);
+            }
+        }
+        let start = usize::from(leading_developer);
+        let mut earliest = Vec::new();
+        let mut cursor = 0;
+        for group in &groups {
+            let at = group.positions.partition_point(|index| *index < cursor);
+            let index = *group.positions.get(at).ok_or_else(provenance_unavailable)?;
+            earliest.push(at);
+            cursor = index + 1;
+        }
+        let mut latest = Vec::new();
+        cursor = self.active.len();
+        for group in groups.iter().rev() {
+            let at = group
+                .positions
+                .partition_point(|index| *index < cursor)
+                .checked_sub(1)
+                .ok_or_else(provenance_unavailable)?;
+            latest.push(at);
+            cursor = group.positions[at];
+        }
+        latest.reverse();
+        let mut historical_users = HashSet::new();
+        let mut history = Vec::new();
+        let mut prefix_len = start;
+        let mut current = false;
+        for (offset, (((raw, canonical), group), (first, last))) in wire[start..]
+            .iter()
+            .zip(groups)
+            .zip(earliest.into_iter().zip(latest))
+            .enumerate()
+        {
+            // Every eligible position between the extreme alignments can
+            // occur in an ordered match. Require their origins to agree.
+            let old = group.origin(first, last)?;
+            let (saved, value, _) = &self.active[group.positions[first]];
+            if old {
+                if initial && current {
+                    return Err(contradiction());
+                }
+                if canonical["role"] == "user" {
+                    historical_users.insert(start + offset);
+                }
+                if initial {
+                    let mut quoted = value.clone();
+                    if let Some(id) = raw
+                        .get("id")
+                        .or_else(|| (first == last).then(|| saved.get("id")).flatten())
+                    {
+                        quoted["id"] = id.clone();
+                    }
+                    quoted["source"] = serde_json::json!({"thread_id": frontier.thread_id, "context_window_id": frontier.window});
+                    if first == last {
+                        if let Some(turn) =
+                            saved["internal_chat_message_metadata_passthrough"].get("turn_id")
+                        {
+                            quoted["source"]["turn_id"] = turn.clone();
+                        }
+                    }
+                    history.push(quoted);
+                    prefix_len += 1;
+                }
+            } else {
+                current = true;
+                if initial && !matches!(canonical["role"].as_str(), Some("user" | "developer")) {
+                    return Err(contradiction());
+                }
+            }
+        }
+        if initial && !current {
+            return Err(provenance_unavailable());
+        }
+        Ok(ContextAlignment {
+            historical_users,
+            proof: initial.then(|| ContextImportProof {
+                frontier: frontier.clone(),
+                prefix_len,
+                leading_developer,
+                history,
+            }),
+        })
+    }
+}
+
 fn join_rollout(
     bytes: &[u8],
     meta: &Value,
     body: &Value,
     provider: &str,
+    context: Option<(&ContextFrontier, bool)>,
 ) -> Result<ProducerEvidence> {
     use std::collections::{HashMap, HashSet};
     type UserFact = (Value, CoveredItem, bool, usize);
@@ -1183,6 +1709,23 @@ fn join_rollout(
     let compacting = meta["request_kind"] == "compaction";
     let declared = meta.as_object().ok_or_else(provenance_unavailable)?;
     let utility = Purpose::from_metadata(declared)?.utility();
+    let imported = context
+        .map(|(frontier, initial)| ImportedContext::read(bytes, meta, frontier, initial))
+        .transpose()?;
+    let alignment = context
+        .map(|(frontier, initial)| {
+            imported
+                .as_ref()
+                .expect("context source")
+                .align(body, frontier, initial)
+        })
+        .transpose()?;
+    let context_indices = alignment
+        .as_ref()
+        .map(|a| a.historical_users.clone())
+        .unwrap_or_default();
+    let context_import = alignment.and_then(|a| a.proof);
+    let mut offset = 0;
     let mut identity = false;
     let mut cwd: Option<String> = None;
     let mut current_window = None;
@@ -1192,7 +1735,12 @@ fn join_rollout(
     let mut active_ids: Option<HashSet<String>> = None;
     let mut seq = 0usize;
     let mut replacement: Option<(Vec<Value>, AdoptionProof)> = None;
-    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        offset += line.len() as u64;
+        let old_context = context.is_some_and(|(frontier, _)| offset <= frontier.end_byte);
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
         let row = strict_json(line).map_err(|_| contradiction())?;
         let p = &row["payload"];
         match row["type"].as_str() {
@@ -1259,7 +1807,7 @@ fn join_rollout(
                 }
                 cwd = Some(c.to_owned());
             }
-            Some("event_msg") if p["type"] == "task_started" => {
+            Some("event_msg") if source_event(&row) == Some("started") => {
                 if p["turn_id"] == turn {
                     started = true;
                 } else {
@@ -1268,15 +1816,24 @@ fn join_rollout(
             }
             // A first task_started is not proof of unused history. The
             // first turn may itself already have completed or sent output.
-            Some("event_msg") if p["type"] == "task_complete" => prior_turns = true,
+            Some("event_msg") if source_event(&row) == Some("terminal") => prior_turns = true,
             Some("response_item") => {
                 if p["role"] == "assistant" {
                     prior_turns = true;
                 }
-                add_user(&mut items, &mut seq, p, false)?;
+                if !old_context {
+                    add_user(&mut items, &mut seq, p, false)?;
+                }
                 if let (Some(ids), Some(id)) = (&mut active_ids, p["id"].as_str()) {
                     ids.insert(id.to_owned());
                 }
+            }
+            Some("compacted") if old_context => {
+                current_window = p["window_id"]
+                    .as_str()
+                    .filter(|value| token(value))
+                    .map(str::to_owned);
+                prior_turns = true;
             }
             Some("compacted") => {
                 let prev = p["previous_window_id"]
@@ -1332,13 +1889,29 @@ fn join_rollout(
                                 || retained["id"]["message_id"] != id
                                 || retained["id"]["turn_id"] != raw["turn_id"]
                                 || retained["id"]["role"] != "user"
-                                || !items.contains_key(id)
+                                || !(items.contains_key(id)
+                                    || imported.as_ref().is_some_and(|source| {
+                                        crate::turn::canonical_item(item)
+                                            .ok()
+                                            .flatten()
+                                            .is_some_and(|canonical| {
+                                                source.captured_user(item, &canonical)
+                                            })
+                                    }))
                             {
                                 return Err(contradiction());
                             }
                         }
                     }
-                    add_user(&mut items, &mut seq, item, true)?;
+                    let old_context_item = imported.as_ref().is_some_and(|source| {
+                        crate::turn::canonical_item(item)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|canonical| source.captured_user(item, &canonical))
+                    });
+                    if !old_context_item {
+                        add_user(&mut items, &mut seq, item, true)?;
+                    }
                 }
                 if summaries != 1 {
                     return Err(provenance_unavailable());
@@ -1427,7 +2000,7 @@ fn join_rollout(
         let Some(canonical) = crate::turn::canonical_item(item)? else {
             continue;
         };
-        if canonical["role"] == "user" {
+        if canonical["role"] == "user" && !context_indices.contains(&index) {
             let id = item["id"]
                 .as_str()
                 .filter(|s| token(s))
@@ -1477,5 +2050,7 @@ fn join_rollout(
         base,
         adoption,
         hidden_indices,
+        context_import,
+        context_indices,
     })
 }

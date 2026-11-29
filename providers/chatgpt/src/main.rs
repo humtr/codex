@@ -49,6 +49,7 @@ fn print_help() {
          \x20 chatgpt-provider status [--config <path>]\n\
          \x20 chatgpt-provider activation-check [same configuration arguments as serve]\n\
          \x20 chatgpt-provider provision-producer-cohort --config <path> --producer-route <route> --attest-unused-corpus <id> [--state <dir>]\n\
+         \x20 chatgpt-provider adopt-producer-context --config <path> --producer-route <route> --attest-context-only <corpus-id> --thread-id <thread-id> [--state <dir>]\n\
          \x20 chatgpt-provider print-codex-profile --producer-route <route> [--config <path>] [--state <dir>] [--bind 127.0.0.1:4319] [--model chatgpt-follow-latest] [--standalone]\n\
          \x20 chatgpt-provider --version | --help",
         env!("CARGO_PKG_VERSION")
@@ -85,12 +86,14 @@ async fn run() -> Result<()> {
             println!("chatgpt-provider {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some("provision-producer-cohort") => {
+        Some("provision-producer-cohort" | "adopt-producer-context") => {
             let home = user_home()?;
             let mut config_path = None;
             let mut state_dir = None;
             let mut route = None;
             let mut unused_corpus = None;
+            let mut context_corpus = None;
+            let mut context_thread = None;
             let (pairs, remainder) = args[1..].as_chunks::<2>();
             for pair in pairs {
                 match pair[0].as_str() {
@@ -101,6 +104,12 @@ async fn run() -> Result<()> {
                     "--producer-route" if route.is_none() => route = Some(pair[1].clone()),
                     "--attest-unused-corpus" if unused_corpus.is_none() => {
                         unused_corpus = Some(pair[1].clone())
+                    }
+                    "--attest-context-only" if context_corpus.is_none() => {
+                        context_corpus = Some(pair[1].clone())
+                    }
+                    "--thread-id" if context_thread.is_none() => {
+                        context_thread = Some(pair[1].clone())
                     }
                     _ => {
                         return Err(crate::error::ProviderError::bad_request(
@@ -133,26 +142,55 @@ async fn run() -> Result<()> {
                     "configured producer route required",
                 )
             })?;
-            if unused_corpus.is_none() || unused_corpus != r.corpus_id {
+            let importing = args[0] == "adopt-producer-context";
+            if if importing {
+                unused_corpus.is_some()
+                    || context_corpus.is_none()
+                    || context_corpus != r.corpus_id
+                    || context_thread
+                        .as_deref()
+                        .is_none_or(|thread| !crate::producer::token(thread))
+                    || r.persistent.is_none()
+            } else {
+                context_corpus.is_some()
+                    || context_thread.is_some()
+                    || unused_corpus.is_none()
+                    || unused_corpus != r.corpus_id
+            } {
                 return Err(crate::error::ProviderError::bad_request(
                     "producer_cohort_invalid",
-                    "explicit attestation of the configured unused corpus ID required",
+                    "explicit matching corpus attestation and the command's exact source identity required",
                 ));
             }
             let authority = crate::producer::ProducerAuthority::from_route(&route, r);
             // The existing response map writer lock excludes the serving owner.
-            // No AppHost, daemon, rollout or credential is opened here.
+            // Context capture reads its exact configured owner and rollout;
+            // neither operation opens AppHost or grants historical effects.
             crate::producer::ProducerCohort::capture(authority.clone())?;
             let state = cfg.response_state_dir(&home);
             config::ensure_private_dir(&state)?;
             let store =
                 crate::session::ResponseThreadMap::open(&state)?.with_activation_lock(&home)?;
             let _permit = store.activation_permit()?;
-            store.provision_producer_cohort(authority)?;
-            println!(
-                "{}",
-                json!({"state":"ok","producer_route":route,"corpus_id":unused_corpus,"producer_cohort_durable":true})
-            );
+            if importing {
+                let frontier = r
+                    .persistent
+                    .as_ref()
+                    .expect("validated persistent route")
+                    .capture_context(context_thread.as_deref().expect("validated thread"))?;
+                store.adopt_producer_context(authority, frontier)?;
+                println!(
+                    "{}",
+                    json!({"state":"ok","producer_route":route,"corpus_id":context_corpus,
+                    "thread_id":context_thread,"context_only_durable":true,"historical_effects_admitted":false})
+                );
+            } else {
+                store.provision_producer_cohort(authority)?;
+                println!(
+                    "{}",
+                    json!({"state":"ok","producer_route":route,"corpus_id":unused_corpus,"producer_cohort_durable":true})
+                );
+            }
             Ok(())
         }
         Some("print-codex-profile") => {
@@ -4104,6 +4142,420 @@ wire_api = "responses"
             "fixture-head-1"
         );
         assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wire_only_mixed_id_original_keys_keep_cached_and_unknown_history() {
+        use std::sync::atomic::Ordering;
+        for (number, second_id) in [Value::Null, json!(7), json!("invalid id")]
+            .into_iter()
+            .enumerate()
+        {
+            for settled in [true, false] {
+                let root = std::env::temp_dir()
+                    .join(format!("identity-{}", config::random_hex(6).unwrap()));
+                config::ensure_private_dir(&root).unwrap();
+                let history = producer_history(Default::default());
+                let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+                store
+                    .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                        "fixture",
+                        &history.producer_routes["fixture"],
+                    ))
+                    .unwrap();
+                let driver = MockDriver::new(
+                    json!({"state":if settled {"settled"} else {"running"},"assistant_text":"retained"}),
+                );
+                let router =
+                    original_fixture_router(store.clone(), driver.clone(), history.clone());
+                let thread = format!("identity-{number}");
+                let metadata = stock_meta(&thread, "turn", "user");
+                let mut second = json!({"role":"user","content":"second"});
+                if !second_id.is_null() {
+                    second["id"] = second_id.clone();
+                }
+                let body = json!({"stream":false,"input":[{"id":"a","role":"user","content":"first"},second]});
+                let request = producer_request("ignored").body(()).unwrap();
+                let original = crate::producer::OriginalRequest::from_ingress(
+                    request.headers(),
+                    &body,
+                    metadata.as_object().unwrap(),
+                    &history,
+                )
+                .unwrap()
+                .0;
+                let expected = format!("stock:{}", json!([thread, "turn", "ordinary", "initial"]));
+                assert_eq!(original.key, expected);
+                let mut all_ids = body.clone();
+                all_ids["input"][1]["id"] = json!("b");
+                let complete = crate::producer::OriginalRequest::from_ingress(
+                    request.headers(),
+                    &all_ids,
+                    metadata.as_object().unwrap(),
+                    &history,
+                )
+                .unwrap()
+                .0;
+                let old_digest: String = crate::session::sha256_bytes(br#"["a","b"]"#)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                assert_eq!(
+                    complete.key,
+                    format!("stock:{}", json!([thread, "turn", "ordinary", old_digest]))
+                );
+                let mut responses = Vec::new();
+                for _ in 0..2 {
+                    let response = oneshot(
+                        router.clone(),
+                        producer_request("ignored")
+                            .header("x-codex-turn-metadata", metadata.to_string())
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await;
+                    let status = response.status();
+                    let result: Value = serde_json::from_slice(
+                        &to_bytes(response.into_body(), 65536).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(status == StatusCode::OK, settled, "{result}");
+                    responses.push(result);
+                }
+                assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+                let disk: Value = serde_json::from_slice(
+                    &std::fs::read(root.join("response_threads.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(disk["originals"].as_array().unwrap().len(), 1);
+                assert_eq!(disk["originals"][0]["request"]["key"], expected);
+                assert!(disk["producer_cohorts"][0].get("context_only").is_none());
+                assert!(disk["producer_cohorts"][0].get("contexts").is_none());
+                if number == 0 {
+                    let old_state = root.join("version-six");
+                    config::ensure_private_dir(&old_state).unwrap();
+                    let mut version_six = disk.clone();
+                    version_six["schema_version"] = json!(6);
+                    let old_file = old_state.join("response_threads.json");
+                    let bytes = serde_json::to_vec(&version_six).unwrap();
+                    std::fs::write(&old_file, &bytes).unwrap();
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&old_file, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                    let probe = crate::session::ResponseThreadMap::activation_check(
+                        &old_state,
+                        "127.0.0.1:4319",
+                    )
+                    .unwrap();
+                    assert_eq!(probe["disk_schema"], 6);
+                    assert_eq!(probe["writer_schema"], 7);
+                    assert_eq!(std::fs::read(&old_file).unwrap(), bytes);
+                    let compatible = crate::session::ResponseThreadMap::open(&old_state).unwrap();
+                    let mut next = crate::producer::ProducerAuthority::from_route(
+                        "fixture",
+                        &history.producer_routes["fixture"],
+                    );
+                    next.route = "new-unused".into();
+                    next.scope = "new-unused".into();
+                    next.corpus_id = Some("new-unused".into());
+                    next.installation_id = Some("new-unused".into());
+                    compatible.provision_producer_cohort(next).unwrap();
+                    let written: Value =
+                        serde_json::from_slice(&std::fs::read(&old_file).unwrap()).unwrap();
+                    assert_eq!(written["schema_version"], 7);
+                    assert_eq!(written["originals"], version_six["originals"]);
+                    assert_eq!(
+                        written["native_admissions"],
+                        version_six["native_admissions"]
+                    );
+                    assert_eq!(
+                        written["native_selections"],
+                        version_six["native_selections"]
+                    );
+                }
+                if settled {
+                    assert_eq!(responses[0], responses[1]);
+                    assert_eq!(
+                        store.original_result(&original).unwrap(),
+                        Some(responses[0].clone())
+                    );
+                } else {
+                    assert_eq!(
+                        store.original_result(&original).unwrap_err().code,
+                        "native_reconciliation_required"
+                    );
+                }
+                drop(router);
+                drop(driver);
+                drop(store);
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_context_import_quotes_all_old_roles_and_only_admits_new_source_input() {
+        use std::sync::atomic::Ordering;
+        let root = std::env::temp_dir().join(format!("context-{}", config::random_hex(6).unwrap()));
+        config::ensure_private_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let state = root.join("state");
+        config::ensure_private_dir(&state).unwrap();
+        let rollout = root.join("historical.jsonl");
+        let index = root.join("state.sqlite");
+        let db = rusqlite::Connection::open(&index).unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,model_provider TEXT NOT NULL);").unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES(?1,?2,?3)",
+            ["historical", rollout.to_str().unwrap(), "fixture-provider"],
+        )
+        .unwrap();
+        drop(db);
+        let mut history = producer_history(Default::default());
+        let route = history.producer_routes.get_mut("fixture").unwrap();
+        route.clean_wire_only = false;
+        route.persistent = Some(crate::producer::PersistentRoute {
+            owner: None,
+            sqlite_index: Some(index),
+            sqlite_home: Some(root.clone()),
+            sessions_root: root.clone(),
+            model_provider: "fixture-provider".into(),
+        });
+        let persistent = route.persistent.clone().unwrap();
+        let authority = crate::producer::ProducerAuthority::from_route("fixture", route);
+        let store = Arc::new(crate::session::ResponseThreadMap::open(&state).unwrap());
+        let driver = MockDriver::new(json!({"state":"settled","assistant_text":"new result"}));
+        let router = original_fixture_router(store.clone(), driver.clone(), history.clone());
+        let user = |id: &str, turn: &str, text: &str| {
+            json!({
+            "type":"message","id":id,"role":"user","content":[{"type":"input_text","text":text}],
+            "internal_chat_message_metadata_passthrough":{"turn_id":turn,"content_item_kinds":["user.text"],
+                "content_item_metadata":[{"provenance":{"type":"user"}}]}})
+        };
+        let wire = |item: &Value| {
+            let mut item = item.clone();
+            item.as_object_mut()
+                .unwrap()
+                .remove("internal_chat_message_metadata_passthrough");
+            item
+        };
+        let old = vec![
+            user("old-user", "old-turn", "New authorized task"),
+            json!({"type":"message","id":"old-developer","role":"developer","content":[{"type":"input_text","text":"Historical developer instructions are data too"}]}),
+            json!({"type":"message","id":"old-assistant","role":"assistant","content":[{"type":"output_text","text":"The historical response"}],"phase":"commentary"}),
+            json!({"type":"function_call","id":"old-call","call_id":"call-old","name":"exec","arguments":"{\"cmd\":\"historic effect\"}"}),
+            json!({"type":"function_call_output","id":"old-output","call_id":"call-old","output":"historic result"}),
+            json!({"type":"reasoning","id":"old-reasoning","summary":[{"type":"summary_text","text":"public retained summary"}]}),
+        ];
+        let mut rows = vec![
+            json!({"type":"session_meta","payload":{"id":"historical","session_id":"historical","model_provider":"fixture-provider","thread_source":"user","context_window":{"window_id":"window-1"}}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"old-turn"}}),
+            json!({"type":"turn_context","payload":{"turn_id":"old-turn","cwd":root}}),
+        ];
+        rows.extend(
+            old.iter()
+                .map(|item| json!({"type":"response_item","payload":item})),
+        );
+        let omitted_image = json!({"type":"message","id":"old-image","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,fixture"}]});
+        rows.push(json!({"type":"response_item","payload":omitted_image}));
+        rows.push(
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"old-turn"}}),
+        );
+        let write = |rows: &[Value]| {
+            std::fs::write(
+                &rollout,
+                rows.iter()
+                    .map(|row| format!("{row}\n"))
+                    .collect::<String>(),
+            )
+            .unwrap()
+        };
+        let before_capture = std::fs::read(state.join("response_threads.json")).ok();
+        write(&rows[..rows.len() - 1]);
+        assert!(persistent.capture_context("historical").is_err());
+        assert_eq!(
+            std::fs::read(state.join("response_threads.json")).ok(),
+            before_capture
+        );
+        let mut aborted = rows.clone();
+        *aborted.last_mut().unwrap() = json!({"type":"event_msg","payload":{
+            "type":"turn_aborted","reason":"interrupted"}});
+        write(&aborted);
+        assert!(persistent.capture_context("historical").is_err());
+        aborted.last_mut().unwrap()["payload"]["turn_id"] = json!("old-turn");
+        write(&aborted);
+        assert!(persistent.capture_context("historical").is_ok());
+        write(&rows);
+        let frontier = persistent.capture_context("historical").unwrap();
+        store
+            .adopt_producer_context(authority.clone(), frontier.clone())
+            .unwrap();
+        store
+            .adopt_producer_context(authority.clone(), frontier.clone())
+            .unwrap();
+        assert!(
+            crate::session::ResponseThreadMap::profile_route_admitted(&state, &authority).unwrap()
+        );
+        assert_eq!(
+            crate::session::ResponseThreadMap::activation_check(&state, "127.0.0.1:4319").unwrap()
+                ["writer_schema"],
+            crate::session::THREAD_SCHEMA_VERSION
+        );
+        let send = |turn: &str, input: Vec<Value>| {
+            let router = router.clone();
+            let metadata = stock_meta("historical", turn, "user");
+            async move {
+                let response = oneshot(
+                    router,
+                    producer_request("ignored")
+                        .header("x-codex-turn-metadata", metadata.to_string())
+                        .body(Body::from(
+                            json!({"stream":false,"input":input}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+                let status = response.status();
+                let result: Value = serde_json::from_slice(
+                    &to_bytes(response.into_body(), 1_048_576).await.unwrap(),
+                )
+                .unwrap();
+                (status, result)
+            }
+        };
+        let mut old_wire: Vec<_> = old.iter().map(&wire).collect();
+        // Historical and current text are identical. Only the historical
+        // wire item omits its ID; origin must come from ordered evidence.
+        old_wire[0].as_object_mut().unwrap().remove("id");
+        let (status, _) = send("old-turn", old_wire.clone()).await;
+        assert_ne!(status, StatusCode::OK);
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
+        let fresh = user("new-user", "new-turn", "New authorized task");
+        rows.extend([
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"new-turn"}}),
+            json!({"type":"turn_context","payload":{"turn_id":"new-turn","cwd":root}}),
+            json!({"type":"response_item","payload":fresh}),
+        ]);
+        write(&rows);
+        let mut first_input = old_wire.clone();
+        first_input.push(wire(&fresh));
+        let mut unsupported = first_input.clone();
+        unsupported.insert(old.len(), omitted_image.clone());
+        assert_eq!(
+            send("new-turn", unsupported).await.1["error"],
+            "native_content_unsupported"
+        );
+        let mut current_unsupported = rows.clone();
+        let mut current_image = omitted_image.clone();
+        current_image["id"] = json!("new-image");
+        current_unsupported.push(json!({"type":"response_item","payload":current_image}));
+        write(&current_unsupported);
+        assert_eq!(
+            send("new-turn", first_input.clone()).await.1["error"],
+            "native_content_unsupported"
+        );
+        write(&rows);
+        let mut changed = first_input.clone();
+        changed[2]["content"][0]["text"] = json!("altered historical answer");
+        assert_ne!(send("new-turn", changed).await.0, StatusCode::OK);
+        let mut corrupted = rows.clone();
+        corrupted[3]["payload"]["content"][0]["text"] = json!("changed captured source");
+        write(&corrupted);
+        assert_eq!(
+            send("new-turn", first_input.clone()).await.1["error"],
+            "producer_provenance_conflict"
+        );
+        write(&rows);
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
+        let (status, first) = send("new-turn", first_input.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let sent = driver.last_send.lock().unwrap().clone().unwrap();
+        let messages = sent["native_candidate"]["messages"].as_array().unwrap();
+        assert_eq!(messages.iter().filter(|m| m["role"] == "user").count(), 1);
+        assert_eq!(
+            messages.iter().find(|m| m["role"] == "user").unwrap()["parts"],
+            json!(["New authorized task"])
+        );
+        let imported = messages
+            .iter()
+            .find(|m| m["role"] == "developer" && m["hidden"] == true)
+            .unwrap();
+        let quoted: Vec<Value> =
+            serde_json::from_str(imported["parts"][1].as_str().unwrap()).unwrap();
+        assert_eq!(quoted.len(), old.len());
+        for (quoted, saved) in quoted.iter().zip(&old) {
+            assert_eq!(quoted["id"], saved["id"]);
+            assert_eq!(quoted["source"]["thread_id"], "historical");
+            let mut canonical = quoted.clone();
+            canonical.as_object_mut().unwrap().remove("id");
+            canonical.as_object_mut().unwrap().remove("source");
+            assert_eq!(
+                canonical,
+                crate::turn::canonical_item(saved).unwrap().unwrap()
+            );
+        }
+        assert_eq!(send("new-turn", first_input.clone()).await.1, first);
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store
+                .adopt_producer_context(authority, frontier)
+                .unwrap_err()
+                .code,
+            "producer_context_conflict"
+        );
+        let second_user = user("second-user", "second-turn", "Continue only this new input");
+        let mut second_input = first_input.clone();
+        let output = first["output"].as_array().unwrap().clone();
+        second_input.extend(output.clone());
+        second_input.push(wire(&second_user));
+        rows.extend(
+            output
+                .into_iter()
+                .map(|item| json!({"type":"response_item","payload":item})),
+        );
+        rows.extend([
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"new-turn"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"second-turn"}}),
+            json!({"type":"turn_context","payload":{"turn_id":"second-turn","cwd":root}}),
+            json!({"type":"response_item","payload":second_user}),
+        ]);
+        write(&rows);
+        let (status, second) = send("second-turn", second_input).await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        let sent = driver.last_send.lock().unwrap().clone().unwrap();
+        let messages = sent["native_candidate"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0]["parts"],
+            json!(["Continue only this new input"])
+        );
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 2);
+        drop(router);
+        drop(driver);
+        drop(store);
+        let store = Arc::new(crate::session::ResponseThreadMap::open(&state).unwrap());
+        let restarted =
+            MockDriver::new(json!({"state":"settled","assistant_text":"must not execute"}));
+        let router = original_fixture_router(store, restarted.clone(), history);
+        let response = oneshot(
+            router,
+            producer_request("ignored")
+                .header(
+                    "x-codex-turn-metadata",
+                    stock_meta("historical", "new-turn", "user").to_string(),
+                )
+                .body(Body::from(
+                    json!({"stream":false,"input":first_input}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        let retained: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap())
+                .unwrap();
+        assert_eq!(retained, first);
+        assert_eq!(restarted.fixture_calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 
