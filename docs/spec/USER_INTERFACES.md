@@ -183,9 +183,12 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
   The metadata grammar is bounded exact UTF-8 with final newline.
   New named profiles must publish a complete create-new tree atomically;
   replacement records use a private same-directory temporary, final modes,
-  file and parent synchronization, then atomic publication. This whole-tree
-  creation requirement remains a contract even where implementation is
-  incomplete.
+  file synchronization before atomic publication and parent synchronization
+  afterward. Profile creation stages the complete private tree under an
+  undiscoverable sibling name, synchronizes its files and directories, then
+  publishes through a no-replace directory rename. Concurrent creation or an
+  existing file, directory or symlink never permits replacement. An interrupted
+  unpublished tree is not a profile and does not reserve the requested name.
 - Only explicit `profile default` changes the default-profile preference.
   Ignore legacy last-selected/state-v1 account history; never infer an
   account preference from the last launch. The launcher does not interpret
