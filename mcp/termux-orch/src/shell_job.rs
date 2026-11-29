@@ -298,6 +298,24 @@ impl ShellJob {
         }
     }
 
+    /// Bind a scoped review to the exact validated exit receipt and the
+    /// bounded owner output, not merely the Work's display summary.
+    pub fn review_evidence(&self, expected_state: &str) -> io::Result<String> {
+        let identity = self.identity()?;
+        let receipt = self.receipt(identity)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "shell exit evidence missing")
+        })?;
+        if (receipt.exit_code == 0) != (expected_state == "completed") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shell outcome differs from Work",
+            ));
+        }
+        let output = read_private_file(&self.path("output.log"), MAX_TAIL as u64)?;
+        let evidence = serde_json::json!([receipt, mcp_kit::sha256_hex(&output)]);
+        Ok(mcp_kit::sha256_hex(evidence.to_string().as_bytes()))
+    }
+
     pub fn observe(&self, registered_at: u64) -> io::Result<Option<(String, String)>> {
         let identity = match self.identity() {
             Ok(identity) => identity,

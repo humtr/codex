@@ -11,10 +11,19 @@ impl OrchMcpHandler {
         let Some(action) = obj.get("action").and_then(Value::as_str) else {
             return fail("invalid_arguments", "missing action");
         };
+        if action != "migrate_account"
+            && (obj.contains_key("legacy_user_id") || obj.contains_key("native_account_id"))
+        {
+            return fail(
+                "invalid_arguments",
+                "account recovery fields require migrate_account",
+            );
+        }
         self.with_call_id_receipt(args, &format!("orch_work:{action}"), || match action {
             "create" => self.op_work_create(obj),
             "promote" => self.op_work_promote(obj),
             "rebind_front" => self.op_work_rebind_front(obj),
+            "migrate_account" => self.op_work_migrate_account(obj),
             "update_scope" => self.op_work_update_scope(obj),
             "cancel" => self.op_work_cancel(obj),
             other => (
@@ -170,22 +179,25 @@ impl OrchMcpHandler {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if tier == "orchestrated"
+        let codex_binding = if tier == "orchestrated"
             && obj.get("lead_kind").and_then(Value::as_str) == Some("codex")
             && obj
                 .get("lead_ref_id")
                 .and_then(Value::as_str)
                 .is_none_or(|id| id.trim().is_empty())
         {
-            if let Err(error) = self
+            match self
                 .owners
-                .codex_preflight(obj.get("lead_profile").and_then(Value::as_str))
+                .admit_codex(obj.get("lead_profile").and_then(Value::as_str), None)
             {
-                return (fail("codex_preflight_failed", error), false);
+                Ok(binding) => Some(binding),
+                Err(error) => return (fail("codex_preflight_failed", error), false),
             }
-        }
+        } else {
+            None
+        };
         let (account_id, project_id, project_name) = match project_scope {
-            Some(scope) => match self.bind_project(scope, project_label, explicit_project) {
+            Some(scope) => match self.bind_project(scope, project_label, explicit_project, None) {
                 Ok((account, id, name)) => (Some(account), Some(id), Some(name)),
                 Err(e) => return (fail("project_binding_failed", e), false),
             },
@@ -195,11 +207,7 @@ impl OrchMcpHandler {
                     false,
                 )
             }
-            None => (
-                self.current_account_id(),
-                explicit_project.map(ToOwned::to_owned),
-                None,
-            ),
+            None => (None, explicit_project.map(ToOwned::to_owned), None),
         };
         let mut warnings = Vec::new();
 
@@ -232,10 +240,6 @@ impl OrchMcpHandler {
         let work_id = format!("work_{}", &sha256_hex(call_id.as_bytes())[..32]);
         let mut front_history = Vec::new();
         if let Some(ref fcid) = front_chat_id {
-            let ftitle = format_front_title(&session_prefixes, 1, title);
-            if let Err(e) = self.owners.chatgpt_rename_chat(fcid, &ftitle) {
-                warnings.push(format!("front_rename_skipped: {e}"));
-            }
             front_history.push(FrontHistoryEntry {
                 generation: 1,
                 chat_id: fcid.clone(),
@@ -257,10 +261,28 @@ impl OrchMcpHandler {
             budget.max_concurrent_workers = mc.clamp(1, 16) as u32;
         }
 
-        let account_id = account_id.or_else(|| self.current_account_id());
+        let identity = self.current_chatgpt_identity();
+        if account_id
+            .as_ref()
+            .zip(identity.as_ref())
+            .is_some_and(|(pinned, (account, _))| pinned != account)
+        {
+            return (
+                fail("account_mismatch", "Account changed during Work admission"),
+                false,
+            );
+        }
+        let account_user_id = identity.as_ref().map(|(_, user)| user.clone());
+        let account_id = account_id.or_else(|| identity.map(|(account, _)| account));
         let mut work = WorkRecord {
+            admitted_claims: Default::default(),
             extra: Default::default(),
-            schema: WORK_SCHEMA.to_owned(),
+            schema: if account_user_id.is_some() {
+                crate::ledger::SCOPED_REVIEW_SCHEMA
+            } else {
+                WORK_SCHEMA
+            }
+            .to_owned(),
             work_id: work_id.clone(),
             title: title.to_owned(),
             tier: tier.to_owned(),
@@ -268,6 +290,7 @@ impl OrchMcpHandler {
             completion_criteria: criteria,
             state: "running".to_owned(),
             account_id,
+            account_user_id,
             project_id: project_id.clone(),
             project_name: project_name.clone(),
             project_scope: project_scope.map(ToOwned::to_owned),
@@ -276,18 +299,23 @@ impl OrchMcpHandler {
             front: FrontBinding {
                 latest_chat_id: front_chat_id.clone(),
                 generation: if front_chat_id.is_some() { 1 } else { 0 },
+                projected_generation: Some(if front_chat_id.is_some() { 1 } else { 0 }),
                 history: front_history,
             },
             lead: None,
+            lead_history: vec![],
             pending_lead: None,
+            lead_round: None,
             lead_rollover: None,
             lead_replay: None,
             participants: Vec::new(),
             steps,
             verification_policy,
+            verification_dispositions: vec![],
             review_cwd: None,
             wait_set: None,
             pending_deliveries: Vec::new(),
+            pending_session_titles: vec![],
             consumed_seq: 0,
             last_seq: 0,
             budget,
@@ -299,6 +327,24 @@ impl OrchMcpHandler {
             Ok(l) => l,
             Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
         };
+        if let Some(front) = work.front.latest_chat_id.as_deref() {
+            if let Err(error) = self.reconcile_title_claim("chatgpt", front) {
+                return (fail("session_binding_conflict", error), false);
+            }
+            if self
+                .ledger
+                .session_claimed(&work, "chatgpt", front, "front", None)
+                .unwrap_or(true)
+            {
+                return (
+                    fail(
+                        "session_binding_conflict",
+                        "Front is already a managed model session",
+                    ),
+                    false,
+                );
+            }
+        }
         if let Err(e) = self.ledger.append_event_if_absent(
             &mut work,
             "work:created",
@@ -319,9 +365,25 @@ impl OrchMcpHandler {
             return (fail("ledger_write_failed", e.to_string()), false);
         }
 
+        // Do not mutate a conversation title before the Front claim
+        // has passed the atomic shared admission boundary.
+        if let Some(front) = work.front.latest_chat_id.as_deref() {
+            let title = format_front_title(&work.session_prefixes, 1, &work.title);
+            if let Err(e) = self
+                .ledger
+                .lock_session_metadata("chatgpt", front)
+                .map_err(|e| e.to_string())
+                .and_then(|metadata| {
+                    self.owners
+                        .rename_session_title(&self.ledger, &metadata, &title, None, None)
+                })
+            {
+                warnings.push(format!("front_rename_skipped: {e}"));
+            }
+        }
         let mut status = "ok";
         if tier == "orchestrated" {
-            match self.spawn_or_bind_lead(&mut work, 1, obj, &mut warnings) {
+            match self.spawn_or_bind_lead(&mut work, 1, obj, &mut warnings, codex_binding) {
                 Ok(true) => (),
                 Ok(false) => status = "pending",
                 Err(mut failure) => {
@@ -341,7 +403,7 @@ impl OrchMcpHandler {
                 "project_scope": work.project_scope,
                 "session_prefixes": work.session_prefixes,
                 "front_chat_id": work.front.latest_chat_id,
-                "lead": work.lead,
+                "lead": work.lead_view(),
                 "delivery_mode": work.delivery_mode,
                 "warnings": warnings
             }),
@@ -355,9 +417,16 @@ impl OrchMcpHandler {
         generation: u32,
         obj: &Map<String, Value>,
         warnings: &mut Vec<String>,
+        codex_binding: Option<crate::ledger::CodexBinding>,
     ) -> Result<bool, Value> {
         if work.pending_lead.is_some() {
             return Ok(false);
+        }
+        if !work.lead_effect_available() {
+            return Err(fail(
+                "lead_round_unresolved",
+                "The original Lead round must settle before replacement",
+            ));
         }
         let kind = obj
             .get("lead_kind")
@@ -370,53 +439,118 @@ impl OrchMcpHandler {
             ));
         }
         let mut lead = LeadBinding {
+            registration_title: Some(format_lead_title(
+                &work.session_prefixes,
+                generation,
+                &work.title,
+            )),
             kind: kind.to_owned(),
             ref_id: String::new(),
             profile: obj
                 .get("lead_profile")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            codex_binding,
             model: obj
                 .get("lead_model")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            model_provider: if kind == "codex" {
+                obj.get("lead_model_provider")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            },
             reasoning_effort: obj
                 .get("lead_reasoning_effort")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            selection: None,
             generation,
             history: Vec::new(),
             rollover_internal_turns: 0,
             dispatch_id: None,
             turn_id: None,
         };
+        work.retain_unbound_creation();
         if let Some(existing) = obj
             .get("lead_ref_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if self
+                .ledger
+                .session_claimed(work, kind, existing, &format!("L{generation}"), None)
+                .unwrap_or(true)
+            {
+                return Err(fail(
+                    "session_binding_conflict",
+                    "Lead session already belongs to a Work role",
+                ));
+            }
+            self.reconcile_title_claim(kind, existing)
+                .map_err(|e| fail("session_binding_conflict", e))?;
+            lead.codex_binding = self
+                .owners
+                .confirm_session(work, kind, existing, lead.profile.as_deref())
+                .map_err(|e| fail("session_binding_unconfirmed", e))?;
             lead.ref_id = existing.to_owned();
         } else {
+            match crate::relay::pause_if_budget_exhausted(&self.ledger, work, now_unix(), false) {
+                Ok(false) => (),
+                Ok(true) => return Err(fail("budget_exhausted", "Work wall budget exhausted")),
+                Err(error) => return Err(fail("ledger_write_failed", error)),
+            }
             if kind == "chatgpt" {
-                let account = self
+                let (account, user) = self
                     .owners
-                    .chatgpt_account_id()
+                    .chatgpt_identity()
                     .map_err(|e| fail("lead_account_unavailable", e))?;
                 if work
                     .account_id
                     .as_ref()
                     .is_some_and(|pinned| pinned != &account)
+                    || work
+                        .account_user_id
+                        .as_ref()
+                        .is_some_and(|pinned| pinned != &user)
                 {
                     return Err(fail(
                         "account_mismatch",
-                        "Work belongs to a different account",
+                        "Work belongs to a different account or user",
+                    ));
+                }
+                if work.account_user_id.is_none()
+                    && (work.account_id.is_some()
+                        || work.front.latest_chat_id.is_some()
+                        || work
+                            .lead
+                            .iter()
+                            .chain(work.pending_lead.iter())
+                            .any(|l| l.kind == "chatgpt")
+                        || work.lead_history.iter().any(|h| h.kind == "chatgpt")
+                        || work.participants.iter().any(|p| p.backend == "chatgpt"))
+                {
+                    return Err(fail(
+                        "pinned_user_required",
+                        "Original Work user authority is unconfirmed",
                     ));
                 }
                 work.account_id = Some(account);
+                work.account_user_id = Some(user);
+                work.schema = crate::ledger::SCOPED_REVIEW_SCHEMA.to_owned();
+            }
+            match crate::relay::pause_if_budget_exhausted(&self.ledger, work, now_unix(), false) {
+                Ok(false) => (),
+                Ok(true) => return Err(fail("budget_exhausted", "Work wall budget exhausted")),
+                Err(error) => return Err(fail("ledger_write_failed", error)),
             }
             let id = generate_id("dispatch");
             lead.dispatch_id = Some(id.clone());
+            work.begin_lead_round(LeadRound::new(id.clone(), &lead, LeadRoundPurpose::Launch))
+                .map_err(|e| fail("lead_round_unresolved", e))?;
             work.pending_lead = Some(lead.clone());
             self.ledger
                 .save_work(work)
@@ -438,63 +572,130 @@ impl OrchMcpHandler {
             let result = if kind == "codex" {
                 self.owners
                     .codex_dispatch_turn(
-                        lead.profile.as_deref(),
+                        lead.codex_binding.as_ref(),
                         None,
                         obj.get("lead_cwd").and_then(Value::as_str),
                         &prompt,
                         lead.model.as_deref(),
-                        obj.get("lead_model_provider").and_then(Value::as_str),
+                        lead.model_provider.as_deref(),
                         lead.reasoning_effort.as_deref(),
                         None,
                         |tid| {
+                            if self.ledger.session_claimed(work, kind,tid,&format!("L{generation}"),None).unwrap_or(true) {
+                                return Err("codex_selection_rejected_before_turn: session_binding_conflict".to_owned());
+                            }
                             if let Some(pending) = work.pending_lead.as_mut() {
                                 pending.ref_id = tid.to_owned();
+                            }
+                            if let Some(round) = work.lead_round.as_mut() {
+                                round.ref_id = tid.to_owned();
                             }
                             self.ledger.save_work(work).map_err(|e| e.to_string())
                         },
                     )
                     .and_then(|(tid, turn)| {
-                        turn.map(|turn| (tid, Some(turn)))
+                        turn.map(|turn| (tid, Some(turn), None))
                             .ok_or("missing turn ID".to_owned())
                     })
             } else {
                 self.owners
-                    .chatgpt_dispatch_participant(
+                    .chatgpt_send(
                         work,
+                        None,
                         &id,
                         &prompt,
                         lead.model.as_deref(),
                         lead.reasoning_effort.as_deref(),
                     )
                     .and_then(|receipt| {
-                        if crate::rollover::rejected_before_send(&receipt) {
+                        let scope = crate::ledger::ChatGptScope {
+                            account: work.account_id.as_deref(),
+                            user: work.account_user_id.as_deref(),
+                            project: work.project_id.as_deref(),
+                        };
+                        let round = work.lead_round.as_mut().expect("launch recorded");
+                        let selection =
+                            crate::owners::capture_native_send(round, &receipt, scope, None)?;
+                        if round.disposition
+                            == Some(crate::ledger::RoundDisposition::RejectedBeforeDispatch)
+                        {
+                            // Initial launch is an explicit caller-owned effect,
+                            // not an automatically scheduled continuation.
+                            let reason = round
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "lead_dispatch_rejected".into());
                             work.pending_lead = None;
                             self.ledger.save_work(work).map_err(|e| e.to_string())?;
+                            return Err(reason);
                         }
-                        receipt["chat_id"]
-                            .as_str()
-                            .filter(|cid| {
-                                !cid.is_empty()
-                                    && matches!(
-                                        receipt["state"].as_str(),
-                                        Some("settled" | "in_progress")
-                                    )
-                            })
-                            .map(|cid| (cid.to_owned(), None))
-                            .ok_or("missing confirmed Lead chat ID".to_owned())
+                        let chat = round.ref_id.clone();
+                        if let Some(selection) = selection {
+                            Ok((chat, None, Some(selection)))
+                        } else {
+                            // Retain the exact terminal disposition of a failed
+                            // launch; it cannot establish a usable new binding.
+                            self.ledger.save_work(work).map_err(|e| e.to_string())?;
+                            Err("original Lead launch ended without successful selection"
+                                .to_owned())
+                        }
                     })
             };
+            if kind == "chatgpt" && (result.is_ok() || work.pending_lead.is_some()) {
+                warnings.push(crate::owners::PICKER_WARNING.to_owned());
+            }
             match result {
-                Ok((ref_id, turn_id)) => {
+                Ok((ref_id, turn_id, selection)) => {
+                    if self
+                        .ledger
+                        .session_claimed(work, kind, &ref_id, &format!("L{generation}"), None)
+                        .unwrap_or(true)
+                    {
+                        // Keep the original accepted/uncertain round and its
+                        // pending launch; do not bind a conflicting reference.
+                        if let Some(pending) = work.pending_lead.as_mut() {
+                            pending.ref_id = ref_id;
+                            pending.turn_id = turn_id;
+                            pending.selection = selection;
+                        }
+                        self.ledger
+                            .save_work(work)
+                            .map_err(|e| fail("ledger_write_failed", e.to_string()))?;
+                        warnings.push("lead_session_binding_conflict".to_owned());
+                        return Ok(false);
+                    }
                     lead.ref_id = ref_id;
                     lead.turn_id = turn_id;
+                    lead.selection = selection;
+                    let round = work.lead_round.as_mut().expect("launch recorded");
+                    round.ref_id = lead.ref_id.clone();
+                    round.turn_id = lead.turn_id.clone();
+                    round.accepted = true;
                 }
-                Err(error) if kind == "codex" && error.starts_with("codex_preflight_failed: ") => {
+                Err(error)
+                    if kind == "codex"
+                        && crate::owners::CodexPreEffect::parse(&error).is_some() =>
+                {
+                    let created = work
+                        .pending_lead
+                        .as_ref()
+                        .map(|p| p.ref_id.clone())
+                        .filter(|id| !id.is_empty());
+                    let code = crate::owners::CodexPreEffect::parse(&error)
+                        .expect("positive refusal")
+                        .code();
+                    if let Some(round) = work.lead_round.as_mut() {
+                        // Explicit initial launch is disposed, not retried,
+                        // but preserve the original cause in its receipt.
+                        round.rejected(&error, None);
+                    }
                     work.pending_lead = None;
                     self.ledger
                         .save_work(work)
                         .map_err(|e| fail("ledger_write_failed", e.to_string()))?;
-                    return Err(fail("codex_preflight_failed", error));
+                    let mut rejection = fail(code, error);
+                    rejection["thread_id"] = json!(created);
+                    return Err(rejection);
                 }
                 Err(error) if work.pending_lead.is_some() => {
                     warnings.push(format!("lead_dispatch_pending: {error}"));
@@ -503,21 +704,14 @@ impl OrchMcpHandler {
                 Err(error) => return Err(fail("lead_dispatch_rejected", error)),
             }
         }
-        let title = format_lead_title(&work.session_prefixes, generation, &work.title);
-        work.bind_lead(lead.clone());
+        work.bind_lead(lead);
         self.ledger
             .save_work(work)
             .map_err(|e| fail("ledger_write_failed", e.to_string()))?;
-        let rename = if kind == "chatgpt" {
-            self.owners
-                .chatgpt_rename_chat(&lead.ref_id, &title)
-                .map(|_| ())
+        if let Err(error) = self.ledger.project_session_registrations(work) {
+            warnings.push(format!("lead_registration_pending: {error}"));
         } else {
-            self.owners
-                .codex_rename_thread(lead.profile.as_deref(), &lead.ref_id, &title)
-        };
-        if let Err(error) = rename {
-            warnings.push(format!("lead_rename_skipped: {error}"));
+            warnings.push("lead_title_pending_verification".to_owned());
         }
         Ok(true)
     }
@@ -537,7 +731,7 @@ impl OrchMcpHandler {
             Ok(l) => l,
             Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
         };
-        let mut work = match self.ledger.load_work(wid) {
+        let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
             Err(e) => return (fail("work_not_found", e.to_string()), false),
         };
@@ -559,26 +753,29 @@ impl OrchMcpHandler {
                     "work_id": work.work_id,
                     "tier": "orchestrated",
                     "already_promoted": true,
-                    "lead": work.lead
+                    "lead": work.lead_view()
                 }),
                 true,
             );
         }
-        if obj.get("lead_kind").and_then(Value::as_str) == Some("codex")
+        let codex_binding = if obj.get("lead_kind").and_then(Value::as_str) == Some("codex")
             && obj
                 .get("lead_ref_id")
                 .and_then(Value::as_str)
                 .is_none_or(|id| id.trim().is_empty())
         {
-            if let Err(error) = self
+            match self
                 .owners
-                .codex_preflight(obj.get("lead_profile").and_then(Value::as_str))
+                .admit_codex(obj.get("lead_profile").and_then(Value::as_str), None)
             {
-                return (fail("codex_preflight_failed", error), false);
+                Ok(binding) => Some(binding),
+                Err(error) => return (fail("codex_preflight_failed", error), false),
             }
-        }
+        } else {
+            None
+        };
         let mut warnings = Vec::new();
-        match self.spawn_or_bind_lead(&mut work, 1, obj, &mut warnings) {
+        match self.spawn_or_bind_lead(&mut work, 1, obj, &mut warnings, codex_binding) {
             Ok(true) => (),
             Ok(false) => {
                 return (
@@ -608,7 +805,7 @@ impl OrchMcpHandler {
                 "state": "ok",
                 "work_id": work.work_id,
                 "tier": work.tier,
-                "lead": work.lead,
+                "lead": work.lead_view(),
                 "preserved_participants": work.participants.len(),
                 "warnings": warnings
             }),
@@ -634,7 +831,7 @@ impl OrchMcpHandler {
             Ok(l) => l,
             Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
         };
-        let mut work = match self.ledger.load_work(wid) {
+        let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
             Err(e) => return (fail("work_not_found", e.to_string()), false),
         };
@@ -648,8 +845,17 @@ impl OrchMcpHandler {
                 false,
             );
         };
-        match self.owners.chatgpt_account_id() {
-            Ok(current) if current == pinned => (),
+        let Some(pinned_user) = work.account_user_id.as_deref() else {
+            return (
+                fail(
+                    "pinned_user_required",
+                    "Original Work user authority is unconfirmed",
+                ),
+                false,
+            );
+        };
+        match self.owners.chatgpt_identity() {
+            Ok((account, user)) if account == pinned && user == pinned_user => (),
             Ok(_) => {
                 return (
                     fail("account_mismatch", "Work belongs to a different account"),
@@ -693,6 +899,22 @@ impl OrchMcpHandler {
             );
         };
 
+        if self
+            .ledger
+            .session_claimed(&work, "chatgpt", &resolved_chat_id, "front", None)
+            .unwrap_or(true)
+        {
+            return (
+                fail(
+                    "session_binding_conflict",
+                    "Front is already a managed model session",
+                ),
+                false,
+            );
+        }
+        if let Err(error) = self.reconcile_title_claim("chatgpt", &resolved_chat_id) {
+            return (fail("session_binding_conflict", error), false);
+        }
         match self.owners.chatgpt_read_chat(&resolved_chat_id, 1) {
             Ok(chat) if chat["state"] == "ok" && chat["chat_id"] == resolved_chat_id => (),
             _ => {
@@ -705,11 +927,7 @@ impl OrchMcpHandler {
                 )
             }
         }
-        if !self
-            .owners
-            .chatgpt_account_id()
-            .is_ok_and(|current| current == pinned)
-        {
+        if !self.owners.chatgpt_scope_current(work.chatgpt_scope()) {
             return (
                 fail(
                     "account_unavailable",
@@ -736,22 +954,26 @@ impl OrchMcpHandler {
             bound_at_unix: now,
         });
 
+        if let Err(e) = self.ledger.commit_front_rebind(&mut work) {
+            let code = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "session_binding_conflict"
+            } else {
+                "ledger_write_failed"
+            };
+            return (fail(code, e.to_string()), false);
+        }
         let mut warnings = Vec::new();
         let ftitle = format_front_title(&work.session_prefixes, next_gen, &work.title);
-        if let Err(e) = self.owners.chatgpt_rename_chat(&resolved_chat_id, &ftitle) {
+        if let Err(e) = self
+            .ledger
+            .lock_session_metadata("chatgpt", &resolved_chat_id)
+            .map_err(|e| e.to_string())
+            .and_then(|metadata| {
+                self.owners
+                    .rename_session_title(&self.ledger, &metadata, &ftitle, None, None)
+            })
+        {
             warnings.push(format!("front_rename_skipped: {e}"));
-        }
-
-        let _ = self.ledger.append_event_if_absent(
-            &mut work,
-            &format!("rebind:{next_gen}:{resolved_chat_id}"),
-            "front.rebound",
-            &format!("F{next_gen}"),
-            &format!("Front rebound to F{next_gen} ({resolved_chat_id})"),
-            json!({ "generation": next_gen, "chat_id": resolved_chat_id }),
-        );
-        if let Err(e) = self.ledger.save_work(&work) {
-            return (fail("ledger_write_failed", e.to_string()), false);
         }
         let cp = self.ledger.read_checkpoint(wid).ok().flatten();
         (
@@ -771,6 +993,237 @@ impl OrchMcpHandler {
         )
     }
 
+    fn op_work_migrate_account(&self, obj: &Map<String, Value>) -> (Value, bool) {
+        let reject = |code: &str, detail: &str| (fail(code, detail), false);
+        if let Err(e) = check_allowed_keys(
+            obj,
+            &[
+                "action",
+                "call_id",
+                "work_id",
+                "legacy_user_id",
+                "native_account_id",
+                "front_chat_id",
+                "front_marker",
+                "project_id",
+                "expected_lead_generation",
+                "lead_ref_id",
+                "reason",
+            ],
+        ) {
+            return reject("invalid_arguments", &e);
+        }
+        let token = |key: &str| {
+            obj.get(key).and_then(Value::as_str).filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+        };
+        let Some(wid) = token("work_id").filter(|s| is_safe_work_id(s)) else {
+            return reject("invalid_work_id", "valid work ID required");
+        };
+        let (Some(legacy), Some(native), Some(front), Some(marker), Some(reason)) = (
+            token("legacy_user_id").filter(|s| s.starts_with("user-")),
+            token("native_account_id"),
+            token("front_chat_id"),
+            obj.get("front_marker")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control)),
+            obj.get("reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty() && s.len() <= 1000),
+        ) else {
+            return reject(
+                "invalid_arguments",
+                "explicit old user, native account, exact Front/marker and reason required",
+            );
+        };
+        if legacy == native {
+            return reject(
+                "invalid_arguments",
+                "legacy user and native account must be distinct",
+            );
+        }
+        let _lock = match self.ledger.lock_work(wid) {
+            Ok(lock) => lock,
+            Err(e) => return reject("ledger_lock_failed", &e.to_string()),
+        };
+        let mut work = match self.ledger.load_work_for_update(wid) {
+            Ok(work) => work,
+            Err(e) => return reject("work_not_found", &e.to_string()),
+        };
+        if work.account_id.as_deref() != Some(legacy)
+            || work
+                .account_user_id
+                .as_deref()
+                .is_some_and(|user| user != legacy)
+            || work.front.latest_chat_id.as_deref() != Some(front)
+            || obj.get("project_id").and_then(Value::as_str) != work.project_id.as_deref()
+        {
+            return reject(
+                "legacy_account_authority_mismatch",
+                "existing Work account, Front or project pin differs",
+            );
+        }
+        if work.lead.is_some()
+            && (obj.get("expected_lead_generation").is_none() || token("lead_ref_id").is_none())
+        {
+            return reject(
+                "stale_lead_generation",
+                "exact existing Lead generation and reference required",
+            );
+        }
+        if let Err(e) = check_lead_fence(&work, obj, true) {
+            return (e, false);
+        }
+        if work.state != "waiting_user"
+            || work.wait_set.as_ref().is_some_and(|w| w.armed)
+            || work.pending_lead.is_some()
+            || !work.lead_effect_available()
+            || work.lead_rollover.is_some()
+            || work.lead_replay.is_some()
+            || !work.pending_session_titles.is_empty()
+            || work
+                .lead
+                .as_ref()
+                .is_some_and(|l| l.registration_title.is_some())
+            || work
+                .participants
+                .iter()
+                .any(|p| !p.is_terminal() || p.registration_title.is_some())
+            || work
+                .pending_deliveries
+                .iter()
+                .any(|d| d.dispatch.is_some() || d.target == "lead")
+        {
+            return reject(
+                "legacy_account_recovery_not_quiescent",
+                "pause the original Work with no unresolved owner dispatch or armed wake",
+            );
+        }
+        // A legacy user pin is only an old identity hint. A successful
+        // migration requires the newly verified native account as well.
+        let verify_account = || -> Result<(), String> {
+            let status = self.owners.chatgpt_status()?;
+            if status["auth_state"] != "authenticated"
+                || status["pinned_send"] != true
+                || status["account"]["id"] != legacy
+                || status["account"]["account_id"] != native
+            {
+                return Err("native_account_identity_unconfirmed".into());
+            }
+            Ok(())
+        };
+        if let Err(e) = verify_account() {
+            return reject("legacy_account_authority_unconfirmed", &e);
+        }
+        let front_read = match self.owners.chatgpt_read_chat_pinned(front, native, legacy) {
+            Ok(value) => value,
+            Err(e) => return reject("legacy_front_identity_unconfirmed", &e),
+        };
+        if !crate::owners::has_user_marker(&front_read, marker) {
+            return reject(
+                "legacy_front_marker_unconfirmed",
+                "exact user-authored Front marker not found",
+            );
+        }
+        if let Some(lead) = work.lead.as_ref().filter(|l| l.kind == "chatgpt") {
+            if lead.selection.is_some() {
+                return reject(
+                    "legacy_account_authority_mismatch",
+                    "legacy pin has conflicting admitted selection evidence",
+                );
+            }
+            let chat = match self
+                .owners
+                .chatgpt_read_chat_pinned(&lead.ref_id, native, legacy)
+            {
+                Ok(value) => value,
+                Err(e) => return reject("legacy_lead_identity_unconfirmed", &e),
+            };
+            if chat.get("gizmo_id") != Some(&json!(work.project_id))
+                || !self
+                    .owners
+                    .chatgpt_observe(&lead.ref_id)
+                    .is_ok_and(|o| o.ready_for_send && !o.generating)
+            {
+                return reject(
+                    "legacy_lead_identity_unconfirmed",
+                    "existing Lead project or idle state is unconfirmed",
+                );
+            }
+        }
+        if let Err(e) = verify_account() {
+            return reject("legacy_account_authority_unconfirmed", &e);
+        }
+        if let Some(scope) = work.project_scope.as_deref() {
+            let Some(project) = work.project_id.as_deref() else {
+                return reject(
+                    "legacy_project_identity_unconfirmed",
+                    "existing project scope lacks a bound ID",
+                );
+            };
+            // Existing project owner writes the canonical native-account
+            // binding only for the exact existing project, never creates it.
+            if let Err(e) = self.bind_project(
+                scope,
+                work.project_name.as_deref(),
+                Some(project),
+                Some((native, legacy)),
+            ) {
+                return (fail("legacy_project_binding_failed", e), true);
+            }
+        } else if let Some(project) = work.project_id.as_deref() {
+            if let Err(e) = self
+                .owners
+                .chatgpt_read_project_pinned(project, native, legacy)
+            {
+                return reject("legacy_project_identity_unconfirmed", &e);
+            }
+        }
+        if let Err(e) = verify_account() {
+            return (fail("legacy_account_authority_unconfirmed", e), true);
+        }
+        let data = json!({"legacy_user_id":legacy,"native_account_id":native,
+            "front_chat_id":front,"front_generation":work.front.generation,
+            "project_id":work.project_id,"lead_ref_id":work.lead.as_ref().map(|l|&l.ref_id),
+            "lead_generation":work.lead.as_ref().map(|l|l.generation),"reason":reason});
+        let call_id = obj["call_id"].as_str().expect("validated call ID");
+        let event = match self.ledger.append_event_if_absent(
+            &mut work,
+            &format!("account-migration:{call_id}"),
+            "user.account_authority_migrated",
+            "front",
+            "Explicit legacy account pin migration",
+            data.clone(),
+        ) {
+            Ok((event, _)) => event,
+            Err(e) => return (fail("ledger_write_failed", e.to_string()), true),
+        };
+        if event.data != data || event.kind != "user.account_authority_migrated" {
+            return (
+                fail(
+                    "orch_call_id_payload_conflict",
+                    "different migration disposition already recorded",
+                ),
+                true,
+            );
+        }
+        work.account_id = Some(native.to_owned());
+        work.account_user_id = Some(legacy.to_owned());
+        work.schema = crate::ledger::SCOPED_REVIEW_SCHEMA.to_owned();
+        if let Err(e) = self.ledger.save_work(&work) {
+            return (fail("ledger_write_failed", e.to_string()), true);
+        }
+        (
+            json!({"state":"ok","work_id":wid,"work_state":work.state,"account_id":work.account_id,
+            "front":work.front,"lead":work.lead_view(),"last_seq":work.last_seq,
+            "selection_recovery_required":work.lead.as_ref().is_some_and(|l|l.kind=="chatgpt"&&!l.has_admitted_chatgpt_selection())}),
+            true,
+        )
+    }
+
     pub(super) fn op_work_update_scope(&self, obj: &Map<String, Value>) -> (Value, bool) {
         let Some(wid) = obj
             .get("work_id")
@@ -783,7 +1236,7 @@ impl OrchMcpHandler {
             Ok(l) => l,
             Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
         };
-        let mut work = match self.ledger.load_work(wid) {
+        let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
             Err(e) => return (fail("work_not_found", e.to_string()), false),
         };
@@ -857,7 +1310,7 @@ impl OrchMcpHandler {
             Ok(l) => l,
             Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
         };
-        let mut work = match self.ledger.load_work(wid) {
+        let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
             Err(e) => return (fail("work_not_found", e.to_string()), false),
         };
@@ -868,11 +1321,24 @@ impl OrchMcpHandler {
             return (fail("work_already_terminal", &work.state), false);
         }
         work.state = "cancelling".to_owned();
+        if let Some(round) = work.lead_round.as_mut().filter(|r| r.unresolved()) {
+            round.next_probe_at_unix = 0;
+        }
         if let Some(ws) = work.wait_set.as_mut() {
             ws.armed = false;
         }
-        work.pending_deliveries
-            .retain(|delivery| delivery.dispatch.is_some());
+        let owned = work
+            .lead_round
+            .as_ref()
+            .and_then(|round| match &round.purpose {
+                LeadRoundPurpose::Wake { delivery_id } => Some(delivery_id.clone()),
+                _ => None,
+            });
+        work.pending_deliveries.retain(|delivery| {
+            delivery.notification_only_reason.is_some()
+                || delivery.dispatch.is_some()
+                || owned.as_deref() == Some(delivery.delivery_id.as_str())
+        });
         let reason = obj
             .get("reason")
             .and_then(Value::as_str)

@@ -69,9 +69,8 @@ impl OrchMcpHandler {
         })
     }
 
-    pub(super) fn current_account_id(&self) -> Option<String> {
-        let status = self.owners.chatgpt_status().ok()?;
-        crate::owners::chatgpt_account_identity(&status).map(ToOwned::to_owned)
+    pub(super) fn current_chatgpt_identity(&self) -> Option<(String, String)> {
+        crate::owners::chatgpt_identity(&self.owners.chatgpt_status().ok()?)
     }
 
     pub(super) fn bind_project(
@@ -79,8 +78,15 @@ impl OrchMcpHandler {
         scope: &str,
         label: Option<&str>,
         explicit: Option<&str>,
+        recovery_identity: Option<(&str, &str)>,
     ) -> Result<(String, String, String), String> {
         let account = self.owners.chatgpt_account_id()?;
+        if recovery_identity.is_some_and(|(expected, _)| expected != account) {
+            return Err("ChatGPT account changed during project recovery".to_owned());
+        }
+        if recovery_identity.is_some() && explicit.is_none() {
+            return Err("project recovery requires existing project ID".to_owned());
+        }
         let key = sha256_hex(json!([account, scope]).to_string().as_bytes());
         let (_lock, path) = self
             .ledger
@@ -123,7 +129,16 @@ impl OrchMcpHandler {
             }
         };
         require_account()?;
-        let (id, name) = match self.owners.chatgpt_find_project(name, id)? {
+        let found = if let Some((account, user)) = recovery_identity {
+            Some(self.owners.chatgpt_read_project_pinned(
+                id.ok_or("existing project required")?,
+                account,
+                user,
+            )?)
+        } else {
+            self.owners.chatgpt_find_project(name, id)?
+        };
+        let (id, name) = match found {
             Some((id, actual)) => {
                 if label.is_some_and(|given| given != actual) {
                     return Err(

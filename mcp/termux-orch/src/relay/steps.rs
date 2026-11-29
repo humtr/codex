@@ -71,18 +71,30 @@ impl RelayEngine {
                 } else {
                     "front"
                 };
+                if step.auto_verify {
+                    let fixed_participant = p.participant_id.clone();
+                    // A failed fixed check is not replaceable by another review.
+                    if verdict.is_some()
+                        && self.dispose_negative_verification(work, target, Some(&detail))?
+                    {
+                        return Ok(());
+                    }
+                    return self.settle_plan_event(
+                        work,
+                        "waiting_user",
+                        &format!(
+                            "Fixed verification step {} failed and cannot reopen: {detail}",
+                            step.step_id
+                        ),
+                        target,
+                        None,
+                        format!("plan:fixed-verifier:{fixed_participant}"),
+                    );
+                }
                 return self.settle_plan(work, state, &detail, target);
             }
         }
-        if now.saturating_sub(work.created_at_unix) > work.budget.max_wall_secs {
-            if !active {
-                return self.settle_plan(
-                    work,
-                    "waiting_user",
-                    "The step plan exceeded its time budget.",
-                    "front",
-                );
-            }
+        if pause_if_budget_exhausted(&self.ledger, work, now, false)? {
             return Ok(());
         }
         for step in &plan {
@@ -177,6 +189,9 @@ impl RelayEngine {
                     format!("W{index}")
                 };
                 work.participants.push(Participant {
+                    next_remote_observe_unix: 0,
+                    session_origin: None,
+                    registration_title: None,
                     extra: Default::default(),
                     participant_id: id.clone(),
                     index,
@@ -185,6 +200,11 @@ impl RelayEngine {
                     ref_id: id,
                     turn_id: None,
                     profile: None,
+                    codex_binding: None,
+                    model: None,
+                    model_provider: None,
+                    reasoning_effort: None,
+                    selection: None,
                     slug: step.step_id.clone(),
                     task_summary: step.step_id.clone(),
                     owner_scope: None,
@@ -198,9 +218,11 @@ impl RelayEngine {
                     state: "starting".to_owned(),
                     result_summary: None,
                     verification: step.auto_verify.then(|| Verification {
+                        scope: None,
                         subject: work.verification_subject(),
                         challenge: generate_id("verify"),
                         verdict: None,
+                        settled_subject: None,
                         evidence: vec![],
                         blocking_issues: vec![],
                     }),
@@ -211,6 +233,9 @@ impl RelayEngine {
                 drop(lease);
                 work.participants.len() - 1
             };
+            if pause_if_budget_exhausted(&self.ledger, work, now_unix(), false)? {
+                return Ok(());
+            }
             let p = &work.participants[idx];
             let job = crate::shell_job::ShellJob::new(&self.ledger, &work.work_id, &p.ref_id)
                 .map_err(|e| e.to_string())?;
@@ -219,43 +244,38 @@ impl RelayEngine {
                 self.ledger.save_work(work).map_err(|e| e.to_string())?;
                 continue;
             }
-            let launch = (|| -> Result<(), String> {
-                let cwd = if let Some(tree) = &p.worktree {
-                    tree.prepare()?;
-                    &tree.path
-                } else {
-                    &step.cwd
-                };
-                job.spawn(
-                    self.ledger.root(),
-                    &work.work_id,
-                    &step.command,
-                    cwd.to_str(),
-                )
-                .map_err(|e| e.to_string())
-            })();
-            if let Err(error) = launch {
-                work.participants[idx].state = "failed".to_owned();
-                work.participants[idx].result_summary = Some(error);
-                self.ledger.save_work(work).map_err(|e| e.to_string())?;
+            let cwd = if let Some(tree) = &p.worktree {
+                if let Err(error) = tree.prepare() {
+                    settle_participant(&self.ledger, work, idx, "failed", &error, None)?;
+                    return Ok(());
+                }
+                tree.path.clone()
+            } else {
+                step.cwd.clone()
+            };
+            // Fixed plans own their durable command, so a budget pause
+            // leaves the same starting participant and prepared tree.
+            if pause_if_budget_exhausted(&self.ledger, work, now_unix(), false)? {
+                return Ok(());
+            }
+            if let Err(error) = job.spawn(
+                self.ledger.root(),
+                &work.work_id,
+                &step.command,
+                cwd.to_str(),
+            ) {
+                settle_participant(&self.ledger, work, idx, "failed", &error.to_string(), None)?;
                 return Ok(());
             }
         }
-        if work.participants.iter().any(|p| !p.is_terminal())
-            || plan.iter().any(|step| {
-                !work
-                    .participants
-                    .iter()
-                    .any(|p| p.step_id.as_deref() == Some(&step.step_id) && p.state == "completed")
-            })
-        {
+        if work.participants.iter().any(|p| !p.is_terminal()) || !work.required_steps_completed() {
             return Ok(());
         }
         if work.verification_policy == VerificationPolicy::IndependentReview
             && !work
                 .participants
                 .iter()
-                .any(|p| p.role == "verifier" && p.backend != "shell")
+                .any(|p| p.is_final_verifier() && p.backend != "shell")
         {
             return self.start_plan_review(work, &plan[0].cwd, now);
         }
@@ -278,25 +298,19 @@ impl RelayEngine {
                 ));
             }
         }
-        if let Some(v) = work.participants.iter().rev().find_map(|p| {
-            p.verification
-                .as_ref()
-                .filter(|v| matches!(v.verdict, Some(Verdict::Fail | Verdict::Inconclusive)))
-        }) {
-            return self.settle_plan(
-                work,
-                if v.verdict == Some(Verdict::Fail) {
-                    "failed_verification"
-                } else {
-                    "waiting_user"
-                },
-                &detail,
-                "front",
-            );
+        if self.dispose_negative_verification(work, "front", Some(&detail))? {
+            return Ok(());
         }
-        if work.verification_passed() {
-            self.settle_plan(work, "completed", &detail, "front")?;
-        } else {
+        if self.ledger.verification_passed(work, false) {
+            // An upgraded active plan may already have a legacy plan:finished
+            // negative event. Its successful round needs a distinct identity.
+            let challenge = work
+                .latest_final_verifiers()
+                .next()
+                .and_then(|p| p.verification.as_ref())
+                .map(|v| v.challenge.clone());
+            self.settle_plan_round(work, "completed", &detail, "front", challenge.as_deref())?;
+        } else if work.verification_dispositions.is_empty() {
             self.settle_plan(
                 work,
                 "waiting_user",
@@ -304,6 +318,8 @@ impl RelayEngine {
                 "front",
             )?;
         }
+        // A resumed negative round is waiting for fresh evidence, not another
+        // identical plan.finished disposition. Strict completion remains gated.
         Ok(())
     }
 
@@ -313,31 +329,59 @@ impl RelayEngine {
         cwd: &Path,
         now: u64,
     ) -> Result<(), String> {
-        let profile = work
-            .lead
-            .as_ref()
-            .filter(|lead| lead.kind == "codex")
-            .and_then(|lead| lead.profile.clone());
-        if let Err(error) = self.owners.codex_preflight(profile.as_deref()) {
-            return self.settle_plan(
-                work,
-                "waiting_user",
-                &format!("codex_preflight_failed: {error}"),
-                "front",
-            );
+        if pause_if_budget_exhausted(&self.ledger, work, now_unix(), false)? {
+            return Ok(());
+        }
+        let lead = work.lead.as_ref().filter(|lead| lead.kind == "codex");
+        let profile = lead.and_then(|lead| lead.profile.clone());
+        let binding = match lead {
+            Some(lead) => self
+                .owners
+                .codex_preflight(lead.codex_binding.as_ref())
+                .and_then(|()| {
+                    lead.codex_binding
+                        .clone()
+                        .ok_or("codex_original_route_unconfirmed".to_owned())
+                }),
+            None => self.owners.admit_codex(None, None),
+        };
+        let codex_binding = match binding {
+            Ok(binding) => Some(binding),
+            Err(error) => {
+                return self.settle_plan(
+                    work,
+                    "waiting_user",
+                    &format!("codex_preflight_failed: {error}"),
+                    "front",
+                )
+            }
+        };
+        if pause_if_budget_exhausted(&self.ledger, work, now_unix(), false)? {
+            return Ok(());
         }
         let index = work.next_role_index("verifier");
         let id = format!("V{index}");
         let dispatch = generate_id("dispatch");
         let verification = Verification {
+            scope: None,
             subject: work.verification_subject(),
             challenge: generate_id("verify"),
             verdict: None,
+            settled_subject: None,
             evidence: vec![],
             blocking_issues: vec![],
         };
         let position = work.participants.len();
         work.participants.push(Participant {
+            next_remote_observe_unix: 0,
+            session_origin: None,
+            registration_title: Some(crate::ledger::format_participant_title(
+                &work.session_prefixes,
+                "verifier",
+                index,
+                "plan-review",
+                "Independent review of the completed steps",
+            )),
             extra: Default::default(),
             participant_id: id,
             index,
@@ -346,6 +390,11 @@ impl RelayEngine {
             ref_id: String::new(),
             turn_id: None,
             profile: profile.clone(),
+            codex_binding: codex_binding.clone(),
+            model: None,
+            model_provider: None,
+            reasoning_effort: None,
+            selection: None,
             slug: "plan-review".to_owned(),
             task_summary: "Independent review of the completed steps".to_owned(),
             owner_scope: None,
@@ -362,6 +411,7 @@ impl RelayEngine {
             created_at_unix: now,
             updated_at_unix: now,
         });
+        work.schema = crate::ledger::SCOPED_REVIEW_SCHEMA.to_owned();
         self.ledger.save_work(work).map_err(|e| e.to_string())?;
         let evidence: Vec<_> = work.participants.iter().filter(|p| p.role == "worker")
             .map(|p| json!({"task":p.slug,"output":p.result_summary,"worktree":p.worktree,"paths":p.changed_paths})).collect();
@@ -371,7 +421,7 @@ impl RelayEngine {
             json!({"challenge":verification.challenge,"verdict":"pass|fail|inconclusive","evidence_refs":["path or receipt"],"blocking_issues":[]}),
         );
         let reply = self.owners.codex_dispatch_turn(
-            profile.as_deref(),
+            codex_binding.as_ref(),
             None,
             cwd.to_str(),
             &prompt,
@@ -380,6 +430,21 @@ impl RelayEngine {
             None,
             Some("never"),
             |id| {
+                if self
+                    .ledger
+                    .session_claimed(
+                        work,
+                        "codex",
+                        id,
+                        &work.participants[position].participant_id,
+                        None,
+                    )
+                    .unwrap_or(true)
+                {
+                    return Err(
+                        "codex_selection_rejected_before_turn: session_binding_conflict".to_owned(),
+                    );
+                }
                 work.participants[position].ref_id = id.to_owned();
                 self.ledger.save_work(work).map_err(|e| e.to_string())
             },
@@ -390,16 +455,71 @@ impl RelayEngine {
             p.turn_id = Some(turn);
             p.state = "running".to_owned();
             self.ledger.save_work(work).map_err(|e| e.to_string())?;
-        } else if work.participants[position].ref_id.is_empty() {
-            let p = &mut work.participants[position];
-            p.state = "failed".to_owned();
-            p.result_summary = Some(
-                "verification_inconclusive: independent Codex owner was unavailable".to_owned(),
+            self.ledger
+                .project_session_registrations(work)
+                .map_err(|e| e.to_string())?;
+        } else if work.participants[position].ref_id.is_empty()
+            || reply
+                .as_ref()
+                .is_err_and(|error| crate::owners::CodexPreEffect::parse(error).is_some())
+        {
+            let detail = format!(
+                "verification_inconclusive: {}",
+                reply
+                    .err()
+                    .unwrap_or_else(|| "independent Codex owner was unavailable".to_owned())
             );
-            p.verification.as_mut().unwrap().verdict = Some(Verdict::Inconclusive);
-            self.ledger.save_work(work).map_err(|e| e.to_string())?;
+            settle_participant(&self.ledger, work, position, "failed", &detail, None)?;
+            self.ledger
+                .project_session_registrations(work)
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    pub(super) fn dispose_negative_verification(
+        &self,
+        work: &mut WorkRecord,
+        target: &str,
+        detail: Option<&str>,
+    ) -> Result<bool, String> {
+        // Legacy records lack a challenge in plan:finished. Import only the
+        // earlier, evidenced disposition, even if its subject is now stale.
+        if work.participants.iter().any(|p| {
+            p.verification.as_ref().is_some_and(|v| {
+                v.scope.is_none()
+                    && v.settled_subject.is_none()
+                    && matches!(v.verdict, Some(Verdict::Fail | Verdict::Inconclusive))
+                    && !work.verification_dispositions.contains(&v.challenge)
+            })
+        }) {
+            if let Some(challenge) = self
+                .ledger
+                .legacy_verification_disposition(work)
+                .map_err(|e| e.to_string())?
+                .filter(|id| !work.verification_dispositions.contains(id))
+            {
+                work.verification_dispositions.push(challenge);
+                self.ledger.save_work(work).map_err(|e| e.to_string())?;
+            }
+        }
+        let Some(p) = work.pending_negative_verifier() else {
+            return Ok(false);
+        };
+        let v = p.verification.as_ref().expect("negative verifier");
+        let challenge = v.challenge.clone();
+        let state = if v.verdict == Some(Verdict::Fail) {
+            "failed_verification"
+        } else {
+            "waiting_user"
+        };
+        let detail = detail
+            .or(p.result_summary.as_deref())
+            .unwrap_or("No review result")
+            .to_owned();
+        work.verification_dispositions.push(challenge.clone());
+        self.settle_plan_round(work, state, &detail, target, Some(&challenge))?;
+        Ok(true)
     }
 
     pub(super) fn settle_plan(
@@ -409,7 +529,33 @@ impl RelayEngine {
         detail: &str,
         target: &str,
     ) -> Result<(), String> {
-        let delivery_id = "plan:finished".to_owned();
+        self.settle_plan_round(work, state, detail, target, None)
+    }
+
+    fn settle_plan_round(
+        &self,
+        work: &mut WorkRecord,
+        state: &str,
+        detail: &str,
+        target: &str,
+        challenge: Option<&str>,
+    ) -> Result<(), String> {
+        let delivery_id = challenge.map_or_else(
+            || "plan:finished".to_owned(),
+            |id| format!("plan:verification:{id}"),
+        );
+        self.settle_plan_event(work, state, detail, target, challenge, delivery_id)
+    }
+
+    fn settle_plan_event(
+        &self,
+        work: &mut WorkRecord,
+        state: &str,
+        detail: &str,
+        target: &str,
+        challenge: Option<&str>,
+        delivery_id: String,
+    ) -> Result<(), String> {
         let detail = truncate_chars(detail, 4000);
         self.ledger
             .append_event_if_absent(
@@ -418,7 +564,7 @@ impl RelayEngine {
                 "plan.finished",
                 "runtime",
                 &detail,
-                json!({"state":state}),
+                json!({"state":state,"verification_challenge":challenge}),
             )
             .map_err(|e| e.to_string())?;
         work.state = state.to_owned();
@@ -434,6 +580,7 @@ impl RelayEngine {
                 title: format!("{} — {state}", work.title),
                 payload_text: format!("Work {} {state}\n{detail}", work.work_id),
                 advance_seq_to: None,
+                notification_only_reason: None,
                 dispatch: None,
                 receipts_tracked: true,
                 notified: false,

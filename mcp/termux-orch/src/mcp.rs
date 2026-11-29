@@ -3,7 +3,7 @@
 //! Static tools use the uniform MCP annotations required by SPEC.md / BRIDGE.md;
 //! actual effects are governed by each tool's operation contract:
 //! 1. `orch_works`    — `list | read | checkpoint | inbox`
-//! 2. `orch_work`     — `create | promote | rebind_front | update_scope | cancel`
+//! 2. `orch_work`     — `create | promote | rebind_front | migrate_account | update_scope | cancel`
 //! 3. `orch_dispatch` — `register_worker | register_verifier | wait_set | wait_clear`
 //! 4. `orch_report`   — `milestone | need_user | complete | fail`
 //! 5. `orch_catalog`  — lists strictly disjoint extension actions
@@ -13,9 +13,9 @@
 use crate::ledger::{
     format_front_title, format_lead_title, format_participant_title, generate_id, is_safe_work_id,
     now_unix, read_private_file, truncate_chars, write_atomic_private, FrontBinding,
-    FrontHistoryEntry, Isolation, LeadBinding, Ledger, Participant, PendingDelivery,
-    ProjectBinding, SessionPrefixes, ShellContinuation, StepSpec, Verification, VerificationPolicy,
-    WaitSet, WorkBudget, WorkRecord, WORK_SCHEMA,
+    FrontHistoryEntry, Isolation, LeadBinding, LeadRound, LeadRoundPurpose, Ledger, Participant,
+    PendingDelivery, ProjectBinding, SessionPrefixes, ShellContinuation, StepSpec, Verdict,
+    Verification, VerificationPolicy, WaitSet, WorkBudget, WorkRecord, WORK_SCHEMA,
 };
 use crate::owners::OwnerClient;
 use crate::relay::{enqueue_delivery_if_absent, RelayEngine};
@@ -69,6 +69,8 @@ pub(super) const WORK_ALLOWED_KEYS: &[&str] = &[
     "session_prefixes",
     "front_chat_id",
     "front_marker",
+    "legacy_user_id",
+    "native_account_id",
     "delivery_mode",
     "lead_kind",
     "lead_profile",
@@ -92,6 +94,8 @@ pub(super) const DISPATCH_ALLOWED_KEYS: &[&str] = &[
     "lead_ref_id",
     "backend",
     "ref_id",
+    "review_scope",
+    "reuse_verifier",
     "profile",
     "slug",
     "task_summary",
@@ -138,6 +142,31 @@ impl OrchMcpHandler {
         let mut handler = Self::new(ledger.with_bounded_locks(), owners, receipt_dir);
         handler.admission_only = true;
         handler
+    }
+
+    /// Reconcile an outstanding standalone metadata attempt outside the
+    /// global claim lock; commit still checks the exact reference fence.
+    fn reconcile_title_claim(&self, backend: &str, reference: &str) -> Result<(), String> {
+        if !self
+            .ledger
+            .metadata_receipt_exists(backend, reference)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
+        let lease = self
+            .ledger
+            .lock_session_metadata(backend, reference)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::WouldBlock {
+                    "session_metadata_busy".to_owned()
+                } else {
+                    e.to_string()
+                }
+            })?;
+        self.owners
+            .reconcile_title_metadata(&self.ledger, &lease, None)
+            .map(|_| ())
     }
 
     fn short_wait_budget() -> std::time::Duration {
@@ -203,7 +232,7 @@ impl OrchMcpHandler {
                     }
                 }
             }
-            ("orch_work", "promote" | "rebind_front") => {
+            ("orch_work", "promote" | "rebind_front" | "migrate_account") => {
                 if obj
                     .get("work_id")
                     .and_then(Value::as_str)
@@ -267,14 +296,15 @@ impl OrchMcpHandler {
                     .get("ref_id")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
                     .is_none()
-                    || ext
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && s.len() <= 180)
-                        .is_none()
+                    || (ext.get("reconcile_only").and_then(Value::as_bool) != Some(true)
+                        && ext
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && s.len() <= 180)
+                            .is_none())
                 {
                     return Some(fail(
                         "invalid_arguments",
@@ -309,7 +339,7 @@ impl OrchMcpHandler {
         }
         let action = args["action"].as_str()?;
         let queued = match (tool, action) {
-            ("orch_work", "create" | "promote" | "rebind_front") => true,
+            ("orch_work", "create" | "promote" | "rebind_front" | "migrate_account") => true,
             ("orch_works", "read") => {
                 args.get("rebind_front_marker").is_some()
                     || args.get("rebind_front_chat_id").is_some()
@@ -538,11 +568,7 @@ impl OrchMcpHandler {
                     let Ok(current) = self.ledger.load_work(wid) else {
                         return fail("work_not_found", "Work disappeared after Front update");
                     };
-                    if !current.account_id.as_deref().is_some_and(|id| {
-                        self.owners
-                            .chatgpt_account_id()
-                            .is_ok_and(|account| account == id)
-                    }) {
+                    if !self.owners.chatgpt_scope_current(current.chatgpt_scope()) {
                         return fail(
                             "account_unavailable",
                             "The pinned account could not be confirmed",
@@ -554,7 +580,7 @@ impl OrchMcpHandler {
                         let cp = self.ledger.read_checkpoint(wid).ok().flatten();
                         json!({
                             "state": "ok",
-                            "work": work,
+                            "work": work.work_view(),
                             "checkpoint_md": cp
                         })
                     }
@@ -671,7 +697,7 @@ impl OrchMcpHandler {
             if let Err(error) = store.commit(&receipt_path, &fp, &outcome) {
                 return fail("orch_receipt_commit_failed", format!("operation outcome is retained but receipt settlement failed; reconcile call_id {call_id}: {error}"));
             }
-            store.prune_settled(512);
+            store.compact_settled(512);
         } else if let Err(error) = store.release_intent(&receipt_path) {
             return fail("orch_receipt_release_failed", format!("pre-dispatch failure cleanup requires reconciliation for call_id {call_id}: {error}"));
         }

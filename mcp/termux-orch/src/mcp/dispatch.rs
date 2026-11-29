@@ -57,7 +57,7 @@ impl OrchMcpHandler {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("scoped subtask");
-        let profile = obj
+        let mut profile = obj
             .get("profile")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
@@ -74,7 +74,7 @@ impl OrchMcpHandler {
             Ok(l) => l,
             Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
         };
-        let mut work = match self.ledger.load_work(wid) {
+        let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
             Err(e) => return (fail("work_not_found", e.to_string()), false),
         };
@@ -128,12 +128,219 @@ impl OrchMcpHandler {
         let index = work.next_role_index(role);
         let tag = if role == "verifier" { "V" } else { "W" };
         let participant_id = format!("{tag}{index}");
-        let session_title =
+        let mut session_title =
             format_participant_title(&work.session_prefixes, role, index, slug, task_summary);
+        let reused = if let Some(id) = obj.get("reuse_verifier") {
+            if role != "verifier"
+                || backend == "shell"
+                || obj.contains_key("ref_id")
+                || ["model", "model_provider", "reasoning_effort"]
+                    .iter()
+                    .any(|k| obj.contains_key(*k))
+            {
+                return (fail("invalid_verifier_reuse", "Reuse requires an independent model verifier and preserves its selection; no ref_id or selection override"), false);
+            }
+            let Some(previous) = work
+                .participants
+                .iter()
+                .find(|p| {
+                    Some(p.participant_id.as_str()) == id.as_str()
+                        && p.role == "verifier"
+                        && p.backend == backend
+                        && p.state == "completed"
+                        && p.dispatch_id.is_some()
+                        && p.verification.as_ref().is_some_and(|v| v.verdict.is_some())
+                        && !p.ref_id.is_empty()
+                })
+                .cloned()
+            else {
+                return (
+                    fail(
+                        "invalid_verifier_reuse",
+                        "Exact settled managed verifier required",
+                    ),
+                    false,
+                );
+            };
+            if profile
+                .as_ref()
+                .is_some_and(|p| Some(p) != previous.profile.as_ref())
+                || work.participants.iter().any(|p| {
+                    p.session_id() == previous.session_id()
+                        && (p.index > previous.index || !p.is_terminal())
+                })
+                || self
+                    .ledger
+                    .session_claimed(
+                        &work,
+                        backend,
+                        &previous.ref_id,
+                        &participant_id,
+                        Some(previous.session_id()),
+                    )
+                    .unwrap_or(true)
+            {
+                return (
+                    fail(
+                        "invalid_verifier_reuse",
+                        "Conflicting session claim, profile or later assignment",
+                    ),
+                    false,
+                );
+            }
+            let event_id = format!("registered:{}:{}", previous.session_id(), previous.ref_id);
+            let registration = match self.ledger.read_committed_event(&work, &event_id) {
+                Ok(Some(event))
+                    if event.kind == "verifier.registered"
+                        && event.actor == previous.session_id() =>
+                {
+                    serde_json::from_value::<crate::ledger::SessionRegistration>(event.data).ok()
+                }
+                _ => None,
+            };
+            let origin = work.participants.iter().find(|p| {
+                p.participant_id == previous.session_id()
+                    && p.role == "verifier"
+                    && p.session_origin.is_none()
+            });
+            let Some(registration) = registration.filter(|r| {
+                r.participant_id == previous.session_id()
+                    && r.session_origin.is_none()
+                    && r.backend == backend
+                    && r.ref_id == previous.ref_id
+                    && r.profile == previous.profile
+                    && r.codex_binding == previous.codex_binding
+                    && origin.is_some_and(|p| {
+                        p.dispatch_id.is_some()
+                            && p.dispatch_id == r.dispatch_id
+                            && p.ref_id == r.ref_id
+                            && p.backend == r.backend
+                            && p.profile == r.profile
+                            && p.codex_binding == r.codex_binding
+                    })
+                    && r.account_id == work.account_id
+                    && r.project_id == work.project_id
+                    && (backend != "chatgpt"
+                        || (r.account_user_id.is_some()
+                            && r.account_user_id == work.account_user_id))
+                    && !r.session_title.is_empty()
+            }) else {
+                return (
+                    fail(
+                        "invalid_verifier_reuse",
+                        "Original session registration unconfirmed",
+                    ),
+                    false,
+                );
+            };
+            session_title = registration.session_title;
+            profile = previous.profile.clone();
+            Some(previous)
+        } else {
+            None
+        };
+        let review_scope = if let Some(value) = obj.get("review_scope") {
+            if role != "verifier" || backend == "shell" || obj.contains_key("ref_id") {
+                return (
+                    fail(
+                        "invalid_review_scope",
+                        "Scoped review requires a newly dispatched model verifier",
+                    ),
+                    false,
+                );
+            }
+            let mut scope =
+                match serde_json::from_value::<crate::ledger::ReviewScope>(value.clone()) {
+                    Ok(scope) => scope,
+                    Err(e) => return (fail("invalid_review_scope", e.to_string()), false),
+                };
+            if scope.participants.len() > 32 {
+                return (
+                    fail("invalid_review_scope", "At most 32 settled Worker IDs"),
+                    false,
+                );
+            }
+            scope.participants.sort();
+            if scope.participants.windows(2).any(|ids| ids[0] == ids[1])
+                || scope.participants.iter().any(|id| {
+                    !work
+                        .participants
+                        .iter()
+                        .any(|p| p.participant_id == *id && p.role == "worker" && p.is_terminal())
+                })
+            {
+                return (
+                    fail(
+                        "invalid_review_scope",
+                        "Distinct settled Worker IDs required",
+                    ),
+                    false,
+                );
+            }
+            scope.workspace = match crate::workspace::root(&scope.workspace) {
+                Ok(root) => root,
+                Err(e) => return (fail("invalid_review_scope", e), false),
+            };
+            Some(scope)
+        } else {
+            None
+        };
+        let mut final_workspace = None;
+        if role == "verifier"
+            && review_scope.is_none()
+            && backend != "shell"
+            && !obj.contains_key("ref_id")
+        {
+            if let Some(cwd) = obj.get("cwd").and_then(Value::as_str) {
+                let workspace = match crate::workspace::root(std::path::Path::new(cwd)) {
+                    Ok(root) => root,
+                    Err(e) => return (fail("invalid_workspace", e), false),
+                };
+                if work
+                    .review_cwd
+                    .as_ref()
+                    .is_some_and(|root| root != &workspace)
+                {
+                    return (
+                        fail(
+                            "review_workspace_conflict",
+                            "Final verification already owns a different workspace",
+                        ),
+                        false,
+                    );
+                }
+                final_workspace = Some(workspace);
+            }
+        }
+        let subject = if role == "verifier" {
+            if let Some(workspace) = &final_workspace {
+                let mut subject_work = work.clone();
+                subject_work.review_cwd = Some(workspace.clone());
+                subject_work.verification_subject()
+            } else {
+                review_scope.as_ref().map_or_else(
+                    || work.verification_subject(),
+                    |scope| self.ledger.scoped_review_subject(&work, scope),
+                )
+            }
+        } else {
+            String::new()
+        };
+        if review_scope.is_some() && !WorkRecord::verification_subject_available(&subject) {
+            return (
+                fail(
+                    "review_subject_unavailable",
+                    "Exact Git workspace evidence required",
+                ),
+                false,
+            );
+        }
         let verification = (role == "verifier").then(|| Verification {
-            subject: work.verification_subject(),
+            scope: review_scope.clone(),
+            subject,
             challenge: generate_id("verify"),
             verdict: None,
+            settled_subject: None,
             evidence: Vec::new(),
             blocking_issues: vec![],
         });
@@ -143,6 +350,18 @@ impl OrchMcpHandler {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        if existing.is_none() {
+            match crate::relay::pause_if_budget_exhausted(
+                &self.ledger,
+                &mut work,
+                now_unix(),
+                false,
+            ) {
+                Ok(false) => (),
+                Ok(true) => return (fail("budget_exhausted", "Work wall budget exhausted"), true),
+                Err(error) => return (fail("ledger_write_failed", error), false),
+            }
+        }
         let shell_command = obj.get("command").and_then(Value::as_str);
         let prompt = obj.get("prompt").and_then(Value::as_str);
         let isolation = match obj
@@ -170,6 +389,17 @@ impl OrchMcpHandler {
         if let Err(error) = crate::workspace::validate_paths(&write_paths) {
             return (fail("invalid_arguments", error), false);
         }
+        if (review_scope.is_some() || reused.is_some())
+            && (isolation != Isolation::Readonly || !write_paths.is_empty())
+        {
+            return (
+                fail(
+                    "invalid_review_scope",
+                    "Scoped model review must declare read-only isolation",
+                ),
+                false,
+            );
+        }
         if isolation == Isolation::Readonly && !write_paths.is_empty() {
             return (
                 fail(
@@ -179,24 +409,12 @@ impl OrchMcpHandler {
                 false,
             );
         }
-        if role == "verifier"
-            && existing.is_some_and(|id| {
-                work.lead
-                    .as_ref()
-                    .is_some_and(|lead| lead.kind == backend && lead.ref_id == id)
-                    || work
-                        .participants
-                        .iter()
-                        .any(|p| p.role == "worker" && p.backend == backend && p.ref_id == id)
-            })
-        {
-            return (
-                fail(
-                    "verifier_not_independent",
-                    "The verifier cannot reuse an implementation session",
-                ),
-                false,
-            );
+        if existing.is_some_and(|id| {
+            self.ledger
+                .session_claimed(&work, backend, id, &participant_id, None)
+                .unwrap_or(true)
+        }) {
+            return (fail("session_binding_conflict", "Session already belongs to a Work role or assignment; use explicit verifier reuse"),false);
         }
         let cwd = obj.get("cwd").and_then(Value::as_str);
         let scope = if role == "worker" && existing.is_none() && isolation != Isolation::Readonly {
@@ -309,13 +527,6 @@ impl OrchMcpHandler {
         }
         let ref_id = if backend == "shell" {
             let receipt_id = existing.unwrap_or(&participant_id);
-            if work
-                .participants
-                .iter()
-                .any(|p| p.backend == "shell" && p.ref_id == receipt_id)
-            {
-                return (fail("shell_receipt_already_registered", receipt_id), false);
-            }
             if let Some(existing) = existing {
                 if let Err(e) = crate::shell_job::ShellJob::new(&self.ledger, wid, existing)
                     .and_then(|job| job.validate_attach())
@@ -325,7 +536,10 @@ impl OrchMcpHandler {
             }
             receipt_id.to_owned()
         } else {
-            existing.unwrap_or_default().to_owned()
+            reused
+                .as_ref()
+                .map(|p| p.ref_id.clone())
+                .unwrap_or_else(|| existing.unwrap_or_default().to_owned())
         };
         let launch = backend != "shell" && existing.is_none();
         if launch && prompt.is_none_or(|p| p.trim().is_empty()) {
@@ -334,9 +548,12 @@ impl OrchMcpHandler {
                 false,
             );
         }
-        if launch && backend == "chatgpt" && work.account_id.is_none() {
+        if backend == "chatgpt" && (work.account_id.is_none() || work.account_user_id.is_none()) {
             return (
-                fail("pinned_account_required", "Work has no ChatGPT account pin"),
+                fail(
+                    "pinned_account_required",
+                    "Work has no complete ChatGPT account and user pin",
+                ),
                 false,
             );
         }
@@ -352,10 +569,11 @@ impl OrchMcpHandler {
                 );
             }
             let cap = self.owners.max_concurrent_chatgpt();
-            let active_chatgpt: usize = self
-                .ledger
-                .list_works()
-                .unwrap_or_default()
+            let works = match self.ledger.list_works() {
+                Ok(works) => works,
+                Err(error) => return (fail("ledger_read_failed", error.to_string()), false),
+            };
+            let active_chatgpt: usize = works
                 .iter()
                 .filter(|w| !w.is_terminal() && w.account_id == work.account_id)
                 .map(|w| {
@@ -377,13 +595,42 @@ impl OrchMcpHandler {
                 );
             }
         }
-        if launch && backend == "codex" {
-            if let Err(error) = self.owners.codex_preflight(profile.as_deref()) {
-                return (fail("codex_preflight_failed", error), false);
+        let codex_binding = if let Some(previous) = &reused {
+            if let Err(error) = self.owners.confirm_verifier_reuse(&work, previous) {
+                return (fail("verifier_reuse_unconfirmed", error), false);
+            }
+            previous.codex_binding.clone()
+        } else if let Some(existing) = existing.filter(|_| backend != "shell") {
+            if let Err(error) = self.reconcile_title_claim(backend, existing) {
+                return (fail("session_binding_conflict", error), false);
+            }
+            match self
+                .owners
+                .confirm_session(&work, backend, existing, profile.as_deref())
+            {
+                Ok(binding) => binding,
+                Err(error) => return (fail("session_binding_unconfirmed", error), false),
+            }
+        } else if launch && backend == "codex" {
+            match self.owners.admit_codex(profile.as_deref(), None) {
+                Ok(binding) => Some(binding),
+                Err(error) => return (fail("codex_preflight_failed", error), false),
+            }
+        } else {
+            None
+        };
+        let now = now_unix();
+        if existing.is_none() {
+            match crate::relay::pause_if_budget_exhausted(&self.ledger, &mut work, now, false) {
+                Ok(false) => (),
+                Ok(true) => return (fail("budget_exhausted", "Work wall budget exhausted"), true),
+                Err(error) => return (fail("ledger_write_failed", error), false),
             }
         }
-        let now = now_unix();
         let mut participant = Participant {
+            next_remote_observe_unix: 0,
+            session_origin: reused.as_ref().map(|p| p.session_id().to_owned()),
+            registration_title: Some(session_title.clone()),
             extra: Default::default(),
             participant_id: participant_id.clone(),
             index,
@@ -392,6 +639,29 @@ impl OrchMcpHandler {
             ref_id,
             turn_id: None,
             profile,
+            codex_binding,
+            model: (launch && matches!(backend, "chatgpt" | "codex"))
+                .then(|| {
+                    obj.get("model")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .flatten(),
+            model_provider: if launch && backend == "codex" {
+                obj.get("model_provider")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            },
+            reasoning_effort: (launch && matches!(backend, "chatgpt" | "codex"))
+                .then(|| {
+                    obj.get("reasoning_effort")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .flatten(),
+            selection: reused.as_ref().and_then(|p| p.selection.clone()),
             slug: slug.to_owned(),
             task_summary: task_summary.to_owned(),
             owner_scope,
@@ -402,44 +672,85 @@ impl OrchMcpHandler {
             write_paths,
             call_id,
             dispatch_id: launch.then(|| generate_id("dispatch")),
-            state: if launch { "dispatching" } else { "running" }.to_owned(),
+            state: if existing.is_none() {
+                "starting"
+            } else {
+                "running"
+            }
+            .to_owned(),
             result_summary: None,
             verification,
             created_at_unix: now,
             updated_at_unix: now,
         };
-        if let Some(tree) = &participant.worktree {
+        let position = work.participants.len();
+        if participant.worktree.is_some() {
             work.verification_policy = VerificationPolicy::IndependentReview;
-            work.participants.push(participant.clone());
-            if let Err(error) = self.ledger.save_work(&work) {
-                return (fail("ledger_write_failed", error.to_string()), false);
-            }
+        }
+        if let Some(workspace) = final_workspace {
+            work.review_cwd = Some(workspace);
+        }
+        if review_scope.is_some() || reused.is_some() || participant.codex_binding.is_some() {
+            work.schema = crate::ledger::SCOPED_REVIEW_SCHEMA.to_owned();
+        }
+        work.participants.push(participant.clone());
+        if let Err(error) = self.ledger.save_work(&work) {
+            return (
+                fail(
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        "session_binding_conflict"
+                    } else {
+                        "ledger_write_failed"
+                    },
+                    error.to_string(),
+                ),
+                false,
+            );
+        }
+        if let Some(tree) = &participant.worktree {
             if let Err(error) = tree.prepare() {
-                let saved = work.participants.last_mut().unwrap();
-                saved.state = "failed".to_owned();
-                saved.result_summary = Some(error.clone());
-                let _ = self.ledger.save_work(&work);
+                if let Err(e) = crate::relay::settle_participant(
+                    &self.ledger,
+                    &mut work,
+                    position,
+                    "failed",
+                    &error,
+                    None,
+                ) {
+                    return (fail("participant_settlement_pending", e), true);
+                }
                 return (fail("worktree_prepare_failed", error), true);
             }
-            work.participants.pop();
         }
+        drop(_workspace_lock);
         let cwd = participant
             .worktree
             .as_ref()
             .and_then(|tree| tree.path.to_str())
             .or(cwd);
-        if let Some(id) = &participant.dispatch_id {
-            let position = work.participants.len();
-            work.participants.push(participant.clone());
-            if let Err(error) = self.ledger.save_work(&work) {
-                return (fail("ledger_write_failed", error.to_string()), false);
+        // The prepared reservation is durable, but no owner effect has
+        // been attempted. Check the same wall budget after slow preparation.
+        if existing.is_none() {
+            if let Err(error) = self.admit_prepared_execution(&mut work, position) {
+                return (error, true);
             }
-            drop(_workspace_lock);
+            participant.state = if launch { "dispatching" } else { "running" }.to_owned();
+            work.participants[position] = participant.clone();
+            if let Err(error) = self.ledger.save_work(&work) {
+                return (fail("ledger_write_failed", error.to_string()), true);
+            }
+        }
+        if let Some(id) = &participant.dispatch_id {
             let mut text = format!(
                 "[ORCH_DISPATCH {id}]\n{}",
                 prompt.unwrap_or_default().trim()
             );
             if let Some(verification) = &participant.verification {
+                if let Some(scope) = &verification.scope {
+                    text.push_str(&format!(
+                        "\n\nAdvisory review of exact subject {}. Scope: {}. Review the source, contracts, call paths and actual receipts; do not modify them. A negative verdict requests repair, not final Work failure.",
+                        verification.subject, json!(scope)));
+                }
                 let result = json!({
                     "challenge": verification.challenge,
                     "verdict": "pass|fail|inconclusive",
@@ -452,13 +763,16 @@ impl OrchMcpHandler {
                      and cite concrete evidence in a non-empty array."
                 ));
             }
+            if let Err(error) = self.admit_prepared_execution(&mut work, position) {
+                return (error, true);
+            }
             let model = obj.get("model").and_then(Value::as_str);
             let reasoning_effort = obj.get("reasoning_effort").and_then(Value::as_str);
             let result = if backend == "codex" {
                 self.owners
                     .codex_dispatch_turn(
-                        participant.profile.as_deref(),
-                        None,
+                        participant.codex_binding.as_ref(),
+                        reused.as_ref().map(|p|p.ref_id.as_str()),
                         cwd,
                         &text,
                         model,
@@ -466,43 +780,93 @@ impl OrchMcpHandler {
                         reasoning_effort,
                         obj.get("approval_policy").and_then(Value::as_str),
                         |tid| {
+                            if self.ledger.session_claimed(&work, backend,tid,&participant_id,participant.session_origin.as_deref()).unwrap_or(true) {
+                                return Err("codex_selection_rejected_before_turn: session_binding_conflict".to_owned());
+                            }
                             work.participants[position].ref_id = tid.to_owned();
                             self.ledger.save_work(&work).map_err(|e| e.to_string())
                         },
                     )
                     .and_then(|(tid, turn_id)| {
                         turn_id
-                            .map(|turn| (tid, Some(turn)))
+                            .map(|turn| (tid, Some(turn), None))
                             .ok_or("missing turn ID".to_owned())
                     })
             } else {
+                let bound = participant.selection.as_ref();
                 self.owners
-                    .chatgpt_dispatch_participant(&work, id, &text, model, reasoning_effort)
+                    .chatgpt_send(
+                        &work,
+                        reused.as_ref().map(|p| p.ref_id.as_str()),
+                        id,
+                        &text,
+                        bound
+                            .map(|s| s.model.as_str())
+                            .or(participant.model.as_deref()),
+                        if let Some(s) = bound {
+                            s.thinking_effort.as_deref()
+                        } else {
+                            participant.reasoning_effort.as_deref()
+                        },
+                    )
                     .and_then(|receipt| {
-                        if crate::rollover::rejected_before_send(&receipt) {
-                            work.participants[position].state = "failed".to_owned();
-                            work.participants[position].result_summary =
-                                receipt["error"].as_str().map(ToOwned::to_owned);
-                            self.ledger.save_work(&work).map_err(|e| e.to_string())?;
-                            return Err("owner rejected the request before dispatch".to_owned());
+                        if crate::owners::rejected_before_send(&receipt) {
+                            let reason = receipt["error"].as_str().unwrap_or("unknown");
+                            crate::relay::settle_participant(
+                                &self.ledger,
+                                &mut work,
+                                position,
+                                "failed",
+                                reason,
+                                None,
+                            )?;
+                            return Err(format!(
+                                "owner rejected the request before dispatch: {reason}"
+                            ));
                         }
                         receipt["chat_id"]
                             .as_str()
-                            .filter(|id| {
-                                !id.is_empty()
+                            .filter(|chat| {
+                                !chat.is_empty()
+                                    && reused.as_ref().is_none_or(|p| p.ref_id == *chat)
+                                    && !self
+                                        .ledger
+                                        .session_claimed(
+                                            &work,
+                                            backend,
+                                            chat,
+                                            &participant_id,
+                                            participant.session_origin.as_deref(),
+                                        )
+                                        .unwrap_or(true)
                                     && matches!(
                                         receipt["state"].as_str(),
                                         Some("settled" | "in_progress")
                                     )
                             })
-                            .map(|id| (id.to_owned(), None))
-                            .ok_or("missing confirmed ChatGPT chat ID".to_owned())
+                            .and_then(|cid| {
+                                crate::owners::native_selection_receipt(
+                                    &receipt,
+                                    id,
+                                    Some(cid),
+                                    work.chatgpt_scope(),
+                                )
+                                .filter(|selection| {
+                                    bound.is_none_or(|expected| expected == selection)
+                                })
+                                .map(|selection| (cid.to_owned(), None, Some(selection)))
+                            })
+                            .ok_or(
+                                "missing confirmed ChatGPT chat ID or effective selection receipt"
+                                    .to_owned(),
+                            )
                     })
             };
             match result {
-                Ok((ref_id, turn_id)) => {
+                Ok((ref_id, turn_id, selection)) => {
                     participant.ref_id = ref_id;
                     participant.turn_id = turn_id;
+                    participant.selection = selection;
                     participant.state = "running".to_owned();
                     work.participants[position] = participant.clone();
                     if let Err(error) = self.ledger.save_work(&work) {
@@ -513,58 +877,45 @@ impl OrchMcpHandler {
                     }
                 }
                 Err(error) => {
-                    if backend == "codex" && error.starts_with("codex_preflight_failed: ") {
-                        let original = &mut work.participants[position];
-                        original.state = "failed".to_owned();
-                        original.result_summary = Some(error.clone());
-                        if let Err(save_error) = self.ledger.save_work(&work) {
-                            return (fail("ledger_write_failed", save_error.to_string()), true);
+                    if backend == "codex" && crate::owners::CodexPreEffect::parse(&error).is_some()
+                    {
+                        if let Err(save_error) = crate::relay::settle_participant(
+                            &self.ledger,
+                            &mut work,
+                            position,
+                            "failed",
+                            &error,
+                            None,
+                        ) {
+                            return (fail("participant_settlement_pending", save_error), true);
                         }
                     }
                     let original = &work.participants[position];
                     return (
                         json!({"state":if original.state == "failed" {"error"} else {"pending"},
-                            "work_id":wid, "participant":original, "detail":error}),
+                            "work_id":wid, "participant":original, "detail":error,
+                            "warnings":if backend == "chatgpt" && original.state != "failed" {vec![crate::owners::PICKER_WARNING]} else {Vec::new()}}),
                         true,
                     );
                 }
             }
-        } else {
-            work.participants.push(participant.clone());
         }
         let ref_id = &participant.ref_id;
         let mut warnings = Vec::new();
-        match backend {
-            "chatgpt" => {
-                if let Err(e) = self.owners.chatgpt_rename_chat(ref_id, &session_title) {
-                    warnings.push(format!("rename_skipped: {e}"));
-                }
-            }
-            "codex" => {
-                if let Err(e) = self.owners.codex_rename_thread(
-                    participant.profile.as_deref(),
-                    ref_id,
-                    &session_title,
-                ) {
-                    warnings.push(format!("rename_skipped: {e}"));
-                }
-            }
-            _ => {}
+        if launch && backend == "chatgpt" {
+            warnings.push(crate::owners::PICKER_WARNING.to_owned());
         }
-
-        let _ = self.ledger.append_event_if_absent(
-            &mut work,
-            &format!("registered:{participant_id}:{ref_id}"),
-            &format!("{role}.registered"),
-            &participant_id,
-            &format!("{session_title} ({backend}:{ref_id})"),
-            json!({ "participant_id": participant_id, "backend": backend, "ref_id": ref_id }),
-        );
-        if let Err(e) = self.ledger.save_work(&work) {
-            return (fail("ledger_write_failed", e.to_string()), false);
+        if let Err(error) = self.ledger.project_session_registrations(&mut work) {
+            warnings.push(format!("session_registration_pending: {error}"));
+        }
+        if backend != "shell" && reused.is_none() {
+            warnings.push("session_title_pending_verification".to_owned());
         }
 
         if backend == "shell" && existing.is_none() {
+            if let Err(error) = self.admit_prepared_execution(&mut work, position) {
+                return (error, true);
+            }
             let command = shell_command.or(prompt).unwrap_or_default();
             let result = crate::shell_job::ShellJob::new(&self.ledger, wid, ref_id)
                 .and_then(|job| job.spawn(self.ledger.root(), wid, command, cwd));
@@ -587,12 +938,36 @@ impl OrchMcpHandler {
             json!({
                 "state": "ok",
                 "work_id": work.work_id,
-                "participant": participant,
+                "participant": work.participants.iter().find(|p| p.participant_id == participant_id),
                 "session_title": session_title,
+                "session_title_state": if backend == "shell" {"not_applicable"} else {"pending"},
                 "warnings": warnings
             }),
             true,
         )
+    }
+
+    fn admit_prepared_execution(
+        &self,
+        work: &mut WorkRecord,
+        position: usize,
+    ) -> Result<(), Value> {
+        if !crate::relay::pause_if_budget_exhausted(&self.ledger, work, now_unix(), false)
+            .map_err(|e| fail("ledger_write_failed", e))?
+        {
+            return Ok(());
+        }
+        crate::relay::settle_participant(
+            &self.ledger,
+            work,
+            position,
+            "failed",
+            "Work wall budget exhausted before participant execution",
+            None,
+        )
+        .map_err(|e| fail("participant_settlement_pending", e))?;
+        Err(json!({"state":"error","error":"budget_exhausted",
+            "work_id":work.work_id,"participant":work.participants[position]}))
     }
 
     pub(super) fn op_wait_set(&self, obj: &Map<String, Value>) -> (Value, bool) {
@@ -607,7 +982,7 @@ impl OrchMcpHandler {
             Ok(l) => l,
             Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
         };
-        let mut work = match self.ledger.load_work(wid) {
+        let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
             Err(e) => return (fail("work_not_found", e.to_string()), false),
         };
@@ -745,6 +1120,15 @@ impl OrchMcpHandler {
                 false,
             );
         }
+        if then_verify_shell.is_some() && !work.required_steps_completed() {
+            return (
+                fail(
+                    "steps_pending",
+                    "The durable plan has unfinished or failed steps",
+                ),
+                false,
+            );
+        }
         if let Some(cp) = obj.get("checkpoint_md").and_then(Value::as_str) {
             if let Err(error) = self.ledger.write_checkpoint(wid, cp) {
                 return (
@@ -765,9 +1149,12 @@ impl OrchMcpHandler {
             created_at_unix: now,
             then_verify_shell,
             continuation_id: None,
+            settled_round: None,
         };
         work.wait_set = Some(ws.clone());
-        work.state = "waiting".to_owned();
+        if work.state != "waiting_user" {
+            work.state = "waiting".to_owned();
+        }
         work.updated_at_unix = now;
         if let Err(e) = self.ledger.save_work(&work) {
             return (fail("ledger_write_failed", e.to_string()), false);
@@ -795,7 +1182,7 @@ impl OrchMcpHandler {
             Ok(l) => l,
             Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
         };
-        let mut work = match self.ledger.load_work(wid) {
+        let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
             Err(e) => return (fail("work_not_found", e.to_string()), false),
         };

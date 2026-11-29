@@ -187,8 +187,20 @@ fn changed(repo: &Path, base: &str) -> Result<BTreeSet<String>, String> {
 // A verifier must approve the same Git snapshot that the controller completes.
 // The bytes of tracked and untracked changes stay local; only digests go to the ledger.
 pub fn verification_fingerprint(cwd: &Path) -> Result<Option<String>, String> {
-    let Ok(repo) = git_text(cwd, &["rev-parse", "--show-toplevel"]) else {
-        return Ok(None);
+    let repo = match git_text(cwd, &["rev-parse", "--show-toplevel"]) {
+        Ok(repo) => repo,
+        Err(error)
+            if cwd.is_dir()
+                && error.contains("not a git repository")
+                && cwd.ancestors().all(|path| {
+                    path.join(".git")
+                        .symlink_metadata()
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
     };
     let repo = Path::new(&repo);
     let head = git_text(repo, &["rev-parse", "HEAD"])?;

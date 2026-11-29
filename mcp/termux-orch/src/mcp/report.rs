@@ -72,7 +72,7 @@ impl OrchMcpHandler {
                     Ok(l) => l,
                     Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
                 };
-                let mut work = match self.ledger.load_work(wid) {
+                let mut work = match self.ledger.load_work_for_update(wid) {
                     Ok(w) => w,
                     Err(e) => return (fail("work_not_found", e.to_string()), false),
                 };
@@ -106,11 +106,7 @@ impl OrchMcpHandler {
                     );
                 }
                 if action == "complete" {
-                    if work.steps.iter().any(|step| {
-                        !work.participants.iter().any(|p| {
-                            p.step_id.as_deref() == Some(&step.step_id) && p.state == "completed"
-                        })
-                    }) {
+                    if !work.required_steps_completed() {
                         return (
                             fail(
                                 "steps_pending",
@@ -150,12 +146,12 @@ impl OrchMcpHandler {
                             return (fail("worker_workspace_scope_unconfirmed", error), false);
                         }
                     }
-                    if !work.verification_passed() {
+                    if !self.ledger.verification_passed(&work, false) {
                         if work.verification_policy == VerificationPolicy::IndependentReview
                             && !work
                                 .participants
                                 .iter()
-                                .any(|p| p.role == "verifier" && p.backend != "shell")
+                                .any(|p| p.is_final_verifier() && p.backend != "shell")
                             && work.steps.is_empty()
                         {
                             let requested = obj
@@ -219,6 +215,31 @@ impl OrchMcpHandler {
                     }
                     _ => {}
                 }
+                if work.is_terminal() {
+                    let owned = work
+                        .lead_round
+                        .as_ref()
+                        .and_then(|round| match &round.purpose {
+                            LeadRoundPurpose::Wake { delivery_id } => Some(delivery_id.clone()),
+                            _ => None,
+                        });
+                    work.pending_deliveries.retain(|d| {
+                        d.target != "lead"
+                            || d.notification_only_reason.is_some()
+                            || d.dispatch.is_some()
+                            || owned.as_deref() == Some(d.delivery_id.as_str())
+                    });
+                    if work.lead_rollover.as_ref().is_some_and(|r| !r.dispatched) {
+                        work.lead_rollover = None;
+                    }
+                    if work
+                        .lead_replay
+                        .as_ref()
+                        .is_some_and(|r| r.dispatched_until.is_none())
+                    {
+                        work.lead_replay = None;
+                    }
+                }
                 let ev_lines = if evidence.is_empty() {
                     String::new()
                 } else {
@@ -246,6 +267,7 @@ impl OrchMcpHandler {
                         title: del_title,
                         payload_text,
                         advance_seq_to: None,
+                        notification_only_reason: None,
                         dispatch: None,
                         receipts_tracked: true,
                         notified: false,

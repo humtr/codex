@@ -39,8 +39,8 @@ pub fn build_static_tools() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "expected_lead_generation": { "type": "integer", "minimum": 1, "maximum": 4294967295u32 },
-                    "action": { "type": "string", "enum": ["create", "promote", "rebind_front", "update_scope", "cancel"] },
-                    "call_id": { "type": "string", "minLength": 1, "maxLength": 160, "description": "Idempotency key required on create/promote/rebind_front/update_scope/cancel" },
+                    "action": { "type": "string", "enum": ["create", "promote", "rebind_front", "migrate_account", "update_scope", "cancel"] },
+                    "call_id": { "type": "string", "minLength": 1, "maxLength": 160, "description": "Idempotency key required on create/promote/rebind_front/migrate_account/update_scope/cancel" },
                     "work_id": { "type": "string", "minLength": 1, "maxLength": 96 },
                     "title": { "type": "string", "minLength": 1, "maxLength": 120 },
                     "goal": { "type": "string", "minLength": 1, "maxLength": 8192 },
@@ -64,12 +64,14 @@ pub fn build_static_tools() -> Vec<ToolDef> {
                     }, "additionalProperties":false, "description":"Override role prefixes with {n} or {slug}. Empty prefix disables it. A supplied object replaces the Work policy." },
                     "front_chat_id": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "front_marker": { "type": "string", "minLength": 1, "maxLength": 160, "description": "Unique text marker in the current mobile/web chat to resolve chat_id automatically" },
+                    "legacy_user_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Explicit existing user-ID-only Work pin for quiescent migrate_account recovery" },
+                    "native_account_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Explicit user-authorized verified native account ID for migrate_account; no login or account switching" },
                     "delivery_mode": { "type": "string", "enum": ["inject_and_notify", "notify_only"] },
                     "lead_kind": { "type": "string", "enum": ["chatgpt", "codex"] },
                     "lead_profile": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "lead_model": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "lead_model_provider": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Optional configured Codex model provider for a new Codex Lead" },
-                    "lead_reasoning_effort": { "type": "string", "minLength": 1, "maxLength": 32 },
+                    "lead_reasoning_effort": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "lead_cwd": { "type": "string", "minLength": 1, "maxLength": 512 },
                     "lead_ref_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Optional pre-created Lead chat_id or thread_id" },
                     "lead_rollover_turns": { "type": "integer", "minimum": 0, "maximum": 1000 },
@@ -96,6 +98,12 @@ pub fn build_static_tools() -> Vec<ToolDef> {
                     "work_id": { "type": "string", "minLength": 1, "maxLength": 96 },
                     "backend": { "type": "string", "enum": ["codex", "chatgpt", "shell"] },
                     "ref_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Existing thread_id or chat_id; omit and pass prompt to spawn via owner" },
+                    "reuse_verifier":{"type":"string","minLength":1,"maxLength":96,"description":"Latest settled managed verifier assignment ID in this Work; new prompt, challenge and turn on the same independent session, not ref_id attachment."},
+                    "review_scope": {"type":"object", "properties":{
+                        "workspace":{"type":"string","minLength":1,"maxLength":512},
+                        "participants":{"type":"array","items":{"type":"string","minLength":1,"maxLength":96},"maxItems":32}
+                    },"required":["workspace","participants"],"additionalProperties":false,
+                    "description":"Read-only model advisory review of an exact Git workspace and settled Worker IDs; empty participants reviews a Lead/source checkpoint. Omit for the final Work gate."},
                     "profile": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "slug": { "type": "string", "minLength": 1, "maxLength": 24 },
                     "task_summary": { "type": "string", "minLength": 1, "maxLength": 500 },
@@ -108,7 +116,7 @@ pub fn build_static_tools() -> Vec<ToolDef> {
                     "read_only": { "type":"boolean", "description":"Declare that this worker makes no workspace changes; does not change the execution owner's permissions" },
                     "model": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "model_provider": { "type":"string", "minLength":1, "maxLength":128, "description":"Configured Codex model provider for a new Codex participant" },
-                    "reasoning_effort": { "type": "string", "minLength": 1, "maxLength": 32 },
+                    "reasoning_effort": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "approval_policy": { "type": "string", "enum": ["untrusted", "on-failure", "on-request", "never"] },
                     "wake_target": { "type": "string", "enum": ["lead", "front"] },
                     "all_of": { "type": "array", "items": { "type": "string", "maxLength": 96 }, "maxItems": 32 },
@@ -201,7 +209,8 @@ pub fn build_extension_registry() -> ExtensionRegistry {
                     "lead_kind": { "type": "string", "enum": ["chatgpt", "codex"] },
                     "lead_profile": { "type": "string", "maxLength": 64 },
                     "lead_model": { "type": "string", "maxLength": 128 },
-                    "lead_reasoning_effort": { "type": "string", "maxLength": 32 }
+                    "lead_reasoning_effort": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "lead_model_provider": { "type": "string", "minLength": 1, "maxLength": 128 }
                 },
                 "required": ["call_id", "work_id"],
                 "additionalProperties": false
@@ -210,13 +219,14 @@ pub fn build_extension_registry() -> ExtensionRegistry {
         ),
         ExtensionSpec::new(
             "budget_extend",
-            "Extend max_wakeups, max_wall_secs, or max_concurrent_workers on an existing Work and optionally resume waiting_user state.",
+            "Extend Work budget, resume waiting_user, or explicitly recover the exact currently disposed failed verification challenge.",
             json!({
                 "type": "object",
                 "properties": {
                     "expected_lead_generation": { "type": "integer", "minimum": 1, "maximum": 4294967295u32 },
                     "lead_ref_id": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "work_id": { "type": "string", "minLength": 1, "maxLength": 96 },
+                    "failed_verification_challenge": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "add_wakeups": { "type": "integer", "minimum": 1, "maximum": 100 },
                     "add_wall_secs": { "type": "integer", "minimum": 60, "maximum": 86400 },
                     "max_concurrent_workers": { "type": "integer", "minimum": 1, "maximum": 16 }
@@ -250,7 +260,7 @@ pub fn build_extension_registry() -> ExtensionRegistry {
         ),
         ExtensionSpec::new(
             "rename_session",
-            "Re-apply a consistent role title to a bound ChatGPT chat or Codex thread.",
+            "Explicitly rename a ChatGPT chat or Codex thread; supersede a pending managed registered title.",
             json!({
                 "type": "object",
                 "properties": {
@@ -258,9 +268,10 @@ pub fn build_extension_registry() -> ExtensionRegistry {
                     "backend": { "type": "string", "enum": ["chatgpt", "codex"] },
                     "ref_id": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "profile": { "type": "string", "maxLength": 64 },
-                    "title": { "type": "string", "minLength": 1, "maxLength": 180 }
+                    "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+                    "reconcile_only": { "type": "boolean", "description": "Resolve the exact original pending title attempt without starting a new name change" }
                 },
-                "required": ["call_id", "backend", "ref_id", "title"],
+                "required": ["call_id", "backend", "ref_id"],
                 "additionalProperties": false
             }),
             true,
