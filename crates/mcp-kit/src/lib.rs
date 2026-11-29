@@ -236,11 +236,37 @@ impl ReceiptStore {
 
     /// Inspect an existing receipt without creating a new intent.
     pub fn inspect(&self, call_id: &str, expected_fingerprints: &[&str]) -> Value {
-        let path = self.receipt_path(call_id);
-        match self.read_record(&path) {
+        self.inspect_path(&self.receipt_path(call_id), expected_fingerprints)
+    }
+
+    fn digest_path(&self, digest: &str) -> Result<PathBuf, &'static str> {
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("receipt_digest_invalid");
+        }
+        Ok(self.root.join(format!("{digest}.json")))
+    }
+
+    /// Address an existing receipt by its exact immutable filename digest.
+    /// This never creates an intent or makes an effect admissible.
+    pub fn inspect_digest(&self, digest: &str, expected_fingerprints: &[&str]) -> Value {
+        match self.digest_path(digest) {
+            Ok(path) => self.inspect_path(&path, expected_fingerprints),
+            Err(error) => json!({"state":"rejected","error":error}),
+        }
+    }
+
+    fn inspect_path(&self, path: &Path, expected_fingerprints: &[&str]) -> Value {
+        match self.read_record(path) {
             Ok(Some(record)) => {
                 if record["schema"] != self.schema
-                    || !matches!(record["state"].as_str(), Some("started" | "settled"))
+                    || !matches!(
+                        record["state"].as_str(),
+                        Some("started" | "settled" | "expired")
+                    )
                     || !record["fingerprint"]
                         .as_str()
                         .is_some_and(|v| !v.is_empty())
@@ -262,10 +288,21 @@ impl ReceiptStore {
                         });
                     }
                 }
+                if matches!(record["state"].as_str(), Some("settled" | "expired")) {
+                    if let Err(error) = sync_parent(path) {
+                        return json!({"state":"delivery_unknown","executed":"unknown","error":error});
+                    }
+                }
                 if record["state"] == "settled" {
                     let mut result = record["outcome"].clone();
                     result["replayed_from_receipt"] = json!(true);
                     result
+                } else if record["state"] == "expired" {
+                    json!({
+                        "state": "rejected",
+                        "executed": "unknown",
+                        "error": "receipt_expired"
+                    })
                 } else {
                     json!({
                         "state": "delivery_unknown",
@@ -326,16 +363,23 @@ impl ReceiptStore {
         }
     }
 
-    pub fn write_intent(&self, path: &Path, fingerprint: &str) -> Result<bool, &'static str> {
-        let parent = path.parent().ok_or("receipt_path_invalid")?;
+    fn lock_directory(&self) -> Result<fs::File, &'static str> {
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(parent)
+            .open(&self.root)
             .map_err(|_| "receipt_directory_unavailable")?;
         if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&dir), libc::LOCK_EX) } != 0 {
             return Err("receipt_lock_failed");
         }
+        Ok(dir)
+    }
+
+    pub fn write_intent(&self, path: &Path, fingerprint: &str) -> Result<bool, &'static str> {
+        if path.parent() != Some(self.root.as_path()) {
+            return Err("receipt_path_invalid");
+        }
+        let _dir = self.lock_directory()?;
         if fs::symlink_metadata(path).is_ok() {
             return Ok(false);
         }
@@ -379,15 +423,64 @@ impl ReceiptStore {
         fingerprint: &str,
         outcome: &Value,
     ) -> Result<(), &'static str> {
+        self.replace_record(
+            path,
+            &json!({
+                "schema": self.schema,
+                "fingerprint": fingerprint,
+                "state": "settled",
+                "outcome": outcome
+            }),
+        )
+    }
+
+    /// Promote only the exact durable pending token to terminal. Competing
+    /// observers may return the same committed terminal receipt, but can
+    /// never overwrite it or resurrect an expired identity. No lock spans
+    /// the remote observation; the comparison and fsync are local.
+    pub fn settle_pending(
+        &self,
+        digest: &str,
+        fingerprint: &str,
+        expected: &Value,
+        outcome: &Value,
+    ) -> Result<Value, &'static str> {
+        let path = self.digest_path(digest)?;
+        let mut expected = expected.clone();
+        if let Some(obj) = expected.as_object_mut() {
+            obj.remove("replayed_from_receipt");
+        }
+        if expected["state"] != "pending"
+            || !matches!(outcome["state"].as_str(), Some("ok" | "error"))
+        {
+            return Err("receipt_terminal_invalid");
+        }
+        let _dir = self.lock_directory()?;
+        let record = self.read_record(&path)?.ok_or("receipt_unavailable")?;
+        if record["schema"] != self.schema || record["fingerprint"] != fingerprint {
+            return Err("receipt_pending_conflict");
+        }
+        if record["state"] == "expired" {
+            return Err("receipt_expired");
+        }
+        if record["state"] != "settled" {
+            return Err("receipt_pending_conflict");
+        }
+        if record["outcome"] == *outcome {
+            sync_parent(&path)?;
+            return Ok(outcome.clone());
+        }
+        if record["outcome"] != expected {
+            return Err("receipt_terminal_conflict");
+        }
+        self.commit(&path, fingerprint, outcome)?;
+        Ok(outcome.clone())
+    }
+
+    fn replace_record(&self, path: &Path, record: &Value) -> Result<(), &'static str> {
         let nonce = RECEIPT_SERIAL.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
-        let complete = json!({
-            "schema": self.schema,
-            "fingerprint": fingerprint,
-            "state": "settled",
-            "outcome": outcome
-        });
-        let encoded = complete.to_string();
+        let encoded = record.to_string();
         if encoded.len() as u64 > MAX_RECEIPT_BYTES {
             return Err("receipt_too_large");
         }
@@ -417,9 +510,23 @@ impl ReceiptStore {
     /// Best-effort bounded retention: remove oldest *settled* receipts when count exceeds `max_settled`.
     /// Never removes `started` (unsettled) or unreadable/corrupt receipts so uncertainty is preserved.
     pub fn prune_settled(&self, max_settled: usize) {
+        self.retain_settled(max_settled, false);
+    }
+
+    /// Retain expired identities for callers whose old mutations must never replay.
+    pub fn compact_settled(&self, max_settled: usize) {
+        self.retain_settled(max_settled, true);
+    }
+
+    fn retain_settled(&self, max_settled: usize, compact: bool) {
         if max_settled == 0 {
             return;
         }
+        // Serialize retirement with pending-to-terminal promotion, so a
+        // stale observer cannot resurrect a compacted original identity.
+        let Ok(_dir) = self.lock_directory() else {
+            return;
+        };
         let Ok(entries) = fs::read_dir(&self.root) else {
             return;
         };
@@ -430,7 +537,15 @@ impl ReceiptStore {
                 continue;
             }
             if let Ok(Some(record)) = self.read_record(&path) {
-                if record["schema"] == self.schema && record["state"] == "settled" {
+                if record["schema"] == self.schema
+                    && record["state"] == "settled"
+                    && record["outcome"]["state"] != "pending"
+                    && (!compact
+                        || (record["outcome"].is_object()
+                            && record["fingerprint"]
+                                .as_str()
+                                .is_some_and(|fp| !fp.is_empty())))
+                {
                     let mtime = entry
                         .metadata()
                         .and_then(|m| m.modified())
@@ -445,7 +560,31 @@ impl ReceiptStore {
         settled.sort_by_key(|(mtime, _)| *mtime);
         let to_remove = settled.len() - max_settled;
         for (_, path) in settled.into_iter().take(to_remove) {
-            let _ = fs::remove_file(path);
+            if compact {
+                // Settled records are immutable; concurrent compaction only
+                // replaces the same fingerprint, and never unlinks the ID.
+                if let Ok(Some(record)) = self.read_record(&path) {
+                    if record["schema"] == self.schema
+                        && record["state"] == "settled"
+                        && record["outcome"]["state"] != "pending"
+                        && record["outcome"].is_object()
+                        && record["fingerprint"]
+                            .as_str()
+                            .is_some_and(|fp| !fp.is_empty())
+                    {
+                        let _ = self.replace_record(
+                            &path,
+                            &json!({
+                                "schema": self.schema,
+                                "fingerprint": record["fingerprint"],
+                                "state": "expired"
+                            }),
+                        );
+                    }
+                }
+            } else {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 
@@ -868,6 +1007,180 @@ mod tests {
             &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})
         )
         .is_none());
+    }
+
+    #[test]
+    fn compaction_preserves_pending_effect_tokens_and_expired_identity() {
+        let dir = tmp_dir("mcp-kit-pending");
+        let store = ReceiptStore::open(dir.clone(), "test-receipt", "payload_conflict").unwrap();
+        for (id, state) in [
+            ("original-pending", "pending"),
+            ("old", "ok"),
+            ("new", "ok"),
+        ] {
+            let ReceiptClaim::Acquired(path) = store.claim(id, id, &[id]) else {
+                panic!("initial claim failed")
+            };
+            store
+                .commit(&path, id, &json!({"state":state,"token":id}))
+                .unwrap();
+        }
+        store.compact_settled(1);
+        let ReceiptClaim::Existing(pending) = store.claim(
+            "original-pending",
+            "original-pending",
+            &["original-pending"],
+        ) else {
+            panic!("lost pending identity")
+        };
+        assert_eq!(pending["state"], "pending");
+        assert_eq!(pending["token"], "original-pending");
+        assert_eq!(
+            ["old", "new"]
+                .iter()
+                .filter(|id| store.inspect(id, &[id])["error"] == "receipt_expired")
+                .count(),
+            1
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_receipt_promotion_is_exact_durable_and_never_resurrects_expiry() {
+        let dir = tmp_dir("mcp-kit-promote");
+        let store = ReceiptStore::open(dir.clone(), "test-receipt", "payload_conflict").unwrap();
+        let id = "original";
+        let digest = sha256_hex(id.as_bytes());
+        let pending = json!({"state":"pending","token":"one"});
+        let terminal = json!({"state":"ok","token":"one","verified":true});
+        let ReceiptClaim::Acquired(path) = store.claim(id, "fp", &["fp"]) else {
+            panic!("claim")
+        };
+        store.commit(&path, "fp", &pending).unwrap();
+        let wrong = json!({"state":"pending","token":"two"});
+        assert_eq!(
+            store
+                .settle_pending(&digest, "fp", &wrong, &terminal)
+                .unwrap_err(),
+            "receipt_terminal_conflict"
+        );
+        assert_eq!(
+            store
+                .settle_pending(&digest, "other", &pending, &terminal)
+                .unwrap_err(),
+            "receipt_pending_conflict"
+        );
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    assert_eq!(
+                        store
+                            .settle_pending(&digest, "fp", &pending, &terminal)
+                            .unwrap(),
+                        terminal
+                    );
+                });
+            }
+        });
+        let reopened = ReceiptStore::open(dir.clone(), "test-receipt", "payload_conflict").unwrap();
+        assert_eq!(reopened.inspect_digest(&digest, &["fp"])["verified"], true);
+        let contradiction = json!({"state":"error","token":"one","error":"contradiction"});
+        assert_eq!(
+            reopened
+                .settle_pending(&digest, "fp", &pending, &contradiction)
+                .unwrap_err(),
+            "receipt_terminal_conflict"
+        );
+        fs::File::open(&path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+            )
+            .unwrap();
+        let ReceiptClaim::Acquired(new) = store.claim("new", "new", &["new"]) else {
+            panic!("claim new")
+        };
+        store.commit(&new, "new", &json!({"state":"ok"})).unwrap();
+        store.compact_settled(1);
+        assert_eq!(
+            reopened
+                .settle_pending(&digest, "fp", &pending, &terminal)
+                .unwrap_err(),
+            "receipt_expired"
+        );
+        assert_eq!(reopened.inspect(id, &["fp"])["error"], "receipt_expired");
+        assert!(
+            matches!(reopened.claim(id,"fp",&["fp"]),ReceiptClaim::Existing(v)if v["error"]=="receipt_expired")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compacted_receipts_preserve_expired_identity_during_concurrent_retry() {
+        let dir = tmp_dir("mcp-kit-compact");
+        let store = ReceiptStore::open(dir.clone(), "test-receipt", "payload_conflict").unwrap();
+        for id in ["old", "new"] {
+            let ReceiptClaim::Acquired(path) = store.claim(id, id, &[id]) else {
+                panic!("initial claim failed")
+            };
+            store
+                .commit(&path, id, &json!({"state":"ok","result":"full result"}))
+                .unwrap();
+        }
+        let old = store.receipt_path("old");
+        fs::File::open(&old)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+            )
+            .unwrap();
+        let ReceiptClaim::Acquired(_) = store.claim("started", "started", &["started"]) else {
+            panic!("initial claim failed")
+        };
+        // Simulate interruption before the atomic replacement: a stranded
+        // temp file is not an identity or a reason to remove the original.
+        let tmp = old.with_extension("tmp-interrupted");
+        fs::write(&tmp, b"{incomplete").unwrap();
+        assert_eq!(store.inspect("old", &["old"])["state"], "ok");
+        let invalid = store.receipt_path("invalid");
+        let invalid_bytes =
+            br#"{"schema":"test-receipt","state":"settled","fingerprint":"invalid"}"#;
+        fs::write(&invalid, invalid_bytes).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..32 {
+                    let ReceiptClaim::Existing(result) = store.claim("old", "old", &["old"]) else {
+                        panic!("compaction opened an execution gap")
+                    };
+                    assert!(result["state"] == "ok" || result["error"] == "receipt_expired");
+                }
+            });
+            barrier.wait();
+            store.compact_settled(1);
+        });
+        let reopened = ReceiptStore::open(dir.clone(), "test-receipt", "payload_conflict").unwrap();
+        assert_eq!(
+            reopened.inspect("old", &["old"])["error"],
+            "receipt_expired"
+        );
+        assert_eq!(
+            reopened.inspect("old", &["different"])["error"],
+            "payload_conflict"
+        );
+        assert!(old.exists());
+        assert_eq!(fs::read(&invalid).unwrap(), invalid_bytes);
+        assert_eq!(reopened.inspect("new", &["new"])["state"], "ok");
+        assert_eq!(
+            reopened.inspect("started", &["started"])["state"],
+            "delivery_unknown"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
