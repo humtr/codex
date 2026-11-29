@@ -42,6 +42,12 @@ pub fn build_router(
     control_token: String,
     viewer_slot: ViewerSlot,
 ) -> Router {
+    let threads = Arc::new(ResponseThreadMap::default());
+    for (route, cfg) in &history_cfg.producer_routes {
+        threads
+            .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(route, cfg))
+            .unwrap();
+    }
     build_router_with_threads(
         driver,
         model_cfg,
@@ -49,7 +55,7 @@ pub fn build_router(
         McpConfig::default(),
         control_token,
         viewer_slot,
-        Arc::new(ResponseThreadMap::default()),
+        threads,
         None,
         crate::stream::SSE_IDLE,
     )
@@ -67,6 +73,10 @@ pub fn build_router_with_threads(
     catalog_path: Option<PathBuf>,
     sse_idle: Duration,
 ) -> Router {
+    #[cfg(test)]
+    if !history_cfg.producer_routes.is_empty() {
+        driver.attach_test_store(Arc::clone(&threads));
+    }
     let model_cfg = Arc::new(model_cfg);
     let parallel_tool_calls = false;
     let app_state = AppState {
@@ -142,6 +152,7 @@ async fn v1_responses(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Result<Response> {
+    let retry = crate::producer::retry_requested(&headers)?;
     let body = crate::producer::strict_json(&bytes)?;
     let metadata = crate::producer::metadata(&headers, &body)?;
     let (original, route) = crate::producer::OriginalRequest::from_ingress(
@@ -161,6 +172,7 @@ async fn v1_responses(
         Value::Object(metadata),
         st.sse_idle,
         body,
+        retry,
     )
     .await
 }

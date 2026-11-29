@@ -18,12 +18,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub const MAX_RESPONSE_THREADS: usize = 256;
-pub const THREAD_SCHEMA_VERSION: u32 = 5;
+pub const THREAD_SCHEMA_VERSION: u32 = 6;
 const MAX_ORIGINAL_OPERATIONS: usize = 4096;
 const MAX_CURRENT_BINDINGS: usize = 4096;
 const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ORIGINAL_OUTPUT: usize = 32 * 1024;
 const MAX_FULL_ORIGINAL_OUTPUTS: usize = 128;
+const MAX_ORIGINAL_ATTEMPTS: usize = 8;
 const CONNECTOR_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,93 +118,6 @@ impl NativeWireSelection {
     }
 }
 
-/// An explicit local control consumer obligation, frozen on the admitted
-/// original. The shared control bearer alone is not an ACK grant. The
-/// consumer retains a private random key; only its digest reaches this owner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeConsumer {
-    pub consumer_id: String,
-    pub ack_key_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub commit_id: Option<String>,
-}
-fn hex_digest(bytes: &[u8]) -> String {
-    sha256_bytes(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-impl NativeConsumer {
-    pub fn valid(&self) -> bool {
-        crate::producer::token(&self.consumer_id)
-            && self.ack_key_sha256.len() == 64
-            && self
-                .ack_key_sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            && self.commit_id.as_deref().is_none_or(crate::producer::token)
-    }
-    pub fn valid_admission(&self) -> bool {
-        self.valid() && self.commit_id.is_none()
-    }
-    fn receipt_digest(&self, original: &Value) -> String {
-        hex_digest(
-            &serde_json::to_vec(&json!({"version":1,"original":original,
-            "consumer_id":self.consumer_id,"ack_key_sha256":self.ack_key_sha256}))
-            .expect("typed consumer receipt"),
-        )
-    }
-    fn evidence(&self, original: &Value) -> Value {
-        json!({"consumer_id":self.consumer_id,"receipt_digest":self.receipt_digest(original),
-            "acknowledged":self.commit_id.is_some(),"commit_id":self.commit_id})
-    }
-    fn acknowledge(&mut self, original: &Value, ack: &NativeAck) -> Result<bool> {
-        if self.consumer_id != ack.consumer_id
-            || self.receipt_digest(original) != ack.receipt_digest
-            || !crate::config::constant_time_eq(
-                self.ack_key_sha256.as_bytes(),
-                hex_digest(ack.ack_key.as_bytes()).as_bytes(),
-            )
-        {
-            return Err(ProviderError::unauthorized(
-                "native_consumer_ack_mismatch",
-                "exact original consumer grant and receipt digest required",
-            ));
-        }
-        match &self.commit_id {
-            Some(id) if id == &ack.commit_id => Ok(false),
-            Some(_) => Err(ProviderError::bad_request(
-                "native_consumer_ack_conflict",
-                "original consumer commit identity changed",
-            )),
-            None => {
-                self.commit_id = Some(ack.commit_id.clone());
-                Ok(true)
-            }
-        }
-    }
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeAck {
-    pub consumer_id: String,
-    pub receipt_digest: String,
-    pub ack_key: String,
-    pub commit_id: String,
-}
-impl NativeAck {
-    pub fn valid(&self) -> bool {
-        crate::producer::token(&self.consumer_id)
-            && crate::producer::token(&self.commit_id)
-            && self.receipt_digest.len() == 64
-            && self.receipt_digest.bytes().all(|b| b.is_ascii_hexdigit())
-            && self.ack_key.len() >= 32
-            && self.ack_key.len() <= 256
-            && !self.ack_key.chars().any(char::is_control)
-    }
-}
-
 // Canonical conversation-scoped wire evidence, independent of Codex's
 // input-prefix mapping. A receipt is not an observation of the picker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,8 +132,6 @@ pub struct NativeTurnReceipt {
     pub selection: NativeWireSelection,
     #[serde(default)]
     pub conflicted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub consumer: Option<NativeConsumer>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +142,8 @@ pub enum NativeOutcome {
     Failed,
     Stopped,
 }
+type NativeHeadKey<'a> = (&'a str, Option<&'a str>, &'a str, Option<&'a str>, &'a str);
+
 impl NativeTurnReceipt {
     pub fn from_value(receipt: &Value) -> Option<Self> {
         if receipt["generating"] != false || receipt["conflicted"] == true {
@@ -259,7 +173,6 @@ impl NativeTurnReceipt {
             message_id: nullable_native_token(receipt.get("message_id"))?,
             selection: NativeWireSelection::from_value(&receipt["selection"])?,
             conflicted: false,
-            consumer: None,
         })
     }
     pub fn value(&self) -> Value {
@@ -281,13 +194,6 @@ impl NativeTurnReceipt {
         }
         value
     }
-    fn same_effect(&self, other: &Self) -> bool {
-        self.value() == other.value()
-    }
-    fn valid_stored(&self) -> bool {
-        self.consumer.as_ref().is_none_or(NativeConsumer::valid)
-            && NativeTurnReceipt::from_value(&self.value()).is_some_and(|r| r.same_effect(self))
-    }
     /// Historical execution evidence, not current chat readiness. Public
     /// output is retrieved separately; do not store another transcript.
     pub fn observation(&self) -> Value {
@@ -299,28 +205,57 @@ impl NativeTurnReceipt {
         value["native_disposition_durable"] = json!(true);
         value["selection_durable"] = json!(self.outcome == NativeOutcome::Settled);
         value["historical_disposition"] = json!(true);
-        if let Some(consumer) = &self.consumer {
-            value["consumer_receipt"] = consumer.evidence(&self.value());
-        }
         if self.outcome == NativeOutcome::Settled {
             value["output_unavailable"] = json!(true);
         }
         value
     }
 
+    fn head_key(&self) -> NativeHeadKey<'_> {
+        (
+            &self.selection.account_id,
+            self.selection.user_id.as_deref(),
+            &self.chat_id,
+            self.selection.project_id.as_deref(),
+            &self.remote_head,
+        )
+    }
     fn same_head(&self, other: &Self) -> bool {
-        self.selection.account_id == other.selection.account_id
-            && self.selection.user_id == other.selection.user_id
-            && self.chat_id == other.chat_id
-            && self.selection.project_id == other.selection.project_id
-            && self.remote_head == other.remote_head
+        self.head_key() == other.head_key()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeInputIdentity {
-    id: String,
-    role: String,
+    pub id: String,
+    pub role: String,
+}
+impl NativeInputIdentity {
+    pub fn candidate_inputs(messages: &[Value]) -> Result<Vec<Self>> {
+        let inputs: Vec<_> = messages
+            .iter()
+            .map(|m| {
+                Some(Self {
+                    id: native_token(&m["id"])?,
+                    role: m["role"].as_str()?.to_owned(),
+                })
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(original_pending)?;
+        if !Self::valid_batch(&inputs) {
+            return Err(original_pending());
+        }
+        Ok(inputs)
+    }
+    fn valid_batch(inputs: &[Self]) -> bool {
+        !inputs.is_empty()
+            && inputs.len() <= 64
+            && inputs.iter().enumerate().all(|(i, m)| {
+                crate::producer::token(&m.id)
+                    && matches!(m.role.as_str(), "user" | "developer")
+                    && !inputs[..i].iter().any(|old| old.id == m.id)
+            })
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativePrepared {
@@ -346,9 +281,6 @@ impl NativePrepared {
                 .filter(|r| matches!(*r, "user" | "developer"))?
                 .to_owned();
             identities.push(NativeInputIdentity { id, role });
-        }
-        if !identities.iter().any(|i| i.role == "user") {
-            return None;
         }
         let parent_id = native_token(&value["parent_id"])?;
         if seen.contains(&parent_id) {
@@ -410,8 +342,6 @@ pub struct NativeAdmission {
     pub prepared: Option<NativePrepared>,
     #[serde(default)]
     pub stop_confirmed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub consumer: Option<NativeConsumer>,
 }
 impl NativeAdmission {
     fn valid(&self) -> bool {
@@ -435,14 +365,6 @@ impl NativeAdmission {
             })
             && self.response_key.is_some() == self.response_input.is_some()
             && !(self.temporary && self.response_key.is_some())
-            && self.consumer.as_ref().is_none_or(|c| {
-                c.valid_admission()
-                    && !self.temporary
-                    && self.response_key.is_none()
-                    && self.strict_project
-                    && self.expected_account_id.is_some()
-                    && self.expected_user_id.is_some()
-            })
             && self.prepared.as_ref().is_none_or(|p| {
                 NativePrepared::from_value(&p.value()).as_ref() == Some(p)
                     && self.accepts_selection(&p.selection)
@@ -461,6 +383,17 @@ impl NativeAdmission {
                 .is_none_or(|u| selection.user_id.as_ref() == Some(u))
     }
 
+    pub fn matches_receipt(&self, r: &NativeTurnReceipt) -> bool {
+        self.lane_id == r.lane_id
+            && !self.temporary
+            && self.chat_id.as_ref().is_none_or(|c| c == &r.chat_id)
+            && self
+                .prepared
+                .as_ref()
+                .is_some_and(|p| p.selection == r.selection)
+            && self.accepts_selection(&r.selection)
+    }
+
     fn overlaps(&self, other: &Self) -> bool {
         self.lane_id == other.lane_id
             || self
@@ -471,6 +404,49 @@ impl NativeAdmission {
                 .into_iter()
                 .flatten()
                 .any(|c| other.chat_id.as_ref() == Some(c) || other.source_chat.as_ref() == Some(c))
+    }
+}
+/// Retained positive completion of an isolated temporary native effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeTemporaryCompletion {
+    pub lane_id: String,
+    pub nonce: String,
+    pub chat_id: Option<String>,
+    pub prepared: NativePrepared,
+}
+impl NativeTemporaryCompletion {
+    pub fn from_value(v: &Value) -> Option<Self> {
+        if v["temporary"] != true
+            || v["dispatched"] != true
+            || v["completed"] != true
+            || v["generating"] != false
+            || v["stopped"] != false
+            || v["failed"] != false
+        {
+            return None;
+        }
+        let nonce = native_token(&v["nonce"])?;
+        if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(Self {
+            lane_id: native_token(&v["lane_id"])?,
+            nonce,
+            chat_id: nullable_native_token(v.get("chat_id"))?,
+            prepared: NativePrepared::from_value(&v["prepared"])?,
+        })
+    }
+    pub fn matches_admission(&self, a: &NativeAdmission) -> bool {
+        self.lane_id == a.lane_id
+            && self.nonce == a.nonce
+            && a.temporary
+            && !a.stop_confirmed
+            && a.chat_id
+                .as_ref()
+                .is_none_or(|c| self.chat_id.as_ref() == Some(c))
+            && a.prepared.as_ref() == Some(&self.prepared)
+            && a.accepts_selection(&self.prepared.selection)
     }
 }
 /// Positive proof that this exact admitted attempt never reached the
@@ -489,8 +465,6 @@ pub struct NativeRejection {
     stopped: bool,
     error: String,
     retry_after: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    consumer: Option<NativeConsumer>,
 }
 
 impl NativeRejection {
@@ -507,6 +481,14 @@ impl NativeRejection {
                 .get("chat_id")
                 .is_some_and(|id| !id.is_null() && id != &json!(admission.chat_id))
             || value.get("selection").is_some_and(|s| !s.is_null())
+            || [
+                ("expected_account_id", json!(admission.expected_account_id)),
+                ("expected_user_id", json!(admission.expected_user_id)),
+                ("project_id", json!(admission.expected_project_id)),
+                ("strict_project", json!(admission.strict_project)),
+            ]
+            .iter()
+            .any(|(k, expected)| value.get(k).is_some_and(|v| v != expected))
         {
             return None;
         }
@@ -531,7 +513,6 @@ impl NativeRejection {
             stopped,
             error,
             retry_after,
-            consumer: admission.consumer.clone(),
         };
         rejection.valid().then_some(rejection)
     }
@@ -547,7 +528,6 @@ impl NativeRejection {
             && (self.expected_user_id.is_none()
                 || (self.strict_project && self.expected_account_id.is_some()))
             && self.project_id.as_deref().is_none_or(token)
-            && self.consumer.as_ref().is_none_or(NativeConsumer::valid)
             && token(&self.error)
             && (!self.stopped || self.error == "native_stopped_before_dispatch")
             && self
@@ -564,10 +544,17 @@ impl NativeRejection {
             && self.expected_user_id == a.expected_user_id
             && self.project_id == a.expected_project_id
             && self.strict_project == a.strict_project
-            && self.consumer == a.consumer
     }
 
-    fn original_value(&self) -> Value {
+    fn contradicts_accepted(&self, a: &NativeAdmission, original: &OriginalOperation) -> bool {
+        let mut initial = a.clone();
+        if let Some(intent) = &original.intent {
+            initial.chat_id = intent.prior.as_ref().map(|p| p.chat_id.clone());
+        }
+        self.matches_admission(&initial) || self.matches_admission(a)
+    }
+
+    pub fn value(&self) -> Value {
         let mut result = json!({"state":if self.stopped{"stopped"}else{"error"},"error":self.error,
             "lane_id":self.lane_id,"chat_id":self.chat_id,"expected_account_id":self.expected_account_id,
             "project_id":self.project_id,"strict_project":self.strict_project,
@@ -581,13 +568,6 @@ impl NativeRejection {
         result
     }
 
-    pub fn value(&self) -> Value {
-        let mut result = self.original_value();
-        if let Some(c) = &self.consumer {
-            result["consumer_receipt"] = c.evidence(&self.original_value());
-        }
-        result
-    }
     pub fn matches_destination(&self, chat: Option<&str>) -> bool {
         chat.is_none_or(|id| self.chat_id.as_deref() == Some(id))
     }
@@ -595,9 +575,14 @@ impl NativeRejection {
 
 #[derive(Default)]
 pub struct NativeLaneEvidence {
+    pub conflicted: bool,
+    pub continuation_unavailable: bool,
+    pub continuation_blocks_projection: bool,
+    pub archived_attempt: Option<NativeAdmission>,
     pub rejection: Option<NativeRejection>,
     pub receipt: Option<NativeTurnReceipt>,
     pub admission: Option<NativeAdmission>,
+    pub temporary_completed: Option<NativeAdmission>,
 }
 
 /// Durable transport admission and terminal receipt for one metadata effect.
@@ -727,12 +712,126 @@ struct OriginalOperation {
     base: Option<[u8; 32]>,
     adopted_from: Option<String>,
     owner: crate::project::OwnerIdentity,
+    // Legacy v5 originals have no frozen intent. They remain historical
+    // claims, not authority to resume a missing phase.
+    #[serde(default)]
+    intent: Option<OriginalIntent>,
+    #[serde(default)]
+    temporary_completed: Option<String>,
+    // Completed or positively rejected native attempts retain their exact
+    // original nonce, scope, preparation and assigned identity. No payload.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attempts: Vec<NativeAdmission>,
     /// None until the exact destination is resolved; Some(None) is an
     /// explicitly admitted unscoped/temporary destination.
     project: Option<OriginalProject>,
     result: Option<OriginalResult>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginalIntent {
+    pub project_scope: crate::producer::ProjectScope,
+    pub prior: Option<OriginalHead>,
+    pub input: Option<NativeResponseInput>,
+    pub parent: String,
+    pub candidate_digest: [u8; 32],
+    pub candidate_inputs: Vec<NativeInputIdentity>,
+    pub evidence_digest: Option<[u8; 32]>,
+    pub physical_rollout: Option<crate::producer::PhysicalRollout>,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub temporary: bool,
+}
+impl OriginalIntent {
+    fn valid(&self) -> bool {
+        self.project_scope.valid()
+            && crate::producer::token(&self.parent)
+            && NativeInputIdentity::valid_batch(&self.candidate_inputs)
+            && !self.candidate_inputs.iter().any(|i| i.id == self.parent)
+            && self
+                .prior
+                .as_ref()
+                .is_none_or(|p| p.valid() && p.head == self.parent)
+            && self.input.as_ref().is_none_or(|i| i.len <= 1_048_576)
+            && self
+                .physical_rollout
+                .as_ref()
+                .is_none_or(|p| p.path.is_absolute() && self.evidence_digest.is_some())
+            && self.cwd.as_ref().is_none_or(|c| {
+                c.starts_with('/') && c.len() <= 4096 && !c.chars().any(char::is_control)
+            })
+            && [&self.model, &self.effort].iter().all(|v| {
+                v.as_ref()
+                    .is_none_or(|v| !v.trim().is_empty() && v.len() <= 128)
+            })
+            && (!self.temporary
+                || (self.prior.is_none()
+                    && self.input.is_none()
+                    && self.project_scope == crate::producer::ProjectScope::Unscoped))
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginalHead {
+    chat_id: String,
+    lane_id: String,
+    head: String,
+    response_id: String,
+    prefix: NativeResponseInput,
+}
+impl OriginalHead {
+    pub fn from_entry(entry: &ThreadEntry) -> Result<Self> {
+        let native = entry.native.as_ref().ok_or_else(original_pending)?;
+        let head = Self {
+            chat_id: entry.chat_id.clone(),
+            lane_id: native.original_lane().to_owned(),
+            head: native.remote_head.clone().ok_or_else(original_pending)?,
+            response_id: native.response_id.clone(),
+            prefix: NativeResponseInput {
+                len: entry.input_len,
+                digest: entry.prefix_sha256,
+            },
+        };
+        if !head.valid() {
+            return Err(original_pending());
+        }
+        Ok(head)
+    }
+    fn valid(&self) -> bool {
+        [&self.chat_id, &self.lane_id, &self.head, &self.response_id]
+            .into_iter()
+            .all(|v| crate::producer::token(v))
+    }
+    fn matches(&self, entry: &ThreadEntry) -> bool {
+        Self::from_entry(entry).as_ref().is_ok_and(|e| e == self)
+    }
+}
+pub struct OriginalResume {
+    pub response_id: String,
+    pub lane_id: String,
+    pub parent: String,
+    pub inputs: Vec<NativeInputIdentity>,
+}
+fn original_conflict() -> ProviderError {
+    ProviderError::unavailable(
+        "original_operation_conflict",
+        "original native evidence is contradictory",
+    )
+}
+fn continuation_unavailable() -> ProviderError {
+    ProviderError::unavailable(
+        "original_continuation_unavailable",
+        "known contradictory predecessor fences further native effects",
+    )
+}
+fn original_pending() -> ProviderError {
+    ProviderError::unavailable(
+        "native_reconciliation_required",
+        "original operation has no published disposition",
+    )
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OriginalProject {
@@ -752,20 +851,218 @@ struct OriginalResult {
 enum OriginalDisposition {
     Settled,
     ProjectionUnavailable,
+    NativeRejected,
+    NativeFailed,
+    NativeStopped,
+    TemporaryUnavailable,
+}
+impl OriginalResult {
+    fn unavailable(disposition: OriginalDisposition) -> Self {
+        Self {
+            public_digest: None,
+            compaction_summary_digest: None,
+            public_response: None,
+            disposition,
+        }
+    }
+    fn response(&self) -> Result<Option<Value>> {
+        match self.disposition {
+            OriginalDisposition::NativeRejected => Err(ProviderError::unavailable(
+                "original_native_rejected",
+                "the original native attempt was positively rejected",
+            )),
+            OriginalDisposition::NativeFailed => Err(ProviderError::unavailable(
+                "original_native_failed",
+                "the original native effect failed",
+            )),
+            OriginalDisposition::NativeStopped => Err(ProviderError::unavailable(
+                "original_native_stopped",
+                "the original native effect stopped",
+            )),
+            _ => self.public_response.clone().map(Some).ok_or_else(|| {
+                ProviderError::unavailable(
+                    "original_output_unavailable",
+                    "original operation is retained but its public response is unavailable",
+                )
+            }),
+        }
+    }
+}
+impl OriginalOperation {
+    fn owns_lane(&self, lane: &str) -> bool {
+        self.lane_id == lane || self.attempts.iter().any(|a| a.lane_id == lane)
+    }
+    fn prior_prepared_selection(&self) -> Option<&NativeWireSelection> {
+        self.attempts
+            .iter()
+            .filter(|a| a.lane_id != self.lane_id)
+            .find_map(|a| a.prepared.as_ref().map(|p| &p.selection))
+    }
+    fn accepts_receipt(&self, r: &NativeTurnReceipt) -> bool {
+        r.lane_id == self.lane_id
+            && r.selection.account_id == self.owner.account_id
+            && r.selection.user_id.as_deref() == Some(self.owner.user_id.as_str())
+            && self
+                .project
+                .as_ref()
+                .is_some_and(|p| p.project_id == r.selection.project_id)
+            && self.intent.as_ref().is_none_or(|i| {
+                !i.temporary && i.prior.as_ref().is_none_or(|p| p.chat_id == r.chat_id)
+            })
+    }
+    fn retryable_rejection(&self, data: &ThreadFile) -> bool {
+        self.intent.is_some()
+            && self
+                .result
+                .as_ref()
+                .is_some_and(|r| r.disposition == OriginalDisposition::NativeRejected)
+            && self.attempts.len() < MAX_ORIGINAL_ATTEMPTS
+            && self.attempts.iter().any(|a| a.lane_id == self.lane_id)
+            && data.native_rejections.iter().any(|r| {
+                r.lane_id == self.lane_id
+                    && !r.stopped
+                    && r.retry_after.is_none()
+                    && matches!(
+                        r.error.as_str(),
+                        "native_selection_owner" | "native_preparation_unconfirmed"
+                    )
+            })
+            && !data.original_conflicted(self)
+            && !data
+                .native_selections
+                .iter()
+                .any(|r| r.lane_id == self.lane_id)
+            && !data
+                .native_admissions
+                .iter()
+                .any(|a| a.lane_id == self.lane_id)
+    }
+    fn archive_attempt(
+        &mut self,
+        mut admission: NativeAdmission,
+        assigned: Option<&str>,
+    ) -> Result<()> {
+        if let Some(chat) = assigned {
+            if admission.chat_id.as_deref().is_some_and(|c| c != chat) {
+                return Err(original_pending());
+            }
+            admission.chat_id = Some(chat.to_owned());
+        }
+        if let Some(old) = self
+            .attempts
+            .iter()
+            .find(|a| a.lane_id == admission.lane_id)
+        {
+            if old.nonce != admission.nonce
+                || old.prepared != admission.prepared
+                || old.chat_id != admission.chat_id
+            {
+                return Err(original_pending());
+            }
+            return Ok(());
+        }
+        if self.attempts.len() >= MAX_ORIGINAL_ATTEMPTS {
+            return Err(original_pending());
+        }
+        self.attempts.push(admission);
+        Ok(())
+    }
+    fn matches_attempt(&self, a: &NativeAdmission) -> bool {
+        self.intent.as_ref().is_some_and(|i| {
+            self.project
+                .as_ref()
+                .is_some_and(|p| p.project_id == a.expected_project_id)
+                && a.expected_account_id.as_deref() == Some(self.owner.account_id.as_str())
+                && a.expected_user_id.as_deref() == Some(self.owner.user_id.as_str())
+                && a.strict_project
+                && a.temporary == i.temporary
+                && a.source_chat.is_none()
+                && i.prior
+                    .as_ref()
+                    .is_none_or(|p| a.chat_id.as_deref() == Some(p.chat_id.as_str()))
+                && a.response_input == i.input
+                && a.response_key.as_deref()
+                    == i.input.as_ref().map(|_| self.request.thread_key.as_str())
+                && a.prepared
+                    .as_ref()
+                    .is_none_or(|p| p.parent_id == i.parent && p.inputs == i.candidate_inputs)
+        })
+    }
+    fn accepts_admission(&self, a: &NativeAdmission) -> bool {
+        self.intent.as_ref().is_some_and(|i| {
+            self.result.is_none()
+                && self.temporary_completed.is_none()
+                && self
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.project_id == a.expected_project_id)
+                && a.expected_account_id.as_deref() == Some(self.owner.account_id.as_str())
+                && a.expected_user_id.as_deref() == Some(self.owner.user_id.as_str())
+                && a.strict_project
+                && a.temporary == i.temporary
+                && a.source_chat.is_none()
+                && a.chat_id.as_deref() == i.prior.as_ref().map(|p| p.chat_id.as_str())
+                && a.response_input == i.input
+                && a.response_key.as_deref()
+                    == i.input.as_ref().map(|_| self.request.thread_key.as_str())
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeTemporaryConflict {
+    lane_id: String,
+    nonce: String,
+    chat_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum NativeConflict {
+    Accepted(NativeTurnReceipt),
+    Rejected {
+        rejection: NativeRejection,
+    },
+    Temporary {
+        temporary_completion: NativeTemporaryConflict,
+    },
+}
+impl NativeConflict {
+    fn lane(&self) -> &str {
+        match self {
+            Self::Accepted(r) => &r.lane_id,
+            Self::Rejected { rejection } => &rejection.lane_id,
+            Self::Temporary {
+                temporary_completion,
+            } => &temporary_completion.lane_id,
+        }
+    }
+    fn affects(&self, receipt: &NativeTurnReceipt) -> bool {
+        self.lane() == receipt.lane_id || matches!(self, Self::Accepted(r) if r.same_head(receipt))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ThreadFile {
     schema_version: u32,
     entries: VecDeque<(String, ThreadEntry)>,
     #[serde(default)]
     originals: Vec<OriginalOperation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    producer_cohorts: Vec<crate::producer::ProducerCohort>,
     #[serde(default)]
     project_creates: Vec<crate::project::CreateRecord>,
     #[serde(default)]
     native_selections: VecDeque<NativeTurnReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    native_conflicts: Vec<NativeTurnReceipt>,
+    native_conflicts: Vec<NativeConflict>,
+    // A failed conflict write cannot re-enable a retry in this process.
+    // The exact fact stays in this owner and is flushed on the next valid
+    // update; never serialize a second ledger or claim durable recovery.
+    #[serde(skip)]
+    conflict_write_pending: bool,
     #[serde(default)]
     native_admissions: Vec<NativeAdmission>,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
@@ -773,13 +1070,342 @@ struct ThreadFile {
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     title_attempts: VecDeque<TitleAttempt>,
 }
+// Disposable authorization view of the one owner's retained facts. Neither
+// a second ledger nor a new head selector: no field is serialized, and no
+// historical fact is changed. Build in bounded passes, not by recursively
+// walking predecessors or scanning all history once per receipt.
+type ConversationScope<'a> = (&'a str, &'a str, Option<&'a str>);
+
+#[derive(Default)]
+struct ContinuationFence<'a> {
+    lanes: HashSet<&'a str>,
+    threads: HashSet<&'a str>,
+    raw_threads: HashSet<String>,
+    scopes: HashMap<ConversationScope<'a>, HashSet<Option<&'a str>>>,
+}
+impl<'a> ContinuationFence<'a> {
+    fn insert_thread(&mut self, key: &'a str) {
+        self.threads.insert(key);
+        if let Some(raw) = crate::producer::OriginalRequest::raw_id(key) {
+            self.raw_threads.insert(raw);
+        }
+    }
+    fn thread_fenced(&self, key: &str) -> bool {
+        self.threads.contains(key)
+            || (!self.raw_threads.is_empty()
+                && crate::producer::OriginalRequest::raw_id(key)
+                    .is_some_and(|id| self.raw_threads.contains(&id)))
+    }
+    fn insert_scope(&mut self, chat: &'a str, s: &'a NativeWireSelection) {
+        self.scopes
+            .entry((chat, &s.account_id, s.project_id.as_deref()))
+            .or_default()
+            .insert(s.user_id.as_deref());
+    }
+    fn scope_fenced(
+        &self,
+        chat: &str,
+        account: &str,
+        user: Option<&str>,
+        project: Option<&str>,
+    ) -> bool {
+        self.scopes
+            .get(&(chat, account, project))
+            .is_some_and(|users| user.is_none() || users.contains(&None) || users.contains(&user))
+    }
+    fn receipt_fenced(&self, r: &NativeTurnReceipt) -> bool {
+        self.lanes.contains(r.lane_id.as_str())
+            || self.scope_fenced(
+                &r.chat_id,
+                &r.selection.account_id,
+                r.selection.user_id.as_deref(),
+                r.selection.project_id.as_deref(),
+            )
+    }
+    fn prior_fenced(&self, data: &ThreadFile, p: &OriginalHead) -> bool {
+        self.lanes.contains(p.lane_id.as_str())
+            || (!self.scopes.is_empty()
+                && data.native_selections.iter().any(|r| {
+                    r.lane_id == p.lane_id
+                        && r.chat_id == p.chat_id
+                        && r.remote_head == p.head
+                        && self.receipt_fenced(r)
+                }))
+    }
+    fn original_fenced(&self, data: &ThreadFile, o: &OriginalOperation) -> bool {
+        self.thread_fenced(&o.request.thread_key)
+            || o.intent
+                .as_ref()
+                .and_then(|i| i.prior.as_ref())
+                .is_some_and(|p| self.prior_fenced(data, p))
+    }
+    fn admission_fenced(
+        &self,
+        data: &ThreadFile,
+        a: &NativeAdmission,
+        preparing: Option<&NativeWireSelection>,
+    ) -> bool {
+        if self.lanes.contains(a.lane_id.as_str())
+            || a.response_key
+                .as_deref()
+                .is_some_and(|key| self.thread_fenced(key))
+            || (!self.lanes.is_empty()
+                && data
+                    .original_for_lane(&a.lane_id)
+                    .is_some_and(|o| self.original_fenced(data, o)))
+        {
+            return true;
+        }
+        // Raw chat equality alone is not owner authority. At reservation
+        // use only known account/project; at preparation use actual scope.
+        let known = preparing.or(a.prepared.as_ref().map(|p| &p.selection));
+        [a.chat_id.as_deref(), a.source_chat.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|chat| {
+                if let Some(s) = known {
+                    self.scope_fenced(
+                        chat,
+                        &s.account_id,
+                        s.user_id.as_deref(),
+                        s.project_id.as_deref(),
+                    )
+                } else {
+                    a.expected_account_id.as_deref().is_some_and(|account| {
+                        (a.strict_project || a.expected_project_id.is_some())
+                            && self.scope_fenced(
+                                chat,
+                                account,
+                                a.expected_user_id.as_deref(),
+                                a.expected_project_id.as_deref(),
+                            )
+                    })
+                }
+            })
+    }
+    fn lane_fenced(&self, data: &ThreadFile, lane: &str) -> bool {
+        self.lanes.contains(lane)
+            || (!self.lanes.is_empty()
+                && (data
+                    .original_for_lane(lane)
+                    .is_some_and(|o| self.original_fenced(data, o))
+                    || data
+                        .native_admissions
+                        .iter()
+                        .find(|a| a.lane_id == lane)
+                        .is_some_and(|a| self.admission_fenced(data, a, None))
+                    || data
+                        .native_selections
+                        .iter()
+                        .find(|r| r.lane_id == lane)
+                        .is_some_and(|r| self.receipt_fenced(r))))
+    }
+}
 impl ThreadFile {
+    fn lane_fact_conflicted(&self, lane: &str) -> bool {
+        self.native_conflicts.iter().any(|c| c.lane() == lane)
+            || self.native_selections.iter().any(|r| {
+                r.lane_id == lane
+                    && (r.conflicted || self.native_conflicts.iter().any(|c| c.affects(r)))
+            })
+    }
+    fn original_conflicted(&self, original: &OriginalOperation) -> bool {
+        self.lane_fact_conflicted(&original.lane_id)
+            || original
+                .attempts
+                .iter()
+                .any(|a| self.lane_fact_conflicted(&a.lane_id))
+    }
+    fn original_for_lane(&self, lane: &str) -> Option<&OriginalOperation> {
+        self.originals.iter().find(|o| o.owns_lane(lane))
+    }
+    fn lane_conflicted(&self, lane: &str) -> bool {
+        self.lane_fact_conflicted(lane)
+            || self
+                .original_for_lane(lane)
+                .is_some_and(|o| self.original_conflicted(o))
+    }
     fn conflicted(&self, r: &NativeTurnReceipt) -> bool {
         r.conflicted
-            || self
-                .native_conflicts
-                .iter()
-                .any(|c| c.lane_id == r.lane_id || c.same_head(r))
+            || self.native_conflicts.iter().any(|c| c.affects(r))
+            || self.lane_conflicted(&r.lane_id)
+    }
+    // Start from exact contradictory facts, then expand only the existing
+    // same-logical and same-thread continuation relationships. Historical
+    // contradiction identity remains solely in the methods above.
+    fn continuation_fence(&self) -> ContinuationFence<'_> {
+        let mut f = ContinuationFence::default();
+        if self.native_conflicts.is_empty() && !self.native_selections.iter().any(|r| r.conflicted)
+        {
+            return f;
+        }
+        let mut heads = HashSet::new();
+        for c in &self.native_conflicts {
+            f.lanes.insert(c.lane());
+            if let NativeConflict::Accepted(r) = c {
+                heads.insert(r.head_key());
+                f.insert_scope(&r.chat_id, &r.selection);
+            }
+        }
+        for r in &self.native_selections {
+            if r.conflicted || heads.contains(&r.head_key()) {
+                f.lanes.insert(&r.lane_id);
+            }
+        }
+        for o in &self.originals {
+            if f.lanes.contains(o.lane_id.as_str())
+                || o.attempts
+                    .iter()
+                    .any(|a| f.lanes.contains(a.lane_id.as_str()))
+            {
+                f.insert_thread(&o.request.thread_key);
+                f.lanes.insert(&o.lane_id);
+                f.lanes
+                    .extend(o.attempts.iter().map(|a| a.lane_id.as_str()));
+            }
+        }
+        // Legacy response bindings and admissions may establish the same
+        // relationship even without a durable OriginalOperation record.
+        for (key, entry) in &self.entries {
+            if entry
+                .native
+                .as_ref()
+                .is_some_and(|n| f.lanes.contains(n.original_lane()))
+            {
+                f.insert_thread(key);
+            }
+        }
+        for a in &self.native_admissions {
+            if f.lanes.contains(a.lane_id.as_str()) {
+                if let Some(key) = a.response_key.as_deref() {
+                    f.insert_thread(key);
+                }
+            }
+        }
+        for o in &self.originals {
+            if f.thread_fenced(&o.request.thread_key) {
+                f.lanes.insert(&o.lane_id);
+                for a in &o.attempts {
+                    f.lanes.insert(&a.lane_id);
+                    if let Some(p) = &a.prepared {
+                        for chat in [a.chat_id.as_deref(), a.source_chat.as_deref()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            f.insert_scope(chat, &p.selection);
+                        }
+                    }
+                }
+            }
+        }
+        for (key, entry) in &self.entries {
+            if f.thread_fenced(key) {
+                if let Some(n) = &entry.native {
+                    f.lanes.insert(n.original_lane());
+                }
+            }
+        }
+        for a in &self.native_admissions {
+            if a.response_key
+                .as_deref()
+                .is_some_and(|key| f.thread_fenced(key))
+            {
+                f.lanes.insert(&a.lane_id);
+            }
+            if f.lanes.contains(a.lane_id.as_str()) {
+                if let Some(p) = &a.prepared {
+                    for chat in [a.chat_id.as_deref(), a.source_chat.as_deref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        f.insert_scope(chat, &p.selection);
+                    }
+                }
+            }
+        }
+        for r in &self.native_selections {
+            if f.lanes.contains(r.lane_id.as_str()) {
+                f.insert_scope(&r.chat_id, &r.selection);
+            }
+        }
+        f
+    }
+
+    fn thread_continuation_fenced(&self, key: &str) -> bool {
+        self.continuation_fence().thread_fenced(key)
+    }
+    fn prior_continuation_fenced(&self, prior: &OriginalHead) -> bool {
+        self.continuation_fence().prior_fenced(self, prior)
+    }
+    fn original_continuation_fenced(&self, o: &OriginalOperation) -> bool {
+        self.continuation_fence().original_fenced(self, o)
+    }
+    fn admission_continuation_fenced(
+        &self,
+        a: &NativeAdmission,
+        preparing: Option<&NativeWireSelection>,
+    ) -> bool {
+        self.continuation_fence()
+            .admission_fenced(self, a, preparing)
+    }
+    fn lane_continuation_fenced(&self, lane: &str) -> bool {
+        self.continuation_fence().lane_fenced(self, lane)
+    }
+
+    fn native_gate(
+        &self,
+        lane: &str,
+        nonce: &str,
+        preparing: Option<&NativeWireSelection>,
+    ) -> Result<&NativeAdmission> {
+        let a = self
+            .native_admissions
+            .iter()
+            .find(|a| a.lane_id == lane && a.nonce == nonce)
+            .ok_or_else(original_pending)?;
+        if self.lane_conflicted(lane) {
+            return Err(original_conflict());
+        }
+        if self.admission_continuation_fenced(a, preparing) {
+            return Err(continuation_unavailable());
+        }
+        Ok(a)
+    }
+
+    fn retain_conflict(&mut self, conflict: NativeConflict) -> Result<bool> {
+        if self.native_conflicts.contains(&conflict)
+            || (self.original_for_lane(conflict.lane()).is_some()
+                && self
+                    .native_conflicts
+                    .iter()
+                    .any(|c| c.lane() == conflict.lane()))
+        {
+            return Ok(false);
+        }
+        let logical = self.original_for_lane(conflict.lane()).is_some();
+        // At most one first contradiction per archived logical attempt.
+        // Legacy receipt conflicts retain their existing independent bound;
+        // the native lane quota plus receipt-free temporaries bound logical
+        // facts separately, so a legacy conflict cannot exhaust their slots.
+        if self.native_conflicts.len() >= MAX_ORIGINAL_OPERATIONS * 3
+            || (!logical
+                && self
+                    .native_conflicts
+                    .iter()
+                    .filter(|c| self.original_for_lane(c.lane()).is_none())
+                    .count()
+                    >= MAX_ORIGINAL_OPERATIONS)
+        {
+            return Err(ProviderError::unavailable(
+                "native_selection_store_full",
+                "contradiction retention quota exhausted",
+            ));
+        }
+        self.native_conflicts.push(conflict);
+        if !logical {
+            self.reserve_room()?;
+        }
+        Ok(true)
     }
     fn visible_receipt(&self, r: &NativeTurnReceipt) -> NativeTurnReceipt {
         let mut result = r.clone();
@@ -789,7 +1415,14 @@ impl ThreadFile {
     // Reserve enough remaining bytes for bounded preparation, terminal
     // disposition and projection before admitting another possible effect.
     fn reserve_room(&self) -> Result<()> {
-        let reserved = self.originals.iter().filter(|o| o.result.is_none()).count() * 65536
+        let reserved = self
+            .originals
+            .iter()
+            .flat_map(|o| o.attempts.iter())
+            .filter(|a| !self.native_conflicts.iter().any(|c| c.lane() == a.lane_id))
+            .count()
+            * 4096
+            + self.originals.iter().filter(|o| o.result.is_none()).count() * 65536
             + self.native_admissions.len() * 32768
             + self.project_creates.iter().filter(|r| !r.verified).count() * 4096
             + self
@@ -816,9 +1449,11 @@ impl Default for ThreadFile {
             schema_version: THREAD_SCHEMA_VERSION,
             entries: VecDeque::new(),
             originals: Vec::new(),
+            producer_cohorts: Vec::new(),
             project_creates: Vec::new(),
             native_selections: VecDeque::new(),
             native_conflicts: Vec::new(),
+            conflict_write_pending: false,
             native_admissions: Vec::new(),
             native_rejections: VecDeque::new(),
             title_attempts: VecDeque::new(),
@@ -1047,6 +1682,9 @@ impl ResponseThreadMap {
         let data = self.data.lock().map_err(|_| {
             ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
         })?;
+        if data.thread_continuation_fenced(key) {
+            return Err(continuation_unavailable());
+        }
         if data.native_admissions.iter().any(|a| {
             a.response_key.as_deref() == Some(key)
                 && !data.entries.iter().any(|(k, e)| {
@@ -1067,86 +1705,279 @@ impl ResponseThreadMap {
 
     /// Inspect the exact historical operation before any current owner read.
     /// A pending operation is not absence and never authorizes a second lane.
+    #[cfg(test)]
     pub fn original_result(
         &self,
         request: &crate::producer::OriginalRequest,
     ) -> Result<Option<Value>> {
-        let data = self.data.lock().map_err(|_| {
-            ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
+        self.inspect_original(request, false)
+    }
+    pub fn inspect_original(
+        &self,
+        request: &crate::producer::OriginalRequest,
+        retry: bool,
+    ) -> Result<Option<Value>> {
+        // The same lease lock serializes recovery with the live Responses
+        // projection. Never retire the live owner's still-pending result.
+        let active = self.active.lock().map_err(|_| {
+            ProviderError::internal("response_thread_map_lock", "thread lease lock poisoned")
         })?;
-        let Some(original) = data.originals.iter().find(|o| {
-            o.request.key == request.key
-                || (o.request.turn_key == request.turn_key
-                    && o.request.purpose == request.purpose
-                    && o.request.fingerprint == request.fingerprint)
-        }) else {
-            if data.originals.iter().any(|o| {
-                o.request.thread_key == request.thread_key
-                    && (o.request.scope != request.scope || o.result.is_none())
-            }) {
+        let mut answer = None;
+        self.update(|data| {
+            if data
+                .originals
+                .iter()
+                .filter(|o| o.request.same_operation(request))
+                .count()
+                > 1
+            {
                 return Err(ProviderError::unavailable(
-                    "native_reconciliation_required",
-                    "original scope or pending producer operation requires reconciliation",
+                    "original_operation_conflict",
+                    "ambiguous legacy logical identity",
                 ));
             }
-            if data.originals.iter().any(|o| {
-                o.request.turn_key == request.turn_key
-                    && o.request.purpose != request.purpose
-                    && !(matches!(
-                        o.request.purpose,
-                        crate::producer::Purpose::Ordinary | crate::producer::Purpose::Compaction
-                    ) && matches!(
-                        request.purpose,
-                        crate::producer::Purpose::Ordinary | crate::producer::Purpose::Compaction
-                    ))
-            }) {
+            let Some(pos) = data.originals.iter().position(|o| {
+                o.request.same_operation(request)
+                    || (o.request.turn_key == request.turn_key
+                        && o.request.purpose == request.purpose
+                        && o.request.fingerprint == request.fingerprint)
+            }) else {
+                if data.thread_continuation_fenced(&request.thread_key)
+                    || data.originals.iter().any(|o| {
+                        o.request.same_thread(request)
+                            && (!o.request.same_authority(request) || o.result.is_none())
+                    })
+                {
+                    return Err(original_pending());
+                }
+                if data.originals.iter().any(|o| {
+                    o.request.turn_key == request.turn_key
+                        && o.request.purpose != request.purpose
+                        && !(matches!(
+                            o.request.purpose,
+                            crate::producer::Purpose::Ordinary
+                                | crate::producer::Purpose::Compaction
+                        ) && matches!(
+                            request.purpose,
+                            crate::producer::Purpose::Ordinary
+                                | crate::producer::Purpose::Compaction
+                        ))
+                }) {
+                    return Err(ProviderError::bad_request(
+                        "original_operation_conflict",
+                        "original purpose changed",
+                    ));
+                }
+                if retry {
+                    return Err(ProviderError::bad_request(
+                        "original_retry_unavailable",
+                        "no original operation to retry",
+                    ));
+                }
+                return Ok(false);
+            };
+            let original = &data.originals[pos];
+            if !original.request.matches_history(request) {
                 return Err(ProviderError::bad_request(
                     "original_operation_conflict",
-                    "original purpose changed",
+                    "original operation identity, authority or payload changed",
                 ));
             }
+            if data.original_conflicted(original) {
+                return Err(ProviderError::unavailable(
+                    "original_operation_conflict",
+                    "original native evidence is contradictory",
+                ));
+            }
+            if let Some(result) = &original.result {
+                if retry && original.retryable_rejection(data) {
+                    if data.original_continuation_fenced(original) {
+                        return Err(continuation_unavailable());
+                    }
+                    if active.contains(&original.request.thread_key) {
+                        return Err(original_pending());
+                    }
+                    return Ok(false);
+                }
+                answer = Some(result.clone());
+                return Ok(false);
+            }
+            if active.contains(&original.request.thread_key) {
+                return Err(original_pending());
+            }
+            let changed = Self::recover_original_at(data, pos)?;
+            let original = &data.originals[pos];
+            if let Some(result) = &original.result {
+                answer = Some(result.clone());
+                return Ok(changed);
+            }
+            // An exact retry can resume the pre-native phase ONLY when
+            // the durable original was frozen by this writer. No admission
+            // means the native boundary was never granted (or legacy/unknown).
+            if original.intent.is_some()
+                && !data
+                    .native_admissions
+                    .iter()
+                    .any(|a| a.lane_id == original.lane_id)
+                && !data
+                    .native_selections
+                    .iter()
+                    .any(|r| r.lane_id == original.lane_id)
+                && !data
+                    .native_rejections
+                    .iter()
+                    .any(|r| r.lane_id == original.lane_id)
+                && !data
+                    .native_conflicts
+                    .iter()
+                    .any(|r| r.lane() == original.lane_id)
+                && original.temporary_completed.is_none()
+            {
+                if data.original_continuation_fenced(original) {
+                    return Err(continuation_unavailable());
+                }
+                return Ok(changed);
+            }
+            Err(original_pending())
+        })?;
+        match answer {
+            Some(result) => result.response(),
+            None => Ok(None),
+        }
+    }
+
+    // A committed native fact is sufficient to retire a lost projection,
+    // not to invent its bytes. Retain a newer binding independently.
+    fn recover_original_at(data: &mut ThreadFile, pos: usize) -> Result<bool> {
+        let original = &data.originals[pos];
+        if data.original_conflicted(original) {
+            return Err(original_conflict());
+        }
+        if original.result.is_some() {
+            return Ok(false);
+        }
+        let lane = original.lane_id.clone();
+        let receipt = data
+            .native_selections
+            .iter()
+            .find(|r| r.lane_id == lane)
+            .cloned();
+        let disposition = if data.native_rejections.iter().any(|r| r.lane_id == lane) {
+            OriginalDisposition::NativeRejected
+        } else if original.temporary_completed.is_some() {
+            OriginalDisposition::TemporaryUnavailable
+        } else if let Some(receipt) = &receipt {
+            if data.conflicted(receipt) || !original.accepts_receipt(receipt) {
+                return Err(original_pending());
+            }
+            let admission = data.native_admissions.iter().find(|a| a.lane_id == lane);
+            let input = original
+                .intent
+                .as_ref()
+                .and_then(|i| i.input.as_ref())
+                .or_else(|| admission.and_then(|a| a.response_input.as_ref()));
+            if let Some(input) = input.filter(|_| {
+                !data.original_continuation_fenced(original)
+                    && !data.lane_continuation_fenced(&lane)
+            }) {
+                let key = original.request.thread_key.clone();
+                let current = data.entries.iter().position(|(k, _)| k == &key);
+                let is_original = current
+                    .is_some_and(|i| Self::response_matches_receipt(&data.entries[i].1, receipt));
+                let is_prior = match (current, original.intent.as_ref()) {
+                    (Some(i), Some(intent)) => intent
+                        .prior
+                        .as_ref()
+                        .is_some_and(|p| p.matches(&data.entries[i].1)),
+                    (None, Some(intent)) => intent.prior.is_none(),
+                    // Legacy recovery retains a different existing binding
+                    // without assuming whether it is newer or older.
+                    (None, None) => admission.is_some(),
+                    _ => false,
+                };
+                if !is_original && is_prior {
+                    let entry = ThreadEntry {
+                        chat_id: receipt.chat_id.clone(),
+                        account_id: Some(receipt.selection.account_id.clone()),
+                        project_id: receipt.selection.project_id.clone(),
+                        input_len: input.len,
+                        prefix_sha256: input.digest,
+                        native: Some(ThreadBinding {
+                            response_id: original.response_id.clone(),
+                            lane_id: Some(lane.clone()),
+                            remote_head: Some(receipt.remote_head.clone()),
+                            request_input_len: input.len,
+                            request_input_sha256: input.digest,
+                            output_unavailable: true,
+                        }),
+                    };
+                    if let Some(i) = current {
+                        data.entries.remove(i);
+                    }
+                    if data.entries.len() >= MAX_CURRENT_BINDINGS {
+                        return Err(ProviderError::unavailable(
+                            "response_thread_map_full",
+                            "current binding quota exhausted",
+                        ));
+                    }
+                    data.entries.push_back((key, entry));
+                }
+            }
+            match receipt.outcome {
+                NativeOutcome::Settled => OriginalDisposition::ProjectionUnavailable,
+                NativeOutcome::Failed => OriginalDisposition::NativeFailed,
+                NativeOutcome::Stopped => OriginalDisposition::NativeStopped,
+            }
+        } else {
+            return Ok(false);
+        };
+        data.originals[pos].result = Some(OriginalResult::unavailable(disposition));
+        data.native_admissions.retain(|a| a.lane_id != lane);
+        Ok(true)
+    }
+
+    /// Stable response/lane and prepared parent of an exact pre-native
+    /// original. Call under its session lease; reserve_original rechecks
+    /// all frozen authority before permitting the next phase.
+    pub fn original_resume_ids(
+        &self,
+        request: &crate::producer::OriginalRequest,
+        retry: bool,
+    ) -> Result<Option<OriginalResume>> {
+        let data = self.data.lock().map_err(|_| original_pending())?;
+        let Some(o) = data
+            .originals
+            .iter()
+            .find(|o| o.request.same_operation(request))
+        else {
             return Ok(None);
         };
-        if original.request.scope != request.scope
-            || original.request.thread_key != request.thread_key
-            || original.request.fingerprint != request.fingerprint
-            || original.request.purpose != request.purpose
-        {
-            return Err(ProviderError::bad_request(
-                "original_operation_conflict",
-                "original operation identity or payload changed",
-            ));
+        if data.original_conflicted(o) {
+            return Err(original_conflict());
         }
-        self.sync_store_directory()?;
-        let Some(result) = &original.result else {
-            if data
-                .native_selections
+        if data.original_continuation_fenced(o) {
+            return Err(continuation_unavailable());
+        }
+        if &o.request != request
+            || (o.result.is_some() && !(retry && o.retryable_rejection(&data)))
+            || data
+                .native_admissions
                 .iter()
-                .any(|r| r.lane_id == original.lane_id && !data.conflicted(r))
-            {
-                return Err(ProviderError::unavailable("original_output_unavailable","original native effect is terminal but its public projection was not committed"));
-            }
-            if data
-                .native_rejections
-                .iter()
-                .any(|r| r.lane_id == original.lane_id)
-            {
-                return Err(ProviderError::unavailable(
-                    "original_pre_effect_refused",
-                    "original lane has a durable pre-effect refusal; no new attempt was authorized",
-                ));
-            }
-            return Err(ProviderError::unavailable(
-                "native_reconciliation_required",
-                "original operation has no published disposition",
-            ));
-        };
-        result.public_response.clone().map(Some).ok_or_else(|| {
-            ProviderError::unavailable(
-                "original_output_unavailable",
-                "original operation is retained but its public response is unavailable",
-            )
-        })
+                .any(|a| a.lane_id == o.lane_id)
+        {
+            return Err(original_pending());
+        }
+        let intent = o.intent.as_ref().ok_or_else(original_pending)?;
+        Ok(Some(OriginalResume {
+            response_id: o.response_id.clone(),
+            lane_id: if retry && o.retryable_rejection(&data) {
+                format!("lane_{}", random_hex(16)?)
+            } else {
+                o.lane_id.clone()
+            },
+            parent: intent.parent.clone(),
+            inputs: intent.candidate_inputs.clone(),
+        }))
     }
 
     fn adoption_prefix_for(
@@ -1159,7 +1990,7 @@ impl ResponseThreadMap {
             .originals
             .iter()
             .rev()
-            .find(|o| o.request.thread_key == request.thread_key)
+            .find(|o| o.request.same_thread(request))
         else {
             if request.purpose == Purpose::Compaction
                 || evidence.is_some_and(|e| e.adoption.is_some())
@@ -1221,6 +2052,8 @@ impl ResponseThreadMap {
         Self::adoption_prefix_for(&data, request, evidence)
     }
 
+    // Keep the original authorization, exact evidence and phase intent explicit at the owner boundary.
+    #[allow(clippy::too_many_arguments)]
     pub fn reserve_original(
         &self,
         request: &crate::producer::OriginalRequest,
@@ -1229,11 +2062,83 @@ impl ResponseThreadMap {
         clean: bool,
         evidence: Option<(&crate::producer::ProducerEvidence, usize)>,
         owner: &crate::project::OwnerIdentity,
+        intent: OriginalIntent,
+        retry: bool,
     ) -> Result<()> {
+        if !intent.valid() {
+            return Err(ProviderError::bad_request(
+                "original_intent_invalid",
+                "invalid frozen original intent",
+            ));
+        }
         self.update(|next| {
-            if next.originals.iter().any(|o| {
-                o.request.key == request.key || o.lane_id == lane_id || o.response_id == response_id
-            }) {
+            if let Some(physical) = &intent.physical_rollout {
+                if !request.authority.as_ref().is_some_and(|a| {
+                    next.producer_cohorts.iter().any(|c| {
+                        &c.authority == a
+                            && c.physical_root == Some(physical.root)
+                            && c.physical_sqlite_home == Some(physical.sqlite_home)
+                            && a.persistent
+                                .as_ref()
+                                .is_some_and(|p| physical.path.starts_with(&p.sessions_root))
+                    })
+                }) {
+                    return Err(original_pending());
+                }
+            }
+            if let Some(pos) = next
+                .originals
+                .iter()
+                .position(|o| o.request.same_operation(request))
+            {
+                let o = &next.originals[pos];
+                if next.original_conflicted(o) {
+                    return Err(original_conflict());
+                }
+                if next.original_continuation_fenced(o) {
+                    return Err(continuation_unavailable());
+                }
+                if retry
+                    && o.retryable_rejection(next)
+                    && &o.request == request
+                    && o.owner == *owner
+                    && o.intent.as_ref() == Some(&intent)
+                    && o.response_id == response_id
+                    && o.lane_id != lane_id
+                    && !next.originals.iter().any(|x| {
+                        x.lane_id == lane_id || x.attempts.iter().any(|a| a.lane_id == lane_id)
+                    })
+                    && !next.native_admissions.iter().any(|a| a.lane_id == lane_id)
+                    && !next.native_selections.iter().any(|r| r.lane_id == lane_id)
+                    && !next.native_rejections.iter().any(|r| r.lane_id == lane_id)
+                {
+                    let o = &mut next.originals[pos];
+                    o.lane_id = lane_id.to_owned();
+                    o.result = None;
+                    next.reserve_room()?;
+                    return Ok(true);
+                }
+                if &o.request == request
+                    && o.result.is_none()
+                    && o.owner == *owner
+                    && o.intent.as_ref() == Some(&intent)
+                    && o.lane_id == lane_id
+                    && o.response_id == response_id
+                    && !next.native_admissions.iter().any(|a| a.lane_id == lane_id)
+                    && !next.native_selections.iter().any(|r| r.lane_id == lane_id)
+                    && !next.native_rejections.iter().any(|r| r.lane_id == lane_id)
+                    && !next.native_conflicts.iter().any(|r| r.lane() == lane_id)
+                    && o.temporary_completed.is_none()
+                {
+                    return Ok(false);
+                }
+                return Err(original_pending());
+            }
+            if next
+                .originals
+                .iter()
+                .any(|o| o.owns_lane(lane_id) || o.response_id == response_id)
+            {
                 return Err(ProviderError::unavailable(
                     "native_reconciliation_required",
                     "original operation already admitted",
@@ -1242,10 +2147,18 @@ impl ResponseThreadMap {
             let history: Vec<_> = next
                 .originals
                 .iter()
-                .filter(|o| o.request.thread_key == request.thread_key)
+                .filter(|o| o.request.same_thread(request))
                 .collect();
+            if next.thread_continuation_fenced(&request.thread_key)
+                || intent
+                    .prior
+                    .as_ref()
+                    .is_some_and(|p| next.prior_continuation_fenced(p))
+            {
+                return Err(continuation_unavailable());
+            }
             if history.iter().any(|o| {
-                o.request.scope != request.scope || o.owner != *owner || o.result.is_none()
+                !o.request.same_authority(request) || o.owner != *owner || o.result.is_none()
             }) {
                 return Err(ProviderError::unavailable(
                     "native_reconciliation_required",
@@ -1322,6 +2235,10 @@ impl ResponseThreadMap {
                     ));
                 }
             } else if !clean
+                || !request
+                    .authority
+                    .as_ref()
+                    .is_some_and(|a| next.producer_cohorts.iter().any(|c| &c.authority == a))
                 || next
                     .entries
                     .iter()
@@ -1394,6 +2311,9 @@ impl ResponseThreadMap {
                 base: evidence.and_then(|(e, _)| e.base),
                 adopted_from: adoption.and_then(|_| latest.map(|o| o.response_id.clone())),
                 owner: owner.clone(),
+                intent: Some(intent),
+                temporary_completed: None,
+                attempts: Vec::new(),
                 project: None,
                 result: None,
             });
@@ -1402,12 +2322,124 @@ impl ResponseThreadMap {
         })
     }
 
+    pub fn provision_producer_cohort(
+        &self,
+        authority: crate::producer::ProducerAuthority,
+    ) -> Result<()> {
+        let cohort = crate::producer::ProducerCohort::capture(authority)?;
+        self.update(|data| {
+            if data.producer_cohorts.contains(&cohort) {
+                return Ok(false);
+            }
+            if data.producer_cohorts.iter().any(|c| c.overlaps(&cohort))
+                || data.originals.iter().any(|o| {
+                    o.request.scope == cohort.authority.scope
+                        || o.request.authority.as_ref().is_some_and(|a| {
+                            a.route == cohort.authority.route
+                                || a.corpus_id == cohort.authority.corpus_id
+                                || a.installation_id == cohort.authority.installation_id
+                        })
+                })
+                || data.producer_cohorts.len() >= 256
+            {
+                return Err(ProviderError::unavailable(
+                    "producer_cohort_conflict",
+                    "existing or changed corpus cannot be provisioned as unused",
+                ));
+            }
+            data.producer_cohorts.push(cohort);
+            Ok(true)
+        })
+    }
+    pub fn producer_cohort_admitted(
+        &self,
+        request: &crate::producer::OriginalRequest,
+    ) -> Result<bool> {
+        let Some(authority) = &request.authority else {
+            return Ok(false);
+        };
+        let data = self.data.lock().map_err(|_| original_pending())?;
+        if !data
+            .producer_cohorts
+            .iter()
+            .any(|c| &c.authority == authority)
+        {
+            return Ok(false);
+        }
+        let cohort = crate::producer::ProducerCohort::capture(authority.clone())?;
+        if !data.producer_cohorts.contains(&cohort)
+            || data
+                .producer_cohorts
+                .iter()
+                .any(|c| c != &cohort && c.overlaps(&cohort))
+        {
+            return Err(ProviderError::unavailable(
+                "producer_cohort_conflict",
+                "physical corpus changed",
+            ));
+        }
+        Ok(true)
+    }
+    pub fn profile_route_admitted(
+        state_dir: &Path,
+        authority: &crate::producer::ProducerAuthority,
+    ) -> Result<bool> {
+        let (data, _, _) = Self::read_disk(&state_dir.join("response_threads.json"))
+            .map_err(|e| ProviderError::internal("response_thread_map_open", e.to_string()))?;
+        let cohort = crate::producer::ProducerCohort::capture(authority.clone())?;
+        Ok(data.producer_cohorts.contains(&cohort))
+    }
+    pub fn original_project(
+        &self,
+        request: &crate::producer::OriginalRequest,
+    ) -> Result<Option<Option<String>>> {
+        let data = self.data.lock().map_err(|_| original_pending())?;
+        let original = data
+            .originals
+            .iter()
+            .find(|o| &o.request == request)
+            .ok_or_else(original_pending)?;
+        if data.original_conflicted(original) {
+            return Err(original_conflict());
+        }
+        if data.original_continuation_fenced(original) {
+            return Err(continuation_unavailable());
+        }
+        Ok(original.project.as_ref().map(|p| p.project_id.clone()))
+    }
+    pub fn check_unresolved_project_scope(
+        &self,
+        owner: &crate::project::OwnerIdentity,
+        name: &str,
+    ) -> Result<()> {
+        let data = self.data.lock().map_err(|_| original_pending())?;
+        if data
+            .project_creates
+            .iter()
+            .any(|r| !r.verified && &r.owner == owner && r.name == name)
+        {
+            return Err(ProviderError::unavailable(
+                "project_create_reconciliation_required",
+                "original project assignment unresolved",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn bind_original_project(
         &self,
         request: &crate::producer::OriginalRequest,
         project_id: Option<String>,
     ) -> Result<()> {
         self.update(|next| {
+            if let Some(o) = next.originals.iter().find(|o| &o.request == request) {
+                if next.original_conflicted(o) {
+                    return Err(original_conflict());
+                }
+                if next.original_continuation_fenced(o) {
+                    return Err(continuation_unavailable());
+                }
+            }
             let o = next
                 .originals
                 .iter_mut()
@@ -1418,6 +2450,18 @@ impl ResponseThreadMap {
                         "original reservation missing",
                     )
                 })?;
+            let intent = o.intent.as_ref().ok_or_else(original_pending)?;
+            if !match &intent.project_scope {
+                crate::producer::ProjectScope::Unscoped => project_id.is_none(),
+                crate::producer::ProjectScope::Existing { project_id: id } => {
+                    project_id.as_ref() == Some(id)
+                }
+                crate::producer::ProjectScope::AuthorizedCreate { .. } => {
+                    project_id.as_deref().is_some_and(crate::producer::token)
+                }
+            } {
+                return Err(original_pending());
+            }
             let target = OriginalProject { project_id };
             if let Some(previous) = &o.project {
                 if previous == &target {
@@ -1437,6 +2481,7 @@ impl ResponseThreadMap {
         &self,
         request: &crate::producer::OriginalRequest,
         response: Option<&Value>,
+        entry: Option<(String, ThreadEntry)>,
     ) -> Result<()> {
         let encoded = response.map(serde_json::to_vec).transpose().map_err(|_| {
             ProviderError::internal("original_output_invalid", "cannot encode original output")
@@ -1477,13 +2522,17 @@ impl ResponseThreadMap {
             },
         };
         self.update(|next| {
-            let original = next
+            let pos = next
                 .originals
-                .iter_mut()
-                .find(|o| &o.request == request)
+                .iter()
+                .position(|o| &o.request == request)
                 .ok_or_else(|| {
                     ProviderError::internal("original_operation_missing", "no original reservation")
                 })?;
+            let original = &next.originals[pos];
+            if next.original_conflicted(original) {
+                return Err(original_conflict());
+            }
             if response
                 .is_some_and(|r| r["id"] != original.response_id || r["status"] != "completed")
             {
@@ -1503,7 +2552,80 @@ impl ResponseThreadMap {
                     "original disposition is immutable",
                 ));
             }
-            original.result = Some(result);
+            let intent = original.intent.as_ref().ok_or_else(original_pending)?;
+            let lane = original.lane_id.clone();
+            if next.lane_continuation_fenced(&lane) {
+                return Err(continuation_unavailable());
+            }
+            if intent.temporary {
+                if original.temporary_completed.is_none() || entry.is_some() {
+                    return Err(original_pending());
+                }
+            } else {
+                let receipt = next
+                    .native_selections
+                    .iter()
+                    .find(|r| {
+                        r.lane_id == lane
+                            && r.outcome == NativeOutcome::Settled
+                            && !next.conflicted(r)
+                            && original.accepts_receipt(r)
+                    })
+                    .ok_or_else(original_pending)?;
+                if let Some((key, binding)) = entry.as_ref() {
+                    if key != &original.request.thread_key
+                        || !Self::response_matches_receipt(binding, receipt)
+                        || binding.account_id.as_deref() != Some(original.owner.account_id.as_str())
+                        || binding.native.as_ref().is_none_or(|n| {
+                            n.response_id != original.response_id
+                                || intent.input.as_ref().is_none_or(|i| {
+                                    n.request_input_len != i.len
+                                        || n.request_input_sha256 != i.digest
+                                })
+                        })
+                    {
+                        return Err(original_pending());
+                    }
+                    let input = intent.input.as_ref().ok_or_else(original_pending)?;
+                    let output = response
+                        .map(|r| r["output"].as_array().ok_or_else(original_pending))
+                        .transpose()?;
+                    let canonical = output
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|item| crate::turn::canonical_item(item).transpose())
+                        .collect::<Result<Vec<_>>>()?;
+                    if binding.input_len != input.len + canonical.len()
+                        || binding.prefix_sha256 != prefix_extend(input.digest, &canonical)
+                        || binding
+                            .native
+                            .as_ref()
+                            .is_none_or(|n| n.output_unavailable != response.is_none())
+                    {
+                        return Err(original_pending());
+                    }
+                    if let Some((_, current)) = next.entries.iter().find(|(k, _)| k == key) {
+                        if !Self::response_matches_receipt(current, receipt)
+                            && intent.prior.as_ref().is_none_or(|p| !p.matches(current))
+                        {
+                            return Err(original_pending());
+                        }
+                    }
+                } else if intent.input.is_some() {
+                    return Err(original_pending());
+                }
+            }
+            if let Some(entry) = entry {
+                Self::record_entries(next, [entry])?;
+            }
+            let mut result = result;
+            if next.originals[pos].temporary_completed.is_some()
+                && result.disposition == OriginalDisposition::ProjectionUnavailable
+            {
+                result.disposition = OriginalDisposition::TemporaryUnavailable;
+            }
+            next.originals[pos].result = Some(result);
+            next.native_admissions.retain(|a| a.lane_id != lane);
             let mut count = 0;
             for original in next.originals.iter_mut().rev() {
                 if let Some(r) = &mut original.result {
@@ -1561,14 +2683,18 @@ impl ResponseThreadMap {
                     ));
                 }
                 if let Ok(disk) = serde_json::from_slice::<ThreadFile>(&data) {
-                    if !matches!(disk.schema_version, 3 | 4 | THREAD_SCHEMA_VERSION)
-                        || (disk.schema_version < THREAD_SCHEMA_VERSION
+                    if !matches!(disk.schema_version, 3 | 4 | 5 | THREAD_SCHEMA_VERSION)
+                        || (disk.schema_version < 5
                             && (!disk.originals.is_empty()
                                 || !disk.project_creates.is_empty()
-                                || !disk.native_conflicts.is_empty()
-                                || disk.native_selections.iter().any(|r| r.consumer.is_some())
-                                || disk.native_rejections.iter().any(|r| r.consumer.is_some())
-                                || disk.native_admissions.iter().any(|r| r.consumer.is_some())))
+                                || !disk.native_conflicts.is_empty()))
+                        || (disk.schema_version < THREAD_SCHEMA_VERSION
+                            && (!disk.producer_cohorts.is_empty()
+                                || disk.originals.iter().any(|o| {
+                                    o.intent.is_some()
+                                        || !o.attempts.is_empty()
+                                        || o.temporary_completed.is_some()
+                                })))
                         || (disk.schema_version == 3
                             && (!disk.native_selections.is_empty()
                                 || !disk.native_admissions.is_empty()
@@ -1606,21 +2732,129 @@ impl ResponseThreadMap {
                         .skip(i + 1)
                         .any(|(other, _)| key == other)
             })
+            || data.producer_cohorts.len() > 256
+            || data.producer_cohorts.iter().enumerate().any(|(i, c)| {
+                !c.valid()
+                    || data
+                        .producer_cohorts
+                        .iter()
+                        .skip(i + 1)
+                        .any(|d| c.overlaps(d))
+            })
             || data.originals.len() > MAX_ORIGINAL_OPERATIONS
             || data.originals.iter().enumerate().any(|(i, original)| {
                 !original.request.valid()
                     || !original.owner.valid()
                     || !crate::producer::token(&original.response_id)
                     || !crate::producer::token(&original.lane_id)
-                    || original.result.as_ref().is_some_and(|r| {
-                        r.public_response.as_ref().is_some_and(|value| {
-                            let encoded = serde_json::to_vec(value).unwrap_or_default();
-                            value["id"] != original.response_id
-                                || value["status"] != "completed"
-                                || encoded.len() > MAX_ORIGINAL_OUTPUT
-                                || r.public_digest != Some(sha256_bytes(&encoded))
-                                || r.disposition != OriginalDisposition::Settled
+                    || original
+                        .intent
+                        .as_ref()
+                        .is_some_and(|i| !i.valid() || original.request.authority.is_none())
+                    || original.attempts.len() > MAX_ORIGINAL_ATTEMPTS
+                    || original
+                        .attempts
+                        .iter()
+                        .filter_map(|a| a.prepared.as_ref())
+                        .any(|p| {
+                            original
+                                .attempts
+                                .iter()
+                                .filter_map(|a| a.prepared.as_ref())
+                                .next()
+                                .is_some_and(|first| first.selection != p.selection)
                         })
+                    || original.attempts.iter().enumerate().any(|(i, a)| {
+                        !a.valid()
+                            || !original.matches_attempt(a)
+                            || original.attempts[..i]
+                                .iter()
+                                .any(|b| b.lane_id == a.lane_id || b.nonce == a.nonce)
+                            || data.originals.iter().any(|other| {
+                                other.response_id != original.response_id
+                                    && (other.owns_lane(&a.lane_id)
+                                        || other.attempts.iter().any(|b| b.nonce == a.nonce))
+                            })
+                            || (a.lane_id != original.lane_id
+                                && !data
+                                    .native_rejections
+                                    .iter()
+                                    .any(|r| r.matches_admission(a)))
+                    })
+                    || original.temporary_completed.as_ref().is_some_and(|n| {
+                        n.len() != 32
+                            || !n.bytes().all(|b| b.is_ascii_hexdigit())
+                            || original.intent.as_ref().is_none_or(|i| !i.temporary)
+                            || !original.attempts.iter().any(|a| {
+                                a.lane_id == original.lane_id
+                                    && a.nonce == *n
+                                    && a.temporary
+                                    && a.prepared.is_some()
+                            })
+                    })
+                    || original.result.as_ref().is_some_and(|r| {
+                        let proof = if original.intent.is_none() {
+                            true
+                        } else {
+                            let attempt = original
+                                .attempts
+                                .iter()
+                                .find(|a| a.lane_id == original.lane_id);
+                            match r.disposition {
+                                OriginalDisposition::NativeRejected => data
+                                    .native_rejections
+                                    .iter()
+                                    .any(|r| attempt.is_some_and(|a| r.matches_admission(a))),
+                                OriginalDisposition::NativeFailed
+                                | OriginalDisposition::NativeStopped => {
+                                    data.native_selections.iter().any(|n| {
+                                        original.accepts_receipt(n)
+                                            && attempt.is_some_and(|a| {
+                                                a.prepared
+                                                    .as_ref()
+                                                    .is_some_and(|p| p.selection == n.selection)
+                                            })
+                                            && n.outcome
+                                                == if r.disposition
+                                                    == OriginalDisposition::NativeFailed
+                                                {
+                                                    NativeOutcome::Failed
+                                                } else {
+                                                    NativeOutcome::Stopped
+                                                }
+                                    })
+                                }
+                                OriginalDisposition::TemporaryUnavailable => {
+                                    original.temporary_completed.is_some()
+                                }
+                                OriginalDisposition::Settled
+                                | OriginalDisposition::ProjectionUnavailable => {
+                                    original.temporary_completed.is_some()
+                                        || data.native_selections.iter().any(|n| {
+                                            original.accepts_receipt(n)
+                                                && n.outcome == NativeOutcome::Settled
+                                                && attempt.is_some_and(|a| {
+                                                    a.prepared
+                                                        .as_ref()
+                                                        .is_some_and(|p| p.selection == n.selection)
+                                                })
+                                        })
+                                }
+                            }
+                        };
+                        !proof
+                            || (r.disposition == OriginalDisposition::Settled)
+                                != r.public_digest.is_some()
+                            || (r.disposition != OriginalDisposition::Settled
+                                && r.compaction_summary_digest.is_some())
+                            || r.public_response.as_ref().is_some_and(|value| {
+                                let encoded = serde_json::to_vec(value).unwrap_or_default();
+                                value["id"] != original.response_id
+                                    || value["status"] != "completed"
+                                    || encoded.len() > MAX_ORIGINAL_OUTPUT
+                                    || r.public_digest != Some(sha256_bytes(&encoded))
+                                    || r.disposition != OriginalDisposition::Settled
+                            })
                     })
                     || data.originals.iter().skip(i + 1).any(|other| {
                         other.request.key == original.request.key
@@ -1659,6 +2893,42 @@ impl ResponseThreadMap {
                         .native_admissions
                         .iter()
                         .skip(i + 1)
+                        .any(|b| a.nonce == b.nonce)
+                    || data.originals.iter().any(|o| {
+                        o.attempts
+                            .iter()
+                            .any(|b| a.nonce == b.nonce && a.lane_id != b.lane_id)
+                    })
+                    || data.original_for_lane(&a.lane_id).is_some_and(|o| {
+                        o.lane_id != a.lane_id
+                            || !o.matches_attempt(a)
+                            || o.attempts
+                                .iter()
+                                .find(|b| b.lane_id == a.lane_id)
+                                .is_some_and(|b| {
+                                    a.nonce != b.nonce
+                                        || a.prepared != b.prepared
+                                        || a.chat_id
+                                            .as_ref()
+                                            .is_some_and(|c| b.chat_id.as_ref() != Some(c))
+                                })
+                            || a.prepared.as_ref().is_some_and(|p| {
+                                o.prior_prepared_selection()
+                                    .is_some_and(|prior| prior != &p.selection)
+                            })
+                    })
+                    || a.prepared.as_ref().is_some_and(|p| {
+                        !p.inputs.iter().any(|i| i.role == "user")
+                            && !data.originals.iter().any(|o| {
+                                o.lane_id == a.lane_id
+                                    && o.intent.is_some()
+                                    && o.request.purpose.utility()
+                            })
+                    })
+                    || data
+                        .native_admissions
+                        .iter()
+                        .skip(i + 1)
                         .any(|b| a.overlaps(b))
             })
         {
@@ -1666,15 +2936,87 @@ impl ResponseThreadMap {
                 "invalid or conflicting unresolved native admissions",
             ));
         }
-        if data.native_conflicts.len() > MAX_ORIGINAL_OPERATIONS
+        if data.native_conflicts.len() > MAX_ORIGINAL_OPERATIONS * 3
+            || data
+                .native_conflicts
+                .iter()
+                .filter(|c| data.original_for_lane(c.lane()).is_none())
+                .count()
+                > MAX_ORIGINAL_OPERATIONS
             || data.native_conflicts.iter().enumerate().any(|(i, r)| {
-                !r.valid_stored()
-                    || r.consumer.is_some()
-                    || data.native_conflicts.iter().skip(i + 1).any(|c| c == r)
-                    || !data
-                        .native_selections
-                        .iter()
-                        .any(|c| c.lane_id == r.lane_id || c.same_head(r))
+                data.native_conflicts.iter().skip(i + 1).any(|c| c == r)
+                    || match r {
+                        NativeConflict::Accepted(receipt) => {
+                            NativeTurnReceipt::from_value(&receipt.value()).as_ref()
+                                != Some(receipt)
+                                || (if let Some(o) = data
+                                    .original_for_lane(&receipt.lane_id)
+                                    .filter(|o| o.intent.is_some())
+                                {
+                                    !o.attempts.iter().any(|a| {
+                                        a.lane_id == receipt.lane_id
+                                            && a.matches_receipt(receipt)
+                                            && (data
+                                                .native_rejections
+                                                .iter()
+                                                .any(|r| r.matches_admission(a))
+                                                || data
+                                                    .native_selections
+                                                    .iter()
+                                                    .any(|r| r.lane_id == receipt.lane_id))
+                                    })
+                                } else {
+                                    !data.native_selections.iter().any(|c| {
+                                        c.lane_id == receipt.lane_id || c.same_head(receipt)
+                                    })
+                                })
+                        }
+                        NativeConflict::Temporary {
+                            temporary_completion:
+                                NativeTemporaryConflict {
+                                    lane_id,
+                                    nonce,
+                                    chat_id,
+                                },
+                        } => !data.original_for_lane(lane_id).is_some_and(|o| {
+                            o.attempts.iter().any(|a| {
+                                &a.lane_id == lane_id
+                                    && &a.nonce == nonce
+                                    && a.temporary
+                                    && a.prepared.is_some()
+                                    && !a.stop_confirmed
+                                    && chat_id
+                                        .as_ref()
+                                        .is_none_or(|c| native_token(&json!(c)).is_some())
+                                    && a.chat_id
+                                        .as_ref()
+                                        .is_none_or(|c| chat_id.as_ref() == Some(c))
+                                    && (data
+                                        .native_rejections
+                                        .iter()
+                                        .any(|r| r.matches_admission(a))
+                                        || data
+                                            .native_admissions
+                                            .iter()
+                                            .any(|b| b.lane_id == a.lane_id && b.nonce == a.nonce))
+                            })
+                        }),
+                        NativeConflict::Rejected { rejection } => {
+                            !rejection.valid()
+                                || !data.original_for_lane(&rejection.lane_id).is_some_and(|o| {
+                                    o.attempts.iter().any(|a| {
+                                        a.lane_id == rejection.lane_id
+                                            && rejection.contradicts_accepted(a, o)
+                                            && (data
+                                                .native_selections
+                                                .iter()
+                                                .any(|r| r.lane_id == a.lane_id)
+                                                || o.temporary_completed.as_deref()
+                                                    == Some(a.nonce.as_str()))
+                                    })
+                                })
+                        }
+                    }
             })
         {
             return Err(io::Error::other(
@@ -1684,7 +3026,7 @@ impl ResponseThreadMap {
         for (i, receipt) in data.native_selections.iter().enumerate() {
             let mut valid = receipt.clone();
             valid.conflicted = false;
-            if !valid.valid_stored()
+            if NativeTurnReceipt::from_value(&valid.value()).as_ref() != Some(&valid)
                 || data.native_selections.iter().skip(i + 1).any(|other| {
                     other.lane_id == receipt.lane_id
                         || (other.same_head(receipt)
@@ -1783,7 +3125,7 @@ impl ResponseThreadMap {
             "disk_schema":disk_schema,
             "state_identity":Self::state_path_identity(&path),
             "state_digest":digest.map(|d|d.iter().map(|b|format!("{b:02x}")).collect::<String>()),
-            "native_pending":data.native_admissions.len()+data.originals.iter().filter(|o|o.result.is_none()).count()+data.project_creates.iter().filter(|r|!r.verified).count()+data.title_attempts.iter().filter(|t|t.started&&t.result.is_none()).count()+data.native_selections.iter().filter(|r|r.consumer.as_ref().is_some_and(|c|c.commit_id.is_none())).count()+data.native_rejections.iter().filter(|r|r.consumer.as_ref().is_some_and(|c|c.commit_id.is_none())).count(),"bind":bind}),
+            "native_pending":data.native_admissions.len()+data.originals.iter().filter(|o|o.result.is_none()).count()+data.project_creates.iter().filter(|r|!r.verified).count()+data.title_attempts.iter().filter(|t|t.started&&t.result.is_none()).count(),"bind":bind}),
         )
     }
 
@@ -1932,14 +3274,6 @@ impl ResponseThreadMap {
                         && data.originals.iter().all(|o| o.result.is_some())
                         && data.project_creates.iter().all(|r| r.verified)
                         && data
-                            .native_selections
-                            .iter()
-                            .all(|r| r.consumer.as_ref().is_none_or(|c| c.commit_id.is_some()))
-                        && data
-                            .native_rejections
-                            .iter()
-                            .all(|r| r.consumer.as_ref().is_none_or(|c| c.commit_id.is_some()))
-                        && data
                             .title_attempts
                             .iter()
                             .all(|t| !t.started || t.result.is_some())
@@ -2030,28 +3364,6 @@ impl ResponseThreadMap {
         self.sync_store_directory()?;
         Ok(Some(r.clone()))
     }
-    /// Name discovery cannot adopt the possible effect of a previously
-    /// uncertain create, even for a different producer operation.
-    pub fn ensure_project_name_resolved(
-        &self,
-        owner: &crate::project::OwnerIdentity,
-        name: &str,
-    ) -> Result<()> {
-        let data = self.data.lock().map_err(|_| {
-            ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
-        })?;
-        if data
-            .project_creates
-            .iter()
-            .any(|r| &r.owner == owner && r.name == name && !r.verified)
-        {
-            return Err(ProviderError::unavailable(
-                "project_create_reconciliation_required",
-                "same scoped project name has an unresolved original creation",
-            ));
-        }
-        Ok(())
-    }
     pub fn reserve_project(&self, record: &crate::project::CreateRecord) -> Result<()> {
         self.update(|next| {
             if !record.valid() || record.assigned_id.is_some() || record.verified {
@@ -2137,6 +3449,9 @@ impl ResponseThreadMap {
                     "original binding owner unavailable",
                 )
             })?;
+        if state.lane_continuation_fenced(&receipt.lane_id) {
+            return Err(continuation_unavailable());
+        }
         let owner = crate::project::OwnerIdentity {
             account_id: receipt.selection.account_id.clone(),
             user_id: receipt.selection.user_id.clone().unwrap_or_default(),
@@ -2222,6 +3537,37 @@ impl ResponseThreadMap {
             ));
         }
         self.update(|next| {
+            if next.admission_continuation_fenced(&admission, None) {
+                return Err(continuation_unavailable());
+            }
+            if let Some(o) = next.original_for_lane(&admission.lane_id) {
+                if o.lane_id != admission.lane_id || !o.accepts_admission(&admission) {
+                    return Err(original_pending());
+                }
+            } else if next.originals.iter().any(|o| {
+                admission
+                    .response_key
+                    .as_deref()
+                    .is_some_and(|key| o.request.matches_thread_key(key))
+                    && o.result.is_none()
+            }) {
+                return Err(original_pending());
+            }
+            if next
+                .native_admissions
+                .iter()
+                .any(|a| a.nonce == admission.nonce)
+                || next
+                    .originals
+                    .iter()
+                    .any(|o| o.attempts.iter().any(|a| a.nonce == admission.nonce))
+                || next
+                    .native_rejections
+                    .iter()
+                    .any(|r| r.nonce == admission.nonce)
+            {
+                return Err(original_pending());
+            }
             if next
                 .native_selections
                 .iter()
@@ -2271,6 +3617,29 @@ impl ResponseThreadMap {
         })
     }
 
+    /// Only the durable owner may supply the retry pair. No wire caller
+    /// can override this evidence or create a second selection policy.
+    pub fn retry_prepared_selection(&self, lane: &str, nonce: &str) -> Result<Option<Value>> {
+        let data = self.data.lock().map_err(|_| original_pending())?;
+        data.native_gate(lane, nonce, None)?;
+        self.sync_store_directory()?;
+        Ok(data
+            .original_for_lane(lane)
+            .and_then(|o| o.prior_prepared_selection())
+            .map(NativeWireSelection::value))
+    }
+
+    /// Check the same preparation owner immediately before acknowledging
+    /// the admitted phase. This is not a second effect grant.
+    pub fn confirm_native_preparation(&self, lane: &str, nonce: &str) -> Result<()> {
+        let data = self.data.lock().map_err(|_| original_pending())?;
+        let a = data.native_gate(lane, nonce, None)?;
+        if a.prepared.is_none() || a.stop_confirmed {
+            return Err(original_pending());
+        }
+        self.sync_store_directory()
+    }
+
     pub fn prepare_native(&self, lane: &str, nonce: &str, prepared: NativePrepared) -> Result<()> {
         if NativePrepared::from_value(&prepared.value()).as_ref() != Some(&prepared) {
             return Err(ProviderError::bad_request(
@@ -2279,6 +3648,30 @@ impl ResponseThreadMap {
             ));
         }
         self.update(|next| {
+            next.native_gate(lane, nonce, Some(&prepared.selection))?;
+            let original = next.original_for_lane(lane);
+            if original.is_some_and(|o| o.lane_id != lane) {
+                return Err(original_conflict());
+            }
+            if original
+                .and_then(|o| o.prior_prepared_selection())
+                .is_some_and(|p| p != &prepared.selection)
+            {
+                return Err(ProviderError::unavailable(
+                    "original_preparation_conflict",
+                    "retry must preserve the previously prepared effective selection",
+                ));
+            }
+            if original.and_then(|o| o.intent.as_ref()).is_some_and(|i| {
+                i.parent != prepared.parent_id || i.candidate_inputs != prepared.inputs
+            }) || (!prepared.inputs.iter().any(|i| i.role == "user")
+                && !original.is_some_and(|o| o.request.purpose.utility()))
+            {
+                return Err(ProviderError::unavailable(
+                    "original_preparation_conflict",
+                    "native preparation changed the frozen parent or inputs",
+                ));
+            }
             let admission = next
                 .native_admissions
                 .iter_mut()
@@ -2334,6 +3727,15 @@ impl ResponseThreadMap {
             if let Some(chat) = chat {
                 if native_token(&json!(chat)).is_none()
                     || updated.chat_id.as_deref().is_some_and(|c| c != chat)
+                    || next
+                        .original_for_lane(lane)
+                        .and_then(|o| {
+                            o.attempts
+                                .iter()
+                                .find(|a| a.lane_id == lane && a.nonce == nonce)
+                        })
+                        .and_then(|a| a.chat_id.as_deref())
+                        .is_some_and(|c| c != chat)
                 {
                     return Err(ProviderError::unavailable(
                         "native_reconciliation_required",
@@ -2372,7 +3774,33 @@ impl ResponseThreadMap {
             ));
         }
         let mut committed = rejection.clone();
+        let mut contradiction = false;
         self.update(|next| {
+            if let Some(original) = next.original_for_lane(&rejection.lane_id) {
+                if let Some(a) = original
+                    .attempts
+                    .iter()
+                    .find(|a| a.lane_id == rejection.lane_id)
+                {
+                    if next
+                        .native_selections
+                        .iter()
+                        .any(|r| r.lane_id == rejection.lane_id)
+                        || (original.temporary_completed.as_deref() == Some(a.nonce.as_str()))
+                    {
+                        if !rejection.contradicts_accepted(a, original) {
+                            return Err(original_pending());
+                        }
+                        contradiction = true;
+                        return next.retain_conflict(NativeConflict::Rejected {
+                            rejection: rejection.clone(),
+                        });
+                    }
+                }
+            }
+            if next.lane_conflicted(&rejection.lane_id) {
+                return Err(original_conflict());
+            }
             if let Some(existing) = next
                 .native_rejections
                 .iter()
@@ -2382,10 +3810,6 @@ impl ResponseThreadMap {
                 // The first committed reason and deadline remain authoritative.
                 let mut expected = rejection.clone();
                 expected.retry_after = existing.retry_after.clone();
-                if let (Some(actual), Some(old)) = (&mut expected.consumer, &existing.consumer) {
-                    // The consumer commit is not a second rejection identity.
-                    actual.commit_id = old.commit_id.clone();
-                }
                 if existing != &expected {
                     return Err(ProviderError::unavailable(
                         "native_rejection_conflict",
@@ -2415,7 +3839,22 @@ impl ResponseThreadMap {
                     "accepted turn cannot be rejected before effect",
                 ));
             }
-            next.native_admissions.remove(pos);
+            let admission = next.native_admissions.remove(pos);
+            if let Some(o) = next
+                .originals
+                .iter_mut()
+                .find(|o| o.lane_id == rejection.lane_id)
+            {
+                if o.result.is_some() || o.temporary_completed.is_some() {
+                    return Err(original_pending());
+                }
+                if o.intent.is_some() {
+                    o.archive_attempt(admission, None)?;
+                }
+                o.result = Some(OriginalResult::unavailable(
+                    OriginalDisposition::NativeRejected,
+                ));
+            }
             next.native_rejections.push_back(rejection);
             if next.native_rejections.len() > MAX_ORIGINAL_OPERATIONS {
                 return Err(ProviderError::unavailable(
@@ -2425,6 +3864,9 @@ impl ResponseThreadMap {
             }
             Ok(true)
         })?;
+        if contradiction {
+            return Err(original_conflict());
+        }
         Ok(committed)
     }
 
@@ -2566,82 +4008,35 @@ impl ResponseThreadMap {
         })
     }
 
-    pub fn consumer_receipt(&self, lane: &str) -> Result<Value> {
-        let state = self.data.lock().map_err(|_| {
-            ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
-        })?;
-        self.sync_store_directory()?;
-        if let Some(r) = state.native_selections.iter().find(|r| r.lane_id == lane) {
-            if state.conflicted(r) {
-                return Err(ProviderError::unavailable(
-                    "native_consumer_receipt_conflict",
-                    "original disposition has a separate contradiction fence",
-                ));
-            }
-            if r.consumer.is_some() {
-                return Ok(r.observation());
-            }
-        }
-        if let Some(r) = state
-            .native_rejections
-            .iter()
-            .find(|r| r.lane_id == lane && r.consumer.is_some())
-        {
-            return Ok(r.value());
-        }
-        Err(ProviderError::unavailable(
-            "native_consumer_receipt_unavailable",
-            "exact terminal consumer receipt unavailable",
-        ))
-    }
-    pub fn acknowledge_consumer(&self, lane: &str, ack: &NativeAck) -> Result<Value> {
-        if !ack.valid() {
-            return Err(ProviderError::bad_request(
-                "native_consumer_ack_invalid",
-                "invalid exact consumer ACK",
-            ));
-        }
-        self.update(|next| {
-            if let Some(i) = next
-                .native_selections
-                .iter()
-                .position(|r| r.lane_id == lane)
-            {
-                if next.conflicted(&next.native_selections[i]) {
-                    return Err(ProviderError::unavailable(
-                        "native_consumer_receipt_conflict",
-                        "original disposition has a separate contradiction fence",
-                    ));
-                }
-                let r = &mut next.native_selections[i];
-                let original = r.value();
-                if let Some(c) = r.consumer.as_mut() {
-                    return c.acknowledge(&original, ack);
-                }
-            }
-            if let Some(r) = next
-                .native_rejections
-                .iter_mut()
-                .find(|r| r.lane_id == lane)
-            {
-                let original = r.original_value();
-                if let Some(c) = r.consumer.as_mut() {
-                    return c.acknowledge(&original, ack);
-                }
-            }
-            Err(ProviderError::unavailable(
-                "native_consumer_receipt_unavailable",
-                "exact terminal consumer receipt unavailable",
-            ))
-        })?;
-        self.consumer_receipt(lane)
-    }
     pub fn native_lane_evidence(&self, lane: &str) -> Result<NativeLaneEvidence> {
         let state = self.data.lock().map_err(|_| {
             ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
         })?;
         self.sync_store_directory()?;
+        if state.conflict_write_pending && state.lane_conflicted(lane) {
+            return Err(original_pending());
+        }
+        let continuation_unavailable = state.lane_continuation_fenced(lane);
         Ok(NativeLaneEvidence {
+            conflicted: state.lane_conflicted(lane),
+            continuation_unavailable,
+            continuation_blocks_projection: continuation_unavailable
+                && (state.native_admissions.iter().any(|a| a.lane_id == lane)
+                    || state.original_for_lane(lane).is_some_and(|o| {
+                        o.result
+                            .as_ref()
+                            .is_none_or(|r| r.disposition != OriginalDisposition::Settled)
+                    })),
+            archived_attempt: state
+                .original_for_lane(lane)
+                .and_then(|o| o.attempts.iter().find(|a| a.lane_id == lane))
+                .cloned(),
+            temporary_completed: state
+                .originals
+                .iter()
+                .find(|o| o.lane_id == lane && o.temporary_completed.is_some())
+                .and_then(|o| o.attempts.iter().find(|a| a.lane_id == lane))
+                .cloned(),
             rejection: state
                 .native_rejections
                 .iter()
@@ -2660,6 +4055,42 @@ impl ResponseThreadMap {
         })
     }
 
+    /// Invalidate only still-active local attempts whose continuation is
+    /// fenced. This is not cancellation or remote cessation evidence.
+    pub fn conflicted_native_attempts(&self) -> Result<Vec<Value>> {
+        let state = self.data.lock().map_err(|_| original_pending())?;
+        let fence = state.continuation_fence();
+        Ok(state
+            .native_admissions
+            .iter()
+            .filter(|a| fence.admission_fenced(&state, a, None))
+            .map(|a| json!({"lane_id":a.lane_id,"nonce":a.nonce}))
+            .collect())
+    }
+
+    pub fn native_attempt_for_event(
+        &self,
+        lane: &str,
+        nonce: &str,
+    ) -> Result<Option<NativeAdmission>> {
+        let state = self.data.lock().map_err(|_| original_pending())?;
+        self.sync_store_directory()?;
+        Ok(state
+            .original_for_lane(lane)
+            .and_then(|o| {
+                o.attempts
+                    .iter()
+                    .find(|a| a.lane_id == lane && a.nonce == nonce)
+            })
+            .or_else(|| {
+                state
+                    .native_admissions
+                    .iter()
+                    .find(|a| a.lane_id == lane && a.nonce == nonce)
+            })
+            .cloned())
+    }
+
     #[cfg(test)]
     pub fn native_rejection(&self, lane: &str) -> Result<Option<NativeRejection>> {
         let state = self.data.lock().map_err(|_| {
@@ -2676,27 +4107,102 @@ impl ResponseThreadMap {
         Ok(receipt)
     }
 
-    /// The only receipt-free release is an isolated temporary completion.
-    pub fn release_temporary(&self, lane: &str, nonce: &str) -> Result<()> {
+    /// Commit positive temporary cessation before releasing the admission.
+    /// The active Responses lease still exclusively owns public projection.
+    pub fn release_temporary(&self, proof: NativeTemporaryCompletion) -> Result<()> {
+        let mut contradiction = false;
         self.update(|next| {
+            let lane = &proof.lane_id;
+            if let Some(a) = next
+                .original_for_lane(lane)
+                .and_then(|o| o.attempts.iter().find(|a| proof.matches_admission(a)))
+            {
+                if next
+                    .native_rejections
+                    .iter()
+                    .any(|r| r.matches_admission(a))
+                {
+                    contradiction = true;
+                    return next.retain_conflict(NativeConflict::Temporary {
+                        temporary_completion: NativeTemporaryConflict {
+                            lane_id: lane.clone(),
+                            nonce: proof.nonce.clone(),
+                            chat_id: proof.chat_id.clone(),
+                        },
+                    });
+                }
+            }
+            if next.lane_conflicted(lane) {
+                // A possible effect on an already-fenced retry is not a
+                // new grant or public settlement. Retain its exact fact.
+                if let Some(a) = next
+                    .native_admissions
+                    .iter()
+                    .find(|a| proof.matches_admission(a))
+                    .cloned()
+                {
+                    if let Some(o) = next.originals.iter_mut().find(|o| o.lane_id == *lane) {
+                        if !o.matches_attempt(&a) {
+                            return Err(original_pending());
+                        }
+                        o.archive_attempt(a, proof.chat_id.as_deref())?;
+                        contradiction = true;
+                        return next.retain_conflict(NativeConflict::Temporary {
+                            temporary_completion: NativeTemporaryConflict {
+                                lane_id: lane.clone(),
+                                nonce: proof.nonce.clone(),
+                                chat_id: proof.chat_id.clone(),
+                            },
+                        });
+                    }
+                }
+                return Err(original_conflict());
+            }
             let Some(pos) = next
                 .native_admissions
                 .iter()
-                .position(|a| a.lane_id == lane && a.nonce == nonce)
+                .position(|a| &a.lane_id == lane && a.nonce == proof.nonce)
             else {
+                if let Some(o) = next.original_for_lane(lane) {
+                    if o.temporary_completed.as_deref() != Some(proof.nonce.as_str())
+                        || !o
+                            .attempts
+                            .iter()
+                            .any(|a| proof.matches_admission(a) && a.chat_id == proof.chat_id)
+                    {
+                        return Err(original_pending());
+                    }
+                } else if next.native_admissions.iter().any(|a| &a.lane_id == lane)
+                    || next.native_rejections.iter().any(|r| &r.lane_id == lane)
+                {
+                    return Err(original_pending());
+                }
+                // Non-original control temporaries have no retained chat.
                 return Ok(false);
             };
-            if !next.native_admissions[pos].temporary
-                || next.native_selections.iter().any(|r| r.lane_id == lane)
+            let admission = next.native_admissions[pos].clone();
+            if !proof.matches_admission(&admission)
+                || next.native_selections.iter().any(|r| &r.lane_id == lane)
             {
-                return Err(ProviderError::unavailable(
-                    "native_reconciliation_required",
-                    "only an isolated temporary completion may release without a receipt",
-                ));
+                return Err(original_pending());
+            }
+            if let Some(o) = next.originals.iter_mut().find(|o| &o.lane_id == lane) {
+                if o.result.is_some()
+                    || o.intent.as_ref().is_none_or(|i| !i.temporary)
+                    || !o.matches_attempt(&admission)
+                {
+                    return Err(original_pending());
+                }
+                o.archive_attempt(admission, proof.chat_id.as_deref())?;
+                o.temporary_completed = Some(proof.nonce.clone());
             }
             next.native_admissions.remove(pos);
             Ok(true)
-        })
+        })?;
+        if contradiction {
+            return Err(original_conflict());
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2709,6 +4215,25 @@ impl ResponseThreadMap {
             .map(|r| state.visible_receipt(r))
     }
 
+    pub fn continuation_bindings(&self, lane: &str, nonce: &str, chat: &str) -> Result<Vec<Value>> {
+        let state = self.data.lock().map_err(|_| original_pending())?;
+        let a = state.native_gate(lane, nonce, None)?;
+        if ![a.chat_id.as_deref(), a.source_chat.as_deref()].contains(&Some(chat)) {
+            return Err(original_pending());
+        }
+        self.sync_store_directory()?;
+        let fence = state.continuation_fence();
+        Ok(state
+            .native_selections
+            .iter()
+            .filter(|r| {
+                r.chat_id == chat && r.outcome == NativeOutcome::Settled && !fence.receipt_fenced(r)
+            })
+            .map(NativeTurnReceipt::value)
+            .collect())
+    }
+
+    #[cfg(test)]
     pub fn native_bindings(&self, chat: &str) -> Result<Vec<Value>> {
         let state = self.data.lock().map_err(|_| {
             ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
@@ -2753,35 +4278,37 @@ impl ResponseThreadMap {
         nonce: Option<&str>,
         recovery: Option<&HashSet<String>>,
     ) -> Result<()> {
-        if !receipt.valid_stored() {
+        if NativeTurnReceipt::from_value(&receipt.value()).as_ref() != Some(&receipt) {
             return Err(ProviderError::internal(
                 "native_selection_receipt_invalid",
                 "invalid native selection receipt",
             ));
         }
         let mut conflict = false;
+        let mut continuation_blocked = false;
         self.update(|next| {
             let admission = next
                 .native_admissions
                 .iter()
                 .find(|a| a.lane_id == receipt.lane_id)
                 .cloned();
-            let exact_existing = next
-                .native_selections
-                .iter()
-                .any(|r| r.same_effect(&receipt));
-            if !exact_existing
-                && (nonce.is_none()
-                    || admission
-                        .as_ref()
-                        .is_some_and(|a| nonce != Some(a.nonce.as_str())))
+            let original = next.original_for_lane(&receipt.lane_id);
+            let archived =
+                original.and_then(|o| o.attempts.iter().find(|a| a.lane_id == receipt.lane_id));
+            let proof = archived.or(admission.as_ref());
+            let exact_existing = next.native_selections.iter().any(|r| r == &receipt);
+            if (!exact_existing && nonce.is_none())
+                || (nonce.is_some() && proof.is_some_and(|a| nonce != Some(a.nonce.as_str())))
+                || (!exact_existing
+                    && original.is_some_and(|o| o.intent.is_some())
+                    && proof.is_none())
             {
                 return Err(ProviderError::unavailable(
                     "native_selection_receipt_unadmitted",
                     "receipt does not match original admission nonce",
                 ));
             }
-            if admission.as_ref().is_some_and(|a| {
+            if proof.is_some_and(|a| {
                 a.temporary
                     || a.chat_id.as_ref().is_some_and(|c| c != &receipt.chat_id)
                     || a.prepared
@@ -2797,12 +4324,25 @@ impl ResponseThreadMap {
                 && (!exact_existing
                     && (recovery.is_none()
                         || (receipt.outcome == NativeOutcome::Stopped
-                            && !admission.as_ref().is_some_and(|a| a.stop_confirmed))))
+                            && !proof.is_some_and(|a| a.stop_confirmed))))
             {
                 return Err(ProviderError::unavailable(
                     "native_reconciliation_required",
                     "terminal effect lacks original owner recovery proof",
                 ));
+            }
+            if let Some(a) = archived {
+                if next
+                    .native_rejections
+                    .iter()
+                    .any(|r| r.matches_admission(a))
+                {
+                    // A later accepted fact contradicts positive no-effect
+                    // evidence. Do not install it as a selection or rewrite
+                    // the previous attempt/result, even after a retry.
+                    conflict = true;
+                    return next.retain_conflict(NativeConflict::Accepted(receipt.clone()));
+                }
             }
             if admission.is_none()
                 && !next
@@ -2815,93 +4355,126 @@ impl ResponseThreadMap {
                     "no original native admission or receipt",
                 ));
             }
+            if let Some(o) = original {
+                if !o.accepts_receipt(&receipt) {
+                    return Err(original_pending());
+                }
+            }
             let existing_lane = next
                 .native_selections
                 .iter()
                 .any(|r| r.lane_id == receipt.lane_id);
-            let exact = next
-                .native_selections
-                .iter()
-                .any(|r| r.same_effect(&receipt));
+            let exact = next.native_selections.iter().any(|r| r == &receipt);
             conflict = next.conflicted(&receipt)
                 || next.native_selections.iter().any(|r| {
-                    !r.same_effect(&receipt)
-                        && (r.lane_id == receipt.lane_id || r.same_head(&receipt))
+                    r != &receipt && (r.lane_id == receipt.lane_id || r.same_head(&receipt))
                 });
             let mut changed = false;
-            if conflict
-                && !exact
-                && !next
-                    .native_conflicts
-                    .iter()
-                    .any(|r| r.same_effect(&receipt))
-            {
-                if next.native_conflicts.len() >= MAX_ORIGINAL_OPERATIONS {
-                    return Err(ProviderError::unavailable(
-                        "native_selection_store_full",
-                        "contradiction retention quota exhausted",
-                    ));
+            if conflict && !exact {
+                // An already-fenced retry may still produce an actual
+                // accepted effect. Retain its exact fact without publishing
+                // a binding or marking the original recovered.
+                if let Some(a) = admission.clone() {
+                    if let Some(o) = next
+                        .originals
+                        .iter_mut()
+                        .find(|o| o.lane_id == receipt.lane_id)
+                    {
+                        if o.intent.is_some() {
+                            if !o.matches_attempt(&a) {
+                                return Err(original_pending());
+                            }
+                            o.archive_attempt(a, Some(&receipt.chat_id))?;
+                        }
+                    }
                 }
-                let mut c = receipt.clone();
-                c.consumer = None;
-                next.native_conflicts.push(c);
-                changed = true;
+                changed |= next.retain_conflict(NativeConflict::Accepted(receipt.clone()))?;
             }
             if !existing_lane && !exact {
-                let mut original = receipt.clone();
-                original.consumer = admission.as_ref().and_then(|a| a.consumer.clone());
-                next.native_selections.push_back(original);
+                next.native_selections.push_back(receipt.clone());
                 changed = true;
             }
             if !conflict {
-                if let (Some(active), Some(admission)) = (recovery, admission.as_ref()) {
-                    if let (Some(key), Some(input)) =
-                        (&admission.response_key, &admission.response_input)
-                    {
-                        if !active.contains(key)
-                            && !next.entries.iter().any(|(k, e)| {
-                                k == key && Self::response_matches_receipt(e, &receipt)
-                            })
+                let original = next
+                    .originals
+                    .iter()
+                    .position(|o| o.lane_id == receipt.lane_id);
+                continuation_blocked = next.lane_continuation_fenced(&receipt.lane_id)
+                    && (!exact || admission.is_some());
+                if let Some(pos) = original {
+                    if next.originals[pos].intent.is_some() {
+                        if let Some(admission) = admission.clone() {
+                            if !next.originals[pos].matches_attempt(&admission) {
+                                return Err(original_pending());
+                            }
+                            let before = next.originals[pos].attempts.len();
+                            next.originals[pos]
+                                .archive_attempt(admission, Some(&receipt.chat_id))?;
+                            changed |= next.originals[pos].attempts.len() != before;
+                        }
+                    }
+                    if recovery.is_some_and(|active| {
+                        !active.contains(&next.originals[pos].request.thread_key)
+                    }) {
+                        changed |= Self::recover_original_at(next, pos)?;
+                    }
+                }
+                if original.is_none() && !continuation_blocked {
+                    if let (Some(active), Some(admission)) = (recovery, admission.as_ref()) {
+                        if let (Some(key), Some(input)) =
+                            (&admission.response_key, &admission.response_input)
                         {
-                            // Original admission already owns this session;
-                            // record the submitted input, never guessed output.
-                            let entry = ThreadEntry {
-                                chat_id: receipt.chat_id.clone(),
-                                account_id: Some(receipt.selection.account_id.clone()),
-                                project_id: receipt.selection.project_id.clone(),
-                                input_len: input.len,
-                                prefix_sha256: input.digest,
-                                native: Some(ThreadBinding {
-                                    response_id: next
-                                        .originals
-                                        .iter()
-                                        .find(|o| o.lane_id == receipt.lane_id)
-                                        .map(|o| o.response_id.clone())
-                                        .unwrap_or_else(|| receipt.lane_id.clone()),
-                                    lane_id: Some(receipt.lane_id.clone()),
-                                    remote_head: Some(receipt.remote_head.clone()),
-                                    request_input_len: input.len,
-                                    request_input_sha256: input.digest,
-                                    output_unavailable: true,
-                                }),
-                            };
-                            if let Some(pos) = next.entries.iter().position(|(k, _)| k == key) {
-                                next.entries.remove(pos);
+                            if !active.contains(key)
+                                && !next.entries.iter().any(|(k, e)| {
+                                    k == key && Self::response_matches_receipt(e, &receipt)
+                                })
+                            {
+                                // Original admission already owns this session;
+                                // record the submitted input, never guessed output.
+                                let entry = ThreadEntry {
+                                    chat_id: receipt.chat_id.clone(),
+                                    account_id: Some(receipt.selection.account_id.clone()),
+                                    project_id: receipt.selection.project_id.clone(),
+                                    input_len: input.len,
+                                    prefix_sha256: input.digest,
+                                    native: Some(ThreadBinding {
+                                        response_id: next
+                                            .originals
+                                            .iter()
+                                            .find(|o| o.lane_id == receipt.lane_id)
+                                            .map(|o| o.response_id.clone())
+                                            .unwrap_or_else(|| receipt.lane_id.clone()),
+                                        lane_id: Some(receipt.lane_id.clone()),
+                                        remote_head: Some(receipt.remote_head.clone()),
+                                        request_input_len: input.len,
+                                        request_input_sha256: input.digest,
+                                        output_unavailable: true,
+                                    }),
+                                };
+                                if let Some(pos) = next.entries.iter().position(|(k, _)| k == key) {
+                                    next.entries.remove(pos);
+                                }
+                                next.entries.push_back((key.clone(), entry));
+                                if next.entries.len() > MAX_CURRENT_BINDINGS {
+                                    return Err(ProviderError::unavailable(
+                                        "response_thread_map_full",
+                                        "current binding quota exhausted",
+                                    ));
+                                }
+                                changed = true;
                             }
-                            next.entries.push_back((key.clone(), entry));
-                            if next.entries.len() > MAX_CURRENT_BINDINGS {
-                                return Err(ProviderError::unavailable(
-                                    "response_thread_map_full",
-                                    "current binding quota exhausted",
-                                ));
-                            }
-                            changed = true;
                         }
                     }
                 }
                 let before = next.native_admissions.len();
                 next.native_admissions.retain(|a| {
-                    a.lane_id != receipt.lane_id
+                    if a.lane_id != receipt.lane_id {
+                        return true;
+                    }
+                    if let Some(o) = next.originals.iter().find(|o| o.lane_id == a.lane_id) {
+                        return o.result.is_none();
+                    }
+                    continuation_blocked
                         || a.response_key.as_ref().is_some_and(|key| {
                             !next.entries.iter().any(|(k, e)| {
                                 k == key && Self::response_matches_receipt(e, &receipt)
@@ -2926,6 +4499,9 @@ impl ResponseThreadMap {
                 "conflicting original lane or conversation head",
             ));
         }
+        if continuation_blocked {
+            return Err(continuation_unavailable());
+        }
         Ok(())
     }
 
@@ -2940,61 +4516,80 @@ impl ResponseThreadMap {
 
     pub fn record(&self, entries: impl IntoIterator<Item = (String, ThreadEntry)>) -> Result<()> {
         self.update(|next| {
-            for (key, entry) in entries {
-                let lane = entry.native.as_ref().map(|n| n.original_lane());
-                if next.native_admissions.iter().any(|a| {
-                    a.response_key.as_ref() == Some(&key) && Some(a.lane_id.as_str()) != lane
-                }) {
+            Self::record_entries(next, entries)?;
+            Ok(true)
+        })
+    }
+    fn record_entries(
+        next: &mut ThreadFile,
+        entries: impl IntoIterator<Item = (String, ThreadEntry)>,
+    ) -> Result<()> {
+        for (key, entry) in entries {
+            let lane = entry.native.as_ref().map(|n| n.original_lane());
+            if next.thread_continuation_fenced(&key)
+                || lane.is_some_and(|l| next.lane_continuation_fenced(l))
+            {
+                return Err(continuation_unavailable());
+            }
+            if next
+                .native_admissions
+                .iter()
+                .any(|a| a.response_key.as_ref() == Some(&key) && Some(a.lane_id.as_str()) != lane)
+            {
+                return Err(ProviderError::unavailable(
+                    "native_reconciliation_required",
+                    "cannot replace another unresolved response disposition",
+                ));
+            }
+            if let Some(a) = next
+                .native_admissions
+                .iter()
+                .find(|a| Some(a.lane_id.as_str()) == lane)
+            {
+                if a.response_key.as_deref() != Some(key.as_str())
+                    || a.chat_id.as_ref().is_some_and(|c| c != &entry.chat_id)
+                    || a.response_input.as_ref().is_none_or(|input| {
+                        entry.native.as_ref().is_none_or(|n| {
+                            n.request_input_len != input.len
+                                || n.request_input_sha256 != input.digest
+                        })
+                    })
+                {
                     return Err(ProviderError::unavailable(
                         "native_reconciliation_required",
-                        "cannot replace another unresolved response disposition",
-                    ));
-                }
-                if let Some(a) = next
-                    .native_admissions
-                    .iter()
-                    .find(|a| Some(a.lane_id.as_str()) == lane)
-                {
-                    if a.response_key.as_deref() != Some(key.as_str())
-                        || a.chat_id.as_ref().is_some_and(|c| c != &entry.chat_id)
-                        || a.response_input.as_ref().is_none_or(|input| {
-                            entry.native.as_ref().is_none_or(|n| {
-                                n.request_input_len != input.len
-                                    || n.request_input_sha256 != input.digest
-                            })
-                        })
-                    {
-                        return Err(ProviderError::unavailable(
-                            "native_reconciliation_required",
-                            "response disposition does not match original admission",
-                        ));
-                    }
-                }
-                if next
-                    .native_selections
-                    .iter()
-                    .any(|r| !next.conflicted(r) && Self::response_matches_receipt(&entry, r))
-                {
-                    next.native_admissions
-                        .retain(|a| Some(a.lane_id.as_str()) != lane);
-                }
-                if let Some(pos) = next
-                    .entries
-                    .iter()
-                    .position(|(existing, _)| existing == &key)
-                {
-                    next.entries.remove(pos);
-                }
-                next.entries.push_back((key, entry));
-                if next.entries.len() > MAX_CURRENT_BINDINGS {
-                    return Err(ProviderError::unavailable(
-                        "response_thread_map_full",
-                        "current binding quota exhausted",
+                        "response disposition does not match original admission",
                     ));
                 }
             }
-            Ok(true)
-        })
+            if next
+                .native_selections
+                .iter()
+                .any(|r| !next.conflicted(r) && Self::response_matches_receipt(&entry, r))
+            {
+                next.native_admissions.retain(|a| {
+                    Some(a.lane_id.as_str()) != lane
+                        || next
+                            .originals
+                            .iter()
+                            .any(|o| o.lane_id == a.lane_id && o.result.is_none())
+                });
+            }
+            if let Some(pos) = next
+                .entries
+                .iter()
+                .position(|(existing, _)| existing == &key)
+            {
+                next.entries.remove(pos);
+            }
+            next.entries.push_back((key, entry));
+            if next.entries.len() > MAX_CURRENT_BINDINGS {
+                return Err(ProviderError::unavailable(
+                    "response_thread_map_full",
+                    "current binding quota exhausted",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn update(&self, change: impl FnOnce(&mut ThreadFile) -> Result<bool>) -> Result<()> {
@@ -3002,12 +4597,13 @@ impl ResponseThreadMap {
             ProviderError::internal("response_thread_map_write", "thread map lock poisoned")
         })?;
         let mut next = guard.clone();
-        if !change(&mut next)? {
+        if !change(&mut next)? && !guard.conflict_write_pending {
             // A prior rename followed by directory sync failure remains a
             // no-replay receipt; re-establish durability before success.
             self.sync_store_directory()?;
             return Ok(());
         }
+        next.conflict_write_pending = false;
         if let Some((path, _)) = &self.store {
             let bytes = serde_json::to_vec(&next).map_err(|err| {
                 ProviderError::internal("response_thread_map_write", err.to_string())
@@ -3034,6 +4630,10 @@ impl ResponseThreadMap {
             };
             if let Err(err) = write() {
                 let _ = fs::remove_file(&tmp);
+                if next.native_conflicts != guard.native_conflicts {
+                    next.conflict_write_pending = true;
+                    *guard = next;
+                }
                 return Err(ProviderError::internal(
                     "response_thread_map_write",
                     err.to_string(),
@@ -3053,7 +4653,7 @@ impl ResponseThreadMap {
 }
 
 #[cfg(test)]
-mod native_receipt_tests {
+pub(crate) mod native_receipt_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -3083,7 +4683,6 @@ mod native_receipt_tests {
             temporary: false,
             prepared: None,
             stop_confirmed: false,
-            consumer: None,
         }
     }
     fn prepared(receipt: &NativeTurnReceipt) -> NativePrepared {
@@ -3441,26 +5040,64 @@ mod native_receipt_tests {
             account_id: "account-fixture".into(),
             user_id: "user-fixture".into(),
         };
+        let authority = crate::producer::ProducerAuthority {
+            route: "fixture".into(),
+            scope: "scope".into(),
+            corpus_id: Some("corpus".into()),
+            installation_id: Some("install".into()),
+            wire_only: true,
+            persistent: None,
+        };
+        map.provision_producer_cohort(authority.clone()).unwrap();
+        let intent = || OriginalIntent {
+            project_scope: crate::producer::ProjectScope::Existing {
+                project_id: "g-p-fixture".into(),
+            },
+            prior: None,
+            input: Some(NativeResponseInput {
+                len: 1,
+                digest: [7; 32],
+            }),
+            parent: "parent".into(),
+            candidate_digest: [1; 32],
+            candidate_inputs: vec![NativeInputIdentity {
+                id: "original-user".into(),
+                role: "user".into(),
+            }],
+            evidence_digest: None,
+            physical_rollout: None,
+            cwd: None,
+            model: None,
+            effort: None,
+            temporary: false,
+        };
         let request = |i: usize| OriginalRequest {
-            key: format!("raw:scope:op{i}"),
-            thread_key: format!("raw:scope:thread{i}"),
-            turn_key: format!("raw:scope:op{i}"),
+            key: format!("raw:\"op{i}\""),
+            thread_key: format!("raw:\"thread{i}\""),
+            turn_key: format!("raw:\"op{i}\""),
             purpose: Purpose::Raw,
             window: None,
             scope: "scope".into(),
             fingerprint: sha256_bytes(i.to_string().as_bytes()),
+            authority: Some(authority.clone()),
         };
         for i in 0..520 {
             let op = request(i);
             let response = format!("resp_{i}");
             let lane = format!("lane_{i}");
-            map.reserve_original(&op, &response, &lane, true, None, &owner)
+            map.reserve_original(&op, &response, &lane, true, None, &owner, intent(), false)
                 .unwrap();
             map.bind_original_project(&op, Some("g-p-fixture".into()))
                 .unwrap();
-            let r = receipt(&lane, &format!("head-{i}"), "max");
-            record_fixture(&map, r).unwrap();
-            map.record([(
+            let mut r = receipt(&lane, &format!("head-{i}"), "max");
+            r.selection.user_id = Some("user-fixture".into());
+            let mut a = admission(&lane, Some(&op.thread_key));
+            a.chat_id = None;
+            a.expected_user_id = Some("user-fixture".into());
+            map.reserve_native(a.clone()).unwrap();
+            map.prepare_native(&lane, &a.nonce, prepared(&r)).unwrap();
+            map.record_native(r, Some(&a.nonce)).unwrap();
+            let entry = (
                 op.thread_key.clone(),
                 ThreadEntry {
                     chat_id: "chat-fixture".into(),
@@ -3477,11 +5114,11 @@ mod native_receipt_tests {
                         output_unavailable: false,
                     }),
                 },
-            )])
-            .unwrap();
+            );
             map.settle_original(
                 &op,
                 Some(&json!({"id":response,"status":"completed","output":[]})),
+                Some(entry),
             )
             .unwrap();
         }
@@ -3508,9 +5145,176 @@ mod native_receipt_tests {
                 "lane_replay",
                 true,
                 None,
-                &owner
+                &owner,
+                intent(),
+                false,
             )
             .is_err());
+    }
+
+    #[test]
+    fn original_phase_fault_prefix_first_and_legacy_newer_head_recovery() {
+        use crate::{
+            producer::{OriginalRequest, ProducerAuthority, ProjectScope, Purpose},
+            project::OwnerIdentity,
+        };
+        for legacy in [false, true] {
+            let dir =
+                std::env::temp_dir().join(format!("original-fault-{}", random_hex(8).unwrap()));
+            crate::config::ensure_private_dir(&dir).unwrap();
+            let path = dir.join("response_threads.json");
+            let saved = dir.join("saved");
+            let map = ResponseThreadMap::open(&dir).unwrap();
+            let authority = ProducerAuthority {
+                route: "fixture".into(),
+                scope: "scope".into(),
+                corpus_id: Some("corpus".into()),
+                installation_id: Some("install".into()),
+                wire_only: true,
+                persistent: None,
+            };
+            map.provision_producer_cohort(authority.clone()).unwrap();
+            let op = OriginalRequest {
+                key: "raw:\"op\"".into(),
+                thread_key: "raw:\"thread\"".into(),
+                turn_key: "raw:\"op\"".into(),
+                purpose: Purpose::Raw,
+                window: None,
+                scope: "scope".into(),
+                fingerprint: [3; 32],
+                authority: Some(authority),
+            };
+            let owner = OwnerIdentity {
+                account_id: "account-fixture".into(),
+                user_id: "user-fixture".into(),
+            };
+            let intent = OriginalIntent {
+                project_scope: ProjectScope::Existing {
+                    project_id: "g-p-fixture".into(),
+                },
+                prior: None,
+                input: Some(NativeResponseInput {
+                    len: 1,
+                    digest: [7; 32],
+                }),
+                parent: "parent".into(),
+                candidate_digest: [1; 32],
+                candidate_inputs: vec![NativeInputIdentity {
+                    id: "original-user".into(),
+                    role: "user".into(),
+                }],
+                evidence_digest: None,
+                physical_rollout: None,
+                cwd: None,
+                model: None,
+                effort: None,
+                temporary: false,
+            };
+            let before = fs::read(&path).unwrap();
+            fs::rename(&path, &saved).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(map
+                .reserve_original(
+                    &op,
+                    "resp",
+                    "lane",
+                    true,
+                    None,
+                    &owner,
+                    intent.clone(),
+                    false
+                )
+                .is_err());
+            assert!(map.original_resume_ids(&op, false).unwrap().is_none());
+            fs::remove_dir(&path).unwrap();
+            fs::rename(&saved, &path).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), before);
+            map.reserve_original(&op, "resp", "lane", true, None, &owner, intent, false)
+                .unwrap();
+            map.bind_original_project(&op, Some("g-p-fixture".into()))
+                .unwrap();
+            let mut r = receipt("lane", "head", "max");
+            r.selection.user_id = Some("user-fixture".into());
+            let mut a = admission("lane", Some(&op.thread_key));
+            a.chat_id = None;
+            a.expected_user_id = Some("user-fixture".into());
+            map.reserve_native(a.clone()).unwrap();
+            let mut bad = prepared(&r);
+            bad.parent_id = "wrong-parent".into();
+            assert!(map.prepare_native("lane", &a.nonce, bad).is_err());
+            assert!(map.native_admission("lane").unwrap().prepared.is_none());
+            map.prepare_native("lane", &a.nonce, prepared(&r)).unwrap();
+            map.record_native(r.clone(), Some(&a.nonce)).unwrap();
+            let entry = ThreadEntry {
+                chat_id: r.chat_id.clone(),
+                account_id: Some(owner.account_id.clone()),
+                project_id: r.selection.project_id.clone(),
+                input_len: 2,
+                prefix_sha256: [8; 32],
+                native: Some(ThreadBinding {
+                    response_id: "resp".into(),
+                    lane_id: Some("lane".into()),
+                    remote_head: Some("head".into()),
+                    request_input_len: 1,
+                    request_input_sha256: [7; 32],
+                    output_unavailable: false,
+                }),
+            };
+            map.record([(op.thread_key.clone(), entry.clone())])
+                .unwrap();
+            assert!(map.native_admission("lane").is_some());
+            drop(map);
+            if legacy {
+                // Exact v5 crash shape: prefix committed, original result missing,
+                // admission already removed by the old writer, later current head.
+                let mut disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                disk["schema_version"] = json!(5);
+                disk.as_object_mut().unwrap().remove("producer_cohorts");
+                disk["native_admissions"] = json!([]);
+                let orig = disk["originals"][0].as_object_mut().unwrap();
+                for field in ["intent", "attempts", "temporary_completed"] {
+                    orig.remove(field);
+                }
+                let request = orig["request"].as_object_mut().unwrap();
+                request.remove("authority");
+                request.insert("key".into(), json!("raw:[\"scope\",\"op\"]"));
+                request.insert("turn_key".into(), json!("raw:[\"scope\",\"op\"]"));
+                request.insert("thread_key".into(), json!("raw:[\"scope\",\"thread\"]"));
+                let mut newer = entry.clone();
+                newer.native.as_mut().unwrap().response_id = "resp-newer".into();
+                newer.native.as_mut().unwrap().lane_id = Some("lane-newer".into());
+                newer.native.as_mut().unwrap().remote_head = Some("head-newer".into());
+                disk["entries"] = json!([["raw:[\"scope\",\"thread\"]", newer]]);
+                fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
+            }
+            let map = ResponseThreadMap::open(&dir).unwrap();
+            assert_eq!(
+                map.original_result(&op).unwrap_err().code,
+                "original_output_unavailable"
+            );
+            assert!(map.native_admission("lane").is_none());
+            let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                after["originals"][0]["result"]["disposition"],
+                "projection_unavailable"
+            );
+            assert_eq!(
+                after["entries"][0][1]["native"]["response_id"],
+                if legacy { "resp-newer" } else { "resp" }
+            );
+            assert_eq!(
+                after["entries"][0][1]["prefix_sha256"],
+                json!(vec![8u8; 32])
+            );
+            drop(map);
+            let reopened = ResponseThreadMap::open(&dir).unwrap();
+            assert_eq!(
+                reopened.original_result(&op).unwrap_err().code,
+                "original_output_unavailable"
+            );
+            drop(reopened);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -3784,5 +5588,1160 @@ mod native_receipt_tests {
             .selection
             .thinking_effort
             .is_none());
+    }
+    pub(crate) fn w37_original_fixture(
+        map: &ResponseThreadMap,
+    ) -> (
+        crate::producer::OriginalRequest,
+        crate::project::OwnerIdentity,
+        OriginalIntent,
+        NativeAdmission,
+        NativeTurnReceipt,
+    ) {
+        w37_original_fixture_mode(map, true, true)
+    }
+
+    fn w37_original_fixture_mode(
+        map: &ResponseThreadMap,
+        prepare: bool,
+        reject: bool,
+    ) -> (
+        crate::producer::OriginalRequest,
+        crate::project::OwnerIdentity,
+        OriginalIntent,
+        NativeAdmission,
+        NativeTurnReceipt,
+    ) {
+        use crate::{
+            producer::{OriginalRequest, ProducerAuthority, ProjectScope, Purpose},
+            project::OwnerIdentity,
+        };
+        let authority = ProducerAuthority {
+            route: "fixture".into(),
+            scope: "scope".into(),
+            corpus_id: Some("corpus".into()),
+            installation_id: Some("install".into()),
+            wire_only: true,
+            persistent: None,
+        };
+        map.provision_producer_cohort(authority.clone()).unwrap();
+        let op = OriginalRequest {
+            key: "raw:\"op\"".into(),
+            thread_key: "raw:\"thread\"".into(),
+            turn_key: "raw:\"op\"".into(),
+            purpose: Purpose::Raw,
+            window: None,
+            scope: "scope".into(),
+            fingerprint: [3; 32],
+            authority: Some(authority),
+        };
+        let owner = OwnerIdentity {
+            account_id: "account-fixture".into(),
+            user_id: "user-fixture".into(),
+        };
+        let intent = OriginalIntent {
+            project_scope: ProjectScope::Existing {
+                project_id: "g-p-fixture".into(),
+            },
+            prior: None,
+            input: Some(NativeResponseInput {
+                len: 1,
+                digest: [7; 32],
+            }),
+            parent: "parent".into(),
+            candidate_digest: [1; 32],
+            candidate_inputs: vec![NativeInputIdentity {
+                id: "original-user".into(),
+                role: "user".into(),
+            }],
+            evidence_digest: None,
+            physical_rollout: None,
+            cwd: None,
+            model: None,
+            effort: None,
+            temporary: false,
+        };
+        map.reserve_original(
+            &op,
+            "resp",
+            "lane",
+            true,
+            None,
+            &owner,
+            intent.clone(),
+            false,
+        )
+        .unwrap();
+        map.bind_original_project(&op, Some("g-p-fixture".into()))
+            .unwrap();
+        let mut a = admission("lane", Some(&op.thread_key));
+        a.chat_id = None;
+        a.expected_user_id = Some("user-fixture".into());
+        let mut r = receipt("lane", "head", "max");
+        r.selection.user_id = Some("user-fixture".into());
+        map.reserve_native(a.clone()).unwrap();
+        if prepare {
+            map.prepare_native("lane", &a.nonce, prepared(&r)).unwrap();
+        }
+        // Prepared owner wrote successfully but ACK was unavailable. A
+        // positive pre-dispatch rejection from that same attempt is stored.
+        let rejection = NativeRejection::from_value(
+            &a,
+            &json!({
+                "state":"error","error":"native_preparation_unconfirmed",
+                "pre_dispatch":true,"lane_id":"lane","generating":false
+            }),
+        )
+        .unwrap();
+        if reject {
+            map.reject_native(rejection).unwrap();
+        }
+        (op, owner, intent, a, r)
+    }
+
+    #[test]
+    fn w36_late_exact_contradiction_fences_retry() {
+        let dir = std::env::temp_dir().join(format!("w36-conflict-{}", random_hex(8).unwrap()));
+        crate::config::ensure_private_dir(&dir).unwrap();
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        let (op, owner, intent, a, r) = w37_original_fixture(&map);
+        assert!(map.record_native(r.clone(), Some("wrong-nonce")).is_err());
+        let mut wrong = r.clone();
+        wrong.selection.user_id = Some("wrong-user".into());
+        assert!(map.record_native(wrong, Some(&a.nonce)).is_err());
+        assert!(map.inspect_original(&op, true).is_ok());
+        let file = dir.join("response_threads.json");
+        let backup = dir.join("backup");
+        std::fs::rename(&file, &backup).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(
+            map.record_native(r.clone(), Some(&a.nonce))
+                .unwrap_err()
+                .code,
+            "response_thread_map_write"
+        );
+        // Even before persistence is restored, the owner cannot grant a retry.
+        assert!(map.inspect_original(&op, true).is_err());
+        assert!(map
+            .reserve_original(
+                &op,
+                "resp",
+                "lane-retry",
+                true,
+                None,
+                &owner,
+                intent.clone(),
+                true
+            )
+            .is_err());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&backup, &file).unwrap();
+        let err = map.record_native(r.clone(), Some(&a.nonce)).unwrap_err();
+        assert_eq!(err.code, "native_selection_receipt_conflict");
+        assert_eq!(
+            map.record_native(r, Some(&a.nonce)).unwrap_err().code,
+            err.code
+        );
+        assert!(map.native_lane_evidence("lane").unwrap().conflicted);
+        assert!(map.native_receipt("lane").is_none());
+        println!("late exact accepted receipt returned {}", err.code);
+        drop(map);
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        let inspect = map.inspect_original(&op, true);
+        let reserve =
+            map.reserve_original(&op, "resp", "lane-retry", true, None, &owner, intent, true);
+        println!("after restart inspect={:?} reserve={:?}", inspect, reserve);
+        assert!(inspect.is_err());
+        assert!(
+            reserve.is_err(),
+            "same-nonce positive contradictory evidence must fence every retry"
+        );
+        assert!(map.native_lane_evidence("lane").unwrap().conflicted);
+        drop(map);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn w36_retry_retains_prepared_pair() {
+        let dir = std::env::temp_dir().join(format!("w37-retry-pair-{}", random_hex(8).unwrap()));
+        crate::config::ensure_private_dir(&dir).unwrap();
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        let (op, owner, intent, a, mut r) = w37_original_fixture(&map);
+        map.reserve_original(&op, "resp", "lane-retry", true, None, &owner, intent, true)
+            .unwrap();
+        let mut b = admission("lane-retry", Some(&op.thread_key));
+        b.chat_id = None;
+        b.expected_user_id = Some("user-fixture".into());
+        map.reserve_native(b.clone()).unwrap();
+        assert_eq!(
+            map.retry_prepared_selection("lane-retry", &b.nonce)
+                .unwrap(),
+            Some(r.selection.value())
+        );
+        let old = r.clone();
+        r.selection.thinking_effort = Some("standard".into());
+        let changed = map.prepare_native("lane-retry", &b.nonce, prepared(&r));
+        println!("archived prepared max -> retry standard: {:?}", changed);
+        assert!(
+            changed.is_err(),
+            "retry must not silently change already prepared selection"
+        );
+        map.prepare_native("lane-retry", &b.nonce, prepared(&old))
+            .unwrap();
+        map.confirm_native_preparation("lane-retry", &b.nonce)
+            .unwrap();
+        assert!(map.record_native(old.clone(), Some(&a.nonce)).is_err());
+        assert!(map
+            .confirm_native_preparation("lane-retry", &b.nonce)
+            .is_err());
+        assert!(map
+            .prepare_native("lane-retry", &b.nonce, prepared(&r))
+            .is_err());
+        assert!(map.native_lane_evidence("lane-retry").unwrap().conflicted);
+        assert!(map.inspect_original(&op, true).is_err());
+        // A real possible effect on the newer lane is not stopped or made
+        // public by the conflict. Retain the fact without releasing it.
+        let mut accepted = old;
+        accepted.lane_id = "lane-retry".into();
+        accepted.chat_id = "retry-assigned".into();
+        accepted.remote_head = "retry-head".into();
+        assert!(map.record_native(accepted, Some(&b.nonce)).is_err());
+        assert!(map.native_bindings("retry-assigned").unwrap().is_empty());
+        assert!(map.native_admission("lane-retry").is_some());
+        drop(map);
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        assert!(map.native_lane_evidence("lane").unwrap().conflicted);
+        assert!(map.native_lane_evidence("lane-retry").unwrap().conflicted);
+        assert!(map.native_admission("lane-retry").is_some());
+        drop(map);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn w37_converse_late_rejection_preserves_first_public_result() {
+        let dir = std::env::temp_dir().join(format!("w37-converse-{}", random_hex(8).unwrap()));
+        crate::config::ensure_private_dir(&dir).unwrap();
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        let (op, _, _, a, r) = w37_original_fixture_mode(&map, true, false);
+        map.record_native(r.clone(), Some(&a.nonce)).unwrap();
+        let response = json!({"id":"resp","status":"completed","output":[]});
+        let binding = ThreadEntry {
+            chat_id: r.chat_id.clone(),
+            account_id: Some(r.selection.account_id.clone()),
+            project_id: r.selection.project_id.clone(),
+            input_len: 1,
+            prefix_sha256: [7; 32],
+            native: Some(ThreadBinding {
+                response_id: "resp".into(),
+                lane_id: Some("lane".into()),
+                remote_head: Some(r.remote_head.clone()),
+                request_input_len: 1,
+                request_input_sha256: [7; 32],
+                output_unavailable: false,
+            }),
+        };
+        map.settle_original(&op, Some(&response), Some((op.thread_key.clone(), binding)))
+            .unwrap();
+        let file = dir.join("response_threads.json");
+        let before: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let raw = json!({"state":"error","error":"native_preparation_unconfirmed","pre_dispatch":true,
+            "lane_id":"lane","generating":false});
+        let mut wrong = a.clone();
+        wrong.nonce = random_hex(16).unwrap();
+        assert!(map
+            .reject_native(NativeRejection::from_value(&wrong, &raw).unwrap())
+            .is_err());
+        wrong = a.clone();
+        wrong.expected_user_id = Some("wrong-user".into());
+        assert!(map
+            .reject_native(NativeRejection::from_value(&wrong, &raw).unwrap())
+            .is_err());
+        assert_eq!(map.inspect_original(&op, false).unwrap(), Some(response));
+        let rejected = NativeRejection::from_value(&a, &raw).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                map.reject_native(rejected.clone()).unwrap_err().code,
+                "original_operation_conflict"
+            );
+        }
+        let after: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(after["originals"], before["originals"]);
+        assert_eq!(after["entries"], before["entries"]);
+        assert_eq!(after["native_selections"], before["native_selections"]);
+        assert_eq!(after["native_conflicts"].as_array().unwrap().len(), 1);
+        assert!(map.native_bindings(&r.chat_id).unwrap().is_empty());
+        assert!(map.inspect_original(&op, false).is_err());
+        drop(map);
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        assert!(map.native_lane_evidence("lane").unwrap().conflicted);
+        assert!(map.inspect_original(&op, true).is_err());
+        drop(map);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn w37_no_prior_preparation_uses_existing_resolver_and_reserved_retry_fences() {
+        for prepare in [false, true] {
+            let map = ResponseThreadMap::default();
+            let (op, owner, intent, a, mut r) = w37_original_fixture_mode(&map, prepare, true);
+            map.reserve_original(&op, "resp", "retry", true, None, &owner, intent, true)
+                .unwrap();
+            let mut b = admission("retry", Some(&op.thread_key));
+            b.chat_id = None;
+            b.expected_user_id = Some("user-fixture".into());
+            map.reserve_native(b.clone()).unwrap();
+            if prepare {
+                assert!(map.record_native(r.clone(), Some(&a.nonce)).is_err());
+                assert!(map.retry_prepared_selection("retry", &b.nonce).is_err());
+                assert!(map.prepare_native("retry", &b.nonce, prepared(&r)).is_err());
+            } else {
+                assert_eq!(
+                    map.retry_prepared_selection("retry", &b.nonce).unwrap(),
+                    None
+                );
+                r.selection.thinking_effort = Some("standard".into());
+                map.prepare_native("retry", &b.nonce, prepared(&r)).unwrap();
+                map.confirm_native_preparation("retry", &b.nonce).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn w37_canonical_daemon_corpus_containment_and_revalidation() {
+        use crate::producer::{
+            OriginalRequest, PersistentRoute, ProducerAuthority, ProducerCohort, Purpose,
+        };
+        use codex_daemon_client::{CodexAuthEvidence, CodexBinding, CodexRoute};
+
+        let tmp = std::env::temp_dir().join(format!("cohort-{}", random_hex(8).unwrap()));
+        crate::config::ensure_private_dir(&tmp).unwrap();
+        let tmp = fs::canonicalize(tmp).unwrap();
+        let make = |name: &str, sessions: &str, home: &str| {
+            let root = tmp.join(sessions);
+            let home = tmp.join(home);
+            fs::create_dir_all(&root).unwrap();
+            fs::create_dir_all(&home).unwrap();
+            ProducerAuthority {
+                route: name.into(),
+                scope: format!("scope-{name}"),
+                corpus_id: Some(format!("corpus-{name}")),
+                installation_id: Some(format!("install-{name}")),
+                wire_only: false,
+                persistent: Some(PersistentRoute {
+                    owner: Some(CodexBinding {
+                        route: CodexRoute::Socket {
+                            path: tmp.join(format!("{name}.sock")),
+                        },
+                        reported_home: home.clone(),
+                        auth: CodexAuthEvidence {
+                            requires_openai_auth: true,
+                            account_type: Some("chatgpt".into()),
+                            user_id: Some("fixture".into()),
+                        },
+                    }),
+                    sqlite_index: None,
+                    sqlite_home: Some(home),
+                    sessions_root: root,
+                    model_provider: "fixture-provider".into(),
+                }),
+            }
+        };
+        let a = make("a", "sessions", "home-a");
+        let b = make("b", "sessions/nested", "home-b");
+        let c = make("c", "sessions-disjoint", "home-c");
+        let d = make("d", "sessions-d", "home-a/nested");
+        let e = make("e", "home-a/cross", "home-e");
+        let f = make("f", "sessions", "home-f");
+        let req = |authority: &ProducerAuthority| OriginalRequest {
+            key: "raw:\"fixture\"".into(),
+            thread_key: "raw:\"thread\"".into(),
+            turn_key: "raw:\"fixture\"".into(),
+            purpose: Purpose::Raw,
+            window: None,
+            scope: authority.scope.clone(),
+            fingerprint: [9; 32],
+            authority: Some(authority.clone()),
+        };
+        for (i, (first, second)) in [
+            (&a, &b),
+            (&b, &a),
+            (&a, &d),
+            (&d, &a),
+            (&a, &e),
+            (&e, &a),
+            (&a, &f),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let state = tmp.join(format!("state-{i}"));
+            crate::config::ensure_private_dir(&state).unwrap();
+            let map = ResponseThreadMap::open(&state).unwrap();
+            map.provision_producer_cohort(first.clone()).unwrap();
+            let file = state.join("response_threads.json");
+            let before = fs::read(&file).unwrap();
+            map.provision_producer_cohort(first.clone()).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), before);
+            assert_eq!(
+                map.provision_producer_cohort(second.clone())
+                    .unwrap_err()
+                    .code,
+                "producer_cohort_conflict"
+            );
+            assert_eq!(fs::read(&file).unwrap(), before);
+            assert!(map.producer_cohort_admitted(&req(first)).unwrap());
+            assert!(!map.producer_cohort_admitted(&req(second)).unwrap());
+            assert!(ResponseThreadMap::profile_route_admitted(&state, first).unwrap());
+            map.provision_producer_cohort(c.clone()).unwrap();
+            assert!(map.producer_cohort_admitted(&req(&c)).unwrap());
+            drop(map);
+            assert!(ResponseThreadMap::open(&state).is_ok());
+            let mut disk: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            disk["producer_cohorts"].as_array_mut().unwrap().push(
+                serde_json::to_value(ProducerCohort::capture(second.clone()).unwrap()).unwrap(),
+            );
+            let invalid = serde_json::to_vec(&disk).unwrap();
+            fs::write(&file, &invalid).unwrap();
+            assert!(ResponseThreadMap::open(&state).is_err());
+            assert!(ResponseThreadMap::profile_route_admitted(&state, first).is_err());
+            assert_eq!(fs::read(&file).unwrap(), invalid);
+        }
+        let state = tmp.join("revalidation");
+        crate::config::ensure_private_dir(&state).unwrap();
+        let map = ResponseThreadMap::open(&state).unwrap();
+        map.provision_producer_cohort(a.clone()).unwrap();
+        let alias = tmp.join("alias");
+        std::os::unix::fs::symlink(tmp.join("sessions"), &alias).unwrap();
+        let mut alias_authority = a.clone();
+        alias_authority.persistent.as_mut().unwrap().sessions_root = alias;
+        assert!(ProducerCohort::capture(alias_authority).is_err());
+        fs::rename(tmp.join("sessions"), tmp.join("old-sessions")).unwrap();
+        fs::create_dir(tmp.join("sessions")).unwrap();
+        assert_eq!(
+            map.producer_cohort_admitted(&req(&a)).unwrap_err().code,
+            "producer_cohort_conflict"
+        );
+        assert!(!ResponseThreadMap::profile_route_admitted(&state, &a).unwrap());
+        assert_eq!(
+            map.provision_producer_cohort(a.clone()).unwrap_err().code,
+            "producer_cohort_conflict"
+        );
+        drop(map);
+        let file = state.join("response_threads.json");
+        let mut disk: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        disk["producer_cohorts"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("physical_sqlite_home");
+        let invalid = serde_json::to_vec(&disk).unwrap();
+        fs::write(&file, &invalid).unwrap();
+        assert!(ResponseThreadMap::open(&state).is_err());
+        assert_eq!(fs::read(&file).unwrap(), invalid);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn w37_temporary_retained_completion_write_failure_and_restart() {
+        use crate::{
+            producer::{OriginalRequest, ProducerAuthority, ProjectScope, Purpose},
+            project::OwnerIdentity,
+        };
+        let dir = std::env::temp_dir().join(format!("w37-temp-{}", random_hex(8).unwrap()));
+        crate::config::ensure_private_dir(&dir).unwrap();
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        let authority = ProducerAuthority {
+            route: "fixture".into(),
+            scope: "scope".into(),
+            corpus_id: Some("corpus".into()),
+            installation_id: Some("install".into()),
+            wire_only: true,
+            persistent: None,
+        };
+        map.provision_producer_cohort(authority.clone()).unwrap();
+        let op = OriginalRequest {
+            key: "raw:\"op\"".into(),
+            thread_key: "raw:\"thread\"".into(),
+            turn_key: "raw:\"op\"".into(),
+            purpose: Purpose::Raw,
+            window: None,
+            scope: "scope".into(),
+            fingerprint: [3; 32],
+            authority: Some(authority),
+        };
+        let owner = OwnerIdentity {
+            account_id: "account-fixture".into(),
+            user_id: "user-fixture".into(),
+        };
+        let intent = OriginalIntent {
+            project_scope: ProjectScope::Unscoped,
+            prior: None,
+            input: None,
+            parent: "parent".into(),
+            candidate_digest: [1; 32],
+            candidate_inputs: vec![NativeInputIdentity {
+                id: "original-user".into(),
+                role: "user".into(),
+            }],
+            evidence_digest: None,
+            physical_rollout: None,
+            cwd: None,
+            model: None,
+            effort: None,
+            temporary: true,
+        };
+        map.reserve_original(
+            &op,
+            "resp",
+            "lane",
+            true,
+            None,
+            &owner,
+            intent.clone(),
+            false,
+        )
+        .unwrap();
+        map.bind_original_project(&op, None).unwrap();
+        let mut a = admission("lane", None);
+        a.chat_id = None;
+        a.expected_project_id = None;
+        a.expected_user_id = Some("user-fixture".into());
+        a.temporary = true;
+        let mut r = receipt("lane", "head", "max");
+        r.selection.user_id = Some("user-fixture".into());
+        r.selection.project_id = None;
+        r.selection.catalog_scope = "chat".into();
+        let prep = prepared(&r);
+        map.reserve_native(a.clone()).unwrap();
+        map.prepare_native("lane", &a.nonce, prep.clone()).unwrap();
+        let proof = NativeTemporaryCompletion {
+            lane_id: "lane".into(),
+            nonce: a.nonce.clone(),
+            chat_id: Some("temporary-assigned".into()),
+            prepared: prep,
+        };
+        let file = dir.join("response_threads.json");
+        let backup = dir.join("backup");
+        let mut wrong = proof.clone();
+        wrong.nonce = "00000000000000000000000000000000".into();
+        assert!(map.release_temporary(wrong).is_err());
+        let mut wrong = proof.clone();
+        wrong.prepared.parent_id = "wrong-parent".into();
+        assert!(map.release_temporary(wrong).is_err());
+        let mut wrong = proof.clone();
+        wrong.prepared.selection.user_id = Some("wrong-user".into());
+        assert!(map.release_temporary(wrong).is_err());
+        std::fs::rename(&file, &backup).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(map.release_temporary(proof.clone()).is_err());
+        assert!(map
+            .native_lane_evidence("lane")
+            .unwrap()
+            .temporary_completed
+            .is_none());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&backup, &file).unwrap();
+        map.release_temporary(proof.clone()).unwrap();
+        map.release_temporary(proof).unwrap();
+        assert!(map.native_receipt("lane").is_none());
+        drop(map);
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        assert_eq!(
+            map.native_lane_evidence("lane")
+                .unwrap()
+                .temporary_completed
+                .unwrap()
+                .chat_id
+                .as_deref(),
+            Some("temporary-assigned")
+        );
+        assert!(map.inspect_original(&op, true).is_err());
+        assert!(map
+            .reserve_original(&op, "resp", "lane-retry", true, None, &owner, intent, true)
+            .is_err());
+        drop(map);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    pub(crate) struct W39SuccessorFixture {
+        pub predecessor: crate::producer::OriginalRequest,
+        pub successor: crate::producer::OriginalRequest,
+        pub old: NativeAdmission,
+        pub late: NativeTurnReceipt,
+        pub next: NativeAdmission,
+        pub prepared: NativePrepared,
+        pub positive: NativeTurnReceipt,
+        pub binding: ThreadEntry,
+        pub owner: crate::project::OwnerIdentity,
+        pub intent: OriginalIntent,
+    }
+    pub(crate) fn w39_successor_fixture(map: &ResponseThreadMap) -> W39SuccessorFixture {
+        let (op, owner, intent, old, mut r) = w37_original_fixture(map);
+        map.reserve_original(
+            &op,
+            "resp",
+            "retry",
+            true,
+            None,
+            &owner,
+            intent.clone(),
+            true,
+        )
+        .unwrap();
+        let mut a = admission("retry", Some(&op.thread_key));
+        a.chat_id = None;
+        a.expected_user_id = Some(owner.user_id.clone());
+        map.reserve_native(a.clone()).unwrap();
+        r.lane_id = "retry".into();
+        r.remote_head = "retry-head".into();
+        r.message_id = Some("retry-head".into());
+        map.prepare_native("retry", &a.nonce, prepared(&r)).unwrap();
+        map.confirm_native_preparation("retry", &a.nonce).unwrap();
+        map.record_native(r.clone(), Some(&a.nonce)).unwrap();
+        let binding = ThreadEntry {
+            chat_id: r.chat_id.clone(),
+            account_id: Some(r.selection.account_id.clone()),
+            project_id: r.selection.project_id.clone(),
+            input_len: 1,
+            prefix_sha256: [7; 32],
+            native: Some(ThreadBinding {
+                response_id: "resp".into(),
+                lane_id: Some("retry".into()),
+                remote_head: Some(r.remote_head.clone()),
+                request_input_len: 1,
+                request_input_sha256: [7; 32],
+                output_unavailable: false,
+            }),
+        };
+        let response = json!({"id":"resp","status":"completed","output":[]});
+        map.settle_original(
+            &op,
+            Some(&response),
+            Some((op.thread_key.clone(), binding.clone())),
+        )
+        .unwrap();
+        let mut successor = op.clone();
+        successor.key = "raw:\"next-op\"".into();
+        successor.turn_key = successor.key.clone();
+        successor.fingerprint = [5; 32];
+        let mut ni = intent;
+        ni.prior = Some(OriginalHead::from_entry(&binding).unwrap());
+        ni.parent = r.remote_head.clone();
+        ni.candidate_inputs[0].id = "next-user".into();
+        ni.candidate_digest = [9; 32];
+        let mut next = admission("next", Some(&op.thread_key));
+        next.expected_user_id = Some(owner.user_id.clone());
+        map.reserve_original(
+            &successor,
+            "resp-next",
+            "next",
+            true,
+            None,
+            &owner,
+            ni.clone(),
+            false,
+        )
+        .unwrap();
+        map.bind_original_project(&successor, Some("g-p-fixture".into()))
+            .unwrap();
+        let mut p = prepared(&r);
+        p.parent_id = ni.parent.clone();
+        p.inputs = ni.candidate_inputs.clone();
+        let mut late = r.clone();
+        late.lane_id = "lane".into();
+        late.remote_head = "old-head".into();
+        late.message_id = Some("old-head".into());
+        let mut positive = r;
+        positive.lane_id = "next".into();
+        positive.remote_head = "next-head".into();
+        positive.message_id = Some("next-head".into());
+        W39SuccessorFixture {
+            predecessor: op,
+            successor,
+            old,
+            late,
+            next,
+            prepared: p,
+            positive,
+            binding,
+            owner,
+            intent: ni,
+        }
+    }
+
+    fn w39_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("w39-{label}-{}", random_hex(8).unwrap()));
+        crate::config::ensure_private_dir(&dir).unwrap();
+        dir
+    }
+    fn w39_disk(dir: &Path) -> Value {
+        serde_json::from_slice(&fs::read(dir.join("response_threads.json")).unwrap()).unwrap()
+    }
+    fn w39_assert_fence<T>(result: Result<T>) {
+        assert!(matches!(result, Err(e) if e.code == "original_continuation_unavailable"));
+    }
+    #[test]
+    fn w39_before_native_reservation_preflight_alias_direct_and_disjoint_scope() {
+        let dir = w39_dir("reserve");
+        let map = Arc::new(ResponseThreadMap::open(&dir).unwrap());
+        let f = w39_successor_fixture(&map);
+        let before = w39_disk(&dir);
+        assert_eq!(
+            map.record_native(f.late.clone(), Some(&f.old.nonce))
+                .unwrap_err()
+                .code,
+            "native_selection_receipt_conflict"
+        );
+        w39_assert_fence(map.inspect_original(&f.successor, false));
+        w39_assert_fence(map.original_resume_ids(&f.successor, false));
+        w39_assert_fence(map.original_project(&f.successor));
+        w39_assert_fence(map.bind_original_project(&f.successor, Some("g-p-fixture".into())));
+        w39_assert_fence(map.reserve_original(
+            &f.successor,
+            "resp-next",
+            "next",
+            true,
+            None,
+            &f.owner,
+            f.intent.clone(),
+            false,
+        ));
+        w39_assert_fence(map.reserve_native(f.next.clone()));
+        let alias = "raw:[\"scope\",\"thread\"]";
+        assert!(f.successor.matches_thread_key(alias));
+        w39_assert_fence(map.lease(alias));
+        let mut direct = admission("alias", Some(alias));
+        direct.chat_id = None;
+        w39_assert_fence(map.reserve_native(direct));
+        let mut direct = admission("handoff", None);
+        direct.source_chat = direct.chat_id.take();
+        direct.expected_user_id = Some(f.owner.user_id.clone());
+        w39_assert_fence(map.reserve_native(direct));
+        let after = w39_disk(&dir);
+        assert_eq!(before["originals"], after["originals"]);
+        assert_eq!(before["native_selections"], after["native_selections"]);
+        assert_eq!(before["entries"], after["entries"]);
+        assert_eq!(after["native_conflicts"].as_array().unwrap().len(), 1);
+
+        // A direct request with no positive pinned account/project can
+        // reach the prepared boundary but cannot ACK a known fenced scope.
+        let mut unknown = admission("unknown", None);
+        unknown.expected_account_id = None;
+        unknown.expected_project_id = None;
+        unknown.strict_project = false;
+        map.reserve_native(unknown.clone()).unwrap();
+        assert!(map
+            .continuation_bindings("unknown", &unknown.nonce, "chat-fixture")
+            .unwrap()
+            .is_empty());
+        w39_assert_fence(map.prepare_native("unknown", &unknown.nonce, f.prepared.clone()));
+        assert!(map
+            .confirm_native_preparation("unknown", &unknown.nonce)
+            .is_err());
+        let rejection = NativeRejection::from_value(&unknown, &json!({"state":"error",
+            "error":"native_preparation_unconfirmed","pre_dispatch":true,"lane_id":"unknown","generating":false})).unwrap();
+        map.reject_native(rejection).unwrap();
+
+        // Identical chat spelling alone is not owner authority. Different
+        // known account, user, or project must not inherit the fence.
+        for (lane, account, user, project) in [
+            (
+                "other-account",
+                "other-account",
+                "user-fixture",
+                "g-p-fixture",
+            ),
+            ("other-user", "account-fixture", "other-user", "g-p-fixture"),
+            (
+                "other-project",
+                "account-fixture",
+                "user-fixture",
+                "other-project",
+            ),
+        ] {
+            let mut a = admission(lane, None);
+            a.expected_account_id = Some(account.into());
+            a.expected_user_id = Some(user.into());
+            a.expected_project_id = Some(project.into());
+            let mut r = f.positive.clone();
+            r.lane_id = lane.into();
+            r.remote_head = lane.into();
+            r.message_id = Some(lane.into());
+            r.selection.account_id = account.into();
+            r.selection.user_id = Some(user.into());
+            r.selection.project_id = Some(project.into());
+            map.reserve_native(a.clone()).unwrap();
+            map.prepare_native(lane, &a.nonce, prepared(&r)).unwrap();
+            map.confirm_native_preparation(lane, &a.nonce).unwrap();
+            map.record_native(r, Some(&a.nonce)).unwrap();
+            let evidence = map.native_lane_evidence(lane).unwrap();
+            assert!(!evidence.conflicted && !evidence.continuation_unavailable);
+        }
+        drop(map);
+        let map = Arc::new(ResponseThreadMap::open(&dir).unwrap());
+        w39_assert_fence(map.lease(alias));
+        w39_assert_fence(map.reserve_native(f.next));
+        assert!(
+            !map.native_lane_evidence("other-user")
+                .unwrap()
+                .continuation_unavailable
+        );
+        drop(map);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn w39_dirty_conflict_fences_exact_successor_and_preserves_late_positive_fact() {
+        let dir = w39_dir("dirty");
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        let f = w39_successor_fixture(&map);
+        map.reserve_native(f.next.clone()).unwrap();
+        map.prepare_native("next", &f.next.nonce, f.prepared.clone())
+            .unwrap();
+        let mut disjoint = admission("disjoint", Some("raw:\"disjoint-thread\""));
+        disjoint.chat_id = Some("disjoint-chat".into());
+        map.reserve_native(disjoint.clone()).unwrap();
+        map.prepare_native("disjoint", &disjoint.nonce, f.prepared.clone())
+            .unwrap();
+        // Wrong old nonce and wrong known user cannot create a contradiction.
+        assert!(map
+            .record_native(f.late.clone(), Some("00000000000000000000000000000000"))
+            .is_err());
+        let mut wrong = f.late.clone();
+        wrong.selection.user_id = Some("wrong".into());
+        assert!(map.record_native(wrong, Some(&f.old.nonce)).is_err());
+        assert!(map.conflicted_native_attempts().unwrap().is_empty());
+        map.confirm_native_preparation("next", &f.next.nonce)
+            .unwrap();
+        let before = w39_disk(&dir);
+        let path = dir.join("response_threads.json");
+        let backup = dir.join("original-fixture-state");
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(
+            map.record_native(f.late.clone(), Some(&f.old.nonce))
+                .unwrap_err()
+                .code,
+            "response_thread_map_write"
+        );
+        w39_assert_fence(map.retry_prepared_selection("next", &f.next.nonce));
+        w39_assert_fence(map.continuation_bindings("next", &f.next.nonce, "chat-fixture"));
+        w39_assert_fence(map.prepare_native("next", &f.next.nonce, f.prepared.clone()));
+        w39_assert_fence(map.confirm_native_preparation("next", &f.next.nonce));
+        assert_eq!(
+            map.conflicted_native_attempts().unwrap(),
+            vec![json!({"lane_id":"next","nonce":f.next.nonce})]
+        );
+        map.confirm_native_preparation("disjoint", &disjoint.nonce)
+            .unwrap();
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&backup, &path).unwrap();
+        assert_eq!(
+            map.record_native(f.late.clone(), Some(&f.old.nonce))
+                .unwrap_err()
+                .code,
+            "native_selection_receipt_conflict"
+        );
+        let after = w39_disk(&dir);
+        assert_eq!(after["originals"], before["originals"]);
+        assert_eq!(after["native_selections"], before["native_selections"]);
+        assert_eq!(after["entries"], before["entries"]);
+        drop(map);
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        w39_assert_fence(map.confirm_native_preparation("next", &f.next.nonce));
+        map.confirm_native_preparation("disjoint", &disjoint.nonce)
+            .unwrap();
+        // ACK was possible before the conflict. The later exact positive
+        // terminal evidence must survive, not fabricate a new contradiction.
+        w39_assert_fence(map.record_native(f.positive.clone(), Some(&f.next.nonce)));
+        let e = map.native_lane_evidence("next").unwrap();
+        assert!(!e.conflicted && e.continuation_unavailable && e.continuation_blocks_projection);
+        assert_eq!(e.receipt.as_ref(), Some(&f.positive));
+        let mut new_binding = f.binding.clone();
+        let b = new_binding.native.as_mut().unwrap();
+        b.response_id = "resp-next".into();
+        b.lane_id = Some("next".into());
+        b.remote_head = Some("next-head".into());
+        w39_assert_fence(map.settle_original(
+            &f.successor,
+            Some(&json!({"id":"resp-next","status":"completed","output":[]})),
+            Some((f.successor.thread_key.clone(), new_binding)),
+        ));
+        w39_assert_fence(map.reconcile_native(f.positive.clone(), None));
+        assert_eq!(
+            map.inspect_original(&f.successor, false).unwrap_err().code,
+            "original_output_unavailable"
+        );
+        let after = w39_disk(&dir);
+        assert_eq!(after["native_conflicts"].as_array().unwrap().len(), 1);
+        assert_eq!(after["originals"][0], before["originals"][0]);
+        assert_eq!(
+            after["native_selections"][0],
+            before["native_selections"][0]
+        );
+        assert_eq!(after["entries"], before["entries"]);
+        drop(map);
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        let e = map.native_lane_evidence("next").unwrap();
+        assert!(!e.conflicted && e.continuation_blocks_projection);
+        assert_eq!(e.receipt, Some(f.positive));
+        assert!(
+            !map.native_lane_evidence("disjoint")
+                .unwrap()
+                .continuation_unavailable
+        );
+        drop(map);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn w39_historical_distinct_success_not_retroactively_contradictory() {
+        let dir = w39_dir("historical");
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        let f = w39_successor_fixture(&map);
+        map.reserve_native(f.next.clone()).unwrap();
+        map.prepare_native("next", &f.next.nonce, f.prepared.clone())
+            .unwrap();
+        map.confirm_native_preparation("next", &f.next.nonce)
+            .unwrap();
+        map.record_native(f.positive.clone(), Some(&f.next.nonce))
+            .unwrap();
+        let mut entry = f.binding.clone();
+        let b = entry.native.as_mut().unwrap();
+        b.response_id = "resp-next".into();
+        b.lane_id = Some("next".into());
+        b.remote_head = Some("next-head".into());
+        let response = json!({"id":"resp-next","status":"completed","output":[]});
+        map.settle_original(
+            &f.successor,
+            Some(&response),
+            Some((f.successor.thread_key.clone(), entry)),
+        )
+        .unwrap();
+        let before = w39_disk(&dir);
+        assert_eq!(
+            map.record_native(f.late, Some(&f.old.nonce))
+                .unwrap_err()
+                .code,
+            "native_selection_receipt_conflict"
+        );
+        let e = map.native_lane_evidence("next").unwrap();
+        assert!(!e.conflicted && e.continuation_unavailable && !e.continuation_blocks_projection);
+        assert_eq!(e.receipt, Some(f.positive));
+        assert_eq!(
+            map.inspect_original(&f.successor, false).unwrap(),
+            Some(response)
+        );
+        assert!(map.inspect_original(&f.predecessor, false).is_err());
+        let after = w39_disk(&dir);
+        assert_eq!(after["originals"], before["originals"]);
+        assert_eq!(after["native_selections"], before["native_selections"]);
+        assert_eq!(after["entries"], before["entries"]);
+        drop(map);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn w38_late_contradiction_fences_already_reserved_successor_before_ack() {
+        let dir = std::env::temp_dir().join(format!("w38-successor-{}", random_hex(8).unwrap()));
+        crate::config::ensure_private_dir(&dir).unwrap();
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        let (op, owner, intent, old, mut r) = w37_original_fixture(&map);
+        map.reserve_original(
+            &op,
+            "resp",
+            "retry",
+            true,
+            None,
+            &owner,
+            intent.clone(),
+            true,
+        )
+        .unwrap();
+        let mut a = admission("retry", Some(&op.thread_key));
+        a.chat_id = None;
+        a.expected_user_id = Some(owner.user_id.clone());
+        map.reserve_native(a.clone()).unwrap();
+        r.lane_id = "retry".into();
+        r.remote_head = "retry-head".into();
+        r.message_id = Some("retry-head".into());
+        map.prepare_native("retry", &a.nonce, prepared(&r)).unwrap();
+        map.confirm_native_preparation("retry", &a.nonce).unwrap();
+        map.record_native(r.clone(), Some(&a.nonce)).unwrap();
+        let binding = ThreadEntry {
+            chat_id: r.chat_id.clone(),
+            account_id: Some(r.selection.account_id.clone()),
+            project_id: r.selection.project_id.clone(),
+            input_len: 1,
+            prefix_sha256: [7; 32],
+            native: Some(ThreadBinding {
+                response_id: "resp".into(),
+                lane_id: Some("retry".into()),
+                remote_head: Some(r.remote_head.clone()),
+                request_input_len: 1,
+                request_input_sha256: [7; 32],
+                output_unavailable: false,
+            }),
+        };
+        let response = json!({"id":"resp","status":"completed","output":[]});
+        map.settle_original(
+            &op,
+            Some(&response),
+            Some((op.thread_key.clone(), binding.clone())),
+        )
+        .unwrap();
+        let mut successor = op.clone();
+        successor.key = "raw:\"next-op\"".into();
+        successor.turn_key = successor.key.clone();
+        successor.fingerprint = [5; 32];
+        let mut ni = intent;
+        ni.prior = Some(OriginalHead::from_entry(&binding).unwrap());
+        ni.parent = r.remote_head.clone();
+        ni.candidate_inputs[0].id = "next-user".into();
+        ni.candidate_digest = [9; 32];
+        let mut next = admission("next", Some(&op.thread_key));
+        next.expected_user_id = Some(owner.user_id.clone());
+        map.reserve_original(
+            &successor,
+            "resp-next",
+            "next",
+            true,
+            None,
+            &owner,
+            ni.clone(),
+            false,
+        )
+        .unwrap();
+        map.bind_original_project(&successor, Some("g-p-fixture".into()))
+            .unwrap();
+        map.reserve_native(next.clone()).unwrap();
+        let mut p = prepared(&r);
+        p.parent_id = ni.parent.clone();
+        p.inputs = ni.candidate_inputs.clone();
+        map.prepare_native("next", &next.nonce, p).unwrap();
+        // No ACK or dispatch of successor yet. The attached owner now sees
+        // the exact late accepted fact for the old positively rejected lane.
+        let mut late = r.clone();
+        late.lane_id = "lane".into();
+        late.remote_head = "old-head".into();
+        late.message_id = Some("old-head".into());
+        let err = map.record_native(late, Some(&old.nonce)).unwrap_err();
+        assert_eq!(err.code, "native_selection_receipt_conflict");
+        assert!(map.native_lane_evidence("retry").unwrap().conflicted);
+        let disk = std::fs::read(dir.join("response_threads.json")).unwrap();
+        let state: Value = serde_json::from_slice(&disk).unwrap();
+        assert_eq!(state["native_conflicts"].as_array().unwrap().len(), 1);
+        let ack = map.confirm_native_preparation("next", &next.nonce);
+        let fences = map.conflicted_native_attempts().unwrap();
+        println!(
+            "late contradiction persisted: {}; successor ACK={:?}, active invalidation={:?}",
+            err.code, ack, fences
+        );
+        // Reject before effect, not a demand for a distributed post-ACK stop.
+        assert!(ack.is_err(),"known contradicted predecessor must fence already-prepared same-thread successor BEFORE ACK");
+        assert!(fences.iter().any(|f| f["lane_id"] == "next"));
+    }
+
+    #[test]
+    fn w38_late_contradiction_fences_successor_before_prepare_and_ack() {
+        let dir = std::env::temp_dir().join(format!("w38-successor-{}", random_hex(8).unwrap()));
+        crate::config::ensure_private_dir(&dir).unwrap();
+        let map = ResponseThreadMap::open(&dir).unwrap();
+        let (op, owner, intent, old, mut r) = w37_original_fixture(&map);
+        map.reserve_original(
+            &op,
+            "resp",
+            "retry",
+            true,
+            None,
+            &owner,
+            intent.clone(),
+            true,
+        )
+        .unwrap();
+        let mut a = admission("retry", Some(&op.thread_key));
+        a.chat_id = None;
+        a.expected_user_id = Some(owner.user_id.clone());
+        map.reserve_native(a.clone()).unwrap();
+        r.lane_id = "retry".into();
+        r.remote_head = "retry-head".into();
+        r.message_id = Some("retry-head".into());
+        map.prepare_native("retry", &a.nonce, prepared(&r)).unwrap();
+        map.confirm_native_preparation("retry", &a.nonce).unwrap();
+        map.record_native(r.clone(), Some(&a.nonce)).unwrap();
+        let binding = ThreadEntry {
+            chat_id: r.chat_id.clone(),
+            account_id: Some(r.selection.account_id.clone()),
+            project_id: r.selection.project_id.clone(),
+            input_len: 1,
+            prefix_sha256: [7; 32],
+            native: Some(ThreadBinding {
+                response_id: "resp".into(),
+                lane_id: Some("retry".into()),
+                remote_head: Some(r.remote_head.clone()),
+                request_input_len: 1,
+                request_input_sha256: [7; 32],
+                output_unavailable: false,
+            }),
+        };
+        let response = json!({"id":"resp","status":"completed","output":[]});
+        map.settle_original(
+            &op,
+            Some(&response),
+            Some((op.thread_key.clone(), binding.clone())),
+        )
+        .unwrap();
+        let mut successor = op.clone();
+        successor.key = "raw:\"next-op\"".into();
+        successor.turn_key = successor.key.clone();
+        successor.fingerprint = [5; 32];
+        let mut ni = intent;
+        ni.prior = Some(OriginalHead::from_entry(&binding).unwrap());
+        ni.parent = r.remote_head.clone();
+        ni.candidate_inputs[0].id = "next-user".into();
+        ni.candidate_digest = [9; 32];
+        let mut next = admission("next", Some(&op.thread_key));
+        next.expected_user_id = Some(owner.user_id.clone());
+        map.reserve_original(
+            &successor,
+            "resp-next",
+            "next",
+            true,
+            None,
+            &owner,
+            ni.clone(),
+            false,
+        )
+        .unwrap();
+        map.bind_original_project(&successor, Some("g-p-fixture".into()))
+            .unwrap();
+        map.reserve_native(next.clone()).unwrap();
+        let mut p = prepared(&r);
+        p.parent_id = ni.parent.clone();
+        p.inputs = ni.candidate_inputs.clone();
+        // No ACK or dispatch of successor yet. The attached owner now sees
+        // the exact late accepted fact for the old positively rejected lane.
+        let mut late = r.clone();
+        late.lane_id = "lane".into();
+        late.remote_head = "old-head".into();
+        late.message_id = Some("old-head".into());
+        let err = map.record_native(late, Some(&old.nonce)).unwrap_err();
+        assert_eq!(err.code, "native_selection_receipt_conflict");
+        assert!(map.native_lane_evidence("retry").unwrap().conflicted);
+        let disk = std::fs::read(dir.join("response_threads.json")).unwrap();
+        let state: Value = serde_json::from_slice(&disk).unwrap();
+        assert_eq!(state["native_conflicts"].as_array().unwrap().len(), 1);
+        let prep = map.prepare_native("next", &next.nonce, p);
+        let ack = map.confirm_native_preparation("next", &next.nonce);
+        println!(
+            "successor preparation after durable contradiction={:?}",
+            prep
+        );
+        let fences = map.conflicted_native_attempts().unwrap();
+        println!(
+            "late contradiction persisted: {}; successor ACK={:?}, active invalidation={:?}",
+            err.code, ack, fences
+        );
+        // Reject before effect, not a demand for a distributed post-ACK stop.
+        assert!(prep.is_err() && ack.is_err(),"known contradicted predecessor must fence already-prepared same-thread successor BEFORE ACK");
+        assert!(fences.iter().any(|f| f["lane_id"] == "next"));
     }
 }

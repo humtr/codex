@@ -101,12 +101,13 @@ pub struct ProducerRouteConfig {
     /// Exact stock producer installation ID, not a route label.
     pub installation_id: Option<String>,
     pub scope: String,
-    /// Explicit operator attestation of a newly provisioned, unused wire-only
-    /// corpus. Existing persistent producers must not use this mode.
+    /// Stable physical/authorized corpus identity; a label alone grants nothing.
+    pub corpus_id: Option<String>,
+    /// Wire-only lifetime, not an admission grant. Persistent producers must not use it.
     #[serde(default)]
     pub clean_wire_only: bool,
-    /// New producer corpus/session admission is an explicit provisioning decision.
-    /// A route for an existing corpus cannot infer freshness from a missing row.
+    /// Legacy configuration field, retained for decoding only.
+    /// Admission is the persisted operator-attested cohort, never this flag.
     #[serde(default)]
     pub admit_new_sessions: bool,
     pub persistent: Option<crate::producer::PersistentRoute>,
@@ -278,9 +279,12 @@ impl ProviderConfig {
                     .as_deref()
                     .is_some_and(|v| !crate::producer::token(v))
                 || (cfg.clean_wire_only && cfg.persistent.is_some())
-                || cfg.persistent.as_ref().is_some_and(|p| {
-                    !p.sessions_root.is_absolute() || !crate::producer::token(&p.model_provider)
-                })
+                || cfg
+                    .corpus_id
+                    .as_deref()
+                    .is_some_and(|c| !crate::producer::token(c))
+                || cfg.persistent.as_ref().is_some_and(|p| !p.valid())
+                || cfg.project_scope.as_ref().is_some_and(|p| !p.valid())
             {
                 return Err(ProviderError::bad_request(
                     "producer_route_invalid",

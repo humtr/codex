@@ -253,7 +253,6 @@ pub async fn create_owned(
                 verified: false,
             };
             let _lock = store.project_scope_lock(&r.owner, &r.name).await?;
-            store.ensure_project_name_resolved(&r.owner, &r.name)?;
             if lookup_name(driver, &r.owner, &r.name).await?.is_some() {
                 return Err(ProviderError::unavailable(
                     "project_name_exists",
@@ -284,10 +283,7 @@ pub async fn create_owned(
     let read = read_existing(driver, &record.owner, id)
         .await
         .map_err(|_| uncertain())?;
-    if read["name"] != record.name
-        || request.memory_scope.as_deref() == Some("project_v2")
-            && read["memory_scope"] != "project_v2"
-    {
+    if read["name"] != record.name {
         return Err(uncertain());
     }
     record.verified = true;

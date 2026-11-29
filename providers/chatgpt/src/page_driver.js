@@ -1102,7 +1102,19 @@
     let effort = requestedEffort;
     let source = requestedModel || requestedEffort ? "explicit" : null;
     let nativeBound = false;
-    if (!model) {
+    const frozen=opts.frozen_retry_selection;
+    if (frozen!=null) {
+      if (frozen.scope!=="wire_only" || frozen.picker_verified!==false ||
+          frozen.account_id!==authority.account_id || frozen.catalog_scope!==authority.scope ||
+          !modelToken(frozen.model) ||
+          !(frozen.thinking_effort===null || modelToken(frozen.thinking_effort))) {
+        return reject("Original prepared selection authority is unconfirmed");
+      }
+      model=frozen.model;
+      effort=frozen.thinking_effort;
+      nativeBound=true;
+      source="bound";
+    } else if (!model) {
       if (binding) {
         model = binding.model;
         if (effort === null) {
@@ -1771,7 +1783,7 @@
       if (gizmo?.id !== project_id || typeof name !== "string" || !name) {
         return { state: "error", error: "project_identity_unavailable" };
       }
-      return { state: "ok", project_id, name, memory_scope:typeof gizmo.memory_scope==="string"?gizmo.memory_scope:null };
+      return { state: "ok", project_id, name };
     }
     const cursor = opts.cursor ? `&cursor=${encodeURIComponent(opts.cursor)}` : "";
     const res = await apiFetch(
@@ -1941,6 +1953,30 @@
     return {...historical,output_unavailable:false,assistant_text:result.text};
   }
 
+  function samePreparation(a,b) {
+    return !!a && !!b && a.parent_id===b.parent_id &&
+      Array.isArray(a.inputs) && Array.isArray(b.inputs) && a.inputs.length===b.inputs.length &&
+      a.inputs.every((item,i)=>item.id===b.inputs[i]?.id && item.role===b.inputs[i]?.role) &&
+      ["scope","picker_verified","account_id","user_id","project_id","catalog_scope","model","thinking_effort"]
+        .every(k=>k==="user_id" ? (a.selection?.[k]??null)===(b.selection?.[k]??null) : a.selection?.[k]===b.selection?.[k]);
+  }
+  function temporaryCompletion(turn) {
+    if (!turn?.temporary || !turn.dispatched || !turn.completed || turn.generating ||
+        turn.error || turn.stopped || !turn.receiptNonce || !turn.prepared) return null;
+    return {temporary:true,dispatched:true,completed:true,generating:false,stopped:false,failed:false,
+      lane_id:turn.laneId,nonce:turn.receiptNonce,chat_id:turn.chatId||null,prepared:turn.prepared};
+  }
+  function matchesRetainedAttempt(pending,turn,lane,chat) {
+    return !!turn && pending.lane_id===lane && turn.laneId===lane &&
+      pending.nonce===turn.receiptNonce && pending.temporary===turn.temporary &&
+      (!pending.chat_id || pending.chat_id===turn.chatId) &&
+      (!chat || chat===turn.chatId) &&
+      (!pending.expected_account_id || pending.expected_account_id===turn.selection.account_id) &&
+      (!pending.expected_user_id || pending.expected_user_id===turn.selection.user_id) &&
+      (!pending.strict_project || pending.expected_project_id===turn.selection.project_id) &&
+      (!pending.prepared || samePreparation(pending.prepared,turn.prepared));
+  }
+
   async function observeChat(opts = {}) {
     const requestedLaneId =
       typeof opts.lane_id === "string" && opts.lane_id.trim() ? opts.lane_id.trim() : null;
@@ -1958,13 +1994,48 @@
         ? turn
         : null;
 
+    if (opts.durable_lane && opts.pending_native && !matchedTurn?.generating &&
+        matchesRetainedAttempt(opts.pending_native,matchedTurn,requestedLaneId,requestedChatId)) {
+      const pending=opts.pending_native;
+      const retained=matchedTurn.retainedRejection;
+      if (retained && !matchedTurn.dispatched) {
+        return {...retained,native_retained_rejection:retained,native_receipt_nonce:pending.nonce,
+          native_disposition_durable:false,recovery_required:true};
+      }
+      const receipt=matchedTurn.settlement,durable=opts.durable_lane;
+      if (receipt && pending.prepared &&
+          (receipt.remote_head!==durable.remote_head || receipt.message_id!==durable.message_id ||
+           receipt.state!==durable.state || !samePreparation(matchedTurn.prepared,
+             {...pending.prepared,selection:durable.selection}))) {
+        return {...receipt,native_settlement:receipt,native_receipt_nonce:pending.nonce,
+          native_recovered:!opts.local_only,native_disposition_durable:false,recovery_required:true};
+      }
+    }
     if (opts.durable_lane) {
       return observeHistoricalNative(opts.durable_lane,matchedTurn,requestedLaneId,requestedChatId,opts.local_only===true);
     }
-    if (requestedLaneId && opts.pending_native && !matchedTurn?.generating && !matchedTurn?.settlement) {
+    if (requestedLaneId && opts.pending_native && !matchedTurn?.generating) {
       const pending=opts.pending_native;
+      const exact=matchesRetainedAttempt(pending,matchedTurn,requestedLaneId,requestedChatId);
+      const temporary=exact && !pending.stop_confirmed && pending.prepared
+        ? temporaryCompletion(matchedTurn) : null;
+      const rejected=exact && !matchedTurn.dispatched ? matchedTurn.retainedRejection : null;
+      if (temporary || rejected) {
+        const retained={lane_id:requestedLaneId,chat_id:matchedTurn.chatId||null,generating:false,
+          native_disposition_durable:false,selection_durable:false,recovery_required:true,
+          ...(temporary ? {native_temporary_completion:temporary} :
+            {native_retained_rejection:rejected,native_receipt_nonce:pending.nonce})};
+        if (opts.local_only) return {...retained,state:"error",error:"native_reconciliation_required",
+          native_completion_retained:!!temporary};
+        return {...retained,...(temporary ? {state:"settled",temporary:true,output_unavailable:true} : rejected)};
+      }
+      if (exact && pending.prepared && matchedTurn.settlement) {
+        return {...matchedTurn.settlement,native_settlement:matchedTurn.settlement,
+          native_receipt_nonce:pending.nonce,native_recovered:!opts.local_only,
+          native_disposition_durable:false,assistant_text:matchedTurn.assistantText};
+      }
       const target=pending?.chat_id||matchedTurn?.chatId||requestedChatId;
-      if (opts.local_only) {
+      if (opts.local_only || opts.retained_only) {
         return {state:"error",error:"native_reconciliation_required",generating:false,
           lane_id:requestedLaneId,chat_id:target||null,
           selection:pending?.prepared?.selection??null,
@@ -2287,7 +2358,22 @@
   function ackNativePreparation(ack) {
     const pending=preparationAcks.get(ack?.lane_id);
     if (!pending || pending.nonce!==ack?.nonce || typeof ack?.ok!=="boolean") return false;
-    pending.resolve(ack.ok);
+    pending.resolve(ack.ok && activeTurns.get(ack.lane_id)?.ownerConflict!==true);
+    return true;
+  }
+  // The private writer can invalidate an already-prepared active attempt.
+  // This only fences the existing synchronous request guard; it neither
+  // stops an accepted stream nor asserts that no effect has occurred.
+  function fenceNativeAttempts(attempts) {
+    if (!Array.isArray(attempts) || attempts.length>256) return false;
+    for (const a of attempts) {
+      const turn=activeTurns.get(a?.lane_id);
+      if (turn && turn.receiptNonce===a.nonce) {
+        turn.ownerConflict=true;
+        const pending=preparationAcks.get(a.lane_id);
+        if (pending?.nonce===a.nonce) pending.resolve(false);
+      }
+    }
     return true;
   }
   async function persistPreparation(lane,nonce,prepared) {
@@ -2455,6 +2541,9 @@
       }
       if (!projectId && typeof remoteSnapshot.gizmo_id === "string") projectId = remoteSnapshot.gizmo_id;
       if (candidate && remoteNode !== parentMessageId) {
+        if (opts.frozen_original_parent === true) {
+          return selectionRejected("original_head_changed", "Frozen original parent no longer matches the native head");
+        }
         const missed = extractMissedRemoteTurns(remoteSnapshot, parentMessageId);
         if (missed.length > 0) {
           missedRemoteSyncText = formatMissedRemoteTurnsCommentary(missed);
@@ -2495,6 +2584,11 @@
     const selectionEpoch = accountIdentityEpoch;
     if (opts.preserve_selection === true && (!continuing || !binding)) {
       return selectionRejected("model_selection_unconfirmed", "Existing owner selection is not established");
+    }
+    const frozen=opts.frozen_retry_selection;
+    if (frozen!=null && ((frozen.user_id??null)!==(dispatchUserId??null) ||
+        frozen.project_id!==(projectId||null))) {
+      return selectionRejected("model_selection_unconfirmed","Original prepared owner/project changed");
     }
     const resolved = resolveSelection(discovered.authority, opts, binding, continuing);
     if (resolved.state !== "ok") return resolved;
@@ -2554,8 +2648,12 @@
     const turn = {
       dispatched: false,
       completed: false,
+      temporary:isTemporary,
+      prepared:null,
+      retainedRejection:null,
       settlement: null,
       receiptNonce:opts.owner_receipt_nonce||null,
+      ownerConflict:false,
       laneId,
       startedAt: new Date().toISOString(),
       requestId: null,
@@ -2584,17 +2682,20 @@
             lane_id:laneId,chat_id:turn.chatId,remote_head:turn.lastNodeId,
             message_id:turn.messageId||null,selection};
         }
+        if (!turn.dispatched && (turn.error || turn.stopped)) {
+          turn.retainedRejection=turn.error ? {
+            state:"error",error:turn.error.code,retry_after:turn.error.retry_after,
+            pre_dispatch:true,lane_id:laneId,chat_id:turn.chatId
+          } : {state:"stopped",pre_dispatch:true,lane_id:laneId,chat_id:turn.chatId};
+        }
         // One native completion event is independent of the output stream
         // subscription and bounded HTTP wait; Rust owns persistence/wake.
         if (typeof opts.owner_receipt_nonce==="string" && typeof globalThis.__termuxChatGptStream==="function") {
           try {
             globalThis.__termuxChatGptStream(JSON.stringify({kind:"native_finished",lane_id:laneId,
               nonce:opts.owner_receipt_nonce,dispatched:turn.dispatched,completed:turn.completed,
-              receipt:turn.settlement,
-              rejection: !turn.dispatched ? (turn.error ? {
-                state:"error",error:turn.error.code,retry_after:turn.error.retry_after,
-                pre_dispatch:true,lane_id:laneId,chat_id:turn.chatId
-              } : {state:"stopped",pre_dispatch:true,lane_id:laneId,chat_id:turn.chatId}) : null}));
+              receipt:turn.settlement,temporary_completion:temporaryCompletion(turn),
+              rejection:turn.retainedRejection}));
           } catch (_) { /* the durable admission remains the recovery fence */ }
         }
         resolveDone();
@@ -3050,14 +3151,6 @@
         turn.resolveDone();
         return { ...result, lane_id: laneId, chat_id: chatId, pre_dispatch: true };
       };
-      if (opts.owner_receipt_nonce!=null) {
-        const prepared={parent_id:requestPayload.parent_message_id,
-          inputs:requestPayload.messages.map(m=>({id:m.id,role:m.author.role})),selection};
-        if (!await persistPreparation(laneId,opts.owner_receipt_nonce,prepared)) {
-          return rejectAdmission(selectionRejected("native_preparation_unconfirmed",
-            "Original native request was not durably acknowledged"));
-        }
-      }
       if (turn.stopped || activeTurns.get(laneId)!==turn) {
         turn.resolveDone();
         return {state:"stopped",lane_id:laneId,pre_dispatch:true};
@@ -3086,13 +3179,34 @@
         return rejectAdmission({ state: "error", error: "backend_http_429",
           detail: "Retry-After cooldown", retry_after: String(remainingRetryAfterSecs()) });
       }
+      if (opts.owner_receipt_nonce!=null) {
+        const prepared=turn.prepared={parent_id:requestPayload.parent_message_id,
+          inputs:requestPayload.messages.map(m=>({id:m.id,role:m.author.role})),selection};
+        if (!await persistPreparation(laneId,opts.owner_receipt_nonce,prepared)) {
+          return rejectAdmission(selectionRejected("native_preparation_unconfirmed",
+            "Original native request was not durably acknowledged"));
+        }
+      }
+      // The final durable preparation ACK is after awaited readiness.
+      // Revalidate synchronous local identity immediately before dispatch.
+      if (turn.stopped || activeTurns.get(laneId)!==turn) {
+        turn.resolveDone();
+        return {state:"stopped",lane_id:laneId,pre_dispatch:true};
+      }
+      if (accountIdentityEpoch!==selectionEpoch || cachedAccountId!==dispatchAccountId ||
+          cachedUserId!==dispatchUserId || authorityEntry?.value!==discovered ||
+          authorityEntry.until<=Date.now() || Date.now()<retryAfterUntil) {
+        return rejectAdmission(selectionRejected("model_authority_changed","Owner changed during preparation"));
+      }
+      if (turn.ownerConflict) return rejectAdmission(selectionRejected("original_operation_conflict",
+        "Original native evidence is contradictory"));
       turn.dispatched = true;
       const handle = await client.startCompletionStream({
         request: requestPayload,
         expectedAccountId: dispatchAccountId,
         ...(dispatchUserId ? { expectedIdentity:{accountId:dispatchAccountId,userId:dispatchUserId} } : {}),
         assertRequestCurrent: () => {
-          if (turn.stopped || done || activeTurns.get(laneId)!==turn ||
+          if (turn.ownerConflict || turn.stopped || done || activeTurns.get(laneId)!==turn ||
               accountIdentityEpoch!==selectionEpoch || cachedAccountId!==dispatchAccountId ||
               cachedUserId!==dispatchUserId) {
             throw new Error("Original native request identity is no longer current");
@@ -3245,6 +3359,7 @@
       ...(remoteHead ? { remote_head: remoteHead } : {}),
       ...(turn.settlement ? { native_settlement: turn.settlement } : {}),
       native_completed:turn.completed,
+      ...(temporaryCompletion(turn) ? {native_temporary_completion:temporaryCompletion(turn)} : {}),
       ...(turn.usage ? { usage: turn.usage } : {}),
       items: normalizedItems,
       reasoning_summary: finalReasoningSummary,
@@ -3785,9 +3900,10 @@
   }
 
   globalThis.__termuxChatGptDriver = {
-    selectionAuthorityVersion: 7,
+    selectionAuthorityVersion: 8,
     titleAuthorityVersion: 2,
     ackNativePreparation,
+    fenceNativeAttempts,
     status,
     listChats,
     readChat,

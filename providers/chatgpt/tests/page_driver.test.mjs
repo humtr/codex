@@ -2197,6 +2197,16 @@ test("continuation syncs advanced ChatGPT App current_node and surfaces missed t
       return { streamRequestId: "sync-4" };
     },
   });
+  const frozen = await env.driver.sendMessage({
+    lane_id: "frozen-original-lane", chat_id: "chat-sync",
+    project_id: "g-p-codex", model:"gpt-6-2-thinking", reasoning_effort:"max",
+    frozen_original_parent: true,
+    native_candidate: { parent_message_id:"codex-asst-2",
+      messages:[{id:"u4-frozen",role:"user",parts:["Frozen input"]}] }
+  });
+  assert.equal(frozen.error,"original_head_changed");
+  assert.equal(frozen.pre_dispatch,true);
+  assert.equal(env.startCalls.length,0);
   const res = await env.driver.sendMessage({
     lane_id: "sync-lane",
     chat_id: "chat-sync",
@@ -2517,4 +2527,141 @@ test("stop remains in progress for pending handle and rejected owner stop", asyn
   assert.equal(attached.lane_id, "lane-stop-confirm");
   assert.equal(attached.chat_id, "conv-stop-confirm");
   assert.deepEqual(cancelCalls, ["stream-stop-confirm"]);
+});
+
+
+test("W36: exact retained temporary completion survives failed disposition persistence", async () => {
+  let args;
+  let remoteReads=0;
+  const env=createMockEnv({
+    apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"acct",id:"user"}}},
+    afterBackendCall(){remoteReads++;},
+    completionBehavior(a){args=a;return {streamRequestId:"temp-request"};}
+  });
+  const lane="w36-temporary-lane",nonce="w36-temp-original";
+  const result=await env.driver.sendMessage({
+    lane_id:lane,owner_receipt_nonce:nonce,temporary:true,
+    model:"gpt-6-2-instant",wait_ms:0,prompt:"fixture title"
+  });
+  assert.equal(result.state,"in_progress");
+  const prep=env.streamUpdates.find(e=>e.kind==="native_prepared");
+  assert.ok(prep);
+  args.onDecodedEvent({update:{type:"message",conversationId:"temp-chat",
+    message:{id:"temp-answer",author:{role:"assistant"},recipient:"all",channel:"final",
+    status:"finished_successfully",end_turn:true,content:{content_type:"text",parts:["fixture"]}}}});
+  args.onComplete({reason:"done"});
+  const finish=env.streamUpdates.find(e=>e.kind==="native_finished");
+  assert.equal(finish.lane_id,lane);
+  assert.equal(finish.nonce,nonce);
+  assert.equal(finish.dispatched,true);
+  assert.equal(finish.completed,true);
+  assert.equal(finish.receipt,null);
+  // Both the completion event write and synchronous disposition delivery
+  // are unavailable. The still-attached driver's terminal fact survives.
+  const pending={lane_id:lane,nonce,chat_id:"temp-chat",temporary:true,prepared:prep.prepared};
+  const before=remoteReads;
+  const local=await env.driver.observeChat({lane_id:lane,chat_id:"temp-chat",pending_native:pending,local_only:true});
+  const explicit=await env.driver.observeChat({lane_id:lane,chat_id:"temp-chat",pending_native:pending,local_only:false});
+  console.log(JSON.stringify({finish,local,explicit,starts:env.startCalls.length,additionalRemoteReads:remoteReads-before}));
+  assert.equal(env.startCalls.length,1);
+  assert.equal(remoteReads,before);
+  assert.equal(explicit.state,"settled","exact positively completed original is still available in attached driver");
+  assert.equal(local.state,"error");
+  assert.equal(local.native_completion_retained,true);
+  assert.equal(local.native_disposition_durable,false);
+  assert.equal(explicit.native_disposition_durable,false);
+  assert.equal(explicit.output_unavailable,true);
+  assert.equal(explicit.assistant_text,undefined);
+  for (const wrong of [
+    {...pending,nonce:"other"}, {...pending,lane_id:"wrong"}, {...pending,temporary:false},
+    {...pending,stop_confirmed:true},
+    {...pending,chat_id:"wrong-chat"},
+    {...pending,prepared:{...prep.prepared,parent_id:"wrong"}},
+    {...pending,prepared:{...prep.prepared,inputs:[{id:"wrong",role:"user"}]}},
+    {...pending,prepared:{...prep.prepared,selection:{...prep.prepared.selection,user_id:"wrong"}}},
+  ]) {
+    const observed=await env.driver.observeChat({lane_id:lane,chat_id:"temp-chat",pending_native:wrong,local_only:true});
+    assert.equal(observed.state,"error");
+    assert.notEqual(observed.native_completion_retained,true);
+    assert.equal(observed.native_temporary_completion,undefined);
+  }
+  assert.equal(env.startCalls.length,1);
+  assert.equal(remoteReads,before);
+});
+
+test("W37: frozen original retry revalidates the exact effective pair and live owner guard", async () => {
+  const frozen={scope:"wire_only",picker_verified:false,account_id:"acct",user_id:"user",
+    project_id:null,catalog_scope:"chat",model:"gpt-6-2-thinking",thinking_effort:"max"};
+  const setup=(catalog=fixtureCatalog(), preparationAck=undefined)=>createMockEnv({
+    catalog, preparationAck,
+    apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"acct",id:"user"}}},
+    completionBehavior(){return {streamRequestId:"retry-request"};}
+  });
+  for (const intent of [{},{model:"chatgpt-follow-latest",reasoning_effort:"none"}]) {
+    const raw=fixtureCatalog();
+    raw.versions[0].intelligence_presets[0].thinking_effort="standard";
+    const env=setup(raw);
+    const sent=await env.driver.sendMessage({lane_id:"retry",owner_receipt_nonce:"nonce",
+      prompt:"fixture",wait_ms:0,configured_selection:{model:"gpt-6-2-thinking",reasoning_effort:"standard"},
+      ...intent,frozen_retry_selection:frozen});
+    assert.equal(sent.state,"in_progress",JSON.stringify(sent));
+    assert.equal(env.startCalls.length,1);
+    assert.equal(env.startCalls[0].request.model,frozen.model);
+    assert.equal(env.startCalls[0].request.thinking_effort,"max");
+    assert.equal(env.streamUpdates.find(e=>e.kind==="native_prepared").prepared.selection.thinking_effort,"max");
+    env.driver.fenceNativeAttempts([{lane_id:"retry",nonce:"wrong"}]);
+    assert.doesNotThrow(()=>env.startCalls[0].assertRequestCurrent());
+    env.driver.fenceNativeAttempts([{lane_id:"retry",nonce:"nonce"}]);
+    assert.throws(()=>env.startCalls[0].assertRequestCurrent());
+    assert.equal((await env.driver.observeChat({lane_id:"retry",local_only:true})).state,"in_progress");
+    assert.equal(env.stopCalls.length,0);
+  }
+  const noPrior=setup();
+  await noPrior.driver.sendMessage({lane_id:"first-prep",owner_receipt_nonce:"first",prompt:"fixture",
+    wait_ms:0,configured_selection:{model:"gpt-6-2-thinking",reasoning_effort:"standard"}});
+  assert.equal(noPrior.startCalls[0].request.thinking_effort,"standard");
+  for (const pair of [{...frozen,user_id:"other"},{...frozen,account_id:"other"},
+    {...frozen,project_id:"g-p-other"},{...frozen,catalog_scope:"gizmo"},
+    {...frozen,picker_verified:true},{...frozen,model:"missing"},{...frozen,thinking_effort:"missing"}]) {
+    const env=setup();
+    const result=await env.driver.sendMessage({lane_id:"wrong",owner_receipt_nonce:"nonce",
+      prompt:"fixture",wait_ms:0,frozen_retry_selection:pair});
+    assert.equal(result.state,"error",JSON.stringify(result));
+    assert.equal(result.pre_dispatch,true);
+    assert.equal(env.startCalls.length,0);
+  }
+  const unavailable=fixtureCatalog();
+  unavailable.models[0].thinking_efforts=effortList("min","standard");
+  unavailable.versions[0].intelligence_presets[0].thinking_effort="standard";
+  const env=setup(unavailable);
+  const result=await env.driver.sendMessage({lane_id:"unavailable",owner_receipt_nonce:"nonce",
+    prompt:"fixture",wait_ms:0,frozen_retry_selection:frozen});
+  assert.equal(result.state,"error",JSON.stringify(result));
+  assert.equal(result.pre_dispatch,true);
+  assert.equal(env.startCalls.length,0);
+});
+
+test("W37: temporary completion cannot be inferred from an aborted, unknown, or missing done event", async () => {
+  for (const reason of ["aborted","eof",undefined]) {
+    let args,reads=0;
+    const env=createMockEnv({
+      apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"acct",id:"user"}}},
+      afterBackendCall(){reads++;},
+      completionBehavior(a){args=a;return {streamRequestId:"temp-request"};}
+    });
+    await env.driver.sendMessage({lane_id:"temp",owner_receipt_nonce:"nonce",temporary:true,
+      model:"gpt-6-2-instant",wait_ms:0,prompt:"fixture"});
+    const prep=env.streamUpdates.find(e=>e.kind==="native_prepared").prepared;
+    args.onUpdate({conversationId:"temp-chat"});
+    args.onComplete({reason});
+    const before=reads;
+    const pending={lane_id:"temp",nonce:"nonce",chat_id:"temp-chat",temporary:true,prepared:prep};
+    for (const local_only of [true,false]) {
+      const result=await env.driver.observeChat({lane_id:"temp",chat_id:"temp-chat",pending_native:pending,local_only});
+      assert.equal(result.state,"error",JSON.stringify(result));
+      assert.equal(result.native_temporary_completion,undefined);
+    }
+    assert.equal(reads,before);
+    assert.equal(env.startCalls.length,1);
+  }
 });

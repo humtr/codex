@@ -37,6 +37,14 @@ fn header(headers: &HeaderMap, name: &str) -> Result<Option<String>> {
     Ok(Some(s.to_owned()))
 }
 
+pub fn retry_requested(headers: &HeaderMap) -> Result<bool> {
+    match header(headers, "x-codex-original-retry")?.as_deref() {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        _ => Err(invalid()),
+    }
+}
+
 fn merge(m: &mut Map<String, Value>, key: &str, value: Value) -> Result<()> {
     if m.get(key).is_some_and(|old| old != &value) {
         return Err(invalid());
@@ -313,6 +321,149 @@ pub struct OriginalRequest {
     pub window: Option<String>,
     pub scope: String,
     pub fingerprint: [u8; 32],
+    #[serde(default)]
+    pub authority: Option<ProducerAuthority>,
+}
+
+// The credential proves access to this configured route, not a new
+// operation namespace. No credential bytes or credential locator are
+// stored in the response map. A changed route needs explicit continuity
+// admission; it never turns existing original IDs into new grants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProducerAuthority {
+    pub route: String,
+    pub scope: String,
+    pub corpus_id: Option<String>,
+    pub installation_id: Option<String>,
+    pub wire_only: bool,
+    pub persistent: Option<PersistentRoute>,
+}
+impl ProducerAuthority {
+    pub fn from_route(route: &str, cfg: &crate::config::ProducerRouteConfig) -> Self {
+        Self {
+            route: route.to_owned(),
+            scope: cfg.scope.clone(),
+            corpus_id: cfg.corpus_id.clone(),
+            installation_id: cfg.installation_id.clone(),
+            wire_only: cfg.clean_wire_only,
+            persistent: cfg.persistent.clone(),
+        }
+    }
+    pub fn valid(&self) -> bool {
+        token(&self.route)
+            && token(&self.scope)
+            && self.corpus_id.as_deref().is_none_or(token)
+            && self.installation_id.as_deref().is_none_or(token)
+            && !(self.wire_only && self.persistent.is_some())
+            && self.persistent.as_ref().is_none_or(PersistentRoute::valid)
+    }
+    pub fn can_provision(&self) -> bool {
+        self.valid()
+            && self.corpus_id.is_some()
+            && self.installation_id.is_some()
+            && (self.wire_only
+                || self
+                    .persistent
+                    .as_ref()
+                    .is_some_and(|p| p.sqlite_home.is_some()))
+    }
+}
+
+/// Positive operator enrollment of an unused corpus, not a property of
+/// the request, rollout's first task, or a mutable config boolean.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProducerCohort {
+    pub authority: ProducerAuthority,
+    pub physical_root: Option<(u64, u64)>,
+    #[serde(default)]
+    pub physical_sqlite_home: Option<(u64, u64)>,
+}
+impl ProducerCohort {
+    pub fn capture(authority: ProducerAuthority) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if !authority.can_provision() {
+            return Err(ProviderError::bad_request(
+                "producer_cohort_invalid",
+                "explicit corpus, installation and authorized route required",
+            ));
+        }
+        let physical_root = if let Some(route) = &authority.persistent {
+            let root = std::fs::canonicalize(&route.sessions_root)
+                .map_err(|_| provenance_unavailable())?;
+            let stat = std::fs::symlink_metadata(&root).map_err(|_| provenance_unavailable())?;
+            if root != route.sessions_root
+                || !stat.is_dir()
+                || stat.uid() != unsafe { libc::geteuid() }
+            {
+                return Err(provenance_unavailable());
+            }
+            Some((stat.dev(), stat.ino()))
+        } else {
+            None
+        };
+        let physical_sqlite_home = authority
+            .persistent
+            .as_ref()
+            .map(|route| {
+                let path = route
+                    .sqlite_home
+                    .as_ref()
+                    .ok_or_else(provenance_unavailable)?;
+                let actual = std::fs::canonicalize(path).map_err(|_| provenance_unavailable())?;
+                let stat =
+                    std::fs::symlink_metadata(&actual).map_err(|_| provenance_unavailable())?;
+                if &actual != path || !stat.is_dir() || stat.uid() != unsafe { libc::geteuid() } {
+                    return Err(provenance_unavailable());
+                }
+                Ok((stat.dev(), stat.ino()))
+            })
+            .transpose()?;
+        Ok(Self {
+            authority,
+            physical_root,
+            physical_sqlite_home,
+        })
+    }
+    pub fn valid(&self) -> bool {
+        self.authority.can_provision()
+            && self.physical_root.is_some() == self.authority.persistent.is_some()
+            && self.physical_sqlite_home.is_some() == self.authority.persistent.is_some()
+    }
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.authority.route == other.authority.route
+            || self.authority.scope == other.authority.scope
+            || self.authority.corpus_id == other.authority.corpus_id
+            || self.authority.installation_id == other.authority.installation_id
+            || (self.physical_root.is_some() && self.physical_root == other.physical_root)
+            || (self.physical_sqlite_home.is_some()
+                && self.physical_sqlite_home == other.physical_sqlite_home)
+            || (self.physical_root.is_some() && self.physical_root == other.physical_sqlite_home)
+            || (self.physical_sqlite_home.is_some()
+                && self.physical_sqlite_home == other.physical_root)
+            || self
+                .authority
+                .persistent
+                .as_ref()
+                .zip(other.authority.persistent.as_ref())
+                .is_some_and(|(a, b)| {
+                    let overlap = |x: &std::path::Path, y: &std::path::Path| {
+                        x.starts_with(y) || y.starts_with(x)
+                    };
+                    overlap(&a.sessions_root, &b.sessions_root)
+                        || a.sqlite_home
+                            .as_deref()
+                            .zip(b.sqlite_home.as_deref())
+                            .is_some_and(|(x, y)| overlap(x, y))
+                        || a.sqlite_home
+                            .as_deref()
+                            .is_some_and(|x| overlap(x, &b.sessions_root))
+                        || b.sqlite_home
+                            .as_deref()
+                            .is_some_and(|y| overlap(&a.sessions_root, y))
+                })
+    }
 }
 
 impl OriginalRequest {
@@ -324,6 +475,71 @@ impl OriginalRequest {
             && self.turn_key.len() <= 1024
             && self.window.as_deref().is_none_or(token)
             && token(&self.scope)
+            && self.authority.as_ref().is_none_or(|a| {
+                a.valid()
+                    && a.scope == self.scope
+                    && if self.purpose == Purpose::Raw {
+                        Self::raw_id(&self.key).is_some()
+                            && Self::raw_id(&self.thread_key).is_some()
+                            && self.window.is_none()
+                            && self.turn_key == self.key
+                    } else {
+                        self.key.starts_with("stock:")
+                            && self.thread_key.starts_with("session:")
+                            && self.window.is_some()
+                    }
+            })
+    }
+
+    // The prior v5 raw key was raw:[scope,id]. Preserve exact historical
+    // lookup while adjudicating the raw ID globally across all scopes.
+    pub(crate) fn raw_id(key: &str) -> Option<String> {
+        let raw = key.strip_prefix("raw:")?;
+        serde_json::from_str::<String>(raw)
+            .ok()
+            .or_else(|| {
+                serde_json::from_str::<(String, String)>(raw)
+                    .ok()
+                    .map(|(_, id)| id)
+            })
+            .filter(|id| token(id))
+    }
+    pub fn same_operation(&self, other: &Self) -> bool {
+        self.key == other.key
+            || (self.purpose == Purpose::Raw
+                && other.purpose == Purpose::Raw
+                && Self::raw_id(&self.key)
+                    .zip(Self::raw_id(&other.key))
+                    .is_some_and(|(a, b)| a == b))
+    }
+    pub fn matches_thread_key(&self, key: &str) -> bool {
+        self.thread_key == key
+            || (self.purpose == Purpose::Raw
+                && Self::raw_id(&self.thread_key)
+                    .zip(Self::raw_id(key))
+                    .is_some_and(|(a, b)| a == b))
+    }
+    pub fn same_thread(&self, other: &Self) -> bool {
+        self.thread_key == other.thread_key
+            || (other.purpose == Purpose::Raw && self.matches_thread_key(&other.thread_key))
+    }
+    pub fn same_authority(&self, other: &Self) -> bool {
+        self.scope == other.scope && self.authority == other.authority
+    }
+    pub fn matches_history(&self, other: &Self) -> bool {
+        let thread_matches = self.thread_key == other.thread_key
+            || (self.purpose == Purpose::Raw
+                && self.authority.is_none()
+                && self.scope == other.scope
+                && Self::raw_id(&self.thread_key)
+                    .zip(Self::raw_id(&other.thread_key))
+                    .is_some_and(|(a, b)| a == b));
+        thread_matches
+            && self.scope == other.scope
+            && (self.authority.is_none() || self.same_authority(other))
+            && self.purpose == other.purpose
+            && self.window == other.window
+            && self.fingerprint == other.fingerprint
     }
 
     pub fn from_ingress(
@@ -383,23 +599,29 @@ impl OriginalRequest {
                     let turn_key = serde_json::to_string(&(t, u)).map_err(|_| invalid())?;
                     let sub = if purpose == Purpose::Compaction {
                         window.clone()
-                    } else if cfg.persistent.is_some() && purpose == Purpose::Ordinary {
+                    } else if purpose == Purpose::Ordinary {
                         // This is a candidate batch locator, NOT evidence of
-                        // permission. Reserve verifies actual typed new IDs.
-                        let ids: Vec<_> = body["input"]
+                        // permission. It does not depend on current route.
+                        let ids = body["input"]
                             .as_array()
-                            .ok_or_else(invalid)?
-                            .iter()
-                            .filter(|i| i["role"] == "user")
-                            .map(|i| i["id"].as_str().filter(|s| token(s)).ok_or_else(invalid))
-                            .collect::<Result<_>>()?;
-                        if ids.is_empty() {
-                            return Err(invalid());
+                            .and_then(|items| {
+                                items
+                                    .iter()
+                                    .filter(|i| i["role"] == "user")
+                                    .map(|i| i["id"].as_str().filter(|s| token(s)))
+                                    .collect::<Option<Vec<_>>>()
+                            })
+                            .filter(|ids| !ids.is_empty());
+                        match ids {
+                            Some(ids) => {
+                                sha256_bytes(&serde_json::to_vec(&ids).map_err(|_| invalid())?)
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect()
+                            }
+                            None if cfg.persistent.is_none() => "initial".to_owned(),
+                            None => return Err(invalid()),
                         }
-                        sha256_bytes(&serde_json::to_vec(&ids).map_err(|_| invalid())?)
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect()
                     } else {
                         "initial".to_owned()
                     };
@@ -425,13 +647,10 @@ impl OriginalRequest {
                         None => &id,
                         Some(v) => v.as_str().filter(|s| token(s)).ok_or_else(invalid)?,
                     };
-                    let key = format!(
-                        "raw:{}",
-                        serde_json::to_string(&(&cfg.scope, &id)).map_err(|_| invalid())?
-                    );
+                    let key = format!("raw:{}", serde_json::to_string(&id).map_err(|_| invalid())?);
                     let thread_key = format!(
                         "raw:{}",
-                        serde_json::to_string(&(&cfg.scope, session)).map_err(|_| invalid())?
+                        serde_json::to_string(session).map_err(|_| invalid())?
                     );
                     if thread_key.len() > 521 {
                         return Err(invalid());
@@ -455,6 +674,7 @@ impl OriginalRequest {
                 window,
                 scope: cfg.scope.clone(),
                 fingerprint: sha256_bytes(&encoded),
+                authority: Some(ProducerAuthority::from_route(&route, cfg)),
             },
             cfg.clone(),
         ))
@@ -512,20 +732,54 @@ mod tests {
 /// A configured physical corpus and exact owner, not a path from the request.
 /// The daemon is optional for the overall Provider: only this explicit route
 /// uses the qualified official thread/read owner primitive.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistentRoute {
-    pub owner: codex_daemon_client::CodexBinding,
+    pub owner: Option<codex_daemon_client::CodexBinding>,
+    // Explicit non-daemon route. Never open this index with an unqualified
+    // reader or silently downgrade a persistent route to wire-only.
+    pub sqlite_index: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub sqlite_home: Option<std::path::PathBuf>,
     pub sessions_root: std::path::PathBuf,
     pub model_provider: String,
 }
+impl PersistentRoute {
+    pub fn valid(&self) -> bool {
+        self.sessions_root.is_absolute()
+            && token(&self.model_provider)
+            && self.owner.is_some() != self.sqlite_index.is_some()
+            && self.sqlite_home.as_ref().is_none_or(|p| p.is_absolute())
+            && self.sqlite_index.as_ref().is_none_or(|p| {
+                p.is_absolute()
+                    && self
+                        .sqlite_home
+                        .as_ref()
+                        .is_some_and(|h| p.parent() == Some(h.as_path()))
+            })
+    }
+}
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
 pub enum ProjectScope {
     Unscoped,
     Existing { project_id: String },
     AuthorizedCreate { name: String },
+}
+impl ProjectScope {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Unscoped => true,
+            Self::Existing { project_id } => token(project_id),
+            Self::AuthorizedCreate { name } => {
+                !name.is_empty()
+                    && name.len() <= 120
+                    && name.trim() == name
+                    && !name.chars().any(char::is_control)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,8 +791,18 @@ pub struct CoveredItem {
     pub genuine: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalRollout {
+    pub path: std::path::PathBuf,
+    pub device: u64,
+    pub inode: u64,
+    pub root: (u64, u64),
+    pub sqlite_home: (u64, u64),
+}
 #[derive(Debug)]
 pub struct ProducerEvidence {
+    pub physical: Option<PhysicalRollout>,
     pub cwd: String,
     pub window: String,
     pub first_turn: bool,
@@ -551,13 +815,32 @@ pub struct ProducerEvidence {
     pub hidden_indices: std::collections::HashSet<usize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AdoptionProof {
     pub previous_window: String,
     pub window: String,
     pub response_id: String,
     pub summary_digest: [u8; 32],
     pub prefix_len: usize,
+}
+impl ProducerEvidence {
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let mut hidden: Vec<_> = self.hidden_indices.iter().copied().collect();
+        hidden.sort_unstable();
+        sha256_bytes(
+            &serde_json::to_vec(&(
+                &self.physical,
+                &self.cwd,
+                &self.window,
+                &self.users,
+                &self.turn_id,
+                self.base,
+                &self.adoption,
+                hidden,
+            ))
+            .expect("typed producer evidence"),
+        )
+    }
 }
 const MEMENTO_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\n";
 
@@ -602,8 +885,13 @@ impl PersistentRoute {
             .as_str()
             .filter(|s| token(s))
             .ok_or_else(provenance_unavailable)?;
-        let mut client = self
-            .owner
+        let owner = self.owner.as_ref().ok_or_else(|| {
+            ProviderError::unavailable(
+                "producer_index_unavailable",
+                "the explicit SQLite route has no qualified portable live-WAL read-only reader",
+            )
+        })?;
+        let mut client = owner
             .connect(
                 Duration::from_secs(3),
                 "chatgpt-provider",
@@ -625,6 +913,21 @@ impl PersistentRoute {
                 .ok_or_else(provenance_unavailable)?,
         );
         let root = fs::canonicalize(&self.sessions_root).map_err(|_| provenance_unavailable())?;
+        let root_stat = fs::symlink_metadata(&root).map_err(|_| provenance_unavailable())?;
+        let sqlite_home = self
+            .sqlite_home
+            .as_ref()
+            .ok_or_else(provenance_unavailable)?;
+        let sqlite_stat =
+            fs::symlink_metadata(sqlite_home).map_err(|_| provenance_unavailable())?;
+        if fs::canonicalize(sqlite_home).map_err(|_| provenance_unavailable())? != *sqlite_home
+            || !sqlite_stat.is_dir()
+            || sqlite_stat.uid() != unsafe { libc::geteuid() }
+            || !root_stat.is_dir()
+            || root_stat.uid() != unsafe { libc::geteuid() }
+        {
+            return Err(provenance_unavailable());
+        }
         // Require the configured root to be its actual physical target;
         // the owner path may be a shared-home link into that explicit root.
         if !root.is_absolute() || root != self.sessions_root {
@@ -666,7 +969,18 @@ impl PersistentRoute {
                 .map(|i| i + 1)
                 .unwrap_or(0);
             match join_rollout(&bytes[..complete], metadata, body, &self.model_provider) {
-                Ok(e) => return Ok(e),
+                Ok(mut e) if complete == bytes.len() => {
+                    e.physical = Some(PhysicalRollout {
+                        path: actual.clone(),
+                        device: stat.dev(),
+                        inode: stat.ino(),
+                        root: (root_stat.dev(), root_stat.ino()),
+                        sqlite_home: (sqlite_stat.dev(), sqlite_stat.ino()),
+                    });
+                    return Ok(e);
+                }
+                Ok(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                Ok(_) => return Err(provenance_unavailable()),
                 Err(e)
                     if e.code == "producer_provenance_unavailable" && Instant::now() < deadline =>
                 {
@@ -844,13 +1158,15 @@ fn join_rollout(
             Some("event_msg") if p["type"] == "task_started" => {
                 if p["turn_id"] == turn {
                     started = true;
-                } else if !started {
+                } else {
                     prior_turns = true;
                 }
             }
-            Some("event_msg") if p["type"] == "task_complete" && !started => prior_turns = true,
+            // A first task_started is not proof of unused history. The
+            // first turn may itself already have completed or sent output.
+            Some("event_msg") if p["type"] == "task_complete" => prior_turns = true,
             Some("response_item") => {
-                if !started && p["role"] == "assistant" {
+                if p["role"] == "assistant" {
                     prior_turns = true;
                 }
                 add_user(&mut items, &mut seq, p, false)?;
@@ -1030,16 +1346,21 @@ fn join_rollout(
     if !compacting && !users.iter().any(|(_, f)| f.genuine && f.turn_id == turn) {
         return Err(provenance_unavailable());
     }
-    if items.values().any(|(_, f, _, seq)| {
+    // A later already-recorded genuine user item may be a concurrent
+    // steer outside the wire snapshot, or an incomplete submitted batch.
+    // Without a positive producer snapshot boundary we cannot distinguish
+    // them. Reject the affected new operation before effect; do not drop
+    // the item or infer that later means unadmitted.
+    if items.values().any(|(_, f, _, _)| {
         f.genuine
             && f.turn_id == turn
             && active_ids.as_ref().is_none_or(|ids| ids.contains(&f.id))
-            && last_seq.is_some_and(|last| *seq <= last)
             && !seen.contains(f.id.as_str())
     }) {
         return Err(provenance_unavailable());
     }
     Ok(ProducerEvidence {
+        physical: None,
         cwd: cwd.ok_or_else(provenance_unavailable)?,
         window: window.to_owned(),
         first_turn: !prior_turns,

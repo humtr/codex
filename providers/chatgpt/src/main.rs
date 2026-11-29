@@ -46,7 +46,8 @@ fn print_help() {
          \x20 chatgpt-provider serve [--config <path>] [--bind 127.0.0.1:<port>] [--state <dir>] [--rootfs <dir>] [--eager-host]\n\
          \x20 chatgpt-provider status [--config <path>]\n\
          \x20 chatgpt-provider activation-check [same configuration arguments as serve]\n\
-         \x20 chatgpt-provider print-codex-profile [--config <path>] [--state <dir>] [--bind 127.0.0.1:4319] [--model chatgpt-follow-latest] [--standalone]\n\
+         \x20 chatgpt-provider provision-producer-cohort --config <path> --producer-route <route> --attest-unused-corpus <id> [--state <dir>]\n\
+         \x20 chatgpt-provider print-codex-profile --producer-route <route> [--config <path>] [--state <dir>] [--bind 127.0.0.1:4319] [--model chatgpt-follow-latest] [--standalone]\n\
          \x20 chatgpt-provider --version | --help",
         env!("CARGO_PKG_VERSION")
     );
@@ -80,6 +81,76 @@ async fn run() -> Result<()> {
         }
         Some("-V" | "--version") => {
             println!("chatgpt-provider {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("provision-producer-cohort") => {
+            let home = user_home()?;
+            let mut config_path = None;
+            let mut state_dir = None;
+            let mut route = None;
+            let mut unused_corpus = None;
+            let (pairs, remainder) = args[1..].as_chunks::<2>();
+            for pair in pairs {
+                match pair[0].as_str() {
+                    "--config" if config_path.is_none() => {
+                        config_path = Some(PathBuf::from(&pair[1]))
+                    }
+                    "--state" if state_dir.is_none() => state_dir = Some(PathBuf::from(&pair[1])),
+                    "--producer-route" if route.is_none() => route = Some(pair[1].clone()),
+                    "--attest-unused-corpus" if unused_corpus.is_none() => {
+                        unused_corpus = Some(pair[1].clone())
+                    }
+                    _ => {
+                        return Err(crate::error::ProviderError::bad_request(
+                            "producer_cohort_invalid",
+                            "invalid or repeated provisioning argument",
+                        ))
+                    }
+                }
+            }
+            if !remainder.is_empty() {
+                return Err(crate::error::ProviderError::bad_request(
+                    "producer_cohort_invalid",
+                    "provisioning argument requires a value",
+                ));
+            }
+            let mut cfg = ProviderConfig::load_or_default(config_path.as_deref(), &home)?;
+            if let Some(state) = state_dir {
+                cfg.server.state_dir = Some(state);
+            }
+            cfg.validate()?;
+            let route = route.ok_or_else(|| {
+                crate::error::ProviderError::bad_request(
+                    "producer_cohort_invalid",
+                    "explicit producer route required",
+                )
+            })?;
+            let r = cfg.history.producer_routes.get(&route).ok_or_else(|| {
+                crate::error::ProviderError::bad_request(
+                    "producer_route_unavailable",
+                    "configured producer route required",
+                )
+            })?;
+            if unused_corpus.is_none() || unused_corpus != r.corpus_id {
+                return Err(crate::error::ProviderError::bad_request(
+                    "producer_cohort_invalid",
+                    "explicit attestation of the configured unused corpus ID required",
+                ));
+            }
+            let authority = crate::producer::ProducerAuthority::from_route(&route, r);
+            // The existing response map writer lock excludes the serving owner.
+            // No AppHost, daemon, rollout or credential is opened here.
+            crate::producer::ProducerCohort::capture(authority.clone())?;
+            let state = cfg.response_state_dir(&home);
+            config::ensure_private_dir(&state)?;
+            let store =
+                crate::session::ResponseThreadMap::open(&state)?.with_activation_lock(&home)?;
+            let _permit = store.activation_permit()?;
+            store.provision_producer_cohort(authority)?;
+            println!(
+                "{}",
+                json!({"state":"ok","producer_route":route,"corpus_id":unused_corpus,"producer_cohort_durable":true})
+            );
             Ok(())
         }
         Some("print-codex-profile") => {
@@ -123,24 +194,43 @@ async fn run() -> Result<()> {
                     }
                 }
             }
-            let cfg = ProviderConfig::load_or_default(cfg_path.as_deref(), &home)?;
-            let state_dir = state_override.unwrap_or_else(|| cfg.state_dir(&home));
+            let mut cfg = ProviderConfig::load_or_default(cfg_path.as_deref(), &home)?;
+            if let Some(state) = state_override {
+                cfg.server.state_dir = Some(state);
+            }
+            cfg.validate()?;
+            let state_dir = cfg.state_dir(&home);
             let catalog_path = state_dir.join("model-catalog.json");
             let mut profile = format_codex_profile(&bind, &model, &catalog_path, standalone);
-            if let Some(route) = producer_route {
-                let env = cfg
-                    .history
-                    .producer_routes
-                    .get(&route)
-                    .and_then(|r| r.credential_env.as_deref())
-                    .ok_or_else(|| {
-                        crate::error::ProviderError::bad_request(
-                            "producer_route_unavailable",
-                            "profile route must use a configured environment credential",
-                        )
-                    })?;
-                profile = profile_with_route(profile, &route, env);
+            let route = producer_route.ok_or_else(|| {
+                crate::error::ProviderError::bad_request(
+                    "producer_route_required",
+                    "an explicitly configured and admitted producer route is required",
+                )
+            })?;
+            let r = cfg.history.producer_routes.get(&route).ok_or_else(|| {
+                crate::error::ProviderError::bad_request(
+                    "producer_route_unavailable",
+                    "configured producer route required",
+                )
+            })?;
+            let env = r.credential_env.as_deref().ok_or_else(|| {
+                crate::error::ProviderError::bad_request(
+                    "producer_route_unavailable",
+                    "profile route must use a configured environment credential",
+                )
+            })?;
+            let authority = crate::producer::ProducerAuthority::from_route(&route, r);
+            if !crate::session::ResponseThreadMap::profile_route_admitted(
+                &cfg.response_state_dir(&home),
+                &authority,
+            )? {
+                return Err(crate::error::ProviderError::unavailable(
+                    "producer_cohort_unavailable",
+                    "configured route has no admitted producer corpus",
+                ));
             }
+            profile = profile_with_route(profile, &route, env);
             print!("{profile}");
             Ok(())
         }
@@ -499,6 +589,7 @@ mod tests {
                 credential_file: Some(file),
                 installation_id: Some("fixture-install".into()),
                 scope: "fixture-scope".into(),
+                corpus_id: Some("fixture-corpus".into()),
                 clean_wire_only: true,
                 admit_new_sessions: true,
                 persistent: None,
@@ -529,9 +620,10 @@ mod tests {
         last_send: Mutex<Option<Value>>,
         reply: Value,
         stream_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
-        fixture_store: Option<Arc<crate::session::ResponseThreadMap>>,
+        fixture_store: Mutex<Option<Arc<crate::session::ResponseThreadMap>>>,
         fixture_calls: std::sync::atomic::AtomicUsize,
         fixture_project_posts: std::sync::atomic::AtomicUsize,
+        fixture_project_reads: std::sync::atomic::AtomicUsize,
     }
 
     impl MockDriver {
@@ -541,14 +633,18 @@ mod tests {
                 last_send: Mutex::new(None),
                 reply,
                 stream_gate: Mutex::new(None),
-                fixture_store: None,
+                fixture_store: Mutex::new(None),
                 fixture_calls: Default::default(),
                 fixture_project_posts: Default::default(),
+                fixture_project_reads: Default::default(),
             })
         }
     }
 
     impl DriverBackend for MockDriver {
+        fn attach_test_store(&self, store: Arc<crate::session::ResponseThreadMap>) {
+            *self.fixture_store.lock().unwrap() = Some(store);
+        }
         fn host_running(&self) -> BoxFuture<'_, bool> {
             Box::pin(async { true })
         }
@@ -586,7 +682,18 @@ mod tests {
             })
         }
         fn read_project(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
+            let fail = self.reply["test_fail_project_read"] == true
+                && self
+                    .fixture_project_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0;
             Box::pin(async move {
+                if fail {
+                    return Err(crate::error::ProviderError::unavailable(
+                        "fixture_project_read",
+                        "fixture read refusal",
+                    ));
+                }
                 Ok(
                     json!({"state":"ok","project_id":p["project_id"],"name":if p["project_id"]=="p2" {"New"} else {"Work"},"chats":[],"identity_verified":true,"account_id":p["expected_account_id"],"user_id":p["expected_user_id"]}),
                 )
@@ -609,32 +716,23 @@ mod tests {
         fn send_message(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
             *self.last_send.lock().unwrap() = Some(p.clone());
             let mut r = self.reply.clone();
-            // Fixture terminal replies explicitly model the driver's durable
-            // completion signal; never override an injected persistence fault.
-            if r["state"] == "settled" {
-                let field = if p["temporary"] == true {
-                    "temporary_completion_durable"
-                } else {
-                    "selection_durable"
-                };
-                if r.get(field).is_none() {
-                    r[field] = json!(true);
-                }
-            }
             let n = self
                 .fixture_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 + 1;
+            let store = self.fixture_store.lock().unwrap().clone();
             Box::pin(async move {
-                if let Some(store) = &self.fixture_store {
-                    use crate::session::{NativeAdmission, NativePrepared, NativeTurnReceipt};
+                if let Some(store) = store.filter(|_| p["strict_project"] == true) {
+                    use crate::session::{
+                        NativeAdmission, NativePrepared, NativeRejection, NativeTurnReceipt,
+                    };
                     let str_field = |k: &str| p[k].as_str().map(str::to_owned);
                     let lane = str_field("lane_id").unwrap();
                     let nonce = config::random_hex(16).unwrap();
                     let project = str_field("project_id");
                     let selection = json!({"scope":"wire_only","picker_verified":false,"account_id":"acct-1","user_id":"user-1",
                         "project_id":project,"catalog_scope":if project.is_some(){"gizmo"}else{"chat"},"model":"gpt-6-2","thinking_effort":"high"});
-                    store.reserve_native(NativeAdmission {
+                    let admission = NativeAdmission {
                         lane_id: lane.clone(),
                         nonce: nonce.clone(),
                         chat_id: str_field("chat_id"),
@@ -646,33 +744,93 @@ mod tests {
                         response_key: str_field("response_key"),
                         response_input: serde_json::from_value(p["response_input"].clone())
                             .unwrap(),
-                        temporary: false,
+                        temporary: p["temporary"] == true,
                         prepared: None,
                         stop_confirmed: false,
-                        consumer: None,
-                    })?;
+                    };
+                    store.reserve_native(admission.clone())?;
+                    if r["test_reject_first"] == true && n == 1 {
+                        let rejected = json!({"state":"error","error":"native_preparation_unconfirmed","pre_dispatch":true});
+                        store.reject_native(
+                            NativeRejection::from_value(&admission, &rejected).unwrap(),
+                        )?;
+                        return Ok(rejected);
+                    }
+                    if r["state"] != "settled" {
+                        return Ok(r);
+                    }
                     let candidate = &p["native_candidate"];
                     let prepared = NativePrepared::from_value(
                         &json!({"parent_id":candidate["parent_message_id"],
                         "inputs":candidate["messages"],"selection":selection}),
                     )
                     .unwrap();
-                    store.prepare_native(&lane, &nonce, prepared)?;
-                    let head = format!("fixture-head-{n}");
+                    store.prepare_native(&lane, &nonce, prepared.clone())?;
+                    if r["test_unknown"] == true {
+                        return Err(crate::error::ProviderError::unavailable(
+                            "fixture_unknown",
+                            "lost native stream",
+                        ));
+                    }
+                    if p["temporary"] == true {
+                        store.release_temporary(crate::session::NativeTemporaryCompletion {
+                            lane_id: lane.clone(),
+                            nonce: nonce.clone(),
+                            chat_id: admission.chat_id.clone(),
+                            prepared,
+                        })?;
+                        if r["test_lose_projection"] == true {
+                            return Err(crate::error::ProviderError::unavailable(
+                                "fixture_lost_projection",
+                                "temporary receipt durable",
+                            ));
+                        }
+                        return Ok(r);
+                    }
+                    let head = r["remote_head"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("fixture-head-{n}"));
+                    let chat = str_field("chat_id")
+                        .or_else(|| r["chat_id"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "fixture-chat".into());
                     let receipt=NativeTurnReceipt::from_value(&json!({"state":"settled","selection_settled":true,"generating":false,
-                        "lane_id":lane,"chat_id":"fixture-chat","remote_head":head,"message_id":head,"selection":selection})).unwrap();
+                        "lane_id":lane,"chat_id":chat,"remote_head":head,"message_id":head,"selection":selection})).unwrap();
+                    if r["test_terminal"] == "failed" || r["test_terminal"] == "stopped" {
+                        let mut receipt = receipt;
+                        receipt.outcome = if r["test_terminal"] == "failed" {
+                            crate::session::NativeOutcome::Failed
+                        } else {
+                            store.observe_native_identity(&lane, &nonce, Some(&chat), true)?;
+                            crate::session::NativeOutcome::Stopped
+                        };
+                        receipt.message_id = None;
+                        store.reconcile_native(receipt, Some(&nonce))?;
+                        return Err(crate::error::ProviderError::unavailable(
+                            "fixture_terminal",
+                            "terminal native fact durable",
+                        ));
+                    }
                     store.record_native(receipt, Some(&nonce))?;
-                    r["chat_id"] = json!("fixture-chat");
+                    if r["test_lose_projection"] == true {
+                        return Err(crate::error::ProviderError::unavailable(
+                            "fixture_lost_projection",
+                            "native receipt durable",
+                        ));
+                    }
+                    r["chat_id"] = json!(chat);
                     r["account_id"] = json!("acct-1");
                     r["remote_head"] = json!(head);
                     r["message_id"] = json!(head);
                     r["selection_durable"] = json!(true);
-                    r["assistant_text"] = json!(match n {
-                        1 => "A answer",
-                        2 => "B answer",
-                        3 => "K summary",
-                        _ => "C answer",
-                    });
+                    if p["response_key"] == "session:fixture-thread" {
+                        r["assistant_text"] = json!(match n {
+                            1 => "A answer",
+                            2 => "B answer",
+                            3 => "K summary",
+                            _ => "C answer",
+                        });
+                    }
                 }
                 Ok(r)
             })
@@ -842,6 +1000,7 @@ mod tests {
             let mut resp_bytes = Vec::new();
             stream.read_to_end(&mut resp_bytes).await.unwrap();
             srv.abort();
+            let _ = srv.await;
 
             let split = resp_bytes
                 .windows(4)
@@ -1218,6 +1377,502 @@ mod tests {
         assert!(cfg.validate().is_err());
     }
 
+    async fn original_fixture_call(
+        router: axum::Router,
+        route: &str,
+        id: &str,
+        body: Value,
+        retry: bool,
+        meta: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("content-type", "application/json")
+            .header("x-codex-producer-route", route)
+            .header("x-codex-producer-token", FIXTURE_TOKEN)
+            .header("x-codex-operation-id", id);
+        if retry {
+            request = request.header("x-codex-original-retry", "true");
+        }
+        if let Some(meta) = meta {
+            request = request.header("x-codex-turn-metadata", meta.to_string());
+        }
+        let response = oneshot(router, request.body(Body::from(body.to_string())).unwrap()).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn original_fixture_router(
+        store: Arc<crate::session::ResponseThreadMap>,
+        driver: Arc<MockDriver>,
+        history: config::HistoryConfig,
+    ) -> axum::Router {
+        build_router_with_threads(
+            driver,
+            Default::default(),
+            history,
+            config::McpConfig {
+                bridge_guidance: false,
+                ..Default::default()
+            },
+            "fixture-control-token".into(),
+            Arc::new(RwLock::new(None)),
+            store,
+            None,
+            crate::stream::SSE_IDLE,
+        )
+    }
+
+    async fn await_fixture_store_drop(store: std::sync::Weak<crate::session::ResponseThreadMap>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fixture writer still alive after HTTP completion");
+    }
+
+    #[tokio::test]
+    async fn original_terminal_restart_and_uncertain_effect_are_distinct() {
+        use std::sync::atomic::Ordering;
+        for (fixture, error, utility) in [
+            (
+                json!({"test_lose_projection":true}),
+                "original_output_unavailable",
+                false,
+            ),
+            (
+                json!({"test_lose_projection":true}),
+                "original_output_unavailable",
+                true,
+            ),
+            (
+                json!({"test_terminal":"failed"}),
+                "original_native_failed",
+                false,
+            ),
+            (
+                json!({"test_terminal":"stopped"}),
+                "original_native_stopped",
+                false,
+            ),
+            (
+                json!({"test_unknown":true}),
+                "native_reconciliation_required",
+                false,
+            ),
+        ] {
+            let root =
+                std::env::temp_dir().join(format!("original-{}", config::random_hex(8).unwrap()));
+            config::ensure_private_dir(&root).unwrap();
+            let history = producer_history(Default::default());
+            let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+            store
+                .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                    "fixture",
+                    &history.producer_routes["fixture"],
+                ))
+                .unwrap();
+            let mut reply = fixture;
+            reply["state"] = json!("settled");
+            reply["assistant_text"] = json!("fixture answer");
+            let driver = MockDriver::new(reply);
+            let router = original_fixture_router(store.clone(), driver.clone(), history.clone());
+            let body = json!({"input":"fixture input","stream":false});
+            let meta = utility.then(|| stock_meta("temp-thread", "temp-turn", "thread_title"));
+            let (status, result) = original_fixture_call(
+                router.clone(),
+                "fixture",
+                "original",
+                body.clone(),
+                false,
+                meta.clone(),
+            )
+            .await;
+            assert!(!status.is_success(), "{result}");
+            assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+            let sent = driver.last_send.lock().unwrap().clone().unwrap();
+            let before: Value =
+                serde_json::from_slice(&std::fs::read(root.join("response_threads.json")).unwrap())
+                    .unwrap();
+            let original = &before["originals"][0];
+            let response_id = original["response_id"].clone();
+            let lane = original["lane_id"].clone();
+            assert_eq!(lane, sent["lane_id"]);
+            let old_store = Arc::downgrade(&store);
+            drop(router);
+            drop(driver);
+            drop(store);
+            await_fixture_store_drop(old_store).await;
+            let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+            let driver =
+                MockDriver::new(json!({"state":"settled","assistant_text":"must not send"}));
+            let router = original_fixture_router(store.clone(), driver.clone(), history);
+            for retry in [false, true] {
+                let (status, result) = original_fixture_call(
+                    router.clone(),
+                    "fixture",
+                    "original",
+                    body.clone(),
+                    retry,
+                    meta.clone(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
+                assert_eq!(result["error"], error, "{result}");
+                assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
+            }
+            let after: Value =
+                serde_json::from_slice(&std::fs::read(root.join("response_threads.json")).unwrap())
+                    .unwrap();
+            assert_eq!(after["originals"][0]["response_id"], response_id);
+            assert_eq!(after["originals"][0]["lane_id"], lane);
+            if error == "native_reconciliation_required" {
+                assert!(after["originals"][0]["result"].is_null());
+                assert_eq!(after["native_admissions"].as_array().unwrap().len(), 1);
+            } else {
+                assert!(after["originals"][0]["result"].is_object());
+                assert_eq!(after["native_admissions"].as_array().unwrap().len(), 0);
+                assert_eq!(
+                    after["originals"][0]["attempts"].as_array().unwrap().len(),
+                    1
+                );
+                if utility {
+                    assert!(after["entries"].as_array().unwrap().is_empty());
+                    assert!(after["originals"][0]["temporary_completed"].is_string());
+                } else {
+                    let entry = store
+                        .get(original["request"]["thread_key"].as_str().unwrap())
+                        .unwrap();
+                    assert!(entry.native.unwrap().output_unavailable);
+                }
+            }
+            let old_store = Arc::downgrade(&store);
+            drop(router);
+            drop(driver);
+            drop(store);
+            await_fixture_store_drop(old_store).await;
+            let reopened = crate::session::ResponseThreadMap::open(&root).unwrap();
+            drop(reopened);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_original_retry_retains_rejected_attempt_and_frozen_ids() {
+        use std::sync::atomic::Ordering;
+        let root = std::env::temp_dir().join(format!("retry-{}", config::random_hex(8).unwrap()));
+        config::ensure_private_dir(&root).unwrap();
+        let history = producer_history(Default::default());
+        let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+        store
+            .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                "fixture",
+                &history.producer_routes["fixture"],
+            ))
+            .unwrap();
+        let driver = MockDriver::new(
+            json!({"state":"settled","assistant_text":"fixture","test_reject_first":true}),
+        );
+        let router = original_fixture_router(store.clone(), driver.clone(), history.clone());
+        let body = json!({"input":"identical","stream":false});
+        let (status, _) = original_fixture_call(
+            router.clone(),
+            "fixture",
+            "stable",
+            body.clone(),
+            false,
+            None,
+        )
+        .await;
+        assert!(!status.is_success());
+        let first = driver.last_send.lock().unwrap().clone().unwrap();
+        let (status, result) = original_fixture_call(
+            router.clone(),
+            "fixture",
+            "stable",
+            body.clone(),
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(result["error"], "original_native_rejected");
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+        let before: Value =
+            serde_json::from_slice(&std::fs::read(root.join("response_threads.json")).unwrap())
+                .unwrap();
+        let (status, result) = original_fixture_call(
+            router.clone(),
+            "fixture",
+            "stable",
+            json!({"input":"changed","stream":false}),
+            true,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+        let (status, result) = original_fixture_call(
+            router.clone(), "fixture", "stable",
+            json!({"input":"identical","stream":false,"model":"gpt-6-2-thinking","reasoning":{"effort":"standard"}}),
+            true, None,
+        ).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+        let (status, result) = original_fixture_call(
+            router.clone(),
+            "fixture",
+            "stable",
+            body.clone(),
+            true,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let second = driver.last_send.lock().unwrap().clone().unwrap();
+        assert_ne!(first["lane_id"], second["lane_id"]);
+        assert_eq!(first["native_candidate"], second["native_candidate"]);
+        assert_eq!(result["id"], before["originals"][0]["response_id"]);
+        let after: Value =
+            serde_json::from_slice(&std::fs::read(root.join("response_threads.json")).unwrap())
+                .unwrap();
+        assert_eq!(after["originals"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            after["originals"][0]["attempts"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            after["originals"][0]["attempts"][0]["lane_id"],
+            first["lane_id"]
+        );
+        assert_eq!(after["native_rejections"], before["native_rejections"]);
+        let old_store = Arc::downgrade(&store);
+        drop(router);
+        drop(driver);
+        drop(store);
+        await_fixture_store_drop(old_store).await;
+        let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+        let driver = MockDriver::new(json!({"state":"settled"}));
+        let router = original_fixture_router(store.clone(), driver.clone(), history);
+        let (status, replay) =
+            original_fixture_call(router.clone(), "fixture", "stable", body, false, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay, result);
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
+        let old_store = Arc::downgrade(&store);
+        drop(router);
+        drop(driver);
+        drop(store);
+        await_fixture_store_drop(old_store).await;
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn original_pre_native_project_phase_resumes_exact_assigned_id() {
+        use std::sync::atomic::Ordering;
+        for create in [false, true] {
+            let root =
+                std::env::temp_dir().join(format!("phase-{}", config::random_hex(8).unwrap()));
+            config::ensure_private_dir(&root).unwrap();
+            let mut history = producer_history(Default::default());
+            history
+                .producer_routes
+                .get_mut("fixture")
+                .unwrap()
+                .project_scope = Some(if create {
+                crate::producer::ProjectScope::AuthorizedCreate { name: "New".into() }
+            } else {
+                crate::producer::ProjectScope::Existing {
+                    project_id: "p1".into(),
+                }
+            });
+            let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+            store
+                .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                    "fixture",
+                    &history.producer_routes["fixture"],
+                ))
+                .unwrap();
+            let driver = MockDriver::new(
+                json!({"state":"settled","assistant_text":"fixture","test_fail_project_read":true}),
+            );
+            let router = original_fixture_router(store.clone(), driver.clone(), history.clone());
+            let body = json!({"input":"exact original","stream":false});
+            let (status, result) = original_fixture_call(
+                router.clone(),
+                "fixture",
+                "phase-id",
+                body.clone(),
+                false,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
+            assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                driver.fixture_project_posts.load(Ordering::SeqCst),
+                usize::from(create)
+            );
+            let before: Value =
+                serde_json::from_slice(&std::fs::read(root.join("response_threads.json")).unwrap())
+                    .unwrap();
+            assert!(before["originals"][0]["result"].is_null());
+            assert!(before["native_admissions"].as_array().unwrap().is_empty());
+            if create {
+                assert_eq!(before["project_creates"][0]["assigned_id"], "p2");
+                assert_eq!(before["project_creates"][0]["verified"], false);
+            }
+            let old_store = Arc::downgrade(&store);
+            drop(router);
+            drop(driver);
+            drop(store);
+            await_fixture_store_drop(old_store).await;
+            let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+            let driver = MockDriver::new(json!({"state":"settled","assistant_text":"fixture"}));
+            let router = original_fixture_router(store.clone(), driver.clone(), history);
+            let (status, result) =
+                original_fixture_call(router.clone(), "fixture", "phase-id", body, false, None)
+                    .await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(driver.fixture_project_posts.load(Ordering::SeqCst), 0);
+            let sent = driver.last_send.lock().unwrap().clone().unwrap();
+            assert_eq!(sent["lane_id"], before["originals"][0]["lane_id"]);
+            assert_eq!(result["id"], before["originals"][0]["response_id"]);
+            assert_eq!(
+                sent["native_candidate"]["parent_message_id"],
+                before["originals"][0]["intent"]["parent"]
+            );
+            for (message, frozen) in sent["native_candidate"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(
+                    before["originals"][0]["intent"]["candidate_inputs"]
+                        .as_array()
+                        .unwrap(),
+                )
+            {
+                assert_eq!(message["id"], frozen["id"]);
+                assert_eq!(message["role"], frozen["role"]);
+            }
+            let old_store = Arc::downgrade(&store);
+            drop(router);
+            drop(driver);
+            drop(store);
+            await_fixture_store_drop(old_store).await;
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_sqlite_route_rejects_before_index_or_native_effect() {
+        use std::sync::atomic::Ordering;
+        let root = std::env::temp_dir().join(format!("index-{}", config::random_hex(8).unwrap()));
+        config::ensure_private_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let index = root.join("state_5.sqlite");
+        let mut history = producer_history(Default::default());
+        let route = history.producer_routes.get_mut("fixture").unwrap();
+        route.clean_wire_only = false;
+        route.persistent = Some(crate::producer::PersistentRoute {
+            owner: None,
+            sqlite_index: Some(index.clone()),
+            sqlite_home: Some(root.clone()),
+            sessions_root: root.clone(),
+            model_provider: "fixture-provider".into(),
+        });
+        let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+        store
+            .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                "fixture", route,
+            ))
+            .unwrap();
+        let driver = MockDriver::new(json!({"state":"settled"}));
+        let router = original_fixture_router(store.clone(), driver.clone(), history);
+        let (status,result)=original_fixture_call(router.clone(),"fixture","ignored",
+            json!({"input":[{"type":"message","id":"a","role":"user","content":[{"type":"input_text","text":"fixture"}]}],"stream":false}),
+            false,Some(stock_meta("index-thread","index-turn","user"))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
+        assert_eq!(result["error"], "producer_index_unavailable");
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
+        assert!(!index.exists());
+        assert!(!root.join("state_5.sqlite-wal").exists());
+        assert!(!root.join("state_5.sqlite-shm").exists());
+        let old_store = Arc::downgrade(&store);
+        drop(router);
+        drop(driver);
+        drop(store);
+        await_fixture_store_drop(old_store).await;
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_global_identity_requires_durable_cohort_not_config_flag() {
+        use std::sync::atomic::Ordering;
+        let root = std::env::temp_dir().join(format!("corpus-{}", config::random_hex(8).unwrap()));
+        config::ensure_private_dir(&root).unwrap();
+        let mut history = producer_history(Default::default());
+        let mut alias = history.producer_routes["fixture"].clone();
+        alias.scope = "second-scope".into();
+        alias.installation_id = Some("second-install".into());
+        alias.corpus_id = Some("second-corpus".into());
+        history.producer_routes.insert("second".into(), alias);
+        let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+        let driver = MockDriver::new(json!({"state":"settled","assistant_text":"fixture"}));
+        let router = original_fixture_router(store.clone(), driver.clone(), history.clone());
+        let body = json!({"input":"literal <environment_context> fixture","stream":false});
+        let (status, result) = original_fixture_call(
+            router.clone(),
+            "fixture",
+            "global-id",
+            body.clone(),
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
+        for route in ["fixture", "second"] {
+            store
+                .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                    route,
+                    &history.producer_routes[route],
+                ))
+                .unwrap();
+        }
+        let (status, result) = original_fixture_call(
+            router.clone(),
+            "fixture",
+            "global-id",
+            body.clone(),
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_ne!(
+            driver.last_send.lock().unwrap().as_ref().unwrap()["native_candidate"]["messages"][0]
+                ["hidden"],
+            true
+        );
+        let (status, result) =
+            original_fixture_call(router.clone(), "second", "global-id", body, false, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        assert_eq!(result["error"], "original_operation_conflict");
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+        let old_store = Arc::downgrade(&store);
+        drop(router);
+        drop(driver);
+        drop(store);
+        await_fixture_store_drop(old_store).await;
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn persistent_producer_original_batch_and_compaction_http() {
         use axum::extract::ws::{Message, WebSocketUpgrade};
@@ -1261,7 +1916,7 @@ mod tests {
         let route = history.producer_routes.get_mut("fixture").unwrap();
         route.clean_wire_only = false;
         route.persistent = Some(crate::producer::PersistentRoute {
-            owner: CodexBinding {
+            owner: Some(CodexBinding {
                 route: CodexRoute::Socket { path: sock },
                 reported_home: root.clone(),
                 auth: CodexAuthEvidence {
@@ -1269,13 +1924,19 @@ mod tests {
                     account_type: None,
                     user_id: None,
                 },
-            },
+            }),
+            sqlite_index: None,
+            sqlite_home: Some(root.clone()),
             sessions_root: root.clone(),
             model_provider: "fixture-provider".into(),
         });
         let store = Arc::new(crate::session::ResponseThreadMap::open(&state).unwrap());
-        let mut d = MockDriver::new(json!({"state":"settled","assistant_text":"fixture"}));
-        Arc::get_mut(&mut d).unwrap().fixture_store = Some(store.clone());
+        store
+            .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                "fixture", route,
+            ))
+            .unwrap();
+        let d = MockDriver::new(json!({"state":"settled","assistant_text":"fixture"}));
         let router = build_router_with_threads(
             d.clone(),
             Default::default(),
@@ -1342,6 +2003,17 @@ mod tests {
             }
         };
         let first = body(vec![base.clone(), wire(&env), wire(&a)]);
+        rows.push(json!({"type":"response_item","payload":{"id":"old-answer","role":"assistant","content":[]}}));
+        rows.push(
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}),
+        );
+        write(&rows);
+        let (status, historical) = send(meta.clone(), first.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{historical}");
+        assert_eq!(d.fixture_calls.load(Ordering::SeqCst), 0);
+        rows.pop();
+        rows.pop();
+        write(&rows);
         let (status, original) = send(meta.clone(), first.clone()).await;
         assert_eq!(status, StatusCode::OK, "{original}");
         let p = d.last_send.lock().unwrap().clone().unwrap();
@@ -1351,6 +2023,16 @@ mod tests {
         rows.push(json!({"type":"response_item","payload":b}));
         write(&rows);
         let second = body(vec![base.clone(), wire(&env), wire(&a), wire(&b)]);
+        // A later durable genuine item may be an unadmitted steer or an
+        // omitted batch member. Neither authorizes dropping it.
+        rows.push(json!({"type":"response_item","payload":c}));
+        write(&rows);
+        let (status, omitted) = send(meta.clone(), second.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{omitted}");
+        assert_eq!(omitted["error"], "producer_provenance_unavailable");
+        assert_eq!(d.fixture_calls.load(Ordering::SeqCst), 1);
+        rows.pop();
+        write(&rows);
         let (status, result) = send(meta.clone(), second.clone()).await;
         assert_eq!(status, StatusCode::OK, "{result}");
         let p = d.last_send.lock().unwrap().clone().unwrap();
@@ -1415,158 +2097,11 @@ mod tests {
         server.abort();
         drop(router);
         drop(d);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while Arc::strong_count(&store) > 1 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
         drop(store);
         let reopened = crate::session::ResponseThreadMap::open(&state).unwrap();
         assert!(reopened
             .current_response_key(result["id"].as_str().unwrap())
             .is_some());
-        drop(reopened);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn native_consumer_receipt_ack_http_is_exact_and_restart_safe() {
-        let root = std::env::temp_dir().join(format!("ack{}", config::random_hex(6).unwrap()));
-        config::ensure_private_dir(&root).unwrap();
-        let state = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
-        let driver = MockDriver::new(json!({"state":"in_progress"}));
-        let router = build_router_with_threads(
-            driver.clone(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            "fixture-control-token".into(),
-            Arc::new(RwLock::new(None)),
-            state.clone(),
-            None,
-            crate::stream::SSE_IDLE,
-        );
-        let key = "fixture-private-consumer-key-0123456789";
-        let key_digest: String = crate::session::sha256_bytes(key.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let send = json!({"lane_id":"ack-lane","prompt":"authorized test","strict_project":true,"project_id":null,
-            "expected_account_id":"acct-1","expected_user_id":"user-1",
-            "consumer":{"consumer_id":"work/fixture".replace('/',"-"),"ack_key_sha256":key_digest}});
-        let request = |media: &str| {
-            Request::builder()
-                .method("POST")
-                .uri("/control/send")
-                .header("authorization", "Bearer fixture-control-token")
-                .header("content-type", media)
-                .body(Body::from(send.to_string()))
-                .unwrap()
-        };
-        assert_ne!(
-            oneshot(
-                router.clone(),
-                request("application/vnd.codex.selection-v2")
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            oneshot(
-                router.clone(),
-                request("application/vnd.codex.selection-v3")
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-        let passed = driver.last_send.lock().unwrap().clone().unwrap();
-        let fence = crate::cdp::NativeLaneFence::new(&passed).unwrap();
-        state.reserve_native(fence.admission().clone()).unwrap();
-        let selection = json!({"scope":"wire_only","picker_verified":false,"account_id":"acct-1","user_id":"user-1","project_id":null,
-            "catalog_scope":"chat","model":"gpt-6-2","thinking_effort":"high"});
-        let prepared=crate::session::NativePrepared::from_value(&json!({"parent_id":"parent","inputs":[{"id":"input","role":"user"}],"selection":selection})).unwrap();
-        state
-            .prepare_native("ack-lane", fence.nonce(), prepared)
-            .unwrap();
-        let receipt=crate::session::NativeTurnReceipt::from_value(&json!({"state":"settled","generating":false,"selection_settled":true,
-            "lane_id":"ack-lane","chat_id":"ack-chat","remote_head":"ack-head","message_id":"ack-head","selection":selection})).unwrap();
-        state
-            .record_native(receipt.clone(), Some(fence.nonce()))
-            .unwrap();
-        let read = oneshot(
-            router.clone(),
-            Request::builder()
-                .uri("/control/originals/ack-lane")
-                .header("authorization", "Bearer fixture-control-token")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(read.status(), StatusCode::OK);
-        let public: Value =
-            serde_json::from_slice(&to_bytes(read.into_body(), 65536).await.unwrap()).unwrap();
-        assert_eq!(public["consumer_receipt"]["acknowledged"], false);
-        assert_eq!(public["output_unavailable"], true);
-        assert!(!public.to_string().contains(key));
-        let digest = public["consumer_receipt"]["receipt_digest"].clone();
-        let mut ack = json!({"consumer_id":"work-fixture","receipt_digest":digest,"ack_key":"wrong-but-long-enough-to-validate-12345","commit_id":"event-1"});
-        let call = |router: axum::Router, body: Value| async move {
-            let response = oneshot(
-                router,
-                Request::builder()
-                    .method("POST")
-                    .uri("/control/originals/ack-lane")
-                    .header("authorization", "Bearer fixture-control-token")
-                    .header("content-type", "application/vnd.codex.consumer-ack-v1")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await;
-            let status = response.status();
-            let value: Value =
-                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
-                    .unwrap();
-            (status, value)
-        };
-        assert_ne!(call(router.clone(), ack.clone()).await.0, StatusCode::OK);
-        ack["ack_key"] = json!(key);
-        let (status, committed) = call(router.clone(), ack.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{committed}");
-        assert_eq!(committed["consumer_receipt"]["acknowledged"], true);
-        assert_eq!(committed["consumer_receipt"]["receipt_digest"], digest);
-        state.record_native(receipt, None).unwrap();
-        let mut conflict = ack.clone();
-        conflict["commit_id"] = json!("event-2");
-        assert_ne!(call(router.clone(), conflict).await.0, StatusCode::OK);
-        drop(router);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while Arc::strong_count(&state) > 1 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        drop(state);
-        drop(driver);
-        let reopened = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
-        let router = build_router_with_threads(
-            MockDriver::new(json!({})),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            "fixture-control-token".into(),
-            Arc::new(RwLock::new(None)),
-            reopened.clone(),
-            None,
-            crate::stream::SSE_IDLE,
-        );
-        let (status, repeated) = call(router, ack).await;
-        assert_eq!(status, StatusCode::OK, "{repeated}");
-        assert_eq!(committed, repeated);
         drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1611,45 +2146,7 @@ mod tests {
         assert_eq!(d.fixture_project_posts.load(Ordering::SeqCst), 1);
         assert_ne!(send("create2", "Lost").await.0, StatusCode::OK);
         assert_ne!(send("create2", "Lost").await.0, StatusCode::OK);
-        assert_ne!(send("create3", "Lost").await.0, StatusCode::OK);
         assert_eq!(d.fixture_project_posts.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn original_http_terminal_publication_requires_durable_native_disposition() {
-        use std::sync::atomic::Ordering;
-        for stream in [false, true] {
-            let driver = MockDriver::new(json!({
-                "state":"settled","chat_id":"fixture-chat",
-                "account_id":"acct-1","remote_head":"fixture-head",
-                "assistant_text":"not durably settled","selection_durable":false
-            }));
-            let router = build_router(
-                driver.clone(),
-                Default::default(),
-                producer_history(Default::default()),
-                "fixture-token".into(),
-                Arc::new(RwLock::new(None)),
-            );
-            let body = json!({"stream":stream,"input":"original request"});
-            let request = || {
-                producer_request("publication-fault")
-                    .body(Body::from(body.to_string()))
-                    .unwrap()
-            };
-            let first = oneshot(router.clone(), request()).await;
-            if stream {
-                let bytes = to_bytes(first.into_body(), 65536).await.unwrap();
-                let sse = std::str::from_utf8(&bytes).unwrap();
-                assert!(sse.contains("response.failed"), "{sse}");
-                assert!(!sse.contains("response.completed"), "{sse}");
-            } else {
-                assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
-            }
-            let retry = oneshot(router, request()).await;
-            assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
-        }
     }
 
     #[tokio::test]
@@ -2152,10 +2649,11 @@ wire_api = "responses"
         let gate = Arc::new(tokio::sync::Notify::new());
         *driver.stream_gate.lock().unwrap() = Some(gate.clone());
         let token = "fixture-control-token";
+        let history = producer_history(Default::default());
         let router = build_router_with_threads(
             driver.clone(),
             Default::default(),
-            producer_history(Default::default()),
+            history.clone(),
             config::McpConfig {
                 bridge_guidance: false,
                 ..Default::default()
@@ -2209,6 +2707,12 @@ wire_api = "responses"
         assert!(driver.last_send.lock().unwrap().is_none());
         assert!(!state.join("response_threads.json").exists());
         assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+        threads
+            .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                "fixture",
+                &history.producer_routes["fixture"],
+            ))
+            .unwrap();
         // The ordinary oneshot helper buffers the entire response. Use an
         // actual TCP stream and a deterministic completion barrier instead.
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2418,9 +2922,10 @@ wire_api = "responses"
             reply: json!({"state":"settled","assistant_text":"ok","tool_calls":[]}),
             last_send: std::sync::Mutex::new(None),
             stream_gate: Mutex::new(None),
-            fixture_store: None,
+            fixture_store: Mutex::new(None),
             fixture_calls: Default::default(),
             fixture_project_posts: Default::default(),
+            fixture_project_reads: Default::default(),
         });
         let router = build_router(
             driver,
@@ -3805,5 +4310,253 @@ wire_api = "responses"
             stopped.load(Ordering::Acquire),
             "idle timeout must cancel stalled upstream lane"
         );
+    }
+
+    #[tokio::test]
+    async fn w40_responses_preserves_continuation_refusal() {
+        use std::sync::atomic::Ordering;
+        let mut codes = Vec::new();
+        for stream in [false, true] {
+            let root =
+                std::env::temp_dir().join(format!("w40-fence-{}", config::random_hex(8).unwrap()));
+            config::ensure_private_dir(&root).unwrap();
+            let history = producer_history(Default::default());
+            let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+            store
+                .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                    "fixture",
+                    &history.producer_routes["fixture"],
+                ))
+                .unwrap();
+            // CdpDriver's actual fenced result is independently exercised in W39's
+            // duplex fixture. Supply that same owner error at the HTTP adapter boundary.
+            let driver = MockDriver::new(
+                json!({"state":"error","error":"original_continuation_unavailable",
+                "detail":"known contradictory predecessor prevents continuation"}),
+            );
+            let router = original_fixture_router(store, driver.clone(), history);
+            let resp = oneshot(
+                router,
+                producer_request("w40-fence")
+                    .body(Body::from(
+                        json!({"input":"fixture input","stream":stream}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            let status = resp.status();
+            let raw =
+                String::from_utf8(to_bytes(resp.into_body(), 1048576).await.unwrap().to_vec())
+                    .unwrap();
+            assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+            let code = if stream {
+                assert_eq!(status, StatusCode::OK);
+                let frames: Vec<Value> = raw
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                    .filter_map(|l| serde_json::from_str(l).ok())
+                    .collect();
+                assert!(!frames.iter().any(|f| f["type"] == "response.completed"));
+                let failed: Vec<_> = frames
+                    .iter()
+                    .filter(|f| f["type"] == "response.failed")
+                    .collect();
+                assert_eq!(failed.len(), 1, "{raw}");
+                failed[0]["response"]["error"]["code"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            } else {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                let result: Value = serde_json::from_str(&raw).unwrap();
+                result["error"].as_str().unwrap().to_owned()
+            };
+            eprintln!(
+                "W40 actual HTTP adapter stream={stream} status={status} code={code} body={raw}"
+            );
+            codes.push(code);
+        }
+        assert_eq!(codes, ["original_continuation_unavailable", "original_continuation_unavailable"],
+            "both public adapters must preserve the owner continuation refusal rather than a generic transport error");
+    }
+
+    #[tokio::test]
+    async fn w41_responses_driver_classification_keeps_owner_refusal_nonretryable() {
+        use std::sync::atomic::Ordering;
+        for (owner_code, detail, expected_code, status, retry_expected) in [
+            (
+                "original_continuation_unavailable",
+                "historical rate limit is not continuation authority",
+                "original_continuation_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                false,
+            ),
+            (
+                "original_continuation_unavailable",
+                "too many requests in the historical record",
+                "original_continuation_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                false,
+            ),
+            (
+                "backend_http_429",
+                "too many requests",
+                "rate_limit_exceeded",
+                StatusCode::TOO_MANY_REQUESTS,
+                true,
+            ),
+            (
+                "backend_http_503",
+                "backend overloaded",
+                "server_is_overloaded",
+                StatusCode::SERVICE_UNAVAILABLE,
+                true,
+            ),
+            (
+                "unrecognized_owner_code",
+                "unclassified failure",
+                "chatgpt_driver_failed",
+                StatusCode::SERVICE_UNAVAILABLE,
+                true,
+            ),
+            (
+                "ORIGINAL_CONTINUATION_UNAVAILABLE",
+                "unclassified failure",
+                "chatgpt_driver_failed",
+                StatusCode::SERVICE_UNAVAILABLE,
+                true,
+            ),
+            (
+                "unrecognized_owner_code",
+                "rate limit",
+                "rate_limit_exceeded",
+                StatusCode::TOO_MANY_REQUESTS,
+                true,
+            ),
+        ] {
+            for stream in [false, true] {
+                let root = std::env::temp_dir()
+                    .join(format!("w41-classifier-{}", config::random_hex(8).unwrap()));
+                config::ensure_private_dir(&root).unwrap();
+                let history = producer_history(Default::default());
+                let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+                store
+                    .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                        "fixture",
+                        &history.producer_routes["fixture"],
+                    ))
+                    .unwrap();
+                let driver = MockDriver::new(json!({"state":"error","error":owner_code,
+                    "detail":detail,"retry_after":"45"}));
+                let router = original_fixture_router(store.clone(), driver.clone(), history);
+                let body = json!({"input":"fixture input","stream":stream});
+                let resp = oneshot(
+                    router.clone(),
+                    producer_request("w41-classifier")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await;
+                let actual_status = resp.status();
+                let retry_header = resp
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .map(|v| v.to_str().unwrap().to_owned());
+                let raw =
+                    String::from_utf8(to_bytes(resp.into_body(), 1048576).await.unwrap().to_vec())
+                        .unwrap();
+                assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+                if stream {
+                    assert_eq!(actual_status, StatusCode::OK);
+                    assert!(retry_header.is_none());
+                    let frames: Vec<Value> = raw
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("data: "))
+                        .filter_map(|l| serde_json::from_str(l).ok())
+                        .collect();
+                    assert!(!frames.iter().any(|f| f["type"] == "response.completed"));
+                    let failed: Vec<_> = frames
+                        .iter()
+                        .filter(|f| f["type"] == "response.failed")
+                        .collect();
+                    assert_eq!(failed.len(), 1, "{raw}");
+                    let error = &failed[0]["response"]["error"];
+                    assert_eq!(error["code"], expected_code, "{raw}");
+                    assert!(error["message"].as_str().unwrap().contains(detail), "{raw}");
+                    if retry_expected {
+                        assert_eq!(error["headers"]["retry-after"], "45");
+                    } else {
+                        assert!(error.get("headers").is_none(), "{raw}");
+                    }
+                    assert_eq!(failed[0]["response"]["output"], json!([]));
+                } else {
+                    assert_eq!(actual_status, status, "{raw}");
+                    let result: Value = serde_json::from_str(&raw).unwrap();
+                    assert_eq!(result["error"], expected_code, "{raw}");
+                    assert!(result["detail"].as_str().unwrap().contains(detail), "{raw}");
+                    assert_eq!(retry_header.as_deref(), retry_expected.then_some("45"));
+                }
+                if owner_code == "original_continuation_unavailable" {
+                    let before: Value = serde_json::from_slice(
+                        &std::fs::read(root.join("response_threads.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert!(before["entries"].as_array().unwrap().is_empty());
+                    assert_eq!(before["originals"].as_array().unwrap().len(), 1);
+                    assert!(before["originals"][0]["result"].is_null());
+                    // This fixture has an original reservation but no terminal
+                    // fact. A typed refusal is not evidence of no effect.
+                    for retry in [false, true] {
+                        let (retry_status, result) = original_fixture_call(
+                            router.clone(),
+                            "fixture",
+                            "w41-classifier",
+                            body.clone(),
+                            retry,
+                            None,
+                        )
+                        .await;
+                        assert_eq!(retry_status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
+                        assert_eq!(
+                            result["error"], "native_reconciliation_required",
+                            "{result}"
+                        );
+                        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+                    }
+                    let after: Value = serde_json::from_slice(
+                        &std::fs::read(root.join("response_threads.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        after, before,
+                        "refusal must not authorize a new binding, result, or attempt"
+                    );
+                }
+                eprintln!("W41 HTTP stream={stream} owner={owner_code} status={actual_status} code={expected_code} retry_hint={retry_expected} sends=1");
+            }
+        }
+    }
+
+    #[test]
+    fn w41_continuation_refusal_detail_is_bounded() {
+        let detail = format!("rate limit {}", "한".repeat(1000));
+        let error = crate::stream::classify_driver_error(
+            "original_continuation_unavailable",
+            &detail,
+            Some("45".into()),
+        );
+        assert_eq!(error.code, "original_continuation_unavailable");
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.retry_after, None);
+        assert_eq!(
+            error
+                .detail
+                .strip_prefix("original_continuation_unavailable: ")
+                .unwrap()
+                .chars()
+                .count(),
+            512
+        );
+        assert!(error.detail.contains("rate limit"));
     }
 }

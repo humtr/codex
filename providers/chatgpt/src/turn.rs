@@ -3,7 +3,7 @@
 
 use crate::config::McpConfig;
 use crate::error::{ProviderError, Result};
-use crate::session::{prefix_extend, wire_uuid, ResponseThreadMap, ThreadBinding, ThreadEntry};
+use crate::session::{prefix_extend, wire_uuid, ThreadBinding, ThreadEntry};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -636,20 +636,19 @@ impl TurnPlan {
         })
     }
 
-    pub fn commit(
+    pub fn response_entry(
         &self,
-        threads: &ResponseThreadMap,
         session_key: Option<&str>,
         lane_id: &str,
         settled: &Value,
         output: Option<&Value>,
         project_id: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<Option<(String, ThreadEntry)>> {
         let Some(chat_id) = settled["chat_id"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 256)
         else {
-            return Ok(());
+            return Ok(None);
         };
         let account_id = settled["account_id"]
             .as_str()
@@ -688,6 +687,6 @@ impl TurnPlan {
             Some(k) => k.to_owned(),
             None => format!("response:{}", self.response_id),
         };
-        threads.record([(key, entry)])
+        Ok(Some((key, entry)))
     }
 }

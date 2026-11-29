@@ -841,6 +841,15 @@ pub fn classify_driver_error(
     detail: &str,
     retry_after: Option<String>,
 ) -> ProviderError {
+    // This exact owner refusal is a continuation fence, not a transient
+    // backend failure. Free-form detail and retry hints cannot change it.
+    if code == "original_continuation_unavailable" {
+        let detail: String = detail.chars().take(512).collect();
+        return ProviderError::unavailable(
+            "original_continuation_unavailable",
+            format!("{code}: {detail}"),
+        );
+    }
     let code_lc = code.to_ascii_lowercase();
     let detail_lc = detail.to_ascii_lowercase();
     let message = format!("{code}: {detail}");

@@ -5,8 +5,8 @@
 
 use crate::error::{ProviderError, Result};
 use crate::session::{
-    NativeAdmission, NativePrepared, NativeRejection, NativeTurnReceipt, NativeWireSelection,
-    ResponseThreadMap,
+    NativeAdmission, NativePrepared, NativeRejection, NativeTemporaryCompletion, NativeTurnReceipt,
+    NativeWireSelection, ResponseThreadMap,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -388,18 +388,6 @@ impl NativeLaneFence {
                 temporary: arg["temporary"] == true,
                 prepared: None,
                 stop_confirmed: false,
-                consumer: if arg["consumer"].is_null() {
-                    None
-                } else {
-                    Some(
-                        serde_json::from_value(arg["consumer"].clone()).map_err(|_| {
-                            ProviderError::bad_request(
-                                "native_consumer_invalid",
-                                "invalid admitted consumer",
-                            )
-                        })?,
-                    )
-                },
             },
             wake: arg["orch_wake"] == true,
             finishing: false,
@@ -437,6 +425,7 @@ enum NativeEvent {
         stopped: bool,
     },
     Finished(NativeFinish),
+    LateFinished(Value),
 }
 struct NativeFinish {
     fence: NativeLaneFence,
@@ -446,8 +435,52 @@ struct NativeFinish {
 enum NativeDisposition {
     Accepted(NativeTurnReceipt),
     Rejected(NativeRejection),
-    TemporaryCompleted,
+    TemporaryCompleted(NativeTemporaryCompletion),
     Unresolved,
+}
+// Parse a live owner event against its original admitted nonce and scope.
+// A retired route is not an authorization: the private store must still
+// possess that exact attempt, and the same persistence path adjudicates it.
+fn native_finish(fence: &NativeLaneFence, raw: &Value) -> Option<NativeFinish> {
+    if raw["lane_id"] != fence.admission.lane_id || raw["nonce"] != fence.nonce() {
+        return None;
+    }
+    let receipt = NativeTurnReceipt::from_value(&raw["receipt"]).filter(|r| fence.accepts(r));
+    let rejection = (raw["dispatched"] == false)
+        .then(|| NativeRejection::from_value(&fence.admission, &raw["rejection"]))
+        .flatten();
+    let temporary =
+        NativeTemporaryCompletion::from_value(&raw["temporary_completion"]).filter(|p| {
+            fence.admission.temporary
+                && raw["completed"] == true
+                && p.lane_id == fence.admission.lane_id
+                && p.nonce == fence.nonce()
+                && fence.accepts_selection(&p.prepared.selection)
+        });
+    if (!raw["receipt"].is_null() && receipt.is_none())
+        || (!raw["temporary_completion"].is_null() && temporary.is_none())
+        || (raw["dispatched"] == false
+            && (rejection.is_none() || receipt.is_some() || temporary.is_some()))
+        || (raw["dispatched"] != false && !raw["rejection"].is_null())
+        || ((receipt.is_some() || temporary.is_some()) && raw["dispatched"] != true)
+    {
+        return None;
+    }
+    let wake = !fence.finishing && fence.wake && (raw["dispatched"] == true || rejection.is_some());
+    let disposition = if let Some(r) = receipt {
+        NativeDisposition::Accepted(r)
+    } else if let Some(r) = rejection {
+        NativeDisposition::Rejected(r)
+    } else if let Some(p) = temporary {
+        NativeDisposition::TemporaryCompleted(p)
+    } else {
+        NativeDisposition::Unresolved
+    };
+    Some(NativeFinish {
+        fence: fence.clone(),
+        disposition,
+        wake,
+    })
 }
 struct NativeOwnerRoute {
     session: String,
@@ -591,29 +624,16 @@ impl CdpClient {
                                         if let Ok(mut owner)=owner_route.lock() {
                                             if let Some(route)=owner.as_mut().filter(|r|r.session==sid) {
                                                 if let Some(lane)=raw["lane_id"].as_str() {
-                                                    if let Some(fence)=route.pending.get_mut(lane).filter(|f|
-                                                        !f.finishing && raw["nonce"].as_str()==Some(f.nonce())) {
-                                                        let receipt=NativeTurnReceipt::from_value(&raw["receipt"])
-                                                            .filter(|r|fence.accepts(r));
-                                                        let rejection = if raw["dispatched"]==false {
-                                                            NativeRejection::from_value(&fence.admission,&raw["rejection"])
-                                                        } else { None };
-                                                        // A malformed or contradictory event cannot release an admission.
-                                                        if (!raw["receipt"].is_null() && receipt.is_none())
-                                                            || (raw["dispatched"]==false && (rejection.is_none() || receipt.is_some()))
-                                                            || (raw["dispatched"]!=false && !raw["rejection"].is_null()) {
-                                                            eprintln!("chatgpt-provider: native settlement identity mismatch");
-                                                        } else {
-                                                            let wake=fence.wake && (raw["dispatched"]==true || rejection.is_some());
-                                                            let disposition=if let Some(r)=receipt { NativeDisposition::Accepted(r) }
-                                                                else if let Some(r)=rejection { NativeDisposition::Rejected(r) }
-                                                                else if fence.admission.temporary && raw["dispatched"]==true && raw["completed"]==true { NativeDisposition::TemporaryCompleted }
-                                                                else { NativeDisposition::Unresolved };
-                                                            if route.events.try_send(NativeEvent::Finished(NativeFinish{fence:fence.clone(),
-                                                                disposition,wake})).is_err() {
+                                                    if let Some(fence)=route.pending.get_mut(lane) {
+                                                        if let Some(finish)=native_finish(fence,&raw) {
+                                                            if route.events.try_send(NativeEvent::Finished(finish)).is_err() {
                                                                 eprintln!("chatgpt-provider: native settlement owner queue unavailable");
                                                             } else { fence.finishing=true; }
                                                         }
+                                                    } else if raw["nonce"].as_str().is_some_and(|n| n.len()==32) {
+                                                        // Still-attached session only; no remote reattachment.
+                                                        // The durable original nonce is checked by the writer.
+                                                        let _=route.events.try_send(NativeEvent::LateFinished(raw));
                                                     }
                                                 }
                                             }
@@ -677,6 +697,7 @@ impl CdpClient {
         });
         let owner_route = Arc::clone(&self.native_owner);
         let client = self.clone();
+        let attached_session = session.to_owned();
         tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
                 let finish = match event {
@@ -690,11 +711,17 @@ impl CdpClient {
                             let store = Arc::clone(&store);
                             let admission = fence.admission.clone();
                             ok = matches!(
-                                tokio::task::spawn_blocking(move || store.prepare_native(
-                                    &admission.lane_id,
-                                    &admission.nonce,
-                                    prepared
-                                ))
+                                tokio::task::spawn_blocking(move || {
+                                    store.prepare_native(
+                                        &admission.lane_id,
+                                        &admission.nonce,
+                                        prepared,
+                                    )?;
+                                    store.confirm_native_preparation(
+                                        &admission.lane_id,
+                                        &admission.nonce,
+                                    )
+                                })
                                 .await,
                                 Ok(Ok(()))
                             );
@@ -738,6 +765,31 @@ impl CdpClient {
                         continue;
                     }
                     NativeEvent::Finished(finish) => finish,
+                    NativeEvent::LateFinished(raw) => {
+                        let (Some(lane), Some(nonce)) =
+                            (raw["lane_id"].as_str(), raw["nonce"].as_str())
+                        else {
+                            continue;
+                        };
+                        let (lane, nonce) = (lane.to_owned(), nonce.to_owned());
+                        let lookup = Arc::clone(&store);
+                        let Ok(Ok(Some(admission))) = tokio::task::spawn_blocking(move || {
+                            lookup.native_attempt_for_event(&lane, &nonce)
+                        })
+                        .await
+                        else {
+                            continue;
+                        };
+                        let fence = NativeLaneFence {
+                            admission,
+                            wake: false,
+                            finishing: true,
+                        };
+                        let Some(finish) = native_finish(&fence, &raw) else {
+                            continue;
+                        };
+                        finish
+                    }
                 };
                 let durable = if !matches!(finish.disposition, NativeDisposition::Unresolved) {
                     let store = Arc::clone(&store);
@@ -748,8 +800,8 @@ impl CdpClient {
                             store.record_native(r, Some(&admission.nonce))
                         }
                         NativeDisposition::Rejected(r) => store.reject_native(r).map(|_| ()),
-                        NativeDisposition::TemporaryCompleted => {
-                            store.release_temporary(&admission.lane_id, &admission.nonce)
+                        NativeDisposition::TemporaryCompleted(proof) => {
+                            store.release_temporary(proof)
                         }
                         NativeDisposition::Unresolved => {
                             unreachable!("unresolved disposition does not release admission")
@@ -775,6 +827,17 @@ impl CdpClient {
                     // the live route, but its durable admission is unresolved.
                     true
                 };
+                if !durable {
+                    // If the writer saw a qualified contradiction, fence the
+                    // already-active retry's synchronous guard in this same
+                    // attached page. A queued/late invalidation is not stop
+                    // proof and never replays or reattaches a remote effect.
+                    client
+                        .fence_conflicted_attempts(&attached_session, Arc::clone(&store))
+                        .await;
+                }
+                // Failed persistence keeps the admission in the durable owner;
+                // retained page proof and exact late events may reconcile it.
                 if durable {
                     if let Ok(mut owner) = owner_route.lock() {
                         if let Some(route) = owner.as_mut() {
@@ -796,6 +859,36 @@ impl CdpClient {
             }
         });
         Ok(())
+    }
+
+    pub async fn fence_conflicted_attempts(&self, session: &str, store: Arc<ResponseThreadMap>) {
+        let attached = self
+            .native_owner
+            .lock()
+            .ok()
+            .is_some_and(|o| o.as_ref().is_some_and(|r| r.session == session));
+        if !attached {
+            return;
+        }
+        if let Ok(Ok(attempts)) =
+            tokio::task::spawn_blocking(move || store.conflicted_native_attempts()).await
+        {
+            if !attempts.is_empty() {
+                let expr = format!(
+                    "globalThis.__termuxChatGptDriver?.fenceNativeAttempts({})",
+                    json!(attempts)
+                );
+                if self
+                    .evaluate_json(session, &expr, DEFAULT_RPC_TIMEOUT)
+                    .await
+                    .is_err()
+                {
+                    eprintln!(
+                        "chatgpt-provider: original native conflict invalidation unavailable"
+                    );
+                }
+            }
+        }
     }
 
     pub fn register_native_lane(&self, session: &str, fence: NativeLaneFence) -> Result<()> {
@@ -825,14 +918,13 @@ impl CdpClient {
     }
 
     pub fn finish_native_lane(&self, session: &str, fence: &NativeLaneFence) {
+        self.finish_native_lane_identity(session, &fence.admission.lane_id, fence.nonce());
+    }
+    pub fn finish_native_lane_identity(&self, session: &str, lane: &str, nonce: &str) {
         if let Ok(mut owner) = self.native_owner.lock() {
             if let Some(route) = owner.as_mut().filter(|r| r.session == session) {
-                if route
-                    .pending
-                    .get(&fence.admission.lane_id)
-                    .is_some_and(|f| f.nonce() == fence.nonce())
-                {
-                    route.pending.remove(&fence.admission.lane_id);
+                if route.pending.get(lane).is_some_and(|f| f.nonce() == nonce) {
+                    route.pending.remove(lane);
                 }
             }
         }
