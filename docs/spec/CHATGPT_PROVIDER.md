@@ -177,8 +177,9 @@ does not reconstruct that digest from remote presentation text.
 Persist the native-assigned conversation identity when it becomes known.
 Local-only observation is a read of the existing persistent lane evidence
 and, when already attached, the live driver's tracked turn. It never starts
-or attaches AppHost, reads remote account/history/stream state, or polls a
-model. A committed historical disposition remains valid independently of
+or attaches AppHost, reads remote account/history/stream state, polls a
+model, or writes a retained native disposition. A retained positive fact
+without a committed receipt is explicitly non-durable and requires recovery. A committed historical disposition remains valid independently of
 the current conversation head, account selection or later turns; it is not
 current readiness. If the original public result is no longer locally
 available, report that separately from the disposition. An explicit remote
@@ -201,32 +202,49 @@ can persist the exact submitted input digest with output unavailable;
 never overwrite a live output projection. Missing new-chat identity
 requires the exact original chat reference, not a scan of unrelated
 chats. A recorded wire pair remains wire evidence, not picker evidence.
-Release it only on positive pre-effect rejection, an isolated temporary
-utility's confirmed completion, or a correlated successful settlement.
-A nonce-correlated positive
-pre-dispatch rejection (including stopped before effect) atomically replaces
-its reservation with a bounded immutable rejection receipt in the same v4
-state writer. The receipt identifies the original lane, requested destination
-and frozen expected account/project scope, not a successful selection or a
-remote turn. Synchronous replies and exact-lane observation use that receipt;
-observation of a durable rejection requires no AppHost or remote account read.
-A failed write, unknown or contradictory outcome retains reconciliation
-semantics. A retained rejection forbids redispatch of that lane; a subsequent
-authorized attempt has a new lane. Receipt retention is bounded like other
-settled native evidence; absence after eviction still cannot authorize replay.
-For a Responses turn retain the admission until both its selection receipt
-and original input-prefix disposition are durable, regardless of their
-arrival order. Persist the prefix even when selection publication fails;
-if the same store is unavailable, the earlier admission remains the
-reconciliation fence. Missing remote proof never becomes replay permission. Stopped, failed, missing,
-conflicting or uncertain completions cannot. A late receipt for an old
-head cannot replace evidence for a different head. Bound the settled
-receipt collection; eviction is loss of proof, not permission to replay.
-The next private state schema (v4) reads legacy v3/prefix-only records
-without inventing selection and fences a v3-only writer. A conflicting
-head or lane invalidates its stored selection evidence. Do not downgrade
-by silently discarding the new receipts; preserve the state and require
-a compatible owner or an explicitly verified no-effect rollback.
+Retain the exact original attempt's disposition in the same owner. A
+nonce-correlated positive pre-dispatch rejection (including stopped before
+effect) preserves its frozen admission and immutable rejection receipt. The
+receipt identifies the lane and expected scope, not a successful selection
+or remote turn. A failed write, unknown or contradictory outcome retains
+reconciliation semantics. No retained rejection permits redispatch of its
+lane. An explicitly authorized identical original may receive a distinct
+attempt only under the exact eligibility rules below. Failed and stopped
+accepted effects are not positive no-effect evidence. An exact late
+positive fact from the still-attached original route is checked against
+the archived admission (including nonce, known assignment and prepared
+selection). A qualified contradiction is retained separately from the
+first fact and original result, in the same writer, and fences every
+attempt of the logical original, including a reserved or prepared retry.
+Unknown or mismatched events cannot establish that contradiction. A
+failed contradiction write fences the in-process owner without claiming
+durability; a fact lost before persistence cannot be assumed after restart.
+Historical contradiction identity and permission to continue are distinct.
+A known contradictory predecessor fences further native effects in the same
+session (including supported legacy raw-thread aliases), even for a distinct
+original already reserved or prepared. The existing writer derives the
+continuation fence from retained facts, the frozen predecessor and known
+account/user/project-scoped native chat or response binding. Reservation,
+preparation, ACK, current selection/binding and new public settlement check
+that fence; a historical result is not retroactively a contradictory fact.
+The attached page also invalidates its existing synchronous request guard
+for the exact fenced lane/nonce, including an already-reserved successor.
+The typed `original_continuation_unavailable` refusal does not rewrite
+the original disposition. Exact later terminal evidence may be retained
+as historical evidence without granting a new binding or public settlement.
+A historical committed result remains separately readable under its exact
+identity. Invalidation after a possible dispatch is not stop evidence;
+a possible effect without positive terminal evidence remains unresolved.
+
+The Responses original, native admission, assigned identities, terminal
+native evidence, input-prefix binding, and public disposition belong to
+one private atomic writer in `response_threads.json`. Schema v6 reads
+v3/v4 and historical v5 records without inventing missing authority or
+selection. Unknown or malformed state is not a fresh store. A conflict is
+a view over retained contradictory evidence, not mutation of the original
+historical claim. No incompatible writer or downgrade may discard these
+identities. Schema v6 release/activation compatibility must be independently
+qualified before activation, including the actual installed rollback pair.
 The existing component activation lock gates non-health HTTP admission,
 including project preparation and the complete asynchronous Responses
 owner task. Health remains available during fenced startup; pending
@@ -237,8 +255,7 @@ A signed, read-only `activation-check` shares the startup state decoder
 and reports only format, identity, digest and pending count. See the
 [supervisor contract](SUPERVISION.md#3-safe-rebinding-and-automatic-rollback)
 for the signed compatible pair transaction, first-start authority and
-unchanged-state precommit rollback. A v3 binary is not a usable rollback
-after v4 writes.
+unchanged-state precommit rollback. A writer that cannot preserve the current schema is not a usable rollback.
 Recover an unresolved prepared lane only with exact original owner
 account/user/project, branch and terminal proof. A committed disposition
 is historical evidence; separately recover unavailable original public output
@@ -310,7 +327,8 @@ product's final normal-delivery path.
   ChatGPT connectors (`TermuxShell`, `TermuxCodex`, `TermuxChatGPT`,
   `TermuxOrch`). The former local-tools/pending-calls executor is retired
   ([archive](../../providers/chatgpt/archive/local-tools/README.md)); there is
-  no implicit second executor. Both Responses modes use the selection authority
+  no implicit second executor. `TurnStrategy` is an execution seam, not
+  another selection policy. Both Responses modes use the selection authority
   above and report the actual admitted model, not merely a requested alias.
 - **Single-adapter streaming lifecycle (`Page Driver -> LaneMailbox -> TurnAssembly -> ResponsesEncoder`):**
   The Provider normalizes ChatGPT AppHost completions through one lifecycle
@@ -424,22 +442,17 @@ product's final normal-delivery path.
     min_request_interval_ms` and `[history] structured_native_return` config
     keys are accepted as ignored compatibility fields so existing
     `chatgpt.toml` files load cleanly.
-  - Client disconnect before remote settlement cancels only that lane via
-    `stop_generation` without recording continuation. Remote settlement
-    disarms cancellation, reconciles the final assembly, and persists the
-    scoped continuation and original disposition in `response_threads.json` (`0600`, atomic under
-    `${XDG_STATE_HOME:-$HOME/.local/state}/codex/providers/chatgpt/`, or the
-    configured state directory) **before** final SSE frame delivery so a local
-    client disconnect after remote completion preserves the conversation pin and
-    prevents a repeated input operation from dispatching again. Schema v5
-    keeps current continuation bindings and original-operation identities
-    separately from bounded full public output (128 records, 32 KiB each).
-    Original, native and project identity collections use explicit pre-effect
-    quotas rather than FIFO eviction; unresolved reservations remain fenced.
-    Historical exact results precede current account, project and head checks.
-    If output is unavailable, return a typed original-output failure, not a
-    later answer or fresh effect. An incompatible prefix cannot authorize a
-    fresh ChatGPT conversation.
+  - Client disconnect before remote settlement cancels only that exact lane.
+    A stop request or HTTP/stream loss is not terminal proof. The single
+    writer retains the original reservation and prepared native identity.
+    The final Responses projection and prefix disposition commit atomically
+    before terminal SSE or JSON; exact historical lookup can replay a
+    retained public result, or returns typed unavailability without reexecution.
+  - The bound owner, project, current head, and exact submitted input prefix
+    remain authoritative. An incompatible prefix or changed native head does
+    not grant a fresh conversation. Compaction requires positive replacement
+    lineage; the supported synthetic lineage path is not full stock
+    compaction/child/utility qualification.
   - Persistence or schema changes must preserve original continuation and
     unsettled effect identities and receipts, reconcile against their actual
     owners and retain unknown outcomes. Require atomic migration, exclude
@@ -453,16 +466,15 @@ product's final normal-delivery path.
   `CompletionClient.startCompletionStream` request (identical to typing in the
   regular ChatGPT prompt box, preserving `Worked for Ns >` and expand/collapse
   in the ChatGPT App UI):
-  - User content and authorized `developer` context remain distinct;
-    an `agent_message` is not a new human input grant. Unsupported content types (such as `input_image`) fail
+  - User content, `agent_message` items, and authorized `developer` context
+    remain distinct. Unsupported content types (such as `input_image`) fail
     closed with HTTP 400 `native_content_unsupported`.
-  - Supported Codex `developer` messages travel in input order. A
-    configured persistent producer can positively join raw rollout records
-    to exact wire item IDs, roles, content, turn and typed provenance.
-    Harness-origin user context remains a hidden user message; genuine user
-    text containing the same markup remains visible. Unknown wire user
-    provenance is not guessed from prefixes. The current workspace comes
-    from the exact current rollout `turn_context.cwd`, not prompt text.
+  - Supported Codex `developer` messages travel as hidden AppHost developer
+    messages in input order. Only positively joined harness provenance
+    authorizes hiding machine `role: "user"` items; their author role does
+    not change. Literal user markup, including text resembling AGENTS or
+    environment context, remains visible. Unknown wire user provenance is
+    visible or the affected unsupported operation fails closed.
   - Request-level `instructions` travel on user turns as a trailing hidden
     `developer` message with `exclude_after_next_user_message: true` so they
     apply to the turn and expire on the next user message. When `[mcp]
@@ -483,74 +495,130 @@ product's final normal-delivery path.
     `onError` lifecycle without redundant `GET /conversation/{id}` polling and
     caches verified account identity (`GET /me`) and active connector summaries
     with bounded TTLs.
-  - On client disconnect (`Ctrl+C`), `CancelTurnGuard` cancels only the active
-    lane. An unresolved original remains fenced. A qualified compaction is
-    a distinct source-window operation on the current settled native head.
-    Its native summary and original public result are durable before terminal
-    publication. A subsequent effect requires exact replacement lineage
-    (`previous_window_id`, `window_id`, `compaction_response_id`, typed
-    retained items and summary); matching text or a new window alone is not
-    adoption. A wire-only route without that evidence cannot compact.
-  - **Utility isolation:** exact declared title and supported memory purposes
-    bypass ordinary presentation and use isolated temporary or explicitly
-    configured utility-project destinations. Literal title-like prompts are
-    ordinary content. Conflicting body/header metadata is rejected. Utility
-    purpose does not authorize a model override or fresh reattachment of an
-    uncertain child. Guardian/inline-review causal child adoption and memory
-    source qualification remain unqualified in this candidate and must not
-    be treated as complete.
-  - **Project authority:** continue on the original account/user/project.
-    A route may explicitly select unscoped, an existing ID, or an authorized
-    create-by-name policy. Automatic workspace naming requires qualified
-    current cwd. Complete pinned pagination must establish a unique match or
-    absence; incomplete/duplicate/failed lookup cannot authorize creation.
-    The same private Provider state reserves an original project operation
-    before POST, retains the returned assigned ID before pinned readback,
-    and never recovers a lost ID through a guessed name match.
+  - On disconnect, cancellation is lane-specific. A later request cannot
+    authorize a replacement for an uncertain original.
+  - **Declared utility lifetime:** only the typed producer purpose (consistent
+    body/header provenance) selects title/memory/guardian/review behavior.
+    A prompt signature is not authority. A supported first isolated utility
+    may use a temporary chat without a persistent conversation binding;
+    its exact correlated completion is retained before release. An explicitly
+    configured utility project may use a persistent project chat. Utility
+    context does not override model intent or prove unused history. Child,
+    persistent utility parent/continuation, and broader compaction adoption
+    remain separate required closures; unsupported paths report typed
+    unavailability rather than create another conversation.
+  - **Project phase:** freeze the intended unscoped, existing-ID, or explicitly
+    authorized create scope before project effects. A configured project or
+    verified producer cwd may derive the target; wire metadata cannot silently
+    change scope. An original assigned project receipt survives readback
+    failure and exact continuation uses that ID, not a second POST or name
+    adoption. A missing assigned ID is uncertainty. Full project owner
+    arbitration/direct caller recovery remains a separate required closure.
 
-### 2.3 Configured Responses producer routes (candidate)
+### Responses original operation and producer authority
 
-`POST /v1/responses` requires a configured route and separate local credential.
-The route label alone is not authority. Use `x-codex-producer-route` and
-`x-codex-producer-token`; the latter comes from an operator-provisioned
-environment variable or a private same-UID credential file. The stock
-installation ID must match the configured producer. A non-stock client
-also provides a stable `x-codex-operation-id`; that identifier is not a
-model sampling or native lane ID. Retried original content must match.
-A route must represent an explicitly provisioned corpus; do not mark an
-existing or unknown corpus clean merely to bypass recovery.
+Every HTTP Responses admission uses a configured, scoped credential. Stock
+logical identity is thread, turn, purpose and positive suboperation (including
+the source window for compaction); route labels, account, credential rotation
+and installation are not fresh logical namespaces. Raw requests require an
+explicit stable operation ID, adjudicated globally across routes. The previous
+scope-qualified raw IDs remain exact historical claims; ambiguous legacy
+claims or authority changes fail closed.
 
-Example for a deliberately provisioned **new wire-only cohort**, not migration
-of existing sessions:
+The existing owner freezes the original request fingerprint, corpus/route/
+installation and producer authority, ChatGPT account/user, intended project,
+current thread/head and prefix, candidate parent and ordered input IDs,
+selection intent, and bounded causal batch evidence before effect. It stores
+the response ID and lane, exact nonce, preparation and assigned native IDs,
+not a transcript or credentials. The native preparation acknowledgement
+must match the frozen original parent and input identities. A newer remote
+head is a rejection, not an automatic replacement parent.
 
-```toml
-[history.producer_routes.local]
-credential_env = "CODEX_PROVIDER_LOCAL_TOKEN"
-scope = "new-local-cohort"
-installation_id = "actual-provisioned-installation-id"
-clean_wire_only = true
-admit_new_sessions = true
+Known pre-native reservation/read/planning refusal can resume the identical
+original, with the same reserved response/lane/parent/input IDs, provided
+the recorded phase and frozen intent still match. Partial project creation
+is not whole-operation no-effect. A nonce-correlated positive rejection
+with no stop or cooldown and the exact pre-effect class
+`native_selection_owner` or `native_preparation_unconfirmed` permits a
+new attempt only with an explicit `x-codex-original-retry: true` header and
+identical admitted authority and intent. At most eight attempts are retained;
+the response identity remains stable and all prior attempts remain historical.
+When an earlier attempt was durably prepared, the same effective wire
+model and effort (including a previously resolved omitted or Follow Latest
+request), account/user/project and catalog scope are frozen for the
+retry. The existing resolver must revalidate current availability; it
+cannot choose another pair or downgrade. Preparation and ACK enforce
+continuity in the same owner. With no prior preparation, the normal
+resolver establishes the first effective selection.
+Other rejection classes, deadlines not yet qualified, accepted failure,
+stop, stream loss or unknown outcome do not authorize another native send.
 
-[history.producer_routes.local.project_scope]
-kind = "unscoped"
-```
+Persist the native terminal fact and canonical public response/input-prefix
+disposition in the same owner before terminal delivery. An exact retry after
+lost publication reconciles against the durable original receipt, never
+against a newer head or a reconstructed output. If no exact committed output
+is available, retain the input prefix when the original binding is still
+applicable and return `original_output_unavailable`; an accepted failed or
+stopped original returns its distinct typed disposition. Preserve later
+current bindings independently. A temporary original's exact retained
+dispatched, successfully completed, unstopped and unfailed fact may be
+recovered explicitly from the same attached page with matching lane, nonce,
+prepared parent/ordered inputs, selection/owner/project and known assigned
+identity. Commit typed temporary cessation through the same durable owner
+before release, including when the callback or synchronous reply was lost.
+Local-only observation does not commit it. An unavailable public result
+remains unavailable without a persistent chat, selection receipt, remote
+read, or reattachment. Missing or evicted completion evidence stays
+fenced. Retain
+logical identity independently of bounded full output retention; a quota
+exhaustion rejects before effect. An unknown native disposition remains
+`native_reconciliation_required`. This is not a stock consumer ACK.
 
-The candidate `chatgpt-provider print-codex-profile --producer-route local`
-generates the route header and an environment-header reference, never the
-credential value. Provision the same secret in the trusted Provider and
-producer launch environments. File-credential routes require an explicit
-client header; the profile printer only supports the environment variant.
-Persistent routes instead configure `persistent.owner` (the exact official
-daemon route, reported home and auth evidence), `persistent.sessions_root`
-(the canonical physical sessions root, including a configured shared-home
-target), and `persistent.model_provider`. A bounded official thread read
-locates one exact rollout; failure does not downgrade to wire-only. The
-implementation does not read SQLite or scan homes. Owned fixture coverage
-does not qualify the production authenticated/default-daemon/Android paths.
-Exact legacy context adoption, positive retry of a refused Responses
-original, review-child continuity, and the Orch/title/project/public-output
-consumer grant/ACK composition remain required before full D7 acceptance. No live profile or installer
-migration is authorized by this source candidate.
+Provisioning is an explicit local operator decision, not a mutable
+`admit_new_sessions` flag, a first-turn event, a new UUID, or a missing row.
+Configure `history.producer_routes.<route>` with `scope`, `corpus_id`,
+`installation_id`, exactly one scoped credential source, and either
+`clean_wire_only = true` or a persistent route. Before first use an operator
+who has positively established an unused authorized corpus invokes
+`chatgpt-provider provision-producer-cohort --config <path> --producer-route <route> --attest-unused-corpus <id> [--state <dir>]`.
+The existing response-state writer records the grant; overlapping or changed
+corpus identity cannot be provisioned as unused. For persistent routes the
+grant includes canonical owned sessions root and SQLite-home device/inode
+identities, with the configured model provider and exact daemon owner or
+explicit index path. Separate grants cannot share or nest either canonical
+containment domain (including root/home cross-overlap), or alias a physical
+root or home. An identical grant is idempotent; disjoint grants are
+permitted. Stored overlap or unknown identity fails closed; physical
+identity is revalidated at use. No historical producer may be relabeled
+as unused.
+
+`print-codex-profile` requires an admitted configured `--producer-route`
+and its configured environment credential name. Output includes the route
+and environment-header mapping, not the credential. Installer integration,
+live profile migration, and qualified explicit existing-corpus context-only
+adoption are not complete in this candidate. Preserve exact known historical
+results and established typed bindings; otherwise report unavailability.
+
+The daemon route reads only the exact bound thread through the pinned
+official owner, confirms thread/provider and canonical contained owned
+rollout path, and records physical rollout identity plus bounded typed
+causal evidence. A first task start alone proves nothing about prior effects.
+The ordered wire batch must join positive user IDs, digests, turn and
+provenance. Only positively new current-turn items are sent; a repeated
+original is historical, changed or incomplete evidence is rejected. A
+later recorded genuine item omitted from the wire snapshot cannot safely be
+distinguished from a concurrent steer without a positive snapshot boundary:
+reject the affected batch before effect. Exact supported same-turn A+B,
+distinct turns, and positively linked compaction remain supported; pending
+compaction fences subsequent effects.
+
+An explicitly configured non-daemon `sqlite_index` under `sqlite_home`
+currently returns `producer_index_unavailable` before opening the index or
+starting native effects. A portable, exact bound-parameter, read-only live-WAL
+reader with verified schema/owner/path and no persistent side effects has not
+been qualified; no daemon fallback, user corpus scan, subprocess query, or
+immutable stale snapshot is authorized. This is a remaining P1-2 limitation,
+not a claim of complete CLI/TUI index-route support.
 
 - **Local authenticated `/control/*` plane (for Slice 6 `@TermuxChatGPT`):**
   Every `/control/*` endpoint requires constant-time `Authorization: Bearer`
@@ -559,25 +627,7 @@ migration is authorized by this source candidate.
     `POST /control/host/restart`
   - `GET /control/chats`, `GET /control/chats/{id}`, `POST /control/chats/{id}/rename`
   - `GET /control/projects`, `GET /control/projects/{id}`, `POST /control/projects`
-    (create uses `application/vnd.codex.project-v1`, stable `operation_id`,
-    exact intent, optional paired owner pins and `memory_scope`: `"unset"`
-    or `"project_v2"`). A legacy unversioned mutation is refused.
-    An identical original returns its assigned, verified project receipt;
-    a lost assignment remains uncertain.
-  - Native control send may explicitly bind a consumer via
-    `application/vnd.codex.selection-v3`, with paired account/user pins,
-    strict project (including null), and an admitted consumer ID plus
-    digest of a private ACK key. The existing v1/v2 request contract
-    remains distinct. `GET /control/originals/{lane}` returns the exact
-    immutable terminal disposition and consumer receipt digest;
-    `POST /control/originals/{lane}` with
-    `application/vnd.codex.consumer-ack-v1` requires the same consumer,
-    receipt digest, private ACK key and durable consumer commit ID.
-    Identical ACK is idempotent; conflicting commit/key/digest is refused.
-    The consumer mark lives in the original native receipt or rejection,
-    not a separate authority. This is a native-disposition ACK primitive,
-    not a claim that Orch has migrated its lifecycle/public-result grants.
-    Stock Responses has no fabricated socket ACK.
+    (optional `memory_scope`: `"unset"` or `"project_v2"` for project-only memory)
   - Exact identity-sensitive chat/project reads accept both
     `expected_account_id` and `expected_user_id`. The owner verifies the
     current native account/user, uses the native expected-account header

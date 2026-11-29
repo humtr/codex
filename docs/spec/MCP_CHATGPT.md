@@ -69,13 +69,6 @@ identities without the new lane cannot authorize a fallback effect. Excluding th
 wait budget from that fingerprint permits polling/retrieving the original
 outcome without repeating its model turn. An owner-correlated receipt
 describes what was established, not an inferred picker or inference engine.
-The `project_create` extension requires a stable `call_id` and sends its
-derived original operation ID using `application/vnd.codex.project-v1`.
-An unversioned legacy mutation is not a fallback. Success requires the
-matching original durable, settled project receipt; an echoed name or
-lost assigned ID does not authorize another create. Recover the same
-original call rather than generating a different ID.
-
 The explicit `chat_rename` extension uses the Provider's title-v2
 prepare/execute/observe contract. A caller can supply `call_id` with
 `chat_id` and `title`; otherwise the connector creates a unique attempt.

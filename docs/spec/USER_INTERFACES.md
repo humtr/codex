@@ -93,12 +93,6 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
   `0.171.0`; the version is evidence, not a required pin. A ChatGPT-backed
   selection follows the [Provider contract](CHATGPT_PROVIDER.md), not a
   separate profile-launcher model resolver.
-  The candidate Provider profile printer accepts `--producer-route <id>`
-  to emit an explicitly configured environment-header reference. Route
-  setup and new-corpus qualification are described in the
-  [Provider producer contract](CHATGPT_PROVIDER.md#23-configured-responses-producer-routes-candidate);
-  this does not change the Wrapper or launcher profile lifecycle.
-
 
 ### 2.2 Non-PTY launcher & in-TUI `!cdx switch` / `!cdx provider`
 
@@ -201,6 +195,29 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
 - Safety: `rename` and `delete` fail closed if a managed daemon is currently
   running for that profile; non-interactive `delete` requires `--yes`.
 - Replaces and retires `contrib/codex-account`.
+
+### Provider producer route provisioning (source candidate)
+
+Provider profile generation does not itself authorize a new producer corpus.
+For a positively established unused corpus, configure its stable corpus,
+installation, scope, lifetime and scoped credential, then use the Provider's
+explicit `provision-producer-cohort` command with the matching
+`--attest-unused-corpus` value. This persists the grant in the existing
+Provider owner, excluding a concurrent serving writer. Do not use this
+command to relabel an existing corpus, replace a pending original, or infer
+freshness from a new route or profile. An identical grant is idempotent;
+separate grants require disjoint canonical sessions-root and SQLite-home
+domains, including ancestor/descendant and cross-domain overlap and physical
+aliases. Changed or unknown physical identity remains fenced.
+
+`print-codex-profile --producer-route <route>` requires that persisted
+admission and an environment credential name; it emits the route and
+credential variable mapping, not secret bytes. No implicit usable
+unauthenticated profile is produced. Existing installed profiles and
+installer integration require separate qualification. The supported exact
+daemon route and wire-only lifetime do not imply a qualified non-daemon
+SQLite reader or existing historical migration. See
+[Provider original operation and producer authority](CHATGPT_PROVIDER.md#responses-original-operation-and-producer-authority).
 
 ### 2.4 Notifications (`cdx notify` — Option A)
 

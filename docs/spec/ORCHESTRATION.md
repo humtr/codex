@@ -86,14 +86,11 @@ their meaning:
   Runtime looks for one exact name and creates a project if the name is absent.
   An explicit `project_id` selects an existing project and resolves ambiguous
   names. A call without a project ID or scope leaves the Work unscoped. Existing
-  Work bindings are preserved. Uncertain creation is not reconciled by name
-  lookup. The Provider records the original operation and assigned ID before
-  scoped readback. Incomplete Orch bindings stay fenced until exact assigned
-  identity recovery; provisional Work and ACK migration remain dependent work.
+  Work bindings are preserved. An uncertain creation is reconciled by lookup
+  before any further create is allowed.
   An explicit name that differs from the saved scope name fails before a
   project mutation. A pinned project ID is verified by direct lookup. A name
-  lookup without an ID must finish within the bounded discovery budget with
-  the same account/user pins on every page and exact unique readback, or
+  lookup without an ID must finish within the bounded discovery budget or
   require the caller to supply the ID.
 - **Deterministic Session Titles:** Whenever a ChatGPT chat or Codex thread is
   created or bound for a role, `R` automatically applies a uniform, human-readable

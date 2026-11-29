@@ -46,6 +46,22 @@ retired pre-rewrite (`0.167.x`) history consult
      `/control/*`. The detailed contract belongs to
      [CHATGPT_PROVIDER](CHATGPT_PROVIDER.md); no connector or Orch role
      supplies its own selection policy or parallel executor.
+     Responses logical originals, attempts, native dispositions, producer
+     cohort grants, and input/public projection belong to the existing
+     Provider response-state writer, not to an MCP transport receipt or
+     Work acknowledgement. Native pre-effect proof and a fresh attempt
+     capability do not change logical original identity. Qualified contradictory
+     facts fence all attempts of that original; a known contradictory
+     predecessor also fences authorization of a distinct same-session
+     successor, including already reserved or prepared native attempts.
+     Historical disposition remains separate from continuation permission.
+     An eligible retry preserves the prior prepared effective selection. A local-only read never
+     commits temporary cessation. Route configuration or missing receipt
+     is not corpus admission; separate grants cannot share or nest
+     canonical sessions-root or SQLite-home containment domains. The exact daemon-backed
+     producer route is distinct from the not-yet-qualified direct SQLite
+     route; neither creates a second executor or requires a daemon for a
+     wire-only route.
    - **Each MCP worker (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`)** is
      an independent stateless stdio process sharing only `crates/mcp-kit`
      (uniform annotations, disjoint extension actions, bounded transport
@@ -120,12 +136,6 @@ retired pre-rewrite (`0.167.x`) history consult
   the receipt directory. These are transport receipts, not downstream owner
   completion or consumer acknowledgements. Never replay a possible effect
   because a receipt is absent or its public result has expired.
-  Responses producer routes and the Provider's original-operation records
-  are separate from connector transport claims but use the existing
-  `response_threads.json` owner, not another replay executor. Project create
-  uses the versioned Provider operation ID and scoped assignment receipt.
-  A historical public result is not a consumer acknowledgement.
-
 - **No secret or private-thought leakage:** No bridge exposes OAuth tokens,
   cookies, `control.token` contents, or private model reasoning. The Type 1
   Responses stream carries upstream user-visible reasoning summaries as
