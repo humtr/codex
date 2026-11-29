@@ -21,7 +21,7 @@ The product has one public command, `codex`, built in two decoupled stages:
   `codex doctor [--color | --json]`, and `codex wrapper status [--verify] [--json]`.
 - **Stage 2 (decoupled standalone tools & services):** lightweight `SHA256SUMS.sig`
   Ed25519 signed releases, standalone `codex-ext` (`cdx`) for profiles/notifications/switching,
-  independent live MCP servers (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`),
+  independent MCP servers (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`),
   multi-lane `chatgpt-provider` + `host/chatgpt-desktop`, `transport/tunnel-client`,
   and optional durable orchestration (`@TermuxOrch`), all separate from the
   `codex` binary. See the
@@ -46,6 +46,19 @@ Owner operations return `state: queued` with an `operation_id`. Use
 `orch_call(operation_status)` to read the settled receipt before using its
 Work or participant IDs. Retry an interrupted connection with the original
 `call_id` and payload.
+
+ChatGPT model and effort selection is intended to follow one
+[Provider contract](docs/spec/CHATGPT_PROVIDER.md#21-model-and-effort-selection-authority):
+preserve explicit choices and existing sessions; new independent sessions
+follow the latest eligible full non-Pro reasoning model and its highest
+supported effort unless deliberately pinned. **This unified behavior is not
+yet qualified.** The inherited development candidate has a provisional
+explicit managed-send path, which proves only wire intent. Until normal
+delivery is verified, use authorized explicit model/effort for new tasks
+where supported, and notification-only for automated Front reports where
+the existing picker cannot be established. Never infer selection from an
+assistant reply or replay an uncertain send. See [open gaps](docs/ROADMAP.md)
+and [Orch delivery](docs/spec/ORCHESTRATION.md).
 
 For a project that routinely needs background execution, add a short routing
 rule to its local Codex instructions. Have the model use the registered
@@ -130,7 +143,8 @@ Useful installer options (`./install.sh --help`):
 
 - `--prefix <DIR>`: override `$PREFIX` (defaults to `$PREFIX` or `/data/data/com.termux/files/usr`).
 - `--release <TAG>`: download signed `SHA256SUMS`, `SHA256SUMS.sig`, and `codex-wrapper-aarch64-linux-android.tar.gz` from a specific GitHub Release tag (defaults to `wrapper` rather than `/releases/latest`).
-- `--all` / `--wrapper-only` / `--components <CSV>` / `--no-services`: install all signed standalone components & `runit` services (default on Android `curl ... | sh`), limit to the core Wrapper, or select specific components (`codex-ext`, `tunnel-client`, `termux-shell-mcp`, `termux-codex-mcp`, `chatgpt-provider`, `termux-chatgpt-mcp`, `termux-orch`).
+- `--all` / `--wrapper-only` / `--components <CSV>`: install the documented Android release bundle, limit to Wrapper, or select components (`codex-ext`, `tunnel-client`, `termux-shell-mcp`, `termux-codex-mcp`, `chatgpt-provider`, `termux-chatgpt-mcp`, `termux-orch`). Bundle installation may enroll/activate configured services.
+- `--no-services`: suppress service enrollment/restart; component selection links can still change. This is not a read-only option. Existing stateful Provider updates are staged without changing its selection. Provider activation requires the compatible supervisor and a verified rollback pair for a state-format transition; see [SUPERVISION](docs/spec/SUPERVISION.md#3-safe-rebinding-and-automatic-rollback).
 - `--setup` / `--setup-only` / `--no-setup` / `--login-method <device|browser|api-key|skip>`: run guided account, `cdx` profile, ChatGPT Desktop AppHost, and tunnel setup, including **Device Code login** (`codex login --device-auth`, or `cdx use <ACCOUNT> login --device-auth` for additional profiles).
 - `--verify-key <PEM>` / `--key-sha256 <HEX>` / `--require-signed`: override or strictly pin the Ed25519 public key used to verify `SHA256SUMS.sig`.
 - `--version <X.Y.Z>`: bootstrap a specific upstream Codex release version during install.
@@ -206,7 +220,7 @@ Every generation is stored under `~/.codex/packages/standalone/releases/<id>/`
 (`resolv.conf`, wrapper `config.toml`, timezone TZif cache, `activation-state`,
 `downloads/`) lives under `~/.local/share/codex/wrapper/` and `~/.cache/codex/timezones/`.
 
-- `--signed`, `--remote`, `--build-local`, and `--local` are disabled in Stage 1 and fail explicitly with exit status `2`.
+- Retired `--signed`, `--remote`, `--build-local`, and `--local` update flags fail explicitly with exit status `2`.
 - Interactive updates display download progress (`downloaded / total`), Termux
   patching, and daemon restart progress on one terminal row.
 - A compatible active generation with the requested version and official archive SHA-256 is reused by default. Use `--force-rebuild` with an official upstream update to re-adapt it explicitly.
@@ -286,13 +300,13 @@ Dedicated package files and the shared rollback generation can remain on disk.
 
 ### Standalone companion (`codex-ext` / `cdx`)
 
-Stage 1 `install.sh` installs only `$PREFIX/bin/codex` and leaves profile
-CRUD, notifications, and in-session switching completely out of the standalone
-Wrapper. Those features live in the independent Stage 2 companion crate
+The Wrapper binary does not contain profile CRUD, notifications or
+in-session switching. The installer can separately select the independent
+companion crate
 [crates/codex-ext](crates/codex-ext/Cargo.toml) (`$PREFIX/bin/codex-ext` +
 `$PREFIX/bin/cdx` symlink, superseding the retired `contrib/codex-account`
-script while remaining 100% compatible with existing
-`~/.local/share/codex/manager/profiles/<NAME>/home` directories):
+script and retaining the documented profile layout at
+`~/.local/share/codex/manager/profiles/<NAME>/home`):
 
 ```sh
 # Build locally from source (independent workspace; zero impact on crates/wrapper)
@@ -339,6 +353,8 @@ codex remote-control
 `codex doctor` is read-only. It inspects generation state and shared-home
 bindings without repairing them, and uses disposable runtime preparation under
 `$TMPDIR`. The output reports Wrapper health and embeds the upstream diagnosis.
+`codex wrapper status` can recover pending journal/link state; use doctor or
+`codex update --check` for read-only inspection of their respective boundaries.
 An overall `healthy` result can include upstream warnings such as
 `state.rollout_db_parity`.
 
@@ -371,7 +387,10 @@ time), the wrapper prepares the Android/Termux environment:
 4. **Timezone (`TZ`):** writes/reuses a valid `TZif` under `$XDG_CACHE_HOME/codex/timezones` (or `~/.cache/codex/timezones`) from Android `persist.sys.timezone` / `$TZ`.
 5. **TLS & environment fence:** injects Termux `SSL_CERT_FILE` / `SSL_CERT_DIR`, disables upstream daemon auto-updates (`$CODEX_HOME/app-server-daemon/settings.json` defaulting to `~/.codex/app-server-daemon/settings.json` -> `{"updater":{"autoUpdateEnabled":false}}` on normal launches), and neutralizes unreachable host X11/Wayland/WSL browser env vars.
 
-Fast inspection flags (`--version`, `-V`, `--help`, `-h`, and top-level `help`) bypass settings writes cleanly.
+Fast inspection flags (`--version`, `-V`, `--help`, `-h`, and top-level
+`help`) bypass daemon settings, shared-home writes and timezone extraction.
+They still load/recover the selected generation and prepare required Wrapper
+config and descriptors.
 
 ## CI and Building From Source
 
@@ -382,7 +401,14 @@ Every push or pull request on `main`, `wrapper`, or `rewrite/wrapper` runs:
 1. **`checks` (`ubuntu-24.04-arm`):** YAML syntax, `sh -n` and `shellcheck` for `install.sh`, workspace and lockfile scope, Git-tracked Markdown links and heading anchors, Rust formatting, clippy, and workspace tests including the emitted AArch64 `realpath` hook.
 2. **`android-package` (`ubuntu-24.04`):** cross-compiles `codex` and `codex-release-builder` for `aarch64-linux-android` (API 24, Android NDK `27.3.13750724`), verifies `ARM aarch64` ELF headers and `/system/bin/linker64`, bundles `codex-wrapper-aarch64-linux-android.tar.gz` + `.sha256` + `SHA256SUMS` + `install.sh`, and uploads the workflow artifact.
 3. **`android-smoke` (`ubuntu-24.04-arm`):** provisions pinned Android Runtime APEX `linker64` and Bionic libraries, installs the packaged bundle via `install.sh --skip-upstream`, and executes the real Android binary (`codex update --help`, `codex wrapper status --json`, `codex --sandbox read-only --version`, `codex sandbox linux true`).
-4. **`release` (tag `wrapper`, `wrapper-*`, or `v*`, or manual `workflow_dispatch` with `publish_release=true`):** requires official upstream runtime qualification before signing `SHA256SUMS` + `SHA256SUMS.sig` (Ed25519 with monotonic `sequence`) and publishing the verified bundle, `.sha256`, `install.sh`, `SHA256SUMS`, and `SHA256SUMS.sig`. Publication is serialized per tag and succeeds only after readback verifies the peeled tag commit, notes, prerelease setting, Ed25519 signature, and uploaded asset bytes. A mismatched annotated tag requires manual reconciliation.
+4. **`release`:** authorized publication uses explicit `workflow_dispatch`
+   with `publish_release=true`, exact source qualification and the pinned
+   Ed25519 signature with monotonic sequence. The complete signed bundle and
+   uploaded-byte/source-tag readback are required by [DELIVERY](docs/spec/DELIVERY.md).
+   The current Wrapper workflow still has tag-triggered and optional-signing
+   paths; do not use them as authorization or accept unsigned output. This
+   known source gap is not evidence of a prior unsigned release. A mismatched
+   annotated tag requires manual reconciliation.
 
 Run the read-only upstream canary on `main` with the existing workflow.
 
@@ -414,14 +440,14 @@ cargo build --release --locked -p codex -p codex-release-builder
 Start at the [documentation map](docs/INDEX.md) for document authority,
 lifecycle rules, and status vocabulary; the
 [architecture and ownership map](docs/ARCHITECTURE.md)
-ties active commands to code and distinguishes integrated from deferred modules.
+ties commands to actual owners and distinguishes implementation, unresolved
+contract gaps and qualification.
 
-- [SPEC.md](SPEC.md) — Settled top-level product invariants.
-- [CURRENT.md](CURRENT.md) — Current live operating state and recent verified evidence.
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Stage 2 decoupled slice summary, follow-up verification criteria, and deferred Phase 2.6 canary notes.
-- [AGENTS.md](AGENTS.md) — Agent and engineering working principles.
-- [docs/spec/DELIVERY.md](docs/spec/DELIVERY.md) and [docs/spec/USER_INTERFACES.md](docs/spec/USER_INTERFACES.md) — Detailed delivery, recovery, Ed25519 signing, CLI, and `codex-ext` (`cdx`) contracts.
-- [docs/spec/BRIDGE.md](docs/spec/BRIDGE.md) — Stage 2 3-MCP (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`) and `chatgpt-provider` overview contract.
-- [docs/spec/MCP_SHELL.md](docs/spec/MCP_SHELL.md), [docs/spec/MCP_CODEX.md](docs/spec/MCP_CODEX.md), [docs/spec/MCP_CHATGPT.md](docs/spec/MCP_CHATGPT.md), [docs/spec/CHATGPT_PROVIDER.md](docs/spec/CHATGPT_PROVIDER.md), [docs/spec/SUPERVISION.md](docs/spec/SUPERVISION.md), and [docs/spec/ORCHESTRATION.md](docs/spec/ORCHESTRATION.md) — Normative annexes for each independent Stage 2 component, opt-in `runit` 3-state supervision, and Slice 7 durable orchestration (`@TermuxOrch`).
+- [SPEC.md](SPEC.md) — Product invariants.
+- [CURRENT.md](CURRENT.md) — Dated operating state and verified evidence.
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Remaining work and verification boundaries.
+- [AGENTS.md](AGENTS.md) — Agent engineering principles.
+- [Normative annexes](docs/INDEX.md#normative-annexes) — Detailed delivery,
+  interfaces, independent connectors, Provider, supervision and orchestration.
 - [docs/history/STAGE1_MILESTONES.md](docs/history/STAGE1_MILESTONES.md) — Archived 2026-11-16 – 2026-11-19 Stage 1 milestones and retired work orders.
 - [docs/history/GENERATION_ADMISSION.md](docs/history/GENERATION_ADMISSION.md) and [docs/history/LEGACY_RUST_CORE.md](docs/history/LEGACY_RUST_CORE.md) — Archived pre-rewrite admission records and `rewrite/rust-core` (`0.167.x`) evidence.

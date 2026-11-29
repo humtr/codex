@@ -18,11 +18,23 @@ services (`termux-shell-tunnel`, `termux-codex-tunnel`, `chatgpt-provider`,
   $HOME/.local/lib/codex/<component>/previous -> generations/<previous_version>
   ```
   (for example `mcp/termux-shell`, `mcp/termux-codex`, `mcp/termux-chatgpt`,
-  `providers/chatgpt`, `transport/tunnel-client`; service logs live under
+  `providers/chatgpt`, `mcp/termux-orch`, `transport/tunnel-client`; service logs live under
   `$HOME/.local/state/codex/services/<service>/log`).
-- **Opt-in invariant:** Installing or updating a component binary **never**
-  auto-enrolls a new `runit` service under `$PREFIX/var/service/`. Enrollment
-  happens only through an explicit `enroll` action.
+- **Opt-in service authority:** Merely running standalone Codex or staging a
+  component never authorizes service enrollment. An authorized installer
+  component/bundle plan with services enabled may call the supervisor's
+  `enroll` and `activate` actions for selected services, including the
+  documented default Android release bundle. The installer admits signed
+  artifacts; the supervisor owns enrolled service lifecycle. Missing runit
+  tools or tunnel configuration allow staging, not a live activation claim.
+  `--no-services` suppresses enrollment/restart, not component generation
+  selection; it can change the selection a later service start uses.
+  The existing Provider's stateful generation is an exception to direct
+  selection: an update without a compatible activation owner only stages
+  signed bytes and retains current/previous, including `--no-services`,
+  missing supervision tools, or an unenrolled existing Provider. First
+  installation may establish its initial selection. Do not treat staging
+  as a read-only option or replace unrelated services.
 - **Stable `current` execution:** Generated `$PREFIX/var/service/<service>/run`
   scripts execute `$HOME/.local/lib/codex/<component>/current/<binary>` rather than
   hardcoded versioned paths, ensuring reboots and `runsvdir` restarts always
@@ -96,7 +108,82 @@ in `stopped` with no running service PID.
 - When a runner publishes the service's `health.url`, activation checks
   that the file is refreshed and that the resulting loopback `/readyz`
   responds before confirming the new process identity.
-- A shared-ledger rollback also requires the prior generation to understand
-  the bytes and execution state the candidate may have written before
-  readiness. Validate schema-changing upgrades and rollback separately
-  against disposable ledgers.
+- Orch's enrolled relay and tunnel declare one shared state root, corroborated
+  by the live relay health response. Probe the actual selected reader against
+  that root before selection and after draining the group; also probe the prior
+  reader before restart and again after draining a failed attempted generation,
+  before restoring either link. An incompatible reader is not a rollback.
+  The reader probe must not create state directories or repair permissions.
+  A missing root is empty; reject invalid existing inventory, unsafe final
+  root aliases and parent traversal, and symlink or nonregular Work entries.
+  Start the relay with a fresh health URL and its own readiness check before
+  reopening the tunnel. Relay startup and single tick validate the retained
+  inventory before effects; live readiness reports processing errors.
+- A shared-ledger rollback requires the prior generation to understand
+  the exact bytes **and execution semantics** the candidate may write.
+  Provider uses the component activation lock as its admission fence:
+  non-health HTTP operations take a shared permit, including asynchronous
+  Responses ownership until the owner task ends. The installed persistent
+  Provider requires a matching committed activation receipt even if runit
+  enrollment does not yet exist. Standalone development with a separate
+  disposable home/state remains independent. A committed same-image
+  restart retains its authority; unresolved native admissions prohibit
+  a change of executing image.
+- The existing `active-generation.json` is the Provider's selection
+  transaction record (fence protocol 2). Under the exclusive activation
+  lock, persist a unique pending transaction with exact signed before,
+  candidate and rollback identities, original running/stopped disposition,
+  and the drained state's identity/digest before changing links. Retain
+  the old committed receipt as part of the pending transaction, not a
+  second journal. A pending receipt never grants admission. Recover only
+  the same transaction, inspecting the actual running image and links;
+  a different requested pair cannot replace an unfinished transition.
+  An interrupted restoring transaction finishes restoration, not a new
+  activation. Atomic publication of the committed receipt after checks is
+  the linearization point. The installed Provider validates the current
+  immutable image, both selection links, state identity/format, phase and
+  incarnation; a postcommit status error does not authorize precommit
+  rollback.
+- Signed `activation-check` uses the exact serve configuration and the
+  same state decoder as startup. It returns only format, state identity,
+  digest, unresolved admission count and writer/admission contract.
+  Normal activation/rollback verifies both images against the same state
+  and compatible writer/admission semantics. A legacy format transition
+  must specify `--allow-provider-state-upgrade --provider-rollback-generation R`
+  and a positive, independently established legacy producer-quiescence
+  guard. R and the requested candidate C must have distinct signed source
+  commits, release sequences (R before C) and image digests, and implement
+  the complete common persistent owner, not merely be able
+  to decode the same schema. Before permitting C, start R fenced,
+  verify its identity/readiness and unchanged drained state, stop R,
+  then select C with previous=R, start and verify C while still fenced.
+  Commit the pair before releasing the lock. There is no authorized
+  intermediate forward-only activation, and an older v3 image is not
+  the rollback after v4 writes. Keep the legacy image immutable.
+- A precommit failure drains the attempted owner and restores the exact
+  prior links and committed receipt only when the authoritative drained
+  state is positively unchanged. Preserve the original running/stopped
+  disposition. If state changed, identity is unknown or restoration
+  cannot be verified, leave the pending receipt and all evidence for
+  compatible recovery; never downgrade, restore stale state or erase
+  pending admissions. The old v3 owner does not have the new admission
+  lock; no source check or busy status alone proves its producers drained.
+- Initial Provider enrollment is serialized by the activation owner.
+  A new run script is published with the service down; initial selection
+  is not commitment. For an enrolled stopped Provider, an explicit
+  `activate VERSION --start-provider` authorizes its checked first start.
+  Without that option a new target is staged, preserving the stopped
+  selection; an already committed same-image ordinary runit restart
+  remains valid. No uncommitted installed generation may serve model
+  effects. An unenrolled generation can be staged, not activated.
+  The installer requires the matching supervisor protocol before using
+  Provider enrollment/selection; an older or unavailable helper is
+  staging-only. The helper is distributed in the signed tunnel-client
+  bundle; verify its actual provenance at release acceptance.
+- Release acceptance requires two independently reviewed, functionally
+  compatible, distinct signed Provider generations admitted in sequence,
+  including the qualified supervisor. Test actual v4 writes and exact
+  continuation/disposition through both directions on disposable state
+  before authorizing live pair activation. A mocked probe or a decoder
+  match is not this qualification. Retaining two bytes on disk alone
+  does not establish a usable rollback.

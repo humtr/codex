@@ -1,27 +1,27 @@
 # Documentation Map and Source of Truth
 
-Read this page before interpreting an older report or conditional annex as
-active code. The shipped product is the **standalone Termux Wrapper around
-official Codex** (`rewrite/wrapper`), not the archived `rewrite/rust-core`
-distribution.
+Start here to find the authority for a question. The product is the standalone
+Termux Wrapper around official Codex and independently selected companions.
+Historical lineages and superseded designs do not become active contracts.
+Source, qualification, publication and device activation are separate boundaries.
 
 ## 1. Document Directory and Authority
 
 | Question | Authority | Lifecycle / Rule |
 | --- | --- | --- |
 | What are the settled top-level product invariants? | [SPEC.md](../SPEC.md) | Stable release-independent contract (bundled in releases); updated only on deliberate invariant change |
-| What are the detailed delivery, CLI, or conditional Stage 2 contracts? | [Normative annexes](#normative-annexes) (`docs/spec/*`) | Detailed Stage 1 mechanics + conditional Stage 2 requirements; **not** proof that code exists |
+| What are the detailed observable contracts? | [Normative annexes](#normative-annexes) (`docs/spec/*`) | Mechanics owned by each annex; optional components' contracts apply when selected, **not** proof of implementation or activation |
 | What does the current codebase **actually implement**, and who owns each file/state? | [ARCHITECTURE.md](ARCHITECTURE.md) | Source-traceable active/deferred ownership map; updated when routes, modules, or owners change |
 | What is currently running, verified, and unfinished? | [CURRENT.md](../CURRENT.md) | Crisp live snapshot + recent dated evidence ledger (newest-first); rotate superseded checkpoints to `docs/history/` |
 | How does a Termux user install, update, diagnose, and recover? | [README.md](../README.md) | User guide (bundled in releases); no architecture or release authority |
-| What is the active execution work order on this branch? | `HANDOFF.md` *(ephemeral, repo root when present)* | Sole location for active milestone execution/checklists; delete or archive to `docs/history/` when complete |
-| What is the deferred Stage 2 integration plan and open verification backlog? | [ROADMAP.md](ROADMAP.md) | Unimplemented Stage 2 sequencing, lineage rules, and deferred verification criteria; grants no activation authority |
+| What is the active execution work order? | Authorized durable Work, or ephemeral `HANDOFF.md` for non-orchestrated handoff | Keep scope, evidence and recovery in its actual owner, not a second ledger |
+| What is deferred or not yet qualified? | [ROADMAP.md](ROADMAP.md) | Open implementation/verification gaps, sequencing and lineage rules; grants no activation authority |
 | What principles govern coding agents in this repo? | [AGENTS.md](../AGENTS.md) | Engineering, verification, and handoff discipline; not product functionality |
 | What happened in completed Stage 1 and Stage 2 milestones or earlier lineages? | [Historical archives](#historical-archives) (`docs/history/*`) | Non-normative provenance only |
 
 ### Normative Annexes
 
-- [docs/spec/DELIVERY.md](spec/DELIVERY.md): Stage 1 installation (`install.sh`), local upstream updates/rollback, artifact retention, `codex doctor`, Termux compatibility, release execution, and **conditional** Stage 2 signed-distribution/source-build contracts.
+- [docs/spec/DELIVERY.md](spec/DELIVERY.md): Installer, independent signed component admission, local official upstream adaptation/update/rollback, artifact retention, diagnostics, Termux compatibility and publication.
 - [docs/spec/USER_INTERFACES.md](spec/USER_INTERFACES.md): Stage 1 CLI failure scoping, `CODEX_SHARED_HOME`/`CODEX_SQLITE_HOME` binding, and Stage 2 Slice 2 standalone `codex-ext` (`cdx`) profile, switch, provider, and notification contracts.
 - [docs/spec/MCP_SHELL.md](spec/MCP_SHELL.md): Stage 2 Slice 3 standalone `@TermuxShell` (`termux-shell-mcp`) independent host shell worker contract.
 - [docs/spec/SUPERVISION.md](spec/SUPERVISION.md): Stage 2 Slice 3 opt-in `runit` 3-state generation supervision contract (`selected`, `running`, `pending_activation`, atomic `current`/`previous` rollback).
@@ -38,6 +38,7 @@ distribution.
 - [docs/history/STAGE2_MILESTONES.md](history/STAGE2_MILESTONES.md) records Slices 1–7, all seven signed release readbacks, the live two-account and four-path session checks, and the daemon cache reclamation.
 - [docs/history/STAGE1_MILESTONES.md](history/STAGE1_MILESTONES.md): Completed 2026-11-16 – 2026-11-19 Stage 1 P0/review/maintenance milestones and retired work orders.
 - [docs/history/GENERATION_ADMISSION.md](history/GENERATION_ADMISSION.md): Earlier pre-rewrite patches, release admissions, and legacy byte policies.
+- [docs/history/LEGACY_PROMPT_PATH.md](history/LEGACY_PROMPT_PATH.md) and [local-tools archive](../providers/chatgpt/archive/local-tools/README.md): retired Provider prompt/execution paths; not active routes.
 - [docs/history/LEGACY_RUST_CORE.md](history/LEGACY_RUST_CORE.md): Archived `rewrite/rust-core` (`0.167.x`) development evidence. Referring to it does **not** restore its implementation.
 
 ---
@@ -52,6 +53,7 @@ distribution.
 | **Published** | Exact peeled Git tag commit, release metadata, and downloaded asset bytes passed independent public readback |
 | **Activated** | Explicitly selected binary/generation is active on a device; unrelated services retain their own selection |
 | **Deferred** | Absent from the active distribution; a saved config flag, old service, or planned CLI spelling is not delivery |
+| **Retired** | Superseded authority or executable path; kept only as history/Git, not an implicit fallback |
 | **Unknown / warning** | Evidence is insufficient or another owner reported degradation; never silently normalize to healthy |
 
 ---
@@ -59,7 +61,7 @@ distribution.
 ## 3. Documentation Lifecycle and Change Propagation
 
 1. **Keep one authority per question:** Avoid duplicate feature ledgers in `README.md`, `CURRENT.md`, `AGENTS.md`, or `docs/history/*`.
-2. **Use `HANDOFF.md` for active work orders.** At closeout, record verified receipts in [CURRENT.md](../CURRENT.md), preserve significant milestones in the matching [historical archive](#historical-archives), and retire the work order.
+2. **Use the actual active work owner.** For durable orchestration, use the Work and its typed receipts/checkpoint; otherwise use ephemeral `HANDOFF.md` where appropriate. At closeout record verified receipts in [CURRENT.md](../CURRENT.md), preserve significant milestones in the matching [historical archive](#historical-archives), and retire the work order.
 3. **Keep `CURRENT.md` concise and newest-first.** Start with the live snapshot, then record open work and recent verified receipts. Move superseded checkpoints to the matching [historical archive](#historical-archives).
 4. **Propagate changes in order:**
    - Deliberate invariant/behavior change → update [SPEC.md](../SPEC.md) / relevant annex first, then source & tests.

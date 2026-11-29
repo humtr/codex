@@ -1,27 +1,26 @@
 # Earlier generation admission and implementation evidence
 
-**Non-normative archive.** This file describes previous generations,
-rejected/retired designs and historical evidence, **not** currently installed
-Wrapper code. For present behavior and ownership use the
-[implementation map](../ARCHITECTURE.md); for proven
-live/public status use [CURRENT](../../CURRENT.md); for binding contracts
-use [SPEC](../../SPEC.md). Never infer current Manager/Provider support
-from a historical test.
+**Non-normative archive.** This material was migrated from the previous
+specification (exact Git source `19067736f1393dfce6009c037f1eee71e2ade4b0:SPEC.md`).
+All descriptions, compatibility requirements, release labels and one-time
+authorizations below refer to that historical lineage, not current Wrapper
+behavior, required next target, or permission to repeat a migration.
+Consult [SPEC](../../SPEC.md), [implementation map](../ARCHITECTURE.md)
+and [CURRENT](../../CURRENT.md) for their respective current authorities.
 
-**Status:** Non-normative historical reference moved from
-[SPEC.md](../../SPEC.md). This material explains past compatibility choices,
-identified executable inputs and bounded proof; it must not be interpreted
-as the current installed version, required next target, or a standing
-authorization. The full previous spec and paragraph provenance are also
-retained in Git at commit 19067736f1393dfce6009c037f1eee71e2ade4b0 (SPEC.md).
+The former whole-generation delivery model included device-local derived
+signing, `config/build-signing-key`, temporary Ed25519 keys and signed
+`codex-local-derived` provenance tied to a public baseline/sequence.
+That design is retired; former detailed contracts remain in
+`0b62c967:docs/spec/DELIVERY.md` and
+`97831be26231d2bc1006ca47859e3631be76ae8a:docs/spec/DELIVERY.md`
+(the latter SHA-256
+`914cf31a88a4a2f37a4b2f143591fcdd9da33e1f95f36641193943a24ce85abd`).
+Current local official-upstream adaptation and independent signed component
+admission follow [DELIVERY](../spec/DELIVERY.md), not the former integrated
+publisher or signer.
 
-The former whole-generation delivery model also specified a device-local derived
-signer, `config/build-signing-key`, temporary Ed25519 keys and signed
-`codex-local-derived` provenance tied to a public baseline/sequence. These are
-retired designs; their detailed former contract remains in Git (for example,
-`0b62c967`'s `docs/spec/DELIVERY.md`). Current local upstream patches use verified
-OpenAI inputs and local integrity metadata without a private signing key.
-Planned distribution signatures apply to self-built Wrapper/addon bundles.
+---
 
 ## Generation-bound TUI admission (2026-10-10)
 

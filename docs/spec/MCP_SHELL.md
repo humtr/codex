@@ -17,9 +17,10 @@ independent recovery and automation plane even if every other component is down.
 
 - **Exactly one static tool:** `termux_shell` — no additional receipt, status,
   or extension `catalog`/`call` tools are exposed by `@TermuxShell`.
-- **Uniform immutable annotation policy:** `readOnlyHint: true`,
-  `destructiveHint: false`, `openWorldHint: false`, `idempotentHint: true`
-  (matching the common Stage 2 MCP annotation contract).
+- **Advertised static metadata:** the common [MCP policy](BRIDGE.md#2-common-mcp-policy-across-all-3-connectors)
+  applies with `idempotentHint: true`; a shell command can still mutate files
+  or start processes. Its scope is determined by actual user authority and
+  the host execution boundary, not annotation labels.
 
 ---
 
@@ -31,7 +32,8 @@ independent recovery and automation plane even if every other component is down.
   - `cwd` (optional, absolute path without NUL; defaults to `$HOME`)
   - `timeout_ms` (optional, integer `1000..=600000`, default `60000`)
 - **Private receipt store:** `$PREFIX/var/tmp/termux-mcp-shell-receipts`
-  (`0700` owned directory, `O_NOFOLLOW`, `0600` receipt files, at most
+  (overridable with `TERMUX_SHELL_RECEIPT_DIR`; `0700` owned directory,
+  `O_NOFOLLOW`, `0600` receipt files, at most
   `512 KiB + 8 KiB` including the receipt envelope,
   schema `termux-mcp-shell-receipt`).
   - Before spawning a shell, the worker atomically commits a `state: "started"`
@@ -42,9 +44,16 @@ independent recovery and automation plane even if every other component is down.
     `state: "delivery_unknown"` and never re-executes.
   - Reusing a `call_id` with different arguments returns
     `termux_call_id_payload_conflict` (`executed: false`).
+  - The current transport retains the newest 512 settled receipts and
+    preserves unsettled intents. Older settled IDs may have been pruned;
+    deduplication cannot recover a deleted identity. Never intentionally
+    reuse an expired call ID or replay a possible effect merely because the
+    receipt is absent. A failed receipt commit reports the actual outcome
+    with `replay_safe=false`, not permission to repeat execution.
 - **Process group & output bounds:**
-  - Each invocation runs `$PREFIX/bin/sh -c <command>` in a private process
-    group (`process_group(0)`).
+  - Each invocation runs the resolved Termux shell (`$PREFIX/bin/sh`, with
+    qualified host `/bin/sh` fallback) with `-c <command>` in a private
+    process group (`process_group(0)`).
   - Timeout or drop terminates **only** the owned process group (`kill(-pid, SIGKILL)`),
     preserving already-captured stdout/stderr and actual exit/signal metadata.
     The worker waits for the shell leader, terminates remaining members of its

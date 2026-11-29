@@ -1,8 +1,9 @@
-# Stage 2 Decoupled Bridge, Provider, and 3-MCP Architecture Contract
+# Independent Provider and MCP connector boundaries
 
 **Status:** Normative annex of [SPEC.md](../../SPEC.md).
-This annex defines the Stage 2 decoupled ownership boundary across the optional
-ChatGPT Desktop Provider and the three independent MCP bridges. Detailed
+This annex owns the shared transport, annotation and isolation contracts.
+The Provider and each independent connector retain their distinct
+responsibilities; the orchestration runtime uses their owner interfaces. Detailed
 per-component contracts live in their dedicated annexes:
 
 - [CHATGPT_PROVIDER.md](CHATGPT_PROVIDER.md) — `host/chatgpt-desktop` immutable
@@ -40,14 +41,17 @@ retired pre-rewrite (`0.167.x`) history consult
      or `DDPE` multi-worker controller.
    - **Linux ChatGPT AppHost + `chatgpt-provider`** owns the single CDP
      `--remote-debugging-pipe`, clean-room programmatic `page_driver.js`
-     (`connect-app-host` `httpFetch` + dynamically discovered `CompletionClient`
-     + native `local_function_signatures` + multi-lane parallel execution up to
-     8 lanes), OpenAI `/v1/responses` adaptation for `codex -p chatgpt`, and
-     authenticated local `/control/*` (including programmatic `/control/connectors*`).
+     and authenticated native AppHost interfaces, account-scoped selection,
+     turn identity, admission and observation across both `/v1/responses` and
+     `/control/*`. The detailed contract belongs to
+     [CHATGPT_PROVIDER](CHATGPT_PROVIDER.md); no connector or Orch role
+     supplies its own selection policy or parallel executor.
    - **Each MCP worker (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`)** is
      an independent stateless stdio process sharing only `crates/mcp-kit`
-     (uniform annotations, disjoint `*_catalog`/`*_call`, bounded `call_id`
-     transport receipts) and connected via its own opt-in `runit` tunnel.
+     (uniform annotations, disjoint extension actions, bounded transport
+     receipts) and connected via its own opt-in `runit` tunnel. The independent
+     Orch runtime owns durable Work, not the conversation/turn or shell
+     effect. See [ORCHESTRATION](ORCHESTRATION.md).
 3. **Fault isolation across the 3 MCP planes:**
    - `@TermuxShell` has **zero** dependency on Codex, `chatgpt-provider`, or
      Linux AppHost — it survives as an independent recovery plane if everything
@@ -65,7 +69,9 @@ retired pre-rewrite (`0.167.x`) history consult
 - **Uniform immutable annotations:** Every static tool exposed by
   `@TermuxShell`, `@TermuxCodex`, and `@TermuxChatGPT` declares
   `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`, plus
-  an accurate per-tool `idempotentHint`.
+  an accurate per-tool `idempotentHint`. These compatibility annotations
+  are the advertised schema, not permission to mutate state or proof an
+  action is read-only. The actual executor and approval boundary govern effects.
 - **Disjoint extension slots (`*_catalog` / `*_call`):** `@TermuxCodex` and
   `@TermuxChatGPT` expose allowlisted extension actions strictly disjoint from
   their static tools (enforced at startup by `mcp_kit::ExtensionRegistry`).
@@ -78,7 +84,16 @@ retired pre-rewrite (`0.167.x`) history consult
   atomic `0600` (`O_NOFOLLOW`, `fsync`) `started` intent before effect
   dispatch, replay settled outcomes on identical retry, reject payload
   mismatches with conflict errors, and return `state: "delivery_unknown"`
-  (never silently replaying) when transport drops mid-flight.
+  (never silently replaying) when transport drops mid-flight. Codex MCP and
+  local Orch mutations retain expired settled-call fingerprints in place after
+  full-result retention; old IDs deleted before this change cannot be recovered.
+  Shell and ChatGPT MCP currently prune old settled receipts rather than
+  compacting them; absent historical identity is not proof of non-execution.
+  Their full-result retention boundary and limitation are specified in their
+  annexes. A caller must never resubmit a possibly executed effect with a
+  new identity or rely on an expired/absent receipt as permission to replay.
+  Preserve the scope of the shared retention implementation and distinguish
+  observed receipt behavior from the product no-replay requirement.
 - **No secret or private-thought leakage:** No bridge exposes OAuth tokens,
   cookies, `control.token` contents, or private model reasoning. The Type 1
   Responses stream carries upstream user-visible reasoning summaries as
@@ -88,10 +103,13 @@ retired pre-rewrite (`0.167.x`) history consult
 
 ## 3. Canonical XDG `codex/` Namespace
 
-All Stage 2 components live cleanly under the unified XDG `codex/` hierarchy
-(never `~/.cache` and never mixed with retired `0.167.2` directories):
+Persistent companion data uses the canonical XDG `codex/` hierarchy (paths
+below are defaults). Never use cache or retired lineage directories as
+mutable account or generation authority. Wrapper upstream state is separately
+owned by [DELIVERY](DELIVERY.md); connector receipts are private bounded
+transport records under their own documented roots.
 
 - Immutable generations: `~/.local/lib/codex/{wrapper,host/chatgpt-desktop,providers/chatgpt,mcp/termux-shell,mcp/termux-codex,mcp/termux-chatgpt,mcp/termux-orch,transport/tunnel-client}`
 - Persistent user/profile data: `~/.local/share/codex/{wrapper,manager/profiles,chatgpt-desktop/profile}`
 - Configuration: `~/.config/codex/{providers/chatgpt.toml,ext/notify.json,tunnels/*.yaml}`
-- Ephemeral runtime state, orchestration ledgers & service logs: `~/.local/state/codex/{providers/chatgpt,ext,orchestration,services/<svc>/log}`
+- Runtime state (including durable orchestration ledgers) and service logs: `~/.local/state/codex/{providers/chatgpt,ext,orchestration,services/<svc>/log}`

@@ -1,4 +1,4 @@
-# Runtime, release, and Manager delivery contracts
+# Runtime, installation and release delivery contracts
 
 **Status:** Normative detail of [SPEC.md](../../SPEC.md).
 This document defines release-independent artifact, installation, update,
@@ -10,9 +10,13 @@ this contract, not a condition requiring a new specification on every upgrade.
 while [CURRENT](../../CURRENT.md) records its separate CI, device,
 published-asset and operating proofs.
 
-> **Quick navigation (Stage 1 active vs Stage 2 conditional):**
-> - **Active Stage 1 delivery & runtime contracts:** [State & generation model](#7-state-and-generation-model) · [Stage 1 `install.sh`](#stage-1-standalone-installation-installsh) · [Stage 1 `codex update`](#stage-1-standalone-update-lifecycle-codex-update) · [Artifact retention](#bounded-installed-artifact-retention) · [Doctor contract](#9-doctor-contract) · [Termux compatibility](#9a-termux-compatibility-extension) · [Release execution](#release-execution)
-> - **Deferred Stage 2 conditional contracts:** [Base qualification & lanes](#base-qualification) · [Signed / source-built qualification](#6-artifact-and-patch-qualification) · [Stage 2 lightweight signed releases](#stage-2-lightweight-signed-releases-and-bootstrap-trust-slice-1) · Roadmap in [ROADMAP.md](../ROADMAP.md).
+The two delivery paths are independent: repository-built components are
+admitted from signed manifests by the installer; official upstream archives
+are verified and adapted locally by the Wrapper. Profile and command
+interfaces belong to [USER_INTERFACES](USER_INTERFACES.md); enrolled service
+activation belongs to [SUPERVISION](SUPERVISION.md).
+
+> **Navigation:** [Artifact qualification](#6-artifact-and-patch-qualification) · [State and generation model](#7-state-and-generation-model) · [Installer](#stage-1-standalone-installation-installsh) · [Upstream update](#stage-1-standalone-update-lifecycle-codex-update) · [Signed components](#stage-2-lightweight-signed-releases-and-bootstrap-trust-slice-1) · [Retention](#bounded-installed-artifact-retention) · [Doctor](#9-doctor-contract) · [Termux compatibility](#9a-termux-compatibility-extension) · [Release execution](#release-execution).
 
 ## Base qualification
 
@@ -26,7 +30,7 @@ editions, CDN `update-index` / `asset-map.json`, `codex-runtime-binding`, and
 - **Wrapper independence:** `crates/wrapper` depends only on `crates/release-builder`
   and `libc`, with zero compile-time or runtime coupling to Stage 2 components
   (`codex-ext`, `@TermuxShell`, `@TermuxCodex`, `chatgpt-provider`, `@TermuxChatGPT`,
-  `tunnel-client`).
+  `@TermuxOrch`, `tunnel-client`).
 - **Local upstream adaptation:** Ordinary `codex update --upstream` resolves official
   OpenAI stable releases directly, verifies OpenAI SHA-256 digests, and adapts the
   official archive locally with built-in SHA-256 and zero `openssl-tool`, signing-key,
@@ -57,7 +61,7 @@ publication, and device activation remain strictly separate states.
 - **Self-built signed publication:** Signing authority belongs solely to explicit
   `workflow_dispatch` publication of self-built bundles (`wrapper`, `codex-ext`,
   `termux-shell-mcp`, `termux-codex-mcp`, `chatgpt-provider`, `termux-chatgpt-mcp`,
-  `tunnel-client`) using `.github/scripts/release_sign.py` plus fail-closed
+  `termux-orch`, `tunnel-client`) using `.github/scripts/release_sign.py` plus fail-closed
   publishers (`.github/scripts/publish_wrapper_release.py` and
   `.github/scripts/publish_stage2_release.py`), which enforce component identity
   matching, strict monotonic `sequence`, peeled Git tag verification, and mandatory
@@ -67,10 +71,13 @@ The release builder complete output boundary is durable: final file modes are se
 
 The accepted archive is gzip-compressed POSIX ustar. A per-entry POSIX PAX
 header is optional and may contain only `mtime`; all other extended semantics
-are rejected. There are at most 256 logical entries, paths are canonical relative
-UTF-8 of at most 256 bytes, the compressed archive is at most 256 MiB, each
-regular file is at most 384 MiB, and total regular-file payload is at most
-768 MiB. Duplicate paths, absolute or dot/dot-dot paths, links, special files,
+are rejected. The bounded archive policy established in the release-builder hardening
+commits `1ce6ac39` and `1eca795b` is: at most 1,024 logical entries, canonical
+relative UTF-8 paths of at most 256 bytes, 512 MiB compressed archive,
+384 MiB per regular file, 768 MiB total regular-file payload, 1 GiB complete
+decompressed tar stream (including padding/headers/trailer), and a 4 KiB
+per-entry PAX payload. These are bounded safety limits, not a per-version
+resource inventory. The package JSON is bounded to 64 KiB and depth 16. Duplicate paths, absolute or dot/dot-dot paths, links, special files,
 unknown entry types, malformed headers, and nonzero trailing content are
 rejected. Archive ownership and modes are not output authority.
 
@@ -96,8 +103,8 @@ The archive must contain at least regular `bin/codex` and `codex-package.json`.
 All extracted regular binaries in `bin/` (`bin/codex`, `bin/codex-exec-server`,
 `bin/codex-code-mode-host`) must be valid little-endian 64-bit static AArch64
 ELF files with no `PT_INTERP`. Package archive entries including `codex-resources`
-(`voice`, `bwrap`, etc.) and `codex-path` (with `codex-path/rg` mapped to the
-Termux `rg` wrapper) are preserved intact in `package-root` generations so
+(`voice`, `bwrap`, etc.) and `codex-path` (preserving supplied static AArch64
+`rg`, or using the Termux `rg` wrapper when absent) are preserved intact in `package-root` generations so
 upstream resource discovery remains complete; Wrapper still refuses `bwrap`
 Linux namespace sandboxing cleanly at runtime.
 
@@ -112,19 +119,11 @@ zero unpatched source occurrences remain without hardcoding per-binary
 occurrence counts or a single summed byte delta. Companion ELF executables in
 `bin/` without matching sites remain unmodified valid static AArch64 ELF files.
 
-`codex update` in standalone mode defaults to `--upstream`: it fetches
-the selected official `openai/codex` release metadata and archive (`--version`
-or latest), verifies the archive SHA-256 digest, unpacks the complete
-`package-root` layout, preserves static AArch64 `codex-path/rg` when supplied
-(falling back to a Termux wrapper script when absent), executes adaptive rule
-patching across `bin/*`, carries forward the active Wrapper launcher, validates
-`bin/codex --version` under Termux FDs, and atomically activates the new
-generation without contacting addon release indices or requiring Manager
-artifacts (`manager_artifact_digest` and `upstream_doctor` are omitted in
-`codex-local-generation` descriptors; `bin/codex-code-mode-host` is likewise optional when
-an upstream package omits it). `codex update --path <FILE_OR_DIR>` adapts an
-offline `.tar.gz` archive or validates/installs a prepared generation directory;
-`codex update --rollback` atomically restores the retained previous generation.
+The adapted package carries the active Wrapper launcher as provenance and
+omits Manager-specific descriptor fields (`manager_artifact_digest`,
+`upstream_doctor`). Optional companions may be absent when omitted upstream;
+all selected companion binaries are digest-recorded. The command and probe
+sequence is specified in [the updater contract](#stage-1-standalone-update-lifecycle-codex-update).
 
 Every output is create-new in private staging and the absent destination is
 published complete-or-absent. Failure never publishes a partial generation,
@@ -144,7 +143,7 @@ bound in a generation manifest:
 - expected platform and architecture;
 - exact patch-policy identifier and patch report;
 - resulting runtime and helper digests;
-- Wrapper (and optional Stage 2 Manager) artifact digests;
+- Wrapper artifact digest (provenance), helper and declared companion digests;
 - Wrapper API and persistent schema compatibility;
 - qualification result and creation metadata.
 
@@ -184,183 +183,68 @@ $PREFIX/bin/codex                                      stable public entrypoint
   activation-journal[.tmp]                             crash-recovery transaction state (`codex-activation-journal`)
   .local-update-*/                                     private offline/upstream archive staging workspace
   config/config.toml                                   Wrapper-owned FD 34 compatibility config (`# codex-termux-wrapper`)
-  config/snapshots/<id>/                               Stage 2 immutable per-launch effective system settings
   resolv.conf                                          Wrapper-owned FD 33 DNS resolver file
-  update-check.cache                                   15-minute official release metadata cache for interactive bare `codex` startup prompt
-  downloads/<sha256>.part                              private bounded untrusted/verified payload cache (1 GiB total cap)
-  publications/                                        optional staged/pruned local publication artifacts
-  wrapper.toml                                         Stage 2 optional module & update mode config
-  wrapper-entrypoint-rollback                          Stage 2 retained prior Wrapper launcher (when signed bundles enabled)
-  wrapper-entrypoint-rollback.meta                     Stage 2 rollback binding (`codex-wrapper-entrypoint-rollback`)
-  {servers,catalogs}/<id>/                             Stage 2 bound native server record/socket/config snapshot
-~/.local/share/codex/manager/                          Stage 2 Manager-owned mutable state (absent in Stage 1)
+  update-check.cache                                   bounded interactive bare-launch discovery cache
+  downloads/<sha256>.part                              private bounded payload cache (1 GiB total cap)
 ```
 
-The optional Stage 2 Manager state root is independent of the Wrapper root:
+Only the installer owns replacement of the public executable and its
+`.codex-install.lock` receipt. Profile layout is owned by
+[USER_INTERFACES](USER_INTERFACES.md#23-profile-lifecycle-cdx-profile);
+optional service generations by [SUPERVISION](SUPERVISION.md).
 
-```text
-~/.local/share/codex/manager/
-  profiles/<PROFILE_ID>/profile.meta                      Manager profile record (`codex-manager-profile`)
-  default-profile                                         explicit default account preference
-  profiles/<PROFILE_ID>/home/                             selected upstream CODEX_HOME
-  notifications/config                                    notification configuration (`codex-manager-notify`)
-```
+The authoritative bounded `codex-activation-state` stores `current` and
+optional `previous` generation identities. Retained serialized verifier slots
+use `LOCAL_ZERO` (32 zero bytes encoded as 64 lowercase hexadecimal digits)
+for local official-upstream admission. The previous generation and its
+verifier slot appear or disappear together. These legacy schema fields are
+not a forward key-rotation, signed-index, or runtime trust updater; the
+repository's self-built signing policy is separate.
 
-`profile.meta`, `default-profile`, and `notifications/config` are Manager records and
-contain no tokens, cookies, OAuth values, private keys, or session bodies.
-Manager creates profile directories with mode `0700` and record files with
-mode `0600`. It publishes a new profile tree with create-new atomic rename;
-configuration record replacements use a private same-directory temporary,
-final-mode synchronization, atomic rename, and parent synchronization. A
-profile directory is accepted only when its path components are real
-directories rather than symlinks and its `PROFILE_ID` passes the command
-grammar. The `home/` child becomes an upstream `CODEX_HOME` only for a child
-launch; Manager does not interpret the files written there by upstream Codex.
-The default profile is the existing upstream default home and is never copied
-into this tree.
+Only a complete, admitted, probed generation may become current. Ordinary
+launch uses current only, never scans for another usable generation or
+automatically selects previous. Generation identity is one safe path
+component (normally `<upstream_version>-<6hex>`, with collision suffix).
+The selected generation directory and selected asset parents must be real
+directories, assets regular non-symlink files except the declared internal
+`codex -> bin/codex` alias. No link may escape the generation. A differing,
+incomplete or unverifiable candidate is never activated. The builder's
+complete-or-absent publication and synchronization rules apply before state
+commit. After an interrupted parent sync, reuse an exact complete candidate
+only after verifying its bytes and repeating required synchronization.
 
-Manager does not persist or consume an implicit last-selected execution account.
-Only explicit `profile default` owns the `default-profile` preference. Any
-legacy `state-v1` selection-history files from pre-cutover environments are
-ignored and left untouched, never selecting an account or blocking execution.
+The `codex-activation-journal` binds the entire bounded before/after state,
+including its serialized slots. A crash, power loss, short write, full
+storage, permission failure or stale journal must resolve to one complete
+old or new state, never a mixed pointer. Wrapper serializes update and daemon
+synchronization with its exclusive updater lease; the state-root directory
+flock coordinates healthy shared readers and exclusive state/journal writers.
+The generation catalog launch/update lease prevents retention from removing
+a selected or in-flight generation. No persistent second lock ledger or
+alternate fallback pointer is authorized. Locks are not state authority.
 
-Manager profile records use exact UTF-8 text formats with a final newline.
-`profiles/<PROFILE_ID>/profile.meta` contains:
+Healthy launch and status read under a shared state lock. Pending journal or
+temporary state artifacts and missing/stale current links require exclusive
+recovery and a fresh read. Inspect a published journal even if activation-state
+is absent (initial activation `before=None`). Under the activation lock verify
+the link is missing or a symlink, publish/sync the journal, prepare the state
+file, publish/sync the link, then commit the state rename. Before commit,
+recovery restores the old link projection (or removes the uncommitted initial
+link); after commit it completes the new projection and syncs the state root
+before clearing the journal. Preserve a non-symlink link-path occupant and
+report the conflict. Unmatched pointers, simultaneous published/temporary
+journals or orphan state temporaries fail closed. Journal operation identity
+distinguishes update reselecting previous from rollback. Repeated recovery
+preserves the authoritative pointer. Doctor and update --check inspect
+without recovery; see their individual contracts.
 
-```text
-codex-manager-profile
-```
-The derived profile-home path is not duplicated inside metadata. Unknown
-records, duplicate records, invalid UTF-8, or a mismatched ID invalidate that
-record and never cause a path to be followed. Notification commands alone write
-`notifications/config`.
-
-Manager does not persist a session transcript, a second session database or a
-parallel discovery index. Upstream owns discovery/resume and conversation state;
-the declared compatibility links above do not transfer that ownership. Auth-state
-migration is outside ordinary Manager operation.
-
-The authoritative state format is `codex-activation-state`. In Stage 1 standalone
-mode it tracks `current` and optional `previous` generation identities alongside
-placeholder `LOCAL_ZERO` (`00..00`) verifier key slots; when Stage 2 `--signed`
-releases are active, those key slots hold canonical 32-byte Ed25519 public keys
-encoded as 64 lowercase hexadecimal digits. The `previous` generation and
-`previous_key` are present or absent as one pair. There is no separate `verified`
-pointer, keyring, discovered-key set, or unbounded key history.
-
-Only content that has already passed release admission and candidate probes may
-become `current`. Ordinary runtime selection uses only current; it does not
-verify signatures, search keys/generations or implicitly select previous. The
-separately bounded bare all-TTY update advisory may authenticate the channel as
-specified in Section3, and best-effort artifact maintenance has its own explicit
-retention boundary below. Neither exception makes network/OpenSSL/maintenance a
-prerequisite for executing a valid current generation. The generation directory name is one safe path component (normally
-`<upstream_version>-<6hex>` derived from the built runtime SHA-256, with an
-incrementing suffix only on same-build collision) and generation content is
-complete before it can become `current`. Before ordinary launch consumes that
-generation, Wrapper must verify the selected generation directory and every
-selected asset parent directory is a real directory, and every selected
-runtime, Manager, helper, and descriptor file is a regular non-symlink file
-(allowing the sibling `codex -> bin/codex` internal relative symlink). Ordinary
-launch must not follow a symlink from the generation root to content outside
-that generation.
-
-For durability, complete means that every regular file has its final bytes and final mode written and synchronized, every generation directory is synchronized after its children in bottom-up order, the complete candidate directory is atomically renamed into the generation root, and the generation root is synchronized after that rename. A failure before the candidate rename leaves no activatable generation. A failure after the rename but before generation-root synchronization may retain that exact complete candidate without changing authoritative state; a retry may reuse it only after signed installed-generation verification and repeating the required tree and root synchronization. A differing, incomplete, or unverifiable existing directory is a conflict and is never activated.
-
-A generation is complete or absent. Candidate construction occurs outside the
-active path. Ordinary public forward activation publishes one complete new
-state: the candidate becomes `(current, current_key)`, the old current pair
-becomes `(previous, previous_key)`, and `update_key` becomes the candidate
-release key. For a non-rotating public release the old and new update keys are
-equal; for a key rotation they differ. Local-derived activation is the sole
-exception: its selected signer's public verifier becomes `current_key`, the former
-current pair becomes the retained previous pair, and the existing official
-`update_key` is copied byte-for-byte into the new state rather than being
-rotated or replaced.
-
-The authoritative journal format is `codex-activation-journal`. Its before
-and after records contain the entire bounded trust-and-generation state, not only
-generation identities. Activation, rollback, and recovery therefore treat
-`update_key`, both generation identities, and both generation verifier keys as
-one transaction. After process kill, power loss, short write, full storage,
-permission failure, or a stale journal, recovery must resolve to exactly one
-complete old or new trust-and-generation state and must never synthesize a mixed
-state.
-
-Stage 2 coordinated signed updates also retain one regular executable
-`wrapper-entrypoint-rollback` and its `codex-wrapper-entrypoint-rollback`
-binding for the launcher active before the forward transition. This cache is
-not a trust source: its digest and associated generation are verified before
-rollback, and it is atomically replaced only while the activation lock is
-held.
-
-Coordinated signed activation stages and verifies the complete signed generation and
-its `wrapper` asset first, snapshots the current stable launcher into the bounded
-rollback cache, atomically replaces `$PREFIX/bin/codex` with the candidate
-Wrapper, synchronizes its parent, and only then commits the existing generation
-pointer transaction. If the pointer commit fails, the old launcher is restored
-before the failure is reported. A process kill between launcher replacement and
-pointer commit leaves the new Wrapper running against the old complete generation,
-which is backward-compatible within the accepted Wrapper API/schema boundary; the
-next update may retry without accepting a mixed generation. Rollback swaps the
-retained launcher cache and generation pointer as one locked operation and
-preserves the exact one-pair boundary.
-
-Wrapper optimizes for the shortest correct release path rather than speculative
-defense layers. Complete-or-absent generations, one atomic state transaction,
-and recovery to one complete last-known-good state are the primary safety
-invariants. Do not add a second trust updater, key-file transaction, fallback
-key search, or recovery mechanism for a failure already covered by those
-invariants. If a simpler base invariant makes an existing check, retry path,
-pointer role, or fallback redundant, remove the redundant mechanism instead of
-maintaining both.
-
-One installer/updater transaction is the normal product model. Simultaneous
-install or update attempts are not a first-class coordination feature and do
-not by themselves justify locks, leases, fencing tokens, or a multi-writer
-protocol. If attempts overlap, the required outcome is limited to preserving a
-complete state boundary: one attempt may succeed while another fails or retries,
-and recovery may return to the already complete last-known-good state. Because
-the activation journal is a single pathname, Wrapper serializes activation and
-explicit recovery writers with one exclusive kernel-held lock on the state-root
-directory. The lock is coordination only: it is not authoritative state, is
-not read by ordinary launch, introduces no persistent lock record, and is
-released by the kernel when the owning process exits. A contending writer
-fails or retries before touching journal/state files. Launch must never observe
-a mixed or partially constructed generation.
-
-Normal execution, `wrapper status`, `doctor`, updater recovery and rollback
-must evaluate a published activation journal even when the authoritative
-`activation-state` file is missing (initial activation `before=None`). Stage 1
-checks that `standalone/current` is missing or is a symlink under the activation
-lock before both activation and rollback. It durably publishes the journal,
-prepares the state file, and publishes and syncs the link before committing
-the state rename. The state remains authoritative for recovery. Before its
-rename, recovery restores the previous projection (or removes the uncommitted
-initial link). After the rename, recovery completes the new projection and
-syncs the state directory before clearing the journal. A regular file or
-directory at the link path is preserved and reported as an error.
-New journals record the initiating operation so recovery can distinguish
-an update that reselects the previous generation from a rollback.
-
-Any unmatched pointer, simultaneous published and temporary journals, or
-orphan state temporary without journal remains fail-closed. Healthy readers
-use a shared (`LOCK_SH`) directory lock. Pending journal or temporary state
-artifacts, and repairs to a missing or stale link, require the exclusive
-(`LOCK_EX`) writer lock and a fresh state read.
-Repeated recovery preserves the same authoritative pointer. When an installer
-interrupt recovery or startup check qualifies a candidate activation, `install.sh`
-retains ownership of the executable/updater receipts while delegating active
-generation compatibility, digest, requested version, and candidate probe checks
-to Wrapper's authoritative `codex wrapper status --verify` path.
-
-`previous` is the only rollback pointer and is not permission to build a
-fallback ladder. Rollback is an explicit bounded activation-state transition;
-ordinary launch never consults `previous` automatically. Rollback swaps only the
-`(current, current_key)` and `(previous, previous_key)` pairs. It never rolls
-back `update_key`, so a key removed from forward-update authority by an accepted
-rotation cannot regain that authority merely because the user rolls back the
-runtime generation.
+`previous` is the only rollback pointer. Explicit rollback independently
+qualifies it even if current is damaged, then swaps the retained generation
+pair through the same transaction. Local upstream rollback does not replace
+the public Wrapper executable or alter signed component admission floors.
+Installer reconciliation delegates generation compatibility, digests, exact
+optional bindings and probe to Wrapper's `wrapper status --verify`, without
+replaying an uncertain updater.
 
 ## 8. Installation and update
 
@@ -392,13 +276,14 @@ install.sh --prefix <DIR> --recover
   component bundles (`codex-ext`, `tunnel-client` including `runit_service.py`,
   `termux-shell-mcp`, `termux-codex-mcp`, `chatgpt-provider`,
   `termux-chatgpt-mcp`, `termux-orch`), activates configured `runit` services
-  (unless `--no-services`), and launches guided account/device-code setup
+  (unless `--no-services`; see the enrollment/selection boundary in
+  [SUPERVISION](SUPERVISION.md)), and launches guided account/device-code setup
   (`codex login --device-auth`) when a TTY is available (or directly via
   `--setup-only` / `--login-method`).
 - On Android AArch64, `install.sh` runs a non-mutating `/system/bin/linker64`
   `update --help` sanity probe on the staged binary before atomically publishing it to
   `$PREFIX/bin/codex`.
-- A single exclusive installer writer stores a synced owner identity plus
+- A single exclusive installer writer uses `.codex-install.lock` and stores a synced owner identity plus
   a phased SHA-256 receipt for the prior/new executable and the original
   `activation-state`, and a verified same-directory previous executable before
   renaming the candidate into place. The standalone executable commit and the
@@ -444,7 +329,7 @@ After installation, Wrapper exclusively owns `codex update`:
   verified against `https://releases.openai.com/codex/releases/<version>/release.json`) with a
   bounded control timeout (30 s), downloads `codex-package-aarch64-unknown-linux-musl.tar.gz`
   into private `$state_root/.local-update-*` / `downloads/` via `$PREFIX/bin/curl`
-  (15 s connect, 300 s idle transfer timeout, up to `512 MiB` compressed archive,
+  (15 s connect, 300 s idle transfer timeout, the bounded archive policy above,
   `1 GiB` download cache cap), displays live downloaded/total bytes when known,
   verifies the official SHA-256 using Wrapper/release-builder's internal FIPS 180-4
   SHA-256 implementation (no external `openssl-tool` runtime prerequisite in Stage 1),
@@ -501,8 +386,8 @@ After installation, Wrapper exclusively owns `codex update`:
   patch_policy_id)`, `older` when the requested version is lower, and `available`
   otherwise — without activation, retention, artifact download, journal recovery,
   or installed-state writes.
-- Removed/Stage 2 flags (`--signed`, `--remote`, `--local`, `--build-local`) fail
-  explicitly in Stage 1 with exit status `2` and zero state mutation. No compiler toolchain,
+- Retired flags (`--signed`, `--remote`, `--local`, `--build-local`) fail
+  explicitly with exit status `2` and zero state mutation. No compiler toolchain,
   signing key, or upstream self-updater is ever invoked in Stage 1.
 - Under `activation_lock`, `load_activated_generation` reconciles a missing or
   stale `$HOME/.codex/packages/standalone/current` symlink to `activation-state`.
@@ -591,7 +476,7 @@ the active generation. `update --check` performs read-only release inspection.
 Self-built artifacts distributed by this repository (`codex` wrapper via
 `install.sh`, and independent Stage 2 components such as `codex-ext`,
 `termux-shell-mcp`, `termux-codex-mcp`, `termux-chatgpt-mcp`, `chatgpt-provider`,
-and `tunnel-client`) share one lightweight Ed25519 verification contract over
+`termux-orch`, and `tunnel-client`) share one lightweight Ed25519 verification contract over
 standard GitHub Release assets — without reintroducing legacy CDN indices
 (`update-index` / `update-index-base`), `asset-map.json`, `Base`/`Full`
 whole-generation bundling, or remote CI signing of official OpenAI upstream
@@ -608,11 +493,15 @@ local ELF adaptation with zero `openssl-tool` or signing-key requirement):
      (`release-public-key.pem`, bound by pinned public-key SHA-256) using
      `openssl pkeyutl -verify -pubin -rawin`.
   2. Enforce component-scoped monotonic `sequence` anti-rollback against the
-     last installed signed sequence for that component (preventing replay of an
+     durable admitted signed sequence for that component (preventing replay of an
      older signed release without ever blocking or interacting with local
      upstream `codex update --upstream` / `--rollback` generations).
   3. Verify the downloaded archive's exact SHA-256 against the signed
-     `SHA256SUMS` entry before unpacking or swapping executables.
+     `SHA256SUMS` entry before unpacking or swapping executables. After complete
+     signature, archive, and immutable generation verification, durably publish
+     the component admission floor before selection or execution. Interrupted
+     selection admits the identical sequence on retry, not an older download;
+     explicit local rollback and retained generations remain available.
 - **Trust root & key rotation:** one dedicated Stage 2 Ed25519 keypair signs
   repository releases (private key held exclusively in authorized CI release
   secrets, never on device and decoupled from historical `0.167.2` keys).
@@ -636,14 +525,11 @@ attempts, without pruning on ordinary execution. Failure or contention in
 maintenance must not change upstream argv, streams, exit status or block an otherwise valid
 launch. The one authoritative activation state and its existing recovery journal
 own all retained pointer roles; malformed or unrecovered state disables pruning.
-Keep the current generation, the one previous rollback generation, any generation
-bound by an effective artifact-scoped rollback guard, at most one
-complete higher-sequence staged candidate for the existing crash/retry reuse
-contract (highest sequence, deterministic generation-ID tie-break), and complete
-generations still used by live local executables or open generation files.
-All other Wrapper-owned installed generations/publication caches are disposable.
-Abandoned acquisition, candidate and local-build staging directories are also
-disposable. Conversation activity is not inferred from executable timestamps.
+Keep the current and previous generations and complete generations
+still used by live local executables or open generation files. Preserve any
+in-flight staging under the existing lease and any state needed for actual
+recovery. Other provably owned inactive Wrapper artifacts and abandoned
+acquisition, candidate and local-update staging directories are disposable. Conversation activity is not inferred from executable timestamps.
 
 Use directory flock leases rather than another registry: production update
 preparation/activation and launch selection hold a shared lease on the existing
@@ -670,47 +556,24 @@ symlinks, and never descend into profile/auth/session or resolver state.
 Revalidate authoritative state while locked. Removing stale files is idempotent
 and does not manufacture an activation success or invalidate rollback.
 
-Retire only an obsolete Wrapper-owned shared server whose private owner record,
-socket peer and executable bind to its recorded signed runtime, and whose open
-FDs show only its listener socket and no conversation/writer-lock handle.
-Coordinate with its existing namespace lock. Request upstream's graceful-only
-SIGHUP shutdown; never force an active client or turn to stop. Live process/file
-references protect its generation until shutdown finishes. Dead obsolete server
-records/config snapshots may then be removed. Unknown ownership or incomplete
-process visibility keeps the affected files and never authorizes termination.
-A missing process executable path alone does not prove the entire process group
-has exited. Removing a dead server record/config snapshot uses the same native
-exit confirmation as generation retention, preserving records for surviving
-sibling threads or unknown visibility.
-
 Historical operator-authorized cleanup does not grant recurring permissions
 to delete conversations, backup copies or unknown state. Retention and cleanup
 are restricted to verified owned inactive artifacts and must preserve active
 writers, signed current/rollback generations and canonical user records.
 
-Automatic channel discovery uses the same curl, certificate, timeout, and
-owner-only temporary rules. It fetches only the bounded index and its sibling
-signature, verifies the exact index bytes with the recovered `update_key`, and
-then delegates to the explicit signed remote-generation path. The index is not
-an alternate trust source and never authorizes a raw upstream package.
-
-Candidate activation integrity is narrower than public diagnostic health. After
-signed descriptor/manifest/index admission, exact signature/digest/mode checks,
-qualified Termux environment construction, release-sequence/anti-rollback
-checks, and staging, Wrapper must execute the exact candidate upstream
-`--version` probe and bounded `features list` configuration probe in that qualified
-Termux environment with disposable HOME/CODEX_HOME. A failed probe,
-qualification failure, admission failure, or transaction failure rejects the
-candidate before the new launcher/pointer pair is committed. Activation must
-not require the full upstream `codex doctor` command to exit zero: credential,
-provider, and external-network health belong to the diagnostic surface, not to
-release-runtime integrity.
+Candidate activation integrity is narrower than diagnostic health. After
+verified local official archive adaptation or prepared-generation admission,
+digest/mode/compatibility checks and staging, run the exact candidate upstream
+`--version` and bounded `features list` probes in disposable account-free
+HOME/CODEX_HOME with the qualified Termux environment. Reject a failed probe
+before generation state commit. Full upstream doctor need not exit zero:
+credential/provider/external-network health belongs to diagnostics, not to
+candidate runtime integrity.
 
 ## 9. Doctor contract
 
 `codex doctor` (`codex doctor [--color | --json]`) is read-only. It runs the raw
-upstream doctor when supported and adds a Termux Wrapper diagnosis (plus optional
-Stage 2 Manager status only when Stage 2 modules are active) without recursively invoking
+upstream doctor when supported and adds a Termux Wrapper diagnosis without recursively invoking
 the public launcher. Human output begins with the bounded, sanitized upstream doctor
 output itself, preserving the upstream doctor's own header, layout, and safe
 ANSI SGR sequences (or emits `"Upstream doctor output unavailable: <status>"` when
@@ -733,9 +596,6 @@ header, and grouped diagnostics. `--json` emits one redacted envelope:
 }
 ```
 
-(When optional Stage 2 Manager diagnostics attach, an optional `"manager"` object may
-also be included; standalone Stage 1 omits `"manager"`.)
-
 When human output is connected to a TTY and `NO_COLOR` is absent, Wrapper gives the
 upstream doctor a bounded pseudo-terminal so its own headings, progress
 cleanup, and ANSI SGR markup retain the upstream layout. `--color` is the
@@ -752,7 +612,7 @@ with colored health rows when enabled. It reports the selected generation,
 `bin/codex-code-mode-host` companion status (`Support`/`Runtime`), and the explicit
 reason that Linux bwrap sandboxing is not used.
 
-Unsupported upstream or Manager diagnostics are represented explicitly and do
+Unsupported upstream diagnostics are represented explicitly and do
 not fabricate success. Diagnostic failure returns nonzero while preserving a
 valid machine report when `--json` was requested. After valid doctor argument
 parsing:
@@ -805,17 +665,32 @@ Termux does **not** activate upstream compile-time `target_os = "android"`
 branches. Compatibility decisions therefore belong to an explicit Wrapper-owned
 Termux boundary rather than to accidental Linux desktop behavior.
 
-This extension does not reopen or weaken the accepted Wrapper completion
-invariants. The resolver, signed-generation trust model, wrapper-owned update,
-coordinated Wrapper/generation activation and rollback, profile/session/auth
-boundaries and sandbox policy remain unchanged. Ordinary signed installation
-requires no on-device compiler; explicit source-build paths, including the tunnel
-recovery contract, are separate opt-in operations.
-It also does not authorize an unbounded raw-runtime byte patch: the selected
-version's exact termux-fd-remap policy and retained-generation policies remain
-bound to their qualified artifacts. Any additional binary rewrite requires a
-separate normative amendment that names its exact bounded substitutions and
-qualification evidence.
+The compatibility layer preserves the independent installer/updater and
+profile/session/auth boundaries. Ordinary signed installation requires no
+on-device compiler; explicit source-build paths are separate opt-in operations.
+Do not expand the raw-runtime patch allowlist without an observed mismatch,
+bounded substitutions, a normative amendment and qualification.
+
+### Termux launch environment
+
+Use environment-derived HOME, PREFIX, TMPDIR and CODEX_HOME. Preserve argv,
+stdio, TTY, signals and exit semantics across direct exec. Fence incompatible
+LD_* / preload, X11, Wayland and WSL variables; use the verified Termux TLS and
+timezone environment. FD 33 opens the owned resolver file read-only, FD 34 the
+managed config directory, FD 35 the temporary/socket root read-only. Descriptor
+access mode does not make a referenced directory immutable. Never write,
+chmod or delete the system resolver, user auth, upstream SQLite or rollouts.
+
+The base FD 34 config contains only the managed compatibility settings
+`sandbox_mode = "danger-full-access"` and
+`mcp_oauth_credentials_store = "file"` (plus its ownership marker).
+Leave upstream `thread_unload_delay_secs` alone and preserve user / CLI
+precedence. Materialize only on creation or content mismatch. No addon IPC,
+routine network probes or retention pruning on ordinary launches; the explicitly
+defined bare interactive update advisory is the bounded exception. Help/version
+bypass daemon settings, shared-home writes and timezone extraction, but
+generation recovery and required Wrapper-owned config/FD preparation are not
+a read-only diagnostic guarantee.
 
 ### Timezone compatibility
 
@@ -825,9 +700,9 @@ IANA names, including the Android system timezone when TZ is unset, using the
 active Android timezone data. The preferred method to qualify is a verified
 zone-specific TZif supplied as `TZ=:/absolute/private-cache/zone.tzif` to the
 existing runtime. Wrapper's common child environment boundary supplies the same
-selection to bare runtime, optional frontend and new shared-server launches.
-The frontend uses that TZif through chrono's Local conversion, including absolute
-resume-picker dates; it does not maintain another timezone database or parser.
+selection to the upstream runtime and its daemon starts. Upstream Local
+conversion, including resume-picker dates, remains upstream-owned; do not add
+another timezone database or parser.
 Existing processes retain their launch environment until their ordinary restart.
 
 Discover Android's active APEX tzdata first, then legacy updated tzdata and the
@@ -910,119 +785,26 @@ For execution, standalone Wrapper passes `codex app-server daemon` and
 with FD 33 (`resolv.conf`), FD 34 (wrapper `config.toml`), FD 35 (temporary root
 for Unix domain sockets fitting the 107-byte `sockaddr_un.sun_path` limit),
 clean Termux environment/timezone (`TZ` TZif), and `daemon_settings::ensure`.
-A fresh home can receive the non-clobbering link to
-`$HOME/.codex/packages/standalone/current` on a TUI invocation eligible to use a
-managed daemon or an explicit start route, as specified in [SPEC.md](../../SPEC.md).
-Upstream owns the decision to start a daemon. Wrapper owns
+Wrapper narrowly prepares
+`$CODEX_HOME/app-server-daemon/settings.json` with
+`updater.autoUpdateEnabled = false`, preserving unrelated settings. Non-help
+launches attempt this preparation; failure blocks daemon-relevant launches
+and is a warning for non-required routes. Help/version skip it.
+Settings preparation is distinct from initial package-link selection.
+
+On first eligible TUI/resume/fork/agents launch or explicit
+`app-server daemon {start,restart,bootstrap}` / `remote-control [start]`,
+Wrapper may create the non-clobbering link
+`$CODEX_HOME/packages/app-server-daemon/current ->
+$HOME/.codex/packages/standalone/current`. Existing selection (including broken
+links), unsafe/non-real package roots, dedicated package markers, prior
+modern/legacy daemon traces and existing sockets are preserved. Queries and
+non-start daemon routes, help/version, `--no-daemon`, `--remote` and
+`daemon update --from-cli` do not initialize this link. An existing symlinked
+home must not allow clobbering its selections. Upstream owns the decision and
+lifecycle to start a daemon, its dedicated packages and updater. Wrapper owns
 [post-update package synchronization](#managed-daemon-synchronization).
-
-#### Optional shared app-server and catalog (Stage 2, deferred)
-
-The following contracts apply when the optional Manager modules are attached.
-
-For interactive local upstream TUI/resume/fork launches, Wrapper may start one
-shared app-server directly from the already qualified active generation before
-unchanged upstream exec. This server receives the same FD-33 resolver, FD-34
-system configuration, FD-35 Termux temporary directory and qualified child environment. Its private profile-local
-socket is exposed at the upstream default control socket through one validated
-Wrapper-owned socket symlink into a private short generation/profile namespace.
-Both the Wrapper rendezvous and the upstream physical socket pathname must fit
-the 107 encoded-byte bound. For an FD-35-backed shared server, the physical path must be
-formed beneath the canonical private temporary root using verified UID/identity; the standard Termux
-temporary root fits. Disposable proof must provide a separate private temporary
-root short enough for this native path rather than nesting it under a long
-fixture root. Wrapper does not bypass the native private socket ownership checks;
-profile identities and authentication remain distinct. Wrapper binds a reused
-server to its recorded PID, kernel socket peer PID, and exact qualified executable
-through `/proc`, and
-serializes startup with a kernel-held directory lock. Generation changes choose
-a new namespace and preserve existing clients on the old server; they never
-kill user turns as a side effect of launch. Server system configuration is a
-private immutable snapshot of the effective Wrapper defaults/optional fragment and
-requirements for that identity. Another launch never refreshes a live snapshot. A substituted socket,
-record, directory or runtime is rejected. Startup is bounded; failure does not
-invoke an installer or execute any package outside signed generations. Explicit
-user embedded/remote/configuration selections retain their upstream semantics.
-
-A same-generation Stage 2 optional frontend may advertise deferred native
-startup through its non-mutating `--termux-backend-capabilities` query, which
-must return `codex-termux-resolved-startup` before configuration,
-terminal initialization or a server connection. Only a bounded, successful
-probe enables `CODEX_TERMUX_BACKEND_STARTUP=resolved` with Wrapper's planned
-socket; no server or secondary installer starts merely for this probe. The
-frontend then resolves its upstream settings and asks Wrapper for the qualified
-local backend. Unknown or older helpers retain their supported eager path.
-The helper and Manager must belong to the selected qualified installation, not a
-stale preview. Wrapper does not interpret model policy or override user-supplied
-upstream profile/CLI options; an incomplete optional frontend leaves the
-independently qualified Wrapper available.
-
-A qualified Stage 2 local TUI may submit its upstream-resolved model catalog
-to Wrapper's private `__app-server-catalog` operation on stdin (at most 4 MiB).
-For deferred startup without a resolved catalog, the frontend requests the same
-native server through private `__app-server-default`. Both private commands
-also accept bounded --config VALUE/--profile VALUE pairs for the invocation;
-their existing no-argument callers remain unchanged. The default command does
-not consume stdin. Wrapper validates the argument transport but delegates the
-meaning, precedence and policy of their values to upstream. Both operations return
-only a validated socket and share the existing coordinator. Failure after deferred
-selection is explicit; it never retries through an embedded executor or starts a
-second native server. A catalog request remains distinct from an absent catalog;
-an empty/invalid catalog is not a request for native/default behavior.
-Wrapper returns only the exact qualified server socket, and uses the existing server
-coordinator, environment, descriptor and retirement path. Catalog bytes, profile
-home, runtime, invocation arguments and effective system config/requirements
-jointly identify reuse; a changed catalog at the same source
-filename must not reuse stale metadata. Wrapper stores an immutable private snapshot
-and supplies its path only to backend startup, never to ordinary upstream argv.
-It does not interpret profile TOML, resolve provider credentials or start another
-executor. The frontend remains responsible for loading selected user/CLI/project
-configuration with upstream code. Existing native servers and active siblings
-remain intact. Remote/embedded launches are unaffected; failure to prepare a
-requested catalog is explicit, never a fallback to an unqualified embedded backend.
-Catalog or invocation-configured records live under Wrapper's private `catalogs` namespace and never
-retarget the default `servers` rendezvous. Current Manager discovery
-validates both families, including exact catalog content, runtime and peer PID;
-generation retirement applies the same existing-client/writer protections to both.
-The existing server-record codec has one implementation shared by Wrapper and
-Manager: owner fields, family/namespace binding, opaque catalog/invocation bytes
-and bounds. Records without invocation overrides retain their existing encoding
-and namespace for their live consumers. An invocation record adds its explicit
-marker and private argument snapshot; reuse validates complete bytes, not only
-the routing hash. The snapshot shares the existing16 KiB configuration-record
-bound, including its UTF-8 arguments and NUL separators. Unsupported/malformed
-arguments fail before server launch.
-Wrapper owns this execution-record contract; Manager consumes decoded bindings for
-its task UX rather than independently defining Wrapper's catalog/storage format.
-This is a dependency-free source library compiled into each executable, not an
-installed shared runtime or a third management authority. Wrapper never imports
-Manager, and Wrapper-only construction and execution require no Manager artifact.
-Callers retain their filesystem trust checks and revalidate live process/peer
-identity before use. The codec performs no writes, process control, model-schema
-interpretation or provider selection. This introduces no registry, service or
-second runtime authority.
-Wrapper's Stage 1 default package preparation creates the per-home link to
-`standalone/current`. Dedicated package installs and the daemon updater remain
-owned by upstream.
-The historical public daemon/remote-control lifecycle fence remains in force.
-
-Configuration-bound Stage 2 execution records add the `config` owner marker after
-home/runtime, followed only by an optional `catalog` marker. They retain the
-existing `servers`/`catalogs` families. Their namespace also binds the exact
-opaque `config/config.toml` and optional `config/requirements.toml` bytes, with
-absence distinct from an empty file. Each config file retains the 16-KiB bound.
-Wrapper and optional consumers share this codec; it interprets no Manager/provider
-policy. Reuse compares the complete requested snapshot, not only its short routing
-hash. A live snapshot is immutable. Use one current codec, without historical
-format emulation or a staged reader/writer release. Unsupported old experimental
-records authorize no operation. Preserve their running processes and user data;
-profile mutation and takeover still require native process/writer checks. Test
-the complete new composition, its install/update/rollback, discovery and retirement
-directly. Compatibility with superseded experimental codecs is not an admission
-requirement.
-
-(Upstream `app-server daemon` and `remote-control` run directly via upstream
-passthrough with FD 33/34/35 Termux compatibility as specified above.)
+It does not start a parallel shared server or interpret upstream model policy.
 
 An app-server Unix control socket for a supported Termux path must use a
 private, profile-distinct short runtime namespace. Its encoded pathname must
@@ -1031,7 +813,7 @@ bound including the terminating NUL. The short runtime identity may derive
 from the logical `CODEX_HOME`, but it must not relocate, alias as authority, or
 merge profile auth/config/session state. Different logical profiles must not
 collide, and symlinks or pre-existing untrusted entries must not become socket
-or profile authority. Default and Manager-created profiles use the same rule.
+or profile authority. Default and externally created profiles use the same rule.
 
 ### Linux-target Android capability mismatches
 
@@ -1090,7 +872,7 @@ Credential contents never become compatibility evidence.
 A compatibility slice is accepted only with focused tests for its exact
 boundary plus the existing protected-state and workspace regressions. Tests
 use disposable roots and may not mutate the live resolver, launcher/runtime,
-auth, profiles, sessions, Manager state, or network configuration. For any
+auth, profiles, sessions, external profile state, or network configuration. For any
 app-server slice, acceptance additionally proves no standalone Codex tree or
 upstream installer request is created, custom-profile socket paths stay within
 the pathname bound, profile identities do not collide, and foreground
@@ -1099,6 +881,16 @@ clipboard slices, acceptance covers every enumerated upstream surface rather
 than one observed call site.
 
 ## Release execution
+
+Qualification includes source/lint and dependency-lock boundaries, both
+umasks 0022/0077, explicit installer SIGKILL recovery, activation-journal
+interruption and mock publication provenance. Linux+Bionic CI includes NDK
+AArch64 and 16 KiB ELF geometry. Actual Android acceptance uses disposable
+HOME/PREFIX/CODEX_HOME/TMPDIR, real official archives, upgrade/rollback,
+daemon lifecycle, PTY, read-only doctor and shared-home. Authenticated and
+external-client tests, publication readback and live activation are separate
+boundaries as specified in SPEC.
+
 
 ### Stage 1 GitHub Release source and uploaded-byte binding
 
@@ -1121,20 +913,20 @@ publisher. The verifier runs with mock GitHub responses during ordinary CI and
 must never publish an actual Release as part of pull-request verification.
 
 
-One maintained release workflow owns construction and publication. main is a
-small immutable-source caller, with no second implementation or manually mirrored
-producer. The caller selects an accepted exact implementation commit; nested
-publication logic comes from that same source. Job-specific permissions separate
+One maintained workflow per component owns construction and publication.
+Reusable verification is bound to the same exact accepted source commit;
+no second or manually mirrored producer. Job-specific permissions separate
 read-only construction/smoke from signing/public mutation. Signing secrets appear
-only at the signing boundary. A manual publication needs explicit authorization;
-scheduling authorizes only a qualified strictly newer upstream pair. An explicitly
-authorized current-version rebuild uses its exact qualified upstream/archive and
-normal next sequence, with all ordinary integrity/publication gates intact.
+only at the signing boundary. A repository-built release requires explicit authorized publication and
+a signed manifest; source-only or scheduled upstream inspection never
+authorizes publication. Rebuilds use the exact qualified source and normal
+next sequence with all integrity and publication gates intact.
 
 Remove completed one-shot acceptance/deployment code paths, old mutation workflows
 and experimental preview construction. Existing immutable migration releases and
 required consumer compatibility remain ordinary product support, not executable
 historical producer modes. Preserve normal signature/inventory verification,
-LKG continuity, candidate site size, complete public readback, disposable consumer
-proof and non-forced exact-parent CAS. No public release or installed activation
+LKG continuity, bounded candidate size, complete public readback and disposable
+consumer proof. Where a public pointer is changed, require non-forced exact-parent
+CAS rather than overwriting a concurrent publisher. No public release or installed activation
 is implied by a development-plane change.

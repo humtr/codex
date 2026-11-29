@@ -1,8 +1,11 @@
 # Linux ChatGPT AppHost Generations & Slim `chatgpt-provider`
 
 **Status:** Normative annex of [SPEC.md](../../SPEC.md).
-Implemented in [host/chatgpt-desktop/manager.py](../../host/chatgpt-desktop/manager.py)
-and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
+Source owners: [AppHost manager](../../host/chatgpt-desktop/manager.py) and
+[Provider](../../providers/chatgpt/src/main.rs). This annex specifies required
+behavior; [ARCHITECTURE](../ARCHITECTURE.md) distinguishes current source
+from the target contract, [CURRENT](../../CURRENT.md) records actual receipts,
+and [ROADMAP](../ROADMAP.md) records unresolved implementation/qualification.
 
 ---
 
@@ -33,7 +36,8 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   and byte size are verified against `Packages`.
 - **Canonical configuration & state:**
   - Config: `~/.config/codex/providers/chatgpt.toml`
-  - Ephemeral runtime state & `0600` bearer token: `~/.local/state/codex/providers/chatgpt/`
+  - Runtime state (including durable continuation bindings and derived catalog)
+    & `0600` bearer token: `~/.local/state/codex/providers/chatgpt/`
   - Legacy `0.167.2` artifacts are never mixed into Stage 2 directories.
 
 ---
@@ -65,31 +69,250 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   onboarding screens, tutorials, modals, or DOM layout. Never modifies app
   files, never reads or exposes cookies/auth tokens, never hardcodes chunk
   hashes or minified symbol names, and never synthesizes private reasoning.
+### 2.1 Model and effort selection authority
+
+The Provider owns one account-scoped selection lifecycle, using actual AppHost
+capability and selection authority. All sends, including streaming and
+non-streaming Responses, ordinary control/MCP, delegated participants and
+delivery/rollover, resolve through it before the model effect. No caller,
+role or transport may substitute a second resolver. A single validated
+dispatch adapter encodes the resulting pair in the native completion request.
+
+**Discovery and projection.** Discover the authenticated account's eligible
+models, model-specific ordered effort capabilities, selection semantics and
+model order from the actual owner. Verify freshness and account binding;
+invalidate or revalidate on changes of account, generation or capability.
+Configured hints, stale derived catalogs, display names, slug patterns,
+token limits, previous assistant metadata and known wire aliases do not
+establish eligibility, ordering or effort support. In particular, the
+currently exposed status model projection (slug/title/description/max_tokens/
+tags) alone cannot prove ordered effort capability or the user picker.
+If the source is unavailable or contradictory, obtain authoritative evidence
+or reject the affected dispatch before effect. Never invent capability fields,
+synthetic effort lists or an implicit fallback.
+
+The AppHost model request uses its actual chat/gizmo/merged query scope and
+the authenticated native account fence. Derive eligible options from its
+enabled versions and available presets, category restrictions, model
+capabilities and slider settings. Exclude admin-disabled, hidden and
+work-only models from ordinary chat selection. Honor explicit unavailable
+presets even if the model advertises an effort in another list. The
+server's latest version group and ordered version options, not a parsed
+version number, identify eligible full reasoning candidates. Use the
+owner's known effort ordering and complete ordered slider evidence for
+new effort values; an unorderable set cannot establish a highest effort.
+Missing or contradictory evidence is not replaced by model-name heuristics.
+
+The existing `<state_dir>/model-catalog.json` is a private atomic (`0600`)
+derived Codex presentation, emitted as `model_catalog_json` by
+`print-codex-profile`. Present eligible choices and verified efforts in the
+order compatible with the authority, excluding non-user-selectable internal
+models. Model family/variant translation and effort aliases are protocol
+encoding of verified capability, not a separate default policy. Preserve
+legitimate explicit Auto, Instant, reasoning, mini and Pro choices when
+supported. A presentation limitation must not silently remove a valid
+explicit capability. Offline discovery may expose clearly attributed cached
+information but cannot authorize an unverified dispatch. The existing Codex
+context/compaction projection is not proof of backend capacity.
+
+Refresh or revalidate this derived projection through the same account-scoped
+owner whenever authoritative live information is obtained, including the
+existing `GET /v1/models`, full authenticated `GET /control/status` and
+eager-start discovery paths. An account-only status or stopped/unready host
+is not fresh model evidence; do not replace a valid scoped cached projection
+with fabricated fallback capabilities or an empty unavailable result.
+Preserve atomic publication and the actual upstream Codex catalog consumer.
+Retain verified public reasoning-summary adapter compatibility, including
+`supports_reasoning_summaries`, `supports_reasoning_summary_parameter`,
+`default_reasoning_summary` and the generated profile
+`model_reasoning_summary = "auto"` where supported by the actual consumer.
+These describe the supported public summary protocol, not a guarantee that
+each model produces a summary or a source of model/effort eligibility.
+Preserve the streaming/nonstreaming summary behavior and upstream CLI/TUI
+consumption; do not synthesize a missing summary or expose hidden reasoning.
+
+**Resolution and continuity.** Apply the precedence in [SPEC](../../SPEC.md):
+explicit current user intent, authoritative existing session selection,
+explicit user preference, then latest eligible full non-Pro reasoning model
+with its highest supported effort. Omission is distinct from a deliberate
+Auto or no-effort choice. If intent is partial, resolve only the omitted
+part from compatible authoritative selection; do not discard an explicit
+incompatible part or silently downgrade. Follow Latest is the default for a
+new independent session; Pinned Selection represents a deliberate pair.
+A continuation, delegated delivery, retry, reentry or rollover is not a new
+independent session and retains the bound pair until an authorized change.
+Explicit new-session intent may pin that session without changing global
+preference. Never derive preference from automated calls or history.
+
+Use existing account, conversation, response/session and turn identities
+for continuity, with only the selection evidence necessary for their actual
+owner.
+A single durable conversation-selection receipt collection shares the
+existing private response state file and writer lock. It is indexed by
+original lane and exact native account/conversation/project/head, not by
+the requested model or an inferred assistant model. Response prefix
+bindings remain independent of selection: a control turn does not advance
+the Codex input digest. Native completion emits its original settlement
+receipt through the existing CDP event path even when a bounded control
+request already returned; synchronous settlement and observation use
+the same receipt writer. Only successful native completion (`onComplete.reason == "done"`)
+with an observed head can establish this wire binding. A transport close,
+abort, missing or unknown completion reason is not successful settlement.
+An attempted effect remains subject to original-lane reconciliation.
+Use the native CompletionClient's expected account and, when observed,
+expected account/user identity, and its request-current guard to fence
+later dispatch/retry callbacks against a changed account or stopped lane. Reserve the original lane
+in the same durable owner before any possible model effect, with its
+existing chat or handoff source and Responses session key when applicable.
+An unresolved admission fences the original lane and affected continuation
+across process restart; it is never evicted to make room for another effect.
+After resolving the native request but before invoking CompletionClient,
+the same CDP owner must durably acknowledge its actual parent, ordered
+input identities, verified account/user, project and resolved wire pair.
+The existing reservation nonce correlates that acknowledgement; no prompt
+text, second model resolver or second send executor is persisted. A late
+or failed acknowledgement cannot authorize a model effect. The original
+Responses input length and digest accompany its admission so recovery
+does not reconstruct that digest from remote presentation text.
+Persist the native-assigned conversation identity when it becomes known.
+Local-only observation is a read of the existing persistent lane evidence
+and, when already attached, the live driver's tracked turn. It never starts
+or attaches AppHost, reads remote account/history/stream state, or polls a
+model. A committed historical disposition remains valid independently of
+the current conversation head, account selection or later turns; it is not
+current readiness. If the original public result is no longer locally
+available, report that separately from the disposition. An explicit remote
+observation can retrieve only the committed original public final message
+at its recorded head and message identity, under the original account/user
+and project, even when the conversation has advanced. It cannot substitute
+a newer response or invalidate the historical disposition. A pending
+reservation is not local absence. Expose the need for remote recovery only
+when the original prepared identity and exact chat are available.
+An explicit original-lane remote observation may reconcile a lost local
+completion only with the exact prepared account/user/project, parent,
+ordered original input identities on the current remote branch, no
+intervening foreign user/developer input, and confirmed remote terminal
+activity. Successful recovery requires a finished successful final turn
+and COMPLETE; FAILURE or a positively acknowledged stop with an idle
+remote branch may establish a terminal effect disposition, not a
+selection binding. No original input proof means no inferred settlement.
+For an inactive Responses session, such a confirmed original disposition
+can persist the exact submitted input digest with output unavailable;
+never overwrite a live output projection. Missing new-chat identity
+requires the exact original chat reference, not a scan of unrelated
+chats. A recorded wire pair remains wire evidence, not picker evidence.
+Release it only on positive pre-effect rejection, an isolated temporary
+utility's confirmed completion, or a correlated successful settlement.
+A nonce-correlated positive
+pre-dispatch rejection (including stopped before effect) atomically replaces
+its reservation with a bounded immutable rejection receipt in the same v4
+state writer. The receipt identifies the original lane, requested destination
+and frozen expected account/project scope, not a successful selection or a
+remote turn. Synchronous replies and exact-lane observation use that receipt;
+observation of a durable rejection requires no AppHost or remote account read.
+A failed write, unknown or contradictory outcome retains reconciliation
+semantics. A retained rejection forbids redispatch of that lane; a subsequent
+authorized attempt has a new lane. Receipt retention is bounded like other
+settled native evidence; absence after eviction still cannot authorize replay.
+For a Responses turn retain the admission until both its selection receipt
+and original input-prefix disposition are durable, regardless of their
+arrival order. Persist the prefix even when selection publication fails;
+if the same store is unavailable, the earlier admission remains the
+reconciliation fence. Missing remote proof never becomes replay permission. Stopped, failed, missing,
+conflicting or uncertain completions cannot. A late receipt for an old
+head cannot replace evidence for a different head. Bound the settled
+receipt collection; eviction is loss of proof, not permission to replay.
+The next private state schema (v4) reads legacy v3/prefix-only records
+without inventing selection and fences a v3-only writer. A conflicting
+head or lane invalidates its stored selection evidence. Do not downgrade
+by silently discarding the new receipts; preserve the state and require
+a compatible owner or an explicitly verified no-effect rollback.
+The existing component activation lock gates non-health HTTP admission,
+including project preparation and the complete asynchronous Responses
+owner task. Health remains available during fenced startup; pending
+native admissions prevent replacement. An installed persistent owner
+requires a committed protocol-2 activation receipt for the exact current
+image and selected rollback pair, whether or not enrollment exists.
+A signed, read-only `activation-check` shares the startup state decoder
+and reports only format, identity, digest and pending count. See the
+[supervisor contract](SUPERVISION.md#3-safe-rebinding-and-automatic-rollback)
+for the signed compatible pair transaction, first-start authority and
+unchanged-state precommit rollback. A v3 binary is not a usable rollback
+after v4 writes.
+Recover an unresolved prepared lane only with exact original owner
+account/user/project, branch and terminal proof. A committed disposition
+is historical evidence; separately recover unavailable original public output
+by its recorded identity. Neither authorizes a fresh effect without current
+owner admission. Otherwise report uncertainty without a fallback effect.
+A native wire receipt does not
+prove the current unsent picker state. Preserve selection across restart, response publication failure,
+compaction handoff, user/app reentry and independently authorized changes.
+For an existing chat with missing selection authority, reconcile with its
+owner before dispatch; a dispatch ID or requested pair is not picker
+authority. Verify account, destination, capability and selection together
+at admission and retain exact receipt evidence under the original request
+identity. A stale client/driver or unsupported encoding must fail closed,
+not fall back to an older send path. Uncertain dispatch is reconciled
+without repeating the effect. Requests, wire encoding, selected UI state
+and actual inference-engine evidence are distinct; report which boundary
+was observed, including unavailable evidence.
+
+**Configuration and upstream Codex boundary.** Generated profiles express
+Follow Latest without hardcoding a generation or manufacturing deliberate
+Auto/effort preferences. The reserved Codex adapter identifier
+`chatgpt-follow-latest` is a complete routing intent, not a native model.
+Its catalog row has no default effort or supported effort list; the stock
+Codex 0.172.0 TUI selects such a row using its literal `none` placeholder.
+Only this reserved intent accepts omission or that placeholder as Follow
+Latest, retaining a verified effective pair on continuation. It does not
+accept an independently specified effort. On concrete models the
+advertised pair and actual no-effort encoding govern; this special alias
+rule never converts deliberate Auto, Instant or a concrete zero effort
+into a latest request. The alias is consumed locally and never sent as a
+native model. Other partial or ambiguous intent must be established
+through compatible owner evidence or rejected. An old generated
+versioned profile cannot be distinguished from a deliberate pin by its
+value alone. Stock CLI resume can serialize configuration defaults as
+overrides and the stock Responses request does not carry all selection
+provenance; do not claim lossless resume or explicit-change evidence from
+that wire alone. Existing user-selected configuration and other
+providers are not silently overwritten. Preserve the provider-specific
+catalog binding, `requires_openai_auth = false`, Responses wire API and
+zero automatic request/stream retries and the verified reasoning-summary
+projection above. Establish how upstream Codex
+generates model/effort request fields so a generated default is not mistaken
+for explicit user intent; do not assume that merely omitting a configuration
+field proves intent. General OpenAI/other providers keep upstream authority.
+Background utility isolation changes context/history lifetime only, not
+selection policy. A Codex-internal utility routing name is not itself a
+user model selection.
+
+**Qualification.** Verify actual producer/consumer paths across future
+capabilities, explicit and omitted selection, invalid pairs, account switch,
+catalog freshness, concurrent sessions, restart, reentry, compaction,
+rollover, delivery, stale generations and deduplication; keep existing
+independent lane/project/account/receipt protections. Verify actual upstream
+Codex profile and request provenance. Authenticated disposable new chat and
+continuation/delivery/reentry acceptance must include observed user-facing
+Android picker state before and after, not just requested slugs, synthetic
+catalogs or a wire receipt. Until the owner can establish selection safely,
+notification-only delivery is a fail-closed interim behavior, not the
+product's final normal-delivery path.
+
+### 2.2 Native single-turn execution and streaming
+
 - **Type 1 (`codex -p chatgpt`) surface (MCP Single-Turn):** Localhost-only
   `GET /v1/models` and `POST /v1/responses` (monotonic OpenAI Responses SSE or
-  JSON) dispatching **one prompt-box-identical `POST /f/conversation` per user
-  turn** with **zero `local_function_names` / `local_function_signatures`**.
-  Host execution and multi-step tool loops are performed server-side inside
-  that single `/f/conversation` turn through registered ChatGPT remote MCP
-  connectors (`TermuxShell`, `TermuxCodex`, `TermuxChatGPT`, and
-  `TermuxOrch`). The retired client-side `local_function_names` /
-  `pending_calls` implementation is archived for developer reference in
-  [providers/chatgpt/archive/local-tools](../../providers/chatgpt/archive/local-tools/README.md),
-  and `turn.rs` preserves a clean `TurnStrategy` extension seam for future
-  execution modes. The
-  Provider also maintains a Codex-compatible catalog file at
-  `<state_dir>/model-catalog.json` (`0600`, atomic; seeded from configured
-  fallback models at startup and refreshed whenever `GET /v1/models`,
-  `GET /control/status`, or eager startup receives live AppHost `/models`
-  metadata) and emits `model_catalog_json = "<state_dir>/model-catalog.json"`
-  in `print-codex-profile` so Codex `/model` displays ChatGPT models instead
-  of default OpenAI slugs. The visible catalog excludes Codex-only `*-wm` /
-  `*-codex` / `hidden`-tagged slugs, collapses `-instant` / `-thinking` /
-  `-t-mini` variants into a single latest-first entry per model family with
-  selectable reasoning efforts and `"supports_reasoning_summary_parameter": true`,
-  and routes `/v1/responses` dispatches to the
-  corresponding ChatGPT variant slug according to the requested reasoning
-  effort.
+  JSON) dispatch one prompt-box-equivalent native ChatGPT
+  `/f/conversation` turn per user turn, with zero
+  `local_function_names` / `local_function_signatures`. Remote MCP tools and
+  multi-step loops execute server-side within that turn through registered
+  ChatGPT connectors (`TermuxShell`, `TermuxCodex`, `TermuxChatGPT`,
+  `TermuxOrch`). The former local-tools/pending-calls executor is retired
+  ([archive](../../providers/chatgpt/archive/local-tools/README.md)); there is
+  no implicit second executor. `TurnStrategy` is an execution seam, not
+  another selection policy. Both Responses modes use the selection authority
+  above and report the actual admitted model, not merely a requested alias.
 - **Single-adapter streaming lifecycle (`Page Driver -> LaneMailbox -> TurnAssembly -> ResponsesEncoder`):**
   The Provider normalizes ChatGPT AppHost completions through one lifecycle
   pipeline (`catalog.rs`, `session.rs`, `turn.rs`, `stream.rs`, `responses.rs`)
@@ -142,12 +365,6 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
       synthesizes private reasoning, never leaks user echo messages or raw tool
       payloads into reasoning, and keeps `readChat` focused on visible
       `user`/`assistant` conversation history.
-  - Background utility isolation: Codex background utility calls (identified by
-    the canonical `client_metadata["x-codex-turn-metadata"]`, its compatibility
-    HTTP header, or title/memory prompt signatures) bypass session leasing, project pinning,
-    and `response_threads.json` persistence, and map unknown non-ChatGPT utility
-    model slugs (such as Codex-only utility slugs) to an available ChatGPT slug so they
-    never trigger `503 response_thread_busy` against the active user turn.
   - `cdp.rs` delivers structured `StreamEvent` items through a per-lane
     non-blocking `LaneMailbox` that coalesces rapid mutable snapshots per item
     without stalling sibling lanes and queues committed/terminal events
@@ -166,7 +383,8 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     remaining suffix. A projection inconsistency at settlement fails explicitly
     instead of silently committing truncated output. If a remote turn settles
     but publication fails, the existing thread binding persists its account,
-    project, remote head and submitted input digest with output_unavailable,
+    project, admitted selection evidence, remote head and submitted input digest
+    with output_unavailable,
     not a fabricated successful output. The same submitted input is not
     redispatched. Failed response IDs, mismatched history or missing remote
     heads require reconciliation; a verified submitted prefix with new input
@@ -193,9 +411,17 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     `page_driver.js`'s `apiFetch()` gate (default minimum `60s` cooldown when
     upstream omits `Retry-After`): subsequent backend reads, observations,
     status refreshes, and dispatches fail fast with `backend_http_429` and
-    `retry_after` until expiry without automatic replay. `status()` caches
-    `/me` and `/models` with a bounded TTL so repeated local health/account
-    checks do not amplify backend traffic. Legacy `[server]
+    `retry_after` until expiry without automatic replay. The Provider owns
+    local budgets: reads (five burst, 0.5/s refill, 25 per rolling minute)
+    and sends/writes (three burst, 0.2/s refill, ten per rolling minute).
+    Account `/me` and stop are exempt. For a brief token shortage (<=1500 ms)
+    below the rolling-minute cap and with fewer than four concurrent
+    waiters, pace once and recheck; otherwise reject before request with
+    `local_rate_limit` and `retry_after`. Equivalent unscoped conversation
+    reads share an in-progress request; successful unscoped account-check
+    responses are cached for 30 seconds. Verified identity and catalog
+    caches must not substitute stale evidence or amplify remote traffic.
+    Legacy `[server]
     min_request_interval_ms` and `[history] structured_native_return` config
     keys are accepted as ignored compatibility fields so existing
     `chatgpt.toml` files load cleanly.
@@ -208,9 +434,18 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     client disconnect after remote completion preserves the conversation pin and
     rejects duplicate replay inputs (both array and string inputs) with
     `response_input_already_sent`.
-  - Account and project are checked before using a stored conversation. An
-    incompatible Codex input prefix starts a new ChatGPT conversation under the
-    same account pin.
+  - Account, project and authoritative selection are checked before using a
+    stored conversation. An incompatible Codex input prefix can hand off to
+    a fresh ChatGPT conversation under the same account and effective selection;
+    the handoff never treats continuity as a new independent model choice.
+  - Persistence or schema changes must preserve original continuation and
+    unsettled effect identities and receipts, reconcile against their actual
+    owners and retain unknown outcomes. Require atomic migration, exclude
+    incompatible simultaneous writers, and verify rollback without losing
+    or misinterpreting pending state. Do not activate an affected generation
+    across unverified pending effects; preserve the original data and report
+    any recovery requirement instead. A successful legacy parse is not
+    evidence of settlement.
 - **Single-Turn MCP Execution & Context Bridge (`turn.rs` + `session.rs`):**
   All `/v1/responses` user turns dispatch as a single native ChatGPT
   `CompletionClient.startCompletionStream` request (identical to typing in the
@@ -238,7 +473,7 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   - Per-`chat_id` single-flight in `page_driver.js` prevents self-chat and
     cyclic re-entry (`generation_already_active`, returning a clear recovery
     error to the MCP call without interrupting the active turn) while allowing
-    unbounded parallel sibling lanes up to `MAX_CONCURRENT_GENERATING`. Native
+    independent sibling lanes within the Provider admission limit (currently eight). Native
     `codex app-server` (`TermuxCodex`) runs on `~/.codex/config.toml` rather
     than `~/.codex/chatgpt.config.toml`, keeping the daemon leaf physically
     separate from the `:4319` Provider loop.
@@ -251,15 +486,29 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     without `previous_response_id`, the Provider hands off cleanly to a fresh
     ChatGPT conversation.
   - **Background utility isolation:** Codex background utility sub-sessions
-    (`title_gen` including 4-item `"concise, single-line task title"` requests,
-    `memories`, `auto_review`/`guardian`) bypass the session lease, strip heavy
-    Codex developer/AGENTS.md boilerplate, omit MCP bridge guidance, route to
-    `-instant` with no reasoning effort, and default to ChatGPT temporary chats
-    (`history_and_training_disabled: true`, `is_do_not_remember: true`) so zero
-    permanent sidebar chats or `response_threads.json` entries are created.
-    Operators may optionally configure `history.utility_project_id` or
-    `history.utility_project_name` (auto-created with
-    `memory_scope: "project_v2"` for project-only memory isolation).
+    (canonical `client_metadata["x-codex-turn-metadata"]`, compatibility
+    HTTP header, actual `subagent_kind` and `x-openai-subagent`
+    body/header provenance, `x-openai-memgen-request: true` header, or
+    recognized title/memory prompt signatures, including
+    `title_gen` (including the four-item concise single-line task title
+    signature), `memories`, `auto_review`/`guardian` and the upstream
+    `guardian_review` thread-source spelling) bypass the ordinary
+    session lease, project pinning and continuation persistence to avoid
+    `503 response_thread_busy`. Strip heavy Codex developer/AGENTS.md
+    boilerplate and omit MCP bridge guidance. Default to ChatGPT temporary
+    chats (`history_and_training_disabled: true`, `is_do_not_remember: true`)
+    without permanent sidebar chats or continuation entries. Optional
+    `history.utility_project_id` or `history.utility_project_name` can
+    select/create an isolated `project_v2` project. Apply the same model
+    selection authority as any other turn; utility classification is not
+    permission to force Instant, clear effort or substitute an unrelated model.
+    The upstream body provenance takes priority over its corresponding
+    compatibility header. Compaction/handoff evidence takes priority over
+    utility isolation. These fields classify context lifetime only; a
+    concrete model slug and effort are not proof of an explicit human pin.
+    A stock request lacking sufficient selection provenance must preserve
+    its actual supported wire intent or fail closed, not guess which
+    internal default was meant.
   - **3-tier automatic project routing:** Continuing chats keep their bound
     `project_id`. Fresh chats resolve in priority order: (1) explicit
     `turn_metadata.project_id` / `history.project_id` / `history.project_name`,
@@ -275,12 +524,108 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   - `GET /control/chats`, `GET /control/chats/{id}`, `POST /control/chats/{id}/rename`
   - `GET /control/projects`, `GET /control/projects/{id}`, `POST /control/projects`
     (optional `memory_scope`: `"unset"` or `"project_v2"` for project-only memory)
-  - `POST /control/send`, `POST /control/observe`, `POST /control/stop`
-    (multi-lane parallel execution keyed by `lane_id` / `chat_id`, up to 8
-    concurrent lanes; concurrent writes to the *same* `chat_id` still fail
-    closed with `generation_already_active`, while independent chats and
-    `/v1/responses` streams run and cancel in isolation without disturbing
-    sibling lanes)
+  - Exact identity-sensitive chat/project reads accept both
+    `expected_account_id` and `expected_user_id`. The owner verifies the
+    current native account/user, uses the native expected-account header
+    for the requested object, and rechecks identity after the read.
+    Only a successful matching `identity_verified` receipt establishes
+    scoped read evidence. Omitted pins retain the ordinary read surface;
+    an incomplete or mismatched pin cannot silently fall back. This is
+    object ownership evidence, not picker or engine evidence.
+  - Chat rename is an identity-scoped desired-title operation, not a model
+    turn. `application/vnd.codex.title-v2` fences all phases against older
+    owners; v1 and unversioned mutations are rejected before effect.
+    `phase: "prepare"` accepts a 64-character lowercase hexadecimal
+    `title_attempt_id`, the desired title and optional account/user pins
+    and strict project (including explicit null). It persists the exact
+    intent in the existing Provider response-thread state and returns a
+    durable prepared receipt with a random 32-character hexadecimal
+    `title_nonce`; preparation cannot invoke a write. Persist this token
+    before `phase: "execute"`, which carries only the attempt identity
+    and nonce at the same chat route. Only its atomic prepared-to-started
+    transition can invoke the original operation. A repeated execute
+    reads existing evidence and cannot start a second operation.
+    `phase: "observe"` with the same token reads the exact original
+    disposition, or retires a still-unused token without invoking a
+    write. A newer prepare may supersede an unused token, never a
+    started unresolved effect. The current account/user and project are
+    verified before effect; contradictory returned conversation identity
+    is not proof of ownership, and transient identity-read failures retain
+    their actual failure classification. A matching authoritative readback
+    after the operation establishes `title_verified: true`. The Provider
+    fsyncs exact terminal evidence (`title_effect_settled: true`,
+    `title_receipt_durable: true`) before reporting settlement. A dropped
+    HTTP/CDP reply does not cancel or settle the page's original invocation.
+    Local observation may recover its exact page evidence; absent evidence,
+    reload, transport uncertainty and matching current title alone cannot
+    prove that an older write is finished. An unresolved effect fences
+    subsequent title attempts at that opaque conversation, including after
+    restart, and blocks host restart and generation activation. Terminal
+    receipt history is bounded; missing or expired evidence never permits
+    execution using an old token. No model turn is replayed to repair a name.
+  - `POST /control/send`, `POST /control/observe`, `POST /control/stop`.
+    Send accepts a bounded JSON object with
+    `Content-Type: application/vnd.codex.selection-v1` (ordinary or legacy
+    account-only callers) or `application/vnd.codex.selection-v2` (a managed
+    caller requiring its original native account, user and explicit project,
+    including null). V2 requires all three scope fields and strict project;
+    v1 rejects a non-null user pin rather than pretending to honor it.
+    The non-`+json` media type is the effect-boundary version fence: older
+    owners reject an unsupported contract before dispatch, and the current
+    handler rejects an unversioned request with HTTP 415. No alternate
+    managed endpoint or version downgrade. A lane ID
+    identifies every request. Explicit strict project scope (including null)
+    is a destination fence, not a selection policy; settlement wake is a
+    separate lifecycle option. A continuation assertion requires the
+    existing owner binding; it cannot be treated as an explicit change.
+    Every effect rejection distinguishes positive pre-dispatch proof from
+    errors after the native start was attempted. An already active same
+    lane does not prove that the original request was never sent.
+    Send uses the common selection contract
+    and admission adapter, preserving
+    pinned account, project (including unscoped), original request lane and
+    exact destination. For v2, the same native user must match before
+    preparation and effect; account membership alone is insufficient. The
+    existing durable native admission and pre-effect rejection receipt
+    preserve that original expected user alongside the account and project,
+    and the accepted wire selection must match it. A stale generation cannot be allowed to ignore required
+    identity/selection evidence. Observation reports the owner-correlated
+    request and outcome, with selection provenance rather than inferred picker
+    state. Observation uses `application/vnd.codex.observation-v1` on
+    the existing route to fence older implementations that could perform
+    upstream recovery during a local-only poll. No legacy fallback. A
+    settled native selection is consumable as durable evidence
+    only with `selection_durable: true`. An in-progress wire receipt
+    describes the admitted pair, not durable settlement. A post-effect
+    selection write failure preserves the actual settled identity, exposes
+    `selection_durable: false` and an error, and commits the Responses
+    prefix before reporting response failure; never permit replay because
+    selection persistence failed. For fresh delivery into an existing Front or Lead chat, readiness
+    must cover both local tracked activity and remote server stream status
+    for the exact destination (or equivalent owner-proven admission);
+    unavailable, failed or unknown observation is not idle. The Provider
+    returns `ready_for_send: true` only for an exact known-chat observation
+    with positively confirmed terminal remote stream status, a valid remote
+    conversation snapshot without unresolved async activity, and no local
+    generating lane. Recheck local activity after the remote reads. Unknown
+    stream or async status is not readiness. A confirmed remote stream
+    failure may establish readiness, but is not successful turn settlement;
+    expose it as a nonterminal observation error rather than replaying an
+    earlier answer as its outcome. The readiness receipt is distinct from
+    settlement of a specified dispatch lane; legacy or malformed receipts
+    without this positive evidence cannot authorize fresh delivery.
+    Independent lanes run/cancel in isolation within the Provider
+    concurrency limit; same-chat writes fail closed with
+    `generation_already_active`. An absent explicit lane returns
+    `not_found` with `local_identity_missing=true`, requested `lane_id`
+    and requested `chat_id` (null when omitted), not a terminal receipt.
+    A lane present under another chat is not absence proof. Missing explicit
+    lane cannot settle from unrelated history; a durable original settlement
+    can be recovered only by exact owner confirmation, never the last
+    assistant in an arbitrary conversation. Failed/malformed remote read
+    after stream status is a nonterminal observation error. Settlement of
+    the tracked turn can issue the existing authenticated, coalesced relay
+    wake; that lifecycle signal is independent of model selection.
   - `GET /control/connectors`, `POST /control/connectors`,
     `POST /control/connectors/{id}/refresh` (programmatic zero-DOM custom MCP
     tunnel connector discovery, creation, noauth linking, action refresh,

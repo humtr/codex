@@ -1,7 +1,7 @@
 # Stateless `@TermuxChatGPT` MCP Bridge (`termux-chatgpt-mcp`)
 
 **Status:** Normative annex of [SPEC.md](../../SPEC.md).
-Implemented in [mcp/termux-chatgpt](../../mcp/termux-chatgpt/src/main.rs) over
+Source owner: [mcp/termux-chatgpt](../../mcp/termux-chatgpt/src/main.rs) over
 shared [crates/mcp-kit](../../crates/mcp-kit/src/lib.rs) and the local
 authenticated `/control/*` plane of
 [providers/chatgpt](../../providers/chatgpt/src/control.rs)
@@ -44,7 +44,52 @@ authenticated `/control/*` plane of
 
 ---
 
-## 3. Transport Deduplication & Outage Isolation
+## 3. Selection intent and transport
+
+The bridge validates action, destination, value type and bounded shape; it
+forwards model/effort intent unchanged to the [Provider selection
+authority](CHATGPT_PROVIDER.md#21-model-and-effort-selection-authority).
+Omission is not an explicit Auto/Instant choice. Do not maintain a separate
+capability list, effort-ordering enum or resolver in MCP. Preserve the actual
+account/destination and original request identity through admission,
+observation and reconciliation. Bind explicit model and effort to the
+transport fingerprint; changing them is a different payload. Use the
+same versioned `/control/send` media type as the Provider contract; HTTP
+415 is a definite pre-effect protocol rejection, not a reason to try the
+legacy JSON route. Derive the owner lane from the original call identity,
+include it in dispatch and return it for uncertain delivery so callers
+can reconcile the exact lane rather than replaying the effect. Supplying
+the original call_id to observe or stop addresses that lane only. Observe
+uses the versioned `application/vnd.codex.observation-v1` media type.
+`local_only: true` reads only existing local/durable owner evidence; the
+default explicit observation permits bounded exact original-lane recovery
+(or known-chat readiness when no lane is supplied). An unavailable original
+public result is separate from historical execution proof. Legacy receipt
+identities without the new lane cannot authorize a fallback effect. Excluding the
+wait budget from that fingerprint permits polling/retrieving the original
+outcome without repeating its model turn. An owner-correlated receipt
+describes what was established, not an inferred picker or inference engine.
+The explicit `chat_rename` extension uses the Provider's title-v2
+prepare/execute/observe contract. A caller can supply `call_id` with
+`chat_id` and `title`; otherwise the connector creates a unique attempt.
+The existing private transport receipt preserves the exact prepared token
+and requested title before execution. The Provider attempt ID addresses
+that same receipt digest. A repeated call ID with the same payload never
+executes again; a conflicting payload is rejected. To observe or retire the exact
+original attempt without a new title request, supply `chat_id`,
+`title_attempt_id` and `title_nonce` instead of `title` or `call_id`.
+Success requires the matching durable terminal owner receipt and actual
+identity- and title-verified readback; an echoed title is not success.
+A pending response preserves the original token and is not cancellation.
+Both call-ID recovery and exact-token observation promote the same pending
+transport receipt to the validated terminal result and fsync it before
+return. Competing observers cannot overwrite a different terminal result
+or resurrect an expired identity; owner history eviction does not turn a
+locally committed terminal result back into pending. Token-only recovery
+requires the exact retained local receipt, nonce, destination and endpoint
+fingerprint; it is not a generic Provider operation lookup.
+
+## 4. Transport Deduplication & Outage Isolation
 
 - `chatgpt_send(action="send")` inspects existing `call_id` receipts first (so
   replays and `chatgpt_call_id_payload_conflict` work even while
@@ -61,12 +106,20 @@ authenticated `/control/*` plane of
 - Guaranteed pre-dispatch rejections (`HTTP 400/401/403`, `login_required`,
   `generation_already_active`, `completion_client_unavailable`,
   `host_profile_busy`, `host_rootfs_not_found`, and pre-connect transport
-  errors) release the freshly claimed `started` receipt (with parent `fsync`)
-  and return `executed: false` so the caller can safely retry with the same
-  `call_id` after recovery.
+  errors that did not admit a durable lane) release the freshly claimed
+  `started` receipt (with parent `fsync`) and return `executed: false`.
+  A positive `native_pre_dispatch_durable` rejection instead closes the
+  exact admitted lane. Commit the terminal no-effect receipt, return
+  `executed: false, retry_requires_new_call_id: true`, and never dispatch
+  the same lane again. After loss of a reply, an exact-lane observation may
+  recover that historical rejection; a newly authorized attempt needs a
+  new call ID. Absence is not proof of rejection.
 - If the local HTTP connection drops or times out mid-send after dispatch,
   `@TermuxChatGPT` leaves the `started` receipt unsettled and returns
   `state: "delivery_unknown"` — never silently resending a potentially accepted
   ChatGPT turn.
-- Settled receipts are pruned automatically beyond `512` entries while
-  preserving unsettled (`started`) receipts.
+- Current transport compacts older settled receipts beyond 512 entries
+  to expired identities, preserving both unsettled (`started`) receipts
+  and pending exact title transport tokens. Expiry never authorizes a
+  replay; use the original owner receipt for reconciliation. The [common transport contract](BRIDGE.md#2-common-mcp-policy-across-all-3-connectors)
+  and the actual owner receipt govern safe reconciliation.
