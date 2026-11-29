@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 import hashlib
+import fcntl
+import json
 import io
 import os
 from pathlib import Path
 import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import tarfile
 import tempfile
 import unittest
@@ -16,6 +21,8 @@ from scripts.runit_service import (
     main as cli_main,
     preprocess_cli_argv,
     proc_child_exes,
+    atomic_symlink,
+    PROVIDER_ACTIVATION_PROTOCOL,
 )
 
 
@@ -68,7 +75,7 @@ class RunitSupervisionTests(unittest.TestCase):
         self._sign_test_generation(gdir, b)
         return b
 
-    def _sign_test_generation(self, gdir: Path, binary: Path, *, direct=False):
+    def _sign_test_generation(self, gdir: Path, binary: Path, *, direct=False, sequence=13, commit="a" * 40):
         signed = gdir / "signed"
         signed.mkdir(exist_ok=True)
         public = signed / "release-public-key.pem"
@@ -97,8 +104,8 @@ class RunitSupervisionTests(unittest.TestCase):
             sums.write_text(
                 "# format=codex-release-sums-v1\n"
                 f"# component={binary.name}\n"
-                "# sequence=13\n"
-                f"# commit={'a' * 40}\n"
+                f"# sequence={sequence}\n"
+                f"# commit={commit}\n"
                 + archive_entry
             )
         self._sign_manifest(sums)
@@ -252,16 +259,33 @@ class RunitSupervisionTests(unittest.TestCase):
                 for version in ("0.1.0-aaaaaaaa", "0.1.0-bbbbbbbb"):
                     binary = sup.generation_binary(version)
                     binary.parent.mkdir(parents=True)
-                    binary.write_bytes(version.encode())
+                    if component == "providers/chatgpt":
+                        # The Provider now requires its actual state
+                        # compatibility command even before dormant selection.
+                        data = {"activation_fence_version": 2, "writer_schema": 4,
+                                "disk_schema": 0, "state_identity": "a" * 64,
+                                "state_digest": None, "native_pending": 0,
+                                "bind": "127.0.0.1:4319"}
+                        binary.write_text(f"#!{sys.executable}\nimport sys\n"
+                                          f"assert sys.argv[1:] == ['activation-check']\n"
+                                          f"print({json.dumps(json.dumps(data))})\n# {version}\n")
+                    else:
+                        binary.write_bytes(version.encode())
                     binary.chmod(0o755)
                     self._sign_test_generation(binary.parent, binary)
                     self.assertTrue(sup.activate(version)["selected_generation"]["valid"])
-                self.assertTrue(sup.rollback()["selected_generation"]["valid"])
-                self.assertEqual(sup.selected_generation()["version"], "0.1.0-aaaaaaaa")
-                self.assertEqual(sup.selected_generation()["previous_version"], "0.1.0-bbbbbbbb")
+                if component == "providers/chatgpt":
+                    self.assertEqual(sup.selected_generation()["version"], "0.1.0-aaaaaaaa")
+                    self.assertIsNone(sup.selected_generation()["previous_version"])
+                    with self.assertRaisesRegex(SupervisionError, "no previous generation"):
+                        sup.rollback()
+                else:
+                    self.assertTrue(sup.rollback()["selected_generation"]["valid"])
+                    self.assertEqual(sup.selected_generation()["version"], "0.1.0-aaaaaaaa")
+                    self.assertEqual(sup.selected_generation()["previous_version"], "0.1.0-bbbbbbbb")
                 if wrapped:
                     self.assertTrue(sup.selected_runner_generation()["valid"])
-                enrollment = sup.enroll(exec_args=["run"])
+                enrollment = sup.enroll(exec_args=["serve" if component == "providers/chatgpt" else "run"])
                 self.assertTrue(enrollment["enrolled"])
                 expected = sup.runner_current_link / "tunnel-client" if wrapped else sup.current_link / name
                 self.assertEqual(enrollment["stable_bin"], str(expected))
@@ -478,6 +502,340 @@ class RunitSupervisionTests(unittest.TestCase):
             unknown = sup.activate("v0.0.21", busy_check_cmd=["missing-busy-check"])
         self.assertEqual(unknown["activation_state"], "pending_activation")
         self.assertEqual(sup._read_link_version(sup.current_link), "v0.0.20")
+
+    def _provider_rollback_fixture(self, *, fresh=False):
+        sup = ServiceSupervisor(
+            component="providers/chatgpt", binary_name="chatgpt-provider",
+            service_name="chatgpt-provider", home=self.home, prefix=self.prefix,
+            sv_bin=str(self.sv_bin), proc_reader=self._proc_reader,
+        )
+        state = self.root / "disposable-response-state.json"
+        if not fresh:
+            state.write_text('{"schema_version":3,"entries":[]}')
+        identity = hashlib.sha256(str(state).encode()).hexdigest()
+        fixture = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path != "/healthz":
+                    self.send_error(404)
+                    return
+                exe = fixture.root / "running-exe"
+                if not exe.exists():
+                    self.send_error(503)
+                    return
+                version = Path(exe.read_text()).parent.name
+                data = {"ok": True, "service": "chatgpt-provider"}
+                if version not in ("legacy-v3", "older-v3"):
+                    with (sup.comp_root / ".activation.lock").open("rb") as lock:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                            fenced = False
+                        except BlockingIOError:
+                            fenced = True
+                    marker = json.loads(sup.active_marker_path.read_text()) if sup.active_marker_path.exists() else {}
+                    rollback = sup._read_link_version(sup.previous_link)
+                    committed = (marker.get("phase") == "committed"
+                                 and marker.get("component_version") == version
+                                 and marker.get("component_sha256") == hashlib.sha256(Path(exe.read_text()).read_bytes()).hexdigest()
+                                 and marker.get("state_identity") == identity
+                                 and marker.get("writer_schema") == 4
+                                 and marker.get("rollback_version") == rollback
+                                 and marker.get("rollback_sha256") == (
+                                     hashlib.sha256(sup.generation_binary(rollback).read_bytes()).hexdigest() if rollback else None)
+                                 and marker.get("activation_fence_version") == 2)
+                    data.update(activation_fence_version=2, state_identity=identity,
+                                activation_supervised=True, activation_fenced=fenced,
+                                activation_committed=committed,
+                                activation_idle=not state.exists() or not json.loads(state.read_text()).get("native_admissions"))
+                body = json.dumps(data).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        bind = f"127.0.0.1:{server.server_port}"
+        args = ["--state", str(self.root / "configured state"), "--bind", bind]
+        for version in ("legacy-v3", "older-v3", "candidate-v4", "compatible-v4"):
+            binary = sup.generation_binary(version)
+            binary.parent.mkdir(parents=True)
+            if version in ("legacy-v3", "older-v3"):
+                binary.write_text(f"#!{sys.executable}\nimport sys\n"
+                                  "print(\"chatgpt-provider: unknown subcommand 'activation-check'\", file=sys.stderr)\n"
+                                  "sys.exit(2)\n")
+            else:
+                # An executable signed fixture exercises the actual supervisor
+                # subprocess, exact run arguments, and compatibility receipt.
+                binary.write_text(f"#!{sys.executable}\nimport sys,json,hashlib\nfrom pathlib import Path\n"
+                    f"assert sys.argv[1:] == {['activation-check', *args]!r}\n"
+                    f"p=Path({str(state)!r});raw=p.read_bytes() if p.exists() else None\n"
+                    "data=json.loads(raw) if raw is not None else {'schema_version':0}\nassert data['schema_version'] in (0,3,4)\n"
+                    f"print(json.dumps(dict(activation_fence_version=2,writer_schema=4,disk_schema=data['schema_version'],"
+                    f"state_identity={identity!r},state_digest=hashlib.sha256(raw).hexdigest() if raw is not None else None,"
+                    f"native_pending=len(data.get('native_admissions',[])),bind={bind!r})))\n# {version}\n")
+            binary.chmod(0o755)
+            sequence = {"older-v3":10, "legacy-v3":11, "compatible-v4":12, "candidate-v4":13}[version]
+            self._sign_test_generation(binary.parent, binary, sequence=sequence, commit=f"{sequence:040x}")
+        # Represent the exact already-installed legacy generation, rather
+        # than asking the new supervisor to pretend the v3 image has a probe.
+        if fresh:
+            sup.current_link.symlink_to("generations/candidate-v4")
+            sup.enroll(exec_args=["serve", *args])
+        else:
+            sup.current_link.symlink_to("generations/legacy-v3")
+            sup.previous_link.symlink_to("generations/older-v3")
+            # Actual old-generation enrollment fixture, not a new enrollment.
+            sup._enroll(exec_args=["serve", *args])
+            (self.root / "running-exe").write_text(str(sup.generation_binary("legacy-v3")))
+        (self.root / "pid-seq").write_text("2000")
+        self.sv_bin.write_text(f"#!{sys.executable}\n"
+            "import sys,os,json\nfrom pathlib import Path\n"
+            f"root=Path({str(self.root)!r})\n"
+            f"current=Path({str(sup.current_link / sup.binary_name)!r})\n"
+            f"state=Path({str(state)!r})\n"
+            "with (root/'sv.log').open('a') as f: f.write(sys.argv[1]+'\\n')\n"
+            "if sys.argv[1]=='down': (root/'running-exe').unlink(missing_ok=True)\n"
+            "if sys.argv[1]=='start':\n"
+            "    image=current.resolve()\n"
+            "    with (root/'started-images').open('a') as f: f.write(image.parent.name+'\\n')\n"
+            "    (root/'running-exe').write_text(str(image))\n"
+            "    p=root/'pid-seq';p.write_text(str(int(p.read_text())+1))\n"
+            "    if (root/'fault-state').exists() and image.parent.name=='candidate-v4':\n"
+            "        state.write_text(json.dumps(dict(schema_version=4,entries=[],native_admissions=[dict(lane_id='original-fixture')])))\n")
+        self.sv_bin.chmod(0o755)
+        readiness = [sys.executable, "-c",
+            f"from pathlib import Path; import sys; r=Path({str(self.root)!r}); "
+            "sys.exit(int((r/'fail-readiness').exists() and 'candidate-v4' in (r/'running-exe').read_text()))"]
+        return sup, state, readiness
+
+    def _pair_activate(self, sup, readiness, **kwargs):
+        return sup.activate("candidate-v4", busy_check_cmd=["true"], readiness_cmd=readiness,
+                            allow_provider_state_upgrade=True,
+                            provider_rollback_generation="compatible-v4", **kwargs)
+
+    def test_provider_legacy_upgrade_requires_authority_and_failed_start_preserves_exact_state(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        before = state.read_bytes()
+        for kwargs in ({}, {"allow_provider_state_upgrade": True},
+                       {"provider_rollback_generation": "compatible-v4"}):
+            with self.assertRaisesRegex(SupervisionError, "explicit authorization"):
+                sup.activate("candidate-v4", busy_check_cmd=["true"], readiness_cmd=readiness, **kwargs)
+        with self.assertRaisesRegex(SupervisionError, "distinct verified image"):
+            sup.activate("candidate-v4", busy_check_cmd=["true"], readiness_cmd=readiness,
+                         allow_provider_state_upgrade=True, provider_rollback_generation="candidate-v4")
+        with self.assertRaisesRegex(SupervisionError, "admit the compatible Provider rollback release before"):
+            sup.activate("compatible-v4", busy_check_cmd=["true"], readiness_cmd=readiness,
+                         allow_provider_state_upgrade=True, provider_rollback_generation="candidate-v4")
+        sums = sup.generation_dir("compatible-v4") / "signed/SHA256SUMS"
+        original_sums = sums.read_text()
+        try:
+            sums.write_text(original_sums.replace(f"# commit={12:040x}", f"# commit={13:040x}"))
+            self._sign_manifest(sums)
+            with self.assertRaisesRegex(SupervisionError, "distinct verified signed release"):
+                self._pair_activate(sup, readiness)
+        finally:
+            sums.write_text(original_sums)
+            self._sign_manifest(sums)
+        rejected = sup.activate("candidate-v4", busy_check_cmd=["false"], readiness_cmd=readiness,
+                                allow_provider_state_upgrade=True, provider_rollback_generation="compatible-v4")
+        self.assertEqual(rejected["activation_state"], "pending_activation")
+        self.assertFalse(self.sv_log.exists())
+        self.assertEqual(sup.current_link.readlink(), Path("generations/legacy-v3"))
+        self.assertEqual(sup.previous_link.readlink(), Path("generations/older-v3"))
+        (self.root / "fail-readiness").touch()
+        with self.assertRaisesRegex(SupervisionError, "rolled back"):
+            self._pair_activate(sup, readiness, restart_timeout=0.8)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(sup.current_link.readlink(), Path("generations/legacy-v3"))
+        self.assertEqual(sup.previous_link.readlink(), Path("generations/older-v3"))
+        self.assertEqual((self.root / "started-images").read_text().splitlines(),
+                         ["compatible-v4", "candidate-v4", "legacy-v3"])
+        self.assertFalse(sup.active_marker_path.exists())
+        self.assertEqual(sup.status(readiness_cmd=readiness)["activation_state"], "active")
+
+    def test_provider_changed_state_blocks_automatic_incompatible_rollback(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        (self.root / "fault-state").touch()
+        (self.root / "fail-readiness").touch()
+        with self.assertRaisesRegex(SupervisionError, "recovery incomplete: Provider state changed"):
+            self._pair_activate(sup, readiness, restart_timeout=0.8)
+        self.assertEqual(sup.current_link.readlink(), Path("generations/candidate-v4"))
+        self.assertEqual(sup.previous_link.readlink(), Path("generations/compatible-v4"))
+        self.assertEqual(json.loads(state.read_text())["native_admissions"], [{"lane_id":"original-fixture"}])
+        self.assertFalse((self.root / "running-exe").exists())
+        pending = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual((pending["phase"], pending["stage"]), ("pending", "restoring"))
+        self.assertEqual(sup.status()["provider_transition"]["activation_id"], pending["activation_id"])
+        before = state.read_bytes()
+        with self.assertRaisesRegex(SupervisionError, "resume the exact pending"):
+            sup.rollback()
+        with self.assertRaisesRegex(SupervisionError, "Provider state changed"):
+            self._pair_activate(sup, readiness)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(sup.current_link.readlink(), Path("generations/candidate-v4"))
+        self.assertEqual((self.root / "started-images").read_text().splitlines(),
+                         ["compatible-v4", "candidate-v4"])
+
+    def test_provider_committed_and_compatible_rollback_preserves_pending_admission_fences(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        before = state.read_bytes()
+        result = self._pair_activate(sup, readiness)
+        self.assertEqual(result["activation_state"], "active")
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual((self.root / "started-images").read_text().splitlines(),
+                         ["compatible-v4", "candidate-v4"])
+        marker = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(marker["phase"], "committed")
+        self.assertEqual(marker["component_version"], "candidate-v4")
+        self.assertEqual(marker["rollback_version"], "compatible-v4")
+        self.assertEqual(marker["component_sequence"], 13)
+        self.assertEqual(marker["rollback_sequence"], 12)
+        self.assertNotEqual(marker["component_commit"], marker["rollback_commit"])
+        self.assertEqual(marker["writer_schema"], 4)
+        self.assertEqual(marker["activation_fence_version"], PROVIDER_ACTIVATION_PROTOCOL)
+        state.write_text(json.dumps(dict(schema_version=4,entries=[],native_admissions=[dict(lane_id="original-fixture")])))
+        before = state.read_bytes()
+        log = self.sv_log.read_bytes()
+        self.assertEqual(sup.rollback(busy_check_cmd=["true"], readiness_cmd=readiness)["activation_state"], "pending_activation")
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        self.assertEqual(state.read_bytes(), before)
+        # Only positive disposition of the original admission could clear
+        # the real fence. This is a disposable synthetic state fixture.
+        state.write_text('{"schema_version":4,"entries":[],"native_admissions":[]}')
+        before = state.read_bytes()
+        self.assertEqual(sup.rollback(busy_check_cmd=["true"], readiness_cmd=readiness)["activation_state"], "active")
+        self.assertEqual(sup.current_link.readlink(), Path("generations/compatible-v4"))
+        self.assertEqual(sup.rollback(busy_check_cmd=["true"], readiness_cmd=readiness)["activation_state"], "active")
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(sup.current_link.readlink(), Path("generations/candidate-v4"))
+        self.assertEqual(sup.previous_link.readlink(), Path("generations/compatible-v4"))
+        self.assertTrue(sup.generation_binary("legacy-v3").is_file())
+
+    def test_provider_interrupted_link_pair_resumes_original_transaction(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        before = state.read_bytes()
+        original_select = sup._select
+        class PowerLoss(BaseException):
+            pass
+
+        def interrupted_select(current, previous):
+            if current == "candidate-v4":
+                # Crash between the two actual pointer replacements.
+                atomic_symlink(sup.previous_link, f"generations/{previous}")
+                raise PowerLoss()
+            return original_select(current, previous)
+
+        with mock.patch.object(sup, "_select", side_effect=interrupted_select):
+            with self.assertRaises(PowerLoss):
+                self._pair_activate(sup, readiness)
+        pending = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual((pending["phase"], pending["stage"]), ("pending", "rollback_verified"))
+        self.assertEqual(sup.current_link.readlink(), Path("generations/compatible-v4"))
+        self.assertEqual(sup.previous_link.readlink(), Path("generations/compatible-v4"))
+        self.assertFalse((self.root / "running-exe").exists())
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(sup.status()["activation_state"], "pending_activation")
+        with self.assertRaisesRegex(SupervisionError, "resume the exact pending"):
+            sup.rollback()
+        with self.assertRaisesRegex(SupervisionError, "resume the exact pending"):
+            sup.activate("candidate-v4", busy_check_cmd=["true"], readiness_cmd=readiness)
+        self.assertEqual(self._pair_activate(sup, readiness)["activation_state"], "active")
+        committed = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(committed["activation_id"], pending["activation_id"])
+        self.assertEqual(committed["phase"], "committed")
+        self.assertEqual((self.root / "started-images").read_text().splitlines(),
+                         ["compatible-v4", "candidate-v4"])
+        self.assertEqual(state.read_bytes(), before)
+
+    def test_provider_interrupted_commit_resumes_without_duplicate_restart(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        before = state.read_bytes()
+        original_write = sup._provider_write_marker
+        class PowerLoss(BaseException):
+            pass
+
+        def interrupted_write(marker):
+            if marker is not None and marker["phase"] == "committed":
+                raise PowerLoss()
+            original_write(marker)
+
+        with mock.patch.object(sup, "_provider_write_marker", side_effect=interrupted_write):
+            with self.assertRaises(PowerLoss):
+                self._pair_activate(sup, readiness)
+        pending = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(pending["stage"], "rollback_verified")
+        log = self.sv_log.read_bytes()
+        self.assertEqual(sup.status()["activation_state"], "pending_activation")
+        self.assertEqual(self._pair_activate(sup, readiness)["activation_state"], "active")
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        self.assertEqual(state.read_bytes(), before)
+        committed = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(committed["activation_id"], pending["activation_id"])
+        self.assertEqual(committed["rollback_version"], "compatible-v4")
+
+    def test_provider_postcommit_error_does_not_restore_precommit_owner(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        before = state.read_bytes()
+        original_write = sup._provider_write_marker
+
+        def interrupted_fsync(marker):
+            original_write(marker)
+            if marker is not None and marker["phase"] == "committed":
+                raise OSError("injected error after commit publication")
+
+        with mock.patch.object(sup, "_provider_write_marker", side_effect=interrupted_fsync):
+            with self.assertRaisesRegex(SupervisionError, "pair committed; postcommit"):
+                self._pair_activate(sup, readiness)
+        committed = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(committed["phase"], "committed")
+        self.assertEqual(sup.current_link.readlink(), Path("generations/candidate-v4"))
+        self.assertEqual(sup.previous_link.readlink(), Path("generations/compatible-v4"))
+        self.assertEqual(state.read_bytes(), before)
+        log = self.sv_log.read_bytes()
+        self.assertEqual(self._pair_activate(sup, readiness)["activation_state"], "active")
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        self.assertEqual(json.loads(sup.active_marker_path.read_text()), committed)
+
+    def test_provider_initial_enrollment_and_stopped_selection_require_explicit_start(self):
+        sup, state, readiness = self._provider_rollback_fixture(fresh=True)
+        self.assertTrue((sup.service_dir / "down").is_file())
+        self.assertEqual(sup.status()["activation_state"], "stopped")
+        self.assertEqual(sup.activate("candidate-v4")["activation_state"], "stopped")
+        self.assertFalse(self.sv_log.exists())
+        self.assertEqual(sup.activate("candidate-v4", readiness_cmd=readiness,
+                                      start_provider=True)["activation_state"], "active")
+        self.assertFalse((sup.service_dir / "down").exists())
+        self.assertFalse(state.exists())
+        committed = json.loads(sup.active_marker_path.read_text())
+        self.assertIsNone(committed["rollback_version"])
+        with sup._activation_lock():
+            sup._stop_service(timeout=2)
+        (sup.service_dir / "down").write_text("user stop policy")
+        state.write_text('{"schema_version":4,"entries":[],"native_admissions":[{"lane_id":"retained"}]}')
+        before = state.read_bytes()
+        log = self.sv_log.read_bytes()
+        self.assertEqual(sup.activate("compatible-v4")["activation_state"], "pending_activation")
+        self.assertEqual(sup.current_link.readlink(), Path("generations/candidate-v4"))
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        # Restarting the same committed image must not lose an unresolved
+        # admission. Replacing it is blocked until the actual owner settles.
+        self.assertEqual(sup.activate("candidate-v4", readiness_cmd=readiness,
+                                      start_provider=True)["activation_state"], "active")
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(json.loads(sup.active_marker_path.read_text()), committed)
+        self.assertEqual((sup.service_dir / "down").read_text(), "user stop policy")
+        self.assertEqual(sup.activate("compatible-v4", busy_check_cmd=["true"],
+                                      readiness_cmd=readiness)["activation_state"], "pending_activation")
+        self.assertEqual(state.read_bytes(), before)
 
     def test_failed_readiness_automatically_rolls_back_and_preserves_prior_previous(self):
         self._install_gen("v0.0.19", b"bin-19")
@@ -811,6 +1169,22 @@ class RunitSupervisionTests(unittest.TestCase):
         }
         fail_service = {"name": None}
         events: list[tuple] = []
+        state_root = self.home / ".local/state/codex/orchestration"
+        state_root.mkdir(parents=True, mode=0o700)
+        schema = state_root / "fixture-schema"
+        schema.write_text("v1")
+        reader_checks = []
+        incompatible = {"reader": None}
+        health_root = self.home / ".local/state/codex/services/termux-orch-relay"
+        health_root.mkdir(parents=True)
+        (health_root / "health.url").write_text("http://127.0.0.1:43210")
+        health_body = {"service": "termux-orch-relay", "state_root": str(state_root)}
+        def fake_health(*args, **kwargs):
+            self.assertEqual(args[:2], ("127.0.0.1", 43210))
+            connection = mock.Mock()
+            connection.getresponse.return_value.status = 200
+            connection.getresponse.return_value.read.return_value = json.dumps(health_body).encode()
+            return connection
 
         sv_orch = self.prefix / "bin/sv-orch"
         sv_orch.write_text("#!/bin/sh\nexit 0\n")
@@ -832,6 +1206,14 @@ class RunitSupervisionTests(unittest.TestCase):
         real_run = sp.run
 
         def fake_run(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and len(cmd) == 2 and cmd[1] == "status" and cmd[0] in {
+                    str(o1), str(o2), str(o3)}:
+                self.assertEqual(kwargs["env"]["ORCH_STATE_DIR"], str(state_root))
+                reader_checks.append((cmd[0], schema.read_text()))
+                if cmd[0] == incompatible["reader"] and schema.read_text() != "v1":
+                    return sp.CompletedProcess(cmd, 1, "", "unsupported Work schema")
+                return sp.CompletedProcess(cmd, 0, json.dumps({
+                    "state_root": str(state_root), "total_works": 1, "active_works": 1}), "")
             if isinstance(cmd, list) and len(cmd) >= 3 and cmd[0] == str(sv_orch):
                 act = cmd[1]
                 svc_name = Path(cmd[2]).name
@@ -841,6 +1223,12 @@ class RunitSupervisionTests(unittest.TestCase):
                     live[svc_name]["state"] = "stopped"
                     live[svc_name]["pid"] = None
                 elif not (fail_service["name"] == svc_name and cur_target == str(o3)):
+                    if svc_name == "termux-orch-relay":
+                        if cur_target == str(o3):
+                            schema.write_text("round-v1")
+                        new_health = health_root / "health.next"
+                        new_health.write_text("http://127.0.0.1:43210")
+                        new_health.replace(health_root / "health.url")
                     live[svc_name]["state"] = "running"
                     live[svc_name]["pid"] = (live[svc_name]["pid"] or 7000) + 10
                     live[svc_name]["ticks"] += 100
@@ -872,12 +1260,19 @@ class RunitSupervisionTests(unittest.TestCase):
             sv_bin=str(sv_orch),
             proc_reader=reader,
         )
-        orch_sup.activate("0.1.0")
+        with mock.patch("scripts.runit_service.subprocess.run", side_effect=fake_run):
+            orch_sup.activate("0.1.0")
         orch_sup.enroll(exec_args=["mcp"])
         relay_sup.enroll(exec_args=["relay"])
         self.assertEqual(orch_sup.status()["activation_state"], "active")
 
-        with mock.patch("scripts.runit_service.subprocess.run", side_effect=fake_run):
+        with (mock.patch("scripts.runit_service.subprocess.run", side_effect=fake_run),
+              mock.patch("scripts.runit_service.http.client.HTTPConnection", side_effect=fake_health)):
+            health_body["state_root"] = str(state_root / "wrong")
+            with self.assertRaisesRegex(SupervisionError, "state root mismatch"):
+                orch_sup.activate("0.1.0-new", busy_check_cmd=["true"], restart_timeout=1.0)
+            self.assertEqual(events, [])
+            health_body["state_root"] = str(state_root)
             st_ok = orch_sup.activate("0.1.0-new", busy_check_cmd=["true"], restart_timeout=1.0)
             self.assertEqual(st_ok["activation_state"], "active")
             self.assertEqual(st_ok["running_generation"]["version"], "0.1.0-new")
@@ -907,6 +1302,28 @@ class RunitSupervisionTests(unittest.TestCase):
             self.assertEqual(live["termux-orch-tunnel"]["child_exes"], [str(o2)])
             self.assertEqual(live["termux-orch-relay"]["exe"], str(o2))
             self.assertEqual(o3.exists(), True)
+            # A prior reader may work before a candidate writes its new
+            # schema and fail only after partial startup. It must never be
+            # selected or started merely because its old /readyz says ready.
+            schema.write_text("v1")
+            incompatible["reader"] = str(o2)
+            events.clear()
+            reader_checks.clear()
+            with self.assertRaisesRegex(SupervisionError, "recovery incomplete.*compatibility"):
+                orch_sup.activate("0.1.0-bad", busy_check_cmd=["true"], restart_timeout=0.4)
+            self.assertEqual(schema.read_text(), "round-v1")
+            self.assertIn((str(o2), "v1"), reader_checks)
+            self.assertIn((str(o2), "round-v1"), reader_checks)
+            self.assertEqual(os.readlink(orch_sup.current_link), "generations/0.1.0-bad")
+            self.assertEqual(live["termux-orch-tunnel"]["state"], "stopped")
+            self.assertEqual(live["termux-orch-relay"]["state"], "stopped")
+            self.assertFalse(any(act == "start" and ver == "generations/0.1.0-new"
+                                 for _, act, ver in events))
+            events.clear()
+            with self.assertRaisesRegex(SupervisionError, "compatibility"):
+                orch_sup.rollback(busy_check_cmd=["true"], restart_timeout=0.4)
+            self.assertEqual(events, [])
+            self.assertEqual(os.readlink(orch_sup.current_link), "generations/0.1.0-bad")
 
 
 if __name__ == "__main__":

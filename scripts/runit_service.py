@@ -33,17 +33,22 @@ from contextlib import contextmanager, suppress
 import fcntl
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
+import uuid
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 VER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+PROVIDER_ACTIVATION_PROTOCOL = 2
+PROVIDER_INITIAL_DOWN = "provider-initial-enrollment-v2\n"
 
 # Match install.sh component_specs: installation directories are not release tags.
 RELEASE_COMPONENTS = {
@@ -67,6 +72,9 @@ KNOWN_CLI_FLAGS = frozenset(
         "--prefix",
         "--readiness-cmd",
         "--busy-check-cmd",
+        "--allow-provider-state-upgrade",
+        "--provider-rollback-generation",
+        "--start-provider",
         "--timeout",
         "--arg",
         "--env",
@@ -398,6 +406,7 @@ class ServiceSupervisor:
             "version": version, "previous_version": previous,
             "binary_path": str(bin_path) if bin_path is not None else None,
             "binary_sha256": None, "valid": False,
+            "release_sequence": None, "release_commit": None,
         }
         release_component = RELEASE_COMPONENTS.get(component, binary_name)
         if (bin_path is None or binary_name != release_component or generations_dir.is_symlink()
@@ -458,6 +467,8 @@ class ServiceSupervisor:
                         int(headers[2].removeprefix("# sequence=")) > 2147483647 or
                         not re.fullmatch(r"# commit=[0-9a-f]{40}", headers[3])):
                     raise ValueError("invalid release manifest headers")
+                info["release_sequence"] = int(headers[2].removeprefix("# sequence="))
+                info["release_commit"] = headers[3].removeprefix("# commit=")
             if expected is None:
                 archive = f"{release_component}-aarch64-linux-android.tar.gz"
                 archive_digest = release_checksums.get(archive)
@@ -671,7 +682,29 @@ class ServiceSupervisor:
             activation_state = "pending_activation"
         else:
             activation_state = "active"
+        if activation_state == "active" and self.component == "providers/chatgpt":
+            try:
+                probe = self._provider_probe(selected)
+                if probe is not None and self._provider_health(probe).get("activation_committed") is not True:
+                    activation_state = "pending_activation"
+                    readiness_error = "Provider activation receipt uncommitted"
+            except SupervisionError as err:
+                activation_state = "error"
+                readiness_error = str(err)
+                readiness_ok = False
 
+        provider_transition = None
+        if self.component == "providers/chatgpt":
+            try:
+                marker = self._provider_read_marker()
+                if marker and marker.get("phase") == "pending":
+                    provider_transition = {key: marker.get(key) for key in (
+                        "activation_id", "phase", "stage", "target", "rollback")}
+                    activation_state = "pending_activation"
+            except (SupervisionError, OSError) as err:
+                activation_state = "error"
+                readiness_error = str(err)
+                readiness_ok = False
         out = {
             "component": self.component,
             "service": self.service_name,
@@ -688,6 +721,8 @@ class ServiceSupervisor:
             },
             "activation_state": activation_state,
         }
+        if provider_transition is not None:
+            out["provider_transition"] = provider_transition
         if self.has_runner:
             out["runner_component"] = self.runner_component
             out["selected_runner_generation"] = runner_selected
@@ -705,6 +740,23 @@ class ServiceSupervisor:
         return out
 
     def enroll(self, *, exec_args: list[str], extra_env: dict[str, str] | None = None) -> dict:
+        if self.component == "providers/chatgpt":
+            with self._activation_lock():
+                if self.has_runner or self.companion_services or self.service_name != "chatgpt-provider":
+                    raise SupervisionError("Provider requires its single canonical service owner")
+                if not exec_args or exec_args[0] != "serve":
+                    raise SupervisionError("Provider enrollment requires its serve command")
+                if self.is_enrolled():
+                    raise SupervisionError("Provider already enrolled; preserve its existing serve configuration")
+                env = dict(extra_env or {})
+                for key, value in (("HOME", str(self.home)), ("PREFIX", str(self.prefix))):
+                    if key in env and env[key] != value:
+                        raise SupervisionError("Provider enrollment identity mismatch")
+                    env[key] = value
+                return self._enroll(exec_args=exec_args, extra_env=env, initially_down=True)
+        return self._enroll(exec_args=exec_args, extra_env=extra_env)
+
+    def _enroll(self, *, exec_args, extra_env=None, initially_down=False) -> dict:
         selected = self.selected_generation()
         if not selected["valid"]:
             raise SupervisionError(
@@ -723,13 +775,25 @@ class ServiceSupervisor:
             stable_bin = self.current_link / self.binary_name
 
         ensure_private_dir(self.service_dir)
+        if initially_down:
+            down = self.service_dir / "down"
+            if down.exists() or down.is_symlink():
+                if not (regular_file(down) and down.stat().st_size == len(PROVIDER_INITIAL_DOWN)
+                        and down.read_text() == PROVIDER_INITIAL_DOWN):
+                    raise SupervisionError("existing Provider down marker requires explicit reconciliation")
+            else:
+                atomic_write_private(down, PROVIDER_INITIAL_DOWN)
         log_dir = self.service_dir / "log"
         ensure_private_dir(log_dir)
         log_out = self.state_dir / "log"
         ensure_private_dir(log_out)
 
         env_lines = []
-        for k, v in sorted((extra_env or {}).items()):
+        effective_env = dict(extra_env or {})
+        if self.component == "mcp/termux-orch":
+            effective_env.setdefault("ORCH_STATE_DIR", str(
+                self.home / ".local/state/codex/orchestration"))
+        for k, v in sorted(effective_env.items()):
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
                 raise SupervisionError(f"invalid env key: {k!r}")
             env_lines.append(f"export {k}={shlex.quote(v)}")
@@ -747,6 +811,9 @@ class ServiceSupervisor:
         path = self.comp_root / ".activation.lock"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
+                raise SupervisionError("unsafe component activation lock")
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as err:
@@ -755,6 +822,574 @@ class ServiceSupervisor:
         finally:
             os.close(fd)
 
+    def _provider_probe(self, generation: dict) -> dict | None:
+        """Ask the verified image's own state decoder, never parse its ledger here."""
+        if not generation.get("valid"):
+            raise SupervisionError("Provider compatibility check requires a verified generation")
+        env = dict(os.environ, HOME=str(self.home), PREFIX=str(self.prefix))
+        args = []
+        cwd = self.home
+        if self.is_enrolled():
+            # Only the enrollment owner's generated run contract is admissible.
+            # Do not execute arbitrary run-script shell code to discover settings.
+            lines = (self.service_dir / "run").read_text().splitlines()
+            if lines[:3] != ["#!/bin/sh", "set -eu", "exec 2>&1"] or len(lines) < 4:
+                raise SupervisionError("cannot establish Provider serve configuration")
+            for line in lines[3:-1]:
+                parts = shlex.split(line)
+                if len(parts) != 2 or parts[0] != "export" or "=" not in parts[1]:
+                    raise SupervisionError("unsupported Provider run environment")
+                name, value = parts[1].split("=", 1)
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                    raise SupervisionError("invalid Provider run environment")
+                env[name] = value
+            command = shlex.split(lines[-1])
+            if command[:3] != ["exec", str(self.current_link / self.binary_name), "serve"]:
+                raise SupervisionError("cannot establish exact Provider serve command")
+            if env["HOME"] != str(self.home) or env["PREFIX"] != str(self.prefix):
+                raise SupervisionError("Provider run identity differs from supervisor")
+            args = command[3:]
+            cwd = self.service_dir
+        try:
+            result = subprocess.run([generation["binary_path"], "activation-check", *args],
+                                    env=env, cwd=cwd, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as err:
+            raise SupervisionError("Provider compatibility check unavailable") from err
+        if result.returncode == 2 and "unknown subcommand 'activation-check'" in result.stderr:
+            return None
+        if result.returncode != 0 or len(result.stdout) > 8192:
+            raise SupervisionError("Provider rejected current persistent state or compatibility check failed")
+        try:
+            data = json.loads(result.stdout)
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
+            if (data.get("activation_fence_version") != PROVIDER_ACTIVATION_PROTOCOL
+                    or type(data.get("writer_schema")) is not int or data["writer_schema"] < 1
+                    or type(data.get("disk_schema")) is not int or data["disk_schema"] < 0
+                    or type(data.get("native_pending")) is not int or data["native_pending"] < 0
+                    or not re.fullmatch(r"[0-9a-f]{64}", data.get("state_identity") or "")
+                    or (data["disk_schema"] == 0) != (data.get("state_digest") is None)
+                    or (data["disk_schema"] != 0
+                        and not re.fullmatch(r"[0-9a-f]{64}", data.get("state_digest") or ""))):
+                raise ValueError("invalid compatibility receipt")
+            host, port = data["bind"].rsplit(":", 1)
+            if not ipaddress.ip_address(host.strip("[]")).is_loopback or not 0 < int(port) <= 65535:
+                raise ValueError("invalid Provider bind")
+        except (KeyError, TypeError, AttributeError, ValueError) as err:
+            raise SupervisionError("invalid Provider compatibility receipt") from err
+        return data
+
+    @staticmethod
+    def _provider_same_state(before: dict, after: dict | None) -> bool:
+        return after is not None and all(before[key] == after[key] for key in (
+            "activation_fence_version", "writer_schema", "state_identity", "disk_schema",
+            "state_digest", "native_pending", "bind",
+        ))
+
+    def _provider_health(self, probe: dict) -> dict:
+        host, port = probe["bind"].rsplit(":", 1)
+        conn = http.client.HTTPConnection(host.strip("[]"), int(port), timeout=2)
+        try:
+            conn.request("GET", "/healthz")
+            response = conn.getresponse()
+            body = response.read(8193)
+            if response.status != 200 or len(body) > 8192:
+                raise SupervisionError("Provider activation health unavailable")
+            data = json.loads(body)
+            if (not isinstance(data, dict) or data.get("ok") is not True
+                    or data.get("service") != "chatgpt-provider"
+                    or data.get("activation_fence_version") != probe["activation_fence_version"]
+                    or data.get("activation_supervised") is not True
+                    or data.get("state_identity") != probe["state_identity"]):
+                raise SupervisionError("Provider activation health identity unconfirmed")
+            return data
+        except (OSError, ValueError, http.client.HTTPException) as err:
+            raise SupervisionError("Provider activation health unavailable") from err
+        finally:
+            conn.close()
+
+    def _provider_read_marker(self) -> dict | None:
+        try:
+            fd = os.open(self.active_marker_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as file:
+            meta = os.fstat(file.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
+                raise SupervisionError("unsafe Provider activation receipt")
+            raw = file.read(8193)
+        try:
+            value = json.loads(raw)
+        except (ValueError, UnicodeError) as err:
+            raise SupervisionError("invalid Provider activation receipt") from err
+        if len(raw) > 8192 or not isinstance(value, dict):
+            raise SupervisionError("invalid Provider activation receipt")
+        if value.get("activation_fence_version") == PROVIDER_ACTIVATION_PROTOCOL:
+            if (value.get("component") != self.component
+                    or value.get("phase") not in ("pending", "committed")
+                    or not isinstance(value.get("activation_id"), str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", value["activation_id"])):
+                raise SupervisionError("invalid Provider activation transaction identity")
+        return value
+
+    def _provider_write_marker(self, value: dict | None) -> None:
+        if self.active_marker_path.is_symlink():
+            raise SupervisionError("unsafe Provider activation receipt")
+        if value is None:
+            if self.active_marker_path.exists():
+                self.active_marker_path.unlink()
+                fsync_dir(self.state_dir)
+            return
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n"
+        if len(raw.encode()) > 8192:
+            raise SupervisionError("Provider activation receipt exceeds bound")
+        atomic_write_private(self.active_marker_path, raw)
+
+    @staticmethod
+    def _provider_ref(image: dict | None) -> dict | None:
+        if image is None:
+            return None
+        if not image.get("valid"):
+            raise SupervisionError("Provider generation is not verified")
+        return {"version": image["version"], "sha256": image["binary_sha256"],
+                "sequence": image["release_sequence"], "commit": image["release_commit"]}
+
+    def _provider_image(self, ref: dict | None) -> dict | None:
+        if ref is None:
+            return None
+        if not isinstance(ref, dict) or set(ref) != {"version", "sha256", "sequence", "commit"}:
+            raise SupervisionError("invalid Provider generation reference")
+        image = self._component_generation(ref["version"])
+        if self._provider_ref(image) != ref:
+            raise SupervisionError("Provider transaction generation identity changed")
+        return image
+
+    def _provider_probe_pair(self, candidate: dict, rollback: dict | None) -> dict:
+        if candidate["release_sequence"] is None or candidate["release_commit"] is None:
+            raise SupervisionError("Provider target requires signed release provenance")
+        if rollback is not None:
+            if (rollback["release_sequence"] is None or rollback["release_commit"] is None
+                    or rollback["release_sequence"] == candidate["release_sequence"]
+                    or rollback["release_commit"] == candidate["release_commit"]
+                    or rollback["binary_sha256"] == candidate["binary_sha256"]):
+                raise SupervisionError("Provider rollback requires a distinct verified signed release")
+        probe = self._provider_probe(candidate)
+        if probe is None:
+            raise SupervisionError("Provider target lacks a compatible state/admission owner")
+        if rollback is not None and not self._provider_same_state(probe, self._provider_probe(rollback)):
+            raise SupervisionError("Provider rollback owner is not state-compatible")
+        return probe
+
+    def _provider_links(self) -> tuple[str | None, str | None]:
+        def selected(link):
+            version = self._read_link_version(link)
+            if version is None and (link.exists() or link.is_symlink()):
+                raise SupervisionError("invalid Provider selection link")
+            if version is not None and link.readlink() != Path("generations") / version:
+                raise SupervisionError("invalid Provider selection link")
+            return version
+        return selected(self.current_link), selected(self.previous_link)
+
+    def _provider_committed_matches(self, marker, image, rollback, probe) -> bool:
+        return (marker is not None and marker.get("phase") == "committed"
+                and marker.get("activation_fence_version") == PROVIDER_ACTIVATION_PROTOCOL
+                and marker.get("component_version") == image["version"]
+                and marker.get("component_sha256") == image["binary_sha256"]
+                and marker.get("component_sequence") == image["release_sequence"]
+                and marker.get("component_commit") == image["release_commit"]
+                and marker.get("rollback_sequence") == (rollback["release_sequence"] if rollback else None)
+                and marker.get("rollback_commit") == (rollback["release_commit"] if rollback else None)
+                and marker.get("rollback_version") == (rollback["version"] if rollback else None)
+                and marker.get("rollback_sha256") == (rollback["binary_sha256"] if rollback else None)
+                and marker.get("state_identity") == probe["state_identity"]
+                and marker.get("writer_schema") == probe["writer_schema"]
+                and self._provider_links() == (image["version"], rollback["version"] if rollback else None))
+
+    def _provider_running(self, images, timeout):
+        info = self._wait_past_finish(timeout)
+        if info["state"] == "stopped":
+            return info, None
+        if info["state"] != "running" or not info.get("start_ticks"):
+            raise SupervisionError("Provider process identity unconfirmed")
+        for image in images:
+            if image is not None and info["exe"] == image["binary_path"]:
+                return info, image
+        raise SupervisionError("Provider running an image outside this activation transaction")
+
+    def _provider_ready(self, image, probe, readiness, timeout, *, committed=False):
+        deadline = time.monotonic() + timeout
+        last = "Provider activation health unavailable"
+        while time.monotonic() < deadline:
+            info, running = self._provider_running([image], max(0.05, deadline - time.monotonic()))
+            if running is not None:
+                try:
+                    health = self._provider_health(probe)
+                    if (health.get("activation_fenced") is not True
+                            or health.get("activation_committed") is not committed
+                            or (not probe["native_pending"] and health.get("activation_idle") is not True)):
+                        raise SupervisionError("Provider did not honor the activation fence or commitment")
+                    if readiness:
+                        reason = command_failure(readiness, "readiness command",
+                                                 timeout=max(0.05, min(5, deadline - time.monotonic())))
+                        if reason is not None:
+                            raise SupervisionError(reason)
+                    after, _ = self._provider_running([image], timeout)
+                    if all(info[k] == after[k] for k in ("state", "pid", "start_ticks", "exe")):
+                        return info
+                    last = "Provider running identity changed"
+                except SupervisionError as err:
+                    last = str(err)
+            time.sleep(0.05)
+        raise SupervisionError(last)
+
+    def _provider_start_fenced(self, image, probe, readiness, timeout, *, committed=False):
+        info, running = self._provider_running([image], timeout)
+        if running is None:
+            self._restart_and_verify(expected_bin=image["binary_path"], old_pid=info.get("pid"),
+                                     old_ticks=info.get("start_ticks"), readiness_cmd=None,
+                                     timeout=timeout, sv_action="start")
+        return self._provider_ready(image, probe, readiness, timeout, committed=committed)
+
+    def _provider_finish_enrollment(self):
+        # Only remove the initial down marker created by this enrollment
+        # owner, never a user's ordinary runit down file.
+        path = self.service_dir / "down"
+        if regular_file(path) and path.stat().st_size == len(PROVIDER_INITIAL_DOWN):
+            if path.read_text() == PROVIDER_INITIAL_DOWN:
+                path.unlink()
+                fsync_dir(self.service_dir)
+
+    def _provider_restore(self, tx, candidate, rollback, prior, previous, readiness, timeout):
+        before = tx["before"]
+        snapshot = tx["snapshot"]
+        _, running = self._provider_running([candidate, rollback, prior], timeout)
+        if snapshot is None:
+            # No link or new execution can have been admitted before the
+            # drained snapshot was recorded. Restore only the original owner.
+            if self._provider_links() != (prior["version"], previous["version"] if previous else None):
+                raise SupervisionError("Provider selection changed before drained snapshot")
+            if running is not None and running != prior:
+                raise SupervisionError("unexpected Provider owner before drained snapshot")
+        else:
+            if running is not None and (running != prior or not before["running"]):
+                self._stop_service(timeout=timeout, force=True)
+                running = None
+            if not self._provider_same_state(snapshot, self._provider_probe_pair(candidate, rollback)):
+                raise SupervisionError("Provider state changed or is unconfirmed; preserve original state and pending transaction")
+            self._select(prior["version"], previous["version"] if previous else None)
+        if before["running"]:
+            if running is None:
+                self._restart_and_verify(expected_bin=prior["binary_path"], old_pid=None,
+                                         old_ticks=None, readiness_cmd=readiness, timeout=timeout, sv_action="start")
+            original_probe = self._provider_probe(prior)
+            if original_probe is not None:
+                self._provider_ready(prior, original_probe, readiness, timeout)
+                if not self._provider_committed_matches(before["receipt"], prior, previous, original_probe):
+                    raise SupervisionError("original Provider commitment unavailable")
+        elif running is not None:
+            self._stop_service(timeout=timeout)
+        # This is the final restoration commit. Do not remove the pending
+        # receipt while the links or original running disposition are uncertain.
+        self._provider_write_marker(before["receipt"])
+        if before["running"] and original_probe is not None:
+            if self._provider_health(original_probe).get("activation_committed") is not True:
+                raise SupervisionError("restored Provider commitment not confirmed by running image")
+
+    def _provider_activate(self, version, busy, readiness, timeout, allow_upgrade,
+                           rollback_version=None, start_provider=False):
+        if self.has_runner or self.companion_services or self.service_name != "chatgpt-provider":
+            raise SupervisionError("Provider requires its single canonical service owner")
+        candidate = self._component_generation(version)
+        self._provider_ref(candidate)
+        current_version, previous_version = self._provider_links()
+        marker = self._provider_read_marker()
+        pending = marker is not None and marker.get("phase") == "pending"
+        if not self.is_enrolled():
+            if pending:
+                raise SupervisionError("pending Provider transaction requires its original enrollment")
+            if start_provider:
+                raise SupervisionError("enroll Provider before authorizing its first start")
+            if current_version is None:
+                self._provider_probe_pair(candidate, None)
+                self._select(version, None)
+            # Never replace an existing unenrolled persistent owner.
+            return self.status(readiness_cmd=readiness)
+
+        if pending:
+            tx = marker
+            if tx.get("activation_fence_version") != PROVIDER_ACTIVATION_PROTOCOL:
+                raise SupervisionError("unsupported pending Provider activation protocol")
+            try:
+                before = tx["before"]
+                prior = self._provider_image(before["current"])
+                previous = self._provider_image(before["previous"])
+                rollback = self._provider_image(tx["rollback"])
+                if (prior is None or tx["stage"] not in ("draining", "prepared", "rollback_verified", "restoring")
+                        or type(before["running"]) is not bool or type(tx["legacy"]) is not bool
+                        or type(tx["qualify_rollback"]) is not bool
+                        or ("receipt" not in before)
+                        or (before["receipt"] is not None and not isinstance(before["receipt"], dict))
+                        or (tx["qualify_rollback"] and rollback is None)):
+                    raise ValueError("invalid transaction")
+                if tx["snapshot"] is not None:
+                    if not isinstance(tx["snapshot"], dict) or not all(k in tx["snapshot"] for k in (
+                            "activation_fence_version", "writer_schema", "state_identity", "disk_schema",
+                            "state_digest", "native_pending", "bind")):
+                        raise ValueError("invalid drained snapshot")
+                elif tx["stage"] not in ("draining", "restoring"):
+                    raise ValueError("missing drained snapshot")
+            except (KeyError, TypeError, ValueError) as err:
+                raise SupervisionError("invalid pending Provider activation transaction") from err
+            if (tx.get("target") != self._provider_ref(candidate)
+                    or (tx["legacy"] and (not allow_upgrade or busy is None))
+                    or (tx["qualify_rollback"] and rollback_version != rollback["version"])
+                    or (rollback_version is not None and rollback_version != (rollback or {}).get("version"))):
+                raise SupervisionError("resume the exact pending Provider activation pair")
+            allowed = {None, prior["version"], candidate["version"],
+                       previous["version"] if previous else None, rollback["version"] if rollback else None}
+            if any(link not in allowed for link in self._provider_links()):
+                raise SupervisionError("Provider transaction selection conflict")
+            if tx["stage"] == "restoring":
+                self._provider_restore(tx, candidate, rollback, prior, previous, readiness, timeout)
+                raise SupervisionError("interrupted Provider activation restored; no candidate committed")
+        else:
+            if current_version is None:
+                raise SupervisionError("enrolled Provider has no selected generation")
+            prior = self._component_generation(current_version)
+            self._provider_ref(prior)
+            previous = self._component_generation(previous_version) if previous_version else None
+            self._provider_ref(previous)
+            _, running = self._provider_running([prior], timeout)
+            if running is None and not start_provider:
+                status = self.status(readiness_cmd=readiness)
+                if version != current_version:
+                    status.update(activation_state="pending_activation",
+                                  deferred_reason="Provider stopped; explicit --start-provider required")
+                return status
+            # A committed same-image restart retains selection authority,
+            # even if an original admission needs reconciliation.
+            prior_probe = self._provider_probe(prior)
+            prior_committed = prior_probe is not None and self._provider_committed_matches(
+                marker, prior, previous, prior_probe)
+            if (version == current_version and prior_committed
+                    and (rollback_version is None or rollback_version == previous_version)):
+                self._provider_probe_pair(prior, previous)
+                if running is None:
+                    try:
+                        self._provider_start_fenced(prior, prior_probe, readiness, timeout, committed=True)
+                    except (SupervisionError, OSError):
+                        self._stop_service(timeout=timeout, force=True)
+                        raise
+                status = self.status(readiness_cmd=readiness)
+                if status["activation_state"] == "active":
+                    self._provider_finish_enrollment()
+                return status
+            # A true first installation has no existing persistent response
+            # state, no prior commitment and no other selected image.
+            initial = prior_probe is not None and not prior_committed and marker is None and (
+                version == current_version and previous is None and prior_probe["disk_schema"] == 0)
+            legacy = prior_probe is None
+            if legacy and (not allow_upgrade or not rollback_version or busy is None):
+                raise SupervisionError("legacy Provider state upgrade requires explicit authorization, a compatible rollback generation and a producer-quiescence guard")
+            if not legacy and not prior_committed and not initial:
+                raise SupervisionError("Provider prior selection commitment is unconfirmed")
+            if not legacy and allow_upgrade:
+                raise SupervisionError("legacy upgrade authorization cannot replace a compatible prior commitment")
+            rollback = (self._component_generation(rollback_version) if rollback_version else
+                        (prior if version != current_version else previous))
+            if rollback is not None:
+                if self._provider_ref(rollback) == self._provider_ref(candidate) or rollback["binary_sha256"] == candidate["binary_sha256"]:
+                    raise SupervisionError("Provider rollback must be a distinct verified image")
+            probe = self._provider_probe_pair(candidate, rollback)
+            if legacy and rollback["release_sequence"] >= candidate["release_sequence"]:
+                raise SupervisionError("admit the compatible Provider rollback release before its candidate")
+            if legacy and probe["disk_schema"] not in (0, 1, 3):
+                raise SupervisionError("legacy Provider state upgrade cannot adopt an unconfirmed v4 state")
+            if not legacy and not self._provider_same_state(probe, prior_probe):
+                raise SupervisionError("Provider prior and target state differ")
+            if probe["native_pending"]:
+                status = self.status(readiness_cmd=readiness)
+                status.update(activation_state="pending_activation", deferred_reason="Provider native admissions remain")
+                return status
+            if running is not None:
+                if busy is None:
+                    status = self.status(readiness_cmd=readiness)
+                    status.update(activation_state="pending_activation", deferred_reason="busy check required for a running Provider")
+                    return status
+                if prior_probe is not None:
+                    health = self._provider_health(prior_probe)
+                    if (health.get("activation_fenced") is not True or health.get("activation_idle") is not True
+                            or (prior_committed and health.get("activation_committed") is not True)):
+                        status = self.status(readiness_cmd=readiness)
+                        status.update(activation_state="pending_activation", deferred_reason="Provider admission owner not idle")
+                        return status
+            if busy is not None and (reason := command_failure(busy, "busy check", "busy")) is not None:
+                status = self.status(readiness_cmd=readiness)
+                status.update(activation_state="pending_activation", deferred_reason=reason)
+                return status
+            tx = {"component": self.component, "activation_fence_version": PROVIDER_ACTIVATION_PROTOCOL,
+                  "activation_id": uuid.uuid4().hex, "phase": "pending", "stage": "draining",
+                  "legacy": legacy, "qualify_rollback": rollback_version is not None,
+                  "target": self._provider_ref(candidate), "rollback": self._provider_ref(rollback),
+                  "before": {"current": self._provider_ref(prior), "previous": self._provider_ref(previous),
+                             "running": running is not None, "receipt": marker}, "snapshot": None}
+            self._provider_write_marker(tx)
+
+        # Every effect below is under the exclusive lock with a durable
+        # pending receipt. No new Provider model operation can be admitted.
+        committed = False
+        try:
+            if tx["stage"] == "draining":
+                if self._provider_links() != (prior["version"], previous["version"] if previous else None):
+                    raise SupervisionError("Provider selection changed before drain")
+                _, running = self._provider_running([prior], timeout)
+                if tx["legacy"] or running is not None:
+                    if busy is None or command_failure(busy, "producer quiescence guard", "busy") is not None:
+                        raise SupervisionError("Provider producer quiescence unconfirmed")
+                if running is not None:
+                    self._stop_service(timeout=timeout)
+                probe = self._provider_probe_pair(candidate, rollback)
+                if probe["native_pending"]:
+                    raise SupervisionError("Provider native admissions remain after drain")
+                tx.update(stage="prepared", snapshot=probe)
+                self._provider_write_marker(tx)
+            probe = self._provider_probe_pair(candidate, rollback)
+            if not self._provider_same_state(tx["snapshot"], probe):
+                raise SupervisionError("Provider drained state changed during activation")
+            if tx["qualify_rollback"] and tx["stage"] == "prepared":
+                self._provider_running([rollback], timeout)
+                # Qualify R without opening an intermediate legacy-only
+                # rollback window. A crash before C can recover this intent.
+                self._select(rollback["version"], prior["version"])
+                self._provider_start_fenced(rollback, probe, readiness, timeout)
+                if not self._provider_same_state(probe, self._provider_probe_pair(candidate, rollback)):
+                    raise SupervisionError("Provider rollback image changed drained state")
+                tx["stage"] = "rollback_verified"
+                self._provider_write_marker(tx)
+            _, running = self._provider_running([candidate, rollback], timeout)
+            if running is not None and running != candidate:
+                self._stop_service(timeout=timeout)
+            self._select(version, rollback["version"] if rollback else None)
+            info = self._provider_start_fenced(candidate, probe, readiness, timeout)
+            if (not self._provider_same_state(probe, self._provider_probe_pair(candidate, rollback))
+                    or self._provider_links() != (version, rollback["version"] if rollback else None)):
+                raise SupervisionError("Provider state or selected pair changed before commitment")
+            receipt = {"component": self.component, "activation_fence_version": PROVIDER_ACTIVATION_PROTOCOL,
+                       "phase": "committed", "activation_id": tx["activation_id"],
+                       "component_version": version, "component_sha256": candidate["binary_sha256"],
+                       "component_sequence": candidate["release_sequence"], "component_commit": candidate["release_commit"],
+                       "rollback_sequence": rollback["release_sequence"] if rollback else None,
+                       "rollback_commit": rollback["release_commit"] if rollback else None,
+                       "rollback_version": rollback["version"] if rollback else None,
+                       "rollback_sha256": rollback["binary_sha256"] if rollback else None,
+                       "state_identity": probe["state_identity"], "writer_schema": probe["writer_schema"],
+                       "pid": info["pid"], "start_ticks": info["start_ticks"], "recorded_at_ns": time.time_ns()}
+            # Atomic publication is the commit. If fsync reports an error
+            # after rename, observe the receipt before choosing recovery.
+            self._provider_write_marker(receipt)
+            committed = True
+            if self._provider_health(probe).get("activation_committed") is not True:
+                raise SupervisionError("Provider committed receipt not confirmed by running image")
+            status = self.status(readiness_cmd=readiness)
+            if status["activation_state"] != "active":
+                raise SupervisionError("Provider committed activation status unconfirmed")
+            self._provider_finish_enrollment()
+            return status
+        except (SupervisionError, OSError) as err:
+            try:
+                observed = self._provider_read_marker()
+                if committed or (observed is not None and observed.get("phase") == "committed"
+                                 and observed.get("activation_id") == tx["activation_id"]):
+                    raise SupervisionError(f"Provider pair committed; postcommit verification unconfirmed: {err}") from err
+                tx["stage"] = "restoring"
+                self._provider_write_marker(tx)
+                self._provider_restore(tx, candidate, rollback, prior, previous, readiness, timeout)
+            except (SupervisionError, OSError) as recovery:
+                raise SupervisionError(f"Provider activation failed: {err}; recovery incomplete: {recovery}") from err
+            raise SupervisionError(f"Provider activation failed (rolled back): {err}") from err
+
+    def _orch_state_root(self, enrolled, running, timeout: float) -> Path | None:
+        if self.component != "mcp/termux-orch":
+            return None
+        roots = set()
+        default_root = self.home / ".local/state/codex/orchestration"
+        for service in enrolled:
+            # These are our generated run scripts. Interpret only the two
+            # state-root declarations, never execute or source a script.
+            exports = {}
+            for line in (service.service_dir / "run").read_text().splitlines():
+                if line.startswith(("export ORCH_STATE_DIR=", "export HOME=")):
+                    tokens = shlex.split(line)
+                    if len(tokens) != 2:
+                        raise SupervisionError("invalid Orch state-root declaration")
+                    key, value = tokens[1].split("=", 1)
+                    if key in exports or not Path(value).is_absolute():
+                        raise SupervisionError("ambiguous Orch state-root declaration")
+                    exports[key] = value
+            root = Path(exports.get("ORCH_STATE_DIR",
+                        str(Path(exports.get("HOME", str(self.home))) /
+                            ".local/state/codex/orchestration")))
+            roots.add(root)
+        if len(roots) > 1:
+            raise SupervisionError("Orch services disagree on their shared state root")
+        root = next(iter(roots), default_root)
+        # Inherited environment cannot silently redirect a live legacy
+        # relay. Its published readback corroborates the enrolled root.
+        for service, _ in running:
+            if service.service_name != "termux-orch-relay":
+                continue
+            health_path = service.state_dir / "health.url"
+            try:
+                if not regular_file(health_path) or health_path.stat().st_size > 256:
+                    raise ValueError("invalid relay health file")
+                url = health_path.read_text().strip()
+                match = re.fullmatch(r"http://127\.0\.0\.1:(\d{1,5})", url)
+                if not match or not 0 < int(match[1]) <= 65535:
+                    raise ValueError("invalid relay health URL")
+                conn = http.client.HTTPConnection("127.0.0.1", int(match[1]),
+                                                  timeout=max(0.2,min(5.0,timeout)))
+                try:
+                    conn.request("GET", "/healthz")
+                    response = conn.getresponse()
+                    if response.status != 200:
+                        raise ValueError("relay health unavailable")
+                    body = json.loads(response.read(65536))
+                finally:
+                    conn.close()
+                if (not isinstance(body, dict) or body.get("service") != "termux-orch-relay"
+                        or body.get("state_root") != str(root)):
+                    raise ValueError("live relay state root mismatch")
+            except (OSError, ValueError, http.client.HTTPException) as err:
+                raise SupervisionError(f"cannot confirm live Orch state root: {err}") from err
+        return root
+
+    def _require_compatible_reader(self, binary: str, root: Path | None, timeout: float) -> None:
+        if root is None:
+            return
+        # No retained ledger yet: no migration or rollback compatibility to
+        # check. Never create a state root just to probe an unenrolled install.
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            return
+        if root.is_symlink() or not root.is_dir():
+            raise SupervisionError("invalid Orch state root")
+        env = dict(os.environ, HOME=str(self.home), ORCH_STATE_DIR=str(root))
+        try:
+            result = subprocess.run([binary, "status"], env=env, capture_output=True,
+                                    text=True, timeout=max(0.2,min(10.0,timeout)))
+            if result.returncode != 0:
+                raise ValueError((result.stderr or result.stdout).strip()[:200] or
+                                 f"reader exit {result.returncode}")
+            value = json.loads(result.stdout)
+            if (not isinstance(value, dict) or value.get("state_root") != str(root)
+                    or type(value.get("total_works")) is not int
+                    or type(value.get("active_works")) is not int
+                    or not 0 <= value["active_works"] <= value["total_works"]):
+                raise ValueError("unconfirmed reader state root or inventory")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as err:
+            raise SupervisionError(f"Orch ledger compatibility check failed for {binary}: {err}") from err
+
     def activate(
         self,
         version: str,
@@ -762,13 +1397,25 @@ class ServiceSupervisor:
         busy_check_cmd: list[str] | str | None = None,
         readiness_cmd: list[str] | str | None = None,
         restart_timeout: float = 15.0,
+        allow_provider_state_upgrade: bool = False,
+        provider_rollback_generation: str | None = None,
+        start_provider: bool = False,
     ) -> dict:
+        provider = self.component == "providers/chatgpt"
+        if (allow_provider_state_upgrade or provider_rollback_generation or start_provider) and not provider:
+            raise SupervisionError("Provider activation options require the Provider component")
         with self._activation_lock():
             return self._activate(version, normalize_command(busy_check_cmd),
-                                  normalize_command(readiness_cmd), restart_timeout)
+                                  normalize_command(readiness_cmd), restart_timeout,
+                                  allow_provider_state_upgrade, provider_rollback_generation, start_provider)
 
     def _activate(self, version: str, busy: list[str] | None,
-                  readiness: list[str] | None, timeout: float) -> dict:
+                  readiness: list[str] | None, timeout: float,
+                  allow_provider_state_upgrade: bool = False,
+                  provider_rollback_generation=None, start_provider=False) -> dict:
+        if self.component == "providers/chatgpt":
+            return self._provider_activate(version, busy, readiness, timeout,
+                                           allow_provider_state_upgrade, provider_rollback_generation, start_provider)
         candidate = self._component_generation(version)
         if not candidate["valid"]:
             raise SupervisionError(f"generation missing or invalid: {candidate['binary_path']}")
@@ -800,6 +1447,9 @@ class ServiceSupervisor:
             if service.has_runner:
                 observation["publishes_health_url"] = service._health_file_stamp() is not None
                 observation["component_children"] = service._child_exes_for(observation)
+            elif (self.component == "mcp/termux-orch"
+                  and service.service_name == "termux-orch-relay"):
+                observation["publishes_health_url"] = True
             running.append((service, observation))
 
         current = self._read_link_version(self.current_link)
@@ -813,6 +1463,8 @@ class ServiceSupervisor:
             )[0])
             for svc, info in running
         ):
+            root = self._orch_state_root(enrolled, running, timeout)
+            self._require_compatible_reader(target_exe, root, timeout)
             return self.status(readiness_cmd=readiness)
 
         runner_changed = any(
@@ -831,6 +1483,8 @@ class ServiceSupervisor:
             status.update(activation_state="pending_activation", deferred_reason=reason)
             return status
 
+        orch_root = self._orch_state_root(enrolled, running, timeout)
+        self._require_compatible_reader(target_exe, orch_root, timeout)
         if not running:
             if selection_changed:
                 self._select(version, current)
@@ -855,6 +1509,8 @@ class ServiceSupervisor:
         prior_previous = previous if prior == current and previous != prior else None
         if prior is None or not self._component_generation(prior)["valid"]:
             raise SupervisionError("cannot restart without a verified rollback generation")
+        self._require_compatible_reader(self._component_generation(prior)["binary_path"],
+                                        orch_root, timeout)
 
         # Stop before publishing. A stop failure must not change either link.
         stopping = []
@@ -864,13 +1520,15 @@ class ServiceSupervisor:
                 stopping.append(service)
                 service._stop_service(timeout=timeout)
             quiesced = True
+            self._require_compatible_reader(target_exe, orch_root, timeout)
             if selection_changed:
                 self._select(version, current)
             self._start_group(running, target_exe, runner, readiness, timeout)
         except (SupervisionError, OSError) as err:
             try:
                 if quiesced:
-                    self._restore_group(running, prior, prior_previous, runner, readiness, timeout)
+                    self._restore_group(running, prior, prior_previous, runner, readiness, timeout,
+                                        orch_root)
                     if runner_changed:
                         raise SupervisionError("shared runner selection changed; original runner not restored")
                 else:
@@ -885,7 +1543,8 @@ class ServiceSupervisor:
 
         return self.status(readiness_cmd=readiness)
 
-    def _restore_group(self, running, prior, previous, runner, readiness, timeout) -> None:
+    def _restore_group(self, running, prior, previous, runner, readiness, timeout,
+                       orch_root) -> None:
         failures = []
         for service, _ in running:
             try:
@@ -897,6 +1556,10 @@ class ServiceSupervisor:
         restored = self._component_generation(prior)
         if not restored["valid"]:
             raise SupervisionError("rollback generation is no longer valid")
+        # The attempted relay may already have written a new schema even
+        # though the tunnel/readiness failed. Probe the actual old reader
+        # only after draining the attempted group, before moving either link.
+        self._require_compatible_reader(restored["binary_path"], orch_root, timeout)
         self._select(prior, previous)
         self._start_group(running, restored["binary_path"], runner, readiness, timeout)
 
@@ -929,6 +1592,10 @@ class ServiceSupervisor:
         restart_timeout: float = 15.0,
     ) -> dict:
         with self._activation_lock():
+            if self.component == "providers/chatgpt":
+                receipt = self._provider_read_marker()
+                if receipt and receipt.get("phase") == "pending":
+                    raise SupervisionError("resume the exact pending Provider activation pair before rollback")
             previous = self._read_link_version(self.previous_link)
             if not previous:
                 raise SupervisionError(f"no previous generation recorded at {self.previous_link}")
@@ -1020,7 +1687,7 @@ class ServiceSupervisor:
         sv_action: str = "restart",
         require_health_url: bool = False,
     ) -> dict:
-        old_health = self._health_file_stamp() if self.has_runner else None
+        old_health = self._health_file_stamp() if self.has_runner or require_health_url else None
         self._run_sv(sv_action, timeout)
         deadline = time.monotonic() + timeout
         selected_component = self.selected_generation() if self.has_runner else None
@@ -1037,7 +1704,7 @@ class ServiceSupervisor:
                     time.sleep(0.1)
                     continue
                 remaining = deadline - time.monotonic()
-                if self.has_runner and not self._tunnel_ready(
+                if (self.has_runner or require_health_url) and not self._tunnel_ready(
                     old_health, max(0.05, min(1.0, remaining)), required=require_health_url
                 ):
                     time.sleep(0.1)
@@ -1061,6 +1728,9 @@ class ServiceSupervisor:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv == ["--provider-activation-protocol"]:
+        print(PROVIDER_ACTIVATION_PROTOCOL)
+        return 0
     norm_argv = preprocess_cli_argv(raw_argv)
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1096,6 +1766,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p_act = sub.add_parser("activate", help="select generation and safely rebind enrolled service")
     p_act.add_argument("version")
+    p_act.add_argument("--allow-provider-state-upgrade", action="store_true",
+                       help="explicitly authorize the first incompatible Provider state-format transition")
+    p_act.add_argument("--provider-rollback-generation", default=None,
+                       help="distinct signed compatible rollback image to qualify before the candidate")
+    p_act.add_argument("--start-provider", action="store_true",
+                       help="explicitly authorize first start of an enrolled stopped Provider")
     p_rb = sub.add_parser("rollback", help="roll back to previous generation")
     for command in (p_act, p_rb):
         command.add_argument("--busy-check-cmd", default=None)
@@ -1127,9 +1803,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             operation = sup.activate if args.cmd == "activate" else sup.rollback
             versions = [args.version] if args.cmd == "activate" else []
+            kwargs = ({"allow_provider_state_upgrade": args.allow_provider_state_upgrade,
+                       "provider_rollback_generation": args.provider_rollback_generation,
+                       "start_provider": args.start_provider} if args.cmd == "activate" else {})
             res = operation(
                 *versions, busy_check_cmd=args.busy_check_cmd,
-                readiness_cmd=args.readiness_cmd, restart_timeout=args.timeout,
+                readiness_cmd=args.readiness_cmd, restart_timeout=args.timeout, **kwargs,
             )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0

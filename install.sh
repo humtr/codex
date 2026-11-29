@@ -1141,7 +1141,7 @@ ensure_chatgpt_profile_config() {
   chmod 0700 "$HOME/.codex"
   e_tmp="$HOME/.codex/.chatgpt.config.toml.tmp.$$"
   rm -f "$e_tmp"
-  if "$e_bin" print-codex-profile --standalone --model gpt-6-2 > "$e_tmp" 2>/dev/null; then
+  if "$e_bin" print-codex-profile --standalone > "$e_tmp" 2>/dev/null; then
     chmod 0600 "$e_tmp"
     publish_install_file "$e_tmp" "$e_cfg"
     note "generated default $e_cfg"
@@ -1170,26 +1170,64 @@ enroll_direct_service() {
   fi
 }
 
+# Provider state-format changes must not bypass the compatible activation
+# owner by publishing current during a stage-only or unavailable-supervisor
+# install. First installation has no prior generation to preserve.
+select_component_without_activation() {
+  if [ "$ac_tag" = chatgpt-provider ] &&
+     { [ -e "$ac_root/current" ] || [ -L "$ac_root/current" ]; }; then
+    if [ ! -L "$ac_root/current" ] ||
+       [ "$(readlink "$ac_root/current")" != "generations/$ac_gen" ]; then
+      note "staged $ac_tag ($ac_gen); explicit compatible Provider activation required"
+    fi
+    # Do not even republish an unchanged existing Provider selection.
+    return 0
+  fi
+  update_generation_links "$ac_root" "$ac_gen"
+}
+
 activate_component_service() {
   ac_tag=$1 ac_comp=$2 ac_bin=$3 ac_root=$4 ac_gen=$5
   if [ "$no_services" -eq 1 ] || [ ! -x /system/bin/linker64 ] || [ "$ac_tag" = tunnel-client ]; then
-    update_generation_links "$ac_root" "$ac_gen"
+    select_component_without_activation
     return 0
   fi
   ac_py=$(find_tool python3 || :)
   ac_sv=$(find_tool sv || :)
   ac_script=$(find_runit_service_script || :)
   if [ -z "$ac_py" ] || [ -z "$ac_sv" ] || [ -z "$ac_script" ]; then
-    update_generation_links "$ac_root" "$ac_gen"
+    select_component_without_activation
     note "staged $ac_tag ($ac_gen); install python and termux-services to supervise runit service"
     return 0
   fi
 
   case $ac_tag in
     chatgpt-provider)
-      enroll_direct_service chatgpt-provider --arg serve
+      # The signed tunnel bundle supplies the supervisor. An older helper
+      # cannot safely perform Provider selection/enrollment or rollback.
+      if [ "$("$ac_py" "$ac_script" --provider-activation-protocol 2>/dev/null || :)" != 2 ]; then
+        select_component_without_activation
+        note "staged $ac_tag ($ac_gen); compatible Provider activation supervisor required"
+        return 0
+      fi
+      ac_start_provider=0
+      if [ ! -f "$prefix/var/service/chatgpt-provider/run" ]; then
+        if [ -L "$ac_root/current" ] &&
+           [ "$(readlink "$ac_root/current")" != "generations/$ac_gen" ]; then
+          note "staged $ac_tag ($ac_gen); existing Provider selection requires compatible activation"
+          return 0
+        fi
+        # Select only the first generation, under the actual supervisor.
+        component_action chatgpt-provider activate "$ac_gen"
+        component_action chatgpt-provider enroll --arg serve
+        ac_start_provider=1
+      fi
       if ! component_matches chatgpt-provider; then
-        component_action chatgpt-provider activate "$ac_gen" --readiness-cmd 'curl -fsS http://127.0.0.1:4319/healthz'
+        if [ "$ac_start_provider" -eq 1 ]; then
+          component_action chatgpt-provider activate "$ac_gen" --start-provider --readiness-cmd 'curl -fsS http://127.0.0.1:4319/healthz'
+        else
+          component_action chatgpt-provider activate "$ac_gen" --readiness-cmd 'curl -fsS http://127.0.0.1:4319/healthz'
+        fi
       fi
       return 0 ;;
     termux-orch)
@@ -1376,6 +1414,15 @@ install_signed_component() {
     install_sync "$ic_root/generations"
   fi
 
+  # Admission is durable before any selection or execution.
+  mkdir -p "$ic_seq_dir"
+  chmod 0700 "$ic_seq_dir"
+  install_sync "$(dirname -- "$ic_seq_dir")"
+  ic_seq_tmp="$ic_seq_dir/.${ic_tag}.sequence.tmp.$$"
+  printf '%s\n' "$ic_seq" > "$ic_seq_tmp"
+  chmod 0600 "$ic_seq_tmp"
+  publish_install_file "$ic_seq_tmp" "$ic_seq_file"
+
   if [ "$ic_tag" = 'codex-ext' ]; then
     install_atomic_prefix_binary "$ic_gen_dir/bin/codex-ext" codex-ext
     publish_generation_link "$dest_dir/cdx" codex-ext
@@ -1387,12 +1434,6 @@ install_signed_component() {
     fi
   fi
 
-  mkdir -p "$ic_seq_dir"
-  chmod 0700 "$ic_seq_dir"
-  ic_seq_tmp="$ic_seq_dir/.${ic_tag}.sequence.tmp.$$"
-  printf '%s\n' "$ic_seq" > "$ic_seq_tmp"
-  chmod 0600 "$ic_seq_tmp"
-  publish_install_file "$ic_seq_tmp" "$ic_seq_file"
   note "installed $ic_tag generation $ic_gen (sequence $ic_seq)"
 }
 

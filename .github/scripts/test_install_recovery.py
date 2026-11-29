@@ -149,6 +149,15 @@ case "$TEST_HOOK:$op" in
         if [ "$TEST_HOOK" = swap-before ]; then exec "$real" "$@"; fi
         exit 0 ;;
     esac ;;
+  component-selected:mv)
+    case "${3:-}" in
+      */mcp/termux-orch/current)
+        "$real" "$@"
+        : > "$HOME/hit"
+        x=0
+        while [ ! -f "$HOME/release-shim" ] && [ "$x" -lt 160 ]; do sleep 0.05; x=$((x+1)); done
+        exit 0 ;;
+    esac ;;
   updated-after:mv|swapped-after:mv|committing-after:mv|sequence-after:mv|key-after:mv)
     phase=${TEST_HOOK%-after}
     hit=0
@@ -966,6 +975,20 @@ exit 22
             (self.home / ".local/lib/codex/transport/tunnel-client/current/scripts/runit_service.py").is_file()
         )
 
+        # A signed Provider update without an activation owner only
+        # stages the new generation; it must not overwrite current or
+        # consume the verified prior rollback selection.
+        provider = self.home / ".local/lib/codex/providers/chatgpt"
+        prior_provider = os.readlink(provider / "current")
+        tag, name, archive, _, extras = next(c for c in components if c[0] == "chatgpt-provider")
+        self._build_signed_component_dir(rel / tag, tag, name, archive, priv, 13, "c" * 40, extras)
+        staged = self._run_release_install("--components", tag, "--no-services", "--no-setup")
+        self.assertEqual(staged.returncode, 0, staged.stderr)
+        self.assertEqual(os.readlink(provider / "current"), prior_provider)
+        self.assertFalse((provider / "previous").is_symlink())
+        self.assertEqual(len(list((provider / "generations").iterdir())), 2)
+        self.assertEqual((self.home / ".local/share/codex/components/chatgpt-provider.sequence").read_text().strip(), "13")
+
         # Component rollback (seq 9 < 10) must fail closed.
         self._build_signed_component_dir(
             rel / "termux-orch", "termux-orch", "termux-orch",
@@ -987,6 +1010,81 @@ exit 22
         self.assertEqual((self.home / ".local/lib/codex/wrapper/release-public-key.pem").read_bytes(), pub.read_bytes())
         self.assertEqual(os.readlink(self.home / ".local/lib/codex/mcp/termux-orch/current"), previous_link)
         self.assertFalse(self.has_lock())
+
+    def test_component_floor_survives_kill_after_selection(self):
+        priv, pub, pub_sha = self._gen_key("component-floor")
+        rel = self.root / "component-release"
+        self._build_signed_release_dir(rel / "wrapper", priv, 2, self.new.read_bytes())
+        tag = "termux-orch"
+        asset = "termux-orch-aarch64-linux-android.tar.gz"
+        tag_dir = rel / tag
+        self._build_signed_component_dir(tag_dir, tag, tag, asset, priv, 10, "a" * 40)
+        curl = self.shims / "curl"
+        curl.write_text(
+            "#!/bin/sh\n"
+            "out=''; url=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case $1 in\n"
+            "    --output) out=$2; shift 2 ;;\n"
+            "    --proto|--proto-redir|--connect-timeout|--max-time|--max-filesize) shift 2 ;;\n"
+            "    -*) shift ;;\n"
+            "    *) url=$1; shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "name=${url##*/}; dir=${url%/*}; tag=${dir##*/}\n"
+            f"src='{rel}/'\"$tag/$name\"\n"
+            "[ -f \"$src\" ] || exit 22\n"
+            "cp \"$src\" \"$out\"\n"
+        )
+        curl.chmod(0o755)
+        flags = ("--components", tag, "--no-services", "--no-setup")
+        installed = self._run_release_install(*flags, "--verify-key", str(pub), "--key-sha256", pub_sha)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        component = self.home / ".local/lib/codex/mcp/termux-orch"
+        floor = self.home / ".local/share/codex/components/termux-orch.sequence"
+        old_link = os.readlink(component / "current")
+        old_bin = (component / old_link / tag).read_bytes()
+        old_assets = {p.name: p.read_bytes() for p in tag_dir.iterdir() if p.is_file()}
+        self._build_signed_component_dir(tag_dir, tag, tag, asset, priv, 11, "b" * 40)
+        new_assets = {p.name: p.read_bytes() for p in tag_dir.iterdir() if p.is_file()}
+        with self.log.open("w") as out:
+            proc = subprocess.Popen(
+                ["/bin/sh", str(INSTALL), "--prefix", str(self.prefix),
+                 "--release", "wrapper", "--skip-upstream", *flags],
+                env=dict(self.env, TEST_HOOK="component-selected"),
+                stdout=out, stderr=subprocess.STDOUT,
+            )
+            self.addCleanup(self.cleanup_process, proc)
+            self.await_marker("hit")
+            new_link = os.readlink(component / "current")
+            self.assertNotEqual(new_link, old_link)
+            self.interrupt(proc)
+        self.assertEqual(floor.read_text().strip(), "11")
+        recovered = self.recover()
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertFalse(self.has_lock())
+        for name, data in old_assets.items():
+            (tag_dir / name).write_bytes(data)
+        denied = self._run_release_install(*flags)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("rollback rejected", denied.stderr)
+        for name, data in new_assets.items():
+            (tag_dir / name).write_bytes(data)
+        retried = self._run_release_install(*flags)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual(os.readlink(component / "current"), new_link)
+        self.assertEqual(os.readlink(component / "previous"), old_link)
+        self.assertEqual((component / old_link / tag).read_bytes(), old_bin)
+        self.assertEqual((self.prefix / "bin/codex").read_bytes(), self.new.read_bytes())
+        self.assertEqual(floor.read_text().strip(), "11")
+        self._build_signed_component_dir(tag_dir, tag, tag, asset, priv, 12, "c" * 40)
+        with (tag_dir / asset).open("ab") as archive:
+            archive.write(b"invalid candidate")
+        invalid = self._run_release_install(*flags)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertEqual(floor.read_text().strip(), "11")
+        self.assertEqual(os.readlink(component / "current"), new_link)
+        self.assertEqual(os.readlink(component / "previous"), old_link)
 
     def test_i19_setup_only_device_auth_and_wrapper_only(self):
         log = self.home / "login.log"
