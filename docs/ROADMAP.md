@@ -10,72 +10,50 @@ retains completed slice plans, Native-return P0–P8/E01–E15 matrices,
 presentation Phase 1 work order and original historical decisions. They
 are not instructions to reintroduce retired architecture.
 
-## 0. Next Provider development order
+## 0. Independent whole-Wrapper integration
 
-The authorized sequence is documentation/contract correction with independent
-review, then system-wide model/effort P0 implementation and verified activation,
-then interrupted Cycle 2 recovery to independently verified outcome. The
-owning durable Work retains exact scope and execution receipts. No Cycle 3,
-unrelated deployment or optional follow-up implementation is implied.
+The 2026-11-30 mandate replaces the earlier P0-then-Cycle-2 execution order.
+The primary developer independently owns the preserved source, integration,
+release and authorized operational application. An earlier Work, Lead,
+verification round or failed remote settlement is evidence, not a required
+execution owner. Preserve unknown effects and isolate their original claims;
+never revive a terminated Work or replay an uncertain operation to proceed.
 
-### P0 — one authoritative account-scoped selection path
+The inherited branch already implements a common identity-preserving
+ReceiptStore, shared daemon binding and selection propagation, one
+account-scoped Provider model/effort resolver, native original-operation
+receipts, and Work-owned execution rounds and claim derivation. Do not
+reimplement those capabilities because an older roadmap described them as
+missing. Inspect their actual owners, meaningful counterexamples and exact
+current tests. [ARCHITECTURE](ARCHITECTURE.md) maps implemented routes;
+[CURRENT](../CURRENT.md) records qualification separately.
 
-Observed source gaps: installer-generated model pin; configuration/generated
-profiles conflate absence and Auto; catalog synthesizes effort choices and
-uses a global slug set; Responses and ordinary control independently select
-and normalize; utility routing forces Instant; ordinary control defaults to
-Auto; provisional managed dispatch applies separate validation. Session
-bindings lack effective selection, ChatGPT MCP has a fixed effort enum and
-Codex MCP omits effort propagation. The Orch wire receipt cannot attest
-the real picker. See [ARCHITECTURE](ARCHITECTURE.md) and the required
-[Provider contract](spec/CHATGPT_PROVIDER.md).
+Completed source units on the direct branch include whole-profile atomic
+publication, common JSON/SSE finalization independent of native cessation,
+exact original-output recovery, local Work scheduling revocation, a
+read-only SQLite route into the same persisted producer lifecycle, shared
+HTTP transport, absolute transport deadlines, non-reused receipt capabilities,
+shell child/group ownership, and shared-HOME signed component admission. They
+require the applicable full CI, Android, authenticated, signed publication
+and activation gates; source completion alone closes none of those gates.
 
-Discover and prove the real authenticated account-scoped source of eligible
-models, effort capabilities/order and effective user selection, and actual
-upstream Codex explicit/omitted request provenance. Status model projection
-alone is insufficient. Do not invent fields, infer capabilities from slugs
-or assistant history, freeze model versions/effort levels, or equate wire
-and picker evidence. Report unavailable evidence and fail closed at the
-affected boundary.
+The integration work remaining is to finish source-grounded child/utility
+and existing-corpus continuity, enforce structured output at final delivery,
+resolve the Native execution-policy boundary for restricted review and consolidation, reconcile source
+documentation, and independently review the integrated subject. Use meaningful commits and preserve the existing branch
+history. No new manager, model selector, index or effect ledger is justified
+when the rightful owner can enforce the invariant.
 
-Implement one Provider resolution/validation and native admission contract.
-Retain authoritative effective selection through original session identity.
-Explicit intent, session, explicit preference and dynamic default are
-distinct inputs; see SPEC for precedence. Deliberate Auto/Instant is allowed,
-not an omitted-value fallback; utility isolation does not authorize a model
-downgrade. Replace the temporary managed selection route rather than adding
-another exception. Preserve other providers' upstream authority, account
-and project admission, original lane/call/turn identity, busy and stale-driver
-checks, uncertain receipt semantics and connector tool counts.
-
-Qualify actual producer/consumer paths for changing model lists and effort
-capabilities, explicit vs omitted selection, unsupported pairs, account switch,
-new session, continuation, reentry, rollover, delivery, utility, lost response,
-retry and restart across Responses, ordinary control, both MCPs and Orch.
-Verify actual upstream Codex effective selection and actual Android picker
-before and after authorized disposable new-chat, delivery and reentry
-scenarios. If required physical evidence is inaccessible, obtain the bounded
-user observation instead of marking wire evidence PASS. Run exact-subject
-regression and release gates; after authorized signed activation verify actual
-running bytes and rollback preservation.
-
-### Cycle 2 recovery
-
-Resume after P0 is qualified and active. Preserve inherited repairs, prior
-failed-verification rounds and original owner receipts. The earlier 32 gates
-apply only to their original snapshot. Reproduce residual defects at actual
-owner boundaries and independently review the exact repaired subject.
-Run original affected and new tests, including both umasks and compiled
-fixtures. Sign/publish only after acceptance; verify manifest, archive and
-executable bytes. For an authorized coordinated cutover confirm armed
-Wait-Set before required restart, prove readiness, original outcome and
-rollback preservation, and record actual evidence in CURRENT. No duplicate
-participant, blind replay, replacement of failed fixed verification or
-automatic/unauthorized reopening of terminal or cancelling Work. Preserve
-the exact-challenge, Lead-generation-fenced `budget_extend` recovery of an
-eligible currently disposed independent verification failure under
-[ORCHESTRATION](spec/ORCHESTRATION.md). Failed fixed verification is excluded;
-delivery escalation and scope changes cannot reopen a Work.
+Operational acceptance must establish actual old-owner quiescence, current
+account/profile and process identities, signed candidate and compatible
+rollback generations, and the effective model/effort at the real consumer.
+Do not infer picker evidence from requested fields or wire receipts. For
+Provider format migration, use the same state decoder, activation fence and
+compatible-pair transaction described in [SUPERVISION](spec/SUPERVISION.md),
+including real writes and continuation in both directions on disposable
+state before live cutover. Preserve protected upstream generations and
+profiles. Local source tests, CI, publication and activation remain separate
+outcomes.
 
 ## 1. Ground Rules & Non-Negotiable Constraints
 
@@ -83,20 +61,17 @@ Apply SPEC, AGENTS and the annexes: official upstream execution/update path,
 independent optional owners, no retired Bridge, shadow task DB, duplicate
 model selector, unqualified fallback or protected state mutation.
 
-### Other identified source/contract gaps
+### Cross-cutting qualification gaps
 
-These are follow-up items, not enlarged current implementation authority:
-
-- Profile creation lacks the required atomic publication of the entire
-  new profile tree. Test failure, concurrency, no-replace and ownership
-  at the actual producer.
-- Wrapper workflow permits tag-triggered publication and optional signing.
-  The required signed-only admission gate is not relaxed. Verify rejection
-  through actual publisher and consumer before claiming closure.
-- Shell and ChatGPT MCP prune full receipts beyond the newest 512.
-  After identity loss, absence is not proof of nonexecution. Do not promise
-  durable deduplication beyond evidence; any future retention correction
-  needs migration and replay-negative tests.
+- Atomic profile publication is implemented and has concurrency/no-replace
+  checks. Actual Android filesystem interruption and full integration remain
+  separate gates.
+- Common receipt compaction now retains expired fingerprints instead of
+  deleting logical identity. It cannot reconstruct records already erased by
+  an older release; missing historical identity never proves nonexecution.
+- Signed publication and shared companion admission changes require exact
+  publisher/consumer tests, CI artifacts, public readback and actual install
+  evidence before the release boundary is closed.
 
 ## 2. Stage 2 Component Architecture & Slice Execution Order (Slices 1–7)
 
@@ -143,8 +118,9 @@ Android/page-size or external-client evidence is reported by observed boundary;
 **Publication scope:** see [DELIVERY](spec/DELIVERY.md) for mandatory signed
 component admission. The canary authorizes neither publication nor deployment.
 Standalone qualification and separately authorized Wrapper publication are
-independent of optional components. The workflow's tag-triggered and optional
-signing paths remain source gaps, not authorized alternatives.
+independent of optional components. The direct branch permits publication only
+through explicit dispatch with mandatory signing and an immutable source tag;
+verification events never confer publication authority.
 
 ### Implementation work order
 

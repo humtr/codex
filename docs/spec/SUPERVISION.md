@@ -159,7 +159,7 @@ in `stopped` with no running service PID.
   then select C with previous=R, start and verify C while still fenced.
   Commit the pair before releasing the lock. There is no authorized
   intermediate forward-only activation, and an older v3 image is not
-  the rollback after v4 writes. Keep the legacy image immutable.
+  the rollback after writes in the current persistent format. Keep the legacy image immutable.
 - A precommit failure drains the attempted owner and restores the exact
   prior links and committed receipt only when the authoritative drained
   state is positively unchanged. Preserve the original running/stopped
@@ -182,7 +182,7 @@ in `stopped` with no running service PID.
   bundle; verify its actual provenance at release acceptance.
 - Release acceptance requires two independently reviewed, functionally
   compatible, distinct signed Provider generations admitted in sequence,
-  including the qualified supervisor. Test actual v4 writes and exact
+  including the qualified supervisor. Test actual current-format writes and exact
   continuation/disposition through both directions on disposable state
   before authorizing live pair activation. A mocked probe or a decoder
   match is not this qualification. Retaining two bytes on disk alone

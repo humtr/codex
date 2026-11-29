@@ -4,7 +4,8 @@ This document is a dated evidence index, not a contract or a second Work ledger.
 [SPEC](SPEC.md) and its annexes own requirements; [ARCHITECTURE](docs/ARCHITECTURE.md)
 maps the actual source; [ROADMAP](docs/ROADMAP.md) identifies remaining qualification.
 The [documentation map](docs/INDEX.md) defines authority and status vocabulary.
-Use the authorized durable Work for active execution and reconciliation.
+Use the current authorized task or its ephemeral direct-development handoff
+for active execution; a historical Work is not an implicit execution owner.
 
 ## Current Live Operating Snapshot
 
@@ -39,8 +40,9 @@ the model/effort selection contract is not qualified: ordinary control,
 Responses and delegated dispatch have not been shown to preserve the
 authoritative account/session choice and actual Android picker. A later
 source candidate, request slug or wire receipt is not a new live acceptance.
-Cycle 2 requires its own exact-subject review, gates, signed publication and
-activation evidence; Cycle 1 does not qualify it. No active Work's status is
+The independent whole-Wrapper integration requires its own exact-subject
+review, gates, signed publication and activation evidence; Cycle 1 does not
+qualify it. No active Work's status is
 inferred from this document.
 
 Other remaining boundaries include authenticated cross-entrypoint and
@@ -54,6 +56,101 @@ and [presentation](docs/ROADMAP.md#11-deferred-codex-presentation-improvements).
 ---
 
 ## Recent Verified Evidence (Newest-First)
+
+### 2026-11-30 — Independent source integration; operational application pending
+
+The direct branch preserves the earlier checkpoint history and starts from
+`bee983e986aa6195cfbe4c5c1ebf7b4423e01e84`. Remote branch and exact source were
+read back independently; no old orchestration execution is required for this
+checkout. Device directories and the prior Work's current status are not
+freshly verified: the independent TermuxShell inventory request has returned
+network timeouts followed by `Session terminated`. The original read call
+identity is retained. No device mutation, old-effect replay or new live
+settlement is claimed.
+
+- [`1fbd5dd8`](https://github.com/humtr/codex/commit/1fbd5dd823436ff950e0e2ff8392f96e53af4aff):
+  whole-profile publication through one no-replace filesystem boundary;
+  strict Rust checks, ten binary unit tests under both permission masks,
+  and independent review passed.
+- [`e836d0ce`](https://github.com/humtr/codex/commit/e836d0cedff9de36d3abcee3a3eb3b47731ac5ba):
+  common native/public finalization and exact recovery; Node 46/46 and
+  targeted HTTP cancellation, overflow/persisted-prefix and independent
+  review passed. The parity matrix covers twelve terminal/public-history
+  combinations without importing a later result.
+- [`58f72f44`](https://github.com/humtr/codex/commit/58f72f44fcea7546efd14e005f147bcad385aabc):
+  Work-owned local scheduling revocation preserving unresolved originals;
+  strict Rust checks, thirty binary unit tests under both masks and root
+  review passed. Crash-before-audit and queued pre-detachment mutation are
+  exercised without reaching an owner.
+- [`3b013865`](https://github.com/humtr/codex/commit/3b013865439ce1638d69154d0ae233aa39501181):
+  exact read-only SQLite lookup into the existing producer verifier;
+  isolated source formatting/Clippy and three focused tests under both
+  masks passed, including a live separate-process WAL writer with unchanged
+  persistent bytes/inodes/modes and HTTP continuation/replay/compaction.
+  An independent reviewer checked the actual upstream schema and bundled VFS.
+
+- [`6ab48e11`](https://github.com/humtr/codex/commit/6ab48e112a0dae5cbaf0580bb505745b6e3d3caa):
+  common durable progress rotates the existing receipt capability, preventing
+  an old token from becoming valid again; fourteen common tests pass under
+  both masks, including the reproduced old-token regression.
+- [`6a02ab78`](https://github.com/humtr/codex/commit/6a02ab78988cf609bbe2331233575a03f5ff904e):
+  one shell process-group guard observes exit without reaping, terminates
+  descendants while PID ownership is retained, then reaps once; twelve unit
+  and one compiled stdio test pass under both masks and independent review.
+- [`d7afed67`](https://github.com/humtr/codex/commit/d7afed6796c390f6c3ee9c155c6b5808b305db04):
+  explicit signed publication, immutable source tags, exact component release
+  selection, staging without selection, and one shared-HOME kernel lease.
+  Publisher/signature checks and cloud-applicable installer tests pass under
+  both masks, including cross-PREFIX and killed-parent helper ownership.
+- [`d4cb6da3`](https://github.com/humtr/codex/commit/d4cb6da3386432dddf87eed5538c1404a44bf8a7):
+  utility work joins the same typed input, prefix, original-operation and
+  finalization path. Persistent child and detached memory lifecycle tests
+  pass; this does not establish Guardian tool-policy enforcement.
+- [`f3c26614`](https://github.com/humtr/codex/commit/f3c26614a5ad6a46976210f4a970f96fb13a7a23):
+  one common HTTP client replaces the two MCP copies; absolute request/RPC
+  deadlines preserve effect uncertainty while preventing progress-renewed
+  timeouts. Real TCP/socketpair regressions, common tests and ChatGPT MCP
+  tests pass under both masks; independent root review passes.
+- [`a225475b`](https://github.com/humtr/codex/commit/a225475b791d0d55a8410b610b0c0ebd1c26bb2c):
+  repairs the four installer guard expressions rejected by the actual CI
+  ShellCheck 0.9.0. The original diagnostics were reproduced; corrected code
+  passes that version and 0.11.0, with six relevant installer tests under both
+  masks. No linter rule or test was suppressed.
+
+- [`a8283324`](https://github.com/humtr/codex/commit/a828332407a90d1f6b3e293724e364f7d3119d10):
+  one pre-effect refusal for Guardian, Review and positively identified
+  phase-two memory consolidation while their required enforced execution
+  policy is unproven at the Native boundary. Historical outcomes remain
+  first; JSON/SSE negative tests preserve state and zero effect counts under
+  both masks. Detached phase-one memory, child continuation and legacy
+  utility checks pass. This does not close restricted utility preservation.
+
+All eight CI workflows passed at `a225475b`:
+[Wrapper](https://github.com/humtr/codex/actions/runs/46322342375),
+[Provider](https://github.com/humtr/codex/actions/runs/46322342448),
+[Orch](https://github.com/humtr/codex/actions/runs/46322342384),
+[Shell](https://github.com/humtr/codex/actions/runs/46322342387),
+[Codex MCP](https://github.com/humtr/codex/actions/runs/46322342373),
+[ChatGPT MCP](https://github.com/humtr/codex/actions/runs/46322342381),
+[Codex-Ext](https://github.com/humtr/codex/actions/runs/46322342368), and
+[Tunnel/supervision](https://github.com/humtr/codex/actions/runs/46322342376).
+This includes the repository's Linux/Android build and Bionic gates, not a
+signed publication or authenticated device test. Later commits require
+their own results. Wrapper CI at `d4cb6da3` failed before Rust tests
+on the four ShellCheck diagnostics, repaired in `a225475b`; Android packaging
+passed but that run did not qualify Bionic smoke or the complete integration.
+
+[Draft PR 36](https://github.com/humtr/codex/pull/36) runs the unchanged full
+CI gates. The fallback host rejects pathname AF_UNIX socket binds with
+`EPERM`; socketpair tests work. Affected local fixtures are recorded as
+blocked, not skipped or represented as passing. Source, Linux/Android CI, authenticated behavior,
+signed publication and operational activation are still tracked separately.
+The live snapshot above remains its last recorded evidence, not this task's
+post-deployment proof. The available GitHub connector has no workflow-dispatch
+operation, and the inspected Actions browser is signed out. No signing secret
+was accessed, publication trigger bypassed, or unverified image activated.
+Restricted Native execution policy, exact existing-corpus/lineage continuity,
+and signed compatible-pair/device qualification remain open.
 
 ### 2026-11-29 — Signed Orch continuity repair and live automatic reentry
 
