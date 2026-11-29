@@ -38,6 +38,195 @@ pub fn extract_item_text(
     })
 }
 
+/// Optional selection intent. This is protocol construction and validation
+/// against the daemon's own bound thread/catalog, not model policy.
+#[derive(Clone, Copy, Default)]
+pub struct TurnIntent<'a> {
+    pub cwd: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub approval_policy: Option<&'a str>,
+}
+
+impl TurnIntent<'_> {
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        for (name, value) in [
+            ("model", self.model),
+            ("model_provider", self.provider),
+            ("reasoning_effort", self.effort),
+        ] {
+            if value.is_some_and(|s| {
+                s.is_empty()
+                    || s.len() > 128
+                    || s.trim() != s
+                    || s.chars().any(|c| c.is_control() || c.is_whitespace())
+            }) {
+                return Err(format!(
+                    "{name} must be a non-empty bounded selection token"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn thread_start(self) -> Value {
+        let mut params = json!({});
+        for (key, value) in [
+            ("cwd", self.cwd),
+            ("model", self.model),
+            ("modelProvider", self.provider),
+            ("approvalPolicy", self.approval_policy),
+        ] {
+            if let Some(v) = value {
+                params[key] = json!(v);
+            }
+        }
+        if let Some(effort) = self.effort {
+            params["config"] = json!({"model_reasoning_effort":effort});
+        }
+        params
+    }
+
+    pub fn thread_resume(self, thread_id: &str) -> Value {
+        let mut params = json!({"threadId":thread_id});
+        // Model and effort are turn-level overrides on a resumed thread;
+        // absence must preserve the daemon's persisted selection.
+        if let Some(provider) = self.provider {
+            params["modelProvider"] = json!(provider);
+        }
+        params
+    }
+
+    pub fn turn_start(self, thread_id: &str, prompt: &str) -> Value {
+        let mut params = json!({"threadId":thread_id,"input":[{"type":"text","text":prompt}]});
+        for (key, value) in [
+            ("cwd", self.cwd),
+            ("model", self.model),
+            ("effort", self.effort),
+            ("approvalPolicy", self.approval_policy),
+        ] {
+            if let Some(v) = value {
+                params[key] = json!(v);
+            }
+        }
+        params
+    }
+
+    pub fn needs_selection_evidence(self) -> bool {
+        self.model.is_some() || self.provider.is_some() || self.effort.is_some()
+    }
+
+    /// Bound thread data may be a thread/start or thread/resume response
+    /// (top-level effective fields) or thread/read (thread fields).
+    pub fn validate_bound(
+        self,
+        client: &mut DaemonClient,
+        bound: &Value,
+        new_thread: bool,
+    ) -> Result<()> {
+        if !self.needs_selection_evidence() {
+            return Ok(());
+        }
+        let field = |key: &str| {
+            bound[key]
+                .as_str()
+                .or_else(|| bound["thread"][key].as_str())
+        };
+        let provider = field("modelProvider")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DaemonError::Protocol("daemon bound provider is unavailable".into()))?;
+        if self.provider.is_some_and(|requested| requested != provider) {
+            return Err(DaemonError::Protocol(
+                "daemon did not bind requested model provider".into(),
+            ));
+        }
+        // A newly created thread must actually establish the explicit
+        // requested configuration. On an existing thread a deliberate
+        // model/effort change belongs to turn/start instead.
+        if new_thread
+            && (self
+                .model
+                .is_some_and(|requested| field("model") != Some(requested))
+                || self
+                    .effort
+                    .is_some_and(|requested| field("reasoningEffort") != Some(requested)))
+        {
+            return Err(DaemonError::Protocol(
+                "daemon did not bind requested new-thread model/effort".into(),
+            ));
+        }
+        if self.model.is_none() && self.effort.is_none() {
+            return Ok(());
+        }
+        let model = self
+            .model
+            .or_else(|| field("model"))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DaemonError::Protocol("daemon bound model is unavailable".into()))?;
+        let mut cursor = None::<String>;
+        let mut matching = None::<Value>;
+        let mut seen = std::collections::HashSet::new();
+        // Use the exact upstream provider-scoped model/list contract. The
+        // page bound prevents a corrupt cursor from trapping a caller.
+        for _ in 0..64 {
+            let mut params = json!({"modelProvider":provider,"includeHidden":true,"limit":100});
+            if let Some(ref cursor) = cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let page = client.call("model/list", params)?;
+            let rows = page["data"]
+                .as_array()
+                .ok_or_else(|| DaemonError::Protocol("daemon model/list lacks data".into()))?;
+            for row in rows.iter().filter(|row| row["model"] == model) {
+                if matching.replace(row.clone()).is_some() {
+                    return Err(DaemonError::Protocol(
+                        "ambiguous daemon model selection".into(),
+                    ));
+                }
+            }
+            match page.get("nextCursor") {
+                None | Some(Value::Null) => {
+                    let row = matching.ok_or_else(|| {
+                        DaemonError::Protocol("requested model is not in daemon catalog".into())
+                    })?;
+                    if let Some(effort) = self.effort {
+                        let choices =
+                            row["supportedReasoningEfforts"].as_array().ok_or_else(|| {
+                                DaemonError::Protocol("daemon model has no effort evidence".into())
+                            })?;
+                        let supported = choices
+                            .iter()
+                            .any(|v| v["reasoningEffort"].as_str() == Some(effort))
+                            || (choices.is_empty()
+                                && row["defaultReasoningEffort"].as_str() == Some(effort));
+                        if !supported {
+                            return Err(DaemonError::Protocol(
+                                "requested reasoning effort is not in daemon model capabilities"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
+                Some(Value::String(next))
+                    if !next.is_empty() && next.len() <= 4096 && seen.insert(next.clone()) =>
+                {
+                    cursor = Some(next.clone());
+                }
+                _ => {
+                    return Err(DaemonError::Protocol(
+                        "invalid daemon model/list cursor".into(),
+                    ))
+                }
+            }
+        }
+        Err(DaemonError::Protocol(
+            "daemon model/list page limit exceeded".into(),
+        ))
+    }
+}
+
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -177,6 +366,10 @@ pub struct ThreadSummary {
     pub cwd: Option<String>,
     pub name: Option<String>,
     pub model_provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     pub updated_at: Option<i64>,
 }
 
@@ -228,6 +421,8 @@ impl ThreadSummary {
             cwd,
             name,
             model_provider,
+            model: val["model"].as_str().map(ToOwned::to_owned),
+            reasoning_effort: val["reasoningEffort"].as_str().map(ToOwned::to_owned),
             updated_at,
         })
     }
@@ -293,6 +488,7 @@ pub struct DaemonClient {
     writer: UnixStream,
     next_id: u64,
     notifications: Vec<Value>,
+    reported_home: Option<PathBuf>,
     poisoned: bool,
 }
 
@@ -336,6 +532,7 @@ impl DaemonClient {
             writer,
             next_id: 1,
             notifications: Vec::new(),
+            reported_home: None,
             poisoned: false,
         };
         client
@@ -425,7 +622,7 @@ impl DaemonClient {
     }
 
     fn initialize(&mut self, client_name: &str, client_version: &str) -> Result<()> {
-        let _ = self.call(
+        let result = self.call(
             "initialize",
             json!({
                 "clientInfo": {
@@ -434,8 +631,19 @@ impl DaemonClient {
                 }
             }),
         )?;
+        self.reported_home = result
+            .get("codexHome")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute());
         self.notify("initialized", json!({}))?;
         Ok(())
+    }
+
+    /// The official initialize response is evidence from this connection,
+    /// not a new profile preference or an inferred filesystem route.
+    pub fn reported_home(&self) -> Option<&Path> {
+        self.reported_home.as_deref()
     }
 
     pub fn notify(&mut self, method: &str, params: Value) -> Result<()> {
@@ -1142,7 +1350,7 @@ mod tests {
                 match method {
                     "initialize" => {
                         let out =
-                            json!({"id": id, "result": {"userAgent": "mock/0.171.0"}}).to_string();
+                            json!({"id": id, "result": {"userAgent": "mock/0.172.0", "codexHome": "/fixture/reported-home"}}).to_string();
                         server_write_ws(&mut writer, true, 0x1, out.as_bytes());
                     }
                     "initialized" => {}
@@ -1186,6 +1394,10 @@ mod tests {
 
         let mut client =
             DaemonClient::connect(&home, &tmp_sub, Duration::from_secs(3), "test", "0.1").unwrap();
+        assert_eq!(
+            client.reported_home(),
+            Some(Path::new("/fixture/reported-home"))
+        );
         let busy = client.inspect_busy_threads(None).unwrap();
         assert_eq!(busy.len(), 1);
         assert_eq!(busy[0].id, "t-busy");
@@ -1236,6 +1448,7 @@ mod tests {
             writer,
             next_id: 1,
             notifications: Vec::new(),
+            reported_home: None,
             poisoned: false,
         };
         assert!(client.call("mutating/request", json!({})).is_err());

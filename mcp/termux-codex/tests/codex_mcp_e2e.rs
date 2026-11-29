@@ -51,7 +51,7 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
     // Mock official app-server daemon handling multiple sequential connections!
     let server = thread::spawn(move || {
         let mut active_steer_phase = false;
-        for conn in listener.incoming().take(6) {
+        for conn in listener.incoming().take(11) {
             let stream = conn.unwrap();
             let mut writer = stream.try_clone().unwrap();
             let mut reader = BufReader::new(stream);
@@ -93,9 +93,61 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                         json!({"id": id, "result": {"config": {"model": "gpt-5.4", "model_provider": "openai", "secret_token": "MUST_NOT_LEAK"}}}),
                     ),
                     "thread/start" => {
-                        Some(json!({"id": id, "result": {"thread": {"id": "tid-new-1"}}}))
+                        let params = &msg["params"];
+                        if params["model"] == "future-fixture-reasoner" {
+                            assert_eq!(params["modelProvider"], "fixture-provider");
+                            let effort =
+                                params["config"]["model_reasoning_effort"].as_str().unwrap();
+                            assert!(matches!(
+                                effort,
+                                "future-power" | "unsupported-power" | "normalized-power"
+                            ));
+                            Some(
+                                json!({"id":id,"result":{"thread":{"id":match effort {"future-power"=>"tid-future","normalized-power"=>"tid-normalized",_=>"tid-rejected"}},
+                                "model":"future-fixture-reasoner","modelProvider":"fixture-provider","reasoningEffort":if effort=="normalized-power" {"future-power"} else {effort}}}),
+                            )
+                        } else {
+                            assert!(params.get("config").is_none());
+                            Some(json!({"id": id, "result": {"thread": {"id": "tid-new-1"}}}))
+                        }
+                    }
+                    "thread/resume" => {
+                        assert_eq!(msg["params"]["threadId"], "tid-1");
+                        assert_eq!(msg["params"]["modelProvider"], "other-provider");
+                        Some(
+                            json!({"id":id,"result":{"thread":{"id":"tid-1"},"model":"future-fixture-reasoner",
+                            "modelProvider":"fixture-provider","reasoningEffort":"future-power"}}),
+                        )
+                    }
+                    "model/list" => {
+                        assert_eq!(msg["params"]["modelProvider"], "fixture-provider");
+                        if msg["params"]["cursor"] == "page-two" {
+                            Some(
+                                json!({"id":id,"result":{"data":[{"model":"future-fixture-reasoner",
+                                "supportedReasoningEfforts":[{"reasoningEffort":"future-power"},{"reasoningEffort":"normalized-power"}],
+                                "defaultReasoningEffort":"future-power"}],"nextCursor":null}}),
+                            )
+                        } else {
+                            Some(json!({"id":id,"result":{"data":[],"nextCursor":"page-two"}}))
+                        }
                     }
                     "turn/start" => {
+                        let params = &msg["params"];
+                        match params["threadId"].as_str().unwrap() {
+                            "tid-future" => {
+                                assert_eq!(params["model"], "future-fixture-reasoner");
+                                assert_eq!(params["effort"], "future-power");
+                            }
+                            "tid-1" => {
+                                assert!(params.get("model").is_none());
+                                assert_eq!(params["effort"], "future-power");
+                            }
+                            "tid-new-1" => assert!(params.get("effort").is_none()),
+                            _ => panic!(
+                                "invalid or unsupported selection reached turn/start: {params}"
+                            ),
+                        }
+                        assert!(params.get("modelProvider").is_none());
                         turn_count_srv.fetch_add(1, Ordering::SeqCst);
                         Some(json!({"id": id, "result": {"turn": {"id": "turn-1"}}}))
                     }
@@ -126,7 +178,9 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                                         "status": {"type": "idle", "activeFlags": []},
                                         "cwd": "/tmp",
                                         "name": "Demo",
-                                        "modelProvider": "openai",
+                                        "modelProvider":if matches!(tid,"tid-1"|"tid-future") {"fixture-provider"} else {"openai"},
+                                        "model":if matches!(tid,"tid-1"|"tid-future") {"future-fixture-reasoner"} else {"gpt-5.4"},
+                                        "reasoningEffort":if matches!(tid,"tid-1"|"tid-future") {"future-power"} else {"medium"},
                                         "turns": [{"id": "turn-1", "status": "completed", "items": [{"type": "agentMessage", "text": "Hello from Codex 0.171.0"}]}]
                                     }
                                 }
@@ -181,13 +235,51 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
         // Extension catalog + call (thread_rename + account_usage)
         json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"thread_rename","arguments":{"thread_id":"tid-new-1","name":"Renamed"}}}}),
         json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"account_usage","arguments":{}}}}),
+        json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"future","prompt":"future","model":"future-fixture-reasoner","model_provider":"fixture-provider","reasoning_effort":"future-power"}}}),
+        json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"future","prompt":"future","model":"future-fixture-reasoner","model_provider":"fixture-provider","reasoning_effort":"different-power"}}}),
+        json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"unsupported","prompt":"reject","model":"future-fixture-reasoner","model_provider":"fixture-provider","reasoning_effort":"unsupported-power"}}}),
+        json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"unsupported","prompt":"reject","model":"future-fixture-reasoner","model_provider":"fixture-provider","reasoning_effort":"unsupported-power"}}}),
+        json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"loaded-effort","thread_id":"tid-1","prompt":"effort","reasoning_effort":"future-power"}}}),
+        json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"provider-mismatch","thread_id":"tid-1","prompt":"reject","model_provider":"other-provider"}}}),
+        json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"steer","call_id":"steer-effort","thread_id":"tid-steer","prompt":"reject","reasoning_effort":"future-power"}}}),
+        json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"normalized","prompt":"reject","model":"future-fixture-reasoner","model_provider":"fixture-provider","reasoning_effort":"normalized-power"}}}),
     ];
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        for r in &reqs {
-            writeln!(stdin, "{r}").unwrap();
-        }
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut output = String::new();
+    for r in &reqs[..5] {
+        writeln!(stdin, "{r}").unwrap();
+        stdin.flush().unwrap();
+        assert!(reader.read_line(&mut output).unwrap() > 0);
     }
+    let store =
+        mcp_kit::ReceiptStore::open(rcpt.clone(), "termux-codex-mcp-receipt", "payload_conflict")
+            .unwrap();
+    let old = store.receipt_path("c-start-1");
+    fs::File::open(&old)
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1)),
+        )
+        .unwrap();
+    for index in 0..512 {
+        let path = store.receipt_path(&format!("retention-fixture-{index}"));
+        store
+            .commit(&path, "fixture", &json!({"state":"settled"}))
+            .unwrap();
+    }
+    writeln!(stdin, "{}", reqs[5]).unwrap();
+    let mut expired = reqs[4].clone();
+    expired["id"] = json!(10);
+    writeln!(stdin, "{expired}").unwrap();
+    expired["id"] = json!(11);
+    expired["params"]["arguments"]["prompt"] = json!("different");
+    writeln!(stdin, "{expired}").unwrap();
+    for r in &reqs[6..] {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    drop(stdin);
+    reader.read_to_string(&mut output).unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
@@ -196,12 +288,21 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
     );
     server.join().unwrap();
 
-    let lines: Vec<Value> = String::from_utf8(out.stdout)
-        .unwrap()
+    let mut lines: Vec<Value> = output
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 9);
+    lines.sort_by_key(|line| line["id"].as_u64().unwrap());
+    assert_eq!(lines.len(), 19);
+    let expired: Value =
+        serde_json::from_str(lines[9]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(expired["error"], "receipt_expired");
+    assert_eq!(lines[9]["result"]["isError"], true);
+    let conflict: Value =
+        serde_json::from_str(lines[10]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(conflict["error"], "codex_call_id_payload_conflict");
+    assert_eq!(lines[10]["result"]["isError"], true);
+    assert_eq!(turn_start_count.load(Ordering::SeqCst), 3);
 
     // 5 static tools
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
@@ -223,7 +324,7 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
     let t1_replay: Value =
         serde_json::from_str(lines[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(t1_replay["replayed_from_receipt"], true);
-    assert_eq!(turn_start_count.load(Ordering::SeqCst), 1);
+    assert_eq!(turn_start_count.load(Ordering::SeqCst), 3);
 
     // steer + interrupt + extensions
     let steer: Value =
@@ -234,7 +335,33 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
     assert_eq!(intr["state"], "interrupted");
     assert_eq!(lines[7]["result"]["isError"], false);
     assert_eq!(lines[8]["result"]["isError"], false);
-
+    let get = |id: usize| -> Value {
+        serde_json::from_str(
+            lines[id - 1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        get(12)["thread_selection"]["reasoning_effort"],
+        "future-power"
+    );
+    assert_eq!(get(13)["error"], "codex_call_id_payload_conflict");
+    assert_eq!(get(14)["error"], "codex_selection_unconfirmed");
+    assert_eq!(get(14)["thread_id"], "tid-rejected");
+    assert_eq!(get(14)["thread_created"], true);
+    assert_eq!(get(14)["executed"], false);
+    assert_eq!(get(15)["replayed_from_receipt"], true);
+    assert_eq!(
+        get(16)["thread_selection"]["model"],
+        "future-fixture-reasoner"
+    );
+    assert_eq!(get(17)["error"], "codex_selection_unconfirmed");
+    assert_eq!(get(18)["error"], "codex_turn_arguments_invalid");
+    assert_eq!(get(19)["error"], "codex_selection_unconfirmed");
+    assert_eq!(get(19)["thread_id"], "tid-normalized");
+    assert_eq!(get(19)["executed"], false);
     let _ = fs::remove_dir_all(&root);
 }
 

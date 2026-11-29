@@ -6,7 +6,7 @@
 //! `codex_call` extension slots). Zero shadow task DB; independently retirable once
 //! official `codex remote-control` matures.
 
-use codex_daemon_client::{extract_item_text, DaemonClient, DaemonError};
+use codex_daemon_client::{extract_item_text, DaemonClient, DaemonError, TurnIntent};
 use mcp_kit::{
     serve_stdio, sha256_hex, validate_call_id, ExtensionRegistry, ExtensionSpec, McpHandler,
     ReceiptClaim, ReceiptStore, ToolDef,
@@ -78,6 +78,7 @@ fn static_tools() -> Vec<ToolDef> {
                     "cwd": { "type": "string", "description": "Optional absolute working directory for new thread or turn" },
                     "model": { "type": "string" },
                     "model_provider": { "type": "string" },
+                    "reasoning_effort": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Explicit daemon-advertised effort for start" },
                     "approval_policy": { "type": "string", "enum": ["untrusted", "on-failure", "on-request", "never"] },
                     "expected_turn_id": { "type": "string", "description": "Optional active turn ID for steer (auto-resolved if omitted)" },
                     "turn_id": { "type": "string", "description": "Optional active turn ID for interrupt (auto-resolved if omitted)" },
@@ -484,6 +485,7 @@ fn redact_config_summary(cfg_resp: &Value) -> Value {
     json!({
         "model": cfg.get("model").cloned().unwrap_or(Value::Null),
         "model_provider": cfg.get("model_provider").or_else(|| cfg.get("modelProvider")).cloned().unwrap_or(Value::Null),
+        "model_reasoning_effort":cfg["model_reasoning_effort"].as_str(),
         "approval_policy": cfg.get("approval_policy").or_else(|| cfg.get("approvalPolicy")).cloned().unwrap_or(Value::Null),
         "sandbox_mode": cfg.get("sandbox_mode").or_else(|| cfg.get("sandboxMode")).cloned().unwrap_or(Value::Null),
     })
@@ -662,6 +664,8 @@ impl CodexMcpServer {
                     "cwd": summary.cwd,
                     "name": summary.name,
                     "model_provider": summary.model_provider,
+                    "model":summary.model,
+                    "reasoning_effort":summary.reasoning_effort,
                 })),
                 Err(err) => warnings.push(format!("thread/read({id}) failed: {err}")),
             }
@@ -840,6 +844,7 @@ impl CodexMcpServer {
         let mut last_text = String::new();
         let mut settled = false;
         let mut poll_error: Option<String> = None;
+        let mut thread_selection = Value::Null;
 
         loop {
             match client.read_thread_raw(thread_id, true) {
@@ -862,6 +867,14 @@ impl CodexMcpServer {
                             .and_then(|a| a.last()),
                     };
                     if let Some(turn) = target_turn {
+                        if thread["id"] == thread_id {
+                            thread_selection = json!({"scope":"daemon_thread_snapshot",
+                                "model":thread["model"].as_str(),
+                                "model_provider":thread["modelProvider"].as_str(),
+                                "reasoning_effort":thread["reasoningEffort"].as_str(),
+                                "effort_observed":thread.get("reasoningEffort").is_some_and(|v|v.is_null()||v.is_string())
+                            });
+                        }
                         let st = turn
                             .get("status")
                             .and_then(Value::as_str)
@@ -909,6 +922,9 @@ impl CodexMcpServer {
         if let Some(err) = poll_error {
             out["poll_error"] = json!(err);
         }
+        if !thread_selection.is_null() {
+            out["thread_selection"] = thread_selection;
+        }
         out
     }
 
@@ -930,6 +946,7 @@ impl CodexMcpServer {
                 "cwd",
                 "model",
                 "model_provider",
+                "reasoning_effort",
                 "approval_policy",
                 "expected_turn_id",
                 "turn_id",
@@ -1006,6 +1023,10 @@ impl CodexMcpServer {
             Ok(v) => v,
             Err(e) => return reject_payload("codex_turn_arguments_invalid", e),
         };
+        let effort_arg = match optional_nonempty_str(obj, "reasoning_effort") {
+            Ok(v) => v,
+            Err(e) => return reject_payload("codex_turn_arguments_invalid", e),
+        };
         let approval_policy_arg = match optional_nonempty_str(obj, "approval_policy") {
             Ok(Some(ap))
                 if matches!(ap, "untrusted" | "on-failure" | "on-request" | "never") =>
@@ -1036,6 +1057,23 @@ impl CodexMcpServer {
             Err(e) => return reject_payload("codex_wait_ms_invalid", e),
         };
 
+        let intent = TurnIntent {
+            cwd: cwd_arg,
+            model: model_arg,
+            provider: model_provider_arg,
+            effort: effort_arg,
+            approval_policy: approval_policy_arg,
+        };
+        if let Err(e) = intent.validate() {
+            return reject_payload("codex_turn_arguments_invalid", e);
+        }
+        if action != "start" && intent.needs_selection_evidence() {
+            return reject_payload(
+                "codex_turn_arguments_invalid",
+                "model/provider/effort are accepted only for action=start",
+            );
+        }
+
         let (_, codex_home) = match resolve_codex_home(&self.home, profile) {
             Ok(v) => v,
             Err(e) => return reject_payload("codex_profile_invalid", e),
@@ -1049,24 +1087,27 @@ impl CodexMcpServer {
             Ok(s) => s,
             Err(e) => return reject_payload(e, "receipt store unavailable"),
         };
-        let fp = sha256_hex(
-            json!([
-                "termux-codex-turn",
-                codex_home.display().to_string(),
-                action,
-                profile,
-                thread_id_arg,
-                prompt,
-                cwd_arg,
-                model_arg,
-                model_provider_arg,
-                approval_policy_arg,
-                expected_turn_id_arg,
-                turn_id_arg,
-            ])
-            .to_string()
-            .as_bytes(),
-        );
+        let mut fingerprint = json!([
+            "termux-codex-turn",
+            codex_home.display().to_string(),
+            action,
+            profile,
+            thread_id_arg,
+            prompt,
+            cwd_arg,
+            model_arg,
+            model_provider_arg,
+            approval_policy_arg,
+            expected_turn_id_arg,
+            turn_id_arg,
+        ]);
+        if let Some(effort) = effort_arg {
+            fingerprint
+                .as_array_mut()
+                .expect("fingerprint array")
+                .push(json!(effort));
+        }
+        let fp = sha256_hex(fingerprint.to_string().as_bytes());
 
         // 1) Inspect existing receipt first so replays/conflicts succeed even if daemon is down.
         let inspected = store.inspect(call_id, &[&fp]);
@@ -1163,57 +1204,80 @@ impl CodexMcpServer {
 
         let mut outcome = match action {
             "start" => {
+                let mut bound = Value::Null;
                 let thread_id = if let Some(tid) = thread_id_arg {
                     let loaded = client.loaded_threads().unwrap_or_default();
-                    if !loaded.iter().any(|x| x == tid) {
-                        if let Err(err) = client.call("thread/resume", json!({ "threadId": tid })) {
+                    if !loaded.iter().any(|x| x == tid) || intent.provider.is_some() {
+                        match client.call("thread/resume", intent.thread_resume(tid)) {
+                            Ok(res) => bound = res,
+                            Err(err) => {
+                                client.close();
+                                let rpc_rejection = matches!(err, DaemonError::Rpc { .. });
+                                if rpc_rejection {
+                                    let _ = store.release_intent(&receipt_path);
+                                }
+                                return (
+                                    json!({"state":if rpc_rejection {"error"} else {"delivery_unknown"},
+                                    "executed":if rpc_rejection {json!(false)} else {json!("unknown")},
+                                    "thread_id":tid,"error":"codex_thread_resume_failed","detail":err.to_string()}),
+                                    true,
+                                );
+                            }
+                        }
+                        if bound["thread"]["id"].as_str() != Some(tid) {
                             client.close();
-                            // `thread/resume` failed before `turn/start` was dispatched:
-                            // release the freshly claimed intent so the caller's call_id is not poisoned.
+                            return (
+                                json!({"state":"delivery_unknown","executed":"unknown","thread_id":tid,
+                                "error":"codex_thread_resume_malformed"}),
+                                true,
+                            );
+                        }
+                    } else if intent.needs_selection_evidence() {
+                        match client.read_thread_raw(tid, false) {
+                            Ok(res) => bound = res,
+                            Err(err) => {
+                                client.close();
+                                let _ = store.release_intent(&receipt_path);
+                                return reject_payload(
+                                    "codex_selection_unconfirmed",
+                                    err.to_string(),
+                                );
+                            }
+                        }
+                        if bound["thread"]["id"].as_str() != Some(tid) {
+                            client.close();
                             let _ = store.release_intent(&receipt_path);
-                            let out = json!({
-                                "state": "error",
-                                "executed": false,
-                                "error": "codex_thread_resume_failed",
-                                "detail": err.to_string()
-                            });
-                            return (out, true);
+                            return reject_payload(
+                                "codex_selection_unconfirmed",
+                                "read returned different thread identity",
+                            );
                         }
                     }
                     tid.to_owned()
                 } else {
                     // 1-shot new thread creation!
-                    let cwd_str = cwd_arg
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| self.home.display().to_string());
-                    let mut sp = json!({ "cwd": cwd_str });
-                    if let Some(m) = model_arg {
-                        sp["model"] = json!(m);
+                    let home_cwd = self.home.display().to_string();
+                    let sp = TurnIntent {
+                        cwd: Some(cwd_arg.unwrap_or(&home_cwd)),
+                        ..intent
                     }
-                    if let Some(mp) = model_provider_arg {
-                        sp["modelProvider"] = json!(mp);
-                    }
-                    if let Some(ap) = approval_policy_arg {
-                        sp["approvalPolicy"] = json!(ap);
-                    }
+                    .thread_start();
                     match client.call("thread/start", sp) {
-                        Ok(res) => match res
-                            .get("thread")
-                            .and_then(|t| t.get("id"))
-                            .and_then(Value::as_str)
-                        {
-                            Some(id) => id.to_owned(),
-                            None => {
-                                client.close();
-                                // Leave `started` receipt unsettled because thread/start may have committed server-side.
-                                let out = json!({
-                                    "state": "delivery_unknown",
-                                    "executed": "unknown",
-                                    "error": "codex_thread_start_malformed"
-                                });
-                                return (out, true);
+                        Ok(res) => {
+                            let id = res["thread"]["id"].as_str().map(ToOwned::to_owned);
+                            bound = res;
+                            match id {
+                                Some(id) => id,
+                                None => {
+                                    client.close();
+                                    return (
+                                        json!({"state":"delivery_unknown","executed":"unknown",
+                                        "error":"codex_thread_start_malformed"}),
+                                        true,
+                                    );
+                                }
                             }
-                        },
+                        }
                         Err(err) => {
                             client.close();
                             if matches!(err, DaemonError::Rpc { .. }) {
@@ -1241,19 +1305,20 @@ impl CodexMcpServer {
                     }
                 };
 
-                let mut tp = json!({
-                    "threadId": thread_id,
-                    "input": [{ "type": "text", "text": prompt.unwrap() }]
-                });
-                if let Some(c) = cwd_arg {
-                    tp["cwd"] = json!(c);
+                if let Err(err) =
+                    intent.validate_bound(&mut client, &bound, thread_id_arg.is_none())
+                {
+                    client.close();
+                    let mut out = json!({"state":"error","executed":false,"thread_id":thread_id,
+                        "thread_created":thread_id_arg.is_none(),"error":"codex_selection_unconfirmed",
+                        "detail":err.to_string(),"replay_safe":true});
+                    if let Err(e) = store.commit(&receipt_path, &fp, &out) {
+                        out["receipt_error"] = json!(e);
+                        out["replay_safe"] = json!(false);
+                    }
+                    return (out, true);
                 }
-                if let Some(m) = model_arg {
-                    tp["model"] = json!(m);
-                }
-                if let Some(ap) = approval_policy_arg {
-                    tp["approvalPolicy"] = json!(ap);
-                }
+                let tp = intent.turn_start(&thread_id, prompt.unwrap());
                 match client.call("turn/start", tp) {
                     Ok(res) => {
                         let turn_id = res
@@ -1380,7 +1445,7 @@ impl CodexMcpServer {
             outcome["receipt_error"] = json!(err);
             outcome["replay_safe"] = json!(false);
         } else {
-            store.prune_settled(512);
+            store.compact_settled(512);
         }
         let is_err = matches!(
             outcome["state"].as_str(),

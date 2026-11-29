@@ -289,7 +289,19 @@ pub fn request_json(
         req.push_str("\r\n");
     }
     if body.is_some() {
-        req.push_str("Content-Type: application/json\r\n");
+        let content_type = if method == "POST" && path_and_query == "/control/send" {
+            "application/vnd.codex.selection-v1"
+        } else if method == "POST" && path_and_query == "/control/observe" {
+            "application/vnd.codex.observation-v1"
+        } else if method == "POST"
+            && path_and_query.starts_with("/control/chats/")
+            && path_and_query.ends_with("/rename")
+        {
+            "application/vnd.codex.title-v2"
+        } else {
+            "application/json"
+        };
+        req.push_str(&format!("Content-Type: {content_type}\r\n"));
         req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
     }
     req.push_str("\r\n");

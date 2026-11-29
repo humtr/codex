@@ -78,6 +78,69 @@ fn tool_payload(resp: &Value) -> (Value, bool) {
     (serde_json::from_str(txt).unwrap(), is_err)
 }
 
+#[derive(Default)]
+struct FixtureTitleWire {
+    prepared: std::collections::HashMap<String, (String, Value)>,
+    started: std::collections::HashSet<String>,
+    terminal: std::collections::HashMap<String, Value>,
+}
+impl FixtureTitleWire {
+    // Ok carries the original prepared intent only on the first execute.
+    // Err carries a response that must not invoke a title effect.
+    fn admission(&mut self, chat: &str, body: &Value) -> Result<Value, Value> {
+        let id = body["title_attempt_id"].as_str().unwrap();
+        assert_eq!(id.len(), 64);
+        let nonce = &id[..32];
+        let pending = || json!({"state":"pending","error":"title_reconciliation_required","chat_id":chat,"title_attempt_id":id,"title_nonce":nonce});
+        if body["phase"] == "prepare" {
+            assert!(body["title"].is_string());
+            assert!(body.get("title_nonce").is_none());
+            if let Some((other, original)) = self.prepared.get(id) {
+                assert_eq!(other, chat);
+                assert_eq!(original, body);
+            } else {
+                self.prepared
+                    .insert(id.to_owned(), (chat.to_owned(), body.clone()));
+            }
+            if let Some(result) = self.terminal.get(id) {
+                return Err(result.clone());
+            }
+            if self.started.contains(id) {
+                return Err(pending());
+            }
+            return Err(
+                json!({"state":"prepared","title_prepare_durable":true,"chat_id":chat,"title_attempt_id":id,"title_nonce":nonce}),
+            );
+        }
+        assert_eq!(body["title_nonce"], nonce);
+        assert!(body.get("title").is_none());
+        let (original_chat, original) = self.prepared.get(id).unwrap();
+        assert_eq!(original_chat, chat);
+        if let Some(result) = self.terminal.get(id) {
+            return Err(result.clone());
+        }
+        if body["phase"] == "observe" || !self.started.insert(id.to_owned()) {
+            return Err(pending());
+        }
+        assert_eq!(body["phase"], "execute");
+        Ok(original.clone())
+    }
+    fn settle(&mut self, chat: &str, body: &Value, mut result: Value) -> Value {
+        let id = body["title_attempt_id"].as_str().unwrap();
+        assert!(self.started.contains(id));
+        result["chat_id"] = json!(chat);
+        result["title_attempt_id"] = json!(id);
+        result["title_nonce"] = json!(&id[..32]);
+        result["title_effect_settled"] = json!(true);
+        result["title_receipt_durable"] = json!(true);
+        assert!(self
+            .terminal
+            .insert(id.to_owned(), result.clone())
+            .is_none());
+        result
+    }
+}
+
 fn start_mock_provider(
     expected_token: String,
     send_counter: Arc<AtomicUsize>,
@@ -88,6 +151,7 @@ fn start_mock_provider(
     let url = format!("http://{addr}");
 
     let handle = thread::spawn(move || {
+        let mut title_wire = FixtureTitleWire::default();
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -104,6 +168,7 @@ fn start_mock_provider(
 
             let mut content_len = 0usize;
             let mut auth_header = String::new();
+            let mut media_type = String::new();
             loop {
                 let mut h = String::new();
                 if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
@@ -114,6 +179,8 @@ fn start_mock_provider(
                         content_len = v.trim().parse().unwrap_or(0);
                     } else if k.eq_ignore_ascii_case("authorization") {
                         auth_header = v.trim().to_owned();
+                    } else if k.eq_ignore_ascii_case("content-type") {
+                        media_type = v.trim().to_owned();
                     }
                 }
             }
@@ -147,6 +214,15 @@ fn start_mock_provider(
                 continue;
             }
 
+            if method == "POST" && path == "/control/send" {
+                assert_eq!(media_type, "application/vnd.codex.selection-v1");
+                assert!(body_json["lane_id"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("mcp-") && s.len() == 68));
+            }
+            if method == "POST" && path == "/control/observe" {
+                assert_eq!(media_type, "application/vnd.codex.observation-v1");
+            }
             if method == "POST" && path == "/control/send" && drop_send {
                 // Simulate mid-flight transport disconnect right after accepting request.
                 send_counter.fetch_add(1, Ordering::SeqCst);
@@ -172,11 +248,31 @@ fn start_mock_provider(
                     "chat_id": "c1",
                     "messages": [{"role": "assistant", "text": "hello"}]
                 }),
-                ("POST", "/control/chats/c1/rename") => json!({
-                    "state": "ok",
-                    "chat_id": "c1",
-                    "title": body_json["title"]
-                }),
+                ("POST", "/control/chats/c1/rename") => {
+                    assert_eq!(media_type, "application/vnd.codex.title-v2");
+                    if body_json["phase"] == "execute" {
+                        assert!(
+                            !title_wire
+                                .started
+                                .contains(body_json["title_attempt_id"].as_str().unwrap()),
+                            "connector replayed the original execute"
+                        );
+                    }
+                    match title_wire.admission("c1", &body_json) {
+                        Err(reply) => reply,
+                        Ok(body) => {
+                            let reply=title_wire.settle("c1",&body,json!({"state":"ok","title":body["title"],"identity_verified":true,"title_verified":body["title"]!="echo only","account_id":"a1","user_id":"u1"}));
+                            if body["title"]
+                                .as_str()
+                                .is_some_and(|s| s.starts_with("Lost title reply"))
+                            {
+                                drop(stream);
+                                continue;
+                            }
+                            reply
+                        }
+                    }
+                }
                 ("GET", p) if p.starts_with("/control/projects?") => json!({
                     "state": "ok",
                     "projects": [{"id": "p1", "name": "Work"}],
@@ -194,16 +290,31 @@ fn start_mock_provider(
                 }),
                 ("POST", "/control/send") => {
                     let count = send_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    if body_json["prompt"] == "reject-fixture" {
+                        let resp =
+                            json!({"state":"stopped","error":"native_stopped_before_dispatch",
+                            "lane_id":body_json["lane_id"],"chat_id":body_json["chat_id"],
+                            "project_id":body_json["project_id"],"pre_dispatch":true,
+                            "generating":false,"native_pre_dispatch_durable":true})
+                            .to_string();
+                        let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",resp.len());
+                        continue;
+                    }
                     json!({
                         "state": "settled",
                         "chat_id": body_json["chat_id"].as_str().unwrap_or("c-new"),
                         "assistant_text": format!("REPLY_{count}"),
+                        "lane_id": body_json["lane_id"],
+                        "model_intent":body_json["model"],
+                        "effort_intent":body_json["reasoning_effort"],
                         "generating": false
                     })
                 }
                 ("POST", "/control/observe") => json!({
                     "state": "settled",
                     "chat_id": body_json["chat_id"],
+                    "lane_id":body_json["lane_id"],
+                    "local_only":body_json["local_only"],
                     "generating": false
                 }),
                 ("POST", "/control/stop") => json!({
@@ -302,6 +413,8 @@ fn cli_flags_and_provider_down_non_poisoning_retry_and_transport_lost() {
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chatgpt_send","arguments":{"action":"send","call_id":"retry-ok-1","prompt":"hello"}}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"chatgpt_send","arguments":{"action":"send","call_id":"retry-ok-1","prompt":"hello"}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"chatgpt_send","arguments":{"action":"send","call_id":"retry-ok-1","prompt":"different"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"chatgpt_send","arguments":{"action":"send","call_id":"future-effort-1","prompt":"future","model":"future-reasoner","reasoning_effort":"future-power"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"chatgpt_send","arguments":{"action":"send","call_id":"future-effort-1","prompt":"future","model":"future-reasoner","reasoning_effort":"different-power"}}}),
         ],
     );
     stop_mock_provider(&live_url, h);
@@ -315,11 +428,48 @@ fn cli_flags_and_provider_down_non_poisoning_retry_and_transport_lost() {
     assert!(!err2);
     assert_eq!(replay["replayed_from_receipt"], true);
     assert_eq!(replay["assistant_text"], "REPLY_1");
-    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert_eq!(sends.load(Ordering::SeqCst), 2);
 
     let (conflict, err3) = tool_payload(&resps2[2]);
     assert!(err3);
     assert_eq!(conflict["error"], "chatgpt_call_id_payload_conflict");
+    let (future, err) = tool_payload(&resps2[3]);
+    assert!(!err, "{future}");
+    assert_eq!(future["model_intent"], "future-reasoner");
+    assert_eq!(future["effort_intent"], "future-power");
+    let (effort_conflict, err) = tool_payload(&resps2[4]);
+    assert!(err);
+    assert_eq!(effort_conflict["error"], "chatgpt_call_id_payload_conflict");
+
+    let rejected_sends = Arc::new(AtomicUsize::new(0));
+    let (reject_url, reject_handle) =
+        start_mock_provider(token.to_owned(), Arc::clone(&rejected_sends), false);
+    let reject_args = json!({"action":"send","call_id":"durable-reject-1","prompt":"reject-fixture","chat_id":"c1"});
+    let req = |id, args| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"chatgpt_send","arguments":args}});
+    let rejected_resps = run_mcp_session(
+        &reject_url,
+        &tok_path,
+        &rcpt,
+        &[
+            req(1, reject_args.clone()),
+            req(2, reject_args),
+            req(
+                3,
+                json!({"action":"send","call_id":"durable-reject-2","prompt":"reject-fixture","chat_id":"c1"}),
+            ),
+        ],
+    );
+    stop_mock_provider(&reject_url, reject_handle);
+    let (first_rejection, _) = tool_payload(&rejected_resps[0]);
+    let (replayed_rejection, _) = tool_payload(&rejected_resps[1]);
+    let (next_rejection, _) = tool_payload(&rejected_resps[2]);
+    assert_eq!(first_rejection["executed"], false);
+    assert_eq!(first_rejection["retry_requires_new_call_id"], true);
+    assert_eq!(first_rejection["state"], "stopped");
+    assert_eq!(replayed_rejection["replayed_from_receipt"], true);
+    assert_eq!(replayed_rejection["lane_id"], first_rejection["lane_id"]);
+    assert_ne!(next_rejection["lane_id"], first_rejection["lane_id"]);
+    assert_eq!(rejected_sends.load(Ordering::SeqCst), 2);
 
     // 3. Mid-flight transport drop -> delivery_unknown, and exact retry NEVER re-executes!
     let drop_sends = Arc::new(AtomicUsize::new(0));
@@ -331,6 +481,8 @@ fn cli_flags_and_provider_down_non_poisoning_retry_and_transport_lost() {
         &[
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chatgpt_send","arguments":{"action":"send","call_id":"drop-1","prompt":"uncertain"}}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"chatgpt_send","arguments":{"action":"send","call_id":"drop-1","prompt":"uncertain"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"chatgpt_send","arguments":{"action":"observe","call_id":"drop-1","local_only":true}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"chatgpt_send","arguments":{"action":"observe","call_id":"drop-1"}}}),
         ],
     );
     stop_mock_provider(&drop_url, h2);
@@ -341,6 +493,14 @@ fn cli_flags_and_provider_down_non_poisoning_retry_and_transport_lost() {
     let (d2, de2) = tool_payload(&resps3[1]);
     assert!(de2);
     assert_eq!(d2["state"], "delivery_unknown");
+    let (observed, err) = tool_payload(&resps3[2]);
+    assert!(!err, "{observed}");
+    assert_eq!(observed["lane_id"], d1["lane_id"]);
+    assert_eq!(observed["local_only"], true);
+    let (remote, err) = tool_payload(&resps3[3]);
+    assert!(!err, "{remote}");
+    assert_eq!(remote["lane_id"], d1["lane_id"]);
+    assert_eq!(remote["local_only"], false);
     assert_eq!(drop_sends.load(Ordering::SeqCst), 1);
 
     let _ = fs::remove_dir_all(&root);
@@ -374,8 +534,28 @@ fn end_to_end_stdio_bridge_covers_all_six_tools_and_all_five_extensions() {
             json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"viewer_url","arguments":{}}}}),
             json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"viewer_open","arguments":{}}}}),
             json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"host_restart","arguments":{}}}}),
+            json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"chat_rename","arguments":{"chat_id":"c1","title":"echo only"}}}}),
+            json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"chat_rename","arguments":{"chat_id":"c1","title":"Lost title reply","call_id":"title-original"}}}}),
+            json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"chat_rename","arguments":{"chat_id":"c1","title":"Lost title reply","call_id":"title-original"}}}}),
+            json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"chat_rename","arguments":{"chat_id":"c1","title":"Changed payload","call_id":"title-original"}}}}),
+            json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"chat_rename","arguments":{"chat_id":"c1","title":"Lost title reply token-only"}}}}),
         ],
     );
+    let token_pending = tool_payload(&resps[18]).0;
+    assert_eq!(token_pending["state"], "pending");
+    let observation = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"chat_rename","arguments":{"chat_id":"c1","title_attempt_id":token_pending["title_attempt_id"],"title_nonce":token_pending["title_nonce"]}}}});
+    let token_recovered = run_mcp_session(
+        &url,
+        &tok_path,
+        &rcpt,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            observation.clone(),
+        ],
+    );
+    let recovered_token = tool_payload(&token_recovered[1]).0;
+    assert_eq!(recovered_token["state"], "ok");
+    assert_eq!(recovered_token["title"], "Lost title reply token-only");
     stop_mock_provider(&url, h);
 
     assert_eq!(resps[0]["result"]["serverInfo"]["name"], "TermuxChatGPT");
@@ -392,6 +572,59 @@ fn end_to_end_stdio_bridge_covers_all_six_tools_and_all_five_extensions() {
     assert_eq!(tool_payload(&resps[11]).0["available"], true);
     assert_eq!(tool_payload(&resps[12]).0["viewer_open_requested"], true);
     assert_eq!(tool_payload(&resps[13]).0["restarted"], true);
+    assert_eq!(tool_payload(&resps[10]).0["title_verified"], true);
+    assert_eq!(
+        tool_payload(&resps[14]).0["error"],
+        "rename_title_unconfirmed"
+    );
+    let pending = tool_payload(&resps[15]).0;
+    let recovered = tool_payload(&resps[16]).0;
+    assert_eq!(pending["state"], "pending");
+    assert_eq!(pending["title_attempt_id"], recovered["title_attempt_id"]);
+    assert_eq!(pending["title_nonce"], recovered["title_nonce"]);
+    assert_eq!(recovered["title_receipt_durable"], true);
+    assert_eq!(recovered["title"], "Lost title reply");
+    // Owner process is now gone (equivalent to evicted terminal evidence).
+    // The already recovered terminal receipt must be local and immutable.
+    let offline = run_mcp_session(
+        &url,
+        &tok_path,
+        &rcpt,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"chat_rename","arguments":{"chat_id":"c1","title":"Lost title reply","call_id":"title-original"}}}}),
+        ],
+    );
+    let replay = tool_payload(&offline[1]).0;
+    assert_eq!(
+        replay["state"], "ok",
+        "recovered terminal result was not durable: {replay}"
+    );
+    assert_eq!(replay["title_attempt_id"], recovered["title_attempt_id"]);
+    assert_eq!(replay["title_nonce"], recovered["title_nonce"]);
+    assert_eq!(replay["replayed_from_receipt"], true);
+    let token_offline = run_mcp_session(
+        &url,
+        &tok_path,
+        &rcpt,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            observation,
+        ],
+    );
+    let replay_token = tool_payload(&token_offline[1]).0;
+    assert_eq!(replay_token["state"], "ok");
+    assert_eq!(replay_token["title"], "Lost title reply token-only");
+    assert_eq!(
+        replay_token["title_attempt_id"],
+        recovered_token["title_attempt_id"]
+    );
+    assert_eq!(replay_token["replayed_from_receipt"], true);
+
+    assert_eq!(
+        tool_payload(&resps[17]).0["error"],
+        "chatgpt_call_id_payload_conflict"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

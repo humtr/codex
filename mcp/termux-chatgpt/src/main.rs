@@ -95,8 +95,9 @@ fn static_tools() -> Vec<ToolDef> {
                     "project_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Target project ID when creating a new chat inside a project (action=send)" },
                     "prompt": { "type": "string", "minLength": 1, "maxLength": 65536, "description": "Required for action=send" },
                     "model": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Optional model slug (e.g. gpt-6-sol-wm, gpt-5-6-thinking, auto)" },
-                    "reasoning_effort": { "type": "string", "enum": ["none", "zero", "minimal", "min", "low", "medium", "standard", "high", "extended", "xhigh", "max", "ultra"] },
-                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Bounded wait for response settlement on action=send (default 30000ms, max 300000ms)" }
+                    "reasoning_effort": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Explicit effort advertised by the Provider; omitted leaves selection to its owner" },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Bounded wait for response settlement on action=send (default 30000ms, max 300000ms)" },
+                    "local_only": { "type":"boolean", "description":"Observe existing local lane evidence only, without AppHost startup or remote recovery; observe only, default false" }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -154,9 +155,12 @@ fn build_extension_registry() -> ExtensionRegistry {
                 "type": "object",
                 "properties": {
                     "chat_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-                    "title": { "type": "string", "minLength": 1, "maxLength": 200 }
+                    "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "call_id": { "type": "string", "minLength": 1, "maxLength": 160 },
+                    "title_attempt_id": { "type": "string", "minLength": 64, "maxLength": 64 },
+                    "title_nonce": { "type": "string", "minLength": 32, "maxLength": 32 }
                 },
-                "required": ["chat_id", "title"],
+                "required": ["chat_id"],
                 "additionalProperties": false
             }),
             true,
@@ -248,6 +252,10 @@ fn validate_safe_id<'a>(
             )),
         },
     }
+}
+
+fn send_lane_id(call_id: &str) -> String {
+    format!("mcp-{}", sha256_hex(call_id.as_bytes()))
 }
 
 fn optional_nonempty_str<'a>(
@@ -629,6 +637,7 @@ impl TermuxChatGptServer {
                 "model",
                 "reasoning_effort",
                 "wait_ms",
+                "local_only",
             ],
         ) {
             return fail("invalid_arguments", msg);
@@ -640,6 +649,12 @@ impl TermuxChatGptServer {
             );
         };
 
+        if action != "observe" && obj.contains_key("local_only") {
+            return fail(
+                "invalid_arguments",
+                "local_only is accepted only for observe",
+            );
+        }
         match action {
             "observe" => {
                 if obj.contains_key("call_id") && validate_call_id(args).is_err() {
@@ -666,7 +681,12 @@ impl TermuxChatGptServer {
                     Ok(v) => v,
                     Err(e) => return fail("invalid_arguments", e),
                 };
-                let body = json!({ "chat_id": chat_id });
+                if obj.get("local_only").is_some_and(|v| !v.is_boolean()) {
+                    return fail("invalid_arguments", "local_only must be boolean");
+                }
+                let lane_id = obj.get("call_id").and_then(Value::as_str).map(send_lane_id);
+                let body = json!({ "chat_id": chat_id, "lane_id": lane_id,
+                    "local_only": obj.get("local_only")==Some(&Value::Bool(true)) });
                 self.finish_control(self.control_call(
                     "POST",
                     "/control/observe",
@@ -699,7 +719,8 @@ impl TermuxChatGptServer {
                     Ok(v) => v,
                     Err(e) => return fail("invalid_arguments", e),
                 };
-                let body = json!({ "chat_id": chat_id });
+                let lane_id = obj.get("call_id").and_then(Value::as_str).map(send_lane_id);
+                let body = json!({ "chat_id": chat_id, "lane_id": lane_id });
                 self.finish_control(self.control_call(
                     "POST",
                     "/control/stop",
@@ -748,20 +769,9 @@ impl TermuxChatGptServer {
             Ok(v) => v,
             Err(e) => return fail("invalid_arguments", e),
         };
-        let reasoning_effort = match obj.get("reasoning_effort") {
-            None => None,
-            Some(v) => match v.as_str() {
-                Some(
-                    eff @ ("none" | "zero" | "minimal" | "min" | "low" | "medium" | "standard"
-                    | "high" | "extended" | "xhigh" | "max" | "ultra"),
-                ) => Some(eff),
-                _ => {
-                    return fail(
-                        "invalid_arguments",
-                        "reasoning_effort must be one of none|zero|minimal|min|low|medium|standard|high|extended|xhigh|max|ultra",
-                    )
-                }
-            },
+        let reasoning_effort = match optional_nonempty_str(obj, "reasoning_effort", 128) {
+            Ok(v) => v,
+            Err(e) => return fail("invalid_arguments", e),
         };
         let wait_ms = match optional_bounded_u64(obj, "wait_ms", 0, MAX_WAIT_MS) {
             Ok(v) => v.unwrap_or(DEFAULT_WAIT_MS),
@@ -834,7 +844,9 @@ impl TermuxChatGptServer {
             }
         };
 
+        let lane_id = send_lane_id(call_id);
         let payload = json!({
+            "lane_id": lane_id,
             "chat_id": chat_id,
             "project_id": project_id,
             "prompt": prompt,
@@ -877,6 +889,7 @@ impl TermuxChatGptServer {
                         "error": match resp.status {
                             401 | 403 => "chatgpt_control_unauthorized",
                             400 => "chatgpt_control_bad_request",
+                            415 => "model_authority_generation_mismatch",
                             503 => "chatgpt_provider_unavailable",
                             _ => "chatgpt_provider_http_error",
                         },
@@ -885,33 +898,37 @@ impl TermuxChatGptServer {
                     })
                 };
 
-                // Guaranteed pre-dispatch rejections (nothing was sent to ChatGPT backend):
-                // release the freshly claimed intent so the caller can safely retry with the
-                // same call_id after resolving auth/token/host/busy state.
+                // Unreserved pre-dispatch rejections may release the intent.
+                // A durable owner rejection closes this original lane: retain
+                // the receipt and require a new call_id for a new attempt.
                 let err_code = outcome.get("error").and_then(Value::as_str).unwrap_or("");
-                let is_pre_dispatch_rejection = matches!(resp.status, 400 | 401 | 403)
-                    || matches!(
-                        err_code,
-                        "login_required"
-                            | "generation_already_active"
-                            | "completion_client_unavailable"
-                            | "host_rootfs_not_found"
-                            | "official_app_rootfs_required"
-                            | "host_profile_busy"
-                            | "prompt_required"
-                            | "prompt_invalid"
-                            | "invalid_chat_id"
-                            | "invalid_project_id"
-                            | "control_auth_required"
-                            | "control_auth_invalid"
-                            | "control_auth_rejected"
-                            | "chatgpt_control_unauthorized"
-                            | "chatgpt_control_bad_request"
-                    );
-                if is_pre_dispatch_rejection {
+                let is_pre_dispatch_rejection = matches!(resp.status, 400 | 401 | 403 | 415)
+                    || (outcome["state"] == "error" && outcome["pre_dispatch"] == true)
+                    || (resp.status >= 500
+                        && matches!(
+                            err_code,
+                            "host_rootfs_not_found"
+                                | "official_app_rootfs_required"
+                                | "host_profile_busy"
+                        ));
+                if outcome["native_pre_dispatch_durable"] == true {
+                    if outcome["lane_id"] != lane_id
+                        || outcome.get("chat_id") != Some(&json!(chat_id))
+                        || outcome.get("project_id") != Some(&json!(project_id))
+                        || outcome["pre_dispatch"] != true
+                        || outcome["generating"] != false
+                        || !matches!(outcome["state"].as_str(), Some("error" | "stopped"))
+                    {
+                        return json!({"state":"delivery_unknown","executed":"unknown",
+                            "lane_id":lane_id,"error":"native_rejection_identity_unconfirmed"});
+                    }
+                    outcome["executed"] = json!(false);
+                    outcome["retry_requires_new_call_id"] = json!(true);
+                } else if is_pre_dispatch_rejection {
                     let _ = store.release_intent(&receipt_path);
                     if let Some(o) = outcome.as_object_mut() {
                         o.insert("executed".to_owned(), json!(false));
+                        o.insert("lane_id".to_owned(), json!(lane_id));
                     }
                     return outcome;
                 }
@@ -925,7 +942,7 @@ impl TermuxChatGptServer {
                         o.insert("replay_safe".to_owned(), json!(false));
                     }
                 } else {
-                    store.prune_settled(512);
+                    store.compact_settled(512);
                 }
                 outcome
             }
@@ -936,6 +953,7 @@ impl TermuxChatGptServer {
                     "state": "delivery_unknown",
                     "executed": "unknown",
                     "error": "chatgpt_provider_transport_lost",
+                    "lane_id": lane_id,
                     "detail": detail
                 })
             }
@@ -1022,27 +1040,7 @@ impl TermuxChatGptServer {
                     CONTROL_READ_TIMEOUT,
                 ))
             }
-            "chat_rename" => {
-                if check_allowed_keys(act_args, &["chat_id", "title"]).is_err() {
-                    return self
-                        .registry
-                        .validation_error(action, "unsupported_argument_key");
-                }
-                let Ok(Some(chat_id)) = validate_safe_id(act_args, "chat_id", true) else {
-                    return self.registry.validation_error(action, "chat_id_invalid");
-                };
-                let Ok(Some(title)) = optional_nonempty_str(act_args, "title", 200) else {
-                    return self.registry.validation_error(action, "title_invalid");
-                };
-                let path = format!("/control/chats/{}/rename", url_encode(chat_id));
-                let body = json!({ "title": title.trim() });
-                self.finish_control(self.control_call(
-                    "POST",
-                    &path,
-                    Some(&body),
-                    CONTROL_READ_TIMEOUT,
-                ))
-            }
+            "chat_rename" => self.handle_chat_rename(act_args),
             "viewer_url" => {
                 if check_allowed_keys(act_args, &[]).is_err() {
                     return self
@@ -1085,6 +1083,242 @@ impl TermuxChatGptServer {
             _ => self
                 .registry
                 .validation_error(action, "unknown_extension_action"),
+        }
+    }
+
+    fn handle_chat_rename(&self, args: &Map<String, Value>) -> Value {
+        let invalid = |reason| self.registry.validation_error("chat_rename", reason);
+        if check_allowed_keys(
+            args,
+            &[
+                "chat_id",
+                "title",
+                "call_id",
+                "title_attempt_id",
+                "title_nonce",
+            ],
+        )
+        .is_err()
+        {
+            return invalid("unsupported_argument_key");
+        }
+        let Ok(Some(chat_id)) = validate_safe_id(args, "chat_id", true) else {
+            return invalid("chat_id_invalid");
+        };
+        let path = format!("/control/chats/{}/rename", url_encode(chat_id));
+        let hex = |value: &Value, len| {
+            value.as_str().is_some_and(|v| {
+                v.len() == len
+                    && v.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        };
+        let inspect = |id: &str, nonce: &str, title: Option<&str>, phase: &str| {
+            let body = json!({"phase":phase,"title_attempt_id":id,"title_nonce":nonce});
+            let receipt = self.finish_control(self.control_call(
+                "POST",
+                &path,
+                Some(&body),
+                CONTROL_READ_TIMEOUT,
+            ));
+            let pending = || json!({"state":"pending","error":"title_reconciliation_required","chat_id":chat_id,"title_attempt_id":id,"title_nonce":nonce});
+            if receipt["title_attempt_id"] != id
+                || receipt["title_nonce"] != nonce
+                || receipt["chat_id"] != chat_id
+                || receipt["title_effect_settled"] != true
+                || receipt["title_receipt_durable"] != true
+            {
+                return pending();
+            }
+            if receipt["state"] == "error" {
+                return receipt;
+            }
+            if receipt["state"] != "ok"
+                || receipt["title_verified"] != true
+                || receipt["identity_verified"] != true
+                || !receipt["account_id"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                || !receipt["user_id"].as_str().is_some_and(|s| !s.is_empty())
+                || !receipt["title"].is_string()
+                || title.is_some_and(|t| receipt["title"] != t)
+            {
+                return json!({"state":"error","error":"rename_title_unconfirmed","chat_id":chat_id,"title_attempt_id":id,"title_nonce":nonce});
+            }
+            receipt
+        };
+        let endpoint = match self.resolve_endpoint() {
+            Ok(ep) => ep,
+            Err(e) => return fail(e.code(), e.detail()),
+        };
+        let store = match self.open_receipt_store() {
+            Ok(s) => s,
+            Err(e) => return fail(e, "cannot open title transport receipt"),
+        };
+        let fingerprint_for = |title: &str| {
+            sha256_hex(
+                json!(["chat-rename-v2", endpoint.canonical_url, chat_id, title])
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        // A recovered terminal disposition must be persisted before either
+        // call-id replay or exact-token observation reports it. Both address
+        // the same existing receipt, not a second registry.
+        let settle = |attempt: &str, fp: &str, pending: &Value, mut result: Value| {
+            if result["state"] == "pending" {
+                return result;
+            }
+            result["requested_title"] = pending["requested_title"].clone();
+            match store.settle_pending(attempt, fp, pending, &result) {
+                Ok(result) => {
+                    store.compact_settled(512);
+                    result
+                }
+                Err(code) => fail(code, "title result transport receipt not committed"),
+            }
+        };
+        let recover = |attempt: &str, fp: &str, pending: &Value, title: &str| {
+            let result = inspect(
+                attempt,
+                pending["title_nonce"].as_str().expect("validated nonce"),
+                Some(title),
+                "observe",
+            );
+            settle(attempt, fp, pending, result)
+        };
+        if args.contains_key("title_attempt_id") || args.contains_key("title_nonce") {
+            if args.contains_key("title")
+                || args.contains_key("call_id")
+                || !args.get("title_attempt_id").is_some_and(|v| hex(v, 64))
+                || !args.get("title_nonce").is_some_and(|v| hex(v, 32))
+            {
+                return invalid("title_observation_invalid");
+            }
+            let attempt = args["title_attempt_id"].as_str().unwrap();
+            let receipt = store.inspect_digest(attempt, &[]);
+            // The exact token observation is local-receipt correlated.
+            // A missing/expired local identity never authorizes execution.
+            if receipt["title_attempt_id"] != attempt
+                || receipt["chat_id"] != chat_id
+                || receipt["title_nonce"] != args["title_nonce"]
+            {
+                return fail(
+                    "title_receipt_unconfirmed",
+                    "original local title receipt or exact token unavailable",
+                );
+            }
+            let Some(title) = receipt["requested_title"].as_str() else {
+                return fail(
+                    "title_receipt_unconfirmed",
+                    "original requested title unavailable",
+                );
+            };
+            let fp = fingerprint_for(title);
+            let exact = store.inspect_digest(attempt, &[&fp]);
+            if exact != receipt {
+                return fail(
+                    "title_receipt_unconfirmed",
+                    "original title transport identity changed",
+                );
+            }
+            if receipt["state"] == "pending" {
+                return recover(attempt, &fp, &receipt, title);
+            }
+            return receipt;
+        }
+        let Ok(Some(title)) = optional_nonempty_str(args, "title", 200) else {
+            return invalid("title_invalid");
+        };
+        let title = title.trim();
+        if title.is_empty() || title.chars().any(char::is_control) {
+            return invalid("title_invalid");
+        }
+        let generated;
+        let call_id = if args.contains_key("call_id") {
+            let Some(id) = args
+                .get("call_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && id.len() <= 160 && !id.contains('\0'))
+            else {
+                return invalid("call_id_invalid");
+            };
+            id
+        } else {
+            use std::io::Read;
+            let mut bytes = [0_u8; 32];
+            if std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut bytes))
+                .is_err()
+            {
+                return fail(
+                    "title_attempt_identity_unavailable",
+                    "cannot create title attempt identity",
+                );
+            }
+            generated = format!("title-{}", sha256_hex(&bytes));
+            &generated
+        };
+        let fingerprint = fingerprint_for(title);
+        // The opaque Provider attempt identity is exactly the existing
+        // call-id receipt digest. Token-only recovery needs no reverse index.
+        let attempt = sha256_hex(call_id.as_bytes());
+        match store.claim(call_id, &fingerprint, &[&fingerprint]) {
+            ReceiptClaim::Existing(v) => {
+                // Same call never invokes execute again. An observation may
+                // retire a token whose execution never reached the owner.
+                if v["state"] == "pending"
+                    && v["title_attempt_id"] == attempt
+                    && v["chat_id"] == chat_id
+                    && hex(&v["title_nonce"], 32)
+                {
+                    if v["requested_title"] != title {
+                        return fail(
+                            "title_receipt_unconfirmed",
+                            "original requested title differs",
+                        );
+                    }
+                    return recover(&attempt, &fingerprint, &v, title);
+                }
+                v
+            }
+            ReceiptClaim::Rejected(code) => fail(code, "cannot claim title transport receipt"),
+            ReceiptClaim::Acquired(receipt_path) => {
+                let body = json!({"phase":"prepare","title_attempt_id":attempt,"title":title});
+                let prepared = self.finish_control(self.control_call(
+                    "POST",
+                    &path,
+                    Some(&body),
+                    CONTROL_READ_TIMEOUT,
+                ));
+                if prepared["state"] != "prepared"
+                    || prepared["title_prepare_durable"] != true
+                    || prepared["chat_id"] != chat_id
+                    || prepared["title_attempt_id"] != attempt
+                    || !hex(&prepared["title_nonce"], 32)
+                {
+                    // A prepare never invokes a write. No execute token was published.
+                    let _ = store.release_intent(&receipt_path);
+                    return if prepared["state"] == "error" {
+                        prepared
+                    } else {
+                        fail(
+                            "title_prepare_unconfirmed",
+                            "owner did not return an exact prepared token",
+                        )
+                    };
+                }
+                let nonce = prepared["title_nonce"].as_str().unwrap();
+                let pending = json!({"state":"pending","error":"title_reconciliation_required","chat_id":chat_id,"title_attempt_id":attempt,"title_nonce":nonce,"requested_title":title});
+                if let Err(code) = store.commit(&receipt_path, &fingerprint, &pending) {
+                    return fail(
+                        code,
+                        "title token was not durably recorded; no execute issued",
+                    );
+                }
+                let result = inspect(&attempt, nonce, Some(title), "execute");
+                settle(&attempt, &fingerprint, &pending, result)
+            }
         }
     }
 
@@ -1254,10 +1488,7 @@ mod tests {
         );
         assert!(is_err);
         assert_eq!(bad["error"], "chat_id_invalid");
-        assert_eq!(
-            bad["expected_schema"]["required"],
-            json!(["chat_id", "title"])
-        );
+        assert_eq!(bad["expected_schema"]["required"], json!(["chat_id"]));
 
         // Non-loopback URL rejected fail-closed without external DNS
         srv.provider_url = Some("http://example.com:4319".to_owned());
