@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import hashlib
+import json
 import io
 import os
 from pathlib import Path
@@ -811,6 +812,22 @@ class RunitSupervisionTests(unittest.TestCase):
         }
         fail_service = {"name": None}
         events: list[tuple] = []
+        state_root = self.home / ".local/state/codex/orchestration"
+        state_root.mkdir(parents=True, mode=0o700)
+        schema = state_root / "fixture-schema"
+        schema.write_text("v1")
+        reader_checks = []
+        incompatible = {"reader": None}
+        health_root = self.home / ".local/state/codex/services/termux-orch-relay"
+        health_root.mkdir(parents=True)
+        (health_root / "health.url").write_text("http://127.0.0.1:43210")
+        health_body = {"service": "termux-orch-relay", "state_root": str(state_root)}
+        def fake_health(*args, **kwargs):
+            self.assertEqual(args[:2], ("127.0.0.1", 43210))
+            connection = mock.Mock()
+            connection.getresponse.return_value.status = 200
+            connection.getresponse.return_value.read.return_value = json.dumps(health_body).encode()
+            return connection
 
         sv_orch = self.prefix / "bin/sv-orch"
         sv_orch.write_text("#!/bin/sh\nexit 0\n")
@@ -832,6 +849,14 @@ class RunitSupervisionTests(unittest.TestCase):
         real_run = sp.run
 
         def fake_run(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and len(cmd) == 2 and cmd[1] == "status" and cmd[0] in {
+                    str(o1), str(o2), str(o3)}:
+                self.assertEqual(kwargs["env"]["ORCH_STATE_DIR"], str(state_root))
+                reader_checks.append((cmd[0], schema.read_text()))
+                if cmd[0] == incompatible["reader"] and schema.read_text() != "v1":
+                    return sp.CompletedProcess(cmd, 1, "", "unsupported Work schema")
+                return sp.CompletedProcess(cmd, 0, json.dumps({
+                    "state_root": str(state_root), "total_works": 1, "active_works": 1}), "")
             if isinstance(cmd, list) and len(cmd) >= 3 and cmd[0] == str(sv_orch):
                 act = cmd[1]
                 svc_name = Path(cmd[2]).name
@@ -841,6 +866,12 @@ class RunitSupervisionTests(unittest.TestCase):
                     live[svc_name]["state"] = "stopped"
                     live[svc_name]["pid"] = None
                 elif not (fail_service["name"] == svc_name and cur_target == str(o3)):
+                    if svc_name == "termux-orch-relay":
+                        if cur_target == str(o3):
+                            schema.write_text("round-v1")
+                        new_health = health_root / "health.next"
+                        new_health.write_text("http://127.0.0.1:43210")
+                        new_health.replace(health_root / "health.url")
                     live[svc_name]["state"] = "running"
                     live[svc_name]["pid"] = (live[svc_name]["pid"] or 7000) + 10
                     live[svc_name]["ticks"] += 100
@@ -872,12 +903,19 @@ class RunitSupervisionTests(unittest.TestCase):
             sv_bin=str(sv_orch),
             proc_reader=reader,
         )
-        orch_sup.activate("0.1.0")
+        with mock.patch("scripts.runit_service.subprocess.run", side_effect=fake_run):
+            orch_sup.activate("0.1.0")
         orch_sup.enroll(exec_args=["mcp"])
         relay_sup.enroll(exec_args=["relay"])
         self.assertEqual(orch_sup.status()["activation_state"], "active")
 
-        with mock.patch("scripts.runit_service.subprocess.run", side_effect=fake_run):
+        with (mock.patch("scripts.runit_service.subprocess.run", side_effect=fake_run),
+              mock.patch("scripts.runit_service.http.client.HTTPConnection", side_effect=fake_health)):
+            health_body["state_root"] = str(state_root / "wrong")
+            with self.assertRaisesRegex(SupervisionError, "state root mismatch"):
+                orch_sup.activate("0.1.0-new", busy_check_cmd=["true"], restart_timeout=1.0)
+            self.assertEqual(events, [])
+            health_body["state_root"] = str(state_root)
             st_ok = orch_sup.activate("0.1.0-new", busy_check_cmd=["true"], restart_timeout=1.0)
             self.assertEqual(st_ok["activation_state"], "active")
             self.assertEqual(st_ok["running_generation"]["version"], "0.1.0-new")
@@ -907,6 +945,28 @@ class RunitSupervisionTests(unittest.TestCase):
             self.assertEqual(live["termux-orch-tunnel"]["child_exes"], [str(o2)])
             self.assertEqual(live["termux-orch-relay"]["exe"], str(o2))
             self.assertEqual(o3.exists(), True)
+            # A prior reader may work before a candidate writes its new
+            # schema and fail only after partial startup. It must never be
+            # selected or started merely because its old /readyz says ready.
+            schema.write_text("v1")
+            incompatible["reader"] = str(o2)
+            events.clear()
+            reader_checks.clear()
+            with self.assertRaisesRegex(SupervisionError, "recovery incomplete.*compatibility"):
+                orch_sup.activate("0.1.0-bad", busy_check_cmd=["true"], restart_timeout=0.4)
+            self.assertEqual(schema.read_text(), "round-v1")
+            self.assertIn((str(o2), "v1"), reader_checks)
+            self.assertIn((str(o2), "round-v1"), reader_checks)
+            self.assertEqual(os.readlink(orch_sup.current_link), "generations/0.1.0-bad")
+            self.assertEqual(live["termux-orch-tunnel"]["state"], "stopped")
+            self.assertEqual(live["termux-orch-relay"]["state"], "stopped")
+            self.assertFalse(any(act == "start" and ver == "generations/0.1.0-new"
+                                 for _, act, ver in events))
+            events.clear()
+            with self.assertRaisesRegex(SupervisionError, "compatibility"):
+                orch_sup.rollback(busy_check_cmd=["true"], restart_timeout=0.4)
+            self.assertEqual(events, [])
+            self.assertEqual(os.readlink(orch_sup.current_link), "generations/0.1.0-bad")
 
 
 if __name__ == "__main__":

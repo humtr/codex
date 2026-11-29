@@ -56,6 +56,27 @@ impl RelayEngine {
                 });
             }
         }
+        // A Lead wake is an owned round, not a marker-only delivery.
+        if delivery.target == "lead" {
+            if work.owns_delivery(delivery) {
+                let round = work.lead_round.as_ref().expect("owned round");
+                if round.accepted {
+                    return Ok(Delivered);
+                }
+                if delivery.dispatch.is_some() {
+                    return Ok(defer("lead_round_acceptance_unconfirmed".to_owned()));
+                }
+            }
+            if delivery.dispatch.is_some() {
+                return Ok(defer("lead_round_owner_unconfirmed".to_owned()));
+            }
+            if !work.can_wake_lead() || !work.lead_effect_available() {
+                return Ok(defer("lead_effect_unavailable".to_owned()));
+            }
+            if pause_if_budget_exhausted(&self.ledger, work, false)? {
+                return Ok(defer("budget_exhausted".to_owned()));
+            }
+        }
         if let Some(dispatch) = &delivery.dispatch {
             let marker = format!("[ORCH_DELIVERY {}]", dispatch.lane_id);
             let confirmation = match dispatch.backend.as_str() {
@@ -202,8 +223,20 @@ impl RelayEngine {
             };
             return Ok(defer_with(error, backoff));
         }
+        if delivery.target == "lead" && pause_if_budget_exhausted(&self.ledger, work, false)? {
+            return Ok(defer("budget_exhausted".to_owned()));
+        }
         let lane_id = generate_id("delivery");
         let marker = format!("[ORCH_DELIVERY {lane_id}]");
+        if let Some(lead) = lead.as_ref() {
+            work.begin_lead_round(LeadRound::new(
+                lane_id.clone(),
+                lead,
+                LeadRoundPurpose::Wake {
+                    delivery_id: delivery.delivery_id.clone(),
+                },
+            ))?;
+        }
         delivery.dispatch = Some(DeliveryDispatch {
             backend: backend.to_owned(),
             ref_id: ref_id.clone(),
@@ -225,8 +258,16 @@ impl RelayEngine {
                 &lane_id,
                 &prompt,
             ) {
-                Ok(receipt) if crate::rollover::rejected_before_send(&receipt) => {
+                Ok(receipt) if crate::owners::rejected_before_send(&receipt, &lane_id) => {
                     delivery.dispatch = None;
+                    if delivery.target == "lead" {
+                        work.lead_round
+                            .as_mut()
+                            .expect("round recorded")
+                            .rejected_receipt(&receipt, "delivery_rejected");
+                        work.pending_deliveries[index].dispatch = None;
+                        self.ledger.save_work(work).map_err(|e| e.to_string())?;
+                    }
                     let err_code = receipt["error"]
                         .as_str()
                         .unwrap_or("delivery_rejected")
@@ -244,26 +285,16 @@ impl RelayEngine {
                     defer_with(err_code, min_backoff)
                 }
                 Ok(receipt)
-                    if receipt["state"] == "error"
-                        && delivery.target == "lead"
-                        && crate::rollover::is_context_limit_error(
-                            receipt["error"].as_str().unwrap_or_default(),
-                        ) =>
-                {
-                    delivery.dispatch = None;
-                    self.invalidate_rollover_check(&work.work_id);
-                    defer_with(
-                        receipt["error"]
-                            .as_str()
-                            .unwrap_or("context_limit")
-                            .to_owned(),
-                        2,
-                    )
-                }
-                Ok(receipt)
                     if receipt["chat_id"] == ref_id
                         && matches!(receipt["state"].as_str(), Some("settled" | "in_progress")) =>
                 {
+                    if delivery.target == "lead" {
+                        if receipt["lane_id"] != lane_id {
+                            return Ok(defer("lead_round_identity_unconfirmed".to_owned()));
+                        }
+                        work.lead_round.as_mut().expect("round recorded").accepted = true;
+                        self.ledger.save_work(work).map_err(|e| e.to_string())?;
+                    }
                     Delivered
                 }
                 Ok(_) => defer("delivery_receipt_unconfirmed".to_owned()),
@@ -281,10 +312,22 @@ impl RelayEngine {
                 None,
                 |_| Ok(()),
             ) {
-                Ok((thread, Some(_))) if thread == ref_id => Delivered,
+                Ok((thread, Some(turn))) if thread == ref_id && !turn.is_empty() => {
+                    let round = work.lead_round.as_mut().expect("round recorded");
+                    round.turn_id = Some(turn);
+                    round.accepted = true;
+                    self.ledger.save_work(work).map_err(|e| e.to_string())?;
+                    Delivered
+                }
                 Ok(_) => defer("delivery_receipt_unconfirmed".to_owned()),
                 Err(error) if error.starts_with("codex_preflight_failed: ") => {
                     delivery.dispatch = None;
+                    work.lead_round
+                        .as_mut()
+                        .expect("round recorded")
+                        .rejected(&error);
+                    work.pending_deliveries[index].dispatch = None;
+                    self.ledger.save_work(work).map_err(|e| e.to_string())?;
                     defer(error)
                 }
                 Err(error) => defer(error),

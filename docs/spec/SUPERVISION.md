@@ -98,5 +98,17 @@ in `stopped` with no running service PID.
   responds before confirming the new process identity.
 - A shared-ledger rollback also requires the prior generation to understand
   the bytes and execution state the candidate may have written before
-  readiness. Validate schema-changing upgrades and rollback separately
-  against disposable ledgers.
+  readiness. For Orch, resolve one state root from the enrolled services
+  (the canonical home default or their matching explicit
+  `ORCH_STATE_DIR` exports); a live relay's health state root must agree.
+  Under the activation lock, run the target's actual read-only `status`
+  against that root before selection, again after draining the group, and
+  run the prior reader against the post-attempt state before any automatic
+  restoration. A failed/unconfirmed reader check forbids selection or
+  restoration; keep the attempted generation stopped if the previous
+  reader cannot read its writes. A legacy binary's HTTP readiness alone
+  does not establish compatibility. Orch relay startup validates the
+  retained ledger before publishing readiness or accepting effects and
+  reports processing errors as unready. The relay companion must publish a
+  fresh health URL and pass its own readiness check before the tunnel starts. Validate schema-changing upgrades
+  and rollback separately against disposable ledgers.

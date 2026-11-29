@@ -165,6 +165,10 @@ fn main() {
                 eprintln!("termux-orch tick: relay execution unavailable: {error}");
                 std::process::exit(1);
             });
+            if let Err(error) = ledger.list_works() {
+                eprintln!("termux-orch tick: incompatible or unreadable ledger: {error}");
+                std::process::exit(1);
+            }
             if let Err(error) = relay::run_requests(&ledger, &owners, default_receipt_dir()) {
                 eprintln!("termux-orch tick: request processing failed: {error}");
                 std::process::exit(1);
@@ -378,6 +382,7 @@ mod tests {
             projects: Vec<String>,
             pending_participant: Option<(String, String)>,
             pending_participant_sends: u32,
+            lead_lanes: std::collections::HashMap<String, Value>,
             account_available: bool,
             front_updated_at_unix: u64,
             structured_review: Option<String>,
@@ -391,6 +396,7 @@ mod tests {
             projects: Vec::new(),
             pending_participant: None,
             pending_participant_sends: 0,
+            lead_lanes: Default::default(),
             account_available: true,
             front_updated_at_unix: ledger::now_unix(),
             structured_review: None,
@@ -457,7 +463,7 @@ mod tests {
                                 .filter(|(id, _)| id.as_deref() == Some("chat-l1"))
                                 .map(|(_, prompt)| json!({"role":"user","text":prompt}))
                                 .collect();
-                            json!({"state":"ok","gizmo_id":"g-p-orch1","messages":messages})
+                            json!({"state":"ok","chat_id":"chat-l1","gizmo_id":"g-p-orch1","messages":messages})
                         } else if first.contains("/rename") {
                             let cid = first
                                 .split("/control/chats/")
@@ -487,21 +493,38 @@ mod tests {
                                     Some((body["lane_id"].as_str().unwrap().to_owned(), prompt));
                                 continue;
                             }
-                            st.sends.push((cid.clone(), prompt));
-                            if drop_response {
-                                continue;
-                            }
-                            let assigned = cid.unwrap_or_else(|| {
+                            let assigned = cid.clone().unwrap_or_else(|| {
                                 if body["prompt"].as_str().unwrap_or("").contains("Lead [L1]") {
                                     "chat-l1".to_owned()
                                 } else {
                                     "chat-w1".to_owned()
                                 }
                             });
-                            json!({"state":"in_progress","chat_id":assigned,"generating":true})
+                            let lane = body["lane_id"].as_str().unwrap().to_owned();
+                            let receipt = json!({"state":"in_progress","chat_id":assigned,"lane_id":lane,"generating":true});
+                            if assigned == "chat-l1" {
+                                let observed = if cid.is_none() {
+                                    json!({"state":"settled","chat_id":assigned,"lane_id":lane,"generating":false,"message_id":"launch-answer"})
+                                } else {
+                                    receipt.clone()
+                                };
+                                st.lead_lanes.insert(lane, observed);
+                                st.sends.push((Some(assigned), prompt));
+                            } else {
+                                st.sends.push((cid, prompt));
+                            }
+                            if drop_response {
+                                continue;
+                            }
+                            receipt
                         } else if first.starts_with("POST /control/observe") {
                             let cid = body["chat_id"].as_str().unwrap_or("");
-                            if let Some((lane, _)) = st
+                            if let Some(observed) = body["lane_id"]
+                                .as_str()
+                                .and_then(|lane| st.lead_lanes.get(lane))
+                            {
+                                observed.clone()
+                            } else if let Some((lane, _)) = st
                                 .pending_participant
                                 .as_ref()
                                 .filter(|(lane, _)| cid.is_empty() && body["lane_id"] == *lane)
@@ -626,6 +649,7 @@ mod tests {
         assert_eq!(t0.participants_settled, 0);
         assert_eq!(t0.wait_sets_fired, 0);
 
+        let seq_before_audit = ledger.load_work(&wid).unwrap().last_seq;
         // The first wake includes only the oldest twenty rows. The owner
         // accepts the message and closes the connection without a receipt.
         {
@@ -668,7 +692,7 @@ mod tests {
         let work_after_wake = ledger.load_work(&wid).unwrap();
         assert_eq!(work_after_wake.budget.wakeups_used, 1);
         assert_eq!(work_after_wake.consumed_seq, 20);
-        assert_eq!(work_after_wake.last_seq, 80);
+        assert_eq!(work_after_wake.last_seq, seq_before_audit + 75 + 2);
         let (page, is_err) = handler.call_tool(
             "orch_works",
             &json!({"action":"inbox","work_id":wid,"after_seq":20,"limit":2}),
@@ -1318,6 +1342,8 @@ mod tests {
         let observe_429_bg = Arc::clone(&observe_429);
         let terminal_mode = Arc::new(AtomicUsize::new(0));
         let terminal_mode_bg = Arc::clone(&terminal_mode);
+        let legacy_stop_calls = Arc::new(AtomicUsize::new(0));
+        let legacy_stop_calls_bg = Arc::clone(&legacy_stop_calls);
         let attached_local_calls = Arc::new(AtomicUsize::new(0));
         let attached_local_calls_bg = Arc::clone(&attached_local_calls);
         let attached_remote_calls = Arc::new(AtomicUsize::new(0));
@@ -1345,7 +1371,7 @@ mod tests {
                         read_calls_bg.fetch_add(1, Ordering::AcqRel);
                         json!({
                             "state":"ok","chat_id":"chat-lead-1","gizmo_id":"proj-1",
-                            "user_turn_count":2,"messages":[]
+                            "user_turn_count":2,"messages":[{"role":"user","text":"[ORCH_DISPATCH dispatch_legacy_lead]\noriginal launch"}]
                         })
                     }
                     ("POST", "/control/observe") => {
@@ -1354,7 +1380,17 @@ mod tests {
                         let lane = args["lane_id"].as_str().unwrap_or_default();
                         let mode = terminal_mode_bg.load(Ordering::Acquire);
                         let chat = args["chat_id"].as_str().unwrap_or_default();
-                        if matches!(mode, 4 | 5) && matches!(chat, "chat-w1" | "chat-w2") {
+                        if lane == "dispatch_legacy_lead" {
+                            match mode {
+                                6 => {
+                                    json!({"state":"in_progress","lane_id":lane,"chat_id":"chat-lead-1","generating":true})
+                                }
+                                7 => {
+                                    json!({"state":"stopped","lane_id":lane,"chat_id":"chat-lead-1","generating":false})
+                                }
+                                _ => json!({"state":"not_found","generating":false}),
+                            }
+                        } else if matches!(mode, 4 | 5) && matches!(chat, "chat-w1" | "chat-w2") {
                             if args["local_only"] == true {
                                 attached_local_calls_bg.fetch_add(1, Ordering::AcqRel);
                             } else {
@@ -1401,6 +1437,12 @@ mod tests {
                         }
                     }
                     ("POST", "/control/stop") => {
+                        let args: Value =
+                            serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                        if args["lane_id"] == "dispatch_legacy_lead" {
+                            assert_eq!(args["chat_id"], "chat-lead-1");
+                            legacy_stop_calls_bg.fetch_add(1, Ordering::AcqRel);
+                        }
                         json!({"state":"error","error":"stop_unconfirmed"})
                     }
                     ("POST", "/control/send") => {
@@ -1470,6 +1512,7 @@ mod tests {
                 dispatch_id: None,
             }),
             pending_lead: None,
+            lead_round: None,
             lead_rollover: None,
             lead_replay: None,
             participants: vec![
@@ -1661,6 +1704,17 @@ mod tests {
             now_before + 45
         );
         assert!(fresh_owners.chatgpt_cooldown_remaining_secs() > 0);
+        let rejected = after_429
+            .lead_round
+            .as_ref()
+            .expect("rejected attempt retained");
+        assert_eq!(
+            rejected.disposition,
+            Some(ledger::RoundDisposition::RejectedBeforeDispatch)
+        );
+        assert!(rejected.projected);
+        assert!(rejected.retry_not_before_unix.unwrap() >= now_before + 45);
+        assert!(!after_429.lead_effect_available());
 
         // A settled 429 is lane evidence, not a second admission failure.
         // Confirm both normal stopped-worker failure and cancellation behavior
@@ -1770,6 +1824,66 @@ mod tests {
             .participants
             .iter()
             .all(|p| p.state == "cancelled"));
+
+        // Legacy bound initial launch had no retained pending_lead after
+        // its acceptance. Import its original owned lane on cancellation,
+        // wait for exact stop evidence and never mark an unknown wake settled.
+        let mut legacy = tracked_work.clone();
+        legacy.work_id = "work_legacy_cancel_0001".into();
+        legacy.schema = ledger::WORK_SCHEMA.into();
+        legacy.state = "cancelling".into();
+        legacy.participants.clear();
+        legacy.pending_deliveries.clear();
+        legacy.wait_set = None;
+        legacy.lead_round = None;
+        legacy.budget = Default::default();
+        legacy.lead.as_mut().unwrap().dispatch_id = Some("dispatch_legacy_lead".into());
+        legacy.front.latest_chat_id = None;
+        legacy.delivery_mode = "notify_only".into();
+        legacy.last_seq = 0;
+        legacy.consumed_seq = 0;
+        ledger.save_work(&legacy).unwrap();
+        terminal_mode.store(6, Ordering::Release);
+        clean_relay.process_work(&legacy.work_id).unwrap();
+        let mut active = ledger.load_work(&legacy.work_id).unwrap();
+        assert_eq!(active.state, "cancelling");
+        assert_eq!(active.schema, ledger::ROUND_SCHEMA);
+        let round = active.lead_round.as_mut().unwrap();
+        assert_eq!(round.lane_id, "dispatch_legacy_lead");
+        assert!(round.unresolved());
+        assert_eq!(legacy_stop_calls.load(Ordering::Acquire), 1);
+        terminal_mode.store(7, Ordering::Release);
+        round.next_probe_at_unix = 0;
+        ledger.save_work(&active).unwrap();
+        clean_relay.process_work(&legacy.work_id).unwrap();
+        let settled = ledger.load_work(&legacy.work_id).unwrap();
+        assert_eq!(settled.state, "cancelled");
+        assert_eq!(
+            settled.lead_round.as_ref().unwrap().disposition,
+            Some(ledger::RoundDisposition::Stopped)
+        );
+        assert!(settled.lead_round.as_ref().unwrap().projected);
+        assert_eq!(legacy_stop_calls.load(Ordering::Acquire), 1);
+
+        legacy.work_id = "work_legacy_cancel_0002".into();
+        legacy.budget.wakeups_used = 1;
+        ledger.save_work(&legacy).unwrap();
+        for _ in 0..2 {
+            clean_relay.process_work(&legacy.work_id).unwrap();
+        }
+        let unknown = ledger.load_work(&legacy.work_id).unwrap();
+        assert_eq!(unknown.state, "cancelling");
+        assert!(unknown.lead_round.is_none());
+        assert_eq!(legacy_stop_calls.load(Ordering::Acquire), 1);
+        let events = ledger.read_events(&legacy.work_id, 0, 100).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "lead.reconciliation_required")
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|e| e.kind == "work.cancelled"));
 
         stop.store(true, Ordering::Release);
         let _ = srv.join();

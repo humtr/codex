@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const WORK_SCHEMA: &str = "termux-orch-work-v1";
+pub const ROUND_SCHEMA: &str = "termux-orch-work-round-v1";
 pub const DEFAULT_MAX_WAKEUPS: u32 = 20;
 pub const DEFAULT_MAX_WALL_SECS: u64 = 14_400; // 4 hours
 pub const DEFAULT_MAX_CONCURRENT_WORKERS: u32 = 8;
@@ -369,6 +370,11 @@ pub struct ShellContinuation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaitSet {
     pub wait_id: String,
+    /// Runtime-derived, already satisfied terminal fact. Its lane records
+    /// provenance, not a dependency on the replaceable current LeadRound.
+    /// Persist/consume it with the ordinary Wait-Set, including rollover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_round: Option<String>,
     /// `"lead"` or `"front"`
     pub wake_target: String,
     #[serde(default)]
@@ -422,6 +428,132 @@ pub struct PendingDelivery {
 
 fn default_lead_rollover_turns() -> u32 {
     80
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LeadRoundPurpose {
+    Launch,
+    Wake { delivery_id: String },
+    Bootstrap,
+    Replay { through_seq: u64, final_batch: bool },
+}
+
+impl LeadRoundPurpose {
+    pub fn marker(&self, lane: &str) -> String {
+        let label = match self {
+            Self::Launch => "ORCH_DISPATCH",
+            Self::Wake { .. } => "ORCH_DELIVERY",
+            Self::Bootstrap => "ORCH_ROLLOVER",
+            Self::Replay { .. } => "ORCH_INBOX_REPLAY",
+        };
+        format!("[{label} {lane}]")
+    }
+
+    pub fn substantive(&self) -> bool {
+        matches!(
+            self,
+            Self::Launch
+                | Self::Wake { .. }
+                | Self::Replay {
+                    final_batch: true,
+                    ..
+                }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundDisposition {
+    Completed,
+    Failed,
+    Stopped,
+    RejectedBeforeDispatch,
+}
+
+/// One current execution, not another conversation binding or a second
+/// scheduler. The accepted/terminal receipt is saved before projection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeadRound {
+    pub lane_id: String,
+    pub generation: u32,
+    pub backend: String,
+    pub ref_id: String,
+    pub profile: Option<String>,
+    pub turn_id: Option<String>,
+    pub purpose: LeadRoundPurpose,
+    pub accepted: bool,
+    pub disposition: Option<RoundDisposition>,
+    pub error: Option<String>,
+    /// Absolute deadline derived once from the positively rejected attempt.
+    /// No historical observation or relay restart may reset it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_not_before_unix: Option<u64>,
+    pub projected: bool,
+    #[serde(default)]
+    pub next_probe_at_unix: u64,
+    #[serde(default)]
+    pub next_remote_observe_unix: u64,
+    #[serde(default)]
+    pub unconfirmed_reads: u32,
+}
+
+impl LeadRound {
+    pub fn new(lane_id: String, lead: &LeadBinding, purpose: LeadRoundPurpose) -> Self {
+        Self {
+            lane_id,
+            generation: lead.generation,
+            backend: lead.kind.clone(),
+            ref_id: lead.ref_id.clone(),
+            profile: lead.profile.clone(),
+            turn_id: None,
+            purpose,
+            accepted: false,
+            disposition: None,
+            error: None,
+            retry_not_before_unix: None,
+            projected: false,
+            next_probe_at_unix: 0,
+            next_remote_observe_unix: 0,
+            unconfirmed_reads: 0,
+        }
+    }
+
+    pub fn rejected(&mut self, reason: &str) {
+        self.disposition = Some(RoundDisposition::RejectedBeforeDispatch);
+        self.error = Some(truncate_chars(reason, 240));
+    }
+
+    /// Called only after the owner confirmed a synchronous no-effect receipt.
+    pub fn rejected_receipt(&mut self, receipt: &Value, fallback: &str) {
+        self.rejected(receipt["error"].as_str().unwrap_or(fallback));
+        if crate::owners::is_rate_limited(receipt) {
+            let delay = crate::owners::parse_retry_after_secs(receipt).unwrap_or(
+                if receipt["error"] == "local_rate_limit" {
+                    2
+                } else {
+                    crate::owners::DEFAULT_429_COOLDOWN_SECS
+                },
+            );
+            self.retry_not_before_unix = Some(now_unix().saturating_add(delay));
+        }
+    }
+
+    pub fn unresolved(&self) -> bool {
+        self.disposition.is_none()
+    }
+
+    pub fn ready_to_replace(&self) -> bool {
+        self.disposition.is_some() && self.projected
+    }
+
+    pub fn owns_lead(&self, lead: &LeadBinding) -> bool {
+        self.generation == lead.generation
+            && self.backend == lead.kind
+            && self.ref_id == lead.ref_id
+            && self.profile == lead.profile
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,6 +626,8 @@ pub struct WorkRecord {
     pub lead: Option<LeadBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_lead: Option<LeadBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_round: Option<LeadRound>,
     #[serde(default)]
     pub lead_rollover: Option<LeadRollover>,
     #[serde(default)]
@@ -520,7 +654,8 @@ pub struct WorkRecord {
 
 impl WorkRecord {
     fn check_schema(&self) -> io::Result<()> {
-        if self.schema == WORK_SCHEMA {
+        if self.schema == ROUND_SCHEMA || (self.schema == WORK_SCHEMA && self.lead_round.is_none())
+        {
             Ok(())
         } else {
             Err(io::Error::new(
@@ -539,6 +674,225 @@ impl WorkRecord {
 
     pub fn can_start(&self) -> bool {
         !self.is_terminal() && self.state != "cancelling"
+    }
+
+    /// The complete inventory of retained attempted scheduling records.
+    /// Legacy records can be imported only if exactly one original effect
+    /// is identifiable, and it agrees with any current round already saved.
+    pub fn retained_lead_effect(&self) -> Result<Option<LeadRound>, &'static str> {
+        let mut found: Option<LeadRound> = None;
+        let mut add = |round: LeadRound| -> Result<(), &'static str> {
+            if round.lane_id.is_empty() || !matches!(round.backend.as_str(), "chatgpt" | "codex") {
+                return Err("legacy_lead_effect_identity_unconfirmed");
+            }
+            if found.is_some() {
+                return Err("multiple_retained_lead_effects");
+            }
+            if let Some(current) = self.lead_round.as_ref() {
+                if current.lane_id != round.lane_id
+                    || current.purpose != round.purpose
+                    || current.generation != round.generation
+                    || current.backend != round.backend
+                    || current.profile != round.profile
+                    || current.ref_id != round.ref_id
+                    || round
+                        .turn_id
+                        .as_ref()
+                        .is_some_and(|turn| current.turn_id.as_ref() != Some(turn))
+                    || current.projected
+                {
+                    return Err("retained_lead_effect_conflicts_with_current_round");
+                }
+            }
+            found = Some(round);
+            Ok(())
+        };
+        if let Some(lead) = self.pending_lead.as_ref() {
+            let lane = lead
+                .dispatch_id
+                .clone()
+                .ok_or("legacy_lead_effect_identity_unconfirmed")?;
+            let mut round = LeadRound::new(lane, lead, LeadRoundPurpose::Launch);
+            round.turn_id = lead.turn_id.clone();
+            add(round)?;
+        }
+        if let Some(intent) = self.lead_rollover.as_ref().filter(|r| r.dispatched) {
+            let mut next = self
+                .lead
+                .clone()
+                .ok_or("legacy_lead_effect_identity_unconfirmed")?;
+            next.generation = next
+                .generation
+                .checked_add(1)
+                .ok_or("lead_generation_exhausted")?;
+            next.kind = "chatgpt".to_owned();
+            next.profile = None;
+            next.ref_id = intent.chat_id.clone().unwrap_or_default();
+            let mut round =
+                LeadRound::new(intent.lane_id.clone(), &next, LeadRoundPurpose::Bootstrap);
+            round.next_probe_at_unix = intent.next_probe_at_unix;
+            add(round)?;
+        }
+        if let Some(replay) = self
+            .lead_replay
+            .as_ref()
+            .filter(|r| r.dispatched_until.is_some())
+        {
+            let lead = self
+                .lead
+                .as_ref()
+                .ok_or("legacy_lead_effect_identity_unconfirmed")?;
+            let through = replay.dispatched_until.expect("dispatched replay");
+            if through <= self.consumed_seq || through > replay.through_seq {
+                return Err("legacy_lead_effect_identity_unconfirmed");
+            }
+            let purpose = LeadRoundPurpose::Replay {
+                through_seq: through,
+                final_batch: through == replay.through_seq,
+            };
+            // New records derive the attempt lane from the canonical round;
+            // only the historical format without a current round derives
+            // its lane from the historical replay marker contract.
+            let lane = self
+                .lead_round
+                .as_ref()
+                .filter(|r| r.purpose == purpose && r.owns_lead(lead))
+                .map(|r| r.lane_id.clone())
+                .unwrap_or_else(|| {
+                    format!("{}_L{}_inbox_{}", self.work_id, lead.generation, through)
+                });
+            add(LeadRound::new(lane, lead, purpose))?;
+        }
+        for delivery in self
+            .pending_deliveries
+            .iter()
+            .filter(|d| d.target == "lead" && d.dispatch.is_some())
+        {
+            let dispatch = delivery.dispatch.as_ref().expect("dispatched delivery");
+            let lead = self
+                .lead
+                .as_ref()
+                .filter(|l| {
+                    l.kind == dispatch.backend
+                        && l.ref_id == dispatch.ref_id
+                        && l.profile == dispatch.profile
+                })
+                .ok_or("legacy_delivery_identity_unconfirmed")?;
+            add(LeadRound::new(
+                dispatch.lane_id.clone(),
+                lead,
+                LeadRoundPurpose::Wake {
+                    delivery_id: delivery.delivery_id.clone(),
+                },
+            ))?;
+        }
+        if found.is_none() && self.lead_round.is_none() && self.state == "cancelling" {
+            if let Some(lead) = self.lead.as_ref() {
+                if self.budget.wakeups_used != 0 || lead.rollover_internal_turns != 0 {
+                    // V1 discarded accepted wake/replay identities. We cannot
+                    // claim the creation turn represents the last owned round.
+                    return Err("legacy_cancel_latest_lead_round_unconfirmed");
+                }
+                if let Some(dispatch) = lead.dispatch_id.as_ref() {
+                    if !dispatch.starts_with("dispatch_") || lead.ref_id.is_empty() {
+                        return Err("legacy_cancel_launch_identity_unconfirmed");
+                    }
+                    let mut round =
+                        LeadRound::new(dispatch.clone(), lead, LeadRoundPurpose::Launch);
+                    round.turn_id = lead.turn_id.clone();
+                    round.accepted = true; // the original bound launch receipt
+                    found = Some(round);
+                }
+            }
+        }
+        if let Some(round) = self.lead_round.as_ref().filter(|r| r.unresolved()) {
+            let bound = self.lead.as_ref().is_some_and(|lead| round.owns_lead(lead));
+            let valid = match round.purpose {
+                LeadRoundPurpose::Launch => bound || found.is_some(),
+                LeadRoundPurpose::Wake { .. } => bound,
+                LeadRoundPurpose::Bootstrap | LeadRoundPurpose::Replay { .. } => found.is_some(),
+            };
+            if !valid {
+                return Err("current_lead_round_owner_unconfirmed");
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn lead_effect_available(&self) -> bool {
+        self.retained_lead_effect()
+            .is_ok_and(|effect| effect.is_none())
+            && self.lead_round.as_ref().is_none_or(|r| {
+                r.ready_to_replace() && r.retry_not_before_unix.is_none_or(|at| now_unix() >= at)
+            })
+    }
+
+    pub fn can_wake_lead(&self) -> bool {
+        self.can_start() && self.state != "waiting_user" && self.retained_lead_effect().is_ok()
+    }
+
+    pub fn owns_delivery(&self, delivery: &PendingDelivery) -> bool {
+        delivery.target=="lead" && self.lead_round.as_ref().is_some_and(|round|
+            matches!(&round.purpose, LeadRoundPurpose::Wake { delivery_id } if delivery_id == &delivery.delivery_id)
+            && self.lead.as_ref().is_some_and(|lead|round.owns_lead(lead))
+            && delivery.dispatch.as_ref().is_none_or(|dispatch|dispatch.lane_id==round.lane_id
+                && dispatch.backend==round.backend && dispatch.ref_id==round.ref_id
+                && dispatch.profile==round.profile))
+    }
+
+    pub fn begin_lead_round(&mut self, round: LeadRound) -> Result<(), String> {
+        if !self.lead_effect_available() {
+            return Err("lead_round_unresolved".to_owned());
+        }
+        self.schema = ROUND_SCHEMA.to_owned();
+        self.lead_round = Some(round);
+        Ok(())
+    }
+
+    pub fn derive_lead_continuation(&mut self, now: u64) -> bool {
+        let Some(round) = self.lead_round.as_ref().filter(|r| r.ready_to_replace()) else {
+            return false;
+        };
+        if !self.can_wake_lead()
+            || !round.purpose.substantive()
+            || round.disposition == Some(RoundDisposition::RejectedBeforeDispatch)
+            || !self.lead.as_ref().is_some_and(|l| round.owns_lead(l))
+            || !self.steps.is_empty()
+            || self.lead_rollover.is_some()
+            || self.lead_replay.is_some()
+            || self.wait_set.as_ref().is_some_and(|w| w.armed)
+            || self.pending_deliveries.iter().any(|d| d.target == "lead")
+            || (self.verification_policy == VerificationPolicy::IndependentReview
+                && self.review_cwd.is_some()
+                && !self
+                    .participants
+                    .iter()
+                    .any(|p| p.role == "verifier" && p.backend != "shell"))
+        {
+            return false;
+        }
+        let all_of: Vec<_> = self
+            .participants
+            .iter()
+            .filter(|p| !p.is_terminal())
+            .map(|p| p.participant_id.clone())
+            .collect();
+        self.wait_set = Some(WaitSet {
+            wait_id: format!("round:{}", round.lane_id),
+            wake_target: "lead".to_owned(),
+            settled_round: all_of.is_empty().then(|| round.lane_id.clone()),
+            all_of,
+            any_of: vec![],
+            on_user_event: false,
+            deadline_unix: None,
+            armed: true,
+            created_at_unix: now,
+            then_verify_shell: None,
+            continuation_id: None,
+            extra: Default::default(),
+        });
+        self.state = "waiting".to_owned();
+        true
     }
 
     pub fn bind_lead(&mut self, mut lead: LeadBinding) {

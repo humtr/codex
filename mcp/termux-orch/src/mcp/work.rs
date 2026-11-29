@@ -280,6 +280,7 @@ impl OrchMcpHandler {
             },
             lead: None,
             pending_lead: None,
+            lead_round: None,
             lead_rollover: None,
             lead_replay: None,
             participants: Vec::new(),
@@ -359,6 +360,12 @@ impl OrchMcpHandler {
         if work.pending_lead.is_some() {
             return Ok(false);
         }
+        if !work.lead_effect_available() {
+            return Err(fail(
+                "lead_round_unresolved",
+                "The original Lead round must settle before replacement",
+            ));
+        }
         let kind = obj
             .get("lead_kind")
             .and_then(Value::as_str)
@@ -415,8 +422,22 @@ impl OrchMcpHandler {
                 }
                 work.account_id = Some(account);
             }
+            if crate::relay::pause_if_budget_exhausted(&self.ledger, work, false)
+                .map_err(|e| fail("ledger_write_failed", e))?
+            {
+                return Err(fail(
+                    "budget_exhausted",
+                    "Lead admission exceeds wall budget",
+                ));
+            }
             let id = generate_id("dispatch");
             lead.dispatch_id = Some(id.clone());
+            work.begin_lead_round(crate::ledger::LeadRound::new(
+                id.clone(),
+                &lead,
+                crate::ledger::LeadRoundPurpose::Launch,
+            ))
+            .map_err(|e| fail("lead_round_unresolved", e))?;
             work.pending_lead = Some(lead.clone());
             self.ledger
                 .save_work(work)
@@ -450,6 +471,8 @@ impl OrchMcpHandler {
                             if let Some(pending) = work.pending_lead.as_mut() {
                                 pending.ref_id = tid.to_owned();
                             }
+                            work.lead_round.as_mut().expect("original round").ref_id =
+                                tid.to_owned();
                             self.ledger.save_work(work).map_err(|e| e.to_string())
                         },
                     )
@@ -467,14 +490,19 @@ impl OrchMcpHandler {
                         lead.reasoning_effort.as_deref(),
                     )
                     .and_then(|receipt| {
-                        if crate::rollover::rejected_before_send(&receipt) {
+                        if crate::owners::rejected_before_send(&receipt, &id) {
                             work.pending_lead = None;
+                            work.lead_round
+                                .as_mut()
+                                .expect("original round")
+                                .rejected_receipt(&receipt, "lead_dispatch_rejected");
                             self.ledger.save_work(work).map_err(|e| e.to_string())?;
                         }
                         receipt["chat_id"]
                             .as_str()
                             .filter(|cid| {
                                 !cid.is_empty()
+                                    && receipt["lane_id"] == id
                                     && matches!(
                                         receipt["state"].as_str(),
                                         Some("settled" | "in_progress")
@@ -488,9 +516,17 @@ impl OrchMcpHandler {
                 Ok((ref_id, turn_id)) => {
                     lead.ref_id = ref_id;
                     lead.turn_id = turn_id;
+                    let round = work.lead_round.as_mut().expect("original round");
+                    round.ref_id = lead.ref_id.clone();
+                    round.turn_id = lead.turn_id.clone();
+                    round.accepted = true;
                 }
                 Err(error) if kind == "codex" && error.starts_with("codex_preflight_failed: ") => {
                     work.pending_lead = None;
+                    work.lead_round
+                        .as_mut()
+                        .expect("original round")
+                        .rejected(&error);
                     self.ledger
                         .save_work(work)
                         .map_err(|e| fail("ledger_write_failed", e.to_string()))?;

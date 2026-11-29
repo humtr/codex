@@ -136,6 +136,55 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
      `verifier.passed`, `verifier.rejected`, `user.message`,
      `user.scope_updated`, `front.rebound`, `timer.deadline`,
      `budget.exhausted`.
+   - Dispatch acknowledgement is not Lead round settlement. The Work retains
+     one canonical `lead_round` across launch, wake, replacement bootstrap and
+     Inbox replay, including its exact generation, lane, destination and
+     daemon turn when available. Reserve the round before the owner effect;
+     keep it after a successful delivery acknowledgement. The continuity
+     release uses the explicitly fenced `termux-orch-work-round-v1` schema
+     for admitted rounds, distinct from both the installed Work-v1 and the
+     later scoped-review schema. A reader that lacks this lifecycle must not
+     interpret those snapshots. Rollback requires a distinct signed reader
+     with the same lifecycle; never start the older v1-only binary on the
+     migrated state. Existing v1 Works without an attempted round remain
+     readable without inventing historical ownership.
+   - Observe the original owner, not the current chat/thread activity. A
+     known acceptance advances the frozen Inbox prefix but cannot dispose the
+     round. Persist the terminal owner receipt before projecting its stable
+     Inbox event. Unknown, conflicting or missing lane evidence retains
+     the original attempt, fences new Lead effects and reports reconciliation
+     instead of resending. The legacy Provider control protocol supplies
+     local exact-lane evidence, not durable cross-Provider-restart receipts;
+     scope and original marker readback must corroborate a terminal lane.
+     Missing original evidence is not inferred from a later idle chat.
+     The legacy control/send producer returns lane-less synchronous
+     rate-limit rejections before dispatch, but includes its lane on
+     errors after dispatch. Normalize that evidence only at the successful
+     control/send response boundary, not HTTP transport errors, observe
+     results or an ambiguous historical lane. Retain the original
+     rejection and its retry deadline; never re-admit an unsettled effect.
+     Cancellation imports a legacy bound launch only when the retained
+     binding and history establish that it is the original managed
+     attempt (not a later discarded wake/replay). Unidentifiable legacy
+     effects require reconciliation; absence of a round record is not
+     evidence of cancellation settlement.
+   - When a substantive round settles while the Work is incomplete, preserve
+     explicit pauses, terminal/cancelling states, armed Wait-Sets, fixed
+     plans, pending review and handoff intent. Otherwise derive a barrier
+     over the outstanding participant IDs, or a settled-round condition
+     when none remain. The settled-round condition is an already
+     satisfied durable fact created only from a projected substantive
+     terminal receipt, not a predicate on the mutable current round.
+     Preserve it across bootstrap and replay, like an explicit barrier;
+     consume it once under the existing wake admission fence after the
+     current effect and handoff settle. This is one continuation derived from a specific
+     terminal receipt, not a periodic watchdog. The ordinary wake budget,
+     cooldown, outbox and cursor contract apply. Bootstrap and intermediate
+     replay acknowledgements are not substantive rounds. Reconciliation and
+     terminal projection remain available while new admission is fenced.
+   - Cancellation reconciles the current owned round rather than stopping
+     the original creation turn or an unrelated later session. A pending
+     attempt is not removed merely because it could not be observed.
    - `R` advances `consumed_seq` only after confirmed wake-up dispatch receipt;
      across crashes, restarts, or `L1 -> L2` handoffs, unconsumed events
      (`seq > consumed_seq`) are preserved without loss or duplicate delivery.

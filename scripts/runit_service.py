@@ -729,7 +729,11 @@ class ServiceSupervisor:
         ensure_private_dir(log_out)
 
         env_lines = []
-        for k, v in sorted((extra_env or {}).items()):
+        effective_env = dict(extra_env or {})
+        if self.component == "mcp/termux-orch":
+            effective_env.setdefault("ORCH_STATE_DIR", str(
+                self.home / ".local/state/codex/orchestration"))
+        for k, v in sorted(effective_env.items()):
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
                 raise SupervisionError(f"invalid env key: {k!r}")
             env_lines.append(f"export {k}={shlex.quote(v)}")
@@ -767,6 +771,88 @@ class ServiceSupervisor:
             return self._activate(version, normalize_command(busy_check_cmd),
                                   normalize_command(readiness_cmd), restart_timeout)
 
+    def _orch_state_root(self, enrolled, running, timeout: float) -> Path | None:
+        if self.component != "mcp/termux-orch":
+            return None
+        roots = set()
+        default_root = self.home / ".local/state/codex/orchestration"
+        for service in enrolled:
+            # These are our generated run scripts. Interpret only the two
+            # state-root declarations, never execute or source a script.
+            exports = {}
+            for line in (service.service_dir / "run").read_text().splitlines():
+                if line.startswith(("export ORCH_STATE_DIR=", "export HOME=")):
+                    tokens = shlex.split(line)
+                    if len(tokens) != 2:
+                        raise SupervisionError("invalid Orch state-root declaration")
+                    key, value = tokens[1].split("=", 1)
+                    if key in exports or not Path(value).is_absolute():
+                        raise SupervisionError("ambiguous Orch state-root declaration")
+                    exports[key] = value
+            root = Path(exports.get("ORCH_STATE_DIR",
+                        str(Path(exports.get("HOME", str(self.home))) /
+                            ".local/state/codex/orchestration")))
+            roots.add(root)
+        if len(roots) > 1:
+            raise SupervisionError("Orch services disagree on their shared state root")
+        root = next(iter(roots), default_root)
+        # Inherited environment cannot silently redirect a live legacy
+        # relay. Its published readback corroborates the enrolled root.
+        for service, _ in running:
+            if service.service_name != "termux-orch-relay":
+                continue
+            health_path = service.state_dir / "health.url"
+            try:
+                if not regular_file(health_path) or health_path.stat().st_size > 256:
+                    raise ValueError("invalid relay health file")
+                url = health_path.read_text().strip()
+                match = re.fullmatch(r"http://127\.0\.0\.1:(\d{1,5})", url)
+                if not match or not 0 < int(match[1]) <= 65535:
+                    raise ValueError("invalid relay health URL")
+                conn = http.client.HTTPConnection("127.0.0.1", int(match[1]),
+                                                  timeout=max(0.2,min(5.0,timeout)))
+                try:
+                    conn.request("GET", "/healthz")
+                    response = conn.getresponse()
+                    if response.status != 200:
+                        raise ValueError("relay health unavailable")
+                    body = json.loads(response.read(65536))
+                finally:
+                    conn.close()
+                if (not isinstance(body, dict) or body.get("service") != "termux-orch-relay"
+                        or body.get("state_root") != str(root)):
+                    raise ValueError("live relay state root mismatch")
+            except (OSError, ValueError, http.client.HTTPException) as err:
+                raise SupervisionError(f"cannot confirm live Orch state root: {err}") from err
+        return root
+
+    def _require_compatible_reader(self, binary: str, root: Path | None, timeout: float) -> None:
+        if root is None:
+            return
+        # No retained ledger yet: no migration or rollback compatibility to
+        # check. Never create a state root just to probe an unenrolled install.
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            return
+        if root.is_symlink() or not root.is_dir():
+            raise SupervisionError("invalid Orch state root")
+        env = dict(os.environ, HOME=str(self.home), ORCH_STATE_DIR=str(root))
+        try:
+            result = subprocess.run([binary, "status"], env=env, capture_output=True,
+                                    text=True, timeout=max(0.2,min(10.0,timeout)))
+            if result.returncode != 0:
+                raise ValueError((result.stderr or result.stdout).strip()[:200] or
+                                 f"reader exit {result.returncode}")
+            value = json.loads(result.stdout)
+            if (not isinstance(value, dict) or value.get("state_root") != str(root)
+                    or type(value.get("total_works")) is not int
+                    or type(value.get("active_works")) is not int
+                    or not 0 <= value["active_works"] <= value["total_works"]):
+                raise ValueError("unconfirmed reader state root or inventory")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as err:
+            raise SupervisionError(f"Orch ledger compatibility check failed for {binary}: {err}") from err
+
     def _activate(self, version: str, busy: list[str] | None,
                   readiness: list[str] | None, timeout: float) -> dict:
         candidate = self._component_generation(version)
@@ -800,6 +886,9 @@ class ServiceSupervisor:
             if service.has_runner:
                 observation["publishes_health_url"] = service._health_file_stamp() is not None
                 observation["component_children"] = service._child_exes_for(observation)
+            elif (self.component == "mcp/termux-orch"
+                  and service.service_name == "termux-orch-relay"):
+                observation["publishes_health_url"] = True
             running.append((service, observation))
 
         current = self._read_link_version(self.current_link)
@@ -813,6 +902,8 @@ class ServiceSupervisor:
             )[0])
             for svc, info in running
         ):
+            root = self._orch_state_root(enrolled, running, timeout)
+            self._require_compatible_reader(target_exe, root, timeout)
             return self.status(readiness_cmd=readiness)
 
         runner_changed = any(
@@ -831,6 +922,8 @@ class ServiceSupervisor:
             status.update(activation_state="pending_activation", deferred_reason=reason)
             return status
 
+        orch_root = self._orch_state_root(enrolled, running, timeout)
+        self._require_compatible_reader(target_exe, orch_root, timeout)
         if not running:
             if selection_changed:
                 self._select(version, current)
@@ -855,6 +948,8 @@ class ServiceSupervisor:
         prior_previous = previous if prior == current and previous != prior else None
         if prior is None or not self._component_generation(prior)["valid"]:
             raise SupervisionError("cannot restart without a verified rollback generation")
+        self._require_compatible_reader(self._component_generation(prior)["binary_path"],
+                                        orch_root, timeout)
 
         # Stop before publishing. A stop failure must not change either link.
         stopping = []
@@ -864,13 +959,15 @@ class ServiceSupervisor:
                 stopping.append(service)
                 service._stop_service(timeout=timeout)
             quiesced = True
+            self._require_compatible_reader(target_exe, orch_root, timeout)
             if selection_changed:
                 self._select(version, current)
             self._start_group(running, target_exe, runner, readiness, timeout)
         except (SupervisionError, OSError) as err:
             try:
                 if quiesced:
-                    self._restore_group(running, prior, prior_previous, runner, readiness, timeout)
+                    self._restore_group(running, prior, prior_previous, runner, readiness, timeout,
+                                        orch_root)
                     if runner_changed:
                         raise SupervisionError("shared runner selection changed; original runner not restored")
                 else:
@@ -885,7 +982,8 @@ class ServiceSupervisor:
 
         return self.status(readiness_cmd=readiness)
 
-    def _restore_group(self, running, prior, previous, runner, readiness, timeout) -> None:
+    def _restore_group(self, running, prior, previous, runner, readiness, timeout,
+                       orch_root) -> None:
         failures = []
         for service, _ in running:
             try:
@@ -897,6 +995,10 @@ class ServiceSupervisor:
         restored = self._component_generation(prior)
         if not restored["valid"]:
             raise SupervisionError("rollback generation is no longer valid")
+        # The attempted relay may already have written a new schema even
+        # though the tunnel/readiness failed. Probe the actual old reader
+        # only after draining the attempted group, before moving either link.
+        self._require_compatible_reader(restored["binary_path"], orch_root, timeout)
         self._select(prior, previous)
         self._start_group(running, restored["binary_path"], runner, readiness, timeout)
 
@@ -1020,7 +1122,7 @@ class ServiceSupervisor:
         sv_action: str = "restart",
         require_health_url: bool = False,
     ) -> dict:
-        old_health = self._health_file_stamp() if self.has_runner else None
+        old_health = self._health_file_stamp() if self.has_runner or require_health_url else None
         self._run_sv(sv_action, timeout)
         deadline = time.monotonic() + timeout
         selected_component = self.selected_generation() if self.has_runner else None
@@ -1037,7 +1139,7 @@ class ServiceSupervisor:
                     time.sleep(0.1)
                     continue
                 remaining = deadline - time.monotonic()
-                if self.has_runner and not self._tunnel_ready(
+                if (self.has_runner or require_health_url) and not self._tunnel_ready(
                     old_health, max(0.05, min(1.0, remaining)), required=require_health_url
                 ):
                     time.sleep(0.1)

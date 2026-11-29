@@ -13,8 +13,9 @@
 //!    dispatch.
 
 use crate::ledger::{
-    generate_id, now_unix, truncate_chars, InboxEvent, Isolation, Ledger, Participant,
-    PendingDelivery, StepFailure, Verdict, Verification, VerificationPolicy, WaitSet, WorkRecord,
+    generate_id, now_unix, truncate_chars, InboxEvent, Isolation, LeadRound, LeadRoundPurpose,
+    Ledger, Participant, PendingDelivery, RoundDisposition, StepFailure, Verdict, Verification,
+    VerificationPolicy, WaitSet, WorkRecord,
 };
 use crate::owners::{OwnerClient, DEFAULT_429_COOLDOWN_SECS};
 use serde_json::json;
@@ -31,6 +32,61 @@ mod steps;
 pub use daemon::{run_relay_daemon, run_requests};
 pub use delivery::enqueue_delivery_if_absent;
 use delivery::DeliveryOutcome;
+
+/// One budget gate for Lead effects and fresh wake admission. An already
+/// charged wake may still be sent at max_wakeups, but not after wall expiry.
+/// Preserve the armed wait/outbox for an explicit budget extension.
+pub(crate) fn pause_if_budget_exhausted(
+    ledger: &Ledger,
+    work: &mut WorkRecord,
+    charge_wake: bool,
+) -> Result<bool, String> {
+    let now = now_unix();
+    let wakeups_exceeded = charge_wake && work.budget.wakeups_used >= work.budget.max_wakeups;
+    let wall_exceeded = now.saturating_sub(work.created_at_unix) >= work.budget.max_wall_secs;
+    if !wall_exceeded && !wakeups_exceeded {
+        return Ok(false);
+    }
+    if !work.can_start() {
+        return Ok(true);
+    }
+    let cause = if wakeups_exceeded {
+        format!("max_wakeups ({}) exhausted", work.budget.max_wakeups)
+    } else {
+        format!("max_wall_secs ({}s) exceeded", work.budget.max_wall_secs)
+    };
+    let id = format!(
+        "budget_trip:{}:{}",
+        work.budget.max_wakeups, work.budget.max_wall_secs
+    );
+    let (event, _) = ledger
+        .append_event_if_absent(
+            work,
+            &id,
+            "budget.exhausted",
+            "runtime",
+            &cause,
+            json!({"cause":cause}),
+        )
+        .map_err(|e| e.to_string())?;
+    work.state = "waiting_user".to_owned();
+    work.updated_at_unix = now;
+    let delivery_id = format!("budget:{}", event.seq);
+    if !ledger
+        .delivery_recorded(&work.work_id, &delivery_id)
+        .map_err(|e| e.to_string())?
+    {
+        enqueue_delivery_if_absent(work, PendingDelivery {
+            delivery_id, target:"front".to_owned(),kind:"budget_exhausted".to_owned(),
+            title:format!("[Work] {} - budget exhausted",work.title),
+            payload_text:format!("[ORCH_BUDGET_EXHAUSTED] work_id={} cause={cause}. Extend the budget or cancel explicitly.",work.work_id),
+            advance_seq_to:None,dispatch:None,receipts_tracked:true,notified:false,
+            attempts:0,next_attempt_unix:now,last_error:None,created_at_unix:now,
+        });
+    }
+    ledger.save_work(work).map_err(|e| e.to_string())?;
+    Ok(true)
+}
 
 fn relay_log(event: &str, fields: serde_json::Value) {
     eprintln!(
@@ -142,6 +198,203 @@ impl RelayEngine {
         self.owners.chatgpt_observe(&participant.ref_id)
     }
 
+    fn notice_round_reconciliation(
+        &self,
+        work: &mut WorkRecord,
+        lane: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let id = format!("lead-reconcile:{lane}");
+        let (_, fresh) = self
+            .ledger
+            .append_event_if_absent(
+                work,
+                &id,
+                "lead.reconciliation_required",
+                "runtime",
+                &format!("Original Lead round requires reconciliation: {reason}"),
+                json!({"lane_id":lane,"reason":reason}),
+            )
+            .map_err(|e| e.to_string())?;
+        if work.can_start() {
+            work.state = "waiting_user".to_owned();
+        }
+        if fresh
+            || !self
+                .ledger
+                .delivery_recorded(&work.work_id, &id)
+                .map_err(|e| e.to_string())?
+        {
+            enqueue_delivery_if_absent(
+                work,
+                PendingDelivery {
+                    delivery_id: id,
+                    target: "front".to_owned(),
+                    kind: "waiting_user".to_owned(),
+                    title: format!("{} - Lead reconciliation", work.title),
+                    payload_text: format!(
+                        "Original Lead round {lane}: {reason}. Retained; no replay."
+                    ),
+                    advance_seq_to: None,
+                    dispatch: None,
+                    receipts_tracked: true,
+                    notified: false,
+                    attempts: 0,
+                    next_attempt_unix: now_unix(),
+                    last_error: None,
+                    created_at_unix: now_unix(),
+                },
+            );
+        }
+        self.ledger.save_work(work).map_err(|e| e.to_string())
+    }
+
+    fn reconcile_lead_round(&self, work: &mut WorkRecord, now: u64) -> Result<bool, String> {
+        match work.retained_lead_effect() {
+            Ok(Some(round)) if work.lead_round.is_none() => {
+                work.schema = crate::ledger::ROUND_SCHEMA.to_owned();
+                work.lead_round = Some(round);
+                self.ledger.save_work(work).map_err(|e| e.to_string())?;
+            }
+            Ok(_) => (),
+            Err(reason) => {
+                self.notice_round_reconciliation(work, "conflicting-retained-effects", reason)?;
+                return Ok(false);
+            }
+        }
+        let Some(mut round) = work.lead_round.clone() else {
+            return Ok(false);
+        };
+        let mut active = false;
+        if round.unresolved() && now >= round.next_probe_at_unix {
+            let result = self.owners.observe_lead_round(work, &mut round);
+            match result {
+                Ok(running) => {
+                    round.unconfirmed_reads = 0;
+                    active = running;
+                    round.next_probe_at_unix = now.saturating_add(2);
+                }
+                Err(reason) => {
+                    round.next_probe_at_unix = now_unix().saturating_add(15);
+                    round.unconfirmed_reads = round.unconfirmed_reads.saturating_add(1);
+                    // Do not adopt a mismatched receipt's ref/turn.
+                    let saved = work.lead_round.as_ref().expect("same round");
+                    round.ref_id = saved.ref_id.clone();
+                    round.turn_id = saved.turn_id.clone();
+                    round.accepted = saved.accepted;
+                    round.disposition = saved.disposition;
+                    if round.unconfirmed_reads >= 3 {
+                        work.lead_round = Some(round.clone());
+                        self.ledger.save_work(work).map_err(|e| e.to_string())?;
+                        self.notice_round_reconciliation(work, &round.lane_id, &reason)?;
+                    }
+                }
+            }
+            if let Some(pending) = work.pending_lead.as_mut().filter(|l| {
+                matches!(round.purpose, LeadRoundPurpose::Launch)
+                    && l.dispatch_id.as_deref() == Some(round.lane_id.as_str())
+            }) {
+                pending.ref_id = round.ref_id.clone();
+                pending.turn_id = round.turn_id.clone();
+            }
+            if let Some(rollover) = work.lead_rollover.as_mut().filter(|r| {
+                matches!(round.purpose, LeadRoundPurpose::Bootstrap) && r.lane_id == round.lane_id
+            }) {
+                rollover.chat_id = (!round.ref_id.is_empty()).then(|| round.ref_id.clone());
+            }
+            work.lead_round = Some(round.clone());
+            self.ledger.save_work(work).map_err(|e| e.to_string())?;
+        }
+        if matches!(round.purpose, LeadRoundPurpose::Launch) {
+            if let Some(lead) = work.pending_lead.clone().filter(|l| {
+                l.dispatch_id.as_deref() == Some(round.lane_id.as_str())
+                    && l.generation == round.generation
+            }) {
+                if round.accepted
+                    && !round.ref_id.is_empty()
+                    && work.can_start()
+                    && matches!(round.disposition, None | Some(RoundDisposition::Completed))
+                {
+                    work.bind_lead(lead);
+                    self.ledger.save_work(work).map_err(|e| e.to_string())?;
+                } else if !round.unresolved() {
+                    work.pending_lead = None;
+                    self.ledger.save_work(work).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(active)
+    }
+
+    fn project_lead_round(&self, work: &mut WorkRecord, now: u64) -> Result<(), String> {
+        if work.retained_lead_effect().is_err() {
+            return Ok(());
+        }
+        let Some(round) = work
+            .lead_round
+            .clone()
+            .filter(|r| !r.unresolved() && !r.projected)
+        else {
+            return Ok(());
+        };
+        if work.pending_lead.is_some()
+            || work
+                .pending_deliveries
+                .iter()
+                .any(|d| work.owns_delivery(d) && d.dispatch.is_some())
+            || (matches!(round.purpose, LeadRoundPurpose::Bootstrap)
+                && work.lead_rollover.as_ref().is_some_and(|r| r.dispatched))
+            || (matches!(round.purpose, LeadRoundPurpose::Replay { .. })
+                && work
+                    .lead_replay
+                    .as_ref()
+                    .is_some_and(|r| r.dispatched_until.is_some()))
+        {
+            return Ok(());
+        }
+        let disposition = round.disposition.expect("terminal round");
+        let kind = if matches!(round.purpose, LeadRoundPurpose::Launch)
+            && disposition != RoundDisposition::Completed
+        {
+            "lead.dispatch_failed"
+        } else {
+            "lead.round_settled"
+        };
+        let data = json!({"lane_id":round.lane_id,"generation":round.generation,"backend":round.backend,
+            "ref_id":round.ref_id,"turn_id":round.turn_id,"purpose":round.purpose,
+            "disposition":disposition,"error":round.error});
+        let (event, _) = self
+            .ledger
+            .append_event_if_absent(
+                work,
+                &format!("lead-round:{}", round.lane_id),
+                kind,
+                "runtime",
+                &format!(
+                    "L{} original round settled: {:?}",
+                    round.generation, disposition
+                ),
+                data.clone(),
+            )
+            .map_err(|e| e.to_string())?;
+        if event.kind != kind || event.data != data {
+            return Err("lead_round_disposition_event_conflict".into());
+        }
+        if kind == "lead.dispatch_failed"
+            && work.can_start()
+            && !work.lead.as_ref().is_some_and(|l| round.owns_lead(l))
+        {
+            self.notice_round_reconciliation(
+                work,
+                &round.lane_id,
+                "Lead launch did not establish a usable binding",
+            )?;
+        }
+        work.lead_round.as_mut().expect("same round").projected = true;
+        work.derive_lead_continuation(now);
+        self.ledger.save_work(work).map_err(|e| e.to_string())
+    }
+
     pub fn tick_once(&self) -> TickSummary {
         let mut summary = TickSummary::default();
         let Ok(ids) = self.ledger.list_work_ids() else {
@@ -168,6 +421,7 @@ impl RelayEngine {
         let mut work = self.ledger.load_work(work_id).map_err(|e| e.to_string())?;
         let mut summary = TickSummary::default();
         if work.is_terminal()
+            && work.lead_effect_available()
             && work.pending_deliveries.is_empty()
             && (work.lead_replay.is_none() || work.state == "cancelled")
         {
@@ -177,36 +431,9 @@ impl RelayEngine {
         let mut dirty = false;
         let now = now_unix();
 
-        // A missing dispatch response may still represent accepted work.
+        let active_round = self.reconcile_lead_round(&mut work, now)?;
+        // Worker recovery remains independent of the current Lead effect.
         if !work.is_terminal() {
-            if let Some(mut lead) = work.pending_lead.clone() {
-                if lead.kind == "codex" && lead.ref_id.is_empty() {
-                    work.pending_lead = None;
-                    self.ledger
-                        .append_event_if_absent(
-                            &mut work,
-                            &format!("dispatch-failed:{}", lead.dispatch_id.unwrap_or_default()),
-                            "lead.dispatch_failed",
-                            "runtime",
-                            "Codex Lead dispatch stopped before turn/start",
-                            json!({"generation":lead.generation}),
-                        )
-                        .map_err(|error| error.to_string())?;
-                    dirty = true;
-                } else if let Some((ref_id, turn_id)) = self.owners.reconcile_model_dispatch(
-                    &lead.kind,
-                    lead.profile.as_deref(),
-                    &lead.ref_id,
-                    lead.dispatch_id.as_deref().unwrap_or_default(),
-                    work.account_id.as_deref(),
-                    work.project_id.as_deref(),
-                ) {
-                    lead.ref_id = ref_id;
-                    lead.turn_id = turn_id;
-                    work.bind_lead(lead);
-                    self.ledger.save_work(&work).map_err(|e| e.to_string())?;
-                }
-            }
             for participant in &mut work.participants {
                 if participant.state != "dispatching" {
                     continue;
@@ -229,7 +456,7 @@ impl RelayEngine {
                 }
             }
             if work.state == "cancelling" {
-                self.progress_cancellation(&mut work)?;
+                self.progress_cancellation(&mut work, active_round)?;
             }
             let mut newly_settled: Vec<(usize, String, String)> = Vec::new();
             for (idx, p) in work.participants.iter().enumerate() {
@@ -424,11 +651,11 @@ impl RelayEngine {
             dirty = false;
         }
         if work.can_start() {
-            if let Some(wait) = work
-                .wait_set
-                .clone()
-                .filter(|w| w.armed && w.then_verify_shell.is_some())
-            {
+            if let Some(wait) = work.wait_set.clone().filter(|w| {
+                w.armed
+                    && w.then_verify_shell.is_some()
+                    && (work.state != "waiting_user" || w.continuation_id.is_some())
+            }) {
                 self.continue_with_shell(&mut work, &wait, now)?;
             }
         }
@@ -476,26 +703,44 @@ impl RelayEngine {
                 }
             }
         }
+        self.project_lead_round(&mut work, now)?;
         let rollover = crate::rollover::Rollover::new(&self.ledger, &self.owners);
-        if work.can_start()
-            && work.state != "waiting_user"
-            && work.pending_lead.is_none()
-            && work.lead_rollover.is_some()
+        if work.pending_lead.is_none()
+            && work.retained_lead_effect().is_ok()
+            && work.lead_rollover.as_ref().is_some_and(|intent| {
+                (intent.dispatched
+                    && work.lead_round.as_ref().is_some_and(|r| {
+                        !r.unresolved() && matches!(r.purpose, LeadRoundPurpose::Bootstrap)
+                    }))
+                    || (!intent.dispatched && work.can_wake_lead() && work.lead_effect_available())
+            })
         {
             rollover
                 .advance(&mut work)
                 .map_err(|e| format!("lead rollover advance failed: {e}"))?;
-            return Ok(summary);
+            self.project_lead_round(&mut work, now_unix())?;
         }
-        if !matches!(work.state.as_str(), "cancelling" | "cancelled") && work.lead_replay.is_some()
+        if work.retained_lead_effect().is_ok()
+            && work.lead_replay.as_ref().is_some_and(|replay| {
+                (replay.dispatched_until.is_some()
+                    && work.lead_round.as_ref().is_some_and(|r| {
+                        !r.unresolved() && matches!(r.purpose, LeadRoundPurpose::Replay { .. })
+                    }))
+                    || (replay.dispatched_until.is_none()
+                        && work.can_wake_lead()
+                        && work.lead_effect_available())
+            })
         {
             rollover
                 .replay(&mut work)
                 .map_err(|e| format!("lead replay failed: {e}"))?;
-            return Ok(summary);
+            self.project_lead_round(&mut work, now_unix())?;
         }
-        if work.can_start()
+        if work.can_wake_lead()
+            && work.lead_effect_available()
             && work.pending_lead.is_none()
+            && work.lead_rollover.is_none()
+            && work.lead_replay.is_none()
             && work.lead.as_ref().is_some_and(|l| l.kind == "chatgpt")
         {
             let threshold_due =
@@ -514,8 +759,14 @@ impl RelayEngine {
             }
         }
 
-        // 2. Evaluate armed Wait-Set.
-        if work.can_start() && work.pending_lead.is_none() {
+        // 2. Only a settled round can admit the next Lead wake.
+        if work.can_start()
+            && work.state != "waiting_user"
+            && work.pending_lead.is_none()
+            && work.lead_effect_available()
+            && work.lead_rollover.is_none()
+            && work.lead_replay.is_none()
+        {
             // Only one delivery may own the next Inbox prefix. Otherwise a
             // newly armed Wait-Set can advance past an earlier deferred wake.
             if let Some(ws) = work.wait_set.clone().filter(|w| {
@@ -530,55 +781,8 @@ impl RelayEngine {
                         .map_err(|e| e.to_string())?;
                 let reason = evaluate_wait_set(&work, &ws, user_event, now);
                 if let Some(trigger_reason) = reason {
-                    let wall_exceeded =
-                        now.saturating_sub(work.created_at_unix) > work.budget.max_wall_secs;
-                    let wakeups_exceeded = work.budget.wakeups_used >= work.budget.max_wakeups;
-                    if wall_exceeded || wakeups_exceeded {
-                        if let Some(w) = work.wait_set.as_mut() {
-                            w.armed = false;
-                        }
-                        work.state = "waiting_user".to_owned();
-                        work.updated_at_unix = now;
-                        let cause = if wakeups_exceeded {
-                            format!("max_wakeups ({}) exhausted", work.budget.max_wakeups)
-                        } else {
-                            format!("max_wall_secs ({}s) exceeded", work.budget.max_wall_secs)
-                        };
-                        let budget_ev_id = format!("budget_trip:{}", work.budget.wakeups_used);
-                        let _ = self.ledger.append_event_if_absent(
-                            &mut work,
-                            &budget_ev_id,
-                            "budget.exhausted",
-                            "runtime",
-                            &cause,
-                            json!({ "cause": cause }),
-                        );
-                        let budget_del_id = format!("budget:{}", work.last_seq);
-                        let budget_title = format!("[Work] {} — 예산 상한 도달", work.title);
-                        let budget_payload = format!(
-                            "[ORCH_BUDGET_EXHAUSTED] work_id={}\n사유: {cause}\n\n계속 진행하려면 `orch_call(budget_extend)`로 예산을 연장하거나 `orch_work(cancel)`로 종료해 주세요.",
-                            work.work_id
-                        );
-                        enqueue_delivery_if_absent(
-                            &mut work,
-                            PendingDelivery {
-                                delivery_id: budget_del_id,
-                                target: "front".to_owned(),
-                                kind: "budget_exhausted".to_owned(),
-                                title: budget_title,
-                                payload_text: budget_payload,
-                                advance_seq_to: None,
-                                dispatch: None,
-                                receipts_tracked: true,
-                                notified: false,
-                                attempts: 0,
-                                next_attempt_unix: now,
-                                last_error: None,
-                                created_at_unix: now,
-                            },
-                        );
+                    if pause_if_budget_exhausted(&self.ledger, &mut work, true)? {
                         summary.budget_trips += 1;
-                        dirty = true;
                     } else if now
                         >= work
                             .budget
@@ -668,28 +872,72 @@ impl RelayEngine {
         let mut index = 0;
         while index < work.pending_deliveries.len() {
             let mut delivery = work.pending_deliveries[index].clone();
-            if delivery.next_attempt_unix > now {
+            if delivery.target == "lead"
+                && !work.owns_delivery(&delivery)
+                && (!work.can_wake_lead()
+                    || !work.lead_effect_available()
+                    || work.lead_rollover.is_some()
+                    || work.lead_replay.is_some())
+            {
+                index += 1;
+                continue;
+            }
+            if delivery.target == "lead" && work.retained_lead_effect().is_err() {
+                index += 1;
+                continue;
+            }
+            if delivery.next_attempt_unix > now
+                && !(work.owns_delivery(&delivery)
+                    && delivery.dispatch.is_some()
+                    && work.lead_round.as_ref().is_some_and(|r| r.accepted))
+            {
                 index += 1;
                 continue;
             }
             match self.attempt_delivery(&mut work, index, &mut delivery)? {
                 DeliveryOutcome::Delivered => {
-                    if let Some(seq) = delivery.advance_seq_to {
-                        work.consumed_seq = work.consumed_seq.max(seq);
+                    if work.state != "cancelling" && work.state != "cancelled" {
+                        if let Some(seq) = delivery.advance_seq_to {
+                            work.consumed_seq = work.consumed_seq.max(seq);
+                        }
                     }
                     let kind = if delivery.target == "front" {
                         "delivery.front_sent"
                     } else {
                         "wakeup.lead_sent"
                     };
-                    self.ledger.append_event_if_absent(
-                        &mut work,
-                        &format!("delivered:{}", delivery.delivery_id),
-                        kind,
-                        "runtime",
-                        &format!("{} delivered ({})", delivery.kind, delivery.target),
-                        json!({"delivery_id": delivery.delivery_id, "target": delivery.target, "kind": delivery.kind}),
-                    ).map_err(|e| e.to_string())?;
+                    let mut data = json!({"delivery_id":delivery.delivery_id,"target":delivery.target,"kind":delivery.kind});
+                    if delivery.target == "lead" {
+                        let round = work
+                            .lead_round
+                            .as_ref()
+                            .filter(|r| r.accepted && work.owns_delivery(&delivery))
+                            .ok_or("lead_delivery_owner_unconfirmed")?;
+                        data["lane_id"] = json!(round.lane_id);
+                        data["generation"] = json!(round.generation);
+                        data["turn_id"] = json!(round.turn_id);
+                    }
+                    let (event, _) = self
+                        .ledger
+                        .append_event_if_absent(
+                            &mut work,
+                            &format!("delivered:{}", delivery.delivery_id),
+                            kind,
+                            "runtime",
+                            &format!("{} delivered ({})", delivery.kind, delivery.target),
+                            data.clone(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let legacy_ack = delivery.target == "lead"
+                        && event.data.get("lane_id").is_none()
+                        && event.data
+                            == json!({"delivery_id":delivery.delivery_id,"target":delivery.target,"kind":delivery.kind});
+                    if event.kind != kind
+                        || event.actor != "runtime"
+                        || (event.data != data && !legacy_ack)
+                    {
+                        return Err("delivery_receipt_projection_conflict".into());
+                    }
                     relay_log(
                         "delivery_sent",
                         json!({
@@ -761,7 +1009,9 @@ impl RelayEngine {
                             "reason": truncate_chars(&reason, 120)
                         }),
                     );
-                    work.state = "waiting_user".to_owned();
+                    if work.can_start() {
+                        work.state = "waiting_user".to_owned();
+                    }
                     work.pending_deliveries.remove(index);
                     summary.deliveries_deferred += 1;
                 }
@@ -769,10 +1019,15 @@ impl RelayEngine {
             work.updated_at_unix = now_unix();
             self.ledger.save_work(&work).map_err(|e| e.to_string())?;
         }
+        self.project_lead_round(&mut work, now_unix())?;
         Ok(summary)
     }
 
-    fn progress_cancellation(&self, work: &mut WorkRecord) -> Result<(), String> {
+    fn progress_cancellation(
+        &self,
+        work: &mut WorkRecord,
+        active_round: bool,
+    ) -> Result<(), String> {
         for participant in work.participants.iter_mut().filter(|p| !p.is_terminal()) {
             let stopped = if participant.backend == "shell" {
                 crate::shell_job::ShellJob::new(&self.ledger, &work.work_id, &participant.ref_id)
@@ -793,17 +1048,36 @@ impl RelayEngine {
                 participant.updated_at_unix = now_unix();
             }
         }
-        let lead_settled = work.pending_lead.is_none()
-            && work.lead.as_ref().is_none_or(|lead| {
-                self.stop_model_launch(
-                    &lead.kind,
-                    &lead.ref_id,
-                    lead.profile.as_deref(),
-                    lead.dispatch_id.as_deref(),
-                    lead.turn_id.as_deref(),
-                    work.account_id.as_deref(),
-                )
-            });
+        let lead_settled = work.retained_lead_effect().is_ok_and(|retained| {
+            work.lead_round
+                .as_ref()
+                .map_or(retained.is_none(), |r| !r.unresolved())
+        });
+        if active_round && !lead_settled {
+            if let Some(round) = work
+                .lead_round
+                .as_ref()
+                .filter(|r| r.accepted && !r.ref_id.is_empty())
+            {
+                if round.backend == "chatgpt"
+                    && work.account_id.as_deref().is_some_and(|a| {
+                        self.owners
+                            .chatgpt_account_id()
+                            .is_ok_and(|actual| actual == a)
+                    })
+                {
+                    let _ = self.owners.chatgpt_stop_lane(&round.lane_id, &round.ref_id);
+                } else if round.backend == "codex" {
+                    if let Some(turn) = round.turn_id.as_deref() {
+                        let _ = self.owners.codex_interrupt_turn(
+                            round.profile.as_deref(),
+                            &round.ref_id,
+                            turn,
+                        );
+                    }
+                }
+            }
+        }
         if lead_settled && work.participants.iter().all(Participant::is_terminal) {
             work.state = "cancelled".to_owned();
             self.ledger
@@ -1125,6 +1399,13 @@ fn evaluate_wait_set(
 ) -> Option<String> {
     if user_event {
         return Some("user_event".to_owned());
+    }
+    // derive_lead_continuation records this fact only after the exact
+    // terminal receipt projects. It remains true after bootstrap/replay
+    // replace the current round. The caller already fences new effects on
+    // the current round, handoff, pause, budget and existing delivery.
+    if ws.settled_round.is_some() {
+        return Some("settled_lead_round".to_owned());
     }
     if !ws.all_of.is_empty() {
         let all_done = ws.all_of.iter().all(|pid| {

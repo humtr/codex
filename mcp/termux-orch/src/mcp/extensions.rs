@@ -117,6 +117,7 @@ impl OrchMcpHandler {
                 }
                 if work.state == "waiting_user" {
                     work.state = "running".to_owned();
+                    work.derive_lead_continuation(now_unix());
                 }
                 work.updated_at_unix = now_unix();
                 if let Err(e) = self.ledger.save_work(&work) {

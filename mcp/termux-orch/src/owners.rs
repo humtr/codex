@@ -132,6 +132,47 @@ pub fn is_rate_limited(val: &Value) -> bool {
         )
 }
 
+fn normalize_legacy_send_rejection(receipt: &mut Value) {
+    if receipt["state"] == "error"
+        && receipt.get("pre_dispatch").is_none()
+        && receipt.get("lane_id").is_none()
+        && receipt.get("chat_id").is_none()
+        && receipt["terminal_turn"] != true
+        && receipt["generating"] != true
+        && matches!(
+            receipt["error"].as_str(),
+            Some("backend_http_429" | "local_rate_limit")
+        )
+    {
+        // Provider v3 returns these lane-less errors synchronously before
+        // startCompletionStream; post-dispatch errors include their lane.
+        // This function is never called for an HTTP error envelope or observe.
+        receipt["pre_dispatch"] = json!(true);
+    }
+}
+
+pub(crate) fn rejected_before_send(receipt: &Value, lane: &str) -> bool {
+    receipt["state"] == "error"
+        && receipt["terminal_turn"] != true
+        && receipt["generating"] != true
+        && (receipt["lane_id"].is_null() || receipt["lane_id"] == lane)
+        && (receipt["pre_dispatch"] == true
+            || (receipt.get("pre_dispatch").is_none()
+                && receipt["lane_id"].is_null()
+                && receipt["chat_id"].is_null()
+                && matches!(
+                    receipt["error"].as_str().unwrap_or_default(),
+                    "pinned_account_mismatch"
+                        | "pinned_account_unavailable"
+                        | "pinned_project_mismatch"
+                        | "login_required"
+                        | "too_many_active_generations"
+                        | "completion_client_unavailable"
+                        | "prompt_required"
+                        | "generation_already_active"
+                )))
+}
+
 impl OwnerClient {
     pub fn new(cfg: OwnerConfig) -> Self {
         Self {
@@ -226,6 +267,7 @@ impl OwnerClient {
                     "state": "error",
                     "error": "backend_http_429",
                     "detail": "OwnerGate cooldown active",
+                    "pre_dispatch": path=="/control/send",
                     "retry_after": rem.to_string()
                 }));
             }
@@ -261,7 +303,10 @@ impl OwnerClient {
             }));
         }
         if (200..300).contains(&resp.status) {
-            let val = resp.json.unwrap_or_else(|| json!({ "raw": resp.raw_text }));
+            let mut val = resp.json.unwrap_or_else(|| json!({ "raw": resp.raw_text }));
+            if method == "POST" && path == "/control/send" {
+                normalize_legacy_send_rejection(&mut val);
+            }
             if val["terminal_turn"] == true && path == "/control/observe" {
                 return Ok(val);
             }
@@ -503,6 +548,129 @@ impl OwnerClient {
             .ok_or_else(|| "chatgpt_account_unavailable".to_owned())
     }
 
+    /// The installed legacy Provider gives local exact-lane evidence,
+    /// not a durable terminal receipt after AppHost loss. Confirm the
+    /// original scope and marker once before settling a positive terminal
+    /// lane; never substitute the latest unrelated assistant message.
+    pub(crate) fn observe_lead_round(
+        &self,
+        work: &crate::ledger::WorkRecord,
+        round: &mut crate::ledger::LeadRound,
+    ) -> Result<bool, String> {
+        use crate::ledger::RoundDisposition;
+        if round.backend == "chatgpt" {
+            let value = self.chatgpt_observe_lane(&round.lane_id)?;
+            if value["lane_id"] != round.lane_id {
+                return Err("lead_round_original_lane_unconfirmed".to_owned());
+            }
+            let reference = value["chat_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("lead_round_chat_unconfirmed")?;
+            if !round.ref_id.is_empty() && round.ref_id != reference {
+                return Err("lead_round_chat_mismatch".to_owned());
+            }
+            let state = value["state"].as_str().unwrap_or_default();
+            if state == "in_progress" && value["generating"] == true {
+                // A local reservation can precede remote send. It establishes
+                // ownership, not delivery of an Inbox prefix.
+                round.ref_id = reference.to_owned();
+                if !round.accepted {
+                    self.confirm_round_marker(work, round)?;
+                    round.accepted = true;
+                }
+                return Ok(true);
+            }
+            if value["generating"] != false {
+                return Err("lead_round_disposition_unconfirmed".to_owned());
+            }
+            // The old error field describes a local stream outcome, which
+            // may be transport loss rather than remote terminal failure.
+            // Only a known exact successful/confirmed stopped lane can
+            // settle here. No error is a replay authorization.
+            let disposition = match state {
+                "settled" => RoundDisposition::Completed,
+                "stopped" => RoundDisposition::Stopped,
+                _ => return Err("lead_round_disposition_unconfirmed".to_owned()),
+            };
+            round.ref_id = reference.to_owned();
+            self.confirm_round_marker(work, round)?;
+            if disposition == RoundDisposition::Completed
+                && value["message_id"].as_str().is_none_or(str::is_empty)
+            {
+                return Err("lead_round_terminal_message_unconfirmed".to_owned());
+            }
+            round.accepted = true;
+            round.disposition = Some(disposition);
+            Ok(false)
+        } else if round.backend == "codex" {
+            if round.ref_id.is_empty() {
+                // thread ID is persisted before turn/start by the existing
+                // execution owner. Without it no model turn could start.
+                if !matches!(round.purpose, crate::ledger::LeadRoundPurpose::Launch) {
+                    return Err("lead_round_thread_unconfirmed".to_owned());
+                }
+                round.rejected("Codex dispatch stopped before turn/start");
+                return Ok(false);
+            }
+            if round.turn_id.is_none() {
+                round.turn_id = self.codex_find_marked_turn(
+                    round.profile.as_deref(),
+                    &round.ref_id,
+                    &round.purpose.marker(&round.lane_id),
+                )?;
+            }
+            let turn = round
+                .turn_id
+                .as_deref()
+                .ok_or("lead_round_turn_unconfirmed")?;
+            let obs =
+                self.codex_observe_turn(round.profile.as_deref(), &round.ref_id, Some(turn))?;
+            round.disposition = match obs.turn_status.as_deref() {
+                Some("completed") => Some(RoundDisposition::Completed),
+                Some("failed") => Some(RoundDisposition::Failed),
+                Some("interrupted") => Some(RoundDisposition::Stopped),
+                Some("inProgress") => None,
+                _ => return Err("lead_round_turn_unconfirmed".to_owned()),
+            };
+            round.accepted = true;
+            Ok(round.unresolved())
+        } else {
+            Err("unsupported_lead_round_backend".to_owned())
+        }
+    }
+
+    fn confirm_round_marker(
+        &self,
+        work: &crate::ledger::WorkRecord,
+        round: &crate::ledger::LeadRound,
+    ) -> Result<(), String> {
+        if work.account_id.as_deref() != Some(self.chatgpt_account_id()?.as_str()) {
+            return Err("lead_round_account_mismatch".to_owned());
+        }
+        let chat = self.chatgpt_read_chat(&round.ref_id, 100)?;
+        let marker = round.purpose.marker(&round.lane_id);
+        if chat["state"] != "ok"
+            || chat["chat_id"] != round.ref_id
+            || chat.get("gizmo_id") != Some(&json!(work.project_id))
+            || chat["messages"].as_array().is_none_or(|messages| {
+                messages
+                    .iter()
+                    .filter(|m| {
+                        m["role"] == "user"
+                            && m["text"]
+                                .as_str()
+                                .is_some_and(|s| s.lines().next() == Some(marker.as_str()))
+                    })
+                    .count()
+                    != 1
+            })
+        {
+            return Err("lead_round_marker_scope_unconfirmed".to_owned());
+        }
+        Ok(())
+    }
+
     pub fn chatgpt_observe_lane(&self, lane_id: &str) -> Result<Value, String> {
         self.control_call(
             "POST",
@@ -707,6 +875,9 @@ impl OwnerClient {
             .map_err(|e| e.to_string())?;
         client.close();
         let thread = raw.get("thread").unwrap_or(&raw);
+        if thread["id"] != thread_id {
+            return Err("codex_observation_thread_mismatch".to_owned());
+        }
         let status_type = thread
             .get("status")
             .and_then(|s| s.get("type"))
@@ -760,28 +931,41 @@ impl OwnerClient {
             .read_thread_raw(thread_id, true)
             .map_err(|e| e.to_string())?;
         client.close();
-        Ok(raw.get("thread").unwrap_or(&raw)["turns"]
+        let thread = raw.get("thread").unwrap_or(&raw);
+        if thread["id"] != thread_id {
+            return Err("codex_observation_thread_mismatch".to_owned());
+        }
+        let mut found = thread["turns"]
             .as_array()
-            .and_then(|turns| {
-                turns.iter().find(|turn| {
-                    turn["items"].as_array().is_some_and(|items| {
-                        items.iter().any(|item| {
-                            item["type"] == "userMessage"
-                                && item["content"]
-                                    .as_array()
-                                    .and_then(|content| content.first())
-                                    .is_some_and(|part| {
-                                        part["type"] == "text"
-                                            && part["text"].as_str().is_some_and(|text| {
-                                                text.lines().next() == Some(marker)
-                                            })
-                                    })
-                        })
+            .ok_or("codex_turn_history_unconfirmed")?
+            .iter()
+            .filter(|turn| {
+                turn["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item["type"] == "userMessage"
+                            && item["content"]
+                                .as_array()
+                                .and_then(|parts| parts.first())
+                                .is_some_and(|part| {
+                                    part["type"] == "text"
+                                        && part["text"]
+                                            .as_str()
+                                            .is_some_and(|text| text.lines().next() == Some(marker))
+                                })
                     })
                 })
-            })
-            .and_then(|turn| turn["id"].as_str())
-            .map(ToOwned::to_owned))
+            });
+        let Some(turn) = found.next() else {
+            return Ok(None);
+        };
+        if found.next().is_some() {
+            return Err("codex_delivery_marker_ambiguous".to_owned());
+        }
+        turn["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|id| Some(id.to_owned()))
+            .ok_or("codex_marked_turn_identity_unconfirmed".to_owned())
     }
 
     pub fn codex_rename_thread(
@@ -986,6 +1170,32 @@ fn build_codex_turn_start_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_send_rejection_is_normalized_only_from_positive_direct_receipt() {
+        for code in ["backend_http_429", "local_rate_limit"] {
+            let mut receipt =
+                json!({"state":"error","error":code,"detail":"legacy pre-send","retry_after":"45"});
+            assert!(!rejected_before_send(&receipt, "original"));
+            normalize_legacy_send_rejection(&mut receipt);
+            assert!(rejected_before_send(&receipt, "original"));
+            let mut round_error =
+                json!({"state":"error","error":code,"lane_id":"original","chat_id":"chat"});
+            normalize_legacy_send_rejection(&mut round_error);
+            assert!(!rejected_before_send(&round_error, "original"));
+        }
+        for mut receipt in [
+            json!({"state":"error","error":"backend_http_429","terminal_turn":true}),
+            json!({"state":"error","error":"backend_http_429","chat_id":"other"}),
+            json!({"state":"error","error":"backend_http_429","pre_dispatch":false}),
+            json!({"state":"error","error":"backend_http_429","pre_dispatch":true,"lane_id":"other"}),
+            json!({"state":"error","error":"backend_http_429","pre_dispatch":true,"generating":true}),
+            json!({"state":"error","error":"backend_http_429","pre_dispatch":true,"terminal_turn":true}),
+        ] {
+            normalize_legacy_send_rejection(&mut receipt);
+            assert!(!rejected_before_send(&receipt, "original"), "{receipt}");
+        }
+    }
 
     #[test]
     fn codex_turn_start_params_forward_effort_without_hardcoded_models() {

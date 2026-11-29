@@ -479,7 +479,7 @@ impl OrchMcpHandler {
                 self.owners
                     .chatgpt_dispatch_participant(&work, id, &text, model, reasoning_effort)
                     .and_then(|receipt| {
-                        if crate::rollover::rejected_before_send(&receipt) {
+                        if crate::owners::rejected_before_send(&receipt, id) {
                             work.participants[position].state = "failed".to_owned();
                             work.participants[position].result_summary =
                                 receipt["error"].as_str().map(ToOwned::to_owned);
@@ -756,6 +756,7 @@ impl OrchMcpHandler {
         let ws = WaitSet {
             extra: Default::default(),
             wait_id: generate_id("wait"),
+            settled_round: None,
             wake_target: wake_target.to_owned(),
             all_of,
             any_of,
@@ -767,7 +768,9 @@ impl OrchMcpHandler {
             continuation_id: None,
         };
         work.wait_set = Some(ws.clone());
-        work.state = "waiting".to_owned();
+        if work.state != "waiting_user" {
+            work.state = "waiting".to_owned();
+        }
         work.updated_at_unix = now;
         if let Err(e) = self.ledger.save_work(&work) {
             return (fail("ledger_write_failed", e.to_string()), false);

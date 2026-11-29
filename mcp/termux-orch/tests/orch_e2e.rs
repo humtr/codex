@@ -746,33 +746,39 @@ fn detached_shell_restart_barrier_kill_and_authenticated_immediate_wake() {
 
 #[test]
 fn compiled_rollover_preserves_pinned_project_and_replays_every_event_once() {
-    exercise_compiled_rollover(false, false, None);
+    exercise_compiled_rollover(false, false, None, false);
 }
 
 #[test]
 fn compiled_context_limit_rolls_over_with_turn_threshold_disabled() {
-    exercise_compiled_rollover(true, false, None);
+    exercise_compiled_rollover(true, false, None, false);
 }
 
 #[test]
 fn compiled_unscoped_rollover_recovers_the_original_lane_without_listing_chats() {
-    exercise_compiled_rollover(true, true, None);
+    exercise_compiled_rollover(true, true, None, false);
 }
 
 #[test]
 fn input_size_recovery_reuses_bounded_checkpoint_in_one_fresh_chat() {
-    exercise_compiled_rollover(true, true, Some(false));
+    exercise_compiled_rollover(true, true, Some(false), false);
 }
 
 #[test]
 fn input_size_recovery_stops_after_fresh_chat_rejects() {
-    exercise_compiled_rollover(true, true, Some(true));
+    exercise_compiled_rollover(true, true, Some(true), false);
+}
+
+#[test]
+fn settled_wake_continuation_survives_automatic_rollover_and_replay() {
+    exercise_compiled_rollover(false, false, None, true);
 }
 
 fn exercise_compiled_rollover(
     context_limit: bool,
     unscoped: bool,
     reject_fresh_size: Option<bool>,
+    rollover_on_settlement: bool,
 ) {
     use std::collections::HashMap;
     use std::io::Read;
@@ -789,6 +795,7 @@ fn exercise_compiled_rollover(
         turns: u64,
         local_turn_error: Option<&'static str>,
         lanes: HashMap<String, String>,
+        active_lanes: std::collections::HashSet<String>,
         titles: HashMap<String, String>,
         messages: Vec<String>,
         listing_pages: usize,
@@ -845,8 +852,12 @@ fn exercise_compiled_rollover(
                     if body["local_only"] == true && body["chat_id"] == "lead-1" {
                         json!({"state":if p.local_turn_error.is_some() {"error"} else {"settled"},
                             "generating":false,"chat_id":"lead-1","error":p.local_turn_error})
+                    } else if let Some(chat) = p.lanes.get(lane) {
+                        let active = p.active_lanes.contains(lane);
+                        json!({"state":if active {"in_progress"} else {"settled"},"generating":active,
+                            "lane_id":lane,"chat_id":chat,"message_id":format!("answer-{lane}")})
                     } else {
-                        json!({"state":"settled","generating":false,"lane_id":lane,"chat_id":p.lanes.get(lane)})
+                        json!({"state":"settled","generating":false,"chat_id":body["chat_id"]})
                     }
                 }
                 "/control/send" => {
@@ -860,7 +871,7 @@ fn exercise_compiled_rollover(
                         if let Some(reject) = reject_fresh_size {
                             assert!(prompt.len() <= 32 * 1024);
                             if reject {
-                                let result = json!({"state":"error","error":"input_too_large","lane_id":lane});
+                                let result = json!({"state":"error","error":"input_too_large","lane_id":lane,"pre_dispatch":true});
                                 let raw = result.to_string();
                                 write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw}", raw.len()).unwrap();
                                 continue;
@@ -871,14 +882,17 @@ fn exercise_compiled_rollover(
                         }
                     }
                     let next = format!("lead-{}", p.create_calls + 1);
-                    p.lanes.insert(lane, next.clone());
+                    p.lanes.insert(lane.clone(), next.clone());
+                    if prompt.contains("[ORCH_WAKEUP]") {
+                        p.active_lanes.insert(lane.clone());
+                    }
                     p.messages.push(prompt);
                     if body["chat_id"].is_null() && p.reject_create_receipt {
                         p.reject_create_receipt = false;
 
                         continue;
                     }
-                    json!({"state":"settled","chat_id":next})
+                    json!({"state":if p.active_lanes.contains(&lane) {"in_progress"} else {"settled"},"generating":p.active_lanes.contains(&lane),"chat_id":next,"lane_id":lane,"message_id":format!("answer-{lane}")})
                 }
                 "/control/chats" if unscoped => {
                     p.listing_pages += 1;
@@ -890,7 +904,7 @@ fn exercise_compiled_rollover(
                 }
                 "/control/chats/lead-1" => {
                     json!({
-                        "state":"ok","gizmo_id":project,"user_turn_count":p.turns,
+                        "state":"ok","chat_id":"lead-1","gizmo_id":project,"user_turn_count":p.turns,
                         "local_turn_error":p.local_turn_error,
                     })
                 }
@@ -908,7 +922,7 @@ fn exercise_compiled_rollover(
                         .iter()
                         .map(|text| json!({"role":"user","text":text}))
                         .collect::<Vec<_>>();
-                    json!({"state":"ok","gizmo_id":project,"user_turn_count":turns.len(),"messages":turns})
+                    json!({"state":"ok","chat_id":path.rsplit('/').next(),"gizmo_id":project,"user_turn_count":turns.len(),"messages":turns})
                 }
                 other => panic!("unexpected provider route {other}"),
             };
@@ -945,7 +959,7 @@ fn exercise_compiled_rollover(
         json!({
             "action":"create","call_id":"lead1","title":"Pinned Lead","goal":"test",
             "project_id":project,"lead_ref_id":"lead-1",
-            "lead_rollover_turns":if context_limit {0} else {2},
+            "lead_rollover_turns":if context_limit {0} else if rollover_on_settlement {1} else {2},
             "delivery_mode":"notify_only",
         }),
     );
@@ -1011,12 +1025,14 @@ fn exercise_compiled_rollover(
     // A lost HTTP receipt must recover the original lane from a separate Relay process.
     tick();
     provider.lock().unwrap().host_stopped = true;
-    tick();
-    if unscoped {
+    let w = wait_for(|| {
         tick();
+        let w = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
+        (w["work"]["lead"]["generation"] == 2).then_some(w)
+    });
+    if unscoped {
         assert_eq!(provider.lock().unwrap().listing_pages, 0);
     }
-    let w = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
     assert_eq!(w["work"]["lead"]["generation"], 2, "{w}");
     assert_eq!(w["work"]["lead"]["history"][0]["ref_id"], "lead-1");
     assert_eq!(w["work"]["lead"]["ref_id"], "lead-2");
@@ -1032,10 +1048,29 @@ fn exercise_compiled_rollover(
     }));
     assert_eq!(rejected["error"], "stale_lead_generation");
 
-    for _ in 0..10 {
+    let w = wait_for(|| {
         tick();
-    }
-    let w = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
+        let w = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
+        (w["work"]["lead_replay"].is_null()).then_some(w)
+    });
+    // The final replay was a substantive round. Its exact terminal
+    // observation must derive continuation even without a model tool call.
+    assert_eq!(w["work"]["wait_set"]["armed"], false);
+    assert_eq!(w["work"]["lead_round"]["purpose"]["kind"], "wake");
+    assert_eq!(w["work"]["lead_round"]["accepted"], true);
+    assert!(w["work"]["lead_round"]["disposition"].is_null());
+    assert_eq!(w["work"]["budget"]["wakeups_used"], 1);
+    let wake_lane = w["work"]["lead_round"]["lane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(provider.lock().unwrap().active_lanes.contains(&wake_lane));
+    // A new relay process must not deliver another wake while this
+    // exact round is still in progress.
+    tick();
+    let active = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
+    assert_eq!(active["work"]["lead_round"]["lane_id"], wake_lane);
+    assert_eq!(active["work"]["budget"]["wakeups_used"], 1);
     assert_eq!(w["work"]["lead"]["generation"], 2);
     assert!(w["work"]["lead_replay"].is_null());
     let events = mcp.call(
@@ -1057,7 +1092,11 @@ fn exercise_compiled_rollover(
                 "context limit (context_length_exceeded)"
             }
         } else {
-            "turn threshold (2/2)"
+            if rollover_on_settlement {
+                "turn threshold (2/1)"
+            } else {
+                "turn threshold (2/2)"
+            }
         }
     );
     {
@@ -1071,7 +1110,13 @@ fn exercise_compiled_rollover(
                 .count(),
             3
         );
-        let messages = p.messages.join("\n");
+        let messages = p
+            .messages
+            .iter()
+            .filter(|text| text.starts_with("[ORCH_INBOX_REPLAY"))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
         for seq in 0..18 {
             assert_eq!(
                 messages.matches(&format!("REPLAY_EVENT_{seq:02}")).count(),
@@ -1080,6 +1125,114 @@ fn exercise_compiled_rollover(
         }
         assert_eq!(messages.matches("lead.rolled_over").count(), 1);
     }
+    // Reproduce the deployed stall itself: a delivered ordinary wake
+    // settles without any Wait-Set or participant being registered by Lead.
+    // Restarted relay must derive exactly one fresh wake, not repeat the
+    // old lane or merely report that the first delivery succeeded.
+    provider.lock().unwrap().active_lanes.remove(&wake_lane);
+    if rollover_on_settlement {
+        let during = wait_for(|| {
+            tick();
+            let w = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
+            (w["work"]["lead_rollover"]["dispatched"] == true).then_some(w)
+        });
+        assert_eq!(during["work"]["wait_set"]["settled_round"], wake_lane);
+        assert_eq!(during["work"]["wait_set"]["armed"], true);
+        assert_eq!(during["work"]["budget"]["wakeups_used"], 1);
+        assert_eq!(during["work"]["lead_round"]["purpose"]["kind"], "bootstrap");
+        let original_wait = during["work"]["wait_set"]["wait_id"].clone();
+        // Each tick executes a fresh compiled relay process. Do not mutate
+        // the Work, arm another Wait-Set, or synthesize a wake. The normal
+        // minimum wake cooldown still applies even after final replay.
+        let w = wait_for(|| {
+            let before_tick = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            tick();
+            let w = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
+            let record = &w["work"];
+            if record["lead"]["generation"] == 3 && record["lead_replay"].is_null() {
+                if record["lead_round"]["purpose"]["kind"] == "wake" {
+                    return Some(w);
+                }
+                let budget = &record["budget"];
+                let due = budget["last_wakeup_unix"].as_u64().unwrap()
+                    + budget["min_cooldown_secs"].as_u64().unwrap();
+                if before_tick >= due
+                    && record["lead_round"]["projected"] == true
+                    && record["wait_set"]["armed"] == true
+                {
+                    panic!("settled continuation stranded after rollover and cooldown: original wait={}, current round={}, wait={}",original_wait,record["lead_round"],record["wait_set"]);
+                }
+            }
+            assert_eq!(record["budget"]["wakeups_used"], 1);
+            None
+        });
+        assert_eq!(w["work"]["lead"]["ref_id"], "lead-3");
+        assert_eq!(w["work"]["budget"]["wakeups_used"], 2);
+        assert_eq!(w["work"]["wait_set"]["wait_id"], original_wait);
+        assert_eq!(w["work"]["wait_set"]["armed"], false);
+        assert_eq!(w["work"]["lead_round"]["accepted"], true);
+        let next_lane = w["work"]["lead_round"]["lane_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(next_lane, wake_lane);
+        assert_eq!(provider.lock().unwrap().create_calls, 2);
+        tick();
+        let active = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
+        assert_eq!(active["work"]["lead_round"]["lane_id"], next_lane);
+        assert_eq!(active["work"]["budget"]["wakeups_used"], 2);
+        let events = mcp.call(
+            "orch_works",
+            json!({"action":"inbox","work_id":wid,"after_seq":0,"limit":100}),
+        );
+        assert_eq!(
+            events["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == "lead.round_settled" && e["data"]["lane_id"] == wake_lane)
+                .count(),
+            1
+        );
+        drop(mcp);
+        let mut stop = std::net::TcpStream::connect(addr).unwrap();
+        stop.write_all(b"GET /shutdown HTTP/1.1\r\n\r\n").unwrap();
+        mock.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    let follow_on = wait_for(|| {
+        tick();
+        let w = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
+        let round = &w["work"]["lead_round"];
+        (round["purpose"]["kind"] == "wake"
+            && round["lane_id"] != wake_lane
+            && round["accepted"] == true)
+            .then_some(w)
+    });
+    assert_eq!(follow_on["work"]["budget"]["wakeups_used"], 2);
+    let next_lane = follow_on["work"]["lead_round"]["lane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(next_lane, wake_lane);
+    assert!(provider.lock().unwrap().active_lanes.contains(&next_lane));
+    let events = mcp.call(
+        "orch_works",
+        json!({"action":"inbox","work_id":wid,"after_seq":0,"limit":100}),
+    );
+    assert_eq!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "lead.round_settled" && e["data"]["lane_id"] == wake_lane)
+            .count(),
+        1
+    );
     let manual = mcp.call(
         "orch_call",
         json!({
@@ -1087,11 +1240,15 @@ fn exercise_compiled_rollover(
             "checkpoint_md":"CHECKPOINT_LEAD updated","expected_lead_generation":2}
         }),
     );
-    assert_eq!(manual["state"], "ok", "{manual}");
-    assert_eq!(manual["lead"]["generation"], 3);
-    for _ in 0..8 {
+    assert_eq!(manual["state"], "pending", "{manual}");
+    assert_eq!(provider.lock().unwrap().create_calls, 1);
+    provider.lock().unwrap().active_lanes.remove(&next_lane);
+    let w = wait_for(|| {
         tick();
-    }
+        let w = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
+        (w["work"]["lead"]["generation"] == 3 && w["work"]["lead_replay"].is_null()).then_some(w)
+    });
+    assert_eq!(w["work"]["lead"]["generation"], 3);
     assert_eq!(provider.lock().unwrap().create_calls, 2);
     drop(mcp);
     let mut stop = std::net::TcpStream::connect(addr).unwrap();
@@ -1421,6 +1578,86 @@ fn mock_codex_rpc(
         }
         stream.write_all(data.as_bytes()).unwrap();
     }
+}
+
+#[test]
+fn incompatible_ledger_never_publishes_ready_or_executes_requests() {
+    let root = tmp_dir("orch-schema-readiness");
+    let state = root.join("state");
+    let health = root.join("relay/health.url");
+    let command = || {
+        let mut cmd = Command::new(bin_path());
+        cmd.env("ORCH_STATE_DIR", &state)
+            .env("ORCH_RECEIPT_DIR", root.join("receipts"))
+            .env("ORCH_RELAY_HEALTH_URL_FILE", &health)
+            .env("CHATGPT_PROVIDER_URL", "http://127.0.0.1:1")
+            .env("ORCH_NOTIFY_CMD", "true");
+        cmd
+    };
+    let mut mcp = Mcp::start(&mut command());
+    let created = mcp.call(
+        "orch_work",
+        json!({"action":"create","call_id":"schema-ready-create",
+        "title":"Schema check","goal":"Preserve incompatible fixture","project_id":"offline",
+        "tier":"direct","delivery_mode":"notify_only"}),
+    );
+    assert_eq!(created["state"], "ok", "{created}");
+    let work = state
+        .join("jobs")
+        .join(created["work_id"].as_str().unwrap())
+        .join("work.json");
+    let original = fs::read(&work).unwrap();
+    let mut incompatible: Value = serde_json::from_slice(&original).unwrap();
+    incompatible["schema"] = json!("future-incompatible-work-schema");
+    let bytes = serde_json::to_vec(&incompatible).unwrap();
+    drop(mcp);
+    fs::write(&work, &bytes).unwrap();
+    for args in [
+        &["status"][..],
+        &["tick", "--requests-only"][..],
+        &["relay", "--poll-ms", "60000"][..],
+    ] {
+        let result = command().args(args).output().unwrap();
+        assert!(!result.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("unsupported Work schema"));
+        assert!(!health.exists());
+        assert_eq!(fs::read(&work).unwrap(), bytes);
+    }
+    fs::write(&work, &original).unwrap();
+    let relay = Relay(
+        command()
+            .args(["relay", "--poll-ms", "60000"])
+            .spawn()
+            .unwrap(),
+    );
+    let url = wait_for(|| fs::read_to_string(&health).ok());
+    let addr = url.trim().strip_prefix("http://").unwrap();
+    let token = fs::read_to_string(health.with_file_name("wake.token")).unwrap();
+    wait_for(|| {
+        http(addr, "GET", "/readyz", None)
+            .0
+            .contains("200")
+            .then_some(())
+    });
+    fs::write(&work, &bytes).unwrap();
+    assert!(http(addr, "POST", "/wake", Some(&token)).0.contains("202"));
+    wait_for(|| {
+        http(addr, "GET", "/readyz", None)
+            .0
+            .contains("503")
+            .then_some(())
+    });
+    assert_eq!(fs::read(&work).unwrap(), bytes);
+    fs::write(&work, &original).unwrap();
+    assert!(http(addr, "POST", "/wake", Some(&token)).0.contains("202"));
+    wait_for(|| {
+        http(addr, "GET", "/readyz", None)
+            .0
+            .contains("200")
+            .then_some(())
+    });
+    drop(relay);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
