@@ -5,8 +5,8 @@
 //! transport deduplication receipts and the common MCP annotation contract.
 
 use mcp_kit::{
-    base64_encode, serve_stdio, sha256_hex, validate_call_id, McpHandler, ReceiptClaim,
-    ReceiptStore, ToolDef, MAX_RECEIPT_BYTES,
+    base64_encode, receipt_transition_failure, receipt_uncertain, serve_stdio, sha256_hex,
+    validate_call_id, McpHandler, ReceiptClaim, ReceiptStore, ToolDef, MAX_RECEIPT_BYTES,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -345,7 +345,7 @@ fn fit_outcome_for_receipt(outcome: &mut Value, raw_out: &[u8], raw_err: &[u8]) 
     }
 }
 
-pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
+fn execute_with(receipt_root: &Path, shell: Option<&Path>, args: &Value) -> Value {
     if !args.as_object().is_some_and(|v| {
         v.keys()
             .all(|k| matches!(k.as_str(), "call_id" | "command" | "cwd" | "timeout_ms"))
@@ -360,19 +360,13 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
         Some(v) if !v.trim().is_empty() && v.len() <= MAX_COMMAND_BYTES && !v.contains('\0') => v,
         _ => return fail("termux_command_invalid"),
     };
-    let cwd = match args.get("cwd") {
-        Some(Value::String(v)) if Path::new(v).is_absolute() && !v.contains('\0') => {
-            PathBuf::from(v)
-        }
-        None => match env::var_os("HOME").filter(|v| !v.is_empty()) {
-            Some(v) => PathBuf::from(v),
-            None => return fail("termux_home_unavailable"),
-        },
+    // Only request shape participates here. Resolve mutable default HOME,
+    // cwd existence and shell availability after the historical claim check.
+    let cwd_arg = match args.get("cwd") {
+        Some(Value::String(v)) if Path::new(v).is_absolute() && !v.contains('\0') => Some(v),
+        None => None,
         _ => return fail("termux_cwd_invalid"),
     };
-    if !cwd.is_dir() {
-        return fail("termux_cwd_not_found");
-    }
     let timeout_ms = match args.get("timeout_ms") {
         None => DEFAULT_TIMEOUT_MS,
         Some(v) => match v.as_u64() {
@@ -387,7 +381,7 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
         "termux_call_id_payload_conflict",
     ) {
         Ok(s) => s,
-        Err(err) => return fail(err),
+        Err(err) => return receipt_uncertain(err),
     };
 
     let primary_fp = sha256_hex(
@@ -401,19 +395,45 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
         .as_bytes(),
     );
 
-    let receipt_path = match store.claim(call_id, &primary_fp, &[&primary_fp]) {
+    let receipt_token = match store.claim(call_id, &primary_fp, &[&primary_fp]) {
         ReceiptClaim::Acquired(p) => p,
         ReceiptClaim::Existing(v) => return v,
         ReceiptClaim::Rejected(err) => return fail(err),
     };
 
-    let mut outcome = run_shell_command(script, &cwd, timeout_ms, shell);
+    let no_effect = |reason| {
+        let observed = fail(reason);
+        match store.release_not_sent(&receipt_token) {
+            Ok(()) => observed,
+            Err(error) => {
+                receipt_transition_failure("termux_receipt_release_failed", error, observed)
+            }
+        }
+    };
+    let cwd = match cwd_arg {
+        Some(v) => PathBuf::from(v),
+        None => match env::var_os("HOME").filter(|v| !v.is_empty()) {
+            Some(v) => PathBuf::from(v),
+            None => return no_effect("termux_home_unavailable"),
+        },
+    };
+    if !cwd.is_dir() {
+        return no_effect("termux_cwd_not_found");
+    }
+    let shell = match shell
+        .map(Path::to_path_buf)
+        .map_or_else(default_shell_path, Ok)
+    {
+        Ok(shell) => shell,
+        Err(error) => return no_effect(error),
+    };
+    let mut outcome = run_shell_command(script, &cwd, timeout_ms, &shell);
     outcome["replay_safe"] = json!(true);
-    if let Err(err) = store.commit(&receipt_path, &primary_fp, &outcome) {
-        outcome["receipt_error"] = json!(err);
-        outcome["replay_safe"] = json!(false);
-    } else {
-        store.prune_settled(512);
+    if let Err(err) = store.commit(&receipt_token, &outcome) {
+        return receipt_transition_failure("termux_receipt_commit_failed", err, outcome);
+    }
+    if let Err(err) = store.compact_settled(512) {
+        outcome["receipt_retention_error"] = json!(err);
     }
     outcome
 }
@@ -444,13 +464,9 @@ impl McpHandler for TermuxShellServer {
                 Some(p) => Ok(p.clone()),
                 None => default_receipt_root(),
             };
-            let shell_res = match &self.shell_path {
-                Some(p) => Ok(p.clone()),
-                None => default_shell_path(),
-            };
-            match (root_res, shell_res) {
-                (Ok(root), Ok(shell)) => execute_with(&root, &shell, arguments),
-                (Err(e), _) | (_, Err(e)) => fail(e),
+            match root_res {
+                Ok(root) => execute_with(&root, self.shell_path.as_deref(), arguments),
+                Err(e) => fail(e),
             }
         };
         let is_error = matches!(
@@ -578,12 +594,12 @@ mod tests {
         );
         let args = json!({"call_id": "same-effect", "command": script, "cwd": root});
 
-        let first = execute_with(&root, &sh(), &args);
+        let first = execute_with(&root, Some(&sh()), &args);
         assert_eq!(first["exit_code"], 0);
         assert_eq!(first["stdout"], "HOST_MCP_OK\n");
         assert_eq!(first["replay_safe"], true);
 
-        let replay = execute_with(&root, &sh(), &args);
+        let replay = execute_with(&root, Some(&sh()), &args);
         assert_eq!(replay["replayed_from_receipt"], true);
         assert_eq!(replay["stdout"], "HOST_MCP_OK\n");
         assert_eq!(fs::read(&marker).unwrap(), b"x");
@@ -591,10 +607,128 @@ mod tests {
         let mut changed = args;
         changed["command"] = json!("printf unwanted >> effect");
         assert_eq!(
-            execute_with(&root, &sh(), &changed)["error"],
+            execute_with(&root, Some(&sh()), &changed)["error"],
             "termux_call_id_payload_conflict"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn original_stdio_result_survives_removed_cwd_and_unavailable_shell() {
+        let root = fixture();
+        let cwd = root.join("cwd");
+        fs::create_dir(&cwd).unwrap();
+        let receipts = root.join("receipts");
+        let marker = root.join("effect");
+        let args = json!({"call_id":"historical", "cwd":cwd,
+            "command":format!("printf x >> '{}'; printf original", marker.display())});
+        let mut srv = TermuxShellServer {
+            receipt_root: Some(receipts.clone()),
+            shell_path: Some(sh()),
+        };
+        let rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"termux_shell","arguments":args}});
+        let run = |srv: &mut TermuxShellServer| {
+            let mut out = Vec::new();
+            serve_io(srv, format!("{rpc}\n").as_bytes(), &mut out).unwrap();
+            let response: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(response["result"]["isError"], false);
+            serde_json::from_str::<Value>(
+                response["result"]["content"][0]["text"].as_str().unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(run(&mut srv)["stdout"], "original");
+        fs::remove_dir(&cwd).unwrap();
+        let mut reopened = TermuxShellServer {
+            receipt_root: Some(receipts.clone()),
+            shell_path: Some(root.join("missing-shell")),
+        };
+        let replay = run(&mut reopened);
+        assert_eq!(replay["replayed_from_receipt"], true);
+        assert_eq!(replay["stdout"], "original");
+        let mut conflict = args.clone();
+        conflict["command"] = json!("printf wrong");
+        assert_eq!(
+            execute_with(&receipts, None, &conflict)["error"],
+            "termux_call_id_payload_conflict"
+        );
+        assert_eq!(fs::read(marker).unwrap(), b"x");
+        let retry = json!({"call_id":"not-sent", "cwd":cwd, "command":"printf admitted"});
+        assert_eq!(
+            execute_with(&receipts, Some(&sh()), &retry)["error"],
+            "termux_cwd_not_found"
+        );
+        let mut different = retry.clone();
+        different["command"] = json!("printf wrong");
+        assert_eq!(
+            execute_with(&receipts, Some(&sh()), &different)["error"],
+            "termux_call_id_payload_conflict"
+        );
+        fs::create_dir(&cwd).unwrap();
+        assert_eq!(
+            execute_with(&receipts, Some(&sh()), &retry)["stdout"],
+            "admitted"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn actual_shell_retirement_preserves_original_nonreplay_identity() {
+        let root = fixture();
+        let receipts = root.join("receipts");
+        let marker = root.join("effect");
+        let args = json!({"call_id":"expired-shell","cwd":root,
+            "command":format!("printf x >> '{}'; printf old", marker.display())});
+        let first = execute_with(&receipts, Some(&sh()), &args);
+        assert_eq!(first["stdout"], "old");
+        let store = ReceiptStore::open(
+            receipts.clone(),
+            RECEIPT_SCHEMA,
+            "termux_call_id_payload_conflict",
+        )
+        .unwrap();
+        let old = store.receipt_path("expired-shell");
+        fs::File::open(&old)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1)),
+            )
+            .unwrap();
+        // Seed bounded real receipt transitions, not 512 process launches.
+        for i in 0..512 {
+            let id = format!("retention-{i}");
+            let ReceiptClaim::Acquired(token) = store.claim(&id, &id, &[&id]) else {
+                panic!("claim")
+            };
+            store
+                .commit(&token, &json!({"state":"exited","executed":true}))
+                .unwrap();
+        }
+        let next = execute_with(
+            &receipts,
+            Some(&sh()),
+            &json!({"call_id":"next","cwd":root,"command":"printf next"}),
+        );
+        assert_eq!(next["stdout"], "next");
+        assert!(next.get("receipt_retention_error").is_none());
+        let expired = execute_with(&receipts, Some(&sh()), &args);
+        assert_eq!(expired["error"], "receipt_expired");
+        assert_eq!(expired["executed"], "unknown");
+        let mut conflict = args.clone();
+        conflict["timeout_ms"] = json!(2000);
+        assert_eq!(
+            execute_with(&receipts, Some(&sh()), &conflict)["error"],
+            "termux_call_id_payload_conflict"
+        );
+        let retained: Value = serde_json::from_slice(&fs::read(old).unwrap()).unwrap();
+        assert_eq!(retained["state"], "expired");
+        assert_eq!(
+            retained["outcome_digest"],
+            sha256_hex(first.to_string().as_bytes())
+        );
+        assert_eq!(fs::read(marker).unwrap(), b"x");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -607,7 +741,7 @@ mod tests {
         );
         let res = execute_with(
             &root,
-            &sh(),
+            Some(&sh()),
             &json!({"call_id": "to-1", "command": script, "cwd": root, "timeout_ms": 1000}),
         );
         assert_eq!(res["state"], "timed_out");
@@ -638,7 +772,7 @@ mod tests {
         let root = fixture();
         let res = execute_with(
             &root,
-            &sh(),
+            Some(&sh()),
             &json!({"call_id": "bounded", "command": "head -c 70000 /dev/zero", "cwd": root}),
         );
         assert_eq!(res["exit_code"], 0);
@@ -651,7 +785,7 @@ mod tests {
         fs::set_permissions(&bad_path, fs::Permissions::from_mode(0o600)).unwrap();
         let corrupt = execute_with(
             &root,
-            &sh(),
+            Some(&sh()),
             &json!({"call_id": "corrupt", "command": "echo nope", "cwd": root}),
         );
         assert_eq!(corrupt["state"], "delivery_unknown");
@@ -707,7 +841,7 @@ mod tests {
         // Killed process-group child closing its write FD within the grace window must NOT set truncated=true.
         let pg_res = execute_with(
             &root,
-            &sh(),
+            Some(&sh()),
             &json!({
                 "call_id": "pg-no-false-trunc",
                 "command": "sleep 5 & echo PG_OK",
@@ -725,7 +859,7 @@ mod tests {
         // Non-UTF-8 binary output MUST still attach lossless stdout_base64 while leaving empty stderr clean.
         let non_utf8 = execute_with(
             &root,
-            &sh(),
+            Some(&sh()),
             &json!({
                 "call_id": "non-utf8-binary",
                 "command": "printf '\\377\\376'",
@@ -743,7 +877,7 @@ mod tests {
             "command": "head -c 65536 /dev/zero; head -c 65536 /dev/zero >&2",
             "cwd": root
         });
-        let first = execute_with(&root, &sh(), &bin_args);
+        let first = execute_with(&root, Some(&sh()), &bin_args);
         assert_eq!(first["exit_code"], 0);
         assert_eq!(first["replay_safe"], true);
         assert!(first.get("receipt_error").is_none());
@@ -752,7 +886,7 @@ mod tests {
         assert_eq!(first["stdout_base64"].as_str().unwrap().len(), 87_384);
         assert_eq!(first["stderr_base64"].as_str().unwrap().len(), 87_384);
 
-        let replay = execute_with(&root, &sh(), &bin_args);
+        let replay = execute_with(&root, Some(&sh()), &bin_args);
         assert_eq!(replay["replayed_from_receipt"], true);
         assert_eq!(replay["stdout_base64"], first["stdout_base64"]);
         assert_eq!(replay["stderr_base64"], first["stderr_base64"]);
