@@ -1,4 +1,18 @@
 use super::*;
+use LocalDisposition::{NoEffect, Recorded, Unresolved};
+
+fn participant_disposition(
+    work: &WorkRecord,
+    position: usize,
+    code: &str,
+    detail: impl Into<String>,
+    disposition: LocalDisposition,
+) -> LocalOutcome {
+    let mut outcome = fail(code, detail);
+    outcome["work_id"] = json!(work.work_id);
+    outcome["participant"] = json!(work.participants[position]);
+    (outcome, disposition)
+}
 
 impl OrchMcpHandler {
     pub(super) fn handle_dispatch(&self, args: &Value) -> Value {
@@ -18,7 +32,7 @@ impl OrchMcpHandler {
             "wait_clear" => self.op_wait_clear(obj),
             other => (
                 fail("invalid_arguments", format!("unsupported action '{other}'")),
-                false,
+                NoEffect,
             ),
         })
     }
@@ -27,13 +41,16 @@ impl OrchMcpHandler {
         &self,
         obj: &Map<String, Value>,
         role: &str,
-    ) -> (Value, bool) {
+    ) -> LocalOutcome {
         let Some(wid) = obj
             .get("work_id")
             .and_then(Value::as_str)
             .filter(|s| is_safe_work_id(s))
         else {
-            return (fail("invalid_work_id", "valid work_id is required"), false);
+            return (
+                fail("invalid_work_id", "valid work_id is required"),
+                NoEffect,
+            );
         };
         let Some(backend) = obj
             .get("backend")
@@ -42,7 +59,7 @@ impl OrchMcpHandler {
         else {
             return (
                 fail("invalid_arguments", "'backend' must be codex|chatgpt|shell"),
-                false,
+                NoEffect,
             );
         };
         let slug = obj
@@ -72,14 +89,14 @@ impl OrchMcpHandler {
 
         let _lock = match self.ledger.lock_work(wid) {
             Ok(l) => l,
-            Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
+            Err(e) => return (fail("ledger_lock_failed", e.to_string()), NoEffect),
         };
         let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
-            Err(e) => return (fail("work_not_found", e.to_string()), false),
+            Err(e) => return (fail("work_not_found", e.to_string()), NoEffect),
         };
         if let Err(e) = check_lead_fence(&work, obj, true) {
-            return (e, false);
+            return (e, NoEffect);
         }
         if !work.can_start() {
             return (
@@ -87,16 +104,16 @@ impl OrchMcpHandler {
                     "work_already_terminal",
                     format!("work '{wid}' is already {}", work.state),
                 ),
-                false,
+                NoEffect,
             );
         }
-        if work.participants.iter().any(|p| p.call_id == call_id) {
-            return (
-                fail(
-                    "participant_call_already_registered",
-                    "Use the original participant",
-                ),
-                false,
+        if let Some(position) = work.participants.iter().position(|p| p.call_id == call_id) {
+            return participant_disposition(
+                &work,
+                position,
+                "participant_call_already_registered",
+                "Use the original participant",
+                Unresolved,
             );
         }
         if work
@@ -109,7 +126,7 @@ impl OrchMcpHandler {
                     "continuation_armed",
                     "The fixed continuation owns this Work",
                 ),
-                false,
+                NoEffect,
             );
         }
         if role == "worker" && work.active_worker_count() >= work.budget.max_concurrent_workers {
@@ -121,7 +138,7 @@ impl OrchMcpHandler {
                         work.budget.max_concurrent_workers
                     ),
                 ),
-                false,
+                NoEffect,
             );
         }
 
@@ -138,7 +155,7 @@ impl OrchMcpHandler {
                     .iter()
                     .any(|k| obj.contains_key(*k))
             {
-                return (fail("invalid_verifier_reuse", "Reuse requires an independent model verifier and preserves its selection; no ref_id or selection override"), false);
+                return (fail("invalid_verifier_reuse", "Reuse requires an independent model verifier and preserves its selection; no ref_id or selection override"), NoEffect);
             }
             let Some(previous) = work
                 .participants
@@ -159,7 +176,7 @@ impl OrchMcpHandler {
                         "invalid_verifier_reuse",
                         "Exact settled managed verifier required",
                     ),
-                    false,
+                    NoEffect,
                 );
             };
             if profile
@@ -185,7 +202,7 @@ impl OrchMcpHandler {
                         "invalid_verifier_reuse",
                         "Conflicting session claim, profile or later assignment",
                     ),
-                    false,
+                    NoEffect,
                 );
             }
             let event_id = format!("registered:{}:{}", previous.session_id(), previous.ref_id);
@@ -230,7 +247,7 @@ impl OrchMcpHandler {
                         "invalid_verifier_reuse",
                         "Original session registration unconfirmed",
                     ),
-                    false,
+                    NoEffect,
                 );
             };
             session_title = registration.session_title;
@@ -246,18 +263,18 @@ impl OrchMcpHandler {
                         "invalid_review_scope",
                         "Scoped review requires a newly dispatched model verifier",
                     ),
-                    false,
+                    NoEffect,
                 );
             }
             let mut scope =
                 match serde_json::from_value::<crate::ledger::ReviewScope>(value.clone()) {
                     Ok(scope) => scope,
-                    Err(e) => return (fail("invalid_review_scope", e.to_string()), false),
+                    Err(e) => return (fail("invalid_review_scope", e.to_string()), NoEffect),
                 };
             if scope.participants.len() > 32 {
                 return (
                     fail("invalid_review_scope", "At most 32 settled Worker IDs"),
-                    false,
+                    NoEffect,
                 );
             }
             scope.participants.sort();
@@ -274,12 +291,12 @@ impl OrchMcpHandler {
                         "invalid_review_scope",
                         "Distinct settled Worker IDs required",
                     ),
-                    false,
+                    NoEffect,
                 );
             }
             scope.workspace = match crate::workspace::root(&scope.workspace) {
                 Ok(root) => root,
-                Err(e) => return (fail("invalid_review_scope", e), false),
+                Err(e) => return (fail("invalid_review_scope", e), NoEffect),
             };
             Some(scope)
         } else {
@@ -294,7 +311,7 @@ impl OrchMcpHandler {
             if let Some(cwd) = obj.get("cwd").and_then(Value::as_str) {
                 let workspace = match crate::workspace::root(std::path::Path::new(cwd)) {
                     Ok(root) => root,
-                    Err(e) => return (fail("invalid_workspace", e), false),
+                    Err(e) => return (fail("invalid_workspace", e), NoEffect),
                 };
                 if work
                     .review_cwd
@@ -306,7 +323,7 @@ impl OrchMcpHandler {
                             "review_workspace_conflict",
                             "Final verification already owns a different workspace",
                         ),
-                        false,
+                        NoEffect,
                     );
                 }
                 final_workspace = Some(workspace);
@@ -332,7 +349,7 @@ impl OrchMcpHandler {
                     "review_subject_unavailable",
                     "Exact Git workspace evidence required",
                 ),
-                false,
+                NoEffect,
             );
         }
         let verification = (role == "verifier").then(|| Verification {
@@ -358,8 +375,13 @@ impl OrchMcpHandler {
                 false,
             ) {
                 Ok(false) => (),
-                Ok(true) => return (fail("budget_exhausted", "Work wall budget exhausted"), true),
-                Err(error) => return (fail("ledger_write_failed", error), false),
+                Ok(true) => {
+                    return (
+                        fail("budget_exhausted", "Work wall budget exhausted"),
+                        Recorded,
+                    )
+                }
+                Err(error) => return (fail("ledger_write_failed", error), Unresolved),
             }
         }
         let shell_command = obj.get("command").and_then(Value::as_str);
@@ -375,7 +397,7 @@ impl OrchMcpHandler {
                 Isolation::Readonly
             }
             Ok(None) => Isolation::SharedSerial,
-            Err(error) => return (fail("invalid_arguments", error.to_string()), false),
+            Err(error) => return (fail("invalid_arguments", error.to_string()), NoEffect),
         };
         let write_paths = match obj
             .get("write_paths")
@@ -384,10 +406,10 @@ impl OrchMcpHandler {
             .transpose()
         {
             Ok(paths) => paths.unwrap_or_default(),
-            Err(error) => return (fail("invalid_arguments", error.to_string()), false),
+            Err(error) => return (fail("invalid_arguments", error.to_string()), NoEffect),
         };
         if let Err(error) = crate::workspace::validate_paths(&write_paths) {
-            return (fail("invalid_arguments", error), false);
+            return (fail("invalid_arguments", error), NoEffect);
         }
         if (review_scope.is_some() || reused.is_some())
             && (isolation != Isolation::Readonly || !write_paths.is_empty())
@@ -397,7 +419,7 @@ impl OrchMcpHandler {
                     "invalid_review_scope",
                     "Scoped model review must declare read-only isolation",
                 ),
-                false,
+                NoEffect,
             );
         }
         if isolation == Isolation::Readonly && !write_paths.is_empty() {
@@ -406,7 +428,7 @@ impl OrchMcpHandler {
                     "invalid_arguments",
                     "readonly workers cannot declare write_paths",
                 ),
-                false,
+                NoEffect,
             );
         }
         if existing.is_some_and(|id| {
@@ -414,7 +436,7 @@ impl OrchMcpHandler {
                 .session_claimed(&work, backend, id, &participant_id, None)
                 .unwrap_or(true)
         }) {
-            return (fail("session_binding_conflict", "Session already belongs to a Work role or assignment; use explicit verifier reuse"),false);
+            return (fail("session_binding_conflict", "Session already belongs to a Work role or assignment; use explicit verifier reuse"),NoEffect);
         }
         let cwd = obj.get("cwd").and_then(Value::as_str);
         let scope = if role == "worker" && existing.is_none() && isolation != Isolation::Readonly {
@@ -423,7 +445,7 @@ impl OrchMcpHandler {
                 .transpose()
             {
                 Ok(scope) => scope,
-                Err(error) => return (fail("invalid_workspace", error), false),
+                Err(error) => return (fail("invalid_workspace", error), NoEffect),
             }
         } else {
             None
@@ -431,7 +453,7 @@ impl OrchMcpHandler {
         let _workspace_lock = if scope.is_some() {
             match self.ledger.lock_writers() {
                 Ok(lease) => Some(lease),
-                Err(error) => return (fail("workspace_lock_failed", error.to_string()), false),
+                Err(error) => return (fail("workspace_lock_failed", error.to_string()), NoEffect),
             }
         } else {
             None
@@ -446,7 +468,7 @@ impl OrchMcpHandler {
                         "invalid_workspace",
                         "worktree requires a new worker at the repository root",
                     ),
-                    false,
+                    NoEffect,
                 );
             };
             if backend == "chatgpt" || write_paths.is_empty() {
@@ -455,7 +477,7 @@ impl OrchMcpHandler {
                         "invalid_workspace",
                         "worktree requires shell or Codex and declared write_paths",
                     ),
-                    false,
+                    NoEffect,
                 );
             }
             if work.participants.iter().any(|p| {
@@ -472,12 +494,12 @@ impl OrchMcpHandler {
                         "worker_workspace_busy",
                         "An active isolated worker already owns those paths",
                     ),
-                    false,
+                    NoEffect,
                 );
             }
             match crate::workspace::WorkerTree::plan(&self.ledger, wid, &participant_id, repo) {
                 Ok(tree) => (None, Some(tree)),
-                Err(error) => return (fail("invalid_workspace", error), false),
+                Err(error) => return (fail("invalid_workspace", error), NoEffect),
             }
         } else {
             if let Some(path) = &scope {
@@ -489,10 +511,12 @@ impl OrchMcpHandler {
                                 "worker_workspace_busy",
                                 "An active worker owns this workspace",
                             ),
-                            false,
+                            NoEffect,
                         )
                     }
-                    Err(error) => return (fail("workspace_read_failed", error.to_string()), false),
+                    Err(error) => {
+                        return (fail("workspace_read_failed", error.to_string()), NoEffect)
+                    }
                 }
             }
             (scope, None)
@@ -500,7 +524,7 @@ impl OrchMcpHandler {
         if shell_command.is_some() && backend != "shell" {
             return (
                 fail("invalid_arguments", "command requires backend=shell"),
-                false,
+                NoEffect,
             );
         }
         if backend == "shell"
@@ -508,7 +532,7 @@ impl OrchMcpHandler {
                 .or(prompt)
                 .is_some_and(|c| c.trim().is_empty() || c.len() > 65536 || c.contains('\0'))
         {
-            return (fail("invalid_arguments", "invalid shell command"), false);
+            return (fail("invalid_arguments", "invalid shell command"), NoEffect);
         }
         if backend == "shell"
             && [existing, shell_command, prompt]
@@ -522,7 +546,7 @@ impl OrchMcpHandler {
                     "invalid_arguments",
                     "shell worker requires exactly one of ref_id, command, or prompt",
                 ),
-                false,
+                NoEffect,
             );
         }
         let ref_id = if backend == "shell" {
@@ -531,7 +555,7 @@ impl OrchMcpHandler {
                 if let Err(e) = crate::shell_job::ShellJob::new(&self.ledger, wid, existing)
                     .and_then(|job| job.validate_attach())
                 {
-                    return (fail("invalid_shell_receipt", e.to_string()), false);
+                    return (fail("invalid_shell_receipt", e.to_string()), NoEffect);
                 }
             }
             receipt_id.to_owned()
@@ -545,7 +569,7 @@ impl OrchMcpHandler {
         if launch && prompt.is_none_or(|p| p.trim().is_empty()) {
             return (
                 fail("invalid_arguments", "provide a prompt or existing ref_id"),
-                false,
+                NoEffect,
             );
         }
         if backend == "chatgpt" && (work.account_id.is_none() || work.account_user_id.is_none()) {
@@ -554,7 +578,7 @@ impl OrchMcpHandler {
                     "pinned_account_required",
                     "Work has no complete ChatGPT account and user pin",
                 ),
-                false,
+                NoEffect,
             );
         }
         if launch && backend == "chatgpt" {
@@ -565,13 +589,13 @@ impl OrchMcpHandler {
                         "chatgpt_rate_limited",
                         format!("ChatGPT owner is in 429 cooldown for {cooldown}s; retry after cooldown"),
                     ),
-                    false,
+                    NoEffect,
                 );
             }
             let cap = self.owners.max_concurrent_chatgpt();
             let works = match self.ledger.list_works() {
                 Ok(works) => works,
-                Err(error) => return (fail("ledger_read_failed", error.to_string()), false),
+                Err(error) => return (fail("ledger_read_failed", error.to_string()), NoEffect),
             };
             let active_chatgpt: usize = works
                 .iter()
@@ -591,30 +615,30 @@ impl OrchMcpHandler {
                             "active ChatGPT participants for this account ({active_chatgpt}) reached cap ({cap}); wait for a participant to settle or set ORCH_MAX_CONCURRENT_CHATGPT"
                         ),
                     ),
-                    false,
+                    NoEffect,
                 );
             }
         }
         let codex_binding = if let Some(previous) = &reused {
             if let Err(error) = self.owners.confirm_verifier_reuse(&work, previous) {
-                return (fail("verifier_reuse_unconfirmed", error), false);
+                return (fail("verifier_reuse_unconfirmed", error), NoEffect);
             }
             previous.codex_binding.clone()
         } else if let Some(existing) = existing.filter(|_| backend != "shell") {
             if let Err(error) = self.reconcile_title_claim(backend, existing) {
-                return (fail("session_binding_conflict", error), false);
+                return (fail("session_binding_conflict", error), NoEffect);
             }
             match self
                 .owners
                 .confirm_session(&work, backend, existing, profile.as_deref())
             {
                 Ok(binding) => binding,
-                Err(error) => return (fail("session_binding_unconfirmed", error), false),
+                Err(error) => return (fail("session_binding_unconfirmed", error), NoEffect),
             }
         } else if launch && backend == "codex" {
             match self.owners.admit_codex(profile.as_deref(), None) {
                 Ok(binding) => Some(binding),
-                Err(error) => return (fail("codex_preflight_failed", error), false),
+                Err(error) => return (fail("codex_preflight_failed", error), NoEffect),
             }
         } else {
             None
@@ -623,11 +647,17 @@ impl OrchMcpHandler {
         if existing.is_none() {
             match crate::relay::pause_if_budget_exhausted(&self.ledger, &mut work, now, false) {
                 Ok(false) => (),
-                Ok(true) => return (fail("budget_exhausted", "Work wall budget exhausted"), true),
-                Err(error) => return (fail("ledger_write_failed", error), false),
+                Ok(true) => {
+                    return (
+                        fail("budget_exhausted", "Work wall budget exhausted"),
+                        Recorded,
+                    )
+                }
+                Err(error) => return (fail("ledger_write_failed", error), Unresolved),
             }
         }
         let mut participant = Participant {
+            original_codex_completion: None,
             next_remote_observe_unix: 0,
             session_origin: reused.as_ref().map(|p| p.session_id().to_owned()),
             registration_title: Some(session_title.clone()),
@@ -695,16 +725,16 @@ impl OrchMcpHandler {
         }
         work.participants.push(participant.clone());
         if let Err(error) = self.ledger.save_work(&work) {
-            return (
-                fail(
-                    if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        "session_binding_conflict"
-                    } else {
-                        "ledger_write_failed"
-                    },
-                    error.to_string(),
-                ),
-                false,
+            return participant_disposition(
+                &work,
+                position,
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    "session_binding_conflict"
+                } else {
+                    "ledger_write_failed"
+                },
+                error.to_string(),
+                Unresolved,
             );
         }
         if let Some(tree) = &participant.worktree {
@@ -717,9 +747,21 @@ impl OrchMcpHandler {
                     &error,
                     None,
                 ) {
-                    return (fail("participant_settlement_pending", e), true);
+                    return participant_disposition(
+                        &work,
+                        position,
+                        "participant_settlement_pending",
+                        e,
+                        Unresolved,
+                    );
                 }
-                return (fail("worktree_prepare_failed", error), true);
+                return participant_disposition(
+                    &work,
+                    position,
+                    "worktree_prepare_failed",
+                    error,
+                    Recorded,
+                );
             }
         }
         drop(_workspace_lock);
@@ -732,12 +774,18 @@ impl OrchMcpHandler {
         // been attempted. Check the same wall budget after slow preparation.
         if existing.is_none() {
             if let Err(error) = self.admit_prepared_execution(&mut work, position) {
-                return (error, true);
+                return error;
             }
             participant.state = if launch { "dispatching" } else { "running" }.to_owned();
             work.participants[position] = participant.clone();
             if let Err(error) = self.ledger.save_work(&work) {
-                return (fail("ledger_write_failed", error.to_string()), true);
+                return participant_disposition(
+                    &work,
+                    position,
+                    "ledger_write_failed",
+                    error.to_string(),
+                    Unresolved,
+                );
             }
         }
         if let Some(id) = &participant.dispatch_id {
@@ -764,34 +812,29 @@ impl OrchMcpHandler {
                 ));
             }
             if let Err(error) = self.admit_prepared_execution(&mut work, position) {
-                return (error, true);
+                return error;
             }
             let model = obj.get("model").and_then(Value::as_str);
             let reasoning_effort = obj.get("reasoning_effort").and_then(Value::as_str);
+            let mut settlement_pending = None;
+            let mut owner_observation = None;
             let result = if backend == "codex" {
                 self.owners
                     .codex_dispatch_turn(
                         participant.codex_binding.as_ref(),
-                        reused.as_ref().map(|p|p.ref_id.as_str()),
+                        reused.as_ref().map(|p| p.ref_id.as_str()),
                         cwd,
                         &text,
                         model,
                         obj.get("model_provider").and_then(Value::as_str),
                         reasoning_effort,
                         obj.get("approval_policy").and_then(Value::as_str),
-                        |tid| {
-                            if self.ledger.session_claimed(&work, backend,tid,&participant_id,participant.session_origin.as_deref()).unwrap_or(true) {
-                                return Err("codex_selection_rejected_before_turn: session_binding_conflict".to_owned());
-                            }
-                            work.participants[position].ref_id = tid.to_owned();
-                            self.ledger.save_work(&work).map_err(|e| e.to_string())
+                        |assigned| {
+                            self.ledger
+                                .record_codex_participant(&mut work, position, assigned)
                         },
                     )
-                    .and_then(|(tid, turn_id)| {
-                        turn_id
-                            .map(|turn| (tid, Some(turn), None))
-                            .ok_or("missing turn ID".to_owned())
-                    })
+                    .map(|(tid, turn)| (tid, Some(turn), None))
             } else {
                 let bound = participant.selection.as_ref();
                 self.owners
@@ -810,16 +853,16 @@ impl OrchMcpHandler {
                         },
                     )
                     .and_then(|receipt| {
+                        owner_observation = Some(json!({"lane_id":receipt["lane_id"],"chat_id":receipt["chat_id"],
+                            "state":receipt["state"],"error":receipt["error"],"detail":receipt["detail"]}));
                         if crate::owners::rejected_before_send(&receipt) {
                             let reason = receipt["error"].as_str().unwrap_or("unknown");
-                            crate::relay::settle_participant(
-                                &self.ledger,
-                                &mut work,
-                                position,
-                                "failed",
-                                reason,
-                                None,
-                            )?;
+                            if let Err(error) = crate::relay::settle_participant(
+                                &self.ledger, &mut work, position, "failed", reason, None,
+                            ) {
+                                settlement_pending = Some(error.clone());
+                                return Err(error);
+                            }
                             return Err(format!(
                                 "owner rejected the request before dispatch: {reason}"
                             ));
@@ -862,6 +905,17 @@ impl OrchMcpHandler {
                             )
                     })
             };
+            if let Some(error) = settlement_pending {
+                let (mut outcome, disposition) = participant_disposition(
+                    &work,
+                    position,
+                    "participant_settlement_pending",
+                    error,
+                    Unresolved,
+                );
+                outcome["owner_observation"] = json!(owner_observation);
+                return (outcome, disposition);
+            }
             match result {
                 Ok((ref_id, turn_id, selection)) => {
                     participant.ref_id = ref_id;
@@ -870,9 +924,12 @@ impl OrchMcpHandler {
                     participant.state = "running".to_owned();
                     work.participants[position] = participant.clone();
                     if let Err(error) = self.ledger.save_work(&work) {
-                        return (
-                            fail("dispatch_confirmation_pending", error.to_string()),
-                            true,
+                        return participant_disposition(
+                            &work,
+                            position,
+                            "dispatch_confirmation_pending",
+                            error.to_string(),
+                            Unresolved,
                         );
                     }
                 }
@@ -887,15 +944,21 @@ impl OrchMcpHandler {
                             &error,
                             None,
                         ) {
-                            return (fail("participant_settlement_pending", save_error), true);
+                            return participant_disposition(
+                                &work,
+                                position,
+                                "participant_settlement_pending",
+                                save_error,
+                                Unresolved,
+                            );
                         }
                     }
                     let original = &work.participants[position];
                     return (
                         json!({"state":if original.state == "failed" {"error"} else {"pending"},
-                            "work_id":wid, "participant":original, "detail":error,
+                            "work_id":wid, "participant":original, "detail":error, "owner_observation":owner_observation,
                             "warnings":if backend == "chatgpt" && original.state != "failed" {vec![crate::owners::PICKER_WARNING]} else {Vec::new()}}),
-                        true,
+                        Recorded,
                     );
                 }
             }
@@ -914,7 +977,7 @@ impl OrchMcpHandler {
 
         if backend == "shell" && existing.is_none() {
             if let Err(error) = self.admit_prepared_execution(&mut work, position) {
-                return (error, true);
+                return error;
             }
             let command = shell_command.or(prompt).unwrap_or_default();
             let result = crate::shell_job::ShellJob::new(&self.ledger, wid, ref_id)
@@ -929,7 +992,7 @@ impl OrchMcpHandler {
                         "participant": participant,
                         "warnings": warnings
                     }),
-                    true,
+                    Unresolved,
                 );
             }
         }
@@ -943,7 +1006,7 @@ impl OrchMcpHandler {
                 "session_title_state": if backend == "shell" {"not_applicable"} else {"pending"},
                 "warnings": warnings
             }),
-            true,
+            Recorded,
         )
     }
 
@@ -951,10 +1014,10 @@ impl OrchMcpHandler {
         &self,
         work: &mut WorkRecord,
         position: usize,
-    ) -> Result<(), Value> {
-        if !crate::relay::pause_if_budget_exhausted(&self.ledger, work, now_unix(), false)
-            .map_err(|e| fail("ledger_write_failed", e))?
-        {
+    ) -> Result<(), LocalOutcome> {
+        if !crate::relay::pause_if_budget_exhausted(&self.ledger, work, now_unix(), false).map_err(
+            |e| participant_disposition(work, position, "ledger_write_failed", e, Unresolved),
+        )? {
             return Ok(());
         }
         crate::relay::settle_participant(
@@ -965,29 +1028,43 @@ impl OrchMcpHandler {
             "Work wall budget exhausted before participant execution",
             None,
         )
-        .map_err(|e| fail("participant_settlement_pending", e))?;
-        Err(json!({"state":"error","error":"budget_exhausted",
-            "work_id":work.work_id,"participant":work.participants[position]}))
+        .map_err(|e| {
+            participant_disposition(
+                work,
+                position,
+                "participant_settlement_pending",
+                e,
+                Unresolved,
+            )
+        })?;
+        Err((
+            json!({"state":"error","error":"budget_exhausted",
+            "work_id":work.work_id,"participant":work.participants[position]}),
+            Recorded,
+        ))
     }
 
-    pub(super) fn op_wait_set(&self, obj: &Map<String, Value>) -> (Value, bool) {
+    pub(super) fn op_wait_set(&self, obj: &Map<String, Value>) -> LocalOutcome {
         let Some(wid) = obj
             .get("work_id")
             .and_then(Value::as_str)
             .filter(|s| is_safe_work_id(s))
         else {
-            return (fail("invalid_work_id", "valid work_id is required"), false);
+            return (
+                fail("invalid_work_id", "valid work_id is required"),
+                NoEffect,
+            );
         };
         let _lock = match self.ledger.lock_work(wid) {
             Ok(l) => l,
-            Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
+            Err(e) => return (fail("ledger_lock_failed", e.to_string()), NoEffect),
         };
         let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
-            Err(e) => return (fail("work_not_found", e.to_string()), false),
+            Err(e) => return (fail("work_not_found", e.to_string()), NoEffect),
         };
         if let Err(e) = check_lead_fence(&work, obj, true) {
-            return (e, false);
+            return (e, NoEffect);
         }
         if !work.can_start() {
             return (
@@ -995,7 +1072,7 @@ impl OrchMcpHandler {
                     "work_already_terminal",
                     "cannot arm Wait-Set on terminal work",
                 ),
-                false,
+                NoEffect,
             );
         }
         if work
@@ -1008,7 +1085,7 @@ impl OrchMcpHandler {
                     "continuation_armed",
                     "Clear the pending continuation or cancel the Work",
                 ),
-                false,
+                NoEffect,
             );
         }
         let default_target = if work.lead.is_some() { "lead" } else { "front" };
@@ -1019,7 +1096,7 @@ impl OrchMcpHandler {
         if wake_target != "lead" && wake_target != "front" {
             return (
                 fail("invalid_arguments", "'wake_target' must be lead|front"),
-                false,
+                NoEffect,
             );
         }
         if wake_target == "lead" && work.lead.is_none() {
@@ -1028,7 +1105,7 @@ impl OrchMcpHandler {
                     "lead_not_bound",
                     "Tier 1 direct work has no Lead; use wake_target='front' or promote first",
                 ),
-                false,
+                NoEffect,
             );
         }
         let participants = |key| -> Vec<String> {
@@ -1060,7 +1137,7 @@ impl OrchMcpHandler {
                     "unknown_participant_id",
                     format!("Unknown participant_id '{id}'; known participant_ids: [{known}]"),
                 ),
-                false,
+                NoEffect,
             );
         }
         let then_verify_shell = match obj.get("then_verify_shell") {
@@ -1081,7 +1158,7 @@ impl OrchMcpHandler {
                             "invalid_arguments",
                             "Invalid then_verify_shell command or cwd",
                         ),
-                        false,
+                        NoEffect,
                     )
                 }
             },
@@ -1102,7 +1179,7 @@ impl OrchMcpHandler {
                     "invalid_wait_set",
                     "Wait-Set requires at least one of all_of, any_of, or deadline_secs",
                 ),
-                false,
+                NoEffect,
             );
         }
         if then_verify_shell.is_some()
@@ -1117,7 +1194,7 @@ impl OrchMcpHandler {
                     "invalid_wait_set",
                     "Fixed shell verification needs a direct Work and valid all_of prerequisites",
                 ),
-                false,
+                NoEffect,
             );
         }
         if then_verify_shell.is_some() && !work.required_steps_completed() {
@@ -1126,14 +1203,14 @@ impl OrchMcpHandler {
                     "steps_pending",
                     "The durable plan has unfinished or failed steps",
                 ),
-                false,
+                NoEffect,
             );
         }
         if let Some(cp) = obj.get("checkpoint_md").and_then(Value::as_str) {
             if let Err(error) = self.ledger.write_checkpoint(wid, cp) {
                 return (
                     fail("ledger_checkpoint_write_failed", error.to_string()),
-                    false,
+                    Unresolved,
                 );
             }
         }
@@ -1157,7 +1234,7 @@ impl OrchMcpHandler {
         }
         work.updated_at_unix = now;
         if let Err(e) = self.ledger.save_work(&work) {
-            return (fail("ledger_write_failed", e.to_string()), false);
+            return (fail("ledger_write_failed", e.to_string()), Unresolved);
         }
         (
             json!({
@@ -1166,28 +1243,31 @@ impl OrchMcpHandler {
                 "work_state": work.state,
                 "wait_set": ws
             }),
-            true,
+            Recorded,
         )
     }
 
-    pub(super) fn op_wait_clear(&self, obj: &Map<String, Value>) -> (Value, bool) {
+    pub(super) fn op_wait_clear(&self, obj: &Map<String, Value>) -> LocalOutcome {
         let Some(wid) = obj
             .get("work_id")
             .and_then(Value::as_str)
             .filter(|s| is_safe_work_id(s))
         else {
-            return (fail("invalid_work_id", "valid work_id is required"), false);
+            return (
+                fail("invalid_work_id", "valid work_id is required"),
+                NoEffect,
+            );
         };
         let _lock = match self.ledger.lock_work(wid) {
             Ok(l) => l,
-            Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
+            Err(e) => return (fail("ledger_lock_failed", e.to_string()), NoEffect),
         };
         let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
-            Err(e) => return (fail("work_not_found", e.to_string()), false),
+            Err(e) => return (fail("work_not_found", e.to_string()), NoEffect),
         };
         if let Err(e) = check_lead_fence(&work, obj, true) {
-            return (e, false);
+            return (e, NoEffect);
         }
         if let Some(ws) = work.wait_set.as_mut() {
             if ws.armed && ws.continuation_id.is_some() {
@@ -1196,7 +1276,7 @@ impl OrchMcpHandler {
                         "continuation_started",
                         "Cancel the Work to stop a started continuation",
                     ),
-                    false,
+                    NoEffect,
                 );
             }
             ws.armed = false;
@@ -1206,7 +1286,7 @@ impl OrchMcpHandler {
         }
         work.updated_at_unix = now_unix();
         if let Err(e) = self.ledger.save_work(&work) {
-            return (fail("ledger_write_failed", e.to_string()), false);
+            return (fail("ledger_write_failed", e.to_string()), Unresolved);
         }
         (
             json!({
@@ -1214,7 +1294,7 @@ impl OrchMcpHandler {
                 "work_id": work.work_id,
                 "wait_armed": false
             }),
-            true,
+            Recorded,
         )
     }
 }

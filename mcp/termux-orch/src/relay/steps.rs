@@ -189,6 +189,7 @@ impl RelayEngine {
                     format!("W{index}")
                 };
                 work.participants.push(Participant {
+                    original_codex_completion: None,
                     next_remote_observe_unix: 0,
                     session_origin: None,
                     registration_title: None,
@@ -373,6 +374,7 @@ impl RelayEngine {
         };
         let position = work.participants.len();
         work.participants.push(Participant {
+            original_codex_completion: None,
             next_remote_observe_unix: 0,
             session_origin: None,
             registration_title: Some(crate::ledger::format_participant_title(
@@ -429,27 +431,12 @@ impl RelayEngine {
             None,
             None,
             Some("never"),
-            |id| {
-                if self
-                    .ledger
-                    .session_claimed(
-                        work,
-                        "codex",
-                        id,
-                        &work.participants[position].participant_id,
-                        None,
-                    )
-                    .unwrap_or(true)
-                {
-                    return Err(
-                        "codex_selection_rejected_before_turn: session_binding_conflict".to_owned(),
-                    );
-                }
-                work.participants[position].ref_id = id.to_owned();
-                self.ledger.save_work(work).map_err(|e| e.to_string())
+            |assigned| {
+                self.ledger
+                    .record_codex_participant(work, position, assigned)
             },
         );
-        if let Ok((thread, Some(turn))) = reply {
+        if let Ok((thread, turn)) = reply {
             let p = &mut work.participants[position];
             p.ref_id = thread;
             p.turn_id = Some(turn);
@@ -458,10 +445,9 @@ impl RelayEngine {
             self.ledger
                 .project_session_registrations(work)
                 .map_err(|e| e.to_string())?;
-        } else if work.participants[position].ref_id.is_empty()
-            || reply
-                .as_ref()
-                .is_err_and(|error| crate::owners::CodexPreEffect::parse(error).is_some())
+        } else if reply
+            .as_ref()
+            .is_err_and(|error| crate::owners::CodexPreEffect::parse(error).is_some())
         {
             let detail = format!(
                 "verification_inconclusive: {}",

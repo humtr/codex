@@ -111,11 +111,7 @@ impl RelayEngine {
                         &marker,
                     )
                 }
-                "codex" => self.owners.codex_has_delivery_marker(
-                    dispatch.codex_binding.as_ref(),
-                    &dispatch.ref_id,
-                    &marker,
-                ),
+                "codex" => Err("codex_original_turn_identity_unconfirmed".to_owned()),
                 _ => return Ok(defer("unsupported_delivery_backend".to_owned())),
             };
             return Ok(match confirmation {
@@ -358,15 +354,9 @@ impl RelayEngine {
                 None,
                 None,
                 None,
-                |_| Ok(()),
+                |assigned| self.ledger.record_codex_round(work, assigned),
             ) {
-                Ok((thread, Some(turn))) if thread == ref_id && !turn.is_empty() => {
-                    let round = work.lead_round.as_mut().expect("round recorded");
-                    round.turn_id = Some(turn);
-                    round.accepted = true;
-                    self.ledger.save_work(work).map_err(|e| e.to_string())?;
-                    Delivered
-                }
+                Ok((thread, _)) if thread == ref_id => Delivered,
                 Ok(_) => defer("delivery_receipt_unconfirmed".to_owned()),
                 Err(error) if crate::owners::CodexPreEffect::parse(&error).is_some() => {
                     let mut round = work.lead_round.clone().expect("round recorded");

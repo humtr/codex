@@ -1,4 +1,17 @@
 use super::*;
+use LocalDisposition::{NoEffect, Recorded, Unresolved};
+
+fn lead_operation_outcome(
+    work: &WorkRecord,
+    mut outcome: Value,
+    disposition: LocalDisposition,
+) -> LocalOutcome {
+    outcome["work_id"] = json!(work.work_id);
+    outcome["lead"] = json!(work.lead_view());
+    outcome["pending_lead"] = json!(work.pending_lead);
+    outcome["lead_round"] = json!(work.lead_round);
+    (outcome, disposition)
+}
 
 impl OrchMcpHandler {
     pub(super) fn handle_work(&self, args: &Value) -> Value {
@@ -28,12 +41,12 @@ impl OrchMcpHandler {
             "cancel" => self.op_work_cancel(obj),
             other => (
                 fail("invalid_arguments", format!("unsupported action '{other}'")),
-                false,
+                NoEffect,
             ),
         })
     }
 
-    pub(super) fn op_work_create(&self, obj: &Map<String, Value>) -> (Value, bool) {
+    pub(super) fn op_work_create(&self, obj: &Map<String, Value>) -> LocalOutcome {
         let Some(title) = obj
             .get("title")
             .and_then(Value::as_str)
@@ -45,7 +58,7 @@ impl OrchMcpHandler {
                     "invalid_arguments",
                     "'title' (1..=120 chars) is required for action=create",
                 ),
-                false,
+                NoEffect,
             );
         };
         let Some(goal) = obj
@@ -59,7 +72,7 @@ impl OrchMcpHandler {
                     "invalid_arguments",
                     "'goal' (1..=8192 chars) is required for action=create",
                 ),
-                false,
+                NoEffect,
             );
         };
         let tier = obj.get("tier").and_then(Value::as_str).unwrap_or_else(|| {
@@ -83,7 +96,7 @@ impl OrchMcpHandler {
         if tier != "direct" && tier != "orchestrated" {
             return (
                 fail("invalid_arguments", "'tier' must be direct|orchestrated"),
-                false,
+                NoEffect,
             );
         }
         let mut steps = match obj
@@ -93,10 +106,10 @@ impl OrchMcpHandler {
             .transpose()
         {
             Ok(plan) => plan.unwrap_or_default(),
-            Err(error) => return (fail("invalid_steps", error.to_string()), false),
+            Err(error) => return (fail("invalid_steps", error.to_string()), NoEffect),
         };
         if let Err(error) = StepSpec::validate_plan(&mut steps) {
-            return (fail("invalid_steps", error), false);
+            return (fail("invalid_steps", error), NoEffect);
         }
         let verification_policy = match obj
             .get("verification_policy")
@@ -122,7 +135,7 @@ impl OrchMcpHandler {
             }
             Ok(None) if steps.iter().any(|step| step.auto_verify) => VerificationPolicy::Automated,
             Ok(None) => VerificationPolicy::None,
-            Err(error) => return (fail("invalid_arguments", error.to_string()), false),
+            Err(error) => return (fail("invalid_arguments", error.to_string()), NoEffect),
         };
         if !steps.is_empty()
             && verification_policy == VerificationPolicy::Automated
@@ -133,7 +146,7 @@ impl OrchMcpHandler {
                     "invalid_steps",
                     "automated verification needs a verification step",
                 ),
-                false,
+                NoEffect,
             );
         }
         let delivery_mode = obj
@@ -146,7 +159,7 @@ impl OrchMcpHandler {
                     "invalid_arguments",
                     "'delivery_mode' must be inject_and_notify|notify_only",
                 ),
-                false,
+                NoEffect,
             );
         }
         let criteria: Vec<String> = obj
@@ -164,15 +177,15 @@ impl OrchMcpHandler {
 
         let session_prefixes = match parse_session_prefixes(obj) {
             Ok(prefixes) => prefixes.unwrap_or_default(),
-            Err(e) => return (fail("invalid_arguments", e), false),
+            Err(e) => return (fail("invalid_arguments", e), NoEffect),
         };
         let project_scope = match project_label(obj, "project_scope") {
             Ok(scope) => scope,
-            Err(e) => return (fail("invalid_arguments", e), false),
+            Err(e) => return (fail("invalid_arguments", e), NoEffect),
         };
         let project_label = match project_label(obj, "project_name") {
             Ok(label) => label,
-            Err(e) => return (fail("invalid_arguments", e), false),
+            Err(e) => return (fail("invalid_arguments", e), NoEffect),
         };
         let explicit_project = obj
             .get("project_id")
@@ -191,7 +204,7 @@ impl OrchMcpHandler {
                 .admit_codex(obj.get("lead_profile").and_then(Value::as_str), None)
             {
                 Ok(binding) => Some(binding),
-                Err(error) => return (fail("codex_preflight_failed", error), false),
+                Err(error) => return (fail("codex_preflight_failed", error), NoEffect),
             }
         } else {
             None
@@ -199,15 +212,20 @@ impl OrchMcpHandler {
         let (account_id, project_id, project_name) = match project_scope {
             Some(scope) => match self.bind_project(scope, project_label, explicit_project, None) {
                 Ok((account, id, name)) => (Some(account), Some(id), Some(name)),
-                Err(e) => return (fail("project_binding_failed", e), false),
+                Err(e) => return (fail("project_binding_failed", e), Unresolved),
             },
             None if project_label.is_some() => {
                 return (
                     fail("invalid_arguments", "project_name requires project_scope"),
-                    false,
+                    NoEffect,
                 )
             }
             None => (None, explicit_project.map(ToOwned::to_owned), None),
+        };
+        let after_project = if project_scope.is_some() {
+            Unresolved
+        } else {
+            NoEffect
         };
         let mut warnings = Vec::new();
 
@@ -269,7 +287,7 @@ impl OrchMcpHandler {
         {
             return (
                 fail("account_mismatch", "Account changed during Work admission"),
-                false,
+                after_project,
             );
         }
         let account_user_id = identity.as_ref().map(|(_, user)| user.clone());
@@ -325,11 +343,11 @@ impl OrchMcpHandler {
 
         let _lock = match self.ledger.lock_work(&work_id) {
             Ok(l) => l,
-            Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
+            Err(e) => return (fail("ledger_lock_failed", e.to_string()), after_project),
         };
         if let Some(front) = work.front.latest_chat_id.as_deref() {
             if let Err(error) = self.reconcile_title_claim("chatgpt", front) {
-                return (fail("session_binding_conflict", error), false);
+                return (fail("session_binding_conflict", error), after_project);
             }
             if self
                 .ledger
@@ -341,7 +359,7 @@ impl OrchMcpHandler {
                         "session_binding_conflict",
                         "Front is already a managed model session",
                     ),
-                    false,
+                    after_project,
                 );
             }
         }
@@ -353,16 +371,25 @@ impl OrchMcpHandler {
             &format!("Work '{title}' created (tier={tier})"),
             json!({ "tier": tier, "project_id": project_id }),
         ) {
-            return (fail("ledger_event_write_failed", e.to_string()), false);
+            return (
+                json!({"state":"rejected","error":"ledger_event_write_failed","detail":e.to_string(),"work_id":work_id}),
+                Unresolved,
+            );
         }
         let initial_cp = format!(
             "# Checkpoint: {title}\n\n- work_id: `{work_id}`\n- tier: `{tier}`\n- goal: {goal}\n"
         );
         if let Err(e) = self.ledger.write_checkpoint(&work_id, &initial_cp) {
-            return (fail("ledger_checkpoint_write_failed", e.to_string()), false);
+            return (
+                json!({"state":"rejected","error":"ledger_checkpoint_write_failed","detail":e.to_string(),"work_id":work_id}),
+                Unresolved,
+            );
         }
         if let Err(e) = self.ledger.save_work(&work) {
-            return (fail("ledger_write_failed", e.to_string()), false);
+            return (
+                json!({"state":"rejected","error":"ledger_write_failed","detail":e.to_string(),"work_id":work_id}),
+                Unresolved,
+            );
         }
 
         // Do not mutate a conversation title before the Front claim
@@ -386,9 +413,16 @@ impl OrchMcpHandler {
             match self.spawn_or_bind_lead(&mut work, 1, obj, &mut warnings, codex_binding) {
                 Ok(true) => (),
                 Ok(false) => status = "pending",
-                Err(mut failure) => {
-                    failure["work_id"] = json!(work_id);
-                    return (failure, true);
+                Err((failure, disposition)) => {
+                    return lead_operation_outcome(
+                        &work,
+                        failure,
+                        if matches!(disposition, NoEffect) {
+                            Recorded
+                        } else {
+                            disposition
+                        },
+                    );
                 }
             }
         }
@@ -404,10 +438,12 @@ impl OrchMcpHandler {
                 "session_prefixes": work.session_prefixes,
                 "front_chat_id": work.front.latest_chat_id,
                 "lead": work.lead_view(),
+                "pending_lead":work.pending_lead,
+                "lead_round":work.lead_round,
                 "delivery_mode": work.delivery_mode,
                 "warnings": warnings
             }),
-            true,
+            Recorded,
         )
     }
 
@@ -418,14 +454,17 @@ impl OrchMcpHandler {
         obj: &Map<String, Value>,
         warnings: &mut Vec<String>,
         codex_binding: Option<crate::ledger::CodexBinding>,
-    ) -> Result<bool, Value> {
+    ) -> Result<bool, LocalOutcome> {
         if work.pending_lead.is_some() {
             return Ok(false);
         }
         if !work.lead_effect_available() {
-            return Err(fail(
-                "lead_round_unresolved",
-                "The original Lead round must settle before replacement",
+            return Err((
+                fail(
+                    "lead_round_unresolved",
+                    "The original Lead round must settle before replacement",
+                ),
+                NoEffect,
             ));
         }
         let kind = obj
@@ -433,9 +472,9 @@ impl OrchMcpHandler {
             .and_then(Value::as_str)
             .unwrap_or("chatgpt");
         if !matches!(kind, "chatgpt" | "codex") {
-            return Err(fail(
-                "invalid_arguments",
-                "'lead_kind' must be chatgpt|codex",
+            return Err((
+                fail("invalid_arguments", "'lead_kind' must be chatgpt|codex"),
+                NoEffect,
             ));
         }
         let mut lead = LeadBinding {
@@ -485,29 +524,37 @@ impl OrchMcpHandler {
                 .session_claimed(work, kind, existing, &format!("L{generation}"), None)
                 .unwrap_or(true)
             {
-                return Err(fail(
-                    "session_binding_conflict",
-                    "Lead session already belongs to a Work role",
+                return Err((
+                    fail(
+                        "session_binding_conflict",
+                        "Lead session already belongs to a Work role",
+                    ),
+                    NoEffect,
                 ));
             }
             self.reconcile_title_claim(kind, existing)
-                .map_err(|e| fail("session_binding_conflict", e))?;
+                .map_err(|e| (fail("session_binding_conflict", e), NoEffect))?;
             lead.codex_binding = self
                 .owners
                 .confirm_session(work, kind, existing, lead.profile.as_deref())
-                .map_err(|e| fail("session_binding_unconfirmed", e))?;
+                .map_err(|e| (fail("session_binding_unconfirmed", e), NoEffect))?;
             lead.ref_id = existing.to_owned();
         } else {
             match crate::relay::pause_if_budget_exhausted(&self.ledger, work, now_unix(), false) {
                 Ok(false) => (),
-                Ok(true) => return Err(fail("budget_exhausted", "Work wall budget exhausted")),
-                Err(error) => return Err(fail("ledger_write_failed", error)),
+                Ok(true) => {
+                    return Err((
+                        fail("budget_exhausted", "Work wall budget exhausted"),
+                        Recorded,
+                    ))
+                }
+                Err(error) => return Err((fail("ledger_write_failed", error), Unresolved)),
             }
             if kind == "chatgpt" {
                 let (account, user) = self
                     .owners
                     .chatgpt_identity()
-                    .map_err(|e| fail("lead_account_unavailable", e))?;
+                    .map_err(|e| (fail("lead_account_unavailable", e), NoEffect))?;
                 if work
                     .account_id
                     .as_ref()
@@ -517,9 +564,12 @@ impl OrchMcpHandler {
                         .as_ref()
                         .is_some_and(|pinned| pinned != &user)
                 {
-                    return Err(fail(
-                        "account_mismatch",
-                        "Work belongs to a different account or user",
+                    return Err((
+                        fail(
+                            "account_mismatch",
+                            "Work belongs to a different account or user",
+                        ),
+                        NoEffect,
                     ));
                 }
                 if work.account_user_id.is_none()
@@ -533,9 +583,12 @@ impl OrchMcpHandler {
                         || work.lead_history.iter().any(|h| h.kind == "chatgpt")
                         || work.participants.iter().any(|p| p.backend == "chatgpt"))
                 {
-                    return Err(fail(
-                        "pinned_user_required",
-                        "Original Work user authority is unconfirmed",
+                    return Err((
+                        fail(
+                            "pinned_user_required",
+                            "Original Work user authority is unconfirmed",
+                        ),
+                        NoEffect,
                     ));
                 }
                 work.account_id = Some(account);
@@ -544,17 +597,22 @@ impl OrchMcpHandler {
             }
             match crate::relay::pause_if_budget_exhausted(&self.ledger, work, now_unix(), false) {
                 Ok(false) => (),
-                Ok(true) => return Err(fail("budget_exhausted", "Work wall budget exhausted")),
-                Err(error) => return Err(fail("ledger_write_failed", error)),
+                Ok(true) => {
+                    return Err((
+                        fail("budget_exhausted", "Work wall budget exhausted"),
+                        Recorded,
+                    ))
+                }
+                Err(error) => return Err((fail("ledger_write_failed", error), Unresolved)),
             }
             let id = generate_id("dispatch");
             lead.dispatch_id = Some(id.clone());
             work.begin_lead_round(LeadRound::new(id.clone(), &lead, LeadRoundPurpose::Launch))
-                .map_err(|e| fail("lead_round_unresolved", e))?;
+                .map_err(|e| (fail("lead_round_unresolved", e), NoEffect))?;
             work.pending_lead = Some(lead.clone());
             self.ledger
                 .save_work(work)
-                .map_err(|e| fail("ledger_write_failed", e.to_string()))?;
+                .map_err(|e| (fail("ledger_write_failed", e.to_string()), Unresolved))?;
             let criteria = work.completion_criteria.join("\n- ");
             let mcp_note = if kind == "chatgpt" {
                 " Use connected MCP tools (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`, `@TermuxOrch`) in single-turn mode, avoid retired `@TermuxBridge`, and never target your own currently generating chat via `@TermuxChatGPT`."
@@ -569,6 +627,7 @@ impl OrchMcpHandler {
                  completion via orch_report. Include expected_lead_generation={generation} in Work mutations.",
                 work.work_id, work.title, work.goal
             );
+            let mut rejection_saved = false;
             let result = if kind == "codex" {
                 self.owners
                     .codex_dispatch_turn(
@@ -580,23 +639,9 @@ impl OrchMcpHandler {
                         lead.model_provider.as_deref(),
                         lead.reasoning_effort.as_deref(),
                         None,
-                        |tid| {
-                            if self.ledger.session_claimed(work, kind,tid,&format!("L{generation}"),None).unwrap_or(true) {
-                                return Err("codex_selection_rejected_before_turn: session_binding_conflict".to_owned());
-                            }
-                            if let Some(pending) = work.pending_lead.as_mut() {
-                                pending.ref_id = tid.to_owned();
-                            }
-                            if let Some(round) = work.lead_round.as_mut() {
-                                round.ref_id = tid.to_owned();
-                            }
-                            self.ledger.save_work(work).map_err(|e| e.to_string())
-                        },
+                        |assigned| self.ledger.record_codex_round(work, assigned),
                     )
-                    .and_then(|(tid, turn)| {
-                        turn.map(|turn| (tid, Some(turn), None))
-                            .ok_or("missing turn ID".to_owned())
-                    })
+                    .map(|(tid, turn)| (tid, Some(turn), None))
             } else {
                 self.owners
                     .chatgpt_send(
@@ -627,6 +672,7 @@ impl OrchMcpHandler {
                                 .unwrap_or_else(|| "lead_dispatch_rejected".into());
                             work.pending_lead = None;
                             self.ledger.save_work(work).map_err(|e| e.to_string())?;
+                            rejection_saved = true;
                             return Err(reason);
                         }
                         let chat = round.ref_id.clone();
@@ -658,9 +704,9 @@ impl OrchMcpHandler {
                             pending.turn_id = turn_id;
                             pending.selection = selection;
                         }
-                        self.ledger
-                            .save_work(work)
-                            .map_err(|e| fail("ledger_write_failed", e.to_string()))?;
+                        self.ledger.save_work(work).map_err(|e| {
+                            (fail("ledger_write_failed", e.to_string()), Unresolved)
+                        })?;
                         warnings.push("lead_session_binding_conflict".to_owned());
                         return Ok(false);
                     }
@@ -692,22 +738,31 @@ impl OrchMcpHandler {
                     work.pending_lead = None;
                     self.ledger
                         .save_work(work)
-                        .map_err(|e| fail("ledger_write_failed", e.to_string()))?;
+                        .map_err(|e| (fail("ledger_write_failed", e.to_string()), Unresolved))?;
                     let mut rejection = fail(code, error);
                     rejection["thread_id"] = json!(created);
-                    return Err(rejection);
+                    return Err((rejection, Recorded));
                 }
                 Err(error) if work.pending_lead.is_some() => {
                     warnings.push(format!("lead_dispatch_pending: {error}"));
                     return Ok(false);
                 }
-                Err(error) => return Err(fail("lead_dispatch_rejected", error)),
+                Err(error) => {
+                    return Err((
+                        fail("lead_dispatch_rejected", error),
+                        if rejection_saved {
+                            Recorded
+                        } else {
+                            Unresolved
+                        },
+                    ))
+                }
             }
         }
         work.bind_lead(lead);
         self.ledger
             .save_work(work)
-            .map_err(|e| fail("ledger_write_failed", e.to_string()))?;
+            .map_err(|e| (fail("ledger_write_failed", e.to_string()), Unresolved))?;
         if let Err(error) = self.ledger.project_session_registrations(work) {
             warnings.push(format!("lead_registration_pending: {error}"));
         } else {
@@ -716,7 +771,7 @@ impl OrchMcpHandler {
         Ok(true)
     }
 
-    pub(super) fn op_work_promote(&self, obj: &Map<String, Value>) -> (Value, bool) {
+    pub(super) fn op_work_promote(&self, obj: &Map<String, Value>) -> LocalOutcome {
         let Some(wid) = obj
             .get("work_id")
             .and_then(Value::as_str)
@@ -724,16 +779,16 @@ impl OrchMcpHandler {
         else {
             return (
                 fail("invalid_work_id", "valid work_id is required for promote"),
-                false,
+                NoEffect,
             );
         };
         let _lock = match self.ledger.lock_work(wid) {
             Ok(l) => l,
-            Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
+            Err(e) => return (fail("ledger_lock_failed", e.to_string()), NoEffect),
         };
         let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
-            Err(e) => return (fail("work_not_found", e.to_string()), false),
+            Err(e) => return (fail("work_not_found", e.to_string()), NoEffect),
         };
         if !work.can_start()
             || work
@@ -741,10 +796,13 @@ impl OrchMcpHandler {
                 .as_ref()
                 .is_some_and(|w| w.armed && w.then_verify_shell.is_some())
         {
-            return (fail("work_unavailable", "Work cannot start a Lead"), false);
+            return (
+                fail("work_unavailable", "Work cannot start a Lead"),
+                NoEffect,
+            );
         }
         if let Err(e) = check_lead_fence(&work, obj, work.lead.is_some()) {
-            return (e, false);
+            return (e, NoEffect);
         }
         if work.tier == "orchestrated" && work.lead.is_some() {
             return (
@@ -755,7 +813,7 @@ impl OrchMcpHandler {
                     "already_promoted": true,
                     "lead": work.lead_view()
                 }),
-                true,
+                Recorded,
             );
         }
         let codex_binding = if obj.get("lead_kind").and_then(Value::as_str) == Some("codex")
@@ -769,7 +827,7 @@ impl OrchMcpHandler {
                 .admit_codex(obj.get("lead_profile").and_then(Value::as_str), None)
             {
                 Ok(binding) => Some(binding),
-                Err(error) => return (fail("codex_preflight_failed", error), false),
+                Err(error) => return (fail("codex_preflight_failed", error), NoEffect),
             }
         } else {
             None
@@ -779,14 +837,15 @@ impl OrchMcpHandler {
             Ok(true) => (),
             Ok(false) => {
                 return (
-                    json!({"state":"pending","work_id":wid,"warnings":warnings}),
-                    true,
+                    json!({"state":"pending","work_id":wid,"warnings":warnings,
+                        "pending_lead":work.pending_lead,"lead_round":work.lead_round}),
+                    Recorded,
                 )
             }
-            Err(error) => return (error, false),
+            Err((error, disposition)) => return lead_operation_outcome(&work, error, disposition),
         }
         let lead = work.lead.clone().unwrap();
-        let _ = self.ledger.append_event_if_absent(
+        if let Err(error) = self.ledger.append_event_if_absent(
             &mut work,
             "work:promoted:1",
             "work.promoted",
@@ -796,9 +855,19 @@ impl OrchMcpHandler {
                 lead.kind, lead.ref_id
             ),
             json!({ "lead": lead }),
-        );
+        ) {
+            return lead_operation_outcome(
+                &work,
+                fail("ledger_event_write_failed", error.to_string()),
+                Unresolved,
+            );
+        }
         if let Err(e) = self.ledger.save_work(&work) {
-            return (fail("ledger_write_failed", e.to_string()), false);
+            return lead_operation_outcome(
+                &work,
+                fail("ledger_write_failed", e.to_string()),
+                Unresolved,
+            );
         }
         (
             json!({
@@ -809,11 +878,11 @@ impl OrchMcpHandler {
                 "preserved_participants": work.participants.len(),
                 "warnings": warnings
             }),
-            true,
+            Recorded,
         )
     }
 
-    pub(super) fn op_work_rebind_front(&self, obj: &Map<String, Value>) -> (Value, bool) {
+    pub(super) fn op_work_rebind_front(&self, obj: &Map<String, Value>) -> LocalOutcome {
         let Some(wid) = obj
             .get("work_id")
             .and_then(Value::as_str)
@@ -824,25 +893,25 @@ impl OrchMcpHandler {
                     "invalid_work_id",
                     "valid work_id is required for rebind_front",
                 ),
-                false,
+                NoEffect,
             );
         };
         let _lock = match self.ledger.lock_work(wid) {
             Ok(l) => l,
-            Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
+            Err(e) => return (fail("ledger_lock_failed", e.to_string()), NoEffect),
         };
         let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
-            Err(e) => return (fail("work_not_found", e.to_string()), false),
+            Err(e) => return (fail("work_not_found", e.to_string()), NoEffect),
         };
         if let Err(e) = check_lead_fence(&work, obj, true) {
-            return (e, false);
+            return (e, NoEffect);
         }
 
         let Some(pinned) = work.account_id.as_deref() else {
             return (
                 fail("pinned_account_required", "Work has no ChatGPT account pin"),
-                false,
+                NoEffect,
             );
         };
         let Some(pinned_user) = work.account_user_id.as_deref() else {
@@ -851,7 +920,7 @@ impl OrchMcpHandler {
                     "pinned_user_required",
                     "Original Work user authority is unconfirmed",
                 ),
-                false,
+                NoEffect,
             );
         };
         match self.owners.chatgpt_identity() {
@@ -859,7 +928,7 @@ impl OrchMcpHandler {
             Ok(_) => {
                 return (
                     fail("account_mismatch", "Work belongs to a different account"),
-                    false,
+                    NoEffect,
                 )
             }
             Err(_) => {
@@ -868,7 +937,7 @@ impl OrchMcpHandler {
                         "account_unavailable",
                         "The active ChatGPT account could not be confirmed",
                     ),
-                    false,
+                    NoEffect,
                 )
             }
         }
@@ -887,7 +956,7 @@ impl OrchMcpHandler {
         {
             match self.resolve_front_chat_by_marker(marker, work.project_id.as_deref()) {
                 Ok(cid) => cid,
-                Err(e) => return (fail("front_resolve_failed", e), false),
+                Err(e) => return (fail("front_resolve_failed", e), NoEffect),
             }
         } else {
             return (
@@ -895,7 +964,7 @@ impl OrchMcpHandler {
                     "invalid_arguments",
                     "rebind_front requires front_chat_id or front_marker",
                 ),
-                false,
+                NoEffect,
             );
         };
 
@@ -909,11 +978,11 @@ impl OrchMcpHandler {
                     "session_binding_conflict",
                     "Front is already a managed model session",
                 ),
-                false,
+                NoEffect,
             );
         }
         if let Err(error) = self.reconcile_title_claim("chatgpt", &resolved_chat_id) {
-            return (fail("session_binding_conflict", error), false);
+            return (fail("session_binding_conflict", error), NoEffect);
         }
         match self.owners.chatgpt_read_chat(&resolved_chat_id, 1) {
             Ok(chat) if chat["state"] == "ok" && chat["chat_id"] == resolved_chat_id => (),
@@ -923,7 +992,7 @@ impl OrchMcpHandler {
                         "front_chat_unverified",
                         "The active account could not read the target chat",
                     ),
-                    false,
+                    NoEffect,
                 )
             }
         }
@@ -933,7 +1002,7 @@ impl OrchMcpHandler {
                     "account_unavailable",
                     "ChatGPT account changed during verification",
                 ),
-                false,
+                NoEffect,
             );
         }
 
@@ -942,7 +1011,7 @@ impl OrchMcpHandler {
             return (
                 json!({"state":"ok", "work_id":wid, "front_generation":work.front.generation,
                 "front_chat_id":resolved_chat_id, "work_state":work.state}),
-                true,
+                Recorded,
             );
         }
         let next_gen = work.front.generation + 1;
@@ -960,7 +1029,11 @@ impl OrchMcpHandler {
             } else {
                 "ledger_write_failed"
             };
-            return (fail(code, e.to_string()), false);
+            return (
+                json!({"state":"rejected","error":code,"detail":e.to_string(),
+                "work_id":wid,"front_chat_id":resolved_chat_id,"front_generation":next_gen}),
+                Unresolved,
+            );
         }
         let mut warnings = Vec::new();
         let ftitle = format_front_title(&work.session_prefixes, next_gen, &work.title);
@@ -989,12 +1062,12 @@ impl OrchMcpHandler {
                 "checkpoint_md": cp,
                 "warnings": warnings
             }),
-            true,
+            Recorded,
         )
     }
 
-    fn op_work_migrate_account(&self, obj: &Map<String, Value>) -> (Value, bool) {
-        let reject = |code: &str, detail: &str| (fail(code, detail), false);
+    fn op_work_migrate_account(&self, obj: &Map<String, Value>) -> LocalOutcome {
+        let reject = |code: &str, detail: &str| (fail(code, detail), NoEffect);
         if let Err(e) = check_allowed_keys(
             obj,
             &[
@@ -1075,7 +1148,7 @@ impl OrchMcpHandler {
             );
         }
         if let Err(e) = check_lead_fence(&work, obj, true) {
-            return (e, false);
+            return (e, NoEffect);
         }
         if work.state != "waiting_user"
             || work.wait_set.as_ref().is_some_and(|w| w.armed)
@@ -1172,7 +1245,7 @@ impl OrchMcpHandler {
                 Some(project),
                 Some((native, legacy)),
             ) {
-                return (fail("legacy_project_binding_failed", e), true);
+                return (fail("legacy_project_binding_failed", e), Unresolved);
             }
         } else if let Some(project) = work.project_id.as_deref() {
             if let Err(e) = self
@@ -1183,7 +1256,14 @@ impl OrchMcpHandler {
             }
         }
         if let Err(e) = verify_account() {
-            return (fail("legacy_account_authority_unconfirmed", e), true);
+            return (
+                fail("legacy_account_authority_unconfirmed", e),
+                if work.project_scope.is_some() {
+                    Unresolved
+                } else {
+                    NoEffect
+                },
+            );
         }
         let data = json!({"legacy_user_id":legacy,"native_account_id":native,
             "front_chat_id":front,"front_generation":work.front.generation,
@@ -1199,7 +1279,7 @@ impl OrchMcpHandler {
             data.clone(),
         ) {
             Ok((event, _)) => event,
-            Err(e) => return (fail("ledger_write_failed", e.to_string()), true),
+            Err(e) => return (fail("ledger_write_failed", e.to_string()), Unresolved),
         };
         if event.data != data || event.kind != "user.account_authority_migrated" {
             return (
@@ -1207,46 +1287,49 @@ impl OrchMcpHandler {
                     "orch_call_id_payload_conflict",
                     "different migration disposition already recorded",
                 ),
-                true,
+                Unresolved,
             );
         }
         work.account_id = Some(native.to_owned());
         work.account_user_id = Some(legacy.to_owned());
         work.schema = crate::ledger::SCOPED_REVIEW_SCHEMA.to_owned();
         if let Err(e) = self.ledger.save_work(&work) {
-            return (fail("ledger_write_failed", e.to_string()), true);
+            return (fail("ledger_write_failed", e.to_string()), Unresolved);
         }
         (
             json!({"state":"ok","work_id":wid,"work_state":work.state,"account_id":work.account_id,
             "front":work.front,"lead":work.lead_view(),"last_seq":work.last_seq,
             "selection_recovery_required":work.lead.as_ref().is_some_and(|l|l.kind=="chatgpt"&&!l.has_admitted_chatgpt_selection())}),
-            true,
+            Recorded,
         )
     }
 
-    pub(super) fn op_work_update_scope(&self, obj: &Map<String, Value>) -> (Value, bool) {
+    pub(super) fn op_work_update_scope(&self, obj: &Map<String, Value>) -> LocalOutcome {
         let Some(wid) = obj
             .get("work_id")
             .and_then(Value::as_str)
             .filter(|s| is_safe_work_id(s))
         else {
-            return (fail("invalid_work_id", "valid work_id is required"), false);
+            return (
+                fail("invalid_work_id", "valid work_id is required"),
+                NoEffect,
+            );
         };
         let _lock = match self.ledger.lock_work(wid) {
             Ok(l) => l,
-            Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
+            Err(e) => return (fail("ledger_lock_failed", e.to_string()), NoEffect),
         };
         let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
-            Err(e) => return (fail("work_not_found", e.to_string()), false),
+            Err(e) => return (fail("work_not_found", e.to_string()), NoEffect),
         };
         if let Err(e) = check_lead_fence(&work, obj, true) {
-            return (e, false);
+            return (e, NoEffect);
         }
         match parse_session_prefixes(obj) {
             Ok(Some(prefixes)) => work.session_prefixes = prefixes,
             Ok(None) => {}
-            Err(e) => return (fail("invalid_arguments", e), false),
+            Err(e) => return (fail("invalid_arguments", e), NoEffect),
         }
         if let Some(g) = obj
             .get("goal")
@@ -1275,16 +1358,21 @@ impl OrchMcpHandler {
             "completion_criteria": work.completion_criteria,
             "session_prefixes": work.session_prefixes
         });
-        let _ = self.ledger.append_event_if_absent(
+        if let Err(error) = self.ledger.append_event_if_absent(
             &mut work,
             &format!("scope:{cid}"),
             "user.scope_updated",
             "front",
             reason,
             scope_data,
-        );
+        ) {
+            return (
+                fail("ledger_event_write_failed", error.to_string()),
+                Unresolved,
+            );
+        }
         if let Err(e) = self.ledger.save_work(&work) {
-            return (fail("ledger_write_failed", e.to_string()), false);
+            return (fail("ledger_write_failed", e.to_string()), Unresolved);
         }
         (
             json!({
@@ -1294,31 +1382,34 @@ impl OrchMcpHandler {
                 "completion_criteria": work.completion_criteria,
                 "last_seq": work.last_seq
             }),
-            true,
+            Recorded,
         )
     }
 
-    pub(super) fn op_work_cancel(&self, obj: &Map<String, Value>) -> (Value, bool) {
+    pub(super) fn op_work_cancel(&self, obj: &Map<String, Value>) -> LocalOutcome {
         let Some(wid) = obj
             .get("work_id")
             .and_then(Value::as_str)
             .filter(|s| is_safe_work_id(s))
         else {
-            return (fail("invalid_work_id", "valid work_id is required"), false);
+            return (
+                fail("invalid_work_id", "valid work_id is required"),
+                NoEffect,
+            );
         };
         let _lock = match self.ledger.lock_work(wid) {
             Ok(l) => l,
-            Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
+            Err(e) => return (fail("ledger_lock_failed", e.to_string()), NoEffect),
         };
         let mut work = match self.ledger.load_work_for_update(wid) {
             Ok(w) => w,
-            Err(e) => return (fail("work_not_found", e.to_string()), false),
+            Err(e) => return (fail("work_not_found", e.to_string()), NoEffect),
         };
         if let Err(e) = check_lead_fence(&work, obj, true) {
-            return (e, false);
+            return (e, NoEffect);
         }
         if work.is_terminal() {
-            return (fail("work_already_terminal", &work.state), false);
+            return (fail("work_already_terminal", &work.state), NoEffect);
         }
         work.state = "cancelling".to_owned();
         if let Some(round) = work.lead_round.as_mut().filter(|r| r.unresolved()) {
@@ -1343,16 +1434,21 @@ impl OrchMcpHandler {
             .get("reason")
             .and_then(Value::as_str)
             .unwrap_or("cancelled by user");
-        let _ = self.ledger.append_event_if_absent(
+        if let Err(error) = self.ledger.append_event_if_absent(
             &mut work,
             "work:cancel_requested",
             "work.cancel_requested",
             "front",
             reason,
             json!({ "reason": reason }),
-        );
+        ) {
+            return (
+                fail("ledger_event_write_failed", error.to_string()),
+                Unresolved,
+            );
+        }
         if let Err(e) = self.ledger.save_work(&work) {
-            return (fail("ledger_write_failed", e.to_string()), false);
+            return (fail("ledger_write_failed", e.to_string()), Unresolved);
         }
         (
             json!({
@@ -1360,7 +1456,7 @@ impl OrchMcpHandler {
                 "work_id": work.work_id,
                 "work_state": work.state
             }),
-            true,
+            Recorded,
         )
     }
 }

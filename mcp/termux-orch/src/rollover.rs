@@ -717,37 +717,13 @@ impl<'a> Rollover<'a> {
                     None
                 },
                 None,
-                |thread| {
-                    if bootstrap
-                        && self
-                            .ledger
-                            .session_claimed(
-                                work,
-                                &lead.kind,
-                                thread,
-                                &format!("L{}", lead.generation),
-                                None,
-                            )
-                            .unwrap_or(true)
-                    {
-                        return Err(
-                            "codex_selection_rejected_before_turn: session_binding_conflict"
-                                .to_owned(),
-                        );
-                    }
-                    work.lead_round.as_mut().expect("round saved").ref_id = thread.to_owned();
-                    if bootstrap {
-                        work.lead_rollover.as_mut().unwrap().chat_id = Some(thread.to_owned());
-                    }
-                    self.save(work)
-                },
+                |assigned| self.ledger.record_codex_round(work, assigned),
             );
             round = work.lead_round.clone().expect("round saved");
             match result {
-                Ok((thread, Some(turn))) if !turn.is_empty() && thread == round.ref_id => {
-                    round.turn_id = Some(turn);
-                    round.accepted = true;
-                }
+                Ok((thread, turn))
+                    if thread == round.ref_id
+                        && round.turn_id.as_deref() == Some(turn.as_str()) => {}
                 Err(error) if crate::owners::CodexPreEffect::parse(&error).is_some() => {
                     round.rejected(&error, None);
                 }

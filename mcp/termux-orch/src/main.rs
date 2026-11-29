@@ -1516,8 +1516,8 @@ mod tests {
                         .data["reason"],
                     "codex_original_route_unconfirmed"
                 );
-                // A pre-effect legacy launch with no stored UUID can be
-                // disposed locally; an accepted or identified turn cannot.
+                // A legacy launch without a stored UUID is not evidence
+                // of pre-effect rejection, even without an accepted bit.
                 let mut unstarted = LeadRound::new(
                     "legacy-unstarted".to_owned(),
                     work.lead.as_ref().unwrap(),
@@ -1533,14 +1533,13 @@ mod tests {
                     "lead_round_thread_unconfirmed"
                 );
                 assert!(contradictory.unresolved());
-                assert!(owners
-                    .observe_lead_round(&work, &mut unstarted, None)
-                    .unwrap()
-                    .is_none());
                 assert_eq!(
-                    unstarted.disposition,
-                    Some(RoundDisposition::RejectedBeforeDispatch)
+                    owners
+                        .observe_lead_round(&work, &mut unstarted, None)
+                        .unwrap_err(),
+                    "lead_round_thread_unconfirmed"
                 );
+                assert!(unstarted.unresolved());
                 assert!(unstarted.codex_binding.is_none());
             }
             assert_eq!(
@@ -2588,7 +2587,7 @@ mod tests {
                     } else {
                         "user-fixture"
                     };
-                    let scoped = first.contains("expected_account_id=native-account")
+                    let scoped = first.contains(&format!("expected_account_id={account}"))
                         && first.contains("expected_user_id=user-fixture");
                     let mut reply = if first.starts_with("GET /control/status") {
                         json!({"state":"ok","auth_state":"authenticated","pinned_send":true,
@@ -2844,12 +2843,27 @@ mod tests {
                                 json!({"state":"ok","pinned_send":true,"auth_state":"unknown"})
                             }
                         } else if first.starts_with("POST /control/projects") {
+                            assert!(req
+                                .to_ascii_lowercase()
+                                .contains("content-type: application/vnd.codex.project-v1"));
+                            assert_eq!(body["expected_account_id"], "acc-1");
+                            assert_eq!(body["expected_user_id"], "u1");
+                            assert!(body["operation_id"]
+                                .as_str()
+                                .unwrap()
+                                .starts_with("orch-project-"));
                             st.projects.push(body["name"].as_str().unwrap().to_owned());
-                            json!({"state":"ok","project_id":"g-p-orch1","name":body["name"]})
+                            json!({"state":"ok","project_id":"g-p-orch1","name":body["name"],
+                                "operation_id":body["operation_id"],"account_id":"acc-1","user_id":"u1",
+                                "project_receipt_durable":true,"project_effect_settled":true})
                         } else if first
                             .starts_with("GET /control/projects/g-p-orch1?metadata_only=true")
                         {
-                            json!({"state":"ok","project_id":"g-p-orch1","name":st.projects[0]})
+                            assert!(
+                                first.contains("expected_account_id=acc-1")
+                                    && first.contains("expected_user_id=u1")
+                            );
+                            json!({"state":"ok","project_id":"g-p-orch1","name":st.projects[0],"identity_verified":true,"account_id":"acc-1","user_id":"u1"})
                         } else if first.starts_with("GET /control/projects/g-p-orch1?") {
                             json!({"state":"ok","chats":[]})
                         } else if first.starts_with("GET /control/projects?") {
@@ -2858,7 +2872,11 @@ mod tests {
                                 .iter()
                                 .map(|name| json!({"id":"g-p-orch1","name":name}))
                                 .collect();
-                            json!({"state":"ok","projects":projects,"next_cursor":null})
+                            assert!(
+                                first.contains("expected_account_id=acc-1")
+                                    && first.contains("expected_user_id=u1")
+                            );
+                            json!({"state":"ok","projects":projects,"next_cursor":null,"identity_verified":true,"account_id":"acc-1","user_id":"u1"})
                         } else if first.starts_with("GET /control/chats?") {
                             json!({"state":"ok","chats":[{"id":"chat-f2","title":"New Mobile Chat","update_time_unix":st.front_updated_at_unix}]})
                         } else if first.starts_with("GET /control/chats/chat-f1") {
@@ -5199,6 +5217,7 @@ mod tests {
             lead_replay: None,
             participants: vec![
                 ledger::Participant {
+                    original_codex_completion: None,
                     next_remote_observe_unix: 0,
                     session_origin: None,
                     registration_title: None,
@@ -5232,6 +5251,7 @@ mod tests {
                     updated_at_unix: ledger::now_unix(),
                 },
                 ledger::Participant {
+                    original_codex_completion: None,
                     next_remote_observe_unix: 0,
                     session_origin: None,
                     registration_title: None,
@@ -6252,11 +6272,19 @@ mod tests {
                         } else if first
                             .starts_with("GET /control/projects/proj-codex?metadata_only=true")
                         {
-                            json!({"state":"ok","project_id":"proj-codex","name":"Codex"})
+                            assert!(
+                                first.contains("expected_account_id=acc-m")
+                                    && first.contains("expected_user_id=u1")
+                            );
+                            json!({"state":"ok","project_id":"proj-codex","name":"Codex","identity_verified":true,"account_id":"acc-m","user_id":"u1"})
                         } else if first.starts_with("GET /control/projects/proj-codex") {
                             json!({"state":"ok","chats": proj_chats, "next_cursor": "more-p"})
                         } else if first.starts_with("GET /control/projects") {
-                            json!({"state":"ok","projects":[{"id":"proj-codex","name":"Codex"}]})
+                            assert!(
+                                first.contains("expected_account_id=acc-m")
+                                    && first.contains("expected_user_id=u1")
+                            );
+                            json!({"state":"ok","projects":[{"id":"proj-codex","name":"Codex"}],"next_cursor":null,"identity_verified":true,"account_id":"acc-m","user_id":"u1"})
                         } else if first.starts_with("GET /control/chats?") {
                             json!({"state":"ok","chats": top_chats, "next_cursor": "more-t"})
                         } else if first.starts_with("GET /control/chats/") {

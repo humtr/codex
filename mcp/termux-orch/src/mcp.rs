@@ -20,8 +20,8 @@ use crate::ledger::{
 use crate::owners::OwnerClient;
 use crate::relay::{enqueue_delivery_if_absent, RelayEngine};
 use mcp_kit::{
-    sha256_hex, validate_call_id, ExtensionRegistry, McpHandler, ReceiptClaim, ReceiptStore,
-    ToolDef,
+    receipt_transition_failure, receipt_uncertain, receipt_unresolved_observation, sha256_hex,
+    validate_call_id, ExtensionRegistry, McpHandler, ReceiptClaim, ReceiptStore, ToolDef,
 };
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -37,6 +37,62 @@ pub(crate) use schema::build_extension_registry;
 pub use schema::build_static_tools;
 #[cfg(test)]
 pub use schema::STATIC_TOOL_NAMES;
+
+/// Disposition of this local MCP operation, not the lifetime of a
+/// participant or Work. The producer knows whether a new effect was
+/// attempted; the shared store alone controls claim transitions.
+#[derive(Clone, Copy)]
+enum LocalDisposition {
+    /// No *new* effect; load_work_for_update may recover an older projection.
+    NoEffect,
+    /// Original operation is recorded, even if its owner is still pending.
+    Recorded,
+    /// A possible reservation, owner effect, event or projection write.
+    Unresolved,
+}
+
+type LocalOutcome = (Value, LocalDisposition);
+
+// Older local handlers sometimes returned (rejected, true) after a durable
+// reservation or a possible owner/event/projection mutation. In particular
+// account migration errors may have no action or Work ID in the old envelope.
+// Only interpret these actual historical producer shapes, not arbitrary
+// errors from other owners. Preserve bytes and refuse terminal promotion.
+fn historical_orch_unresolved(outcome: &Value) -> bool {
+    // The old initial-Lead catch-all was also reached after a failed
+    // save of an in-memory rejection. Only the new recorded round evidence
+    // distinguishes it from the ambiguous old envelope.
+    let old_lead_rejection = outcome["state"] == "rejected"
+        && outcome["error"] == "lead_dispatch_rejected"
+        && outcome["work_id"].is_string()
+        && outcome.get("lead_round").is_none();
+    // The old ChatGPT worker path could project "failed" in memory,
+    // then fail the final durable save. The success-of-settlement branch
+    // alone generated this exact rejection detail prefix.
+    let old_worker_rejection = outcome["state"] == "error"
+        && outcome["participant"]["backend"] == "chatgpt"
+        && outcome["participant"]["state"] == "failed"
+        && outcome["participant"]["dispatch_id"].is_string()
+        && outcome.get("owner_observation").is_none()
+        && outcome["detail"]
+            .as_str()
+            .is_none_or(|s| !s.starts_with("owner rejected the request before dispatch: "));
+    old_lead_rejection
+        || old_worker_rejection
+        || (matches!(outcome["state"].as_str(), Some("rejected" | "error"))
+            && (matches!(
+                outcome["error"].as_str(),
+                Some(
+                    "dispatch_confirmation_pending"
+                        | "participant_settlement_pending"
+                        | "shell_spawn_failed"
+                        | "legacy_project_binding_failed"
+                        | "legacy_account_authority_unconfirmed"
+                        | "ledger_write_failed"
+                )
+            ) || (outcome["error"] == "orch_call_id_payload_conflict"
+                && outcome["detail"] == "different migration disposition already recorded")))
+}
 
 const DEFAULT_SHORT_WAIT_MS: u64 = 3500;
 const MAX_SHORT_WAIT_MS: u64 = 3500;
@@ -431,7 +487,7 @@ impl OrchMcpHandler {
             ("orch_call", "rename_session" | "lead_rollover") => {
                 let store = match self.open_receipts() {
                     Ok(store) => store,
-                    Err(code) => return Some(fail(code, "cannot inspect orch receipt store")),
+                    Err(code) => return Some(receipt_uncertain(code)),
                 };
                 // Owner extensions never claim local receipts. Any occupied
                 // local call_id conflicts, including a started/invalid receipt.
@@ -443,7 +499,7 @@ impl OrchMcpHandler {
         let fingerprint = sha256_hex(json!([operation, input]).to_string().as_bytes());
         let store = match self.open_receipts() {
             Ok(store) => store,
-            Err(code) => return Some(fail(code, "cannot inspect orch receipt store")),
+            Err(code) => return Some(receipt_uncertain(code)),
         };
         let receipt = store.inspect(call_id, &[&fingerprint]);
         if tool == "orch_works" && receipt["state"] == "ok" {
@@ -460,6 +516,7 @@ impl OrchMcpHandler {
             "termux-orch-mcp-receipt",
             "orch_call_id_payload_conflict",
         )
+        .map(|store| store.with_historical_unresolved(historical_orch_unresolved))
     }
 
     fn handle_works(&self, args: &Value) -> Value {
@@ -645,7 +702,7 @@ impl OrchMcpHandler {
 
     fn with_call_id_receipt<F>(&self, args: &Value, op_tag: &str, f: F) -> Value
     where
-        F: FnOnce() -> (Value, bool),
+        F: FnOnce() -> LocalOutcome,
     {
         let call_id = match validate_call_id(args) {
             Ok(id) => id,
@@ -679,27 +736,52 @@ impl OrchMcpHandler {
         };
         let store = match self.open_receipts() {
             Ok(s) => s,
-            Err(code) => return fail(code, "cannot open orch receipt store"),
+            Err(code) => return receipt_uncertain(code),
         };
         let fp = sha256_hex(json!([op_tag, args]).to_string().as_bytes());
         let existing = store.inspect(call_id, &[&fp]);
         if existing["state"] != "not_found" {
             return existing;
         }
-        let receipt_path = match store.claim(call_id, &fp, &[&fp]) {
+        let receipt_token = match store.claim(call_id, &fp, &[&fp]) {
             ReceiptClaim::Acquired(p) => p,
             ReceiptClaim::Existing(v) => return v,
             ReceiptClaim::Rejected(code) => return fail(code, "cannot claim call_id receipt"),
         };
         drop(admission_lock);
-        let (outcome, commit_outcome) = f();
-        if commit_outcome {
-            if let Err(error) = store.commit(&receipt_path, &fp, &outcome) {
-                return fail("orch_receipt_commit_failed", format!("operation outcome is retained but receipt settlement failed; reconcile call_id {call_id}: {error}"));
+        let (mut outcome, disposition) = f();
+        match disposition {
+            LocalDisposition::NoEffect => {
+                outcome["executed"] = json!(false);
+                if let Err(error) = store.release_not_sent(&receipt_token) {
+                    return receipt_transition_failure(
+                        "orch_receipt_release_failed",
+                        error,
+                        outcome,
+                    );
+                }
             }
-            store.compact_settled(512);
-        } else if let Err(error) = store.release_intent(&receipt_path) {
-            return fail("orch_receipt_release_failed", format!("pre-dispatch failure cleanup requires reconciliation for call_id {call_id}: {error}"));
+            LocalDisposition::Recorded | LocalDisposition::Unresolved => {
+                if matches!(disposition, LocalDisposition::Unresolved) {
+                    // Preserve any exact Work/participant/dispatch identity
+                    // supplied by the producer; the requested Work is
+                    // also known even if a later projection is uncertain.
+                    if outcome.get("work_id").is_none() && args["work_id"].is_string() {
+                        outcome["work_id"] = args["work_id"].clone();
+                    }
+                    outcome = receipt_unresolved_observation(outcome);
+                }
+                if let Err(error) = store.commit(&receipt_token, &outcome) {
+                    return receipt_transition_failure(
+                        "orch_receipt_commit_failed",
+                        error,
+                        outcome,
+                    );
+                }
+                if let Err(error) = store.compact_settled(512) {
+                    outcome["receipt_retention_error"] = json!(error);
+                }
+            }
         }
         outcome
     }
@@ -736,8 +818,8 @@ impl McpHandler for OrchMcpHandler {
             });
         let is_error = matches!(
             val.get("state").and_then(Value::as_str),
-            Some("rejected" | "error")
-        );
+            Some("rejected" | "error" | "delivery_unknown")
+        ) || (val["state"] == "pending" && val["error"] == "verification_required");
         (val, is_error)
     }
 }

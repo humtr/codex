@@ -419,14 +419,15 @@ impl Drop for Relay {
 }
 
 #[test]
-fn codex_dispatch_without_a_thread_releases_the_worker_on_tick() {
-    let root = tmp_dir("orch-unstarted");
+fn codex_dispatch_without_assigned_thread_retains_original_reservations() {
+    let root = tmp_dir("cu");
     let sock = root.join("daemon.sock");
     let daemon = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     let mock = std::thread::spawn(move || {
-        // Each admission establishes one account/read connection. The next connection
-        // rejects thread/start before a thread ID exists.
-        for index in 0..6 {
+        // Each admission establishes an account/read connection. The next
+        // connection returns an unclassified mutation RPC error without a
+        // thread ID. No further daemon connection is authorized.
+        for index in 0..4 {
             mock_codex_daemon(daemon.accept().unwrap().0, index % 2 == 0);
         }
     });
@@ -442,7 +443,7 @@ fn codex_dispatch_without_a_thread_releases_the_worker_on_tick() {
     let created = mcp.call(
         "orch_work",
         json!({"action":"create", "call_id":"create", "title":"Unstarted",
-        "goal":"Verify a rejected launch releases the workspace", "tier":"orchestrated",
+        "goal":"Verify unresolved thread creation retains original authority", "tier":"orchestrated",
         "lead_kind":"codex", "lead_cwd":root}),
     );
     assert_eq!(created["state"], "pending", "{created}");
@@ -461,10 +462,37 @@ fn codex_dispatch_without_a_thread_releases_the_worker_on_tick() {
 
     assert!(command().arg("tick").output().unwrap().status.success());
     let read = mcp.call("orch_works", json!({"action":"read", "work_id":id}));
-    assert_eq!(read["work"]["participants"][0]["state"], "failed", "{read}");
-    assert!(read["work"]["pending_lead"].is_null());
+    assert_eq!(
+        read["work"]["participants"][0]["state"], "reconciliation_required",
+        "{read}"
+    );
+    assert_eq!(
+        read["work"]["participants"][0]["dispatch_id"],
+        first["participant"]["dispatch_id"]
+    );
+    assert_eq!(read["work"]["participants"][0]["ref_id"], "");
+    assert!(read["work"]["participants"][0]["turn_id"].is_null());
+    assert!(!read["work"]["pending_lead"].is_null());
+    assert!(read["work"]["lead_round"]["disposition"].is_null());
+    assert_eq!(read["work"]["lead_round"]["accepted"], false);
+    assert_eq!(read["work"]["state"], "waiting_user");
     let inbox = mcp.call("orch_works", json!({"action":"inbox", "work_id":id}));
     for kind in ["lead.dispatch_failed", "worker.failed"] {
+        assert_eq!(
+            inbox["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == kind)
+                .count(),
+            0,
+            "{inbox}"
+        );
+    }
+    for kind in [
+        "lead.round_reconciliation_required",
+        "participant.reconciliation_required",
+    ] {
         assert_eq!(
             inbox["events"]
                 .as_array()
@@ -476,22 +504,21 @@ fn codex_dispatch_without_a_thread_releases_the_worker_on_tick() {
             "{inbox}"
         );
     }
-    let failed = inbox["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["kind"] == "lead.dispatch_failed")
-        .unwrap();
+    let same = dispatch(&mut mcp, "first");
     assert_eq!(
-        failed["data"]["lane_id"],
-        read["work"]["lead_round"]["lane_id"]
+        same["participant"]["dispatch_id"],
+        first["participant"]["dispatch_id"]
     );
-    assert_eq!(failed["data"]["disposition"], "rejected_before_dispatch");
-    assert_eq!(read["work"]["lead_round"]["projected"], true);
-    assert_eq!(read["work"]["state"], "waiting_user");
     let second = dispatch(&mut mcp, "second");
-    assert_eq!(second["state"], "pending", "{second}");
-    assert_eq!(second["participant"]["participant_id"], "W2");
+    assert_ne!(second["state"], "ok", "{second}");
+    assert_ne!(second["state"], "pending", "{second}");
+    assert_eq!(
+        mcp.call("orch_works", json!({"action":"read","work_id":id}))["work"]["participants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     drop(mcp);
     mock.join().unwrap();
     fs::remove_dir_all(root).unwrap();
@@ -528,10 +555,12 @@ fn expired_local_scope_receipt_cannot_repeat_mutation() {
         )
         .unwrap();
     for index in 0..512 {
-        let path = store.receipt_path(&format!("retention-fixture-{index}"));
-        store
-            .commit(&path, "fixture", &json!({"state":"ok"}))
-            .unwrap();
+        let id = format!("retention-fixture-{index}");
+        let mcp_kit::ReceiptClaim::Acquired(token) = store.claim(&id, "fixture", &["fixture"])
+        else {
+            panic!("fixture claim failed");
+        };
+        store.commit(&token, &json!({"state":"ok"})).unwrap();
     }
     assert_eq!(
         mcp.call(
@@ -629,6 +658,67 @@ fn completion_requires_verification_of_the_current_work() {
     assert_eq!(complete(&mut mcp)["work_state"], "completed");
     drop(mcp);
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn completion_refusal_releases_but_accepted_review_request_does_not() {
+    let root = tmp_dir("termux-orch-review-receipt");
+    let state = root.join("state");
+    let receipts = root.join("receipts");
+    let command = || {
+        let mut cmd = Command::new(bin_path());
+        cmd.env("ORCH_STATE_DIR", &state)
+            .env("ORCH_RECEIPT_DIR", &receipts)
+            .env("CHATGPT_PROVIDER_URL", "http://127.0.0.1:1");
+        cmd
+    };
+    let mut mcp = Mcp::start(&mut command());
+    let work = mcp.call(
+        "orch_work",
+        json!({"action":"create","call_id":"review-work",
+        "title":"Review","goal":"Verify","tier":"direct","verification_policy":"independent_review",
+        "delivery_mode":"notify_only"}),
+    );
+    let id = work["work_id"].as_str().unwrap();
+    let pure = json!({"action":"complete","call_id":"pure-refusal","work_id":id,
+        "summary":"Done","flush_now":false});
+    let result = mcp.call("orch_report", pure.clone());
+    assert_eq!(result["state"], "rejected", "{result}");
+    assert_eq!(result["error"], "verification_required");
+    let read_receipt = |id: &str| -> Value {
+        serde_json::from_slice(
+            &fs::read(receipts.join(format!("{}.json", mcp_kit::sha256_hex(id.as_bytes()))))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(read_receipt("pure-refusal")["state"], "released");
+    let mut accepted = pure.clone();
+    accepted["review_cwd"] = json!(root);
+    assert_eq!(
+        mcp.call("orch_report", accepted.clone())["error"],
+        "orch_call_id_payload_conflict"
+    );
+    accepted["call_id"] = json!("accepted-review");
+    let result = mcp.call("orch_report", accepted.clone());
+    assert_eq!(result["state"], "pending", "{result}");
+    assert_eq!(result["error"], "verification_required");
+    assert_eq!(result["work_state"], "waiting");
+    let original = read_receipt("accepted-review");
+    assert_eq!(original["state"], "pending");
+    drop(mcp);
+    let mut mcp = Mcp::start(&mut command());
+    let replay = mcp.call("orch_report", accepted.clone());
+    assert_eq!(replay["state"], "pending", "{replay}");
+    assert_eq!(replay["replayed_from_receipt"], true);
+    assert_eq!(read_receipt("accepted-review"), original);
+    accepted["summary"] = json!("Changed");
+    assert_eq!(
+        mcp.call("orch_report", accepted)["error"],
+        "orch_call_id_payload_conflict"
+    );
+    drop(mcp);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -3429,7 +3519,7 @@ fn codex_logged_out_replay_pauses_with_original_cursor_and_intent() {
 }
 
 #[test]
-fn codex_uncertain_dispatch_preserves_route_error_and_recovers_exact_marker() {
+fn codex_uncertain_dispatch_never_substitutes_marker_for_assigned_identity() {
     exercise_codex_authority_recovery("dispatch");
 }
 
@@ -3478,6 +3568,57 @@ fn manual_codex_title_supersedes_pending_registration_even_with_lost_reply() {
     exercise_codex_authority_recovery("manual-title");
 }
 
+#[test]
+fn codex_worker_terminal_output_unavailable_recovers_exact_original() {
+    exercise_codex_authority_recovery("output");
+}
+
+#[test]
+fn codex_lead_terminal_output_unavailable_never_completes_or_interrupts() {
+    exercise_codex_authority_recovery("lead-output");
+    exercise_codex_authority_recovery("lead-cancel-output");
+}
+
+#[test]
+fn codex_conflicting_bound_selection_never_starts_managed_turn() {
+    exercise_codex_authority_recovery("selection");
+}
+
+#[test]
+fn codex_malformed_output_does_not_block_exact_cancellation() {
+    exercise_codex_authority_recovery("cancel-output");
+}
+
+#[test]
+fn codex_completed_worker_cancels_after_prior_notice_logout_and_restart() {
+    exercise_codex_authority_recovery("cancel-output-logout");
+}
+
+#[test]
+fn codex_completed_worker_cancels_when_original_daemon_is_unreachable() {
+    exercise_codex_authority_recovery("cancel-output-offline");
+}
+
+#[test]
+fn codex_attached_latest_completion_is_not_a_managed_fact() {
+    exercise_codex_authority_recovery("attached-output");
+}
+
+#[test]
+fn codex_completed_verifier_cancels_after_logout_without_verdict() {
+    exercise_codex_authority_recovery("verifier-cancel-output");
+}
+
+#[test]
+fn codex_original_completion_fences_invalid_and_legacy_snapshots() {
+    exercise_codex_authority_recovery("invalid-completion");
+}
+
+#[test]
+fn codex_completion_write_failure_cannot_authorize_cancellation() {
+    exercise_codex_authority_recovery("completion-write-fault");
+}
+
 fn exercise_codex_authority_recovery(mode: &str) {
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -3493,6 +3634,27 @@ fn exercise_codex_authority_recovery(mode: &str) {
     let late = late_auth.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let show_original = Arc::new(AtomicBool::new(true));
+    let repaired = Arc::new(AtomicBool::new(false));
+    let repaired_in_daemon = repaired.clone();
+    let participant_output = matches!(
+        mode,
+        "output"
+            | "cancel-output"
+            | "cancel-output-logout"
+            | "cancel-output-offline"
+            | "verifier-cancel-output"
+            | "invalid-completion"
+            | "completion-write-fault"
+    );
+    let malformed_output =
+        participant_output || matches!(mode, "lead-output" | "lead-cancel-output");
+    let observed_status = Arc::new(AtomicUsize::new(0));
+    let status_in_daemon = observed_status.clone();
+    let fault_completion = Arc::new(AtomicBool::new(false));
+    let fault_in_daemon = fault_completion.clone();
+    let auth_reads = Arc::new(AtomicUsize::new(0));
+    let auth_reads_in_daemon = auth_reads.clone();
+    let conflicting_selection = mode == "selection";
     let starts = Arc::new(AtomicUsize::new(0));
     let turns = Arc::new(AtomicUsize::new(0));
     let reads = Arc::new(AtomicUsize::new(0));
@@ -3508,8 +3670,11 @@ fn exercise_codex_authority_recovery(mode: &str) {
     let writes = title_writes.clone();
     let lose_manual_title = mode == "manual-title";
     let lose_reply = mode == "dispatch";
+    let fixture_state = state.clone();
+    let mode_trace = mode == "replay";
     let daemon = std::thread::spawn(move || {
         let mut original = None;
+        let mut original_thread: Option<String> = None;
         let mut name = "fixture-title".to_owned();
         while !done.load(Ordering::Acquire) {
             let stream = match listener.accept() {
@@ -3528,6 +3693,10 @@ fn exercise_codex_authority_recovery(mode: &str) {
                     "account/read" => {
                         assert_eq!(params["refreshToken"], false);
                         let identity = a.load(Ordering::Acquire);
+                        auth_reads_in_daemon.fetch_add(1, Ordering::AcqRel);
+                        if mode_trace {
+                            eprintln!("replay fixture account/read identity={identity}");
+                        }
                         checked = identity == 0;
                         if identity == 3 {
                             return json!({"id":id,"error":{"code":-32000,"message":"fixture account RPC unavailable"}});
@@ -3540,6 +3709,31 @@ fn exercise_codex_authority_recovery(mode: &str) {
                         assert!(checked, "no thread read under a different identity");
                         rd.fetch_add(1, Ordering::AcqRel);
                         let mut history = vec![];
+                        if original_thread.as_deref() == params["threadId"].as_str()
+                            && original.is_some()
+                            && !lose_reply
+                            && params["includeTurns"] == true
+                        {
+                            let jobs = fs::read_dir(fixture_state.join("jobs")).unwrap();
+                            let mut exact = false;
+                            for job in jobs {
+                                let path = job.unwrap().path().join("work.json");
+                                if let Some(saved) = json_file(&path) {
+                                    exact |= saved["lead_round"]["ref_id"] == params["threadId"]
+                                        && saved["lead_round"]["turn_id"] == "exact-original-turn";
+                                    exact |= saved["participants"].as_array().is_some_and(|ps| {
+                                        ps.iter().any(|p| {
+                                            p["ref_id"] == params["threadId"]
+                                                && p["turn_id"] == "exact-original-turn"
+                                        })
+                                    });
+                                }
+                            }
+                            assert!(
+                                exact,
+                                "assigned turn must be durable before original observation"
+                            );
+                        }
                         if params["threadId"] == "uncertain-thread" {
                             if show.load(Ordering::Acquire) {
                                 history.extend(original.clone());
@@ -3552,6 +3746,40 @@ fn exercise_codex_authority_recovery(mode: &str) {
                                 a.store(next, Ordering::Release);
                             }
                             history.extend(original.clone());
+                        }
+                        if malformed_output && !repaired_in_daemon.load(Ordering::Acquire) {
+                            for turn in &mut history {
+                                if turn["id"] == "exact-original-turn" {
+                                    turn["items"]
+                                        .as_array_mut()
+                                        .unwrap()
+                                        .push(json!({"type":"agentMessage","id":"missing-text"}));
+                                }
+                            }
+                        }
+                        for turn in &mut history {
+                            if turn["id"] == "exact-original-turn" {
+                                match status_in_daemon.load(Ordering::Acquire) {
+                                    1 => turn["status"] = json!("inProgress"),
+                                    2 => turn["status"] = json!("failed"),
+                                    _ => (),
+                                }
+                            }
+                        }
+                        // Actual Work publication failure after the exact owner
+                        // observation, before the relay can publish the fact.
+                        if params["includeTurns"] == true
+                            && params["threadId"] == "uncertain-thread"
+                            && fault_in_daemon.swap(false, Ordering::AcqRel)
+                        {
+                            let job = fs::read_dir(fixture_state.join("jobs"))
+                                .unwrap()
+                                .next()
+                                .unwrap()
+                                .unwrap();
+                            let work = job.path().join("work.json");
+                            fs::rename(&work, work.with_extension("saved")).unwrap();
+                            fs::create_dir(&work).unwrap();
                         }
                         json!({"thread":{"id":params["threadId"],"name":name,"status":{"type":"idle"},"turns":history}})
                     }
@@ -3567,7 +3795,11 @@ fn exercise_codex_authority_recovery(mode: &str) {
                     "thread/start" => {
                         assert!(checked);
                         st.fetch_add(1, Ordering::AcqRel);
-                        json!({"thread":{"id":"uncertain-thread"},"model":"fixture-model","modelProvider":"fixture-provider","reasoningEffort":"fixture-effort"})
+                        if conflicting_selection {
+                            json!({"thread":{"id":"uncertain-thread","modelProvider":"other-provider"},"model":"fixture-model","modelProvider":"fixture-provider","reasoningEffort":"fixture-effort"})
+                        } else {
+                            json!({"thread":{"id":"uncertain-thread"},"model":"fixture-model","modelProvider":"fixture-provider","reasoningEffort":"fixture-effort"})
+                        }
                     }
                     "model/list" => {
                         assert!(checked);
@@ -3582,10 +3814,28 @@ fn exercise_codex_authority_recovery(mode: &str) {
                     "turn/start" => {
                         assert!(checked);
                         tu.fetch_add(1, Ordering::AcqRel);
+                        let mut exact = false;
+                        for job in fs::read_dir(fixture_state.join("jobs")).unwrap() {
+                            let path = job.unwrap().path().join("work.json");
+                            if let Some(saved) = json_file(&path) {
+                                exact |= saved["lead_round"]["ref_id"] == params["threadId"]
+                                    && saved["lead_round"]["turn_id"].is_null()
+                                    && saved["lead_round"]["accepted"] == false;
+                                exact |= saved["participants"].as_array().is_some_and(|ps| {
+                                    ps.iter().any(|p| {
+                                        p["state"] == "dispatching"
+                                            && p["ref_id"] == params["threadId"]
+                                            && p["turn_id"].is_null()
+                                    })
+                                });
+                            }
+                        }
+                        assert!(exact, "assigned thread must be durable before turn/start");
                         assert!(matches!(
                             params["threadId"].as_str(),
                             Some("uncertain-thread" | "lead-thread")
                         ));
+                        original_thread = params["threadId"].as_str().map(ToOwned::to_owned);
                         original = Some(
                             json!({"id":"exact-original-turn","status":"completed","items":[
                             {"type":"userMessage","content":params["input"]},
@@ -3624,6 +3874,14 @@ fn exercise_codex_authority_recovery(mode: &str) {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        if mode == "replay" {
+            eprintln!(
+                "replay tick stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     let wait_until_due = |deadline: u64| {
         let now = std::time::SystemTime::now()
@@ -3635,7 +3893,14 @@ fn exercise_codex_authority_recovery(mode: &str) {
         ));
     };
     let mut mcp = Mcp::start(&mut command());
-    let args = if matches!(mode, "dispatch" | "cancel") {
+    let args = if matches!(mode, "lead-output" | "lead-cancel-output") {
+        json!({"action":"create","call_id":"create","tier":"orchestrated","title":"Authority","goal":"Recover one original effect","lead_kind":"codex","lead_cwd":root,"delivery_mode":"notify_only"})
+    } else if participant_output
+        || matches!(
+            mode,
+            "dispatch" | "cancel" | "selection" | "attached-output"
+        )
+    {
         json!({"action":"create","call_id":"create","tier":"direct","title":"Authority","goal":"Recover one original effect","delivery_mode":"notify_only"})
     } else {
         json!({"action":"create","call_id":"create","tier":"orchestrated","title":"Authority","goal":"Recover one original effect","lead_kind":"codex","lead_ref_id":"lead-thread","delivery_mode":"notify_only"})
@@ -3648,6 +3913,345 @@ fn exercise_codex_authority_recovery(mode: &str) {
         mcp.call("orch_works", json!({"action":"read","work_id":wid}))["work"].clone()
     };
     match mode {
+        "attached-output" => {
+            let attached = mcp.call("orch_dispatch", json!({"action":"register_worker","call_id":"attach","work_id":wid,"backend":"codex","ref_id":"uncertain-thread","read_only":true}));
+            assert_eq!(attached["state"], "ok", "{attached}");
+            tick("true");
+            let settled = read(&mut mcp);
+            let p = &settled["participants"][0];
+            assert_eq!(p["state"], "completed", "{settled}");
+            assert_eq!(p["result_summary"], "unrelated result");
+            assert!(p["dispatch_id"].is_null());
+            assert!(p["original_codex_completion"].is_null());
+        }
+        _ if participant_output => {
+            let verifier = mode == "verifier-cancel-output";
+            let review = root.join("review-subject");
+            fs::create_dir(&review).unwrap();
+            fs::write(review.join("subject.txt"), "review fixture").unwrap();
+            let request = json!({"action":if verifier {"register_verifier"} else {"register_worker"},"call_id":"output-worker","work_id":wid,"backend":"codex","prompt":"Original effect","cwd":review,"read_only":true});
+            let launched = mcp.call("orch_dispatch", request.clone());
+            assert_eq!(launched["state"], "ok", "{launched}");
+            let original = &launched["participant"];
+            assert_eq!(original["turn_id"], "exact-original-turn");
+            let prior_reason = if mode == "cancel-output-logout" || verifier {
+                show_original.store(false, Ordering::Release);
+                tick("true");
+                let prior = read(&mut mcp);
+                let p = &prior["participants"][0];
+                assert_eq!(p["state"], "reconciliation_required", "{prior}");
+                assert!(p["result_summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("codex_original_turn_unavailable"));
+                assert!(p["original_codex_completion"].is_null());
+                show_original.store(true, Ordering::Release);
+                Some(p["result_summary"].clone())
+            } else {
+                None
+            };
+            if mode == "completion-write-fault" {
+                fault_completion.store(true, Ordering::Release);
+                assert_eq!(tick("true")["errors"], 1);
+                assert!(!fault_completion.load(Ordering::Acquire));
+                fs::remove_dir(&file).unwrap();
+                fs::rename(file.with_extension("saved"), &file).unwrap();
+                let retained = read(&mut mcp);
+                assert!(retained["participants"][0]["original_codex_completion"].is_null());
+                assert_eq!(retained["participants"][0]["state"], "running");
+                auth.store(2, Ordering::Release);
+                let cancel = mcp.call(
+                    "orch_work",
+                    json!({"action":"cancel","call_id":"cancel","work_id":wid}),
+                );
+                assert_eq!(cancel["state"], "ok", "{cancel}");
+                tick("true");
+                let blocked = read(&mut mcp);
+                assert_eq!(blocked["state"], "cancelling", "{blocked}");
+                assert!(blocked["participants"][0]["original_codex_completion"].is_null());
+                auth.store(0, Ordering::Release);
+                tick("true");
+                let settled = read(&mut mcp);
+                assert_eq!(settled["state"], "cancelled", "{settled}");
+                assert_eq!(settled["participants"][0]["state"], "cancelled");
+                assert!(!settled["participants"][0]["original_codex_completion"].is_null());
+                assert_eq!(turns.load(Ordering::Acquire), 1);
+                drop(mcp);
+                stop.store(true, Ordering::Release);
+                daemon.join().unwrap();
+                fs::remove_dir_all(root).unwrap();
+                return;
+            }
+            tick("true");
+            let pending = read(&mut mcp);
+            let p = &pending["participants"][0];
+            assert_eq!(p["state"], "reconciliation_required", "{pending}");
+            if let Some(reason) = prior_reason {
+                assert_eq!(p["result_summary"], reason);
+            } else {
+                assert!(p["result_summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("codex_original_turn_output_unavailable: completed"));
+            }
+            let fact = p["original_codex_completion"].clone();
+            for field in [
+                "participant_id",
+                "dispatch_id",
+                "ref_id",
+                "turn_id",
+                "codex_binding",
+            ] {
+                assert_eq!(fact[field], p[field], "fact must bind exact {field}");
+            }
+            assert!(p["verification"]["verdict"].is_null());
+            tick("true");
+            let repeat = read(&mut mcp);
+            assert_eq!(repeat["participants"][0]["original_codex_completion"], fact);
+            assert_eq!(
+                repeat["participants"][0]["result_summary"],
+                p["result_summary"]
+            );
+            assert_eq!(
+                repeat["last_seq"], pending["last_seq"],
+                "re-observation is not an Inbox event"
+            );
+            for field in ["ref_id", "turn_id", "dispatch_id", "codex_binding"] {
+                assert_eq!(p[field], original[field]);
+            }
+            let inbox = mcp.call("orch_works", json!({"action":"inbox","work_id":wid}));
+            assert!(
+                !inbox["events"].as_array().unwrap().iter().any(|e| e["kind"]
+                    == "worker.completed"
+                    || e["kind"] == "participant.completed"),
+                "{inbox}"
+            );
+            if mode == "invalid-completion" {
+                let saved = fs::read(&file).unwrap();
+                drop(mcp);
+                for (field, value) in [
+                    ("turn_id", json!("another-turn")),
+                    ("dispatch_id", json!("")),
+                    ("codex_binding", json!({})),
+                    ("participant_id", json!("another-participant")),
+                ] {
+                    let mut corrupt: Value = serde_json::from_slice(&saved).unwrap();
+                    corrupt["participants"][0]["original_codex_completion"][field] = value;
+                    fs::write(&file, serde_json::to_vec(&corrupt).unwrap()).unwrap();
+                    let mut restarted = Mcp::start(&mut command());
+                    let before = auth_reads.load(Ordering::Acquire);
+                    let refused=restarted.call("orch_work",json!({"action":"cancel","call_id":format!("invalid-{field}"),"work_id":wid}));
+                    assert_ne!(refused["state"], "ok", "{refused}");
+                    // The CLI validates the ledger before entering the relay;
+                    // corrupt facts are rejected at that stronger boundary.
+                    let rejected = command().arg("tick").output().unwrap();
+                    assert!(!rejected.status.success());
+                    assert!(String::from_utf8_lossy(&rejected.stderr)
+                        .contains("incompatible or unreadable ledger"));
+                    assert_eq!(auth_reads.load(Ordering::Acquire), before);
+                }
+                // Legacy absence is readable, but an old notice does not
+                // convey authority to settle cancellation without the owner.
+                let mut legacy: Value = serde_json::from_slice(&saved).unwrap();
+                legacy["participants"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("original_codex_completion");
+                fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+                mcp = Mcp::start(&mut command());
+                assert_eq!(
+                    read(&mut mcp)["participants"][0]["result_summary"],
+                    p["result_summary"]
+                );
+                auth.store(2, Ordering::Release);
+                let cancel = mcp.call(
+                    "orch_work",
+                    json!({"action":"cancel","call_id":"cancel","work_id":wid}),
+                );
+                assert_eq!(cancel["state"], "ok", "{cancel}");
+                tick("true");
+                assert_eq!(read(&mut mcp)["state"], "cancelling");
+                drop(mcp);
+                let mut missing: Value = json_file(&file).unwrap();
+                missing["participants"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("turn_id");
+                fs::write(&file, serde_json::to_vec(&missing).unwrap()).unwrap();
+                mcp = Mcp::start(&mut command());
+                auth.store(0, Ordering::Release);
+                let before = auth_reads.load(Ordering::Acquire);
+                tick("true");
+                let blocked = read(&mut mcp);
+                assert_eq!(blocked["state"], "cancelling");
+                assert!(blocked["participants"][0]["original_codex_completion"].is_null());
+                assert_eq!(auth_reads.load(Ordering::Acquire), before);
+            } else if matches!(
+                mode,
+                "cancel-output" | "cancel-output-logout" | "cancel-output-offline"
+            ) || verifier
+            {
+                // A contradictory active snapshot must not permit interrupt.
+                observed_status.store(1, Ordering::Release);
+                tick("true");
+                assert_eq!(
+                    read(&mut mcp)["participants"][0]["original_codex_completion"],
+                    fact
+                );
+                if mode != "cancel-output" {
+                    if mode == "cancel-output-offline" {
+                        fs::rename(&socket, socket.with_extension("offline")).unwrap();
+                        assert!(!socket.exists());
+                    } else {
+                        auth.store(2, Ordering::Release);
+                    }
+                    drop(mcp);
+                    mcp = Mcp::start(&mut command());
+                }
+                let before = auth_reads.load(Ordering::Acquire);
+                let cancel = mcp.call(
+                    "orch_work",
+                    json!({"action":"cancel","call_id":"cancel","work_id":wid}),
+                );
+                assert_eq!(cancel["state"], "ok", "{cancel}");
+                tick("true");
+                let cancelled = read(&mut mcp);
+                assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+                assert_eq!(cancelled["participants"][0]["state"], "cancelled");
+                assert_eq!(
+                    cancelled["participants"][0]["original_codex_completion"],
+                    fact
+                );
+                assert!(cancelled["participants"][0]["verification"]["verdict"].is_null());
+                tick("true");
+                assert_eq!(
+                    auth_reads.load(Ordering::Acquire),
+                    before,
+                    "cancellation needs no owner RPC"
+                );
+                let events = mcp.call("orch_works", json!({"action":"inbox","work_id":wid}));
+                let events = events["events"].as_array().unwrap();
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e["kind"]
+                            == if verifier {
+                                "verifier.cancelled"
+                            } else {
+                                "worker.cancelled"
+                            })
+                        .count(),
+                    1
+                );
+                assert!(!events.iter().any(|e| matches!(
+                    e["kind"].as_str(),
+                    Some(
+                        "worker.completed"
+                            | "worker.failed"
+                            | "verifier.settled"
+                            | "verifier.passed"
+                            | "verifier.rejected"
+                            | "verifier.inconclusive"
+                    )
+                )));
+            } else {
+                // Contradictory active/failed and missing exact turn cannot
+                // replace the fact or turn the pending output into a result.
+                for status in [1, 2] {
+                    observed_status.store(status, Ordering::Release);
+                    tick("true");
+                    let conflict = read(&mut mcp);
+                    assert_eq!(
+                        conflict["participants"][0]["state"],
+                        "reconciliation_required"
+                    );
+                    assert_eq!(
+                        conflict["participants"][0]["original_codex_completion"],
+                        fact
+                    );
+                    assert_eq!(conflict["last_seq"], pending["last_seq"]);
+                }
+                show_original.store(false, Ordering::Release);
+                tick("true");
+                assert_eq!(
+                    read(&mut mcp)["participants"][0]["original_codex_completion"],
+                    fact
+                );
+                show_original.store(true, Ordering::Release);
+                observed_status.store(0, Ordering::Release);
+                repaired.store(true, Ordering::Release);
+                tick("true");
+                let result = read(&mut mcp);
+                assert_eq!(result["participants"][0]["state"], "completed", "{result}");
+                assert_eq!(
+                    result["participants"][0]["result_summary"],
+                    "original result"
+                );
+                assert_eq!(result["participants"][0]["turn_id"], original["turn_id"]);
+            }
+        }
+        "selection" => {
+            let request = json!({"action":"register_worker","call_id":"selection-worker","work_id":wid,"backend":"codex","prompt":"Original effect","cwd":root,"read_only":true});
+            let rejected = mcp.call("orch_dispatch", request.clone());
+            assert_ne!(rejected["state"], "ok", "{rejected}");
+            let work = read(&mut mcp);
+            assert_eq!(
+                work["participants"][0]["ref_id"], "uncertain-thread",
+                "{work}"
+            );
+            assert!(work["participants"][0]["turn_id"].is_null());
+            let repeat = mcp.call("orch_dispatch", request);
+            assert_ne!(repeat["state"], "ok", "{repeat}");
+            assert_eq!(starts.load(Ordering::Acquire), 1);
+            assert_eq!(turns.load(Ordering::Acquire), 0);
+        }
+        "lead-output" | "lead-cancel-output" => {
+            let initial = read(&mut mcp);
+            assert_eq!(
+                initial["lead_round"]["turn_id"], "exact-original-turn",
+                "{initial}"
+            );
+            tick("true");
+            let pending = read(&mut mcp);
+            let round = &pending["lead_round"];
+            assert_eq!(
+                round["error"], "codex_original_turn_output_unavailable",
+                "{pending}"
+            );
+            assert!(round["disposition"].is_null());
+            assert_eq!(round["accepted"], true);
+            assert_eq!(round["turn_id"], "exact-original-turn");
+            if mode == "lead-cancel-output" {
+                auth.store(2, Ordering::Release);
+                drop(mcp);
+                mcp = Mcp::start(&mut command());
+                let cancel = mcp.call(
+                    "orch_work",
+                    json!({"action":"cancel","call_id":"cancel","work_id":wid}),
+                );
+                assert_eq!(cancel["state"], "ok", "{cancel}");
+                tick("true");
+                let cancelled = read(&mut mcp);
+                assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+                assert!(cancelled["lead_round"]["disposition"].is_null());
+            } else {
+                // Arm an explicit distant wait so a normal new substantive
+                // round cannot replace the original immediately on projection.
+                let wait=mcp.call("orch_dispatch",json!({"action":"wait_set","work_id":wid,"call_id":"hold-continuation","deadline_secs":3600,"on_user_event":false,"wake_target":"front"}));
+                assert_eq!(wait["state"], "ok", "{wait}");
+                assert_eq!(turns.load(Ordering::Acquire), 1);
+                repaired.store(true, Ordering::Release);
+                wait_until_due(round["next_probe_at_unix"].as_u64().unwrap());
+                tick("true");
+                let settled = read(&mut mcp);
+                assert_eq!(
+                    settled["lead_round"]["disposition"], "completed",
+                    "{settled}"
+                );
+                assert_eq!(settled["lead_round"]["turn_id"], "exact-original-turn");
+                assert!(settled["lead_round"]["error"].is_null());
+            }
+        }
         "manual-title" => {
             let before = read(&mut mcp);
             let original = before["pending_session_titles"].clone();
@@ -4100,7 +4704,8 @@ fn exercise_codex_authority_recovery(mode: &str) {
             assert!(b["result_summary"]
                 .as_str()
                 .unwrap()
-                .contains("codex_bound_identity_mismatch"));
+                .contains("codex_original_turn_identity_unconfirmed"));
+            let original_reads = reads.load(Ordering::Acquire);
             auth.store(0, Ordering::Release);
             show_original.store(false, Ordering::Release);
             tick("true");
@@ -4112,11 +4717,18 @@ fn exercise_codex_authority_recovery(mode: &str) {
             assert!(absent["participants"][0]["turn_id"].is_null());
             show_original.store(true, Ordering::Release);
             tick("true");
-            let recovered = read(&mut mcp);
-            let p = &recovered["participants"][0];
-            assert_eq!(p["state"], "completed", "{p}");
-            assert_eq!(p["turn_id"], "exact-original-turn");
-            assert_eq!(p["result_summary"], "original result");
+            let retained = read(&mut mcp);
+            let original = &retained["participants"][0];
+            assert_eq!(original["state"], "reconciliation_required", "{original}");
+            assert!(original["turn_id"].is_null());
+            assert_eq!(original["ref_id"], p["ref_id"]);
+            assert_eq!(original["dispatch_id"], p["dispatch_id"]);
+            assert_eq!(original["codex_binding"], p["codex_binding"]);
+            assert_eq!(
+                reads.load(Ordering::Acquire),
+                original_reads,
+                "no history search without assigned turn identity"
+            );
             let events = mcp.call("orch_works", json!({"action":"inbox","work_id":wid}));
             assert_eq!(
                 events["events"]
@@ -4163,11 +4775,23 @@ fn exercise_codex_authority_recovery(mode: &str) {
         }
         _ => unreachable!(),
     }
-    let expected = usize::from(matches!(mode, "dispatch" | "cancel" | "bootstrap-race"));
+    let expected = usize::from(
+        participant_output
+            || matches!(
+                mode,
+                "dispatch"
+                    | "cancel"
+                    | "bootstrap-race"
+                    | "selection"
+                    | "lead-output"
+                    | "lead-cancel-output"
+            ),
+    );
     assert_eq!(starts.load(Ordering::Acquire), expected);
     assert_eq!(
         turns.load(Ordering::Acquire),
-        expected + usize::from(matches!(mode, "wake-race" | "replay-retry"))
+        expected - usize::from(mode == "selection")
+            + usize::from(matches!(mode, "wake-race" | "replay-retry"))
     );
     stop.store(true, Ordering::Release);
     daemon.join().unwrap();
@@ -4682,6 +5306,8 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
     let turns = Arc::new(AtomicUsize::new(0));
     let bootstrap_complete = Arc::new(AtomicBool::new(false));
     let complete_bg = bootstrap_complete.clone();
+    let review_output_malformed = Arc::new(AtomicBool::new(false));
+    let malformed_bg = review_output_malformed.clone();
     let (auth_bg, one_bg, stop_bg, starts_bg, resumes_bg, turns_bg) = (
         authenticated.clone(),
         one_admission.clone(),
@@ -4800,6 +5426,17 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
                         if complete_bg.load(Ordering::Acquire) {
                             for turn in &mut turns {
                                 turn["status"] = json!("completed");
+                            }
+                        }
+                        if malformed_bg.load(Ordering::Acquire)
+                            && params["threadId"] == "fresh-thread-3"
+                        {
+                            for turn in &mut turns {
+                                if turn["status"] == "completed" {
+                                    turn["items"].as_array_mut().unwrap().push(
+                                        json!({"type":"agentMessage","id":"malformed-final"}),
+                                    );
+                                }
                             }
                         }
                         let active = turns.iter().any(|turn| turn["status"] == "inProgress");
@@ -5114,6 +5751,15 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
     );
     assert_eq!(v1["state"], "ok", "{v1}");
     assert_eq!(v1["participant"]["ref_id"], "fresh-thread-3");
+    review_output_malformed.store(true, Ordering::Release);
+    assert!(command().arg("tick").output().unwrap().status.success());
+    let pending = mcp.call("orch_works", json!({"action":"read","work_id":rid}));
+    let verifier = &pending["work"]["participants"][0];
+    assert_eq!(verifier["state"], "reconciliation_required", "{pending}");
+    assert!(verifier["verification"]["verdict"].is_null(), "{pending}");
+    assert_eq!(verifier["turn_id"], v1["participant"]["turn_id"]);
+    assert_eq!(turns.load(Ordering::Acquire), before + 1);
+    review_output_malformed.store(false, Ordering::Release);
     assert!(command().arg("tick").output().unwrap().status.success());
     let settled = mcp.call("orch_works", json!({"action":"read","work_id":rid}));
     assert_eq!(
@@ -5700,6 +6346,548 @@ fn scoped_verifier_assignments_reuse_one_session_without_reusing_verdicts_or_tit
     drop(other);
     assert_eq!(owner.lock().unwrap().sends.len(), 6);
     assert_eq!(owner.lock().unwrap().title_writes, 1);
+    drop(mcp);
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn exact_capacity_refusal_can_retry_after_original_worker_settles() {
+    use mcp_kit::sha256_hex;
+    let root = tmp_dir("orch-capacity");
+    let state = root.join("state");
+    let receipts = root.join("receipts");
+    let command = || {
+        let mut cmd = Command::new(bin_path());
+        cmd.env("ORCH_STATE_DIR", &state)
+            .env("ORCH_RECEIPT_DIR", &receipts)
+            .env("CHATGPT_PROVIDER_URL", "http://127.0.0.1:1")
+            .env("ORCH_CODEX_SOCKET", root.join("unused.sock"));
+        cmd
+    };
+    let mut mcp = Mcp::start(&mut command());
+    let work = mcp.call(
+        "orch_work",
+        json!({"action":"create","call_id":"capacity-create",
+        "title":"Capacity fixture","goal":"Only one admission","max_concurrent_workers":1,
+        "delivery_mode":"notify_only"}),
+    );
+    let wid = work["work_id"].as_str().unwrap();
+    let request = |id: &str, script: &str| {
+        json!({"action":"register_worker","call_id":id,
+        "work_id":wid,"backend":"shell","cwd":root,"command":script})
+    };
+    let first = mcp.call("orch_dispatch", request("first", "printf first"));
+    assert_eq!(first["state"], "ok", "{first}");
+    let args = request("capacity-retry", "printf x >> runs");
+    let blocked = mcp.call("orch_dispatch", args.clone());
+    assert_eq!(blocked["state"], "rejected", "{blocked}");
+    assert_eq!(blocked["error"], "max_concurrent_workers_reached");
+    assert_eq!(blocked["executed"], false);
+    let path = receipts.join(format!("{}.json", sha256_hex(b"capacity-retry")));
+    let released = json_file(&path).unwrap();
+    assert_eq!(released["state"], "released");
+    assert_eq!(released["claim_generation"], 1);
+    let conflict = request("capacity-retry", "printf wrong >> runs");
+    assert_eq!(
+        mcp.call("orch_dispatch", conflict.clone())["error"],
+        "orch_call_id_payload_conflict"
+    );
+    assert_eq!(
+        wait_for(|| json_file(&state.join("jobs").join(wid).join("shell/W1.exit.json")))
+            ["exit_code"],
+        0
+    );
+    assert!(command().arg("tick").output().unwrap().status.success());
+    let before = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
+    assert_eq!(before["work"]["participants"].as_array().unwrap().len(), 1);
+    assert_eq!(before["work"]["participants"][0]["state"], "completed");
+    drop(mcp);
+    let mut mcp = Mcp::start(&mut command());
+    let admitted = mcp.call("orch_dispatch", args.clone());
+    assert_eq!(admitted["state"], "ok", "{admitted}");
+    assert_eq!(admitted["participant"]["participant_id"], "W2");
+    let settled = json_file(&path).unwrap();
+    assert_eq!(settled["state"], "settled");
+    assert_eq!(settled["fingerprint"], released["fingerprint"]);
+    assert_eq!(settled["claim_generation"], 2);
+    assert_ne!(settled["claim_token"], released["claim_token"]);
+    assert_eq!(
+        mcp.call("orch_dispatch", conflict)["error"],
+        "orch_call_id_payload_conflict"
+    );
+    assert_eq!(
+        wait_for(|| json_file(&state.join("jobs").join(wid).join("shell/W2.exit.json")))
+            ["exit_code"],
+        0
+    );
+    assert!(command().arg("tick").output().unwrap().status.success());
+    let replay = mcp.call("orch_dispatch", args);
+    assert_eq!(replay["replayed_from_receipt"], true);
+    assert_eq!(replay["participant"]["participant_id"], "W2");
+    let after = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
+    assert_eq!(after["work"]["participants"].as_array().unwrap().len(), 2);
+    assert_eq!(after["work"]["participants"][1]["state"], "completed");
+    assert_eq!(fs::read_to_string(root.join("runs")).unwrap(), "x");
+    drop(mcp);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ambiguous_orch_mutations_and_legacy_dispositions_are_not_terminal() {
+    use mcp_kit::{sha256_hex, ReceiptClaim, ReceiptStore};
+    use std::os::unix::fs::OpenOptionsExt;
+    let root = tmp_dir("orch-uncertain");
+    let state = root.join("state");
+    let rcpt = root.join("receipts");
+    let command = || {
+        let mut cmd = Command::new(bin_path());
+        cmd.env("ORCH_STATE_DIR", &state)
+            .env("ORCH_RECEIPT_DIR", &rcpt)
+            .env("CHATGPT_PROVIDER_URL", "http://127.0.0.1:1")
+            .env("ORCH_CODEX_SOCKET", root.join("unused.sock"));
+        cmd
+    };
+    let mut mcp = Mcp::start(&mut command());
+    let create = |mcp: &mut Mcp, id: &str| {
+        mcp.call(
+            "orch_work",
+            json!({"action":"create","call_id":id,
+            "title":"Uncertainty fixture","goal":"Original","delivery_mode":"notify_only"}),
+        )["work_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let wid = create(&mut mcp, "fixture-create");
+    let worker = |id: &str| {
+        json!({"action":"register_worker","call_id":id,
+        "work_id":wid,"backend":"shell","cwd":root,"command":"printf wrong >> runs"})
+    };
+    let store = ReceiptStore::open(
+        rcpt.clone(),
+        "termux-orch-mcp-receipt",
+        "orch_call_id_payload_conflict",
+    )
+    .unwrap();
+    let mut original: Vec<(&str, Value, PathBuf, Vec<u8>, &str)> = Vec::new();
+    // A real post-reservation Shell failure, before the detached writer
+    // can start. Only the original participant may be reconciled.
+    let shell = state.join("jobs").join(&wid).join("shell");
+    if shell.is_dir() {
+        fs::remove_dir(&shell).unwrap();
+    }
+    fs::write(&shell, b"not a directory").unwrap();
+    let args = worker("spawn-fault");
+    let fault = mcp.call("orch_dispatch", args.clone());
+    assert_eq!(fault["state"], "delivery_unknown", "{fault}");
+    assert_eq!(fault["error"], "shell_spawn_failed");
+    assert_eq!(fault["participant"]["participant_id"], "W1");
+    assert_eq!(fault["work_id"], wid);
+    let path = store.receipt_path("spawn-fault");
+    let record = json_file(&path).unwrap();
+    assert_eq!(record["state"], "pending");
+    original.push((
+        "orch_dispatch",
+        args,
+        path.clone(),
+        fs::read(&path).unwrap(),
+        "shell_spawn_failed",
+    ));
+    fs::remove_file(shell).unwrap();
+    assert!(!root.join("runs").exists());
+
+    // Real event write failures after new mutation intent, using an
+    // isolated Work with no previous participant settlement to recover.
+    let event_wid = create(&mut mcp, "event-create");
+    let events = state.join("jobs").join(&event_wid).join("events.jsonl");
+    let saved = events.with_extension("saved");
+    fs::rename(&events, &saved).unwrap();
+    fs::create_dir(&events).unwrap();
+    for (tool, args) in [
+        (
+            "orch_work",
+            json!({"action":"update_scope","call_id":"scope-fault","work_id":event_wid,"goal":"Must not be applied"}),
+        ),
+        (
+            "orch_report",
+            json!({"action":"milestone","call_id":"report-fault","work_id":event_wid,"summary":"Must not be delivered","flush_now":false}),
+        ),
+    ] {
+        let outcome = mcp.call(tool, args.clone());
+        assert_eq!(outcome["state"], "delivery_unknown", "{outcome}");
+        assert_eq!(outcome["error"], "ledger_event_write_failed");
+        let path = store.receipt_path(args["call_id"].as_str().unwrap());
+        assert_eq!(json_file(&path).unwrap()["state"], "pending");
+        original.push((
+            tool,
+            args,
+            path.clone(),
+            fs::read(&path).unwrap(),
+            "ledger_event_write_failed",
+        ));
+    }
+    fs::remove_dir(&events).unwrap();
+    fs::rename(saved, events).unwrap();
+
+    // Original legacy envelope and exact pre-repair v2 envelope, including
+    // a migration failure that originally carried no Work/action identity.
+    for (id, tool, args, error, legacy) in [
+        (
+            "legacy-dispatch",
+            "orch_dispatch",
+            worker("legacy-dispatch"),
+            "dispatch_confirmation_pending",
+            true,
+        ),
+        (
+            "legacy-settlement",
+            "orch_dispatch",
+            worker("legacy-settlement"),
+            "participant_settlement_pending",
+            true,
+        ),
+        (
+            "v2-dispatch",
+            "orch_dispatch",
+            worker("v2-dispatch"),
+            "dispatch_confirmation_pending",
+            false,
+        ),
+        (
+            "legacy-migrate",
+            "orch_work",
+            json!({"action":"migrate_account","call_id":"legacy-migrate",
+            "work_id":wid,"legacy_user_id":"user-old","native_account_id":"account-new",
+            "front_chat_id":"fixture-front","front_marker":"fixture-marker","reason":"fixture"}),
+            "legacy_project_binding_failed",
+            true,
+        ),
+        (
+            "v2-migrate",
+            "orch_work",
+            json!({"action":"migrate_account","call_id":"v2-migrate",
+            "work_id":wid,"legacy_user_id":"user-old","native_account_id":"account-new",
+            "front_chat_id":"fixture-front","front_marker":"fixture-marker","reason":"fixture"}),
+            "ledger_write_failed",
+            false,
+        ),
+    ] {
+        let op = format!("{tool}:{}", args["action"].as_str().unwrap());
+        let fp = sha256_hex(json!([op, args]).to_string().as_bytes());
+        let outcome =
+            json!({"state":"rejected","error":error,"detail":"original fixture uncertainty"});
+        let path = store.receipt_path(id);
+        if legacy {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            write!(file,"{}",json!({"schema":"termux-orch-mcp-receipt","fingerprint":fp,"state":"settled","outcome":outcome})).unwrap();
+            file.sync_all().unwrap();
+        } else {
+            let ReceiptClaim::Acquired(t) = store.claim(id, &fp, &[&fp]) else {
+                panic!("fixture claim");
+            };
+            store.commit(&t, &outcome).unwrap();
+        }
+        original.push((tool, args, path.clone(), fs::read(&path).unwrap(), error));
+    }
+    // Preserve existing explicit-pending semantics while forcing 512
+    // terminal records out through the actual configured store adapter.
+    let pending_args = json!({"action":"complete","call_id":"legacy-review","work_id":event_wid,
+        "summary":"fixture","flush_now":false});
+    let pending_path = store.receipt_path("legacy-review");
+    let fp = sha256_hex(
+        json!(["orch_report:complete", pending_args])
+            .to_string()
+            .as_bytes(),
+    );
+    let pending = json!({"state":"pending","error":"verification_required","work_id":event_wid});
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&pending_path)
+        .unwrap();
+    write!(f,"{}",json!({"schema":"termux-orch-mcp-receipt","fingerprint":fp,"state":"settled","outcome":pending})).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    let pending_bytes = fs::read(&pending_path).unwrap();
+    let terminal_args = json!({"action":"update_scope","call_id":"old-terminal","work_id":event_wid,"goal":"Original"});
+    assert_eq!(mcp.call("orch_work", terminal_args.clone())["state"], "ok");
+    let age = |path: &std::path::Path| {
+        fs::File::open(path)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1)),
+            )
+            .unwrap()
+    };
+    age(&store.receipt_path("old-terminal"));
+    age(&pending_path);
+    for (_, _, path, _, _) in &original {
+        age(path);
+    }
+    for n in 0..512 {
+        let id = format!("fixture-terminal-{n}");
+        let ReceiptClaim::Acquired(t) = store.claim(&id, "fp", &["fp"]) else {
+            panic!("fixture claim");
+        };
+        store.commit(&t, &json!({"state":"ok"})).unwrap();
+    }
+    assert_eq!(
+        mcp.call(
+            "orch_work",
+            json!({"action":"update_scope","call_id":"retention-trigger",
+        "work_id":event_wid,"goal":"Original"})
+        )["state"],
+        "ok"
+    );
+    drop(mcp);
+    let mut mcp = Mcp::start(&mut command());
+    for (tool, args, path, bytes, error) in original {
+        let outcome = mcp.call(tool, args.clone());
+        assert_eq!(outcome["state"], "delivery_unknown", "{outcome}");
+        assert_eq!(outcome["error"], error);
+        assert_eq!(outcome["replayed_from_receipt"], true);
+        assert_eq!(outcome["replay_safe"], false);
+        let mut changed = args.clone();
+        changed["work_id"] = json!(event_wid);
+        if args["work_id"] == event_wid {
+            changed["work_id"] = json!(wid);
+        }
+        assert_eq!(
+            mcp.call(tool, changed)["error"],
+            "orch_call_id_payload_conflict"
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    let replay = mcp.call("orch_report", pending_args);
+    assert_eq!(replay["state"], "pending");
+    assert_eq!(replay["replayed_from_receipt"], true);
+    assert_eq!(fs::read(pending_path).unwrap(), pending_bytes);
+    assert_eq!(
+        mcp.call("orch_work", terminal_args)["error"],
+        "receipt_expired"
+    );
+    let work = mcp.call("orch_works", json!({"action":"read","work_id":wid}));
+    assert_eq!(work["work"]["participants"].as_array().unwrap().len(), 1);
+    let work = mcp.call("orch_works", json!({"action":"read","work_id":event_wid}));
+    assert_eq!(work["work"]["goal"], "Original");
+    assert!(!root.join("runs").exists());
+    drop(mcp);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn actual_model_dispatch_and_settlement_write_faults_retain_original_identity() {
+    fn confirmed_claim_fault(state: &std::path::Path) -> std::path::PathBuf {
+        state.join("session-metadata-locks").join(format!(
+            "{}.pending.json",
+            sha256_hex(json!(["chatgpt", "confirmed-chat"]).to_string().as_bytes())
+        ))
+    }
+
+    use mcp_kit::sha256_hex;
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    let root = tmp_dir("orch-owner-fault");
+    let state = root.join("state");
+    let rcpt = root.join("receipts");
+    let token = root.join("control.token");
+    fs::write(&token, "f".repeat(64)).unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sends = Arc::new(AtomicUsize::new(0));
+    let (stop_bg, sends_bg, state_bg) = (stop.clone(), sends.clone(), state.clone());
+    let server = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            let (mut conn, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = n.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; size];
+            reader.read_exact(&mut bytes).unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let result = match first
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("")
+            {
+                "/control/status" => {
+                    json!({"state":"ok","auth_state":"authenticated","pinned_send":true,
+                    "account":{"account_id":"fault-account","id":"fault-user"}})
+                }
+                "/control/send" => {
+                    assert_eq!(body["expected_account_id"], "fault-account");
+                    assert_eq!(body["expected_user_id"], "fault-user");
+                    let prompt = body["prompt"].as_str().unwrap();
+                    let confirmed = prompt.contains("confirmation-fault");
+                    assert!(confirmed || prompt.contains("settlement-fault"), "{prompt}");
+                    sends_bg.fetch_add(1, Ordering::AcqRel);
+                    let create_id = if confirmed {
+                        "confirmation-create"
+                    } else {
+                        "settlement-create"
+                    };
+                    let wid = format!("work_{}", &sha256_hex(create_id.as_bytes())[..32]);
+                    let work = state_bg.join("jobs").join(wid).join("work.json");
+                    let persisted = json_file(&work).unwrap();
+                    let participant = &persisted["participants"][0];
+                    assert_eq!(participant["dispatch_id"], body["lane_id"]);
+                    assert_eq!(participant["state"], "dispatching");
+                    // The confirmation must pass the read-only inventory
+                    // check, then fail the new session claim at durable save.
+                    // The settlement instead fails its final snapshot save.
+                    if confirmed {
+                        let fault = confirmed_claim_fault(&state_bg);
+                        fs::create_dir_all(fault.parent().unwrap()).unwrap();
+                        fs::set_permissions(
+                            fault.parent().unwrap(),
+                            fs::Permissions::from_mode(0o700),
+                        )
+                        .unwrap();
+                        fs::create_dir(&fault).unwrap();
+                        fs::set_permissions(&fault, fs::Permissions::from_mode(0o700)).unwrap();
+                        json!({"state":"settled","lane_id":body["lane_id"],"chat_id":"confirmed-chat",
+                            "generating":false,"native_disposition_durable":true,"selection_durable":true,
+                            "selection":{"scope":"wire_only","picker_verified":false,"account_id":"fault-account",
+                                "user_id":"fault-user","project_id":null,"catalog_scope":"chat",
+                                "model":"fixture-reasoner","thinking_effort":null}})
+                    } else {
+                        fs::rename(&work, work.with_extension("saved")).unwrap();
+                        fs::create_dir(&work).unwrap();
+                        json!({"state":"error","error":"generation_already_active","pre_dispatch":true,
+                            "native_pre_dispatch_durable":true,"generating":false,"lane_id":body["lane_id"],
+                            "chat_id":null,"project_id":null,"strict_project":true,
+                            "expected_account_id":"fault-account","expected_user_id":"fault-user"})
+                    }
+                }
+                _ => json!({"state":"error","error":"fixture_no_other_effect"}),
+            };
+            let raw = result.to_string();
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw}",
+                raw.len()
+            )
+            .unwrap();
+        }
+    });
+    let command = || {
+        let mut cmd = Command::new(bin_path());
+        cmd.env("ORCH_STATE_DIR", &state)
+            .env("ORCH_RECEIPT_DIR", &rcpt)
+            .env("CHATGPT_PROVIDER_URL", format!("http://{addr}"))
+            .env("CHATGPT_PROVIDER_TOKEN_FILE", &token)
+            .env("ORCH_CODEX_SOCKET", root.join("unused.sock"))
+            .env("ORCH_MAX_CONCURRENT_CHATGPT", "5");
+        cmd
+    };
+    let mut mcp = Mcp::start(&mut command());
+    let mut originals = Vec::new();
+    for (create_id, call_id, prompt, expected) in [
+        (
+            "confirmation-create",
+            "confirmation-dispatch",
+            "confirmation-fault",
+            "dispatch_confirmation_pending",
+        ),
+        (
+            "settlement-create",
+            "settlement-dispatch",
+            "settlement-fault",
+            "participant_settlement_pending",
+        ),
+    ] {
+        let created=mcp.call("orch_work",json!({"action":"create","call_id":create_id,
+            "title":"Owner write fault fixture","goal":"Preserve the original owner","delivery_mode":"notify_only"}));
+        let wid = created["work_id"].as_str().unwrap();
+        let args = json!({"action":"register_worker","call_id":call_id,"work_id":wid,
+            "backend":"chatgpt","prompt":prompt,"model":"fixture-reasoner"});
+        let result = mcp.call("orch_dispatch", args.clone());
+        if expected == "dispatch_confirmation_pending" {
+            fs::remove_dir(confirmed_claim_fault(&state)).unwrap();
+        } else {
+            let work = state.join("jobs").join(wid).join("work.json");
+            fs::remove_dir(&work).unwrap();
+            fs::rename(work.with_extension("saved"), work).unwrap();
+        }
+        assert_eq!(result["state"], "delivery_unknown", "{result}");
+        assert_eq!(result["error"], expected, "{result}");
+        assert_eq!(result["participant"]["participant_id"], "W1");
+        assert_eq!(result["work_id"], wid);
+        assert_eq!(result["replay_safe"], false);
+        if expected == "dispatch_confirmation_pending" {
+            assert_eq!(result["participant"]["ref_id"], "confirmed-chat");
+        } else {
+            assert_eq!(
+                result["owner_observation"]["error"],
+                "generation_already_active"
+            );
+            assert_eq!(
+                result["owner_observation"]["lane_id"],
+                result["participant"]["dispatch_id"]
+            );
+        }
+        let path = rcpt.join(format!("{}.json", sha256_hex(call_id.as_bytes())));
+        let record = json_file(&path).unwrap();
+        assert_eq!(record["state"], "pending");
+        assert_eq!(
+            record["outcome"]["participant"]["dispatch_id"],
+            result["participant"]["dispatch_id"]
+        );
+        originals.push((args, path.clone(), fs::read(&path).unwrap(), expected));
+    }
+    drop(mcp);
+    let mut mcp = Mcp::start(&mut command());
+    for (args, path, bytes, expected) in originals {
+        let result = mcp.call("orch_dispatch", args.clone());
+        assert_eq!(result["state"], "delivery_unknown", "{result}");
+        assert_eq!(result["error"], expected);
+        assert_eq!(result["replayed_from_receipt"], true);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        let work = mcp.call(
+            "orch_works",
+            json!({"action":"read","work_id":args["work_id"]}),
+        );
+        assert_eq!(work["work"]["participants"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(sends.load(Ordering::Acquire), 2);
     drop(mcp);
     stop.store(true, Ordering::Release);
     server.join().unwrap();

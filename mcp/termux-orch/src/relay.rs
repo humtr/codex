@@ -463,7 +463,9 @@ impl RelayEngine {
                     if round.unresolved() && round.accepted {
                         // Only a fresh exact positive running observation
                         // authorizes an interrupt; pace both owners.
-                        freshly_active = true;
+                        freshly_active = round.backend != "codex"
+                            || round.error.as_deref()
+                                != Some(crate::owners::CODEX_OUTPUT_UNAVAILABLE);
                         round.next_probe_at_unix = now.saturating_add(2);
                     }
                     if matches!(round.purpose, LeadRoundPurpose::Launch) {
@@ -516,9 +518,8 @@ impl RelayEngine {
                     // An uncertain/mismatched receipt is not settlement and
                     // cannot authorize retry or a new generation.
                     if round.unconfirmed_reads >= 5
-                        || error == "codex_delivery_marker_ambiguous"
                         || error == "lead_round_original_lane_missing"
-                        || crate::owners::codex_binding_unconfirmed(&error)
+                        || crate::owners::codex_reconciliation_required(&error)
                     {
                         work.lead_round = Some(round.clone());
                         self.ledger.save_work(work).map_err(|e| e.to_string())?;
@@ -1229,16 +1230,6 @@ impl RelayEngine {
                     ));
                     continue;
                 }
-                // The dispatcher holds this lock and saves the thread UUID
-                // before turn/start. An empty UUID cannot hide an accepted turn.
-                if p.state == "dispatching" && p.backend == "codex" && p.ref_id.is_empty() {
-                    newly_settled.push((
-                        idx,
-                        "failed".to_owned(),
-                        "Codex dispatch stopped before turn/start".to_owned(),
-                    ));
-                    continue;
-                }
                 if !work.can_start()
                     || p.is_terminal()
                     || matches!(p.state.as_str(), "dispatching" | "starting")
@@ -1275,12 +1266,15 @@ impl RelayEngine {
                 }
                 match p.backend.as_str() {
                     "codex" => {
-                        if p.dispatch_id.is_some() && p.turn_id.is_none() {
+                        let original = p.managed_codex_identity();
+                        let known_completed =
+                            p.known_codex_completion().map_err(|e| e.to_string())?;
+                        if p.dispatch_id.is_some() && original.is_none() {
                             self.require_dispatch_reconciliation(
                                 &mut work,
                                 idx,
                                 now,
-                                "codex_marked_turn_identity_unconfirmed",
+                                "codex_original_turn_identity_unconfirmed",
                             )?;
                             dirty = true;
                             continue;
@@ -1291,18 +1285,46 @@ impl RelayEngine {
                             p.turn_id.as_deref(),
                         ) {
                             Ok(obs) => {
-                                let settled = match obs.turn_status.as_deref() {
-                                    Some("completed") => {
-                                        Some(("completed", obs.last_assistant_text))
+                                if known_completed
+                                    && obs.turn_status.as_deref() != Some("completed")
+                                {
+                                    // An incompatible later snapshot cannot revoke the
+                                    // original cessation or supply a different outcome.
+                                    self.require_dispatch_reconciliation(
+                                        &mut work,
+                                        idx,
+                                        now,
+                                        "codex_original_completion_conflict",
+                                    )?;
+                                    dirty = true;
+                                    continue;
+                                }
+                                if obs.turn_status.as_deref() == Some("completed") {
+                                    if let Some(identity) = original {
+                                        self.ledger
+                                            .record_codex_completion(&mut work, idx, identity)
+                                            .map_err(|e| e.to_string())?;
                                     }
-                                    Some(status @ ("failed" | "interrupted")) => {
-                                        Some(("failed", format!("Codex turn {status}")))
-                                    }
-                                    _ if obs.status_type == "systemError" => {
-                                        Some(("failed", "Codex thread systemError".to_owned()))
-                                    }
-                                    _ => None,
-                                };
+                                }
+                                let settled =
+                                    match obs.turn_status.as_deref() {
+                                        Some("completed") => {
+                                            if let Some(text) = obs.last_assistant_text {
+                                                Some(("completed", text))
+                                            } else {
+                                                self.require_dispatch_reconciliation(
+                                                &mut work, idx, now,
+                                                "codex_original_turn_output_unavailable: completed",
+                                            )?;
+                                                dirty = true;
+                                                None
+                                            }
+                                        }
+                                        Some(status @ ("failed" | "interrupted")) => {
+                                            Some(("failed", format!("Codex turn {status}")))
+                                        }
+                                        _ => None,
+                                    };
                                 if let Some((state, detail)) = settled {
                                     newly_settled.push((idx, state.to_owned(), detail));
                                 }
@@ -1881,7 +1903,15 @@ impl RelayEngine {
         let lead_settled = if work.retained_lead_effect().is_err() {
             false
         } else if let Some(round) = work.lead_round.as_ref() {
-            if round.unresolved() {
+            if round.unresolved()
+                && round.backend == "codex"
+                && round.accepted
+                && round.error.as_deref() == Some(crate::owners::CODEX_OUTPUT_UNAVAILABLE)
+            {
+                // The original turn is known completed; cancellation does
+                // not require its public text or authorize another interrupt.
+                true
+            } else if round.unresolved() {
                 // Reconciliation above resolves the exact lane/turn. Do
                 // not stop a guessed latest turn or the original launch.
                 if freshly_active && round.accepted && !round.ref_id.is_empty() {
@@ -1967,6 +1997,15 @@ impl RelayEngine {
         };
         Ok(match p.backend.as_str() {
             "codex" => {
+                // Historical exact completion establishes cessation even if
+                // today's account or daemon is unavailable. No interrupt or
+                // result/verdict is authorized by this fact.
+                if p.known_codex_completion().map_err(|e| e.to_string())? {
+                    return Ok(true);
+                }
+                let Some(identity) = p.managed_codex_identity() else {
+                    return Ok(false);
+                };
                 let Some(turn) = p.turn_id.as_deref() else {
                     return Ok(false);
                 };
@@ -1984,7 +2023,13 @@ impl RelayEngine {
                     }
                 };
                 match obs.turn_status.as_deref() {
-                    Some("completed" | "failed" | "interrupted") => true,
+                    Some("completed") => {
+                        self.ledger
+                            .record_codex_completion(work, index, identity)
+                            .map_err(|e| e.to_string())?;
+                        true
+                    }
+                    Some("failed" | "interrupted") => true,
                     Some("inProgress") => {
                         if let Err(error) = self.owners.codex_interrupt_turn(
                             p.codex_binding.as_ref(),
@@ -2100,6 +2145,7 @@ impl RelayEngine {
             let index = work.next_role_index("verifier");
             let id = format!("V{index}");
             let participant = Participant {
+                original_codex_completion: None,
                 next_remote_observe_unix: 0,
                 session_origin: None,
                 registration_title: None,

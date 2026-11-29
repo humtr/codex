@@ -182,33 +182,8 @@ pub struct FrontBinding {
     pub history: Vec<FrontHistoryEntry>,
 }
 
-/// The durable route is chosen by the admission owner, not reinterpreted
-/// from a profile label or the environment at observation/retry time.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum CodexRoute {
-    Home { home: PathBuf, tmpdir: PathBuf },
-    Socket { path: PathBuf },
-}
-
-/// Only non-secret evidence actually supplied by account/read. An absent
-/// stable identity is not a fabricated account ID; non-ChatGPT credential
-/// ownership remains with upstream. ChatGPT requires its returned user ID.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CodexAuthEvidence {
-    pub requires_openai_auth: bool,
-    pub account_type: Option<String>,
-    pub user_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CodexBinding {
-    pub route: CodexRoute,
-    pub reported_home: PathBuf,
-    pub auth: CodexAuthEvidence,
-}
+use codex_daemon_client::AssignedIdentity;
+pub use codex_daemon_client::CodexBinding;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeadHistoryEntry {
@@ -357,6 +332,18 @@ pub struct Verification {
     pub blocking_issues: Vec<String>,
 }
 
+/// Positive completion of this exact managed Codex assignment, independent
+/// of output availability or consumer settlement. Never inferred from notices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginalCodexCompletion {
+    participant_id: String,
+    dispatch_id: String,
+    ref_id: String,
+    turn_id: String,
+    codex_binding: CodexBinding,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Participant {
     #[serde(default)]
@@ -379,6 +366,8 @@ pub struct Participant {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_binding: Option<CodexBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_codex_completion: Option<OriginalCodexCompletion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -415,6 +404,48 @@ pub struct Participant {
 }
 
 impl Participant {
+    /// Only a managed assignment with the original persisted daemon identity
+    /// may acquire a completion fact. Attachments have no original dispatch.
+    pub fn managed_codex_identity(&self) -> Option<OriginalCodexCompletion> {
+        let dispatch_id = self
+            .dispatch_id
+            .as_ref()
+            .filter(|id| !id.trim().is_empty())?;
+        let turn_id = self.turn_id.as_ref().filter(|id| !id.trim().is_empty())?;
+        if self.backend != "codex"
+            || !matches!(self.role.as_str(), "worker" | "verifier")
+            || self.participant_id.trim().is_empty()
+            || self.ref_id.trim().is_empty()
+        {
+            return None;
+        }
+        Some(OriginalCodexCompletion {
+            participant_id: self.participant_id.clone(),
+            dispatch_id: dispatch_id.clone(),
+            ref_id: self.ref_id.clone(),
+            turn_id: turn_id.clone(),
+            codex_binding: self.codex_binding.clone()?,
+        })
+    }
+
+    pub fn known_codex_completion(&self) -> io::Result<bool> {
+        let Some(fact) = &self.original_codex_completion else {
+            return Ok(false);
+        };
+        if self.managed_codex_identity().as_ref() != Some(fact)
+            || !matches!(
+                self.state.as_str(),
+                "running" | "reconciliation_required" | "completed" | "failed" | "cancelled"
+            )
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "original_codex_completion_conflict",
+            ));
+        }
+        Ok(true)
+    }
+
     pub fn session_id(&self) -> &str {
         self.session_origin
             .as_deref()
@@ -1237,6 +1268,9 @@ impl WorkRecord {
     }
 
     fn check_schema(&self) -> io::Result<()> {
+        for participant in &self.participants {
+            participant.known_codex_completion()?;
+        }
         let scoped = self.participants.iter().any(|p| {
             p.session_origin.is_some() || p.verification.as_ref().is_some_and(|v| v.scope.is_some())
         });
@@ -2646,6 +2680,150 @@ impl Ledger {
 
     pub fn save_work(&self, work: &WorkRecord) -> io::Result<()> {
         self.save_with_claims(work, &BTreeSet::new())
+    }
+
+    /// The relay holds the Work lock and has observed exact completed status
+    /// through the pinned owner connection. Publish the original fact before
+    /// any notice or dependent settlement; a failed write aborts this tick.
+    pub fn record_codex_completion(
+        &self,
+        work: &mut WorkRecord,
+        index: usize,
+        observed: OriginalCodexCompletion,
+    ) -> io::Result<()> {
+        let p = &mut work.participants[index];
+        if p.managed_codex_identity().as_ref() != Some(&observed) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "original_codex_completion_conflict",
+            ));
+        }
+        if p.known_codex_completion()? {
+            return Ok(());
+        }
+        if !matches!(p.state.as_str(), "running" | "reconciliation_required") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "original_codex_completion_state_unconfirmed",
+            ));
+        }
+        p.original_codex_completion = Some(observed);
+        if let Err(error) = self.save_work(work) {
+            work.participants[index].original_codex_completion = None;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Persist daemon-assigned identities in the already reserved Work slot.
+    /// A failed publication cannot authorize the next daemon RPC. No new
+    /// admission or registration is created by these callbacks.
+    pub fn record_codex_participant(
+        &self,
+        work: &mut WorkRecord,
+        position: usize,
+        assigned: AssignedIdentity<'_>,
+    ) -> Result<(), String> {
+        let p = work
+            .participants
+            .get_mut(position)
+            .ok_or("participant reservation missing")?;
+        if p.backend != "codex" || p.state != "dispatching" || p.dispatch_id.is_none() {
+            return Err("original Codex participant reservation changed".into());
+        }
+        let previous = p.clone();
+        match assigned {
+            AssignedIdentity::Thread(thread)
+                if p.turn_id.is_none() && (p.ref_id.is_empty() || p.ref_id == thread) =>
+            {
+                p.ref_id = thread.to_owned();
+            }
+            AssignedIdentity::Turn { thread_id, turn_id }
+                if p.ref_id == thread_id && p.turn_id.is_none() =>
+            {
+                p.turn_id = Some(turn_id.to_owned());
+            }
+            _ => return Err("original Codex participant identity changed".into()),
+        }
+        if let Err(error) = self.save_work(work) {
+            work.participants[position] = previous;
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+
+    /// The round is the effect owner; launch and bootstrap intent fields
+    /// remain its existing projections, updated in the same snapshot.
+    pub fn record_codex_round(
+        &self,
+        work: &mut WorkRecord,
+        assigned: AssignedIdentity<'_>,
+    ) -> Result<(), String> {
+        let previous = work
+            .lead_round
+            .clone()
+            .ok_or("original Lead round missing")?;
+        let previous_pending = work.pending_lead.clone();
+        let previous_rollover = work.lead_rollover.clone();
+        let mut round = previous.clone();
+        if round.backend != "codex" || !round.unresolved() || round.accepted {
+            return Err("original Codex round reservation changed".into());
+        }
+        match assigned {
+            AssignedIdentity::Thread(thread)
+                if round.turn_id.is_none()
+                    && (round.ref_id.is_empty() || round.ref_id == thread) =>
+            {
+                round.ref_id = thread.to_owned();
+            }
+            AssignedIdentity::Turn { thread_id, turn_id }
+                if round.ref_id == thread_id && round.turn_id.is_none() =>
+            {
+                round.turn_id = Some(turn_id.to_owned());
+                round.accepted = true;
+            }
+            _ => return Err("original Codex round identity changed".into()),
+        }
+        match round.purpose {
+            LeadRoundPurpose::Launch => {
+                let pending = work
+                    .pending_lead
+                    .as_mut()
+                    .filter(|lead| {
+                        lead.dispatch_id.as_deref() == Some(round.lane_id.as_str())
+                            && lead.generation == round.generation
+                            && lead.codex_binding == round.codex_binding
+                            && (lead.ref_id.is_empty() || lead.ref_id == round.ref_id)
+                    })
+                    .ok_or("original Codex launch reservation changed")?;
+                pending.ref_id = round.ref_id.clone();
+                pending.turn_id = round.turn_id.clone();
+            }
+            LeadRoundPurpose::Bootstrap => {
+                let rollover = work
+                    .lead_rollover
+                    .as_mut()
+                    .filter(|intent| {
+                        intent.lane_id == round.lane_id
+                            && intent.codex_binding == round.codex_binding
+                            && intent
+                                .chat_id
+                                .as_deref()
+                                .is_none_or(|id| id == round.ref_id)
+                    })
+                    .ok_or("original Codex bootstrap reservation changed")?;
+                rollover.chat_id = Some(round.ref_id.clone());
+            }
+            _ => {}
+        }
+        work.lead_round = Some(round);
+        if let Err(error) = self.save_work(work) {
+            work.lead_round = Some(previous);
+            work.pending_lead = previous_pending;
+            work.lead_rollover = previous_rollover;
+            return Err(error.to_string());
+        }
+        Ok(())
     }
 
     /// Import the old event-first binding without treating a current remote

@@ -279,6 +279,8 @@ pub fn request_json(
     if body.is_some() {
         let content_type = if method == "POST" && path_and_query == "/control/send" {
             "application/vnd.codex.selection-v2"
+        } else if method == "POST" && path_and_query == "/control/projects" {
+            "application/vnd.codex.project-v1"
         } else if method == "POST" && path_and_query == "/control/observe" {
             "application/vnd.codex.observation-v1"
         } else if method == "POST"

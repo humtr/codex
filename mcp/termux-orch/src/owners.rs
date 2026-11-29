@@ -9,16 +9,17 @@ use crate::http_client::{
     LoopbackEndpoint,
 };
 use crate::ledger::{
-    now_unix, truncate_chars, ChatGptScope, CodexAuthEvidence, CodexBinding, CodexRoute, Ledger,
-    MetadataAttempt, MetadataLease, MetadataRegistration, MetadataScope, MetadataTerminal,
-    SessionRegistration, WorkRecord,
+    now_unix, truncate_chars, ChatGptScope, CodexBinding, Ledger, MetadataAttempt, MetadataLease,
+    MetadataRegistration, MetadataScope, MetadataTerminal, SessionRegistration, WorkRecord,
 };
-use codex_daemon_client::{extract_item_text, DaemonClient, DaemonError, TurnIntent};
+use codex_daemon_client::{
+    checked_turn_items, exact_thread, exact_turn, extract_item_text, is_assistant_item,
+    named_profile_home, AssignedIdentity, CodexRoute, DaemonClient, DaemonError, ThreadTarget,
+    TurnIntent,
+};
 use serde_json::{json, Value};
 use std::env;
-use std::fs;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -33,6 +34,9 @@ const SELECTION_SEND: &str = "/control/send";
 pub const PICKER_UNVERIFIED: &str = "chatgpt_picker_selection_unverified";
 pub const PICKER_WARNING: &str = "chatgpt_picker_selection_unverified: Provider selection receipt is wire-only; physical picker and inference engine are not attested";
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(15);
+/// Existing Lead round error field: original completed, output still pending.
+/// This is not an active turn, a failed launch, or a successful settlement.
+pub(crate) const CODEX_OUTPUT_UNAVAILABLE: &str = "codex_original_turn_output_unavailable";
 
 /// Codex pre-effect refusal retains its phase and original cause. Only
 /// these locally produced envelopes prove no turn/start was attempted;
@@ -104,8 +108,11 @@ pub fn codex_reconciliation_required(error: &str) -> bool {
         || matches!(
             error,
             "codex_turn_history_unconfirmed"
-                | "codex_delivery_marker_ambiguous"
-                | "codex_marked_turn_identity_unconfirmed"
+                | "lead_round_thread_unconfirmed"
+                | "codex_original_turn_identity_unconfirmed"
+                | "codex_original_turn_unavailable"
+                | "codex_original_turn_unconfirmed"
+                | "codex_thread_snapshot_unavailable"
         )
 }
 
@@ -223,7 +230,7 @@ pub fn chatgpt_lane_missing(val: &Value, lane: &str, chat: Option<&str>) -> bool
 pub struct CodexObservation {
     pub status_type: String,
     pub is_active: bool,
-    pub last_assistant_text: String,
+    pub last_assistant_text: Option<String>,
     pub turn_status: Option<String>,
 }
 
@@ -1013,68 +1020,85 @@ impl OwnerClient {
 
     pub fn chatgpt_create_project(
         &self,
+        operation_id: &str,
         name: &str,
         instructions: Option<&str>,
+        account: &str,
+        user: &str,
     ) -> Result<Value, String> {
-        self.control_call(
+        let result = self.control_call(
             "POST",
             "/control/projects",
             Some(&json!({
-                "name": name,
-                "instructions": instructions.unwrap_or("")
+                "operation_id":operation_id,"name": name,
+                "instructions": instructions.unwrap_or(""),
+                "expected_account_id":account,"expected_user_id":user,
             })),
             READ_TIMEOUT,
-        )
+        )?;
+        if result["state"] == "ok"
+            && (result["operation_id"] != operation_id
+                || result["project_receipt_durable"] != true
+                || result["project_effect_settled"] != true
+                || result["account_id"] != account
+                || result["user_id"] != user)
+        {
+            return Err("project_create_reconciliation_required".to_owned());
+        }
+        Ok(result)
     }
 
     pub fn chatgpt_find_project(
         &self,
         name: &str,
         id: Option<&str>,
+        account: &str,
+        user: &str,
     ) -> Result<Option<(String, String)>, String> {
         if let Some(id) = id {
-            let project = self.control_call(
-                "GET",
-                &format!("/control/projects/{}?metadata_only=true", url_encode(id)),
-                None,
-                READ_TIMEOUT,
-            )?;
-            if project["state"] != "ok" || project["project_id"] != id {
-                return Err(project["error"]
-                    .as_str()
-                    .unwrap_or("project_identity_unavailable")
-                    .to_owned());
-            }
-            let label = project["name"]
-                .as_str()
-                .filter(|label| !label.is_empty())
-                .ok_or("project_name_unavailable")?;
-            return Ok(Some((id.to_owned(), label.to_owned())));
+            return self
+                .chatgpt_read_project_pinned(id, account, user)
+                .map(Some);
         }
         let mut cursor = None::<String>;
         let mut found = None::<(String, String)>;
         let mut cursors = std::collections::HashSet::new();
-        for _ in 0..3 {
-            let path = match cursor.as_deref() {
-                Some(cursor) => {
-                    format!("/control/projects?limit=100&cursor={}", url_encode(cursor))
-                }
-                None => "/control/projects?limit=100".to_owned(),
-            };
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let mut path = format!(
+                "/control/projects?limit=100&expected_account_id={}&expected_user_id={}",
+                url_encode(account),
+                url_encode(user)
+            );
+            if let Some(c) = &cursor {
+                path.push_str(&format!("&cursor={}", url_encode(c)));
+            }
             let page = self.control_call("GET", &path, None, READ_TIMEOUT)?;
-            let projects = page["projects"].as_array().ok_or_else(|| {
-                page["error"]
-                    .as_str()
-                    .unwrap_or("invalid project list")
-                    .to_owned()
-            })?;
+            if page["state"] != "ok"
+                || page["identity_verified"] != true
+                || page["account_id"] != account
+                || page["user_id"] != user
+            {
+                return Err("project_owner_scope_unavailable".to_owned());
+            }
+            let projects = page["projects"]
+                .as_array()
+                .filter(|p| p.len() <= 100)
+                .ok_or("invalid project list")?;
             for project in projects {
-                let (Some(pid), Some(label)) = (project["id"].as_str(), project["name"].as_str())
-                else {
-                    continue;
-                };
+                let pid = project["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("project identity unavailable")?;
+                let label = project["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("project name unavailable")?;
+                if !ids.insert(pid.to_owned()) {
+                    return Err("duplicate project ID".to_owned());
+                }
                 if label == name {
-                    if found.as_ref().is_some_and(|(old, _)| old != pid) {
+                    if found.is_some() {
                         return Err(
                             "multiple projects match this name; supply project_id".to_owned()
                         );
@@ -1082,15 +1106,24 @@ impl OwnerClient {
                     found = Some((pid.to_owned(), label.to_owned()));
                 }
             }
-            let Some(next) = page["next_cursor"].as_str().filter(|s| !s.is_empty()) else {
-                return Ok(found);
-            };
-            if !cursors.insert(next.to_owned()) {
-                return Err("project list cursor repeated".to_owned());
+            match page.get("next_cursor") {
+                Some(Value::Null) => {
+                    return match found {
+                        Some((id, _)) => self
+                            .chatgpt_read_project_pinned(&id, account, user)
+                            .map(Some),
+                        None => Ok(None),
+                    }
+                }
+                Some(Value::String(c))
+                    if !c.is_empty() && c.len() <= 1024 && cursors.insert(c.clone()) =>
+                {
+                    cursor = Some(c.clone())
+                }
+                _ => return Err("project pagination unavailable".to_owned()),
             }
-            cursor = Some(next.to_owned());
         }
-        Err("project discovery exceeded three pages; supply project_id".to_owned())
+        Err("project discovery exceeded 64 pages; supply project_id".to_owned())
     }
 
     pub fn chatgpt_observe(&self, chat_id: &str) -> Result<ChatGptObservation, String> {
@@ -1238,40 +1271,35 @@ impl OwnerClient {
                 Ok(selection)
             }
             "codex" => {
-                // The dispatch owner saves the thread UUID before turn/start.
-                // This local pre-effect proof does not need a daemon route.
+                // Only a persisted daemon-assigned ID permits observation.
+                // Neither a missing response nor a user marker proves the effect.
                 if round.ref_id.is_empty() {
-                    if round.accepted
-                        || round.turn_id.is_some()
-                        || !matches!(
-                            round.purpose,
-                            crate::ledger::LeadRoundPurpose::Launch
-                                | crate::ledger::LeadRoundPurpose::Bootstrap
-                        )
-                    {
-                        return Err("lead_round_thread_unconfirmed".to_owned());
-                    }
-                    round.rejected("Codex dispatch stopped before turn/start", None);
-                    return Ok(None);
+                    return Err("lead_round_thread_unconfirmed".to_owned());
                 }
-                if round.turn_id.is_none() {
-                    round.turn_id = self.codex_find_marked_turn(
-                        round.codex_binding.as_ref(),
-                        &round.ref_id,
-                        &round.purpose.marker(&round.lane_id),
-                    )?;
-                    if round.turn_id.is_none() {
-                        return Err("lead_round_marker_unconfirmed".to_owned());
-                    }
-                    round.accepted = true;
-                }
+                let turn = round
+                    .turn_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .ok_or("codex_original_turn_identity_unconfirmed")?;
                 let observed = self.codex_observe_turn(
                     round.codex_binding.as_ref(),
                     &round.ref_id,
-                    round.turn_id.as_deref(),
+                    Some(turn),
                 )?;
                 let status = observed.turn_status.as_deref();
+                // A previous exact completion cannot become active again
+                // merely because a later snapshot contradicts it.
+                if round.error.as_deref() == Some(CODEX_OUTPUT_UNAVAILABLE)
+                    && status != Some("completed")
+                {
+                    return Err("lead_round_turn_unconfirmed".to_owned());
+                }
                 let disposition = match status {
+                    Some("completed") if observed.last_assistant_text.is_none() => {
+                        round.accepted = true;
+                        round.error = Some(CODEX_OUTPUT_UNAVAILABLE.to_owned());
+                        return Ok(None);
+                    }
                     Some("completed") => Some(RoundDisposition::Completed),
                     Some("failed") => Some(RoundDisposition::Failed),
                     Some("interrupted") => Some(RoundDisposition::Stopped),
@@ -1280,9 +1308,11 @@ impl OwnerClient {
                 };
                 round.accepted = true;
                 round.disposition = disposition;
-                if disposition == Some(RoundDisposition::Failed) {
-                    round.error = Some("codex_turn_failed".to_owned());
-                }
+                round.error = if disposition == Some(RoundDisposition::Failed) {
+                    Some("codex_turn_failed".to_owned())
+                } else {
+                    None
+                };
                 Ok(None)
             }
             _ => Err("unsupported_lead_round_backend".to_owned()),
@@ -1303,13 +1333,6 @@ impl OwnerClient {
             return Err("chatgpt_account_unavailable".to_owned());
         }
         Ok(status)
-    }
-
-    pub fn chatgpt_account_id(&self) -> Result<String, String> {
-        let status = self.verified_chatgpt_status()?;
-        chatgpt_account_identity(&status)
-            .map(ToOwned::to_owned)
-            .ok_or("chatgpt_account_unavailable".into())
     }
 
     pub fn chatgpt_identity(&self) -> Result<(String, String), String> {
@@ -1354,13 +1377,14 @@ impl OwnerClient {
         };
         let marker = format!("[ORCH_DISPATCH {id}]");
         match participant.backend.as_str() {
-            "codex" if !participant.ref_id.is_empty() => Ok(self
-                .codex_find_marked_turn(
-                    participant.codex_binding.as_ref(),
-                    &participant.ref_id,
-                    &marker,
-                )?
-                .map(|turn| (participant.ref_id.clone(), Some(turn), None))),
+            "codex" => {
+                let turn = participant
+                    .turn_id
+                    .as_ref()
+                    .filter(|id| !id.is_empty() && !participant.ref_id.is_empty())
+                    .ok_or("codex_original_turn_identity_unconfirmed")?;
+                Ok(Some((participant.ref_id.clone(), Some(turn.clone()), None)))
+            }
             "chatgpt" => {
                 let Some(lane) = observed else {
                     return Ok(None);
@@ -1503,27 +1527,9 @@ impl OwnerClient {
                 {
                     return Err("invalid codex profile name".to_owned());
                 }
-                let euid = unsafe { libc::geteuid() };
-                let base = self.cfg.home.join(".local/share/codex/manager/profiles");
-                let pdir = base.join(name);
-                let home_dir = pdir.join("home");
-                for check in [&base, &pdir, &home_dir] {
-                    if let Ok(m) = fs::symlink_metadata(check) {
-                        if m.file_type().is_symlink() || !m.is_dir() || m.uid() != euid {
-                            return Err(format!("unsafe codex profile path: {}", check.display()));
-                        }
-                    }
-                }
-                Ok(home_dir)
+                named_profile_home(&self.cfg.home, name, false)
             }
         }
-    }
-
-    fn absolute_route_path(path: &Path) -> bool {
-        path.is_absolute()
-            && path
-                .components()
-                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
     }
 
     fn select_codex_route(&self, profile: Option<&str>) -> Result<CodexRoute, String> {
@@ -1532,119 +1538,9 @@ impl OwnerClient {
             if profile.is_some() {
                 return Err("codex_profile_socket_conflict".to_owned());
             }
-            if !Self::absolute_route_path(path) {
-                return Err("codex_socket_route_not_absolute".to_owned());
-            }
-            return Ok(CodexRoute::Socket { path: path.clone() });
+            return CodexRoute::socket(path);
         }
-        let home = self.resolve_codex_home(profile)?;
-        if !Self::absolute_route_path(&home) || !Self::absolute_route_path(&self.cfg.tmpdir) {
-            return Err("codex_home_route_not_absolute".to_owned());
-        }
-        let home =
-            fs::canonicalize(home).map_err(|e| format!("codex_home_route_unavailable: {e}"))?;
-        let tmpdir = fs::canonicalize(&self.cfg.tmpdir)
-            .map_err(|e| format!("codex_tmpdir_route_unavailable: {e}"))?;
-        Ok(CodexRoute::Home { home, tmpdir })
-    }
-
-    fn connect_codex_route(route: &CodexRoute) -> Result<DaemonClient, String> {
-        let client = match route {
-            CodexRoute::Home { home, tmpdir } => {
-                // A later alias substitution must not turn the original route
-                // into a different daemon. A normal daemon restart is allowed.
-                if !Self::absolute_route_path(home)
-                    || !Self::absolute_route_path(tmpdir)
-                    || fs::canonicalize(home).ok().as_ref() != Some(home)
-                    || fs::canonicalize(tmpdir).ok().as_ref() != Some(tmpdir)
-                {
-                    return Err("codex_home_route_changed".to_owned());
-                }
-                DaemonClient::connect(
-                    home,
-                    tmpdir,
-                    DAEMON_TIMEOUT,
-                    "termux-orch",
-                    env!("CARGO_PKG_VERSION"),
-                )
-            }
-            CodexRoute::Socket { path } => {
-                if !Self::absolute_route_path(path) {
-                    return Err("codex_socket_route_not_absolute".to_owned());
-                }
-                DaemonClient::connect_socket_path(
-                    path,
-                    DAEMON_TIMEOUT,
-                    "termux-orch",
-                    env!("CARGO_PKG_VERSION"),
-                )
-            }
-        };
-        client.map_err(|e| format!("codex_daemon_unavailable: {e}"))
-    }
-
-    fn codex_auth_evidence(client: &mut DaemonClient) -> Result<CodexAuthEvidence, String> {
-        let response = client
-            .call("account/read", json!({"refreshToken":false}))
-            .map_err(|e| format!("codex_authentication_unavailable: {e}"))?;
-        let malformed = || "codex_authentication_evidence_unconfirmed".to_owned();
-        let requires_openai_auth = response["requiresOpenaiAuth"]
-            .as_bool()
-            .ok_or_else(malformed)?;
-        let account_type = match response.get("account") {
-            None | Some(Value::Null) if !requires_openai_auth => None,
-            None | Some(Value::Null) => return Err("codex_authentication_required".to_owned()),
-            Some(account) => Some(
-                account["type"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(malformed)?
-                    .to_owned(),
-            ),
-        };
-        let user_id = match response.get("userId") {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(
-                value
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(malformed)?
-                    .to_owned(),
-            ),
-        };
-        if account_type.as_deref() == Some("chatgpt") && user_id.is_none() {
-            return Err("codex_chatgpt_user_identity_unavailable".to_owned());
-        }
-        if account_type.is_none() && user_id.is_some() {
-            return Err(malformed());
-        }
-        Ok(CodexAuthEvidence {
-            requires_openai_auth,
-            account_type,
-            user_id,
-        })
-    }
-
-    fn codex_connection_evidence(
-        client: &mut DaemonClient,
-        route: &CodexRoute,
-    ) -> Result<CodexBinding, String> {
-        let reported_home = client
-            .reported_home()
-            .filter(|p| Self::absolute_route_path(p))
-            .ok_or("codex_reported_home_unconfirmed")?
-            .to_path_buf();
-        if let CodexRoute::Home { home, .. } = route {
-            if fs::canonicalize(&reported_home).ok().as_ref() != Some(home) {
-                return Err("codex_reported_home_mismatch".to_owned());
-            }
-        }
-        let auth = Self::codex_auth_evidence(client)?;
-        Ok(CodexBinding {
-            route: route.clone(),
-            reported_home,
-            auth,
-        })
+        CodexRoute::home(&self.resolve_codex_home(profile)?, &self.cfg.tmpdir)
     }
 
     /// Only new explicit admissions may resolve the environment/profile.
@@ -1655,8 +1551,9 @@ impl OwnerClient {
         reference: Option<&str>,
     ) -> Result<CodexBinding, String> {
         let route = self.select_codex_route(profile)?;
-        let mut client = Self::connect_codex_route(&route)?;
-        let binding = Self::codex_connection_evidence(&mut client, &route)?;
+        let (mut client, binding) = route
+            .connect_bound(DAEMON_TIMEOUT, "termux-orch", env!("CARGO_PKG_VERSION"))
+            .map_err(|e| e.to_string())?;
         if let Some(reference) = reference {
             let thread = client
                 .read_thread_raw(reference, false)
@@ -1670,13 +1567,11 @@ impl OwnerClient {
     }
 
     fn connect_codex(&self, binding: Option<&CodexBinding>) -> Result<DaemonClient, String> {
-        let binding = binding.ok_or("codex_original_route_unconfirmed")?;
-        let mut client = Self::connect_codex_route(&binding.route)?;
-        let observed = Self::codex_connection_evidence(&mut client, &binding.route)?;
-        if observed != *binding {
-            return Err("codex_bound_identity_mismatch".to_owned());
-        }
-        Ok(client)
+        binding.ok_or("codex_original_route_unconfirmed")?.connect(
+            DAEMON_TIMEOUT,
+            "termux-orch",
+            env!("CARGO_PKG_VERSION"),
+        )
     }
 
     pub fn codex_preflight(&self, binding: Option<&CodexBinding>) -> Result<(), String> {
@@ -1735,9 +1630,9 @@ impl OwnerClient {
             .read_thread_raw(thread_id, true)
             .map_err(|e| e.to_string())?;
         client.close();
-        let thread = raw.get("thread").unwrap_or(&raw);
-        if thread["id"] != thread_id {
-            return Err("codex_observation_thread_mismatch".to_owned());
+        let thread = exact_thread(&raw, thread_id)?;
+        if let Some(turn_id) = turn_id {
+            exact_turn(thread, turn_id)?;
         }
         let status_type = thread
             .get("status")
@@ -1762,71 +1657,9 @@ impl OwnerClient {
         turn_id: &str,
     ) -> Result<(), String> {
         let mut client = self.connect_codex(binding)?;
-        let result = client.call(
-            "turn/interrupt",
-            json!({"threadId":thread_id,"turnId":turn_id}),
-        );
+        let result = client.interrupt_exact(thread_id, turn_id);
         client.close();
-        result.map(|_| ()).map_err(|e| e.to_string())
-    }
-
-    pub fn codex_has_delivery_marker(
-        &self,
-        binding: Option<&CodexBinding>,
-        thread_id: &str,
-        marker: &str,
-    ) -> Result<bool, String> {
-        Ok(self
-            .codex_find_marked_turn(binding, thread_id, marker)?
-            .is_some())
-    }
-
-    pub fn codex_find_marked_turn(
-        &self,
-        binding: Option<&CodexBinding>,
-        thread_id: &str,
-        marker: &str,
-    ) -> Result<Option<String>, String> {
-        let mut client = self.connect_codex(binding)?;
-        let raw = client
-            .read_thread_raw(thread_id, true)
-            .map_err(|e| e.to_string())?;
-        client.close();
-        let thread = raw.get("thread").unwrap_or(&raw);
-        if thread["id"] != thread_id {
-            return Err("codex_observation_thread_mismatch".to_owned());
-        }
-        let mut matches = thread["turns"]
-            .as_array()
-            .ok_or("codex_turn_history_unconfirmed")?
-            .iter()
-            .filter(|turn| {
-                turn["items"].as_array().is_some_and(|items| {
-                    items.iter().any(|item| {
-                        item["type"] == "userMessage"
-                            && item["content"]
-                                .as_array()
-                                .and_then(|parts| parts.first())
-                                .is_some_and(|part| {
-                                    part["type"] == "text"
-                                        && part["text"]
-                                            .as_str()
-                                            .is_some_and(|text| text.lines().next() == Some(marker))
-                                })
-                    })
-                })
-            });
-        let Some(found) = matches.next() else {
-            return Ok(None);
-        };
-        if matches.next().is_some() {
-            return Err("codex_delivery_marker_ambiguous".to_owned());
-        }
-        found["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .map(|id| Some(id.to_owned()))
-            .ok_or("codex_marked_turn_identity_unconfirmed".to_owned())
+        result.map_err(|e| e.to_string())
     }
 
     fn codex_rename_thread(
@@ -1889,8 +1722,8 @@ impl OwnerClient {
         model_provider: Option<&str>,
         reasoning_effort: Option<&str>,
         approval_policy: Option<&str>,
-        before_turn: impl FnOnce(&str) -> Result<(), String>,
-    ) -> Result<(String, Option<String>), String> {
+        record: impl FnMut(AssignedIdentity<'_>) -> Result<(), String>,
+    ) -> Result<(String, String), String> {
         let mut client = self
             .connect_codex(binding)
             .map_err(|e| format!("codex_preflight_failed: {e}"))?;
@@ -1901,42 +1734,13 @@ impl OwnerClient {
             effort: reasoning_effort,
             approval_policy,
         };
-        intent
-            .validate()
-            .map_err(|e| format!("codex_preflight_failed: {e}"))?;
-        let bound = if let Some(existing) = thread_id {
-            client
-                .call("thread/resume", intent.thread_resume(existing))
-                .map_err(|e| e.to_string())?
-        } else {
-            client
-                .call("thread/start", intent.thread_start())
-                .map_err(|e| e.to_string())?
-        };
-        let tid = bound["thread"]["id"]
-            .as_str()
-            .or_else(|| bound["threadId"].as_str())
-            .ok_or_else(|| "codex thread owner response missing thread id".to_owned())?
-            .to_owned();
-        if thread_id.is_some_and(|existing| existing != tid) {
-            return Err("codex resume returned a different thread identity".to_owned());
-        }
-        before_turn(&tid)?;
-        intent
-            .validate_bound(&mut client, &bound, thread_id.is_none())
-            .map_err(|e| format!("codex_selection_rejected_before_turn: {e}"))?;
-        let turn_params = intent.turn_start(&tid, prompt);
-        let turn_res = client
-            .call("turn/start", turn_params)
-            .map_err(|e| e.to_string())?;
+        let target = thread_id.map_or(
+            ThreadTarget::New { default_cwd: None },
+            ThreadTarget::Resume,
+        );
+        let result = client.dispatch_turn(target, intent, prompt, record);
         client.close();
-        let turn_id = turn_res
-            .get("turn")
-            .and_then(|t| t.get("id"))
-            .or_else(|| turn_res.get("turnId"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        Ok((tid, turn_id))
+        result.map_err(|e| e.to_string())
     }
 
     /// Best-effort Android Termux notification (bounded 5s, non-fatal if absent).
@@ -2520,30 +2324,25 @@ pub fn has_user_marker(chat: &Value, marker: &str) -> bool {
     })
 }
 
-fn codex_turn_evidence(thread: &Value, turn_id: Option<&str>) -> (Option<String>, String) {
+fn codex_turn_evidence(thread: &Value, turn_id: Option<&str>) -> (Option<String>, Option<String>) {
     let turn = thread["turns"].as_array().and_then(|turns| match turn_id {
-        Some(id) => turns.iter().find(|turn| turn["id"] == id),
+        Some(id) => exact_turn(thread, id).ok(),
         None => turns.last(),
     });
     let Some(turn) = turn else {
-        return (None, String::new());
+        return (None, None);
     };
     let status = turn["status"].as_str().map(ToOwned::to_owned);
-    let result = turn["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .rev()
-        .filter(|item| {
-            matches!(
-                item["type"].as_str(),
-                Some("agentMessage" | "assistantMessage")
-            )
-        })
-        .filter_map(|item| extract_item_text(item, |text| !text.trim().is_empty(), |_| true))
-        .find(|text| !text.trim().is_empty())
-        .map(|text| text.chars().take(2000).collect())
-        .unwrap_or_default();
+    let result = checked_turn_items(turn).map(|items| {
+        items
+            .iter()
+            .rev()
+            .filter(|item| is_assistant_item(item) && item["type"] != "message")
+            .filter_map(|item| extract_item_text(item, |text| !text.trim().is_empty(), |_| true))
+            .find(|text| !text.trim().is_empty())
+            .map(|text| text.chars().take(2000).collect())
+            .unwrap_or_default()
+    });
     (status, result)
 }
 
@@ -2578,7 +2377,7 @@ mod tests {
         ]}]});
         let (status, text) = codex_turn_evidence(&thread, Some("turn"));
         assert_eq!(status.as_deref(), Some("completed"));
-        assert_eq!(text, format!("\n{}", "한".repeat(1999)));
+        assert_eq!(text, Some(format!("\n{}", "한".repeat(1999))));
     }
 
     #[test]
@@ -2589,16 +2388,13 @@ mod tests {
         ]});
         assert_eq!(
             codex_turn_evidence(&thread, Some("first")),
-            (Some("failed".into()), String::new())
+            (Some("failed".into()), Some(String::new()))
         );
-        assert_eq!(
-            codex_turn_evidence(&thread, Some("missing")),
-            (None, String::new())
-        );
+        assert_eq!(codex_turn_evidence(&thread, Some("missing")), (None, None));
         assert_eq!(
             codex_turn_evidence(&thread, None),
-            (Some("completed".into()), "new result".into())
+            (Some("completed".into()), Some("new result".into()))
         );
-        assert_eq!(codex_turn_evidence(&json!({}), None), (None, String::new()));
+        assert_eq!(codex_turn_evidence(&json!({}), None), (None, None));
     }
 }
