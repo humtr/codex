@@ -1,5 +1,5 @@
 //! Single-turn MCP request planner, utility-turn isolation, workspace project
-//! derivation, and extensible `TurnStrategy` seam.
+//! derivation from verified producer context.
 
 use crate::config::McpConfig;
 use crate::error::{ProviderError, Result};
@@ -7,22 +7,12 @@ use crate::session::{prefix_extend, wire_uuid, ResponseThreadMap, ThreadBinding,
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// Extensible execution-mode seam for `/v1/responses` turns.
-/// Active production runs `McpSingleTurn`; archived client-side local tools
-/// (`providers/chatgpt/archive/local-tools/`) can be plugged in via a future
-/// variant without changing `catalog.rs`, `session.rs`, or `stream.rs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TurnStrategy {
-    #[default]
-    McpSingleTurn,
-}
-
 pub struct TurnPlan {
     pub messages: Vec<Value>,
     pub input_len: usize,
+    pub tail_start: usize,
     pub input_digest: [u8; 32],
     pub parent: String,
-    pub fresh_handoff: bool,
     pub response_id: String,
 }
 
@@ -42,153 +32,14 @@ pub fn extract_content_text(content: Option<&Value>) -> String {
     }
 }
 
-fn matches_utility_prompt(lower: &str) -> bool {
-    lower.contains("part of an agent memory system")
-        || lower.contains("produce json with `rollout_summary` and `rollout_slug`")
-        || lower.contains("consolidate the supplied rollout summaries into `memory_summary.md`")
-        || lower.contains("concise, single-line task title")
-        || lower.contains("generate a concise title")
-        || lower.contains("transcript title generation")
-        || lower.contains("generate a short title")
-        || lower.contains("title for this conversation")
-        || lower.contains("memory writing agent")
-        || lower.contains("memory consolidation")
-}
-
-fn matches_utility_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "title"
-            | "thread_title"
-            | "memory"
-            | "memories"
-            | "guardian"
-            | "guardian_review"
-            | "auto_review"
-    ) || kind.starts_with("title_")
-        || kind.starts_with("memory_")
-}
-
-fn metadata_kinds(meta: &Value) -> [String; 5] {
-    [
-        "request_kind",
-        "thread_source",
-        "turn_trigger",
-        "subagent_kind",
-        "x-openai-subagent",
-    ]
-    .map(|key| {
-        meta.get(key)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-    })
-}
-
-fn compaction_kind(kind: &str) -> bool {
-    kind.contains("compact")
-}
-
 pub fn is_compaction_request(meta: Option<&Value>) -> bool {
-    meta.is_some_and(|m| metadata_kinds(m).iter().any(|kind| compaction_kind(kind)))
+    meta.is_some_and(|m| m["request_kind"] == "compaction")
 }
-
-/// Detect Codex background utility calls without diverting normal turns or
-/// compaction/handoff into the temporary utility lane.
-pub fn is_background_utility_request(turn_meta: Option<&Value>, body: &Value) -> bool {
-    if let Some(meta) = turn_meta {
-        let kinds = metadata_kinds(meta);
-        if kinds
-            .iter()
-            .any(|kind| compaction_kind(kind) || kind.contains("handoff"))
-        {
-            return false;
-        }
-        if kinds.iter().any(|kind| matches_utility_kind(kind))
-            || meta["x-openai-memgen-request"] == true
-        {
-            return true;
-        }
-    }
-    if body
-        .get("previous_response_id")
-        .and_then(Value::as_str)
-        .is_some_and(|id| !id.is_empty())
-    {
-        return false;
-    }
-    let mut prompt = body
-        .get("instructions")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    if let Some(Value::Array(items)) = body.get("input") {
-        // Multi-turn conversations (prior assistant/tool items) are never background utility calls.
-        for item in items {
-            if item
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind.ends_with("_call") || kind.ends_with("_call_output"))
-                || item.get("role").and_then(Value::as_str) == Some("assistant")
-            {
-                return false;
-            }
-        }
-        for item in items.iter().rev().take(4) {
-            prompt.push('\n');
-            prompt.push_str(&extract_content_text(item.get("content")));
-        }
-    }
-    let prompt = prompt.to_ascii_lowercase();
-    ![
-        "context checkpoint compaction",
-        "produce a summary of its thinking process",
-        "compact the conversation",
-    ]
-    .iter()
-    .any(|directive| prompt.contains(directive))
-        && matches_utility_prompt(&prompt)
-}
-
-/// Detect Codex's automatic machine-generated `role: "user"` preambles.
-/// Kept as `role: "user"` (zero privilege escalation) and marked `hidden: true`
-/// so ChatGPT UI displays only genuine human prompts.
-pub fn is_codex_machine_user_preamble(parts: &[String]) -> bool {
-    let Some(first) = parts.first().map(|s| s.trim_start()) else {
-        return false;
-    };
-    first.starts_with("# AGENTS.md instructions")
-        || first.starts_with("<environment_context>")
-        || first.starts_with("<collaboration_mode>")
-        || first.starts_with("<turn_aborted>")
-        || first.starts_with("<subagent_notification>")
-}
-
-/// Extract workspace `cwd` from turn metadata or Codex's `<environment_context>`.
-pub fn extract_workspace_cwd(body: &Value, turn_meta: Option<&Value>) -> Option<String> {
-    if let Some(cwd) = turn_meta
-        .and_then(|m| m.get("cwd"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(cwd.to_owned());
-    }
-    let items = body.get("input").and_then(Value::as_array)?;
-    for item in items {
-        let text = extract_content_text(item.get("content"));
-        if let Some(start) = text.find("<cwd>") {
-            let rest = &text[start + 5..];
-            if let Some(end) = rest.find("</cwd>") {
-                let cwd = rest[..end].trim();
-                if !cwd.is_empty() {
-                    return Some(cwd.to_owned());
-                }
-            }
-        }
-    }
-    None
+/// Only exact declared purpose may select utility lifetime. Text is data.
+pub fn is_background_utility_request(meta: Option<&Value>, _body: &Value) -> bool {
+    meta.and_then(Value::as_object)
+        .and_then(|m| crate::producer::Purpose::from_metadata(m).ok())
+        .is_some_and(crate::producer::Purpose::utility)
 }
 
 /// Derive a clean ChatGPT Project name from `cwd`, collapsing temp/home paths to `"Codex"`.
@@ -247,17 +98,6 @@ pub fn build_utility_wire_messages(body: &Value) -> Result<Vec<Value>> {
                 }
                 let text = extract_content_text(item.get("content"));
                 if text.trim().is_empty() {
-                    continue;
-                }
-                let trimmed = text.trim_start();
-                if trimmed.starts_with("# AGENTS.md instructions")
-                    || trimmed.starts_with("<environment_context>")
-                    || trimmed.starts_with("<skills_instructions>")
-                    || trimmed.starts_with("<permissions instructions>")
-                {
-                    continue;
-                }
-                if role == "developer" && !matches_utility_prompt(&trimmed.to_ascii_lowercase()) {
                     continue;
                 }
                 messages.push(json!({
@@ -503,10 +343,32 @@ impl TurnPlan {
         body: &Value,
         previous: Option<&ThreadEntry>,
         response_id: &str,
-        _strategy: TurnStrategy,
+        evidence: Option<&crate::producer::ProducerEvidence>,
         cwd: Option<&str>,
         active_connectors: &[String],
         mcp_cfg: &McpConfig,
+    ) -> Result<Self> {
+        Self::prepare_bound(
+            body,
+            previous,
+            response_id,
+            evidence,
+            cwd,
+            active_connectors,
+            mcp_cfg,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_bound(
+        body: &Value,
+        previous: Option<&ThreadEntry>,
+        response_id: &str,
+        evidence: Option<&crate::producer::ProducerEvidence>,
+        cwd: Option<&str>,
+        active_connectors: &[String],
+        mcp_cfg: &McpConfig,
+        adoption_prefix: Option<usize>,
     ) -> Result<Self> {
         let instructions = match body.get("instructions") {
             None | Some(Value::Null) => None,
@@ -537,7 +399,6 @@ impl TurnPlan {
             ));
         }
         let canonical = canonical_input(body)?;
-        let mut fresh_handoff = false;
         let explicit_previous = body.get("previous_response_id").and_then(Value::as_str);
 
         let (base_len, base_digest, tail, parent) = if let Some(entry) = previous {
@@ -573,12 +434,20 @@ impl TurnPlan {
                             && matches!(item["role"].as_str(), Some("developer" | "user"))
                     })
                     && canonical.iter().any(|item| item["role"] == "user");
-                let is_compacted_fresh = explicit_previous.is_none()
-                    && !canonical.is_empty()
-                    && canonical
-                        .iter()
-                        .any(|item| item["type"] == "message" && item["role"] == "user");
-                if matches_prefix && has_head {
+                if let Some(prefix) = adoption_prefix {
+                    if !has_head || prefix >= canonical.len() {
+                        return Err(ProviderError::unavailable(
+                            "producer_compaction_adoption_required",
+                            "replacement has no new input or native head",
+                        ));
+                    }
+                    (
+                        prefix,
+                        prefix_extend([0; 32], &canonical[..prefix]),
+                        &canonical[prefix..],
+                        state.remote_head.clone().expect("has_head"),
+                    )
+                } else if matches_prefix && has_head {
                     (
                         entry.input_len,
                         entry.prefix_sha256,
@@ -599,9 +468,6 @@ impl TurnPlan {
                         canonical.as_slice(),
                         state.remote_head.clone().expect("has_head"),
                     )
-                } else if is_compacted_fresh {
-                    fresh_handoff = true;
-                    (0, [0; 32], canonical.as_slice(), wire_uuid()?)
                 } else {
                     return Err(ProviderError::bad_request(
                         "native_context_mismatch",
@@ -609,8 +475,10 @@ impl TurnPlan {
                     ));
                 }
             } else {
-                fresh_handoff = true;
-                (0, [0; 32], canonical.as_slice(), wire_uuid()?)
+                return Err(ProviderError::unavailable(
+                    "native_context_mismatch",
+                    "legacy binding has no exact continuation authority",
+                ));
             }
         } else {
             if explicit_previous.is_some() {
@@ -630,19 +498,15 @@ impl TurnPlan {
         }
 
         let mut messages = Vec::new();
-        for item in tail {
+        for (index, item) in tail.iter().enumerate() {
             match item["type"].as_str() {
                 Some("message") if item["role"] == "developer" || item["role"] == "user" => {
                     let role = item["role"].as_str().unwrap_or("user");
-                    let parts_vec: Vec<String> = item["parts"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let hidden = role == "user" && is_codex_machine_user_preamble(&parts_vec);
+                    let hidden = role == "user"
+                        && evidence.is_some_and(|e| {
+                            e.hidden_indices
+                                .contains(&(canonical.len() - tail.len() + index))
+                        });
                     let mut msg = json!({
                         "id": wire_uuid()?,
                         "role": role,
@@ -654,11 +518,10 @@ impl TurnPlan {
                     messages.push(msg);
                 }
                 Some("agent_message") => {
-                    messages.push(json!({
-                        "id": wire_uuid()?,
-                        "role": "user",
-                        "parts": item["parts"]
-                    }));
+                    return Err(ProviderError::bad_request(
+                        "native_input_unsupported",
+                        "agent history is not fresh user input",
+                    ))
                 }
                 Some("function_call_output" | "custom_tool_call_output") => {
                     return Err(ProviderError::bad_request(
@@ -669,7 +532,7 @@ impl TurnPlan {
                 // Historical assistant/reasoning/call items may appear when resuming an older
                 // compacted transcript on a fresh handoff; skip them and forward user/developer.
                 Some("message" | "reasoning" | "function_call" | "custom_tool_call")
-                    if fresh_handoff || previous.is_none() => {}
+                    if previous.is_none() => {}
                 _ => {
                     return Err(ProviderError::bad_request(
                         "native_input_unsupported",
@@ -678,7 +541,10 @@ impl TurnPlan {
                 }
             }
         }
-        if !messages.iter().any(|message| message["role"] == "user") {
+        if !messages
+            .iter()
+            .any(|message| message["role"] == "user" && message["hidden"] != true)
+        {
             return Err(ProviderError::bad_request(
                 "native_user_input_required",
                 "developer context must accompany a genuine user message",
@@ -712,9 +578,60 @@ impl TurnPlan {
         Ok(Self {
             messages,
             input_len: base_len + tail.len(),
+            tail_start: canonical.len() - tail.len(),
             input_digest: prefix_extend(base_digest, tail),
             parent,
-            fresh_handoff,
+            response_id: response_id.to_owned(),
+        })
+    }
+
+    /// A checkpoint samples only an already admitted persistent source
+    /// window. Its generated user directive is a hidden protocol message,
+    /// never proof of a genuine new input.
+    pub fn prepare_compaction(
+        body: &Value,
+        previous: Option<&ThreadEntry>,
+        response_id: &str,
+        adoption_prefix: Option<usize>,
+    ) -> Result<Self> {
+        let unavailable = || {
+            ProviderError::unavailable(
+                "producer_compaction_unavailable",
+                "exact settled source prefix is required",
+            )
+        };
+        let entry = previous.ok_or_else(unavailable)?;
+        let binding = entry.native.as_ref().ok_or_else(unavailable)?;
+        let parent = binding.remote_head.clone().ok_or_else(unavailable)?;
+        let canonical = canonical_input(body)?;
+        let (checkpoint, source) = canonical.split_last().ok_or_else(unavailable)?;
+        let digest = prefix_extend([0; 32], source);
+        if checkpoint["type"] != "message"
+            || checkpoint["role"] != "user"
+            || !(adoption_prefix == Some(source.len())
+                || (adoption_prefix.is_none()
+                    && ((source.len() == entry.input_len && digest == entry.prefix_sha256)
+                        || (source.len() == binding.request_input_len
+                            && digest == binding.request_input_sha256))))
+        {
+            return Err(unavailable());
+        }
+        let mut messages = vec![
+            json!({"id":wire_uuid()?,"role":"user","hidden":true,"parts":checkpoint["parts"]}),
+        ];
+        if let Some(text) = body["instructions"].as_str().filter(|s| !s.is_empty()) {
+            if text.len() > 1_048_576 {
+                return Err(unavailable());
+            }
+            messages
+                .push(json!({"id":wire_uuid()?,"role":"developer","one_turn":true,"parts":[text]}));
+        }
+        Ok(Self {
+            messages,
+            input_len: canonical.len(),
+            tail_start: source.len(),
+            input_digest: prefix_extend([0; 32], &canonical),
+            parent,
             response_id: response_id.to_owned(),
         })
     }
@@ -723,6 +640,7 @@ impl TurnPlan {
         &self,
         threads: &ResponseThreadMap,
         session_key: Option<&str>,
+        lane_id: &str,
         settled: &Value,
         output: Option<&Value>,
         project_id: Option<String>,
@@ -759,6 +677,7 @@ impl TurnPlan {
             prefix_sha256: prefix_extend(self.input_digest, &canonical_output),
             native: Some(ThreadBinding {
                 response_id: self.response_id.clone(),
+                lane_id: Some(lane_id.to_owned()),
                 remote_head,
                 request_input_len: self.input_len,
                 request_input_sha256: self.input_digest,

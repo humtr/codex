@@ -8,7 +8,7 @@ use crate::config::{HistoryConfig, McpConfig, ModelConfig};
 use crate::control::{control_router, ControlState};
 use crate::driver::DriverBackend;
 use crate::error::Result;
-use crate::responses::{handle_models, handle_responses_with_metadata, ResponseThreadMap};
+use crate::responses::{handle_models, ResponseThreadMap};
 use crate::viewer::{viewer_router, ViewerSlot};
 use axum::{
     extract::{Request, State},
@@ -140,66 +140,25 @@ async fn v1_models(State(st): State<AppState>) -> Json<Value> {
 async fn v1_responses(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    bytes: axum::body::Bytes,
 ) -> Result<Response> {
-    let session_hint = headers
-        .get("thread-id")
-        .or_else(|| headers.get("session-id"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    // Upstream carries the authoritative metadata in the request body; the
-    // bounded HTTP header is a compatibility projection (and can be absent).
-    let parse_metadata = |s: &str| {
-        serde_json::from_str::<Value>(s)
-            .ok()
-            .filter(Value::is_object)
-    };
-    let mut turn_metadata = body["client_metadata"]["x-codex-turn-metadata"]
-        .as_str()
-        .and_then(parse_metadata)
-        .or_else(|| {
-            headers
-                .get("x-codex-turn-metadata")
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_metadata)
-        });
-    // The independently produced compatibility fields are not fields
-    // inside the Codex-owned JSON blob. Normalize their proven wire
-    // sources once, without deriving a model selection from them.
-    let subagent = body["client_metadata"]["x-openai-subagent"]
-        .as_str()
-        .or_else(|| {
-            headers
-                .get("x-openai-subagent")
-                .and_then(|v| v.to_str().ok())
-        })
-        .filter(|s| !s.is_empty() && s.len() <= 128);
-    let memgen = headers
-        .get("x-openai-memgen-request")
-        .and_then(|v| v.to_str().ok())
-        == Some("true");
-    if subagent.is_some() || memgen || turn_metadata.is_some() {
-        let meta = turn_metadata.get_or_insert_with(|| serde_json::json!({}));
-        let obj = meta.as_object_mut().expect("parsed metadata object");
-        obj.remove("x-openai-subagent");
-        obj.remove("x-openai-memgen-request");
-        if let Some(source) = subagent {
-            obj.insert("x-openai-subagent".into(), Value::String(source.into()));
-        }
-        if memgen {
-            obj.insert("x-openai-memgen-request".into(), Value::Bool(true));
-        }
-    }
-    handle_responses_with_metadata(
+    let body = crate::producer::strict_json(&bytes)?;
+    let metadata = crate::producer::metadata(&headers, &body)?;
+    let (original, route) = crate::producer::OriginalRequest::from_ingress(
+        &headers,
+        &body,
+        &metadata,
+        &st.history_cfg,
+    )?;
+    crate::responses::handle_original_responses(
         Arc::clone(&st.driver),
         &st.model_cfg,
         &st.history_cfg,
         &st.mcp_cfg,
         Arc::clone(&st.threads),
-        session_hint,
-        turn_metadata,
+        original,
+        route,
+        Value::Object(metadata),
         st.sse_idle,
         body,
     )

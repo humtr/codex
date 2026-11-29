@@ -93,12 +93,22 @@ name = "chatgpt-provider"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "codex-daemon-client",
  "futures-util",
  "libc",
  "serde",
  "serde_json",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "codex-daemon-client"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

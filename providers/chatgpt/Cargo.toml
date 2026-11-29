@@ -13,6 +13,7 @@ name = "chatgpt-provider"
 path = "src/main.rs"
 
 [dependencies]
+codex-daemon-client = { path = "../../crates/codex-daemon-client" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 libc = "0.2"

@@ -66,6 +66,10 @@ pub fn control_router(state: ControlState) -> Router {
         .route("/control/send", post(send_message))
         .route("/control/observe", post(observe_chat))
         .route("/control/stop", post(stop_generation))
+        .route(
+            "/control/originals/{lane}",
+            get(read_consumer_receipt).post(ack_consumer),
+        )
         .route("/control/viewer", get(get_viewer))
         .route("/control/viewer/open", post(open_viewer))
         .route("/control/host/restart", post(restart_host))
@@ -112,14 +116,6 @@ struct ListProjectsQuery {
     cursor: Option<String>,
     expected_account_id: Option<String>,
     expected_user_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CreateProjectBody {
-    name: String,
-    instructions: Option<String>,
-    #[serde(default)]
-    memory_scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -375,17 +371,10 @@ async fn list_projects(
 ) -> Result<Json<Value>> {
     require_bearer(&headers, &st.token)?;
     let limit = q.limit.unwrap_or(20).clamp(1, 100);
-    if q.expected_account_id.is_some() || q.expected_user_id.is_some() {
-        return Err(ProviderError::bad_request(
-            "pinned_read_identity_invalid",
-            "use an exact project read for identity evidence",
-        ));
-    }
-    Ok(Json(
-        st.driver
-            .list_projects(json!({ "limit": limit, "cursor": q.cursor }))
-            .await?,
-    ))
+    let mut args = scoped_read_args(q.expected_account_id, q.expected_user_id)?;
+    args["limit"] = json!(limit);
+    args["cursor"] = json!(q.cursor);
+    Ok(Json(st.driver.list_projects(args).await?))
 }
 
 async fn read_project(
@@ -410,36 +399,79 @@ async fn read_project(
     Ok(Json(st.driver.read_project(args).await?))
 }
 
+const PROJECT_MEDIA_TYPE: &str = "application/vnd.codex.project-v1";
 async fn create_project(
     State(st): State<ControlState>,
     headers: HeaderMap,
-    Json(body): Json<CreateProjectBody>,
+    bytes: Bytes,
 ) -> Result<Json<Value>> {
     require_bearer(&headers, &st.token)?;
-    let name = body.name.trim();
-    if name.is_empty() || name.len() > 120 {
-        return Err(ProviderError::bad_request(
-            "invalid_project_name",
-            "project name must be 1..=120 bytes",
-        ));
+    if headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some(PROJECT_MEDIA_TYPE)
+    {
+        return Err(ProviderError {
+            code: "project_contract_required",
+            detail: "stable original project operation contract required".to_owned(),
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            retry_after: None,
+        });
     }
-    if let Some(ref scope) = body.memory_scope {
-        if !matches!(scope.as_str(), "unset" | "project_v2") {
-            return Err(ProviderError::bad_request(
-                "invalid_memory_scope",
-                "memory_scope must be \"unset\" or \"project_v2\"",
-            ));
-        }
-    }
-    let mut params = json!({ "name": name, "instructions": body.instructions });
-    if let Some(ref scope) = body.memory_scope {
-        params["memory_scope"] = json!(scope);
-    }
-    Ok(Json(st.driver.create_project(params).await?))
+    let value = crate::producer::strict_json(&bytes)?;
+    let request: crate::project::CreateRequest = serde_json::from_value(value).map_err(|_| {
+        ProviderError::bad_request(
+            "project_request_invalid",
+            "invalid project original operation",
+        )
+    })?;
+    Ok(Json(
+        crate::project::create_owned(&st.threads, &st.driver, &request).await?,
+    ))
 }
 
 const SELECTION_MEDIA_TYPE: &str = "application/vnd.codex.selection-v1";
 const PINNED_USER_SELECTION_MEDIA_TYPE: &str = "application/vnd.codex.selection-v2";
+const CONSUMER_SELECTION_MEDIA_TYPE: &str = "application/vnd.codex.selection-v3";
+const CONSUMER_ACK_MEDIA_TYPE: &str = "application/vnd.codex.consumer-ack-v1";
+
+async fn read_consumer_receipt(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(lane): Path<String>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    if !is_safe_control_id(&lane) {
+        return Err(ProviderError::bad_request(
+            "invalid_lane_id",
+            "exact original lane required",
+        ));
+    }
+    Ok(Json(st.threads.consumer_receipt(&lane)?))
+}
+async fn ack_consumer(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(lane): Path<String>,
+    bytes: Bytes,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some(CONSUMER_ACK_MEDIA_TYPE)
+        || !is_safe_control_id(&lane)
+    {
+        return Err(ProviderError::bad_request(
+            "native_consumer_ack_invalid",
+            "exact versioned consumer ACK required",
+        ));
+    }
+    let ack = serde_json::from_value(crate::producer::strict_json(&bytes)?).map_err(|_| {
+        ProviderError::bad_request("native_consumer_ack_invalid", "invalid exact consumer ACK")
+    })?;
+    Ok(Json(st.threads.acknowledge_consumer(&lane, &ack)?))
+}
 
 async fn send_message(
     State(st): State<ControlState>,
@@ -450,7 +482,8 @@ async fn send_message(
     let media = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok());
-    let pinned_user = media == Some(PINNED_USER_SELECTION_MEDIA_TYPE);
+    let consumer_version = media == Some(CONSUMER_SELECTION_MEDIA_TYPE);
+    let pinned_user = media == Some(PINNED_USER_SELECTION_MEDIA_TYPE) || consumer_version;
     if !pinned_user && media != Some(SELECTION_MEDIA_TYPE) {
         return Ok((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -460,8 +493,31 @@ async fn send_message(
         )
             .into_response());
     }
-    let body: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| ProviderError::bad_request("invalid_arguments", "invalid send JSON"))?;
+    let body = crate::producer::strict_json(&bytes)?;
+    let consumer = if consumer_version {
+        let c: crate::session::NativeConsumer = serde_json::from_value(body["consumer"].clone())
+            .map_err(|_| {
+                ProviderError::bad_request(
+                    "native_consumer_invalid",
+                    "exact consumer obligation required",
+                )
+            })?;
+        if !c.valid_admission() {
+            return Err(ProviderError::bad_request(
+                "native_consumer_invalid",
+                "invalid consumer obligation",
+            ));
+        }
+        Some(c)
+    } else {
+        if body.get("consumer").is_some() {
+            return Err(ProviderError::bad_request(
+                "native_consumer_invalid",
+                "consumer obligation requires selection-v3",
+            ));
+        }
+        None
+    };
     if !body.is_object() || !body["lane_id"].as_str().is_some_and(is_safe_control_id) {
         return Err(ProviderError::bad_request(
             "invalid_lane_id",
@@ -543,7 +599,8 @@ async fn send_message(
                 "wait_ms": wait_ms,
                 "orch_wake": body["orch_wake"] == true,
                 "strict_project": body["strict_project"] == true,
-                "preserve_selection": body["preserve_selection"] == true
+                "preserve_selection": body["preserve_selection"] == true,
+                "consumer":consumer
             }))
             .await?,
     )

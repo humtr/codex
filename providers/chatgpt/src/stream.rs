@@ -510,6 +510,86 @@ pub fn estimate_tokens(value: &Value) -> u64 {
     (value.to_string().len() as u64).div_ceil(4)
 }
 
+/// Re-encode the committed public response without any driver access.
+pub fn replay_public_response(response: &Value) -> Result<String> {
+    let output = response["output"].as_array().ok_or_else(|| {
+        ProviderError::unavailable(
+            "original_output_unavailable",
+            "original response output is unavailable",
+        )
+    })?;
+    let mut frames = Vec::new();
+    let mut initial = response.clone();
+    initial["status"] = json!("in_progress");
+    initial["output"] = json!([]);
+    initial["usage"] = Value::Null;
+    frames.push(json!({"type":"response.created","response":initial}));
+    frames.push(json!({"type":"response.in_progress","response":initial}));
+    for (index, item) in output.iter().enumerate() {
+        let (key, part_prefix, text_prefix, index_key) = match item["type"].as_str() {
+            Some("message") => ("content", "content_part", "output_text", "content_index"),
+            Some("reasoning") => (
+                "summary",
+                "reasoning_summary_part",
+                "reasoning_summary_text",
+                "summary_index",
+            ),
+            _ => {
+                return Err(ProviderError::unavailable(
+                    "original_output_unavailable",
+                    "unsupported historical output item",
+                ))
+            }
+        };
+        let parts = item[key].as_array().ok_or_else(|| {
+            ProviderError::unavailable(
+                "original_output_unavailable",
+                "historical response part unavailable",
+            )
+        })?;
+        let mut started = item.clone();
+        started["status"] = json!("in_progress");
+        started[key] = json!([]);
+        frames
+            .push(json!({"type":"response.output_item.added","output_index":index,"item":started}));
+        for (part_index, part) in parts.iter().enumerate() {
+            let text = part["text"].as_str().ok_or_else(|| {
+                ProviderError::unavailable(
+                    "original_output_unavailable",
+                    "historical response text unavailable",
+                )
+            })?;
+            let mut empty = part.clone();
+            empty["text"] = json!("");
+            for (kind, field, value) in [
+                (format!("response.{part_prefix}.added"), "part", empty),
+                (
+                    format!("response.{text_prefix}.delta"),
+                    "delta",
+                    json!(text),
+                ),
+                (format!("response.{text_prefix}.done"), "text", json!(text)),
+                (format!("response.{part_prefix}.done"), "part", part.clone()),
+            ] {
+                let mut frame = json!({"type":kind,"item_id":item["id"],"output_index":index});
+                frame[index_key] = json!(part_index);
+                frame[field] = value;
+                frames.push(frame);
+            }
+        }
+        frames.push(json!({"type":"response.output_item.done","output_index":index,"item":item}));
+    }
+    frames.push(json!({"type":"response.completed","response":response}));
+    Ok(frames
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut frame)| {
+            frame["sequence_number"] = json!(i);
+            format_sse_frame(&frame)
+        })
+        .collect())
+}
+
 pub struct ResponsesEncoder {
     id: String,
     model: String,

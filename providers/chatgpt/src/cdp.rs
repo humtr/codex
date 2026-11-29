@@ -388,6 +388,18 @@ impl NativeLaneFence {
                 temporary: arg["temporary"] == true,
                 prepared: None,
                 stop_confirmed: false,
+                consumer: if arg["consumer"].is_null() {
+                    None
+                } else {
+                    Some(
+                        serde_json::from_value(arg["consumer"].clone()).map_err(|_| {
+                            ProviderError::bad_request(
+                                "native_consumer_invalid",
+                                "invalid admitted consumer",
+                            )
+                        })?,
+                    )
+                },
             },
             wake: arg["orch_wake"] == true,
             finishing: false,

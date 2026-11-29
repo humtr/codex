@@ -419,6 +419,9 @@ impl CdpDriver {
         };
         let fence = if method == "sendMessage" {
             let fence = NativeLaneFence::new(&arg)?;
+            if let Some(obj) = arg.as_object_mut() {
+                obj.remove("consumer");
+            }
             arg["owner_receipt_nonce"] = json!(fence.nonce());
             client.register_native_lane(&sid, fence.clone())?;
             let store = Arc::clone(&self.threads);
@@ -677,12 +680,14 @@ impl CdpDriver {
                     {
                         let store = Arc::clone(&self.threads);
                         let admission = fence.admission().clone();
-                        if !matches!(
+                        if matches!(
                             tokio::task::spawn_blocking(move || store
                                 .release_temporary(&admission.lane_id, &admission.nonce))
                             .await,
                             Ok(Ok(()))
                         ) {
+                            val["temporary_completion_durable"] = json!(true);
+                        } else {
                             val["admission_persistence_error"] =
                                 json!("native_reconciliation_required");
                         }

@@ -239,8 +239,8 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
   const projs = await driver.listProjects({});
   assert.equal(projs.projects[0].id, "g-p-1");
 
-  const createdProj = await driver.createProject({ name: "New Proj", instructions: "Goal" });
-  assert.equal(createdProj.state, "ok");
+  const createdProj = await driver.createProject({ name: "New Proj", instructions: "Goal", expected_account_id:"acc-1", expected_user_id:"u1" });
+  assert.equal(createdProj.state, "assigned");
   assert.equal(createdProj.project_id, "g-p-created");
   assert.equal(createdProj.name, "New Proj");
 
@@ -1926,7 +1926,7 @@ test("temporary chats and project-only memory_scope work on createProject", asyn
   let createdBody = null;
   const env = createMockEnv({
     apiMap: {
-      "GET /backend-api/me": { status: 200, body: { account_id: "acc-temp" } },
+      "GET /backend-api/me": { status: 200, body: { account_id: "acc-temp", id: "u-temp-owner" } },
       "POST /backend-api/projects": {
         status: 200,
         body: (opts) => {
@@ -1974,8 +1974,8 @@ test("temporary chats and project-only memory_scope work on createProject", asyn
   assert.equal(req.is_do_not_remember, true);
   assert.equal(req.gizmo_id, undefined);
 
-  const proj = await env.driver.createProject({ name: "Codex Utility", memory_scope: "project_v2" });
-  assert.equal(proj.state, "ok");
+  const proj = await env.driver.createProject({ name: "Codex Utility", memory_scope: "project_v2",expected_account_id:"acc-temp",expected_user_id:"u-temp-owner" });
+  assert.equal(proj.state, "assigned");
   assert.equal(proj.project_id, "g-p-util");
   assert.equal(proj.memory_scope, "project_v2");
   assert.equal(createdBody.memory_scope, "project_v2");

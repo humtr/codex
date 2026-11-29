@@ -11,7 +11,9 @@ pub use crate::session::ResponseThreadMap;
 use crate::cdp::lane_channel;
 use crate::config::{random_hex, HistoryConfig, McpConfig, ModelConfig};
 use crate::driver::DriverBackend;
-use crate::error::Result;
+use crate::error::{ProviderError, Result};
+use crate::producer::{OriginalRequest, ProducerEvidence, ProjectScope, Purpose};
+use crate::project::{self, OwnerIdentity};
 use crate::session::{wire_uuid, ThreadLease};
 #[cfg(test)]
 use crate::stream::SSE_IDLE;
@@ -20,8 +22,8 @@ use crate::stream::{
     ResponsesEncoder, TurnAssembly, RESPONSES_WAIT_MS, SSE_KEEPALIVE_INTERVAL, SSE_LIMIT,
 };
 use crate::turn::{
-    build_utility_wire_messages, derive_auto_project_name, extract_workspace_cwd,
-    is_background_utility_request, is_compaction_request, TurnPlan, TurnStrategy,
+    build_utility_wire_messages, derive_auto_project_name, is_background_utility_request,
+    is_compaction_request, TurnPlan,
 };
 use axum::{
     http::{header, StatusCode},
@@ -83,6 +85,81 @@ pub async fn handle_responses(
     .await
 }
 
+/// HTTP producer entry point. Historical resolution precedes all current
+/// conversation, project, account and selection observations.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_original_responses(
+    driver: Arc<dyn DriverBackend>,
+    model_cfg: &ModelConfig,
+    history_cfg: &HistoryConfig,
+    mcp_cfg: &McpConfig,
+    threads: Arc<ResponseThreadMap>,
+    original: OriginalRequest,
+    route: crate::config::ProducerRouteConfig,
+    metadata: Value,
+    sse_idle: Duration,
+    body: Value,
+) -> Result<Response> {
+    if let Some(result) = threads.original_result(&original)? {
+        if body.get("stream").and_then(Value::as_bool).unwrap_or(true) {
+            return Ok((
+                [
+                    (header::CONTENT_TYPE, "text/event-stream"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                crate::stream::replay_public_response(&result)?,
+            )
+                .into_response());
+        }
+        return Ok(Json(result).into_response());
+    }
+    if original.purpose == Purpose::Compaction && route.persistent.is_none() {
+        return Err(ProviderError::unavailable(
+            "producer_compaction_unavailable",
+            "exact compaction settlement/adoption not yet qualified",
+        ));
+    }
+    if matches!(original.purpose, Purpose::Guardian | Purpose::Review)
+        || metadata.get("parent_thread_id").is_some()
+    {
+        return Err(ProviderError::unavailable(
+            "producer_child_context_unavailable",
+            "exact child and parent continuity is unavailable",
+        ));
+    }
+    let evidence = match (&route.persistent, original.purpose) {
+        (Some(persistent), Purpose::Ordinary | Purpose::Compaction) => {
+            Some(persistent.evidence(&metadata, &body).await?)
+        }
+        _ => None,
+    };
+    if evidence.is_none() && !route.clean_wire_only && !original.purpose.utility() {
+        return Err(ProviderError::unavailable(
+            "producer_context_unavailable",
+            "explicit wire-only authorization or persistent producer evidence is required",
+        ));
+    }
+    let clean = route.admit_new_sessions
+        && (route.clean_wire_only
+            || evidence.as_ref().is_some_and(|e| e.first_turn)
+            || original.purpose.utility());
+    let session_hint = Some(original.thread_key.clone());
+    handle_responses_inner(
+        driver,
+        model_cfg,
+        history_cfg,
+        mcp_cfg,
+        threads,
+        session_hint,
+        Some(metadata),
+        Some((original, clean, route, evidence)),
+        sse_idle,
+        body,
+    )
+    .await
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_responses_with_metadata(
     driver: Arc<dyn DriverBackend>,
@@ -92,6 +169,151 @@ pub async fn handle_responses_with_metadata(
     threads: Arc<ResponseThreadMap>,
     session_hint: Option<String>,
     turn_metadata: Option<Value>,
+    sse_idle: Duration,
+    body: Value,
+) -> Result<Response> {
+    handle_responses_inner(
+        driver,
+        _model_cfg,
+        history_cfg,
+        mcp_cfg,
+        threads,
+        session_hint,
+        turn_metadata,
+        None,
+        sse_idle,
+        body,
+    )
+    .await
+}
+
+fn configured_project(
+    route: &crate::config::ProducerRouteConfig,
+    history: &HistoryConfig,
+    cwd: Option<&str>,
+    utility: bool,
+) -> Result<ProjectScope> {
+    if utility {
+        if let Some(id) = &history.utility_project_id {
+            return Ok(ProjectScope::Existing {
+                project_id: id.clone(),
+            });
+        }
+        if let Some(name) = &history.utility_project_name {
+            return Ok(ProjectScope::AuthorizedCreate { name: name.clone() });
+        }
+        return Ok(ProjectScope::Unscoped);
+    }
+    if let Some(scope) = &route.project_scope {
+        return Ok(scope.clone());
+    }
+    if let Some(id) = &history.project_id {
+        return Ok(ProjectScope::Existing {
+            project_id: id.clone(),
+        });
+    }
+    if let Some(name) = &history.project_name {
+        return Ok(ProjectScope::AuthorizedCreate { name: name.clone() });
+    }
+    if history.auto_project {
+        let cwd = cwd.ok_or_else(|| {
+            ProviderError::unavailable(
+                "automatic_project_scope_unavailable",
+                "verified workspace or explicit project scope required",
+            )
+        })?;
+        return Ok(ProjectScope::AuthorizedCreate {
+            name: derive_auto_project_name(Some(cwd)),
+        });
+    }
+    Ok(ProjectScope::Unscoped)
+}
+async fn resolve_project(
+    store: &ResponseThreadMap,
+    driver: &Arc<dyn DriverBackend>,
+    owner: &OwnerIdentity,
+    request: &OriginalRequest,
+    scope: ProjectScope,
+    utility: bool,
+) -> Result<Option<String>> {
+    match scope {
+        ProjectScope::Unscoped => Ok(None),
+        ProjectScope::Existing { project_id } => {
+            let read = project::read_existing(driver, owner, &project_id).await?;
+            if utility && read["memory_scope"] != "project_v2" {
+                return Err(ProviderError::unavailable(
+                    "utility_project_privacy_unavailable",
+                    "project-only memory scope is not verified",
+                ));
+            }
+            Ok(Some(project_id))
+        }
+        ProjectScope::AuthorizedCreate { name } => {
+            // The scope lock prevents adopting a same-name object while a
+            // concurrent create is between POST and its assigned-ID commit.
+            {
+                let _lock = store.project_scope_lock(owner, &name).await?;
+                store.ensure_project_name_resolved(owner, &name)?;
+                if let Some(id) = project::lookup_name(driver, owner, &name).await? {
+                    let read = project::read_existing(driver, owner, &id).await?;
+                    if utility && read["memory_scope"] != "project_v2" {
+                        return Err(ProviderError::unavailable(
+                            "utility_project_privacy_unavailable",
+                            "project-only memory scope is not verified",
+                        ));
+                    }
+                    return Ok(Some(id));
+                }
+            }
+            let created = project::create_owned(
+                store,
+                driver,
+                &project::CreateRequest {
+                    operation_id: project::automatic_operation_id(&request.key),
+                    name,
+                    instructions: None,
+                    memory_scope: utility.then(|| "project_v2".to_owned()),
+                    expected_account_id: Some(owner.account_id.clone()),
+                    expected_user_id: Some(owner.user_id.clone()),
+                },
+            )
+            .await?;
+            if created["state"] != "ok" || created["project_receipt_durable"] != true {
+                return Err(ProviderError::unavailable(
+                    "project_create_reconciliation_required",
+                    "original project creation not settled",
+                ));
+            }
+            Ok(Some(
+                created["project_id"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        ProviderError::unavailable(
+                            "project_create_reconciliation_required",
+                            "assigned project identity unavailable",
+                        )
+                    })?
+                    .to_owned(),
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_responses_inner(
+    driver: Arc<dyn DriverBackend>,
+    _model_cfg: &ModelConfig,
+    history_cfg: &HistoryConfig,
+    mcp_cfg: &McpConfig,
+    threads: Arc<ResponseThreadMap>,
+    session_hint: Option<String>,
+    turn_metadata: Option<Value>,
+    original: Option<(
+        OriginalRequest,
+        bool,
+        crate::config::ProducerRouteConfig,
+        Option<ProducerEvidence>,
+    )>,
     sse_idle: Duration,
     body: Value,
 ) -> Result<Response> {
@@ -116,10 +338,13 @@ pub async fn handle_responses_with_metadata(
     }
     let model = requested_model.and_then(Value::as_str);
     let effort = requested_effort.and_then(Value::as_str);
-    let utility = is_background_utility_request(turn_metadata.as_ref(), &body);
+    let utility = original
+        .as_ref()
+        .map(|(r, _, _, _)| r.purpose.utility())
+        .unwrap_or_else(|| is_background_utility_request(turn_metadata.as_ref(), &body));
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(true);
     let resp_id = format!("resp_{}", random_hex(8)?);
-    let lane_id = resp_id.clone();
+    let lane_id = format!("lane_{}", random_hex(16)?);
 
     // Local compaction consumes its assistant summary as future context;
     // structured output is parsed by the caller, not displayed as Markdown.
@@ -137,33 +362,36 @@ pub async fn handle_responses_with_metadata(
 
     if utility {
         let util_messages = build_utility_wire_messages(&body)?;
-        let (util_project_id, temporary) = if let Some(pid) = history_cfg
-            .utility_project_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            (Some(pid.to_owned()), false)
-        } else if let Some(pname) = history_cfg
-            .utility_project_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let resolved = threads
-                .resolve_project_by_name(&driver, pname, Some("project_v2"))
-                .await;
-            let is_temp = resolved.is_none();
-            (resolved, is_temp)
-        } else {
-            (None, true)
-        };
         let parent = wire_uuid()?;
+        let mut owner = None;
+        let util_project_id = if let Some((request, clean, route, evidence)) = &original {
+            let identity = OwnerIdentity::current(&driver).await?;
+            let scope = configured_project(route, history_cfg, None, true)?;
+            threads.reserve_original(
+                request,
+                &resp_id,
+                &lane_id,
+                *clean,
+                evidence.as_ref().map(|e| (e, 0)),
+                &identity,
+            )?;
+            let project =
+                resolve_project(&threads, &driver, &identity, request, scope, true).await?;
+            threads.bind_original_project(request, project.clone())?;
+            owner = Some(identity);
+            project
+        } else {
+            history_cfg.utility_project_id.clone()
+        };
+        let temporary = util_project_id.is_none();
         let send_payload = json!({
             "lane_id": lane_id,
             "chat_id": null,
             "project_id": util_project_id,
             "temporary": temporary,
+            "expected_account_id":owner.as_ref().map(|o|&o.account_id),
+            "expected_user_id":owner.as_ref().map(|o|&o.user_id),
+            "strict_project":owner.is_some(),
             "prompt": "",
             "model": model,
             "reasoning_effort": effort,
@@ -182,6 +410,7 @@ pub async fn handle_responses_with_metadata(
             None,
             send_payload,
             lane_id,
+            original.map(|(request, _, _, _)| request),
             assembly,
             encoder,
             stream,
@@ -199,6 +428,9 @@ pub async fn handle_responses_with_metadata(
         })
         .filter(|key| key.len() <= 512)
         .map(|key| format!("session:{key}"));
+    if let Some((request, _, _, _)) = &original {
+        session_key = Some(request.thread_key.clone());
+    }
     if session_key.is_none() {
         if let Some(prev_id) = body.get("previous_response_id").and_then(Value::as_str) {
             session_key = threads
@@ -211,77 +443,126 @@ pub async fn handle_responses_with_metadata(
         .map(|key| threads.lease(key))
         .transpose()?;
 
-    let mut prior = session_key.as_deref().and_then(|key| threads.get(key));
+    let prior = session_key.as_deref().and_then(|key| threads.get(key));
     let expected_account = prior.as_ref().and_then(|e| e.account_id.clone());
-    let selection_source_chat = prior.as_ref().map(|e| e.chat_id.clone());
     let selection_continuation = prior.is_some();
-    // Compaction may need a new native chat, not a new session selection or
-    // project. Preserve the previous owner's destination and pair.
+    // The current continuation retains the actual previous owner and project.
     let bound_project = prior.as_ref().map(|e| e.project_id.clone());
-    let cwd = extract_workspace_cwd(&body, turn_metadata.as_ref());
+    let evidence = original.as_ref().and_then(|(_, _, _, e)| e.as_ref());
+    let cwd = evidence.map(|e| e.cwd.as_str());
     let active_connectors = if mcp_cfg.bridge_guidance && mcp_cfg.preferred_connectors.is_empty() {
         threads.active_mcp_connectors(&driver).await
     } else {
         Vec::new()
     };
 
-    let plan = TurnPlan::prepare(
-        &body,
-        prior.as_ref(),
-        &resp_id,
-        TurnStrategy::McpSingleTurn,
-        cwd.as_deref(),
-        &active_connectors,
-        mcp_cfg,
-    )?;
-    if plan.fresh_handoff {
-        prior = None;
-    }
-
-    let effective_project_id = if let Some(project) = bound_project {
-        project
-    } else if let Some(explicit) = turn_metadata
-        .as_ref()
-        .and_then(|m| m.get("project_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            history_cfg
-                .project_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-    {
-        Some(explicit.to_owned())
-    } else if let Some(pname) = history_cfg
-        .project_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        threads.resolve_project_by_name(&driver, pname, None).await
-    } else if history_cfg.auto_project {
-        let auto_name = derive_auto_project_name(cwd.as_deref());
-        threads
-            .resolve_project_by_name(&driver, &auto_name, None)
-            .await
-    } else {
-        None
+    let adoption_prefix = match &original {
+        Some((request, _, _, _)) => threads.compaction_adoption_prefix(request, evidence)?,
+        None => None,
     };
-
+    let plan = if original
+        .as_ref()
+        .is_some_and(|(r, _, _, _)| r.purpose == Purpose::Compaction)
+    {
+        TurnPlan::prepare_compaction(&body, prior.as_ref(), &resp_id, adoption_prefix)?
+    } else if original.is_some() {
+        TurnPlan::prepare_bound(
+            &body,
+            prior.as_ref(),
+            &resp_id,
+            evidence,
+            cwd,
+            &active_connectors,
+            mcp_cfg,
+            adoption_prefix,
+        )?
+    } else {
+        TurnPlan::prepare(
+            &body,
+            prior.as_ref(),
+            &resp_id,
+            evidence,
+            cwd,
+            &active_connectors,
+            mcp_cfg,
+        )?
+    };
+    let mut owner = None;
+    let effective_project_id = if let Some((request, clean, route, evidence)) = &original {
+        // Request metadata cannot pick a new scope; explicit null is
+        // checked against the admitted unscoped destination, not absence.
+        let identity = OwnerIdentity::current(&driver).await?;
+        let scope = if let Some(bound) = bound_project.clone() {
+            if threads.original_binding_owner(prior.as_ref().expect("bound"))? != identity {
+                return Err(ProviderError::unavailable(
+                    "project_owner_mismatch",
+                    "current native owner differs from original binding",
+                ));
+            }
+            match &route.project_scope {
+                Some(ProjectScope::Unscoped) if bound.is_some() => {
+                    return Err(ProviderError::unavailable(
+                        "project_scope_transition_required",
+                        "bound project cannot be silently changed",
+                    ))
+                }
+                Some(ProjectScope::Existing { project_id })
+                    if bound.as_deref() != Some(project_id) =>
+                {
+                    return Err(ProviderError::unavailable(
+                        "project_scope_transition_required",
+                        "bound project cannot be silently changed",
+                    ))
+                }
+                _ => {}
+            }
+            match bound {
+                Some(project_id) => ProjectScope::Existing { project_id },
+                None => ProjectScope::Unscoped,
+            }
+        } else {
+            configured_project(route, history_cfg, cwd, false)?
+        };
+        if let Some(value) = turn_metadata.as_ref().and_then(|m| m.get("project_id")) {
+            let matches = match &scope {
+                ProjectScope::Unscoped => value.is_null(),
+                ProjectScope::Existing { project_id } => value.as_str() == Some(project_id),
+                _ => false,
+            };
+            if !matches {
+                return Err(ProviderError::bad_request(
+                    "project_scope_conflict",
+                    "wire project intent differs from authorized scope",
+                ));
+            }
+        }
+        threads.reserve_original(
+            request,
+            &resp_id,
+            &lane_id,
+            *clean,
+            evidence.as_ref().map(|e| (e, plan.tail_start)),
+            &identity,
+        )?;
+        let project = resolve_project(&threads, &driver, &identity, request, scope, false).await?;
+        threads.bind_original_project(request, project.clone())?;
+        owner = Some(identity);
+        project
+    } else {
+        bound_project.unwrap_or_else(|| history_cfg.project_id.clone())
+    };
     let send_payload = json!({
         "lane_id": lane_id,
         "chat_id": prior.as_ref().map(|entry| &entry.chat_id),
-        "expected_account_id": expected_account,
+        "expected_account_id": owner.as_ref().map(|o|o.account_id.clone()).or(expected_account),
+        "expected_user_id":owner.as_ref().map(|o|&o.user_id),
+        "strict_project":owner.is_some(),
         "project_id": effective_project_id,
         "prompt": "",
         "model": model,
         "reasoning_effort": effort,
         "is_continuation": prior.is_some(),
         "selection_continuation": selection_continuation,
-        "selection_source_chat": if plan.fresh_handoff {selection_source_chat} else {None},
         "response_key":session_key.clone().unwrap_or_else(||format!("response:{resp_id}")),
         "response_input":{"len":plan.input_len,"digest":plan.input_digest},
         "native_candidate": {
@@ -300,6 +581,7 @@ pub async fn handle_responses_with_metadata(
         effective_project_id,
         send_payload,
         lane_id,
+        original.map(|(request, _, _, _)| request),
         assembly,
         encoder,
         stream,
@@ -318,30 +600,55 @@ async fn dispatch_responses_turn(
     effective_project_id: Option<String>,
     send_payload: Value,
     lane_id: String,
+    original: Option<OriginalRequest>,
     mut assembly: TurnAssembly,
     mut encoder: ResponsesEncoder,
     stream: bool,
     sse_idle: Duration,
 ) -> Result<Response> {
     let activation = threads.activation_permit()?;
+    let temporary = send_payload["temporary"] == true;
+    let require_durable = original.is_some();
+    let native_durable = move |settled: &Value| {
+        !require_durable
+            || if temporary {
+                settled["temporary_completion_durable"] == true
+            } else {
+                settled["selection_durable"] == true
+            }
+    };
     if !stream {
         let _activation = activation;
         let _lease = lease;
-        let mut cancel_guard = CancelTurnGuard::new(Arc::clone(&driver), lane_id);
+        let mut cancel_guard = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
         let driver_res = driver.send_message(send_payload).await?;
         assembly.reconcile_settled(&driver_res)?;
         cancel_guard.disarm();
-        let finished = encoder.finish(&mut assembly, &driver_res);
+        let finished = if native_durable(&driver_res) {
+            encoder.finish(&mut assembly, &driver_res)
+        } else {
+            Err(ProviderError::unavailable(
+                "native_selection_settlement_unconfirmed",
+                "original native terminal disposition is not durable",
+            ))
+        };
         if let Some(plan) = &plan {
             plan.commit(
                 &threads,
                 session_key.as_deref(),
+                &lane_id,
                 &driver_res,
                 finished
                     .as_ref()
                     .ok()
                     .map(|(_, response)| &response["output"]),
                 effective_project_id,
+            )?;
+        }
+        if let Some(request) = original.as_ref().filter(|_| native_durable(&driver_res)) {
+            threads.settle_original(
+                request,
+                finished.as_ref().ok().map(|(_, response)| response),
             )?;
         }
         let (_, final_resp) = finished?;
@@ -355,7 +662,7 @@ async fn dispatch_responses_turn(
     tokio::spawn(async move {
         let _activation = activation;
         let _lease = lease;
-        let mut cancel = CancelTurnGuard::new(Arc::clone(&driver), lane_id);
+        let mut cancel = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
         let (event_tx, mut event_rx) = lane_channel();
         let mut turn = driver.stream_message(send_payload, event_tx);
         let mut keepalive = tokio::time::interval_at(
@@ -431,20 +738,34 @@ async fn dispatch_responses_turn(
                     return Err(err);
                 }
             }
-            let finished = match projection_error {
-                Some(err) => Err(err),
-                None => encoder.finish(&mut assembly, &settled),
+            let finished = if native_durable(&settled) {
+                match projection_error {
+                    Some(err) => Err(err),
+                    None => encoder.finish(&mut assembly, &settled),
+                }
+            } else {
+                Err(ProviderError::unavailable(
+                    "native_selection_settlement_unconfirmed",
+                    "original native terminal disposition is not durable",
+                ))
             };
             if let Some(plan) = &plan {
                 plan.commit(
                     &threads,
                     session_key.as_deref(),
+                    &lane_id,
                     &settled,
                     finished
                         .as_ref()
                         .ok()
                         .map(|(_, response)| &response["output"]),
                     effective_project_id,
+                )?;
+            }
+            if let Some(request) = original.as_ref().filter(|_| native_durable(&settled)) {
+                threads.settle_original(
+                    request,
+                    finished.as_ref().ok().map(|(_, response)| response),
                 )?;
             }
             finished.map(|(frames, _)| frames)
@@ -475,7 +796,7 @@ mod tests {
     use crate::catalog::CatalogModel;
     use crate::cdp::{StreamEvent, StreamItemKind};
     use crate::stream::ContentState;
-    use crate::turn::{format_mcp_bridge_directive, TurnPlan, TurnStrategy};
+    use crate::turn::{format_mcp_bridge_directive, TurnPlan};
 
     #[test]
     fn model_catalog_sets_1m_context_and_800k_auto_compact() {
@@ -550,7 +871,7 @@ mod tests {
             "instructions": "Generate a concise, single-line task title.",
             "input": [{"role": "user", "content": "fix bug"}]
         });
-        assert!(is_background_utility_request(None, &title));
+        assert!(!is_background_utility_request(None, &title));
         assert!(is_background_utility_request(
             Some(&json!({"request_kind":"turn", "thread_source":"thread_title"})),
             &json!({"input":"Structured title fixture"})
@@ -568,7 +889,7 @@ mod tests {
                 {"role": "user", "content": "Generate a concise, single-line task title of at most 36 characters."}
             ]
         });
-        assert!(is_background_utility_request(
+        assert!(!is_background_utility_request(
             Some(&json!({"request_kind": "turn"})),
             &title_with_tools
         ));
@@ -585,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn turn_plan_injects_mcp_bridge_and_hides_codex_preambles() {
+    fn turn_plan_injects_mcp_bridge_without_guessing_literal_preambles() {
         let body = json!({
             "instructions": "You are Codex.",
             "input": [
@@ -593,27 +914,27 @@ mod tests {
                 {"role": "user", "content": "Run git status"}
             ]
         });
-        let cwd = extract_workspace_cwd(&body, None);
-        assert_eq!(cwd.as_deref(), Some("/home/u/prj/codex"));
+        let cwd: Option<String> = None;
+        assert_eq!(cwd.as_deref(), None);
         let active = vec!["TermuxShell".to_owned(), "TermuxChatGPT".to_owned()];
         let plan = TurnPlan::prepare(
             &body,
             None,
             "resp_1",
-            TurnStrategy::McpSingleTurn,
+            None,
             cwd.as_deref(),
             &active,
             &McpConfig::default(),
         )
         .unwrap();
         assert_eq!(plan.messages.len(), 3);
-        assert_eq!(plan.messages[0]["hidden"], true);
+        assert_ne!(plan.messages[0]["hidden"], true);
         assert!(plan.messages[1].get("hidden").is_none());
         let dev = plan.messages[2]["parts"][0].as_str().unwrap();
         assert!(dev.contains("You are Codex."));
         assert!(dev.contains("[Termux MCP Single-Turn Execution Mode]"));
         assert!(dev.contains("TermuxShell, TermuxChatGPT"));
-        assert!(dev.contains("/home/u/prj/codex"));
+        assert!(!dev.contains("/home/u/prj/codex"));
         assert_eq!(plan.messages[2]["one_turn"], true);
     }
 
@@ -624,7 +945,7 @@ mod tests {
             &img,
             None,
             "resp_img",
-            TurnStrategy::McpSingleTurn,
+            None,
             None,
             &[],
             &McpConfig::default(),
@@ -639,7 +960,7 @@ mod tests {
             &tool_out,
             None,
             "resp_tool",
-            TurnStrategy::McpSingleTurn,
+            None,
             None,
             &[],
             &McpConfig::default(),

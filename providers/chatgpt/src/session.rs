@@ -1,5 +1,5 @@
 //! Lightweight persistent Responses session store (`response_threads.json`),
-//! per-session single-flight leasing, project name cache, and active MCP
+//! per-session single-flight leasing, original project operations, and active MCP
 //! connector cache.
 
 use crate::config::random_hex;
@@ -18,12 +18,19 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub const MAX_RESPONSE_THREADS: usize = 256;
-pub const THREAD_SCHEMA_VERSION: u32 = 4;
+pub const THREAD_SCHEMA_VERSION: u32 = 5;
+const MAX_ORIGINAL_OPERATIONS: usize = 4096;
+const MAX_CURRENT_BINDINGS: usize = 4096;
+const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ORIGINAL_OUTPUT: usize = 32 * 1024;
+const MAX_FULL_ORIGINAL_OUTPUTS: usize = 128;
 const CONNECTOR_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadBinding {
     pub response_id: String,
+    #[serde(default)]
+    pub lane_id: Option<String>,
     #[serde(default)]
     pub remote_head: Option<String>,
     #[serde(default)]
@@ -32,6 +39,12 @@ pub struct ThreadBinding {
     pub request_input_sha256: [u8; 32],
     #[serde(default)]
     pub output_unavailable: bool,
+}
+
+impl ThreadBinding {
+    pub fn original_lane(&self) -> &str {
+        self.lane_id.as_deref().unwrap_or(&self.response_id)
+    }
 }
 
 // One typed native wire pair shared by preparation and settlement.
@@ -104,6 +117,93 @@ impl NativeWireSelection {
     }
 }
 
+/// An explicit local control consumer obligation, frozen on the admitted
+/// original. The shared control bearer alone is not an ACK grant. The
+/// consumer retains a private random key; only its digest reaches this owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeConsumer {
+    pub consumer_id: String,
+    pub ack_key_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_id: Option<String>,
+}
+fn hex_digest(bytes: &[u8]) -> String {
+    sha256_bytes(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+impl NativeConsumer {
+    pub fn valid(&self) -> bool {
+        crate::producer::token(&self.consumer_id)
+            && self.ack_key_sha256.len() == 64
+            && self
+                .ack_key_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && self.commit_id.as_deref().is_none_or(crate::producer::token)
+    }
+    pub fn valid_admission(&self) -> bool {
+        self.valid() && self.commit_id.is_none()
+    }
+    fn receipt_digest(&self, original: &Value) -> String {
+        hex_digest(
+            &serde_json::to_vec(&json!({"version":1,"original":original,
+            "consumer_id":self.consumer_id,"ack_key_sha256":self.ack_key_sha256}))
+            .expect("typed consumer receipt"),
+        )
+    }
+    fn evidence(&self, original: &Value) -> Value {
+        json!({"consumer_id":self.consumer_id,"receipt_digest":self.receipt_digest(original),
+            "acknowledged":self.commit_id.is_some(),"commit_id":self.commit_id})
+    }
+    fn acknowledge(&mut self, original: &Value, ack: &NativeAck) -> Result<bool> {
+        if self.consumer_id != ack.consumer_id
+            || self.receipt_digest(original) != ack.receipt_digest
+            || !crate::config::constant_time_eq(
+                self.ack_key_sha256.as_bytes(),
+                hex_digest(ack.ack_key.as_bytes()).as_bytes(),
+            )
+        {
+            return Err(ProviderError::unauthorized(
+                "native_consumer_ack_mismatch",
+                "exact original consumer grant and receipt digest required",
+            ));
+        }
+        match &self.commit_id {
+            Some(id) if id == &ack.commit_id => Ok(false),
+            Some(_) => Err(ProviderError::bad_request(
+                "native_consumer_ack_conflict",
+                "original consumer commit identity changed",
+            )),
+            None => {
+                self.commit_id = Some(ack.commit_id.clone());
+                Ok(true)
+            }
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeAck {
+    pub consumer_id: String,
+    pub receipt_digest: String,
+    pub ack_key: String,
+    pub commit_id: String,
+}
+impl NativeAck {
+    pub fn valid(&self) -> bool {
+        crate::producer::token(&self.consumer_id)
+            && crate::producer::token(&self.commit_id)
+            && self.receipt_digest.len() == 64
+            && self.receipt_digest.bytes().all(|b| b.is_ascii_hexdigit())
+            && self.ack_key.len() >= 32
+            && self.ack_key.len() <= 256
+            && !self.ack_key.chars().any(char::is_control)
+    }
+}
+
 // Canonical conversation-scoped wire evidence, independent of Codex's
 // input-prefix mapping. A receipt is not an observation of the picker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +218,8 @@ pub struct NativeTurnReceipt {
     pub selection: NativeWireSelection,
     #[serde(default)]
     pub conflicted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumer: Option<NativeConsumer>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +259,7 @@ impl NativeTurnReceipt {
             message_id: nullable_native_token(receipt.get("message_id"))?,
             selection: NativeWireSelection::from_value(&receipt["selection"])?,
             conflicted: false,
+            consumer: None,
         })
     }
     pub fn value(&self) -> Value {
@@ -178,6 +281,13 @@ impl NativeTurnReceipt {
         }
         value
     }
+    fn same_effect(&self, other: &Self) -> bool {
+        self.value() == other.value()
+    }
+    fn valid_stored(&self) -> bool {
+        self.consumer.as_ref().is_none_or(NativeConsumer::valid)
+            && NativeTurnReceipt::from_value(&self.value()).is_some_and(|r| r.same_effect(self))
+    }
     /// Historical execution evidence, not current chat readiness. Public
     /// output is retrieved separately; do not store another transcript.
     pub fn observation(&self) -> Value {
@@ -189,6 +299,9 @@ impl NativeTurnReceipt {
         value["native_disposition_durable"] = json!(true);
         value["selection_durable"] = json!(self.outcome == NativeOutcome::Settled);
         value["historical_disposition"] = json!(true);
+        if let Some(consumer) = &self.consumer {
+            value["consumer_receipt"] = consumer.evidence(&self.value());
+        }
         if self.outcome == NativeOutcome::Settled {
             value["output_unavailable"] = json!(true);
         }
@@ -297,6 +410,8 @@ pub struct NativeAdmission {
     pub prepared: Option<NativePrepared>,
     #[serde(default)]
     pub stop_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumer: Option<NativeConsumer>,
 }
 impl NativeAdmission {
     fn valid(&self) -> bool {
@@ -320,6 +435,14 @@ impl NativeAdmission {
             })
             && self.response_key.is_some() == self.response_input.is_some()
             && !(self.temporary && self.response_key.is_some())
+            && self.consumer.as_ref().is_none_or(|c| {
+                c.valid_admission()
+                    && !self.temporary
+                    && self.response_key.is_none()
+                    && self.strict_project
+                    && self.expected_account_id.is_some()
+                    && self.expected_user_id.is_some()
+            })
             && self.prepared.as_ref().is_none_or(|p| {
                 NativePrepared::from_value(&p.value()).as_ref() == Some(p)
                     && self.accepts_selection(&p.selection)
@@ -366,6 +489,8 @@ pub struct NativeRejection {
     stopped: bool,
     error: String,
     retry_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    consumer: Option<NativeConsumer>,
 }
 
 impl NativeRejection {
@@ -406,6 +531,7 @@ impl NativeRejection {
             stopped,
             error,
             retry_after,
+            consumer: admission.consumer.clone(),
         };
         rejection.valid().then_some(rejection)
     }
@@ -421,6 +547,7 @@ impl NativeRejection {
             && (self.expected_user_id.is_none()
                 || (self.strict_project && self.expected_account_id.is_some()))
             && self.project_id.as_deref().is_none_or(token)
+            && self.consumer.as_ref().is_none_or(NativeConsumer::valid)
             && token(&self.error)
             && (!self.stopped || self.error == "native_stopped_before_dispatch")
             && self
@@ -437,9 +564,10 @@ impl NativeRejection {
             && self.expected_user_id == a.expected_user_id
             && self.project_id == a.expected_project_id
             && self.strict_project == a.strict_project
+            && self.consumer == a.consumer
     }
 
-    pub fn value(&self) -> Value {
+    fn original_value(&self) -> Value {
         let mut result = json!({"state":if self.stopped{"stopped"}else{"error"},"error":self.error,
             "lane_id":self.lane_id,"chat_id":self.chat_id,"expected_account_id":self.expected_account_id,
             "project_id":self.project_id,"strict_project":self.strict_project,
@@ -453,6 +581,13 @@ impl NativeRejection {
         result
     }
 
+    pub fn value(&self) -> Value {
+        let mut result = self.original_value();
+        if let Some(c) = &self.consumer {
+            result["consumer_receipt"] = c.evidence(&self.original_value());
+        }
+        result
+    }
     pub fn matches_destination(&self, chat: Option<&str>) -> bool {
         chat.is_none_or(|id| self.chat_id.as_deref() == Some(id))
     }
@@ -579,12 +714,58 @@ pub enum TitleAdmission {
     Refused(Value),
 }
 
+/// The Responses original-operation identity belongs to this same private
+/// state owner. Output retention is independent of identity retention.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OriginalOperation {
+    request: crate::producer::OriginalRequest,
+    response_id: String,
+    lane_id: String,
+    #[serde(default)]
+    covered: Vec<crate::producer::CoveredItem>,
+    base: Option<[u8; 32]>,
+    adopted_from: Option<String>,
+    owner: crate::project::OwnerIdentity,
+    /// None until the exact destination is resolved; Some(None) is an
+    /// explicitly admitted unscoped/temporary destination.
+    project: Option<OriginalProject>,
+    result: Option<OriginalResult>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OriginalProject {
+    project_id: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OriginalResult {
+    public_digest: Option<[u8; 32]>,
+    compaction_summary_digest: Option<[u8; 32]>,
+    public_response: Option<Value>,
+    disposition: OriginalDisposition,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OriginalDisposition {
+    Settled,
+    ProjectionUnavailable,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct ThreadFile {
     schema_version: u32,
     entries: VecDeque<(String, ThreadEntry)>,
     #[serde(default)]
+    originals: Vec<OriginalOperation>,
+    #[serde(default)]
+    project_creates: Vec<crate::project::CreateRecord>,
+    #[serde(default)]
     native_selections: VecDeque<NativeTurnReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    native_conflicts: Vec<NativeTurnReceipt>,
     #[serde(default)]
     native_admissions: Vec<NativeAdmission>,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
@@ -592,23 +773,57 @@ struct ThreadFile {
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     title_attempts: VecDeque<TitleAttempt>,
 }
+impl ThreadFile {
+    fn conflicted(&self, r: &NativeTurnReceipt) -> bool {
+        r.conflicted
+            || self
+                .native_conflicts
+                .iter()
+                .any(|c| c.lane_id == r.lane_id || c.same_head(r))
+    }
+    fn visible_receipt(&self, r: &NativeTurnReceipt) -> NativeTurnReceipt {
+        let mut result = r.clone();
+        result.conflicted = self.conflicted(r);
+        result
+    }
+    // Reserve enough remaining bytes for bounded preparation, terminal
+    // disposition and projection before admitting another possible effect.
+    fn reserve_room(&self) -> Result<()> {
+        let reserved = self.originals.iter().filter(|o| o.result.is_none()).count() * 65536
+            + self.native_admissions.len() * 32768
+            + self.project_creates.iter().filter(|r| !r.verified).count() * 4096
+            + self
+                .title_attempts
+                .iter()
+                .filter(|t| t.result.is_none())
+                .count()
+                * 8192;
+        let used = serde_json::to_vec(self)
+            .map_err(|e| ProviderError::internal("response_thread_map_encode", e.to_string()))?
+            .len();
+        if used.saturating_add(reserved) > MAX_STATE_BYTES {
+            return Err(ProviderError::unavailable(
+                "response_thread_map_full",
+                "storage reservation cannot cover pending effects",
+            ));
+        }
+        Ok(())
+    }
+}
 impl Default for ThreadFile {
     fn default() -> Self {
         Self {
             schema_version: THREAD_SCHEMA_VERSION,
             entries: VecDeque::new(),
+            originals: Vec::new(),
+            project_creates: Vec::new(),
             native_selections: VecDeque::new(),
+            native_conflicts: Vec::new(),
             native_admissions: Vec::new(),
             native_rejections: VecDeque::new(),
             title_attempts: VecDeque::new(),
         }
     }
-}
-
-#[derive(Default)]
-struct ProjectCache {
-    loaded: bool,
-    by_lower_name: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -692,12 +907,12 @@ impl ActivationCommit {
     }
 }
 
+type ProjectLocks = AsyncMutex<HashMap<(String, String, String), Arc<AsyncMutex<()>>>>;
 #[derive(Default)]
 pub struct ResponseThreadMap {
     data: Mutex<ThreadFile>,
     active: Mutex<HashSet<String>>,
-    projects: Mutex<ProjectCache>,
-    project_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    project_locks: ProjectLocks,
     connectors: Mutex<ConnectorCache>,
     connector_lock: AsyncMutex<()>,
     store: Option<(PathBuf, File)>,
@@ -838,7 +1053,7 @@ impl ResponseThreadMap {
                     k == key
                         && e.native
                             .as_ref()
-                            .is_some_and(|n| n.response_id == a.lane_id)
+                            .is_some_and(|n| n.original_lane() == a.lane_id)
                 })
         }) {
             return Err(ProviderError::unavailable(
@@ -848,6 +1063,460 @@ impl ResponseThreadMap {
         }
         active.insert(key.to_owned());
         Ok(ThreadLease(Arc::clone(self), key.to_owned()))
+    }
+
+    /// Inspect the exact historical operation before any current owner read.
+    /// A pending operation is not absence and never authorizes a second lane.
+    pub fn original_result(
+        &self,
+        request: &crate::producer::OriginalRequest,
+    ) -> Result<Option<Value>> {
+        let data = self.data.lock().map_err(|_| {
+            ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
+        })?;
+        let Some(original) = data.originals.iter().find(|o| {
+            o.request.key == request.key
+                || (o.request.turn_key == request.turn_key
+                    && o.request.purpose == request.purpose
+                    && o.request.fingerprint == request.fingerprint)
+        }) else {
+            if data.originals.iter().any(|o| {
+                o.request.thread_key == request.thread_key
+                    && (o.request.scope != request.scope || o.result.is_none())
+            }) {
+                return Err(ProviderError::unavailable(
+                    "native_reconciliation_required",
+                    "original scope or pending producer operation requires reconciliation",
+                ));
+            }
+            if data.originals.iter().any(|o| {
+                o.request.turn_key == request.turn_key
+                    && o.request.purpose != request.purpose
+                    && !(matches!(
+                        o.request.purpose,
+                        crate::producer::Purpose::Ordinary | crate::producer::Purpose::Compaction
+                    ) && matches!(
+                        request.purpose,
+                        crate::producer::Purpose::Ordinary | crate::producer::Purpose::Compaction
+                    ))
+            }) {
+                return Err(ProviderError::bad_request(
+                    "original_operation_conflict",
+                    "original purpose changed",
+                ));
+            }
+            return Ok(None);
+        };
+        if original.request.scope != request.scope
+            || original.request.thread_key != request.thread_key
+            || original.request.fingerprint != request.fingerprint
+            || original.request.purpose != request.purpose
+        {
+            return Err(ProviderError::bad_request(
+                "original_operation_conflict",
+                "original operation identity or payload changed",
+            ));
+        }
+        self.sync_store_directory()?;
+        let Some(result) = &original.result else {
+            if data
+                .native_selections
+                .iter()
+                .any(|r| r.lane_id == original.lane_id && !data.conflicted(r))
+            {
+                return Err(ProviderError::unavailable("original_output_unavailable","original native effect is terminal but its public projection was not committed"));
+            }
+            if data
+                .native_rejections
+                .iter()
+                .any(|r| r.lane_id == original.lane_id)
+            {
+                return Err(ProviderError::unavailable(
+                    "original_pre_effect_refused",
+                    "original lane has a durable pre-effect refusal; no new attempt was authorized",
+                ));
+            }
+            return Err(ProviderError::unavailable(
+                "native_reconciliation_required",
+                "original operation has no published disposition",
+            ));
+        };
+        result.public_response.clone().map(Some).ok_or_else(|| {
+            ProviderError::unavailable(
+                "original_output_unavailable",
+                "original operation is retained but its public response is unavailable",
+            )
+        })
+    }
+
+    fn adoption_prefix_for(
+        data: &ThreadFile,
+        request: &crate::producer::OriginalRequest,
+        evidence: Option<&crate::producer::ProducerEvidence>,
+    ) -> Result<Option<usize>> {
+        use crate::producer::Purpose;
+        let Some(last) = data
+            .originals
+            .iter()
+            .rev()
+            .find(|o| o.request.thread_key == request.thread_key)
+        else {
+            if request.purpose == Purpose::Compaction
+                || evidence.is_some_and(|e| e.adoption.is_some())
+            {
+                return Err(ProviderError::unavailable(
+                    "producer_compaction_adoption_required",
+                    "no original source window is established",
+                ));
+            }
+            return Ok(None);
+        };
+        if last.request.purpose == Purpose::Compaction {
+            let e = evidence.ok_or_else(|| {
+                ProviderError::unavailable(
+                    "producer_compaction_adoption_required",
+                    "persistent replacement lineage is required",
+                )
+            })?;
+            let proof = e.adoption.as_ref().ok_or_else(|| {
+                ProviderError::unavailable(
+                    "producer_compaction_adoption_required",
+                    "original compaction has not been adopted",
+                )
+            })?;
+            if last.request.window.as_deref() != Some(&proof.previous_window)
+                || request.window.as_deref() != Some(&proof.window)
+                || last.response_id != proof.response_id
+                || last.base != e.base
+                || last
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.compaction_summary_digest)
+                    != Some(proof.summary_digest)
+                || proof.prefix_len == 0
+            {
+                return Err(ProviderError::unavailable(
+                    "producer_compaction_adoption_required",
+                    "replacement does not match the original compaction response and source window",
+                ));
+            }
+            return Ok(Some(proof.prefix_len));
+        }
+        if last.request.window != request.window {
+            return Err(ProviderError::unavailable(
+                "producer_compaction_adoption_required",
+                "unadmitted context window change",
+            ));
+        }
+        Ok(None)
+    }
+    pub fn compaction_adoption_prefix(
+        &self,
+        request: &crate::producer::OriginalRequest,
+        evidence: Option<&crate::producer::ProducerEvidence>,
+    ) -> Result<Option<usize>> {
+        let data = self.data.lock().map_err(|_| {
+            ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
+        })?;
+        Self::adoption_prefix_for(&data, request, evidence)
+    }
+
+    pub fn reserve_original(
+        &self,
+        request: &crate::producer::OriginalRequest,
+        response_id: &str,
+        lane_id: &str,
+        clean: bool,
+        evidence: Option<(&crate::producer::ProducerEvidence, usize)>,
+        owner: &crate::project::OwnerIdentity,
+    ) -> Result<()> {
+        self.update(|next| {
+            if next.originals.iter().any(|o| {
+                o.request.key == request.key || o.lane_id == lane_id || o.response_id == response_id
+            }) {
+                return Err(ProviderError::unavailable(
+                    "native_reconciliation_required",
+                    "original operation already admitted",
+                ));
+            }
+            let history: Vec<_> = next
+                .originals
+                .iter()
+                .filter(|o| o.request.thread_key == request.thread_key)
+                .collect();
+            if history.iter().any(|o| {
+                o.request.scope != request.scope || o.owner != *owner || o.result.is_none()
+            }) {
+                return Err(ProviderError::unavailable(
+                    "native_reconciliation_required",
+                    "producer scope or pending original requires reconciliation",
+                ));
+            }
+            let adoption = Self::adoption_prefix_for(next, request, evidence.map(|(e, _)| e))?;
+            let compacting = request.purpose == crate::producer::Purpose::Compaction;
+            if compacting
+                && history.iter().any(|o| {
+                    o.request.purpose == request.purpose && o.request.window == request.window
+                })
+            {
+                return Err(ProviderError::bad_request(
+                    "original_operation_conflict",
+                    "source window already has a compaction operation",
+                ));
+            }
+            let mut covered = Vec::new();
+            let latest = history.last().copied();
+            if history.iter().any(|o| {
+                o.request.turn_key == request.turn_key
+                    && o.request.purpose != request.purpose
+                    && !(matches!(
+                        o.request.purpose,
+                        crate::producer::Purpose::Ordinary | crate::producer::Purpose::Compaction
+                    ) && matches!(
+                        request.purpose,
+                        crate::producer::Purpose::Ordinary | crate::producer::Purpose::Compaction
+                    ))
+            }) {
+                return Err(ProviderError::bad_request(
+                    "original_operation_conflict",
+                    "original turn purpose changed",
+                ));
+            }
+            if let Some(last) = latest {
+                if last.request.purpose.utility() || request.purpose.utility() {
+                    return Err(ProviderError::unavailable(
+                        "producer_utility_continuity_unavailable",
+                        "exact isolated utility reattachment unavailable",
+                    ));
+                }
+                let binding = next
+                    .entries
+                    .iter()
+                    .find(|(k, _)| k == &request.thread_key)
+                    .map(|(_, e)| e)
+                    .ok_or_else(|| {
+                        ProviderError::unavailable(
+                            "native_reconciliation_required",
+                            "original current binding unavailable",
+                        )
+                    })?;
+                if !next.native_selections.iter().any(|r| {
+                    r.lane_id == last.lane_id
+                        && !next.conflicted(r)
+                        && r.outcome == NativeOutcome::Settled
+                        && Self::response_matches_receipt(binding, r)
+                }) {
+                    return Err(ProviderError::unavailable(
+                        "native_reconciliation_required",
+                        "prior original native head not settled",
+                    ));
+                }
+                if evidence.is_none()
+                    && history
+                        .iter()
+                        .any(|o| o.request.turn_key == request.turn_key)
+                {
+                    return Err(ProviderError::unavailable(
+                        "producer_provenance_unavailable",
+                        "same-turn additional batch requires positive producer provenance",
+                    ));
+                }
+            } else if !clean
+                || next
+                    .entries
+                    .iter()
+                    .any(|(key, _)| key == &request.thread_key)
+            {
+                return Err(ProviderError::unavailable(
+                    "producer_context_unavailable",
+                    "new producer authority or exact legacy adoption is not established",
+                ));
+            }
+            if let Some((e, tail_start)) = evidence {
+                if request.window.as_deref() != Some(e.window.as_str()) {
+                    return Err(ProviderError::bad_request(
+                        "producer_provenance_conflict",
+                        "producer window mismatch",
+                    ));
+                }
+                for (index, item) in &e.users {
+                    let old = history
+                        .iter()
+                        .flat_map(|o| o.covered.iter())
+                        .find(|old| old.id == item.id);
+                    if old.is_some_and(|old| old != item) {
+                        return Err(ProviderError::bad_request(
+                            "producer_provenance_conflict",
+                            "covered source item changed",
+                        ));
+                    }
+                    if old.is_some() && *index >= tail_start {
+                        return Err(ProviderError::bad_request(
+                            "producer_context_conflict",
+                            "covered user item would be submitted again",
+                        ));
+                    }
+                    if old.is_none() {
+                        let adopted_context =
+                            adoption.is_some_and(|prefix| *index < prefix) && !item.genuine;
+                        if (!adopted_context && *index < tail_start)
+                            || (item.genuine && item.turn_id != e.turn_id)
+                            || (compacting && !adopted_context)
+                        {
+                            return Err(ProviderError::bad_request(
+                                "producer_context_conflict",
+                                "new source identity is not a fresh current-turn input",
+                            ));
+                        }
+                        covered.push(item.clone());
+                    }
+                }
+                if !compacting && !covered.iter().any(|i| i.genuine && i.turn_id == e.turn_id) {
+                    return Err(ProviderError::unavailable(
+                        "producer_provenance_unavailable",
+                        "no positively new genuine source input",
+                    ));
+                }
+            }
+            if next.originals.len() >= MAX_ORIGINAL_OPERATIONS
+                || next.entries.len() >= MAX_CURRENT_BINDINGS
+            {
+                return Err(ProviderError::unavailable(
+                    "original_operation_quota",
+                    "original identity or current binding quota exhausted",
+                ));
+            }
+            next.originals.push(OriginalOperation {
+                request: request.clone(),
+                response_id: response_id.to_owned(),
+                lane_id: lane_id.to_owned(),
+                covered,
+                base: evidence.and_then(|(e, _)| e.base),
+                adopted_from: adoption.and_then(|_| latest.map(|o| o.response_id.clone())),
+                owner: owner.clone(),
+                project: None,
+                result: None,
+            });
+            next.reserve_room()?;
+            Ok(true)
+        })
+    }
+
+    pub fn bind_original_project(
+        &self,
+        request: &crate::producer::OriginalRequest,
+        project_id: Option<String>,
+    ) -> Result<()> {
+        self.update(|next| {
+            let o = next
+                .originals
+                .iter_mut()
+                .find(|o| &o.request == request)
+                .ok_or_else(|| {
+                    ProviderError::unavailable(
+                        "original_operation_missing",
+                        "original reservation missing",
+                    )
+                })?;
+            let target = OriginalProject { project_id };
+            if let Some(previous) = &o.project {
+                if previous == &target {
+                    return Ok(false);
+                }
+                return Err(ProviderError::unavailable(
+                    "original_operation_conflict",
+                    "original project destination changed",
+                ));
+            }
+            o.project = Some(target);
+            Ok(true)
+        })
+    }
+
+    pub fn settle_original(
+        &self,
+        request: &crate::producer::OriginalRequest,
+        response: Option<&Value>,
+    ) -> Result<()> {
+        let encoded = response.map(serde_json::to_vec).transpose().map_err(|_| {
+            ProviderError::internal("original_output_invalid", "cannot encode original output")
+        })?;
+        let result = OriginalResult {
+            public_digest: encoded.as_ref().map(|b| sha256_bytes(b)),
+            compaction_summary_digest: if request.purpose == crate::producer::Purpose::Compaction {
+                response.and_then(|r| {
+                    let mut answers = r["output"]
+                        .as_array()?
+                        .iter()
+                        .filter(|o| o["type"] == "message" && o["phase"] == "final_answer");
+                    let answer = answers.next()?;
+                    if answers.next().is_some() {
+                        return None;
+                    }
+                    let content = answer["content"].as_array()?;
+                    if content.len() != 1 {
+                        return None;
+                    }
+                    let text = content[0]["text"].as_str().filter(|t| !t.is_empty())?;
+                    Some(sha256_bytes(text.as_bytes()))
+                })
+            } else {
+                None
+            },
+            public_response: response
+                .filter(|_| {
+                    encoded
+                        .as_ref()
+                        .is_some_and(|b| b.len() <= MAX_ORIGINAL_OUTPUT)
+                })
+                .cloned(),
+            disposition: if response.is_some() {
+                OriginalDisposition::Settled
+            } else {
+                OriginalDisposition::ProjectionUnavailable
+            },
+        };
+        self.update(|next| {
+            let original = next
+                .originals
+                .iter_mut()
+                .find(|o| &o.request == request)
+                .ok_or_else(|| {
+                    ProviderError::internal("original_operation_missing", "no original reservation")
+                })?;
+            if response
+                .is_some_and(|r| r["id"] != original.response_id || r["status"] != "completed")
+            {
+                return Err(ProviderError::internal(
+                    "original_output_invalid",
+                    "output does not belong to the original response",
+                ));
+            }
+            if let Some(old) = &original.result {
+                if old.public_digest == result.public_digest
+                    && old.disposition == result.disposition
+                {
+                    return Ok(false);
+                }
+                return Err(ProviderError::unavailable(
+                    "original_operation_conflict",
+                    "original disposition is immutable",
+                ));
+            }
+            original.result = Some(result);
+            let mut count = 0;
+            for original in next.originals.iter_mut().rev() {
+                if let Some(r) = &mut original.result {
+                    if r.public_response.is_some() {
+                        count += 1;
+                        if count > MAX_FULL_ORIGINAL_OUTPUTS {
+                            r.public_response = None;
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        })
     }
 
     pub fn get(&self, key: &str) -> Option<ThreadEntry> {
@@ -884,12 +1553,22 @@ impl ResponseThreadMap {
             Ok(file) => {
                 check_private_file(&file)?;
                 let mut data = Vec::new();
-                file.take(1_048_577).read_to_end(&mut data)?;
-                if data.len() > 1_048_576 {
-                    return Err(io::Error::other("response thread map exceeds 1 MiB"));
+                file.take((MAX_STATE_BYTES + 1) as u64)
+                    .read_to_end(&mut data)?;
+                if data.len() > MAX_STATE_BYTES {
+                    return Err(io::Error::other(
+                        "response thread map exceeds storage bound",
+                    ));
                 }
                 if let Ok(disk) = serde_json::from_slice::<ThreadFile>(&data) {
-                    if !matches!(disk.schema_version, 3 | THREAD_SCHEMA_VERSION)
+                    if !matches!(disk.schema_version, 3 | 4 | THREAD_SCHEMA_VERSION)
+                        || (disk.schema_version < THREAD_SCHEMA_VERSION
+                            && (!disk.originals.is_empty()
+                                || !disk.project_creates.is_empty()
+                                || !disk.native_conflicts.is_empty()
+                                || disk.native_selections.iter().any(|r| r.consumer.is_some())
+                                || disk.native_rejections.iter().any(|r| r.consumer.is_some())
+                                || disk.native_admissions.iter().any(|r| r.consumer.is_some())))
                         || (disk.schema_version == 3
                             && (!disk.native_selections.is_empty()
                                 || !disk.native_admissions.is_empty()
@@ -917,9 +1596,58 @@ impl ResponseThreadMap {
             Err(err) => return Err(err),
         };
         data.schema_version = THREAD_SCHEMA_VERSION;
-        data.entries.retain(|(_, entry)| !entry.chat_id.is_empty());
-        data.entries.truncate(MAX_RESPONSE_THREADS);
-        if data.native_selections.len() > MAX_RESPONSE_THREADS {
+        if data.entries.len() > MAX_CURRENT_BINDINGS
+            || data.entries.iter().enumerate().any(|(i, (key, entry))| {
+                entry.chat_id.is_empty()
+                    || key.is_empty()
+                    || data
+                        .entries
+                        .iter()
+                        .skip(i + 1)
+                        .any(|(other, _)| key == other)
+            })
+            || data.originals.len() > MAX_ORIGINAL_OPERATIONS
+            || data.originals.iter().enumerate().any(|(i, original)| {
+                !original.request.valid()
+                    || !original.owner.valid()
+                    || !crate::producer::token(&original.response_id)
+                    || !crate::producer::token(&original.lane_id)
+                    || original.result.as_ref().is_some_and(|r| {
+                        r.public_response.as_ref().is_some_and(|value| {
+                            let encoded = serde_json::to_vec(value).unwrap_or_default();
+                            value["id"] != original.response_id
+                                || value["status"] != "completed"
+                                || encoded.len() > MAX_ORIGINAL_OUTPUT
+                                || r.public_digest != Some(sha256_bytes(&encoded))
+                                || r.disposition != OriginalDisposition::Settled
+                        })
+                    })
+                    || data.originals.iter().skip(i + 1).any(|other| {
+                        other.request.key == original.request.key
+                            || other.lane_id == original.lane_id
+                            || other.response_id == original.response_id
+                    })
+            })
+        {
+            return Err(io::Error::other(
+                "invalid original operation or current binding",
+            ));
+        }
+        if data.project_creates.len() > MAX_ORIGINAL_OPERATIONS
+            || data.project_creates.iter().enumerate().any(|(i, r)| {
+                !r.valid()
+                    || data
+                        .project_creates
+                        .iter()
+                        .skip(i + 1)
+                        .any(|b| b.operation_id == r.operation_id)
+            })
+        {
+            return Err(io::Error::other(
+                "invalid or conflicting original project creation",
+            ));
+        }
+        if data.native_selections.len() > MAX_ORIGINAL_OPERATIONS {
             return Err(io::Error::other(
                 "native selection receipt collection exceeds bound",
             ));
@@ -938,13 +1666,29 @@ impl ResponseThreadMap {
                 "invalid or conflicting unresolved native admissions",
             ));
         }
+        if data.native_conflicts.len() > MAX_ORIGINAL_OPERATIONS
+            || data.native_conflicts.iter().enumerate().any(|(i, r)| {
+                !r.valid_stored()
+                    || r.consumer.is_some()
+                    || data.native_conflicts.iter().skip(i + 1).any(|c| c == r)
+                    || !data
+                        .native_selections
+                        .iter()
+                        .any(|c| c.lane_id == r.lane_id || c.same_head(r))
+            })
+        {
+            return Err(io::Error::other(
+                "invalid or conflicting native contradiction evidence",
+            ));
+        }
         for (i, receipt) in data.native_selections.iter().enumerate() {
             let mut valid = receipt.clone();
             valid.conflicted = false;
-            if NativeTurnReceipt::from_value(&valid.value()).as_ref() != Some(&valid)
+            if !valid.valid_stored()
                 || data.native_selections.iter().skip(i + 1).any(|other| {
                     other.lane_id == receipt.lane_id
-                        || (other.same_head(receipt) && !(other.conflicted && receipt.conflicted))
+                        || (other.same_head(receipt)
+                            && !(data.conflicted(other) && data.conflicted(receipt)))
                 })
             {
                 return Err(io::Error::other(
@@ -952,7 +1696,7 @@ impl ResponseThreadMap {
                 ));
             }
         }
-        if data.native_rejections.len() > MAX_RESPONSE_THREADS
+        if data.native_rejections.len() > MAX_ORIGINAL_OPERATIONS
             || data.native_rejections.iter().enumerate().any(|(i, r)| {
                 !r.valid()
                     || data
@@ -1039,7 +1783,7 @@ impl ResponseThreadMap {
             "disk_schema":disk_schema,
             "state_identity":Self::state_path_identity(&path),
             "state_digest":digest.map(|d|d.iter().map(|b|format!("{b:02x}")).collect::<String>()),
-            "native_pending":data.native_admissions.len()+data.title_attempts.iter().filter(|t|t.started&&t.result.is_none()).count(),"bind":bind}),
+            "native_pending":data.native_admissions.len()+data.originals.iter().filter(|o|o.result.is_none()).count()+data.project_creates.iter().filter(|r|!r.verified).count()+data.title_attempts.iter().filter(|t|t.started&&t.result.is_none()).count()+data.native_selections.iter().filter(|r|r.consumer.as_ref().is_some_and(|c|c.commit_id.is_none())).count()+data.native_rejections.iter().filter(|r|r.consumer.as_ref().is_some_and(|c|c.commit_id.is_none())).count(),"bind":bind}),
         )
     }
 
@@ -1185,6 +1929,16 @@ impl ResponseThreadMap {
             active.is_empty()
                 && self.data.lock().ok().is_some_and(|data| {
                     data.native_admissions.is_empty()
+                        && data.originals.iter().all(|o| o.result.is_some())
+                        && data.project_creates.iter().all(|r| r.verified)
+                        && data
+                            .native_selections
+                            .iter()
+                            .all(|r| r.consumer.as_ref().is_none_or(|c| c.commit_id.is_some()))
+                        && data
+                            .native_rejections
+                            .iter()
+                            .all(|r| r.consumer.as_ref().is_none_or(|c| c.commit_id.is_some()))
                         && data
                             .title_attempts
                             .iter()
@@ -1226,86 +1980,174 @@ impl ResponseThreadMap {
         open().map_err(|err| ProviderError::internal("response_thread_map_open", err.to_string()))
     }
 
-    /// Resolve a ChatGPT Project ID by name (case-insensitive), caching `list_projects`
-    /// once per process and creating the project if absent (with optional `memory_scope`).
-    pub async fn resolve_project_by_name(
+    pub async fn project_scope_lock(
         &self,
-        driver: &Arc<dyn DriverBackend>,
+        owner: &crate::project::OwnerIdentity,
         name: &str,
-        memory_scope: Option<&str>,
-    ) -> Option<String> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() || trimmed.len() > 256 {
-            return None;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        let name_lock = {
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let key = (
+            owner.account_id.clone(),
+            owner.user_id.clone(),
+            name.to_owned(),
+        );
+        let mutex = {
             let mut locks = self.project_locks.lock().await;
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-            if !locks.contains_key(&lower) && locks.len() >= 256 {
-                return None;
+            if locks.len() >= 256 && !locks.contains_key(&key) {
+                return Err(ProviderError::unavailable(
+                    "project_scope_busy",
+                    "project scope lock quota exhausted",
+                ));
             }
             Arc::clone(
                 locks
-                    .entry(lower.clone())
+                    .entry(key)
                     .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
             )
         };
-        let _name_guard = name_lock.lock().await;
-        let needs_load = {
-            let guard = self.projects.lock().ok()?;
-            if let Some(id) = guard.by_lower_name.get(&lower) {
-                return Some(id.clone());
-            }
-            !guard.loaded
+        Ok(mutex.lock_owned().await)
+    }
+    pub fn project_original(
+        &self,
+        request: &crate::project::CreateRequest,
+    ) -> Result<Option<crate::project::CreateRecord>> {
+        let data = self.data.lock().map_err(|_| {
+            ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
+        })?;
+        let Some(r) = data
+            .project_creates
+            .iter()
+            .find(|r| r.operation_id == request.operation_id)
+        else {
+            return Ok(None);
         };
-        if needs_load {
-            let res = driver.list_projects(json!({ "limit": 100 })).await.ok()?;
-            if res.get("state").and_then(Value::as_str) != Some("ok") {
-                return None;
+        if r.fingerprint != request.fingerprint() {
+            return Err(ProviderError::bad_request(
+                "project_original_conflict",
+                "original project intent changed",
+            ));
+        }
+        self.sync_store_directory()?;
+        Ok(Some(r.clone()))
+    }
+    /// Name discovery cannot adopt the possible effect of a previously
+    /// uncertain create, even for a different producer operation.
+    pub fn ensure_project_name_resolved(
+        &self,
+        owner: &crate::project::OwnerIdentity,
+        name: &str,
+    ) -> Result<()> {
+        let data = self.data.lock().map_err(|_| {
+            ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
+        })?;
+        if data
+            .project_creates
+            .iter()
+            .any(|r| &r.owner == owner && r.name == name && !r.verified)
+        {
+            return Err(ProviderError::unavailable(
+                "project_create_reconciliation_required",
+                "same scoped project name has an unresolved original creation",
+            ));
+        }
+        Ok(())
+    }
+    pub fn reserve_project(&self, record: &crate::project::CreateRecord) -> Result<()> {
+        self.update(|next| {
+            if !record.valid() || record.assigned_id.is_some() || record.verified {
+                return Err(ProviderError::bad_request(
+                    "project_request_invalid",
+                    "invalid original project preparation",
+                ));
             }
-            if let Ok(mut guard) = self.projects.lock() {
-                if let Some(arr) = res.get("projects").and_then(Value::as_array) {
-                    for project in arr {
-                        let pid = project
-                            .get("project_id")
-                            .or_else(|| project.get("id"))
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty());
-                        let pname = project
-                            .get("name")
-                            .or_else(|| project.get("title"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty());
-                        if let (Some(pid), Some(pname)) = (pid, pname) {
-                            guard
-                                .by_lower_name
-                                .insert(pname.to_ascii_lowercase(), pid.to_owned());
-                        }
-                    }
-                }
-                guard.loaded = true;
-                if let Some(id) = guard.by_lower_name.get(&lower) {
-                    return Some(id.clone());
-                }
+            if next.project_creates.iter().any(|r| {
+                r.operation_id == record.operation_id
+                    || (!r.verified && r.owner == record.owner && r.name == record.name)
+            }) {
+                return Err(ProviderError::unavailable(
+                    "project_create_reconciliation_required",
+                    "original or same scoped project creation is unresolved",
+                ));
             }
+            if next.project_creates.len() >= MAX_ORIGINAL_OPERATIONS {
+                return Err(ProviderError::unavailable(
+                    "project_create_quota",
+                    "original project identity quota exhausted",
+                ));
+            }
+            next.project_creates.push(record.clone());
+            next.reserve_room()?;
+            Ok(true)
+        })
+    }
+    pub fn record_project(&self, record: &crate::project::CreateRecord) -> Result<()> {
+        self.update(|next| {
+            let original = next
+                .project_creates
+                .iter_mut()
+                .find(|r| r.operation_id == record.operation_id)
+                .ok_or_else(|| {
+                    ProviderError::unavailable(
+                        "project_create_reconciliation_required",
+                        "original project preparation missing",
+                    )
+                })?;
+            if !record.valid()
+                || original.fingerprint != record.fingerprint
+                || original.owner != record.owner
+                || original.name != record.name
+                || original
+                    .assigned_id
+                    .as_ref()
+                    .is_some_and(|id| Some(id) != record.assigned_id.as_ref())
+                || (original.verified && !record.verified)
+            {
+                return Err(ProviderError::unavailable(
+                    "project_original_conflict",
+                    "original assigned project identity or disposition changed",
+                ));
+            }
+            if original == record {
+                return Ok(false);
+            }
+            *original = record.clone();
+            Ok(true)
+        })
+    }
+    /// Pin the continuation to the actual original native account and user,
+    /// never the current picker or account membership guess.
+    pub fn original_binding_owner(
+        &self,
+        entry: &ThreadEntry,
+    ) -> Result<crate::project::OwnerIdentity> {
+        let state = self.data.lock().map_err(|_| {
+            ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
+        })?;
+        let receipt = state
+            .native_selections
+            .iter()
+            .find(|r| {
+                !state.conflicted(r)
+                    && r.outcome == NativeOutcome::Settled
+                    && Self::response_matches_receipt(entry, r)
+            })
+            .ok_or_else(|| {
+                ProviderError::unavailable(
+                    "native_reconciliation_required",
+                    "original binding owner unavailable",
+                )
+            })?;
+        let owner = crate::project::OwnerIdentity {
+            account_id: receipt.selection.account_id.clone(),
+            user_id: receipt.selection.user_id.clone().unwrap_or_default(),
+        };
+        if !owner.valid() {
+            return Err(ProviderError::unavailable(
+                "native_reconciliation_required",
+                "original account/user pair unavailable",
+            ));
         }
-        let mut req = json!({ "name": trimmed, "instructions": "" });
-        if let Some(scope) = memory_scope {
-            req["memory_scope"] = json!(scope);
-        }
-        let created = driver.create_project(req).await.ok()?;
-        let pid = created
-            .get("project_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())?
-            .to_owned();
-        if let Ok(mut guard) = self.projects.lock() {
-            guard.by_lower_name.insert(lower, pid.clone());
-            guard.loaded = true;
-        }
-        Some(pid)
+        Ok(owner)
     }
 
     /// Best-effort cached discovery of active custom MCP connector names for the
@@ -1398,6 +2240,25 @@ impl ResponseThreadMap {
                     "original native lane or continuation requires reconciliation",
                 ));
             }
+            if next.native_selections.len()
+                + next.native_rejections.len()
+                + next.native_admissions.len()
+                >= MAX_ORIGINAL_OPERATIONS
+            {
+                return Err(ProviderError::unavailable(
+                    "native_selection_store_full",
+                    "original lane retention quota exhausted",
+                ));
+            }
+            if admission.response_key.as_ref().is_some_and(|key| {
+                !next.entries.iter().any(|(k, _)| k == key)
+                    && next.entries.len() + next.native_admissions.len() >= MAX_CURRENT_BINDINGS
+            }) {
+                return Err(ProviderError::unavailable(
+                    "response_thread_map_full",
+                    "current binding quota exhausted",
+                ));
+            }
             if next.native_admissions.len() >= MAX_RESPONSE_THREADS {
                 return Err(ProviderError::unavailable(
                     "native_admission_full",
@@ -1405,6 +2266,7 @@ impl ResponseThreadMap {
                 ));
             }
             next.native_admissions.push(admission);
+            next.reserve_room()?;
             Ok(true)
         })
     }
@@ -1520,6 +2382,10 @@ impl ResponseThreadMap {
                 // The first committed reason and deadline remain authoritative.
                 let mut expected = rejection.clone();
                 expected.retry_after = existing.retry_after.clone();
+                if let (Some(actual), Some(old)) = (&mut expected.consumer, &existing.consumer) {
+                    // The consumer commit is not a second rejection identity.
+                    actual.commit_id = old.commit_id.clone();
+                }
                 if existing != &expected {
                     return Err(ProviderError::unavailable(
                         "native_rejection_conflict",
@@ -1551,8 +2417,11 @@ impl ResponseThreadMap {
             }
             next.native_admissions.remove(pos);
             next.native_rejections.push_back(rejection);
-            while next.native_rejections.len() > MAX_RESPONSE_THREADS {
-                next.native_rejections.pop_front();
+            if next.native_rejections.len() > MAX_ORIGINAL_OPERATIONS {
+                return Err(ProviderError::unavailable(
+                    "native_selection_store_full",
+                    "original lane retention quota exhausted",
+                ));
             }
             Ok(true)
         })?;
@@ -1697,6 +2566,76 @@ impl ResponseThreadMap {
         })
     }
 
+    pub fn consumer_receipt(&self, lane: &str) -> Result<Value> {
+        let state = self.data.lock().map_err(|_| {
+            ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
+        })?;
+        self.sync_store_directory()?;
+        if let Some(r) = state.native_selections.iter().find(|r| r.lane_id == lane) {
+            if state.conflicted(r) {
+                return Err(ProviderError::unavailable(
+                    "native_consumer_receipt_conflict",
+                    "original disposition has a separate contradiction fence",
+                ));
+            }
+            if r.consumer.is_some() {
+                return Ok(r.observation());
+            }
+        }
+        if let Some(r) = state
+            .native_rejections
+            .iter()
+            .find(|r| r.lane_id == lane && r.consumer.is_some())
+        {
+            return Ok(r.value());
+        }
+        Err(ProviderError::unavailable(
+            "native_consumer_receipt_unavailable",
+            "exact terminal consumer receipt unavailable",
+        ))
+    }
+    pub fn acknowledge_consumer(&self, lane: &str, ack: &NativeAck) -> Result<Value> {
+        if !ack.valid() {
+            return Err(ProviderError::bad_request(
+                "native_consumer_ack_invalid",
+                "invalid exact consumer ACK",
+            ));
+        }
+        self.update(|next| {
+            if let Some(i) = next
+                .native_selections
+                .iter()
+                .position(|r| r.lane_id == lane)
+            {
+                if next.conflicted(&next.native_selections[i]) {
+                    return Err(ProviderError::unavailable(
+                        "native_consumer_receipt_conflict",
+                        "original disposition has a separate contradiction fence",
+                    ));
+                }
+                let r = &mut next.native_selections[i];
+                let original = r.value();
+                if let Some(c) = r.consumer.as_mut() {
+                    return c.acknowledge(&original, ack);
+                }
+            }
+            if let Some(r) = next
+                .native_rejections
+                .iter_mut()
+                .find(|r| r.lane_id == lane)
+            {
+                let original = r.original_value();
+                if let Some(c) = r.consumer.as_mut() {
+                    return c.acknowledge(&original, ack);
+                }
+            }
+            Err(ProviderError::unavailable(
+                "native_consumer_receipt_unavailable",
+                "exact terminal consumer receipt unavailable",
+            ))
+        })?;
+        self.consumer_receipt(lane)
+    }
     pub fn native_lane_evidence(&self, lane: &str) -> Result<NativeLaneEvidence> {
         let state = self.data.lock().map_err(|_| {
             ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
@@ -1712,7 +2651,7 @@ impl ResponseThreadMap {
                 .native_selections
                 .iter()
                 .find(|r| r.lane_id == lane)
-                .cloned(),
+                .map(|r| state.visible_receipt(r)),
             admission: state
                 .native_admissions
                 .iter()
@@ -1762,13 +2701,12 @@ impl ResponseThreadMap {
 
     #[cfg(test)]
     pub fn native_receipt(&self, lane: &str) -> Option<NativeTurnReceipt> {
-        self.data
-            .lock()
-            .ok()?
+        let state = self.data.lock().ok()?;
+        state
             .native_selections
             .iter()
             .find(|r| r.lane_id == lane)
-            .cloned()
+            .map(|r| state.visible_receipt(r))
     }
 
     pub fn native_bindings(&self, chat: &str) -> Result<Vec<Value>> {
@@ -1779,7 +2717,9 @@ impl ResponseThreadMap {
         Ok(state
             .native_selections
             .iter()
-            .filter(|r| r.chat_id == chat && !r.conflicted && r.outcome == NativeOutcome::Settled)
+            .filter(|r| {
+                r.chat_id == chat && !state.conflicted(r) && r.outcome == NativeOutcome::Settled
+            })
             .map(NativeTurnReceipt::value)
             .collect())
     }
@@ -1809,11 +2749,11 @@ impl ResponseThreadMap {
 
     fn record_native_inner(
         &self,
-        mut receipt: NativeTurnReceipt,
+        receipt: NativeTurnReceipt,
         nonce: Option<&str>,
         recovery: Option<&HashSet<String>>,
     ) -> Result<()> {
-        if NativeTurnReceipt::from_value(&receipt.value()).as_ref() != Some(&receipt) {
+        if !receipt.valid_stored() {
             return Err(ProviderError::internal(
                 "native_selection_receipt_invalid",
                 "invalid native selection receipt",
@@ -1826,7 +2766,10 @@ impl ResponseThreadMap {
                 .iter()
                 .find(|a| a.lane_id == receipt.lane_id)
                 .cloned();
-            let exact_existing = next.native_selections.iter().any(|r| r == &receipt);
+            let exact_existing = next
+                .native_selections
+                .iter()
+                .any(|r| r.same_effect(&receipt));
             if !exact_existing
                 && (nonce.is_none()
                     || admission
@@ -1872,25 +2815,42 @@ impl ResponseThreadMap {
                     "no original native admission or receipt",
                 ));
             }
-            let mut existing_lane = false;
-            let mut exact = false;
-            for prior in &mut next.native_selections {
-                if prior == &receipt {
-                    exact = true;
-                    continue;
+            let existing_lane = next
+                .native_selections
+                .iter()
+                .any(|r| r.lane_id == receipt.lane_id);
+            let exact = next
+                .native_selections
+                .iter()
+                .any(|r| r.same_effect(&receipt));
+            conflict = next.conflicted(&receipt)
+                || next.native_selections.iter().any(|r| {
+                    !r.same_effect(&receipt)
+                        && (r.lane_id == receipt.lane_id || r.same_head(&receipt))
+                });
+            let mut changed = false;
+            if conflict
+                && !exact
+                && !next
+                    .native_conflicts
+                    .iter()
+                    .any(|r| r.same_effect(&receipt))
+            {
+                if next.native_conflicts.len() >= MAX_ORIGINAL_OPERATIONS {
+                    return Err(ProviderError::unavailable(
+                        "native_selection_store_full",
+                        "contradiction retention quota exhausted",
+                    ));
                 }
-                if prior.lane_id == receipt.lane_id || prior.same_head(&receipt) {
-                    existing_lane |= prior.lane_id == receipt.lane_id;
-                    prior.conflicted = true;
-                    conflict = true;
-                }
+                let mut c = receipt.clone();
+                c.consumer = None;
+                next.native_conflicts.push(c);
+                changed = true;
             }
-            if conflict {
-                receipt.conflicted = true;
-            }
-            let mut changed = conflict;
             if !existing_lane && !exact {
-                next.native_selections.push_back(receipt.clone());
+                let mut original = receipt.clone();
+                original.consumer = admission.as_ref().and_then(|a| a.consumer.clone());
+                next.native_selections.push_back(original);
                 changed = true;
             }
             if !conflict {
@@ -1912,7 +2872,13 @@ impl ResponseThreadMap {
                                 input_len: input.len,
                                 prefix_sha256: input.digest,
                                 native: Some(ThreadBinding {
-                                    response_id: receipt.lane_id.clone(),
+                                    response_id: next
+                                        .originals
+                                        .iter()
+                                        .find(|o| o.lane_id == receipt.lane_id)
+                                        .map(|o| o.response_id.clone())
+                                        .unwrap_or_else(|| receipt.lane_id.clone()),
+                                    lane_id: Some(receipt.lane_id.clone()),
                                     remote_head: Some(receipt.remote_head.clone()),
                                     request_input_len: input.len,
                                     request_input_sha256: input.digest,
@@ -1923,23 +2889,11 @@ impl ResponseThreadMap {
                                 next.entries.remove(pos);
                             }
                             next.entries.push_back((key.clone(), entry));
-                            while next.entries.len() > MAX_RESPONSE_THREADS {
-                                let pos = next
-                                    .entries
-                                    .iter()
-                                    .position(|(k, _)| {
-                                        !next
-                                            .native_admissions
-                                            .iter()
-                                            .any(|a| a.response_key.as_ref() == Some(k))
-                                    })
-                                    .ok_or_else(|| {
-                                        ProviderError::unavailable(
-                                            "response_thread_map_full",
-                                            "all response entries belong to unresolved admissions",
-                                        )
-                                    })?;
-                                next.entries.remove(pos);
+                            if next.entries.len() > MAX_CURRENT_BINDINGS {
+                                return Err(ProviderError::unavailable(
+                                    "response_thread_map_full",
+                                    "current binding quota exhausted",
+                                ));
                             }
                             changed = true;
                         }
@@ -1958,23 +2912,11 @@ impl ResponseThreadMap {
             }
             // Do not evict any selection needed to complete a still-pending
             // original Responses input disposition.
-            while next.native_selections.len() > MAX_RESPONSE_THREADS {
-                let pos = next
-                    .native_selections
-                    .iter()
-                    .position(|r| {
-                        !next
-                            .native_admissions
-                            .iter()
-                            .any(|a| a.lane_id == r.lane_id)
-                    })
-                    .ok_or_else(|| {
-                        ProviderError::unavailable(
-                            "native_selection_store_full",
-                            "all selection receipts belong to unresolved admissions",
-                        )
-                    })?;
-                next.native_selections.remove(pos);
+            if next.native_selections.len() > MAX_ORIGINAL_OPERATIONS {
+                return Err(ProviderError::unavailable(
+                    "native_selection_store_full",
+                    "original lane retention quota exhausted",
+                ));
             }
             Ok(changed)
         })?;
@@ -1991,7 +2933,7 @@ impl ResponseThreadMap {
         entry.chat_id == receipt.chat_id
             && entry.project_id == receipt.selection.project_id
             && entry.native.as_ref().is_some_and(|n| {
-                n.response_id == receipt.lane_id
+                n.original_lane() == receipt.lane_id
                     && n.remote_head.as_deref() == Some(receipt.remote_head.as_str())
             })
     }
@@ -1999,7 +2941,7 @@ impl ResponseThreadMap {
     pub fn record(&self, entries: impl IntoIterator<Item = (String, ThreadEntry)>) -> Result<()> {
         self.update(|next| {
             for (key, entry) in entries {
-                let lane = entry.native.as_ref().map(|n| n.response_id.as_str());
+                let lane = entry.native.as_ref().map(|n| n.original_lane());
                 if next.native_admissions.iter().any(|a| {
                     a.response_key.as_ref() == Some(&key) && Some(a.lane_id.as_str()) != lane
                 }) {
@@ -2031,7 +2973,7 @@ impl ResponseThreadMap {
                 if next
                     .native_selections
                     .iter()
-                    .any(|r| !r.conflicted && Self::response_matches_receipt(&entry, r))
+                    .any(|r| !next.conflicted(r) && Self::response_matches_receipt(&entry, r))
                 {
                     next.native_admissions
                         .retain(|a| Some(a.lane_id.as_str()) != lane);
@@ -2044,23 +2986,11 @@ impl ResponseThreadMap {
                     next.entries.remove(pos);
                 }
                 next.entries.push_back((key, entry));
-                while next.entries.len() > MAX_RESPONSE_THREADS {
-                    let pos = next
-                        .entries
-                        .iter()
-                        .position(|(k, _)| {
-                            !next
-                                .native_admissions
-                                .iter()
-                                .any(|a| a.response_key.as_ref() == Some(k))
-                        })
-                        .ok_or_else(|| {
-                            ProviderError::unavailable(
-                                "response_thread_map_full",
-                                "all response entries belong to unresolved admissions",
-                            )
-                        })?;
-                    next.entries.remove(pos);
+                if next.entries.len() > MAX_CURRENT_BINDINGS {
+                    return Err(ProviderError::unavailable(
+                        "response_thread_map_full",
+                        "current binding quota exhausted",
+                    ));
                 }
             }
             Ok(true)
@@ -2082,10 +3012,10 @@ impl ResponseThreadMap {
             let bytes = serde_json::to_vec(&next).map_err(|err| {
                 ProviderError::internal("response_thread_map_write", err.to_string())
             })?;
-            if bytes.len() > 1_048_576 {
+            if bytes.len() > MAX_STATE_BYTES {
                 return Err(ProviderError::unavailable(
                     "response_thread_map_full",
-                    "response thread map exceeds 1 MiB",
+                    "response thread map exceeds storage bound",
                 ));
             }
             let tmp = path.with_extension(format!("tmp-{}", random_hex(8)?));
@@ -2153,6 +3083,7 @@ mod native_receipt_tests {
             temporary: false,
             prepared: None,
             stop_confirmed: false,
+            consumer: None,
         }
     }
     fn prepared(receipt: &NativeTurnReceipt) -> NativePrepared {
@@ -2284,7 +3215,7 @@ mod native_receipt_tests {
             .unwrap();
         let before = ResponseThreadMap::activation_check(&state, "127.0.0.1:1").unwrap();
         assert_eq!(before["disk_schema"], 3);
-        assert_eq!(before["writer_schema"], 4);
+        assert_eq!(before["writer_schema"], THREAD_SCHEMA_VERSION);
         assert_eq!(fs::read(&path).unwrap(), raw);
         let mut map = ResponseThreadMap::open(&state)
             .unwrap()
@@ -2316,7 +3247,7 @@ mod native_receipt_tests {
         );
         let mut receipt = json!({"component":"providers/chatgpt","component_version":"candidate",
             "component_sha256":image_digest,"state_identity":before["state_identity"],
-            "writer_schema":4,"activation_fence_version":2,"phase":"committed",
+            "writer_schema":THREAD_SCHEMA_VERSION,"activation_fence_version":2,"phase":"committed",
             "activation_id":"0123456789abcdef0123456789abcdef",
             "rollback_version":null,"rollback_sha256":null});
         let write_marker = |receipt: &Value| {
@@ -2393,7 +3324,7 @@ mod native_receipt_tests {
         let a = admission("lane-fixture", None);
         map.reserve_native(a.clone()).unwrap();
         let upgraded = ResponseThreadMap::activation_check(&state, "127.0.0.1:1").unwrap();
-        assert_eq!(upgraded["disk_schema"], 4);
+        assert_eq!(upgraded["disk_schema"], THREAD_SCHEMA_VERSION);
         assert_ne!(upgraded["state_digest"], before["state_digest"]);
         assert_eq!(upgraded["native_pending"], 1);
         assert_eq!(map.activation_status()["activation_idle"], false);
@@ -2425,6 +3356,7 @@ mod native_receipt_tests {
             prefix_sha256: [17; 32],
             native: Some(ThreadBinding {
                 response_id: "resp-old".into(),
+                lane_id: None,
                 remote_head: Some("head-old".into()),
                 request_input_len: 6,
                 request_input_sha256: [13; 32],
@@ -2463,7 +3395,7 @@ mod native_receipt_tests {
         );
         drop(map);
         let disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(disk["schema_version"], 4);
+        assert_eq!(disk["schema_version"], THREAD_SCHEMA_VERSION);
         assert_eq!(disk["native_selections"].as_array().unwrap().len(), 2);
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         let map = ResponseThreadMap::open(&dir).unwrap();
@@ -2476,6 +3408,13 @@ mod native_receipt_tests {
         );
         assert!(map.native_receipt("lane-new").unwrap().conflicted);
         assert!(map.native_receipt("lane-conflict").unwrap().conflicted);
+        let disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            disk["native_selections"][1],
+            serde_json::to_value(&latest).unwrap()
+        );
+        assert_eq!(disk["native_conflicts"].as_array().unwrap().len(), 1);
+
         assert_eq!(
             map.native_bindings("chat-fixture").unwrap(),
             vec![late.value()]
@@ -2489,6 +3428,89 @@ mod native_receipt_tests {
         );
         drop(map);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn original_identity_and_current_binding_survive_beyond_retention_windows() {
+        use crate::{
+            producer::{OriginalRequest, Purpose},
+            project::OwnerIdentity,
+        };
+        let map = ResponseThreadMap::default();
+        let owner = OwnerIdentity {
+            account_id: "account-fixture".into(),
+            user_id: "user-fixture".into(),
+        };
+        let request = |i: usize| OriginalRequest {
+            key: format!("raw:scope:op{i}"),
+            thread_key: format!("raw:scope:thread{i}"),
+            turn_key: format!("raw:scope:op{i}"),
+            purpose: Purpose::Raw,
+            window: None,
+            scope: "scope".into(),
+            fingerprint: sha256_bytes(i.to_string().as_bytes()),
+        };
+        for i in 0..520 {
+            let op = request(i);
+            let response = format!("resp_{i}");
+            let lane = format!("lane_{i}");
+            map.reserve_original(&op, &response, &lane, true, None, &owner)
+                .unwrap();
+            map.bind_original_project(&op, Some("g-p-fixture".into()))
+                .unwrap();
+            let r = receipt(&lane, &format!("head-{i}"), "max");
+            record_fixture(&map, r).unwrap();
+            map.record([(
+                op.thread_key.clone(),
+                ThreadEntry {
+                    chat_id: "chat-fixture".into(),
+                    account_id: Some("account-fixture".into()),
+                    project_id: Some("g-p-fixture".into()),
+                    input_len: 1,
+                    prefix_sha256: [7; 32],
+                    native: Some(ThreadBinding {
+                        response_id: response.clone(),
+                        lane_id: Some(lane),
+                        remote_head: Some(format!("head-{i}")),
+                        request_input_len: 1,
+                        request_input_sha256: [7; 32],
+                        output_unavailable: false,
+                    }),
+                },
+            )])
+            .unwrap();
+            map.settle_original(
+                &op,
+                Some(&json!({"id":response,"status":"completed","output":[]})),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            map.original_result(&request(0)).unwrap_err().code,
+            "original_output_unavailable"
+        );
+        let mut changed = request(0);
+        changed.fingerprint = [3; 32];
+        assert_eq!(
+            map.original_result(&changed).unwrap_err().code,
+            "original_operation_conflict"
+        );
+        assert!(map.get(&request(0).thread_key).is_some());
+        assert!(map.native_receipt("lane_0").is_some());
+        assert_eq!(
+            map.original_result(&request(519)).unwrap().unwrap()["id"],
+            "resp_519"
+        );
+        assert!(map
+            .reserve_original(
+                &request(0),
+                "resp_replay",
+                "lane_replay",
+                true,
+                None,
+                &owner
+            )
+            .is_err());
     }
 
     #[test]
@@ -2507,6 +3529,7 @@ mod native_receipt_tests {
             prefix_sha256: [7; 32],
             native: Some(ThreadBinding {
                 response_id: lane.into(),
+                lane_id: None,
                 remote_head: Some(head.into()),
                 request_input_len: 1,
                 request_input_sha256: [7; 32],

@@ -1724,14 +1724,23 @@
     return entry.result;
   }
 
-  async function listProjects(opts = {}) {
+  async function listProjects(opts = {},accountId=null) {
+    if (opts.expected_account_id!=null||opts.expected_user_id!=null) {
+      if (accountId!=null) return {state:"error",error:"pinned_read_identity_unconfirmed"};
+      const clean={...opts,expected_account_id:null,expected_user_id:null};
+      return withPinnedIdentity(opts,account=>listProjects(clean,account));
+    }
     const limit = Math.max(1, Math.min(100, Number(opts.limit) || DEFAULT_LIMIT));
     const cursor = opts.cursor ? `&cursor=${encodeURIComponent(opts.cursor)}` : "";
-    const res = await apiFetch(`/gizmos/snorlax/sidebar?conversations_per_gizmo=0${cursor}`);
+    const res = await apiFetch(`/gizmos/snorlax/sidebar?conversations_per_gizmo=0${cursor}`,accountId?{headers:{"X-OpenAI-Expected-Account-Id":accountId}}:{});
     if (!res.ok || !res.json) {
       return backendFailure(res);
     }
     const rawItems = Array.isArray(res.json.items) ? res.json.items : [];
+    if (accountId && (!Array.isArray(res.json.items) || rawItems.length>limit ||
+        (res.json.cursor!=null&&(typeof res.json.cursor!=="string"||!res.json.cursor)))) {
+      return {state:"error",error:"project_page_unavailable"};
+    }
     const projects = rawItems.slice(0, limit).map((item) => {
       const g = (item.gizmo && item.gizmo.gizmo) || item.gizmo || item;
       return {
@@ -1762,7 +1771,7 @@
       if (gizmo?.id !== project_id || typeof name !== "string" || !name) {
         return { state: "error", error: "project_identity_unavailable" };
       }
-      return { state: "ok", project_id, name };
+      return { state: "ok", project_id, name, memory_scope:typeof gizmo.memory_scope==="string"?gizmo.memory_scope:null };
     }
     const cursor = opts.cursor ? `&cursor=${encodeURIComponent(opts.cursor)}` : "";
     const res = await apiFetch(
@@ -1791,6 +1800,18 @@
     if (!name) {
       return { state: "error", error: "project_name_required", detail: "non-empty name required" };
     }
+    // Only the Rust original-operation owner invokes this mutation. Verify
+    // the pinned pair before POST and return its assigned ID immediately;
+    // Rust persists that identity before separately requesting readback.
+    const expectedAccount=modelToken(opts.expected_account_id),expectedUser=modelToken(opts.expected_user_id);
+    if (!expectedAccount||!expectedUser) return {state:"error",error:"project_owner_unavailable",pre_dispatch:true};
+    const me=await apiFetch("/me");
+    if (!me.ok||!me.json) return {...backendFailure(me),pre_dispatch:true};
+    const identity=await accountFromMe(me.json);
+    setObservedAccount(identity.accountId,identity.userId);
+    if (identity.accountId!==expectedAccount||identity.userId!==expectedUser) {
+      return {state:"error",error:"project_owner_mismatch",pre_dispatch:true};
+    }
     const payload = {
       name,
       instructions: typeof opts.instructions === "string" ? opts.instructions : "",
@@ -1800,6 +1821,7 @@
     };
     const res = await apiFetch("/projects", {
       method: "POST",
+      headers: {"X-OpenAI-Expected-Account-Id":expectedAccount},
       body: JSON.stringify(payload),
     });
     if (!res.ok || !res.json) {
@@ -1818,7 +1840,8 @@
       res.json.resource ||
       res.json;
     return {
-      state: "ok",
+      state: "assigned",
+      account_id:expectedAccount,user_id:expectedUser,
       project_id: g.id || null,
       name: (g.display && g.display.name) || g.name || name,
       memory_scope: g.memory_scope || null,

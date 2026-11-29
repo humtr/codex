@@ -91,8 +91,33 @@ pub struct ModelConfig {
     pub available: Vec<String>,
 }
 
+/// Explicitly provisioned local producer credential and corpus scope.
+/// The environment value is never emitted in the generated profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProducerRouteConfig {
+    pub credential_env: Option<String>,
+    pub credential_file: Option<PathBuf>,
+    /// Exact stock producer installation ID, not a route label.
+    pub installation_id: Option<String>,
+    pub scope: String,
+    /// Explicit operator attestation of a newly provisioned, unused wire-only
+    /// corpus. Existing persistent producers must not use this mode.
+    #[serde(default)]
+    pub clean_wire_only: bool,
+    /// New producer corpus/session admission is an explicit provisioning decision.
+    /// A route for an existing corpus cannot infer freshness from a missing row.
+    #[serde(default)]
+    pub admit_new_sessions: bool,
+    pub persistent: Option<crate::producer::PersistentRoute>,
+    /// Explicit project scope (including unscoped); absence uses history policy.
+    pub project_scope: Option<crate::producer::ProjectScope>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryConfig {
+    #[serde(default)]
+    pub producer_routes: std::collections::BTreeMap<String, ProducerRouteConfig>,
     pub project_id: Option<String>,
     pub project_name: Option<String>,
     /// Optional explicit ChatGPT Project ID for background utility requests
@@ -121,6 +146,7 @@ fn default_true() -> bool {
 impl Default for HistoryConfig {
     fn default() -> Self {
         Self {
+            producer_routes: Default::default(),
             project_id: None,
             project_name: None,
             utility_project_id: None,
@@ -232,6 +258,35 @@ impl ProviderConfig {
                     self.server.sse_idle_secs
                 ),
             ));
+        }
+        for (route, cfg) in &self.history.producer_routes {
+            let valid_env = cfg.credential_env.as_ref().is_some_and(|name| {
+                !name.is_empty()
+                    && name.len() <= 128
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
+            let valid_file = cfg
+                .credential_file
+                .as_ref()
+                .is_some_and(|path| path.is_absolute());
+            if !crate::producer::token(route)
+                || !crate::producer::token(&cfg.scope)
+                || cfg.credential_env.is_some() == cfg.credential_file.is_some()
+                || !(valid_env || valid_file)
+                || cfg
+                    .installation_id
+                    .as_deref()
+                    .is_some_and(|v| !crate::producer::token(v))
+                || (cfg.clean_wire_only && cfg.persistent.is_some())
+                || cfg.persistent.as_ref().is_some_and(|p| {
+                    !p.sessions_root.is_absolute() || !crate::producer::token(&p.model_provider)
+                })
+            {
+                return Err(ProviderError::bad_request(
+                    "producer_route_invalid",
+                    "invalid configured producer credential or corpus",
+                ));
+            }
         }
         Ok(())
     }

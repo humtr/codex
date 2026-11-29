@@ -13,6 +13,8 @@ mod error;
 mod host;
 mod orch_wake;
 mod presentation;
+mod producer;
+mod project;
 mod responses;
 mod server;
 mod session;
@@ -87,6 +89,7 @@ async fn run() -> Result<()> {
             let mut bind = "127.0.0.1:4319".to_owned();
             let mut model = crate::catalog::FOLLOW_LATEST.to_owned();
             let mut standalone = false;
+            let mut producer_route = None::<String>;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -106,6 +109,10 @@ async fn run() -> Result<()> {
                         model = args[i + 1].clone();
                         i += 2;
                     }
+                    "--producer-route" if i + 1 < args.len() => {
+                        producer_route = Some(args[i + 1].clone());
+                        i += 2;
+                    }
                     "--standalone" => {
                         standalone = true;
                         i += 1;
@@ -116,17 +123,25 @@ async fn run() -> Result<()> {
                     }
                 }
             }
-            let state_dir = match state_override {
-                Some(dir) => dir,
-                None => {
-                    ProviderConfig::load_or_default(cfg_path.as_deref(), &home)?.state_dir(&home)
-                }
-            };
+            let cfg = ProviderConfig::load_or_default(cfg_path.as_deref(), &home)?;
+            let state_dir = state_override.unwrap_or_else(|| cfg.state_dir(&home));
             let catalog_path = state_dir.join("model-catalog.json");
-            print!(
-                "{}",
-                format_codex_profile(&bind, &model, &catalog_path, standalone)
-            );
+            let mut profile = format_codex_profile(&bind, &model, &catalog_path, standalone);
+            if let Some(route) = producer_route {
+                let env = cfg
+                    .history
+                    .producer_routes
+                    .get(&route)
+                    .and_then(|r| r.credential_env.as_deref())
+                    .ok_or_else(|| {
+                        crate::error::ProviderError::bad_request(
+                            "producer_route_unavailable",
+                            "profile route must use a configured environment credential",
+                        )
+                    })?;
+                profile = profile_with_route(profile, &route, env);
+            }
+            print!("{profile}");
             Ok(())
         }
         Some("status") => {
@@ -441,6 +456,15 @@ fn format_codex_profile(bind: &str, model: &str, catalog_path: &Path, standalone
     }
 }
 
+fn profile_with_route(profile: String, route: &str, env: &str) -> String {
+    let headers = format!("http_headers = {{ x-codex-producer-route = {} }}\nenv_http_headers = {{ x-codex-producer-token = {} }}\n\n",
+        serde_json::to_string(route).expect("string"), serde_json::to_string(env).expect("string"));
+    profile.replace(
+        "[model_providers.chatgpt_desktop.capabilities]",
+        &format!("{headers}[model_providers.chatgpt_desktop.capabilities]"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +475,52 @@ mod tests {
     };
     use serde_json::{json, Value};
     use std::sync::Mutex;
+    const FIXTURE_TOKEN: &str = "fixture-producer-secret-owned-tests-only";
+    fn producer_history(mut history: config::HistoryConfig) -> config::HistoryConfig {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("producer-test-{}", config::random_hex(12).unwrap()));
+        config::ensure_private_dir(&dir).unwrap();
+        let file = dir.join("producer.token");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .unwrap()
+            .write_all(FIXTURE_TOKEN.as_bytes())
+            .unwrap();
+        history.auto_project = false;
+        history.producer_routes.insert(
+            "fixture".into(),
+            config::ProducerRouteConfig {
+                credential_env: None,
+                credential_file: Some(file),
+                installation_id: Some("fixture-install".into()),
+                scope: "fixture-scope".into(),
+                clean_wire_only: true,
+                admit_new_sessions: true,
+                persistent: None,
+                project_scope: None,
+            },
+        );
+        history
+    }
+    fn producer_request(id: &str) -> axum::http::request::Builder {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("content-type", "application/json")
+            .header("x-codex-producer-route", "fixture")
+            .header("x-codex-producer-token", FIXTURE_TOKEN)
+            .header("x-codex-operation-id", id)
+    }
+    fn stock_meta(thread: &str, turn: &str, source: &str) -> Value {
+        json!({"installation_id":"fixture-install","thread_id":thread,"session_id":thread,
+            "turn_id":turn,"context_window_id":"window-1","request_kind":"turn","thread_source":source})
+    }
+
     use std::time::Duration;
     use tower_like::oneshot;
 
@@ -459,6 +529,9 @@ mod tests {
         last_send: Mutex<Option<Value>>,
         reply: Value,
         stream_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+        fixture_store: Option<Arc<crate::session::ResponseThreadMap>>,
+        fixture_calls: std::sync::atomic::AtomicUsize,
+        fixture_project_posts: std::sync::atomic::AtomicUsize,
     }
 
     impl MockDriver {
@@ -468,6 +541,9 @@ mod tests {
                 last_send: Mutex::new(None),
                 reply,
                 stream_gate: Mutex::new(None),
+                fixture_store: None,
+                fixture_calls: Default::default(),
+                fixture_project_posts: Default::default(),
             })
         }
     }
@@ -478,7 +554,9 @@ mod tests {
         }
         fn status(&self) -> BoxFuture<'_, Result<Value>> {
             Box::pin(async {
-                Ok(json!({"state":"ok","auth_state":"authenticated","host_running":true}))
+                Ok(
+                    json!({"state":"ok","auth_state":"authenticated","host_running":true,"pinned_send":true,"account":{"account_id":"acct-1","id":"user-1"}}),
+                )
             })
         }
         fn list_chats(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
@@ -500,21 +578,104 @@ mod tests {
                 )
             })
         }
-        fn list_projects(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-            Box::pin(async { Ok(json!({"state":"ok","projects":[{"id":"p1","name":"Work"}]})) })
+        fn list_projects(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
+            Box::pin(async move {
+                Ok(
+                    json!({"state":"ok","projects":[{"id":"p1","name":"Work"}],"next_cursor":null,"identity_verified":true,"account_id":p["expected_account_id"],"user_id":p["expected_user_id"]}),
+                )
+            })
         }
         fn read_project(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
-            Box::pin(
-                async move { Ok(json!({"state":"ok","project_id":p["project_id"],"chats":[]})) },
-            )
+            Box::pin(async move {
+                Ok(
+                    json!({"state":"ok","project_id":p["project_id"],"name":if p["project_id"]=="p2" {"New"} else {"Work"},"chats":[],"identity_verified":true,"account_id":p["expected_account_id"],"user_id":p["expected_user_id"]}),
+                )
+            })
         }
         fn create_project(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
-            Box::pin(async move { Ok(json!({"state":"ok","project_id":"p2","name":p["name"]})) })
+            self.fixture_project_posts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if p["name"] == "Lost" {
+                    return Ok(
+                        json!({"state":"assigned","account_id":p["expected_account_id"],"user_id":p["expected_user_id"]}),
+                    );
+                }
+                Ok(
+                    json!({"state":"assigned","project_id":"p2","name":p["name"],"account_id":p["expected_account_id"],"user_id":p["expected_user_id"]}),
+                )
+            })
         }
         fn send_message(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
-            *self.last_send.lock().unwrap() = Some(p);
-            let r = self.reply.clone();
-            Box::pin(async move { Ok(r) })
+            *self.last_send.lock().unwrap() = Some(p.clone());
+            let mut r = self.reply.clone();
+            // Fixture terminal replies explicitly model the driver's durable
+            // completion signal; never override an injected persistence fault.
+            if r["state"] == "settled" {
+                let field = if p["temporary"] == true {
+                    "temporary_completion_durable"
+                } else {
+                    "selection_durable"
+                };
+                if r.get(field).is_none() {
+                    r[field] = json!(true);
+                }
+            }
+            let n = self
+                .fixture_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            Box::pin(async move {
+                if let Some(store) = &self.fixture_store {
+                    use crate::session::{NativeAdmission, NativePrepared, NativeTurnReceipt};
+                    let str_field = |k: &str| p[k].as_str().map(str::to_owned);
+                    let lane = str_field("lane_id").unwrap();
+                    let nonce = config::random_hex(16).unwrap();
+                    let project = str_field("project_id");
+                    let selection = json!({"scope":"wire_only","picker_verified":false,"account_id":"acct-1","user_id":"user-1",
+                        "project_id":project,"catalog_scope":if project.is_some(){"gizmo"}else{"chat"},"model":"gpt-6-2","thinking_effort":"high"});
+                    store.reserve_native(NativeAdmission {
+                        lane_id: lane.clone(),
+                        nonce: nonce.clone(),
+                        chat_id: str_field("chat_id"),
+                        source_chat: None,
+                        expected_account_id: str_field("expected_account_id"),
+                        expected_user_id: str_field("expected_user_id"),
+                        expected_project_id: project,
+                        strict_project: true,
+                        response_key: str_field("response_key"),
+                        response_input: serde_json::from_value(p["response_input"].clone())
+                            .unwrap(),
+                        temporary: false,
+                        prepared: None,
+                        stop_confirmed: false,
+                        consumer: None,
+                    })?;
+                    let candidate = &p["native_candidate"];
+                    let prepared = NativePrepared::from_value(
+                        &json!({"parent_id":candidate["parent_message_id"],
+                        "inputs":candidate["messages"],"selection":selection}),
+                    )
+                    .unwrap();
+                    store.prepare_native(&lane, &nonce, prepared)?;
+                    let head = format!("fixture-head-{n}");
+                    let receipt=NativeTurnReceipt::from_value(&json!({"state":"settled","selection_settled":true,"generating":false,
+                        "lane_id":lane,"chat_id":"fixture-chat","remote_head":head,"message_id":head,"selection":selection})).unwrap();
+                    store.record_native(receipt, Some(&nonce))?;
+                    r["chat_id"] = json!("fixture-chat");
+                    r["account_id"] = json!("acct-1");
+                    r["remote_head"] = json!(head);
+                    r["message_id"] = json!(head);
+                    r["selection_durable"] = json!(true);
+                    r["assistant_text"] = json!(match n {
+                        1 => "A answer",
+                        2 => "B answer",
+                        3 => "K summary",
+                        _ => "C answer",
+                    });
+                }
+                Ok(r)
+            })
         }
         fn stream_message(
             &self,
@@ -1006,7 +1167,7 @@ mod tests {
         let router = build_router(
             driver.clone(),
             config::ModelConfig::default(),
-            config::HistoryConfig::default(),
+            producer_history(config::HistoryConfig::default()),
             "tok-0123456789abcdef0123456789abcdef".to_owned(),
             Arc::new(RwLock::new(None)),
         );
@@ -1020,10 +1181,7 @@ mod tests {
         });
         let resp = oneshot(
             router,
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
+            producer_request("sse-1")
                 .body(Body::from(req_body.to_string()))
                 .unwrap(),
         )
@@ -1060,155 +1218,511 @@ mod tests {
         assert!(cfg.validate().is_err());
     }
 
-    #[tokio::test]
-    async fn responses_mcp_single_turn_tracks_delta_sessions_and_compaction_handoff() {
-        let driver = MockDriver::new(json!({
-            "state": "settled",
-            "chat_id": "conv-orch-1",
-            "account_id": "acct-orch-1",
-            "remote_head": "head-orch-1",
-            "assistant_text": "All host commands completed in one turn via TermuxShell."
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persistent_producer_original_batch_and_compaction_http() {
+        use axum::extract::ws::{Message, WebSocketUpgrade};
+        use codex_daemon_client::{CodexAuthEvidence, CodexBinding, CodexRoute};
+        use std::sync::atomic::Ordering;
+        let root = std::env::temp_dir().join(format!("p{}", config::random_hex(4).unwrap()));
+        config::ensure_private_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let rollout = root.join("rollout.jsonl");
+        let state = root.join("state");
+        config::ensure_private_dir(&state).unwrap();
+        let sock = root.join("s");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let app=axum::Router::new().route("/",axum::routing::get({
+            let root=root.clone();let rollout=rollout.clone();
+            move |ws:WebSocketUpgrade| {
+                let root=root.clone();let rollout=rollout.clone();
+                async move {ws.on_upgrade(move |mut socket|async move{
+                    while let Some(Ok(Message::Text(msg)))=socket.recv().await {
+                        let v:Value=serde_json::from_str(msg.as_str()).unwrap();
+                        if v["method"]=="initialized"{continue;}
+                        let result=match v["method"].as_str(){
+                            Some("initialize")=>json!({"codexHome":root,"userAgent":"fixture"}),
+                            Some("account/read")=>json!({"requiresOpenaiAuth":false,"account":null}),
+                            Some("thread/read")=>{
+                                assert_eq!(v["params"]["threadId"],"fixture-thread");
+                                assert_eq!(v["params"]["includeTurns"],false);
+                                json!({"thread":{"id":"fixture-thread","status":{"type":"active"},"modelProvider":"fixture-provider","path":rollout}})
+                            },
+                            method=>panic!("unexpected fixture RPC {method:?}"),
+                        };
+                        if socket.send(Message::Text(json!({"id":v["id"],"result":result}).to_string().into())).await.is_err(){break;}
+                    }
+                })}
+            }
         }));
-        let history = config::HistoryConfig {
-            project_id: Some("g-p-test-proj".to_owned()),
-            ..config::HistoryConfig::default()
-        };
-        let router = build_router(
-            driver.clone(),
-            config::ModelConfig::default(),
-            history,
-            "tok-0123456789abcdef0123456789abcdef".to_owned(),
-            Arc::new(RwLock::new(None)),
-        );
-
-        let r1_body = json!({
-            "model": "gpt-6-2",
-            "stream": true,
-            "prompt_cache_key": "sess-orch-1",
-            "reasoning": {"effort": "high"},
-            "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context><cwd>/home/u/prj/codex</cwd></environment_context>"}]},
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect the repo"}]}
-            ]
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
         });
-        let resp1 = oneshot(
-            router.clone(),
+        let mut history = producer_history(Default::default());
+        let route = history.producer_routes.get_mut("fixture").unwrap();
+        route.clean_wire_only = false;
+        route.persistent = Some(crate::producer::PersistentRoute {
+            owner: CodexBinding {
+                route: CodexRoute::Socket { path: sock },
+                reported_home: root.clone(),
+                auth: CodexAuthEvidence {
+                    requires_openai_auth: false,
+                    account_type: None,
+                    user_id: None,
+                },
+            },
+            sessions_root: root.clone(),
+            model_provider: "fixture-provider".into(),
+        });
+        let store = Arc::new(crate::session::ResponseThreadMap::open(&state).unwrap());
+        let mut d = MockDriver::new(json!({"state":"settled","assistant_text":"fixture"}));
+        Arc::get_mut(&mut d).unwrap().fixture_store = Some(store.clone());
+        let router = build_router_with_threads(
+            d.clone(),
+            Default::default(),
+            history,
+            Default::default(),
+            "fixture-control-token".into(),
+            Arc::new(RwLock::new(None)),
+            store.clone(),
+            None,
+            crate::stream::SSE_IDLE,
+        );
+        let raw = |id: &str, text: &str, kind: &str, provenance: &str| {
+            json!({"type":"message","id":id,"role":"user","content":[{"type":"input_text","text":text}],
+            "internal_chat_message_metadata_passthrough":{"turn_id":"turn-1","content_item_kinds":[kind],"content_item_metadata":[{"provenance":{"type":provenance}}]}})
+        };
+        let wire = |v: &Value| {
+            let mut w = v.clone();
+            w.as_object_mut()
+                .unwrap()
+                .remove("internal_chat_message_metadata_passthrough");
+            w
+        };
+        let base = json!({"type":"message","id":"base","role":"developer","content":[{"type":"input_text","text":"base"}]});
+        let env = raw(
+            "env",
+            "environment",
+            "environments.environment_context",
+            "harness",
+        );
+        let a = raw("a", "<environment_context> literal A", "user.text", "user");
+        let b = raw("b", "B", "user.text", "user");
+        let c = raw("c", "C", "user.text", "user");
+        let mut rows = vec![
+            json!({"type":"session_meta","payload":{"id":"fixture-thread","session_id":"fixture-thread","model_provider":"fixture-provider","context_window":{"window_id":"window-1"}}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}),
+            json!({"type":"turn_context","payload":{"turn_id":"turn-1","cwd":root}}),
+            json!({"type":"response_item","payload":env}),
+            json!({"type":"response_item","payload":a}),
+        ];
+        let write = |rows: &[Value]| {
+            std::fs::write(
+                &rollout,
+                rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+            )
+            .unwrap()
+        };
+        write(&rows);
+        let meta = stock_meta("fixture-thread", "turn-1", "user");
+        let body = |input: Vec<Value>| json!({"stream":false,"model":"gpt-6-2","input":input});
+        let send = |m: Value, b: Value| {
+            let router = router.clone();
+            async move {
+                let res = oneshot(
+                    router,
+                    producer_request("ignored")
+                        .header("x-codex-turn-metadata", m.to_string())
+                        .body(Body::from(b.to_string()))
+                        .unwrap(),
+                )
+                .await;
+                let status = res.status();
+                let bytes = to_bytes(res.into_body(), 1_048_576).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+        let first = body(vec![base.clone(), wire(&env), wire(&a)]);
+        let (status, original) = send(meta.clone(), first.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{original}");
+        let p = d.last_send.lock().unwrap().clone().unwrap();
+        assert_eq!(p["native_candidate"]["messages"][1]["hidden"], true);
+        assert_ne!(p["native_candidate"]["messages"][2]["hidden"], true);
+        assert_ne!(original["id"], p["lane_id"]);
+        rows.push(json!({"type":"response_item","payload":b}));
+        write(&rows);
+        let second = body(vec![base.clone(), wire(&env), wire(&a), wire(&b)]);
+        let (status, result) = send(meta.clone(), second.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let p = d.last_send.lock().unwrap().clone().unwrap();
+        assert_eq!(p["native_candidate"]["messages"][0]["parts"], json!(["B"]));
+        assert_eq!(p["native_candidate"]["parent_message_id"], "fixture-head-1");
+        let (status, replay) = send(meta.clone(), first.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay, original);
+        assert_eq!(d.fixture_calls.load(Ordering::SeqCst), 2);
+        let mut kmeta = meta.clone();
+        kmeta["request_kind"] = json!("compaction");
+        kmeta["compaction"] = json!({"trigger":"auto","reason":"context_limit","implementation":"responses","phase":"mid_turn","strategy":"memento"});
+        let mut kbody = second.clone();
+        kbody["input"].as_array_mut().unwrap().push(json!({"type":"message","role":"user","content":[{"type":"input_text","text":"checkpoint"}]}));
+        let (status, k) = send(kmeta.clone(), kbody.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{k}");
+        let (status, replay) = send(kmeta, kbody).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(k, replay);
+        let mut invalid = second.clone();
+        invalid["input"].as_array_mut().unwrap().push(wire(&c));
+        rows.push(json!({"type":"response_item","payload":c}));
+        write(&rows);
+        let (status, _) = send(meta.clone(), invalid).await;
+        assert_ne!(status, StatusCode::OK);
+        assert_eq!(d.fixture_calls.load(Ordering::SeqCst), 3);
+        rows.pop();
+        let summary="Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\nK summary";
+        let replacement = vec![
+            raw(
+                "env2",
+                "new context",
+                "environments.environment_context",
+                "harness",
+            ),
+            a.clone(),
+            b.clone(),
+            raw("summary", summary, "compaction.summary", "harness"),
+        ];
+        let facts = vec![
+            json!({"client_authored":false}),
+            json!({"client_authored":false,"retained_source":{"complete":true,"id":{"message_id":"a","turn_id":"turn-1","role":"user"}}}),
+            json!({"client_authored":false,"retained_source":{"complete":true,"id":{"message_id":"b","turn_id":"turn-1","role":"user"}}}),
+            json!({"client_authored":false}),
+        ];
+        rows.push(json!({"type":"compacted","payload":{"previous_window_id":"window-1","window_id":"window-2",
+            "compaction_response_id":k["id"],"message":summary,"replacement_history":replacement,"replacement_history_metadata":facts}}));
+        rows.push(json!({"type":"response_item","payload":c}));
+        write(&rows);
+        let mut nextmeta = meta.clone();
+        nextmeta["context_window_id"] = json!("window-2");
+        let mut input = vec![base];
+        input.extend(replacement.iter().map(wire));
+        input.push(wire(&c));
+        let next = body(input);
+        let (status, result) = send(nextmeta, next).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let p = d.last_send.lock().unwrap().clone().unwrap();
+        assert_eq!(p["native_candidate"]["messages"][0]["parts"], json!(["C"]));
+        assert_eq!(p["native_candidate"]["parent_message_id"], "fixture-head-3");
+        assert_eq!(d.fixture_calls.load(Ordering::SeqCst), 4);
+        server.abort();
+        drop(router);
+        drop(d);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while Arc::strong_count(&store) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(store);
+        let reopened = crate::session::ResponseThreadMap::open(&state).unwrap();
+        assert!(reopened
+            .current_response_key(result["id"].as_str().unwrap())
+            .is_some());
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_consumer_receipt_ack_http_is_exact_and_restart_safe() {
+        let root = std::env::temp_dir().join(format!("ack{}", config::random_hex(6).unwrap()));
+        config::ensure_private_dir(&root).unwrap();
+        let state = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+        let driver = MockDriver::new(json!({"state":"in_progress"}));
+        let router = build_router_with_threads(
+            driver.clone(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            "fixture-control-token".into(),
+            Arc::new(RwLock::new(None)),
+            state.clone(),
+            None,
+            crate::stream::SSE_IDLE,
+        );
+        let key = "fixture-private-consumer-key-0123456789";
+        let key_digest: String = crate::session::sha256_bytes(key.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let send = json!({"lane_id":"ack-lane","prompt":"authorized test","strict_project":true,"project_id":null,
+            "expected_account_id":"acct-1","expected_user_id":"user-1",
+            "consumer":{"consumer_id":"work/fixture".replace('/',"-"),"ack_key_sha256":key_digest}});
+        let request = |media: &str| {
             Request::builder()
                 .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("thread-id", "thread-orch-1")
-                .body(Body::from(r1_body.to_string()))
+                .uri("/control/send")
+                .header("authorization", "Bearer fixture-control-token")
+                .header("content-type", media)
+                .body(Body::from(send.to_string()))
+                .unwrap()
+        };
+        assert_ne!(
+            oneshot(
+                router.clone(),
+                request("application/vnd.codex.selection-v2")
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            oneshot(
+                router.clone(),
+                request("application/vnd.codex.selection-v3")
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        let passed = driver.last_send.lock().unwrap().clone().unwrap();
+        let fence = crate::cdp::NativeLaneFence::new(&passed).unwrap();
+        state.reserve_native(fence.admission().clone()).unwrap();
+        let selection = json!({"scope":"wire_only","picker_verified":false,"account_id":"acct-1","user_id":"user-1","project_id":null,
+            "catalog_scope":"chat","model":"gpt-6-2","thinking_effort":"high"});
+        let prepared=crate::session::NativePrepared::from_value(&json!({"parent_id":"parent","inputs":[{"id":"input","role":"user"}],"selection":selection})).unwrap();
+        state
+            .prepare_native("ack-lane", fence.nonce(), prepared)
+            .unwrap();
+        let receipt=crate::session::NativeTurnReceipt::from_value(&json!({"state":"settled","generating":false,"selection_settled":true,
+            "lane_id":"ack-lane","chat_id":"ack-chat","remote_head":"ack-head","message_id":"ack-head","selection":selection})).unwrap();
+        state
+            .record_native(receipt.clone(), Some(fence.nonce()))
+            .unwrap();
+        let read = oneshot(
+            router.clone(),
+            Request::builder()
+                .uri("/control/originals/ack-lane")
+                .header("authorization", "Bearer fixture-control-token")
+                .body(Body::empty())
                 .unwrap(),
         )
         .await;
-        assert_eq!(resp1.status(), StatusCode::OK);
-        let sse1 = String::from_utf8(
-            to_bytes(resp1.into_body(), 1024 * 1024)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
+        assert_eq!(read.status(), StatusCode::OK);
+        let public: Value =
+            serde_json::from_slice(&to_bytes(read.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(public["consumer_receipt"]["acknowledged"], false);
+        assert_eq!(public["output_unavailable"], true);
+        assert!(!public.to_string().contains(key));
+        let digest = public["consumer_receipt"]["receipt_digest"].clone();
+        let mut ack = json!({"consumer_id":"work-fixture","receipt_digest":digest,"ack_key":"wrong-but-long-enough-to-validate-12345","commit_id":"event-1"});
+        let call = |router: axum::Router, body: Value| async move {
+            let response = oneshot(
+                router,
+                Request::builder()
+                    .method("POST")
+                    .uri("/control/originals/ack-lane")
+                    .header("authorization", "Bearer fixture-control-token")
+                    .header("content-type", "application/vnd.codex.consumer-ack-v1")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            let status = response.status();
+            let value: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            (status, value)
+        };
+        assert_ne!(call(router.clone(), ack.clone()).await.0, StatusCode::OK);
+        ack["ack_key"] = json!(key);
+        let (status, committed) = call(router.clone(), ack.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{committed}");
+        assert_eq!(committed["consumer_receipt"]["acknowledged"], true);
+        assert_eq!(committed["consumer_receipt"]["receipt_digest"], digest);
+        state.record_native(receipt, None).unwrap();
+        let mut conflict = ack.clone();
+        conflict["commit_id"] = json!("event-2");
+        assert_ne!(call(router.clone(), conflict).await.0, StatusCode::OK);
+        drop(router);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while Arc::strong_count(&state) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
         .unwrap();
-        assert!(sse1.contains("All host commands completed in one turn via TermuxShell."));
+        drop(state);
+        drop(driver);
+        let reopened = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+        let router = build_router_with_threads(
+            MockDriver::new(json!({})),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            "fixture-control-token".into(),
+            Arc::new(RwLock::new(None)),
+            reopened.clone(),
+            None,
+            crate::stream::SSE_IDLE,
+        );
+        let (status, repeated) = call(router, ack).await;
+        assert_eq!(status, StatusCode::OK, "{repeated}");
+        assert_eq!(committed, repeated);
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
-        let sent1 = driver.last_send.lock().unwrap().clone().unwrap();
-        assert_eq!(sent1["project_id"], "g-p-test-proj");
-        assert_eq!(sent1["reasoning_effort"], "high");
-        assert!(sent1.get("local_function_signatures").is_none());
-        let msgs1 = sent1["native_candidate"]["messages"].as_array().unwrap();
-        assert_eq!(msgs1[0]["hidden"], true);
-        assert_eq!(msgs1[1]["role"], "user");
-        assert_eq!(msgs1[2]["role"], "developer");
-        assert!(msgs1[2]["parts"][0]
+    #[tokio::test]
+    async fn original_project_control_replay_and_lost_identity() {
+        use std::sync::atomic::Ordering;
+        let d = MockDriver::new(json!({"state":"settled"}));
+        let router = build_router(
+            d.clone(),
+            Default::default(),
+            Default::default(),
+            "fixture-control-token".into(),
+            Arc::new(RwLock::new(None)),
+        );
+        let send = |id: &str, name: &str| {
+            let router = router.clone();
+            let body = json!({"operation_id":id,"name":name});
+            async move {
+                let res = oneshot(
+                    router,
+                    Request::builder()
+                        .method("POST")
+                        .uri("/control/projects")
+                        .header("authorization", "Bearer fixture-control-token")
+                        .header("content-type", "application/vnd.codex.project-v1")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await;
+                let status = res.status();
+                let bytes = to_bytes(res.into_body(), 65536).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+        let (status, original) = send("create1", "New").await;
+        assert_eq!(status, StatusCode::OK, "{original}");
+        let (status, replay) = send("create1", "New").await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(original, replay);
+        assert_ne!(send("create1", "Changed").await.0, StatusCode::OK);
+        assert_eq!(d.fixture_project_posts.load(Ordering::SeqCst), 1);
+        assert_ne!(send("create2", "Lost").await.0, StatusCode::OK);
+        assert_ne!(send("create2", "Lost").await.0, StatusCode::OK);
+        assert_ne!(send("create3", "Lost").await.0, StatusCode::OK);
+        assert_eq!(d.fixture_project_posts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn original_http_terminal_publication_requires_durable_native_disposition() {
+        use std::sync::atomic::Ordering;
+        for stream in [false, true] {
+            let driver = MockDriver::new(json!({
+                "state":"settled","chat_id":"fixture-chat",
+                "account_id":"acct-1","remote_head":"fixture-head",
+                "assistant_text":"not durably settled","selection_durable":false
+            }));
+            let router = build_router(
+                driver.clone(),
+                Default::default(),
+                producer_history(Default::default()),
+                "fixture-token".into(),
+                Arc::new(RwLock::new(None)),
+            );
+            let body = json!({"stream":stream,"input":"original request"});
+            let request = || {
+                producer_request("publication-fault")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            };
+            let first = oneshot(router.clone(), request()).await;
+            if stream {
+                let bytes = to_bytes(first.into_body(), 65536).await.unwrap();
+                let sse = std::str::from_utf8(&bytes).unwrap();
+                assert!(sse.contains("response.failed"), "{sse}");
+                assert!(!sse.contains("response.completed"), "{sse}");
+            } else {
+                assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let retry = oneshot(router, request()).await;
+            assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_mcp_single_turn_tracks_delta_sessions_and_compaction_handoff() {
+        let driver = MockDriver::new(json!({"state":"settled","chat_id":"conv-orch-1",
+            "account_id":"acct-1","remote_head":"head-1","assistant_text":"All host commands completed in one turn via TermuxShell."}));
+        let history = producer_history(config::HistoryConfig {
+            project_id: Some("g-p-test-proj".into()),
+            ..Default::default()
+        });
+        let router = build_router(
+            driver.clone(),
+            Default::default(),
+            history,
+            "fixture-control-token".into(),
+            Arc::new(RwLock::new(None)),
+        );
+        let body = json!({"model":"gpt-6-2","stream":false,"reasoning":{"effort":"high"},
+            "input":[{"role":"user","content":"<environment_context><cwd>/home/u/prj/codex</cwd></environment_context>"},
+                     {"role":"user","content":"Inspect the repo"}]});
+        let first = oneshot(
+            router.clone(),
+            producer_request("ordinary-1")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let first = to_bytes(first.into_body(), 65536).await.unwrap();
+        let sent = driver.last_send.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["project_id"], "g-p-test-proj");
+        assert_eq!(sent["reasoning_effort"], "high");
+        assert!(sent.get("local_function_signatures").is_none());
+        let msgs = sent["native_candidate"]["messages"].as_array().unwrap();
+        assert_ne!(msgs[0]["hidden"], true);
+        assert_eq!(msgs[1]["role"], "user");
+        assert!(!msgs[2]["parts"][0]
             .as_str()
             .unwrap()
             .contains("/home/u/prj/codex"));
-
-        // Round 2 with same thread-id reuses conv-orch-1 and forwards only the new user delta.
-        let mut r2_body = r1_body.clone();
-        r2_body["input"].as_array_mut().unwrap().push(json!({
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "Now run tests"}]
-        }));
-        let resp2 = oneshot(
+        *driver.last_send.lock().unwrap() = None;
+        let retry = oneshot(
             router.clone(),
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("thread-id", "thread-orch-1")
-                .body(Body::from(r2_body.to_string()))
+            producer_request("ordinary-1")
+                .body(Body::from(body.to_string()))
                 .unwrap(),
         )
         .await;
-        assert_eq!(resp2.status(), StatusCode::OK);
-        let sent2 = driver.last_send.lock().unwrap().clone().unwrap();
-        assert_eq!(sent2["chat_id"], "conv-orch-1");
-        let msgs2 = sent2["native_candidate"]["messages"].as_array().unwrap();
-        assert_eq!(msgs2[0]["role"], "user");
-        assert_eq!(msgs2[0]["parts"][0], "Now run tests");
-        assert!(!msgs2.iter().any(|m| m["parts"][0]
-            .as_str()
-            .unwrap_or("")
-            .contains("Inspect the repo")));
-
-        // Compacted input without previous_response_id starts a fresh ChatGPT chat cleanly.
-        let r3_body = json!({
-            "model": "gpt-6-2",
-            "stream": true,
-            "prompt_cache_key": "sess-orch-1",
-            "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Compacted summary of prior work"}]},
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continue after compaction"}]}
-            ]
-        });
-        let resp3 = oneshot(
+        assert_eq!(retry.status(), StatusCode::OK);
+        assert_eq!(to_bytes(retry.into_body(), 65536).await.unwrap(), first);
+        assert!(driver.last_send.lock().unwrap().is_none());
+        let altered = json!({"stream":false,"input":"changed"});
+        let conflict = oneshot(
+            router.clone(),
+            producer_request("ordinary-1")
+                .body(Body::from(altered.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+        let mut compact = stock_meta("thread-compact", "turn-1", "user");
+        compact["request_kind"] = json!("compaction");
+        compact["compaction"] = json!({"trigger":"auto","reason":"context_limit","implementation":"responses","phase":"mid_turn","strategy":"memento"});
+        let refused = oneshot(
             router,
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("thread-id", "thread-orch-1")
-                .body(Body::from(r3_body.to_string()))
+            producer_request("ignored")
+                .header("x-codex-turn-metadata", compact.to_string())
+                .body(Body::from(body.to_string()))
                 .unwrap(),
         )
         .await;
-        assert_eq!(resp3.status(), StatusCode::OK);
-        let sent3 = driver.last_send.lock().unwrap().clone().unwrap();
-        assert!(sent3["chat_id"].is_null());
-
-        // Background Transcript Title Generation MUST use temporary chat and omit project_id!
-        let title_body = json!({
-            "model": "gpt-6-sol-wm",
-            "stream": false,
-            "instructions": "Transcript Title Generation: generate a concise title for this conversation.",
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": "Hello"}]}]
-        });
-        let resp_title = oneshot(
-            build_router(
-                driver.clone(),
-                config::ModelConfig::default(),
-                config::HistoryConfig {
-                    project_id: Some("g-p-test-proj".to_owned()),
-                    ..config::HistoryConfig::default()
-                },
-                "tok-0123456789abcdef0123456789abcdef".to_owned(),
-                Arc::new(RwLock::new(None)),
-            ),
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .body(Body::from(title_body.to_string()))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp_title.status(), StatusCode::OK);
-        let sent_title = driver.last_send.lock().unwrap().clone().unwrap();
-        assert!(sent_title["project_id"].is_null());
-        assert_eq!(sent_title["temporary"], true);
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(driver.last_send.lock().unwrap().is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1305,8 +1819,12 @@ mod tests {
                 Some("test-session".to_owned()),
                 body,
             )
-            .await
-            .unwrap();
+            .await;
+            if round == 2 {
+                assert_eq!(response.unwrap_err().code, "native_context_mismatch");
+                break;
+            }
+            let response = response.unwrap();
             let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
             let sse = std::str::from_utf8(&bytes).unwrap();
             assert!(sse.contains("response.completed"));
@@ -1637,7 +2155,7 @@ wire_api = "responses"
         let router = build_router_with_threads(
             driver.clone(),
             Default::default(),
-            Default::default(),
+            producer_history(Default::default()),
             config::McpConfig {
                 bridge_guidance: false,
                 ..Default::default()
@@ -1703,7 +2221,7 @@ wire_api = "responses"
         let request_body =
             json!({"input":"ordinary fixture","stream":true,"prompt_cache_key":"fixture"})
                 .to_string();
-        let request=format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",request_body.len(),request_body);
+        let request=format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nx-codex-producer-route: fixture\r\nx-codex-producer-token: {FIXTURE_TOKEN}\r\nx-codex-operation-id: activation-test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",request_body.len(),request_body);
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut bytes = Vec::new();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1781,7 +2299,11 @@ wire_api = "responses"
                 Box::pin(async { true })
             }
             fn status(&self) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok"})) })
+                Box::pin(async {
+                    Ok(
+                        json!({"state":"ok","auth_state":"authenticated","pinned_send":true,"account":{"account_id":"acct-1","id":"user-1"}}),
+                    )
+                })
             }
             fn list_chats(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok"})) })
@@ -1817,7 +2339,7 @@ wire_api = "responses"
                 Box::pin(async move {
                     if p.get("lane_id")
                         .and_then(Value::as_str)
-                        .is_some_and(|s| s.starts_with("resp_"))
+                        .is_some_and(|s| s.starts_with("lane_"))
                     {
                         stopped.store(true, Ordering::Release);
                     }
@@ -1850,7 +2372,7 @@ wire_api = "responses"
         let router = build_router(
             driver,
             config::ModelConfig::default(),
-            config::HistoryConfig::default(),
+            producer_history(config::HistoryConfig::default()),
             "tok-0123456789abcdef0123456789abcdef".to_owned(),
             Arc::new(RwLock::new(None)),
         );
@@ -1863,12 +2385,14 @@ wire_api = "responses"
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let body = json!({"model":"auto","stream":true,"input":"long task"}).to_string();
         let req = format!(
-            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nx-codex-producer-route: fixture\r\nx-codex-producer-token: {FIXTURE_TOKEN}\r\nx-codex-operation-id: cancel-test\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         );
         stream.write_all(req.as_bytes()).await.unwrap();
-        started.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
         // Drop the client TCP stream mid-turn!
         drop(stream);
 
@@ -1894,6 +2418,9 @@ wire_api = "responses"
             reply: json!({"state":"settled","assistant_text":"ok","tool_calls":[]}),
             last_send: std::sync::Mutex::new(None),
             stream_gate: Mutex::new(None),
+            fixture_store: None,
+            fixture_calls: Default::default(),
+            fixture_project_posts: Default::default(),
         });
         let router = build_router(
             driver,
@@ -2488,10 +3015,10 @@ wire_api = "responses"
                 ],
                 ..config::ModelConfig::default()
             },
-            config::HistoryConfig {
+            producer_history(config::HistoryConfig {
                 project_id: Some("g-p-user-proj".to_owned()),
                 ..config::HistoryConfig::default()
-            },
+            }),
             "tok-0123456789abcdef0123456789abcdef".to_owned(),
             Arc::new(RwLock::new(None)),
         );
@@ -2504,17 +3031,14 @@ wire_api = "responses"
                 {"role": "developer", "content": [{"type": "input_text", "text": "## Memory Writing Agent: Phase 1"}]}
             ]
         });
-        for metadata in [
-            r#"{"request_kind":"memory","thread_source":"memory_consolidation","turn_trigger":"memory_consolidation"}"#,
-            r#"{"request_kind":"memories","thread_source":"memories"}"#,
-            r#"{"request_kind":"title_gen","thread_source":"title_gen"}"#,
-        ] {
+        for (i, source) in ["memory_consolidation", "memories", "thread_title"]
+            .into_iter()
+            .enumerate()
+        {
+            let metadata = stock_meta(&format!("utility-{i}"), "utility-turn", source).to_string();
             let resp_mem = oneshot(
                 router.clone(),
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/responses")
-                    .header("content-type", "application/json")
+                producer_request("ignored")
                     .header("x-codex-turn-metadata", metadata)
                     .body(Body::from(mem_body.to_string()))
                     .unwrap(),
@@ -2543,13 +3067,10 @@ wire_api = "responses"
         });
         let resp_user = oneshot(
             router,
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
+            producer_request("user-1")
                 .header(
                     "x-codex-turn-metadata",
-                    r#"{"request_kind":"turn","thread_source":"user","turn_trigger":"exec"}"#,
+                    stock_meta("ordinary-thread", "ordinary-turn", "user").to_string(),
                 )
                 .body(Body::from(user_body.to_string()))
                 .unwrap(),
@@ -2578,10 +3099,10 @@ wire_api = "responses"
         }));
         let threads = Arc::new(crate::responses::ResponseThreadMap::default());
         for metadata in [
-            json!({"request_kind":"title_gen"}),
+            json!({"request_kind":"turn","thread_source":"thread_title"}),
             json!({"request_kind":"turn", "thread_source":"thread_title"}),
-            json!({"request_kind":"memory"}),
-            json!({"request_kind":"guardian"}),
+            json!({"request_kind":"turn","thread_source":"memory_consolidation"}),
+            json!({"request_kind":"turn","thread_source":"guardian_review","subagent_kind":"guardian"}),
         ] {
             for stream in [true, false] {
                 let response = crate::responses::handle_responses_with_metadata(
@@ -2631,103 +3152,54 @@ wire_api = "responses"
     #[tokio::test]
     async fn stock_utility_provenance_isolated_without_rewriting_model_intent() {
         let driver = MockDriver::new(
-            json!({"state":"settled","chat_id":"utility-fixture","assistant_text":"fixture"}),
+            json!({"state":"settled","chat_id":"fixture","assistant_text":"fixture"}),
         );
         let router = build_router(
             driver.clone(),
             Default::default(),
-            config::HistoryConfig {
-                project_id: Some("g-p-fixture".into()),
-                ..Default::default()
-            },
-            "fixture-control-token".to_owned(),
+            producer_history(Default::default()),
+            "fixture-control-token".into(),
             Arc::new(RwLock::new(None)),
         );
-        let cases = [
-            (
-                json!({"x-codex-turn-metadata":r#"{"request_kind":"turn","thread_source":"guardian_review"}"#}),
-                None,
-                None,
-                true,
-            ),
-            (
-                json!({"x-codex-turn-metadata":r#"{"request_kind":"turn","subagent_kind":"memory_consolidation"}"#}),
-                None,
-                None,
-                true,
-            ),
-            (
-                json!({"x-openai-subagent":"guardian"}),
-                Some("collab_spawn"),
-                None,
-                true,
-            ),
-            (json!({}), Some("memory_consolidation"), None, true),
-            (json!({}), None, Some("true"), true),
-            // Body/compatibility conflict must not override its canonical
-            // counterpart, or turn compaction into a disposable utility.
-            (
-                json!({"x-openai-subagent":"collab_spawn"}),
-                Some("guardian"),
-                None,
-                false,
-            ),
-            (
-                json!({"x-codex-turn-metadata":r#"{"request_kind":"compaction"}"#}),
-                Some("guardian"),
-                Some("true"),
-                false,
-            ),
-            (
-                json!({"x-openai-subagent":"compact"}),
-                Some("memory_consolidation"),
-                None,
-                false,
-            ),
-            (
-                json!({"x-codex-turn-metadata":r#"{"request_kind":"turn","thread_source":"user","x-openai-memgen-request":true}"#}),
-                None,
-                None,
-                false,
-            ),
-        ];
-        for (i, (client_metadata, subagent, memgen, temporary)) in cases.into_iter().enumerate() {
-            let mut req = Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json");
-            if let Some(s) = subagent {
-                req = req.header("x-openai-subagent", s);
-            }
-            if let Some(s) = memgen {
-                req = req.header("x-openai-memgen-request", s);
-            }
-            let body = json!({"input":"Ordinary fixture, no prompt classifier match","stream":false,
-                "model":"future-reasoner","reasoning":{"effort":"future-power"},"prompt_cache_key":format!("fixture-{i}"),
-                "client_metadata":client_metadata});
+        for (i, source) in ["thread_title", "memory_consolidation", "user"]
+            .into_iter()
+            .enumerate()
+        {
+            let meta = stock_meta(&format!("fixture-{i}"), "turn", source);
+            let body = json!({"input":"Generate a concise task title","stream":false,"model":"future-reasoner",
+                "reasoning":{"effort":"future-power"},"client_metadata":{"x-codex-turn-metadata":meta.to_string()}});
             let response = oneshot(
                 router.clone(),
-                req.body(Body::from(body.to_string())).unwrap(),
+                producer_request("ignored")
+                    .header("x-codex-turn-metadata", meta.to_string())
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
             )
             .await;
-            assert_eq!(response.status(), StatusCode::OK, "case {i}");
+            assert_eq!(response.status(), StatusCode::OK, "{source}");
             let sent = driver.last_send.lock().unwrap().clone().unwrap();
             assert_eq!(
                 sent["temporary"].as_bool().unwrap_or(false),
-                temporary,
-                "case {i}"
+                source != "user"
             );
             assert_eq!(sent["model"], "future-reasoner");
             assert_eq!(sent["reasoning_effort"], "future-power");
-            assert_eq!(
-                sent["project_id"],
-                if temporary {
-                    Value::Null
-                } else {
-                    json!("g-p-fixture")
-                }
-            );
         }
+        let mut child = stock_meta("child", "child-turn", "guardian_review");
+        child["subagent_kind"] = json!("guardian");
+        child["session_id"] = json!("parent");
+        child["parent_thread_id"] = json!("parent");
+        let response = oneshot(
+            router,
+            producer_request("ignored")
+                .header("x-codex-turn-metadata", child.to_string())
+                .body(Body::from(
+                    json!({"input":"fixture","stream":false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
@@ -2739,7 +3211,7 @@ wire_api = "responses"
         let router = build_router(
             driver.clone(),
             Default::default(),
-            Default::default(),
+            producer_history(Default::default()),
             "fixture-control-token".to_owned(),
             Arc::new(RwLock::new(None)),
         );
@@ -2747,18 +3219,28 @@ wire_api = "responses"
             "stream":false,
             "input":[{"role":"user","content":"Structured title fixture"}],
             "client_metadata":{
-                "x-codex-turn-metadata":json!({"request_kind":"turn","thread_source":"thread_title"}).to_string()
+                "x-codex-turn-metadata":stock_meta("title-thread","title-turn","thread_title").to_string()
             }
         });
         let response = oneshot(
-            router,
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
+            router.clone(),
+            producer_request("ignored")
                 .header(
                     "x-codex-turn-metadata",
                     r#"{"request_kind":"turn","thread_source":"user"}"#,
+                )
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(driver.last_send.lock().unwrap().is_none());
+        let response = oneshot(
+            router,
+            producer_request("ignored")
+                .header(
+                    "x-codex-turn-metadata",
+                    stock_meta("title-thread", "title-turn", "thread_title").to_string(),
                 )
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -3001,11 +3483,6 @@ wire_api = "responses"
         };
         for (metadata, format) in [
             (json!({"request_kind":"compaction"}), Value::Null),
-            (
-                json!({"request_kind":"turn","thread_source":" Compaction "}),
-                Value::Null,
-            ),
-            (json!({"turn_trigger":"context_compaction"}), Value::Null),
             (
                 json!({"request_kind":"turn"}),
                 json!({"type":"json_schema","name":"fixture","schema":{"type":"object"}}),
