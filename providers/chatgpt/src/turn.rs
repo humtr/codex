@@ -58,13 +58,26 @@ fn matches_utility_prompt(lower: &str) -> bool {
 fn matches_utility_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "title" | "thread_title" | "memory" | "memories" | "guardian" | "auto_review"
+        "title"
+            | "thread_title"
+            | "memory"
+            | "memories"
+            | "guardian"
+            | "guardian_review"
+            | "auto_review"
     ) || kind.starts_with("title_")
         || kind.starts_with("memory_")
 }
 
-fn metadata_kinds(meta: &Value) -> [String; 3] {
-    ["request_kind", "thread_source", "turn_trigger"].map(|key| {
+fn metadata_kinds(meta: &Value) -> [String; 5] {
+    [
+        "request_kind",
+        "thread_source",
+        "turn_trigger",
+        "subagent_kind",
+        "x-openai-subagent",
+    ]
+    .map(|key| {
         meta.get(key)
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -92,7 +105,9 @@ pub fn is_background_utility_request(turn_meta: Option<&Value>, body: &Value) ->
         {
             return false;
         }
-        if kinds.iter().any(|kind| matches_utility_kind(kind)) {
+        if kinds.iter().any(|kind| matches_utility_kind(kind))
+            || meta["x-openai-memgen-request"] == true
+        {
             return true;
         }
     }

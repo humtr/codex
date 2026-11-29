@@ -3,13 +3,16 @@
 //! Every `/control/*` endpoint requires `Authorization: Bearer <token>` matching
 //! the `0600` token at `<state_dir>/control.token` in constant time.
 
-use crate::config::{constant_time_eq, ModelConfig};
+use crate::catalog::sync_catalog_from_status;
+use crate::config::constant_time_eq;
 use crate::driver::DriverBackend;
 use crate::error::{ProviderError, Result};
-use crate::responses::{sync_catalog_from_status, LiveModelSet};
+use crate::session::{ResponseThreadMap, TitleAdmission, TitleIntent};
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
-    http::{header, HeaderMap},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -23,9 +26,8 @@ pub struct ControlState {
     pub driver: Arc<dyn DriverBackend>,
     pub token: Arc<str>,
     pub catalog_path: Option<PathBuf>,
-    pub model_cfg: Arc<ModelConfig>,
-    pub live_models: LiveModelSet,
     pub parallel_tool_calls: bool,
+    pub threads: Arc<ResponseThreadMap>,
 }
 
 fn require_bearer(headers: &HeaderMap, expected: &str) -> Result<()> {
@@ -85,11 +87,22 @@ struct ListChatsQuery {
 #[derive(Deserialize)]
 struct ReadChatQuery {
     limit: Option<u64>,
+    expected_account_id: Option<String>,
+    expected_user_id: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RenameBody {
-    title: String,
+    title_attempt_id: String,
+    phase: String,
+    title_nonce: Option<String>,
+    title: Option<String>,
+    expected_account_id: Option<String>,
+    expected_user_id: Option<String>,
+    expected_project_id: Option<String>,
+    #[serde(default)]
+    strict_project: bool,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +110,8 @@ struct ListProjectsQuery {
     metadata_only: Option<bool>,
     limit: Option<u64>,
     cursor: Option<String>,
+    expected_account_id: Option<String>,
+    expected_user_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -122,13 +137,7 @@ async fn get_status(
         return Ok(Json(st.driver.account_status().await?));
     }
     let status = st.driver.status().await?;
-    sync_catalog_from_status(
-        st.catalog_path.as_deref(),
-        &status,
-        &st.model_cfg,
-        Some(&st.live_models),
-        st.parallel_tool_calls,
-    );
+    sync_catalog_from_status(st.catalog_path.as_deref(), &status, st.parallel_tool_calls);
     Ok(Json(status))
 }
 
@@ -160,6 +169,21 @@ fn is_safe_control_id(id: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
 }
 
+fn scoped_read_args(account: Option<String>, user: Option<String>) -> Result<Value> {
+    match (account, user) {
+        (None, None) => Ok(json!({})),
+        (Some(account), Some(user))
+            if is_safe_control_id(&account) && is_safe_control_id(&user) =>
+        {
+            Ok(json!({"expected_account_id":account,"expected_user_id":user}))
+        }
+        _ => Err(ProviderError::bad_request(
+            "pinned_read_identity_invalid",
+            "both exact account and user pins are required",
+        )),
+    }
+}
+
 async fn read_chat(
     State(st): State<ControlState>,
     headers: HeaderMap,
@@ -174,32 +198,174 @@ async fn read_chat(
         ));
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    Ok(Json(
-        st.driver
-            .read_chat(json!({ "chat_id": id, "limit": limit }))
-            .await?,
-    ))
+    let mut args = scoped_read_args(q.expected_account_id, q.expected_user_id)?;
+    args["chat_id"] = json!(id);
+    args["limit"] = json!(limit);
+    Ok(Json(st.driver.read_chat(args).await?))
 }
+
+const TITLE_MEDIA_TYPE: &str = "application/vnd.codex.title-v2";
 
 async fn rename_chat(
     State(st): State<ControlState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<RenameBody>,
-) -> Result<Json<Value>> {
+    bytes: Bytes,
+) -> Result<Response> {
     require_bearer(&headers, &st.token)?;
-    let title = body.title.trim();
-    if !is_safe_control_id(&id) || title.is_empty() || title.len() > 200 {
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some(TITLE_MEDIA_TYPE)
+    {
+        return Ok((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({"state":"error","error":"title_authority_generation_mismatch"})),
+        )
+            .into_response());
+    }
+    let raw: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| ProviderError::bad_request("invalid_rename_request", "invalid rename JSON"))?;
+    let project_present = raw.get("expected_project_id").is_some();
+    let body: RenameBody = serde_json::from_value(raw)
+        .map_err(|_| ProviderError::bad_request("invalid_rename_request", "invalid rename JSON"))?;
+    if !is_safe_control_id(&id)
+        || body.title_attempt_id.len() != 64
+        || !body
+            .title_attempt_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return Err(ProviderError::bad_request(
             "invalid_rename_request",
-            "chat_id and non-empty title <= 200 bytes required",
+            "invalid title attempt identity",
         ));
     }
-    Ok(Json(
-        st.driver
-            .rename_chat(json!({ "chat_id": id, "title": title }))
-            .await?,
-    ))
+    if body.phase != "prepare" {
+        let nonce = body
+            .title_nonce
+            .as_deref()
+            .filter(|n| {
+                n.len() == 32
+                    && n.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .ok_or_else(|| {
+                ProviderError::bad_request(
+                    "invalid_rename_request",
+                    "exact prepared title nonce required",
+                )
+            })?;
+        if !matches!(body.phase.as_str(), "execute" | "observe")
+            || body.title.is_some()
+            || body.expected_account_id.is_some()
+            || body.expected_user_id.is_some()
+            || body.strict_project
+            || project_present
+        {
+            return Err(ProviderError::bad_request(
+                "invalid_rename_request",
+                "execution/observation addresses only the exact original token",
+            ));
+        }
+        // Every durable title transition participates in the same installed
+        // generation fence as native turn admission. In particular, do not
+        // record an attempted execution while activation owns the store.
+        let permit = st.threads.activation_permit()?;
+        return match st.threads.admit_title(
+            &id,
+            &body.title_attempt_id,
+            nonce,
+            body.phase == "observe",
+        )? {
+            TitleAdmission::Refused(receipt) => Ok(Json(receipt).into_response()),
+            TitleAdmission::Existing(intent, nonce, receipt) => {
+                if receipt["title_receipt_durable"] == true {
+                    Ok(Json(receipt).into_response())
+                } else {
+                    Ok(Json(observe_title(&st, &intent, &nonce).await?).into_response())
+                }
+            }
+            TitleAdmission::Start(intent, nonce) => {
+                let pending = intent.pending(&nonce);
+                // The prepared-token transition was fsynced before the
+                // page invocation. HTTP cancellation cannot release it.
+                let task = tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut result =
+                        match st.driver.rename_chat(intent.page_args(&nonce, false)).await {
+                            Ok(result) => result,
+                            Err(_) => return Ok(intent.pending(&nonce)),
+                        };
+                    if result["pre_dispatch"] == true
+                        && matches!(
+                            result["error"].as_str(),
+                            Some(
+                                "model_authority_generation_mismatch"
+                                    | "title_authority_generation_mismatch"
+                                    | "title_page_capacity"
+                            )
+                        )
+                    {
+                        result["title_attempt_id"] = json!(intent.title_attempt_id);
+                        result["title_nonce"] = json!(nonce);
+                        result["chat_id"] = json!(intent.chat_id);
+                        result["title_effect_settled"] = json!(true);
+                    }
+                    st.threads.settle_title(&intent, &nonce, result)
+                });
+                Ok(Json(match task.await {
+                    Ok(result) => result?,
+                    Err(_) => pending,
+                })
+                .into_response())
+            }
+        };
+    }
+    if body.title_nonce.is_some() {
+        return Err(ProviderError::bad_request(
+            "invalid_rename_request",
+            "preparation does not accept an execution token",
+        ));
+    }
+    let title = body.title.as_deref().unwrap_or("").trim();
+    let args = scoped_read_args(body.expected_account_id, body.expected_user_id)?;
+    if body
+        .expected_project_id
+        .as_deref()
+        .is_some_and(|p| !is_safe_control_id(p))
+        || (body.expected_project_id.is_some() && !body.strict_project)
+        || (body.strict_project && (!project_present || args["expected_account_id"].is_null()))
+    {
+        return Err(ProviderError::bad_request(
+            "invalid_rename_scope",
+            "strict project scope requires exact identity pins",
+        ));
+    }
+    let intent = TitleIntent {
+        title_attempt_id: body.title_attempt_id,
+        chat_id: id,
+        title: title.to_owned(),
+        expected_account_id: args["expected_account_id"].as_str().map(str::to_owned),
+        expected_user_id: args["expected_user_id"].as_str().map(str::to_owned),
+        expected_project_id: body.expected_project_id,
+        strict_project: body.strict_project,
+    };
+    if !intent.valid() {
+        return Err(ProviderError::bad_request(
+            "invalid_rename_request",
+            "invalid title or scope",
+        ));
+    }
+    let _permit = st.threads.activation_permit()?;
+    Ok(Json(st.threads.prepare_title(&intent)?).into_response())
+}
+
+async fn observe_title(st: &ControlState, intent: &TitleIntent, nonce: &str) -> Result<Value> {
+    match st.driver.rename_chat(intent.page_args(nonce, true)).await {
+        Ok(result) => st.threads.settle_title(intent, nonce, result),
+        Err(_) => Ok(intent.pending(nonce)),
+    }
 }
 
 async fn list_projects(
@@ -209,6 +375,12 @@ async fn list_projects(
 ) -> Result<Json<Value>> {
     require_bearer(&headers, &st.token)?;
     let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    if q.expected_account_id.is_some() || q.expected_user_id.is_some() {
+        return Err(ProviderError::bad_request(
+            "pinned_read_identity_invalid",
+            "use an exact project read for identity evidence",
+        ));
+    }
     Ok(Json(
         st.driver
             .list_projects(json!({ "limit": limit, "cursor": q.cursor }))
@@ -230,11 +402,12 @@ async fn read_project(
         ));
     }
     let limit = q.limit.unwrap_or(20).clamp(1, 100);
-    Ok(Json(
-        st.driver
-            .read_project(json!({ "project_id": id, "limit": limit, "cursor": q.cursor, "metadata_only": q.metadata_only }))
-            .await?,
-    ))
+    let mut args = scoped_read_args(q.expected_account_id, q.expected_user_id)?;
+    args["project_id"] = json!(id);
+    args["limit"] = json!(limit);
+    args["cursor"] = json!(q.cursor);
+    args["metadata_only"] = json!(q.metadata_only);
+    Ok(Json(st.driver.read_project(args).await?))
 }
 
 async fn create_project(
@@ -265,44 +438,82 @@ async fn create_project(
     Ok(Json(st.driver.create_project(params).await?))
 }
 
+const SELECTION_MEDIA_TYPE: &str = "application/vnd.codex.selection-v1";
+const PINNED_USER_SELECTION_MEDIA_TYPE: &str = "application/vnd.codex.selection-v2";
+
 async fn send_message(
     State(st): State<ControlState>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>> {
+    bytes: Bytes,
+) -> Result<Response> {
     require_bearer(&headers, &st.token)?;
-    if let Some(cid) = body.get("chat_id").and_then(Value::as_str) {
-        if !is_safe_control_id(cid) {
+    let media = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let pinned_user = media == Some(PINNED_USER_SELECTION_MEDIA_TYPE);
+    if !pinned_user && media != Some(SELECTION_MEDIA_TYPE) {
+        return Ok((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({
+                "state":"error","error":"model_authority_generation_mismatch","pre_dispatch":true
+            })),
+        )
+            .into_response());
+    }
+    let body: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| ProviderError::bad_request("invalid_arguments", "invalid send JSON"))?;
+    if !body.is_object() || !body["lane_id"].as_str().is_some_and(is_safe_control_id) {
+        return Err(ProviderError::bad_request(
+            "invalid_lane_id",
+            "send requires an original lane ID",
+        ));
+    }
+    for name in ["strict_project", "orch_wake", "preserve_selection"] {
+        if body.get(name).is_some_and(|v| !v.is_boolean()) {
             return Err(ProviderError::bad_request(
-                "invalid_chat_id",
-                "invalid chat_id",
+                "invalid_arguments",
+                format!("{name} must be boolean"),
             ));
         }
     }
-    if let Some(pid) = body.get("project_id").and_then(Value::as_str) {
-        if !is_safe_control_id(pid) {
-            return Err(ProviderError::bad_request(
-                "invalid_project_id",
-                "invalid project_id",
-            ));
-        }
-    }
-    if let Some(lid) = body.get("lane_id").and_then(Value::as_str) {
-        if !is_safe_control_id(lid) {
-            return Err(ProviderError::bad_request(
-                "invalid_lane_id",
-                "invalid lane_id",
-            ));
-        }
-    }
-    if let Some(account) = body
-        .get("expected_account_id")
-        .filter(|value| !value.is_null())
+    if body["strict_project"] == true
+        && (!body["expected_account_id"]
+            .as_str()
+            .is_some_and(is_safe_control_id)
+            || body.get("project_id").is_none())
     {
-        if !account.as_str().is_some_and(is_safe_control_id) {
+        return Err(ProviderError::bad_request(
+            "invalid_arguments",
+            "strict scope requires account and project binding",
+        ));
+    }
+    // A v2 caller requires the complete original user/account/project
+    // authority. A v1 request must not imply this stronger guarantee.
+    if (pinned_user
+        && (body["strict_project"] != true
+            || !body["expected_user_id"]
+                .as_str()
+                .is_some_and(is_safe_control_id)))
+        || (!pinned_user && !body["expected_user_id"].is_null())
+    {
+        return Err(ProviderError::bad_request(
+            "invalid_arguments",
+            "pinned user selection requires selection-v2 and exact account, user and project",
+        ));
+    }
+    for name in [
+        "chat_id",
+        "project_id",
+        "expected_account_id",
+        "expected_user_id",
+    ] {
+        if body
+            .get(name)
+            .is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(is_safe_control_id))
+        {
             return Err(ProviderError::bad_request(
-                "invalid_expected_account_id",
-                "expected_account_id must be a valid account id",
+                "invalid_arguments",
+                format!("invalid {name}"),
             ));
         }
     }
@@ -325,35 +536,57 @@ async fn send_message(
                 "chat_id": body.get("chat_id"),
                 "project_id": body.get("project_id"),
                 "expected_account_id": body.get("expected_account_id"),
+                "expected_user_id": body.get("expected_user_id"),
                 "prompt": prompt,
                 "model": body.get("model"),
                 "reasoning_effort": body.get("reasoning_effort"),
                 "wait_ms": wait_ms,
-                "orch_wake": body["orch_wake"] == true
+                "orch_wake": body["orch_wake"] == true,
+                "strict_project": body["strict_project"] == true,
+                "preserve_selection": body["preserve_selection"] == true
             }))
             .await?,
-    ))
+    )
+    .into_response())
 }
+
+const OBSERVATION_MEDIA_TYPE: &str = "application/vnd.codex.observation-v1";
 
 async fn observe_chat(
     State(st): State<ControlState>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>> {
+    bytes: Bytes,
+) -> Result<Response> {
     require_bearer(&headers, &st.token)?;
-    if let Some(cid) = body.get("chat_id").and_then(Value::as_str) {
-        if !is_safe_control_id(cid) {
-            return Err(ProviderError::bad_request(
-                "invalid_chat_id",
-                "invalid chat_id",
-            ));
-        }
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some(OBSERVATION_MEDIA_TYPE)
+    {
+        return Ok((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({
+                "state":"error","error":"observation_authority_generation_mismatch"
+            })),
+        )
+            .into_response());
     }
-    if let Some(lid) = body.get("lane_id").and_then(Value::as_str) {
-        if !is_safe_control_id(lid) {
+    let body: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| ProviderError::bad_request("invalid_arguments", "invalid observation JSON"))?;
+    if !body.is_object() || body.get("local_only").is_some_and(|v| !v.is_boolean()) {
+        return Err(ProviderError::bad_request(
+            "invalid_arguments",
+            "observation requires an object and boolean local_only",
+        ));
+    }
+    for name in ["chat_id", "lane_id"] {
+        if body
+            .get(name)
+            .is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(is_safe_control_id))
+        {
             return Err(ProviderError::bad_request(
-                "invalid_lane_id",
-                "invalid lane_id",
+                "invalid_arguments",
+                format!("invalid {name}"),
             ));
         }
     }
@@ -365,7 +598,8 @@ async fn observe_chat(
                 "local_only": body["local_only"] == true
             }))
             .await?,
-    ))
+    )
+    .into_response())
 }
 
 #[derive(Deserialize, Default)]

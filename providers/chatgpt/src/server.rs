@@ -8,15 +8,13 @@ use crate::config::{HistoryConfig, McpConfig, ModelConfig};
 use crate::control::{control_router, ControlState};
 use crate::driver::DriverBackend;
 use crate::error::Result;
-use crate::responses::{
-    handle_models, handle_responses_with_metadata, new_live_model_set, LiveModelSet,
-    ResponseThreadMap,
-};
+use crate::responses::{handle_models, handle_responses_with_metadata, ResponseThreadMap};
 use crate::viewer::{viewer_router, ViewerSlot};
 use axum::{
-    extract::State,
-    http::HeaderMap,
-    response::Response,
+    extract::{Request, State},
+    http::{HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -33,7 +31,6 @@ struct AppState {
     mcp_cfg: Arc<McpConfig>,
     threads: Arc<ResponseThreadMap>,
     catalog_path: Option<PathBuf>,
-    live_models: LiveModelSet,
     sse_idle: Duration,
 }
 
@@ -52,7 +49,7 @@ pub fn build_router(
         McpConfig::default(),
         control_token,
         viewer_slot,
-        ResponseThreadMap::default(),
+        Arc::new(ResponseThreadMap::default()),
         None,
         crate::stream::SSE_IDLE,
     )
@@ -66,12 +63,10 @@ pub fn build_router_with_threads(
     mcp_cfg: McpConfig,
     control_token: String,
     viewer_slot: ViewerSlot,
-    threads: ResponseThreadMap,
+    threads: Arc<ResponseThreadMap>,
     catalog_path: Option<PathBuf>,
     sse_idle: Duration,
 ) -> Router {
-    let live_models =
-        new_live_model_set(model_cfg.available.iter().cloned(), catalog_path.as_deref());
     let model_cfg = Arc::new(model_cfg);
     let parallel_tool_calls = false;
     let app_state = AppState {
@@ -79,9 +74,8 @@ pub fn build_router_with_threads(
         model_cfg: Arc::clone(&model_cfg),
         history_cfg: Arc::new(history_cfg),
         mcp_cfg: Arc::new(mcp_cfg),
-        threads: Arc::new(threads),
+        threads: Arc::clone(&threads),
         catalog_path: catalog_path.clone(),
-        live_models: Arc::clone(&live_models),
         sse_idle,
     };
     let v1_router = Router::new()
@@ -94,34 +88,53 @@ pub fn build_router_with_threads(
         driver,
         token: control_token.into(),
         catalog_path,
-        model_cfg,
-        live_models,
         parallel_tool_calls,
+        threads: Arc::clone(&threads),
     });
 
     v1_router
         .merge(ctrl_router)
         .merge(viewer_router(viewer_slot))
+        .layer(middleware::from_fn_with_state(threads, activation_fence))
+}
+
+async fn activation_fence(
+    State(threads): State<Arc<ResponseThreadMap>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.method() == Method::GET && request.uri().path() == "/healthz" {
+        return next.run(request).await;
+    }
+    // Keep the shared permit through all planning and synchronous
+    // dispatch. The Responses owner task also retains its own permit
+    // when it outlives the HTTP handler.
+    let _permit = match threads.activation_permit() {
+        Ok(permit) => permit,
+        Err(err) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "state":"error","error":err.code,"detail":err.detail,"pre_dispatch":true
+                })),
+            )
+                .into_response()
+        }
+    };
+    next.run(request).await
 }
 
 async fn healthz(State(st): State<AppState>) -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "service": "chatgpt-provider",
-        "version": env!("CARGO_PKG_VERSION"),
-        "host_running": st.driver.host_running().await
-    }))
+    let mut health = st.threads.activation_status();
+    health["ok"] = json!(true);
+    health["service"] = json!("chatgpt-provider");
+    health["version"] = json!(env!("CARGO_PKG_VERSION"));
+    health["host_running"] = json!(st.driver.host_running().await);
+    Json(health)
 }
 
 async fn v1_models(State(st): State<AppState>) -> Json<Value> {
-    handle_models(
-        Arc::clone(&st.driver),
-        &st.model_cfg,
-        st.catalog_path.as_deref(),
-        Some(&st.live_models),
-        false,
-    )
-    .await
+    handle_models(Arc::clone(&st.driver), st.catalog_path.as_deref(), false).await
 }
 
 async fn v1_responses(
@@ -143,7 +156,7 @@ async fn v1_responses(
             .ok()
             .filter(Value::is_object)
     };
-    let turn_metadata = body["client_metadata"]["x-codex-turn-metadata"]
+    let mut turn_metadata = body["client_metadata"]["x-codex-turn-metadata"]
         .as_str()
         .and_then(parse_metadata)
         .or_else(|| {
@@ -152,6 +165,33 @@ async fn v1_responses(
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_metadata)
         });
+    // The independently produced compatibility fields are not fields
+    // inside the Codex-owned JSON blob. Normalize their proven wire
+    // sources once, without deriving a model selection from them.
+    let subagent = body["client_metadata"]["x-openai-subagent"]
+        .as_str()
+        .or_else(|| {
+            headers
+                .get("x-openai-subagent")
+                .and_then(|v| v.to_str().ok())
+        })
+        .filter(|s| !s.is_empty() && s.len() <= 128);
+    let memgen = headers
+        .get("x-openai-memgen-request")
+        .and_then(|v| v.to_str().ok())
+        == Some("true");
+    if subagent.is_some() || memgen || turn_metadata.is_some() {
+        let meta = turn_metadata.get_or_insert_with(|| serde_json::json!({}));
+        let obj = meta.as_object_mut().expect("parsed metadata object");
+        obj.remove("x-openai-subagent");
+        obj.remove("x-openai-memgen-request");
+        if let Some(source) = subagent {
+            obj.insert("x-openai-subagent".into(), Value::String(source.into()));
+        }
+        if memgen {
+            obj.insert("x-openai-memgen-request".into(), Value::Bool(true));
+        }
+    }
     handle_responses_with_metadata(
         Arc::clone(&st.driver),
         &st.model_cfg,
@@ -160,7 +200,6 @@ async fn v1_responses(
         Arc::clone(&st.threads),
         session_hint,
         turn_metadata,
-        Some(&st.live_models),
         st.sse_idle,
         body,
     )

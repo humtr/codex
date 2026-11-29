@@ -5,13 +5,7 @@
 //! `local_function_names` while ChatGPT executes registered remote MCP
 //! connectors server-side inside that single turn.
 
-#[cfg(test)]
-use crate::catalog::CatalogModel;
-pub use crate::catalog::{
-    build_codex_model_catalog, fallback_catalog_models, new_live_model_set,
-    resolve_dispatch_model_and_effort, set_catalog_parallel_tool_calls, sync_catalog_from_status,
-    sync_model_catalog_file, LiveModelSet,
-};
+use crate::catalog::{build_codex_model_catalog, sync_catalog_from_status, FOLLOW_LATEST};
 pub use crate::session::ResponseThreadMap;
 
 use crate::cdp::lane_channel;
@@ -42,45 +36,21 @@ use tokio::sync::mpsc;
 
 pub async fn handle_models(
     driver: Arc<dyn DriverBackend>,
-    model_cfg: &ModelConfig,
     catalog_path: Option<&Path>,
-    live_models: Option<&LiveModelSet>,
     parallel_tool_calls: bool,
 ) -> Json<Value> {
-    let mut ids: Vec<String> = model_cfg.available.clone();
-    if let Ok(st) = driver.status().await {
-        if st.get("state").and_then(Value::as_str) == Some("ok") {
-            sync_catalog_from_status(
-                catalog_path,
-                &st,
-                model_cfg,
-                live_models,
-                parallel_tool_calls,
-            );
-            let live = crate::catalog::catalog_models_from_status(&st);
-            if !live.is_empty() {
-                let catalog = build_codex_model_catalog(&live, model_cfg, parallel_tool_calls);
-                let visible: Vec<String> = catalog["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|entry| entry.get("visibility").and_then(Value::as_str) == Some("list"))
-                    .filter_map(|entry| entry.get("slug").and_then(Value::as_str))
-                    .map(ToOwned::to_owned)
-                    .collect();
-                if !visible.is_empty() {
-                    ids = visible;
-                }
-            }
-        }
+    let catalog = match driver.status().await {
+        Ok(st) => sync_catalog_from_status(catalog_path, &st, parallel_tool_calls),
+        Err(_) => None,
     }
-    let data: Vec<Value> = ids
+    .unwrap_or_else(|| build_codex_model_catalog(&[], parallel_tool_calls));
+    let data: Vec<Value> = catalog["models"]
+        .as_array()
         .into_iter()
-        .map(|id| {
+        .flatten()
+        .map(|model| {
             json!({
-                "id": id,
-                "object": "model",
-                "created": 0,
+                "id": model["slug"], "object": "model", "created": 0,
                 "owned_by": "chatgpt-desktop"
             })
         })
@@ -93,22 +63,20 @@ pub async fn handle_models(
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_responses(
     driver: Arc<dyn DriverBackend>,
-    model_cfg: &ModelConfig,
+    _model_cfg: &ModelConfig,
     history_cfg: &HistoryConfig,
     threads: Arc<ResponseThreadMap>,
     session_hint: Option<String>,
-    live_models: Option<&LiveModelSet>,
     body: Value,
 ) -> Result<Response> {
     handle_responses_with_metadata(
         driver,
-        model_cfg,
+        _model_cfg,
         history_cfg,
         &McpConfig::default(),
         threads,
         session_hint,
         None,
-        live_models,
         SSE_IDLE,
         body,
     )
@@ -118,60 +86,37 @@ pub async fn handle_responses(
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_responses_with_metadata(
     driver: Arc<dyn DriverBackend>,
-    model_cfg: &ModelConfig,
+    _model_cfg: &ModelConfig,
     history_cfg: &HistoryConfig,
     mcp_cfg: &McpConfig,
     threads: Arc<ResponseThreadMap>,
     session_hint: Option<String>,
     turn_metadata: Option<Value>,
-    live_models: Option<&LiveModelSet>,
     sse_idle: Duration,
     body: Value,
 ) -> Result<Response> {
-    let requested_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&model_cfg.default)
-        .to_owned();
+    let requested_model = body.get("model").filter(|v| !v.is_null());
     let requested_effort = body
         .get("reasoning")
         .and_then(|r| r.get("effort"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned);
-    let known_slugs = live_models
-        .and_then(|lock| lock.read().ok().map(|guard| guard.clone()))
-        .unwrap_or_else(|| {
-            model_cfg
-                .available
-                .iter()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
-    let utility = is_background_utility_request(turn_metadata.as_ref(), &body);
-    let (mut model, mut effort) = resolve_dispatch_model_and_effort(
-        &requested_model,
-        requested_effort.as_deref(),
-        &known_slugs,
-    );
-    if utility {
-        let preferred_instant = format!("{}-instant", requested_model.trim().to_ascii_lowercase());
-        if known_slugs.contains(&preferred_instant) {
-            model = preferred_instant;
-            effort = None;
-        } else if let Some(instant) = known_slugs.iter().filter(|s| s.ends_with("-instant")).max() {
-            model = instant.clone();
-            effort = None;
-        } else if !known_slugs.is_empty()
-            && !known_slugs.contains(&model)
-            && !matches!(model.as_str(), "auto" | "research")
-        {
-            model = model_cfg.default.clone();
-            effort = None;
+        .filter(|v| !v.is_null());
+    for (name, value) in [
+        ("model", requested_model),
+        ("reasoning.effort", requested_effort),
+    ] {
+        if value.is_some_and(|v| {
+            !v.as_str()
+                .is_some_and(|s| !s.trim().is_empty() && s.len() <= 128)
+        }) {
+            return Err(crate::error::ProviderError::bad_request(
+                "model_selection_invalid",
+                format!("invalid {name}"),
+            ));
         }
     }
+    let model = requested_model.and_then(Value::as_str);
+    let effort = requested_effort.and_then(Value::as_str);
+    let utility = is_background_utility_request(turn_metadata.as_ref(), &body);
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(true);
     let resp_id = format!("resp_{}", random_hex(8)?);
     let lane_id = resp_id.clone();
@@ -186,7 +131,8 @@ pub async fn handle_responses_with_metadata(
             Some("json_schema" | "json_object")
         );
     let assembly = TurnAssembly::new(preserve_text);
-    let mut encoder = ResponsesEncoder::new(resp_id.clone(), requested_model);
+    let mut encoder =
+        ResponsesEncoder::new(resp_id.clone(), model.unwrap_or(FOLLOW_LATEST).to_owned());
     encoder.input_tokens = estimate_tokens(&json!([body["input"], body["instructions"]]));
 
     if utility {
@@ -267,6 +213,11 @@ pub async fn handle_responses_with_metadata(
 
     let mut prior = session_key.as_deref().and_then(|key| threads.get(key));
     let expected_account = prior.as_ref().and_then(|e| e.account_id.clone());
+    let selection_source_chat = prior.as_ref().map(|e| e.chat_id.clone());
+    let selection_continuation = prior.is_some();
+    // Compaction may need a new native chat, not a new session selection or
+    // project. Preserve the previous owner's destination and pair.
+    let bound_project = prior.as_ref().map(|e| e.project_id.clone());
     let cwd = extract_workspace_cwd(&body, turn_metadata.as_ref());
     let active_connectors = if mcp_cfg.bridge_guidance && mcp_cfg.preferred_connectors.is_empty() {
         threads.active_mcp_connectors(&driver).await
@@ -287,8 +238,8 @@ pub async fn handle_responses_with_metadata(
         prior = None;
     }
 
-    let effective_project_id = if let Some(entry) = &prior {
-        entry.project_id.clone()
+    let effective_project_id = if let Some(project) = bound_project {
+        project
     } else if let Some(explicit) = turn_metadata
         .as_ref()
         .and_then(|m| m.get("project_id"))
@@ -329,6 +280,10 @@ pub async fn handle_responses_with_metadata(
         "model": model,
         "reasoning_effort": effort,
         "is_continuation": prior.is_some(),
+        "selection_continuation": selection_continuation,
+        "selection_source_chat": if plan.fresh_handoff {selection_source_chat} else {None},
+        "response_key":session_key.clone().unwrap_or_else(||format!("response:{resp_id}")),
+        "response_input":{"len":plan.input_len,"digest":plan.input_digest},
         "native_candidate": {
             "messages": plan.messages,
             "parent_message_id": plan.parent
@@ -368,7 +323,9 @@ async fn dispatch_responses_turn(
     stream: bool,
     sse_idle: Duration,
 ) -> Result<Response> {
+    let activation = threads.activation_permit()?;
     if !stream {
+        let _activation = activation;
         let _lease = lease;
         let mut cancel_guard = CancelTurnGuard::new(Arc::clone(&driver), lane_id);
         let driver_res = driver.send_message(send_payload).await?;
@@ -396,6 +353,7 @@ async fn dispatch_responses_turn(
         let _ = tx.try_send(format_sse_frame(&frame));
     }
     tokio::spawn(async move {
+        let _activation = activation;
         let _lease = lease;
         let mut cancel = CancelTurnGuard::new(Arc::clone(&driver), lane_id);
         let (event_tx, mut event_rx) = lane_channel();
@@ -514,62 +472,69 @@ use axum::body::Body;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::CatalogModel;
     use crate::cdp::{StreamEvent, StreamItemKind};
     use crate::stream::ContentState;
     use crate::turn::{format_mcp_bridge_directive, TurnPlan, TurnStrategy};
-    use std::collections::HashSet;
 
     #[test]
     fn model_catalog_sets_1m_context_and_800k_auto_compact() {
-        let models = vec![
-            CatalogModel {
-                slug: "gpt-6-2".into(),
-                title: Some("GPT-6.2".into()),
-                description: Some("Flagship".into()),
-                max_tokens: Some(52_815),
-                tags: vec![],
-            },
-            CatalogModel {
-                slug: "gpt-6-2-thinking".into(),
-                title: Some("GPT-6.2".into()),
-                description: None,
-                max_tokens: Some(262_144),
-                tags: vec![],
-            },
-            CatalogModel {
-                slug: "gpt-6.2-sol-wm".into(),
-                title: Some("GPT-6.2 Sol".into()),
-                description: None,
-                max_tokens: Some(262_144),
-                tags: vec![],
-            },
-        ];
-        let catalog = build_codex_model_catalog(&models, &ModelConfig::default(), false);
+        let models = vec![CatalogModel {
+            slug: "future-reasoner".into(),
+            title: "Future Reasoner".into(),
+            description: Some("Flagship".into()),
+            max_tokens: Some(52_815),
+            efforts: vec!["standard".into(), "max".into(), "ultra".into()],
+            allows_no_effort: false,
+            default_effort: Some("standard".into()),
+        }];
+        let catalog = build_codex_model_catalog(&models, false);
         let list = catalog["models"].as_array().unwrap();
-        let entry = list.iter().find(|m| m["slug"] == "gpt-6-2").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["slug"], FOLLOW_LATEST);
+        assert!(list[0]["default_reasoning_level"].is_null());
+        assert_eq!(list[0]["supported_reasoning_levels"], json!([]));
+        let entry = &list[1];
+        assert_eq!(entry["slug"], "future-reasoner");
         assert_eq!(entry["visibility"], "list");
         assert_eq!(entry["context_window"], 1_000_000);
         assert_eq!(entry["effective_context_window_percent"], 95);
         assert_eq!(entry["auto_compact_token_limit"], 800_000);
         assert_eq!(entry["supports_parallel_tool_calls"], false);
         assert_eq!(entry["supports_reasoning_summary_parameter"], true);
-        let wm = list.iter().find(|m| m["slug"] == "gpt-6.2-sol-wm").unwrap();
-        assert_eq!(wm["visibility"], "hide");
+        assert_eq!(entry["default_reasoning_level"], "medium");
+        let efforts: Vec<_> = entry["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["effort"].as_str().unwrap())
+            .collect();
+        assert_eq!(efforts, ["medium", "max", "chatgpt-native:ultra"]);
     }
 
     #[test]
-    fn resolve_dispatch_routes_effort_variants() {
-        let known: HashSet<String> = ["gpt-6-2", "gpt-6-2-instant", "gpt-6-2-thinking"]
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .collect();
+    fn catalog_does_not_invent_family_or_effort_capabilities() {
+        let models = vec![CatalogModel {
+            slug: "nonstandard-fast".into(),
+            title: "Fast".into(),
+            description: None,
+            max_tokens: None,
+            efforts: vec![],
+            allows_no_effort: true,
+            default_effort: None,
+        }];
+        let catalog = build_codex_model_catalog(&models, false);
+        let rows = catalog["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["slug"], "nonstandard-fast");
+        assert_eq!(rows[1]["supported_reasoning_levels"], json!([]));
+        assert!(rows[1]["default_reasoning_level"].is_null());
         assert_eq!(
-            resolve_dispatch_model_and_effort("gpt-6-2", Some("high"), &known),
-            ("gpt-6-2-thinking".to_owned(), Some("high".to_owned()))
-        );
-        assert_eq!(
-            resolve_dispatch_model_and_effort("gpt-6-2", Some("none"), &known),
-            ("gpt-6-2-instant".to_owned(), None)
+            build_codex_model_catalog(&[], false)["models"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
     }
 
@@ -925,7 +890,26 @@ mod tests {
     #[test]
     fn default_model_config_avoids_hardcoded_versions_and_bridge_includes_orch() {
         let cfg = ModelConfig::default();
-        assert_eq!(cfg.available, vec!["auto"]);
+        assert!(
+            cfg.available.is_empty(),
+            "configuration is not model capability evidence"
+        );
+        assert_eq!(cfg.default, crate::catalog::FOLLOW_LATEST);
+        assert!(
+            cfg.reasoning_effort.is_empty(),
+            "omission is not a deliberate effort"
+        );
+        let projection = crate::catalog::build_codex_model_catalog(&[], false);
+        assert_eq!(projection["models"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            projection["models"][0]["slug"],
+            crate::catalog::FOLLOW_LATEST
+        );
+        assert_eq!(
+            projection["models"][0]["supported_reasoning_levels"],
+            json!([])
+        );
+        assert!(projection["models"][0]["default_reasoning_level"].is_null());
         let guide = crate::turn::format_mcp_bridge_directive(
             Some("/data/data/com.termux/files/home/prj/codex"),
             &[],

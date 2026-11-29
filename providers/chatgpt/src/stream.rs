@@ -685,6 +685,14 @@ impl ResponsesEncoder {
         assembly: &mut TurnAssembly,
         settled: &Value,
     ) -> Result<(Vec<Value>, Value)> {
+        if settled["selection_durable"] == false {
+            return Err(ProviderError::unavailable(
+                "native_selection_settlement_unconfirmed",
+                settled["selection_persistence_error"]
+                    .as_str()
+                    .unwrap_or("native selection was not durably established"),
+            ));
+        }
         let mut frames = self.flush_ready(assembly)?;
         let mut closing = vec![];
         self.close_open(&mut closing);
@@ -716,7 +724,22 @@ impl ResponsesEncoder {
                 })
             }
         };
-        let response = self.response("completed", &self.completed_output);
+        // Before native dispatch, the created frame describes the request
+        // intent. Completed output exposes the actual owner-reported wire
+        // selection separately from engine or picker claims.
+        let selection = &settled["selection"];
+        if selection["scope"] == "wire_only" && selection["picker_verified"] == false {
+            if let Some(model) = selection["model"].as_str().filter(|s| !s.is_empty()) {
+                self.model = model.to_owned();
+            }
+        }
+        let mut response = self.response("completed", &self.completed_output);
+        if selection["scope"] == "wire_only" && selection["picker_verified"] == false {
+            response["selection"] = selection.clone();
+            if settled["selection_durable"] == true {
+                response["selection_durable"] = json!(true);
+            }
+        }
         closing.push(json!({"type": "response.completed", "response": response}));
         frames.extend(closing.into_iter().map(|v| self.stamp(v)));
         Ok((frames, response))

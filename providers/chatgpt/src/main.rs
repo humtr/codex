@@ -43,7 +43,8 @@ fn print_help() {
          Usage:\n\
          \x20 chatgpt-provider serve [--config <path>] [--bind 127.0.0.1:<port>] [--state <dir>] [--rootfs <dir>] [--eager-host]\n\
          \x20 chatgpt-provider status [--config <path>]\n\
-         \x20 chatgpt-provider print-codex-profile [--config <path>] [--state <dir>] [--bind 127.0.0.1:4319] [--model auto] [--standalone]\n\
+         \x20 chatgpt-provider activation-check [same configuration arguments as serve]\n\
+         \x20 chatgpt-provider print-codex-profile [--config <path>] [--state <dir>] [--bind 127.0.0.1:4319] [--model chatgpt-follow-latest] [--standalone]\n\
          \x20 chatgpt-provider --version | --help",
         env!("CARGO_PKG_VERSION")
     );
@@ -84,7 +85,7 @@ async fn run() -> Result<()> {
             let mut cfg_path: Option<PathBuf> = None;
             let mut state_override: Option<PathBuf> = None;
             let mut bind = "127.0.0.1:4319".to_owned();
-            let mut model = "auto".to_owned();
+            let mut model = crate::catalog::FOLLOW_LATEST.to_owned();
             let mut standalone = false;
             let mut i = 1;
             while i < args.len() {
@@ -152,7 +153,7 @@ async fn run() -> Result<()> {
             );
             Ok(())
         }
-        Some("serve") => {
+        Some("serve" | "activation-check") => {
             let home = user_home()?;
             let mut cfg_path: Option<PathBuf> = None;
             let mut bind_override: Option<String> = None;
@@ -202,43 +203,34 @@ async fn run() -> Result<()> {
                 cfg.host.eager_start = true;
             }
             cfg.validate()?;
+            if args[0] == "activation-check" {
+                println!(
+                    "{}",
+                    crate::session::ResponseThreadMap::activation_check(
+                        &cfg.response_state_dir(&home),
+                        &cfg.server.bind
+                    )?
+                );
+                return Ok(());
+            }
 
             let state_dir = cfg.state_dir(&home);
             let catalog_path = state_dir.join("model-catalog.json");
             let parallel_tool_calls = false;
-            if !catalog_path.exists() {
-                let fallback = crate::responses::build_codex_model_catalog(
-                    &crate::responses::fallback_catalog_models(&cfg.model),
-                    &cfg.model,
-                    parallel_tool_calls,
+            if let Err(err) = crate::catalog::initialize_catalog(&catalog_path, parallel_tool_calls)
+            {
+                eprintln!(
+                    "chatgpt-provider: warning: failed to initialize {}: {err}",
+                    catalog_path.display()
                 );
-                if let Err(err) =
-                    crate::responses::sync_model_catalog_file(&catalog_path, &fallback)
-                {
-                    eprintln!(
-                        "chatgpt-provider: warning: failed to seed {}: {err}",
-                        catalog_path.display()
-                    );
-                }
-            } else if let Ok(mut catalog) = std::fs::read(&catalog_path).and_then(|bytes| {
-                serde_json::from_slice::<serde_json::Value>(&bytes).map_err(std::io::Error::other)
-            }) {
-                crate::responses::set_catalog_parallel_tool_calls(
-                    &mut catalog,
-                    parallel_tool_calls,
-                );
-                if let Err(err) = crate::responses::sync_model_catalog_file(&catalog_path, &catalog)
-                {
-                    eprintln!(
-                        "chatgpt-provider: warning: failed to update {}: {err}",
-                        catalog_path.display()
-                    );
-                }
             }
             let (token_path, token) = load_or_create_control_token(&state_dir)?;
             let response_state = cfg.response_state_dir(&home);
             config::ensure_private_dir(&response_state)?;
-            let threads = crate::responses::ResponseThreadMap::open(&response_state)?;
+            let threads = Arc::new(
+                crate::responses::ResponseThreadMap::open(&response_state)?
+                    .with_activation_lock(&home)?,
+            );
             let listener = TcpListener::bind(&cfg.server.bind).await.map_err(|e| {
                 crate::error::ProviderError::unavailable(
                     "bind_failed",
@@ -254,6 +246,7 @@ async fn run() -> Result<()> {
                 home,
                 local_addr.port(),
                 Arc::clone(&viewer_slot),
+                Arc::clone(&threads),
             );
 
             let register = |kind| {
@@ -277,19 +270,65 @@ async fn run() -> Result<()> {
             tokio::pin!(stopping);
 
             if cfg.host.eager_start {
-                tokio::select! {
-                    biased;
-                    _ = &mut stopping => return driver.shutdown().await,
-                    result = driver.restart_host() => { result?; }
-                }
-                if let Ok(st) = driver.status().await {
-                    crate::responses::sync_catalog_from_status(
-                        Some(&catalog_path),
-                        &st,
-                        &cfg.model,
-                        None,
-                        parallel_tool_calls,
-                    );
+                match threads.activation_permit() {
+                    Ok(_permit) => {
+                        tokio::select! {
+                            biased;
+                            _ = &mut stopping => return driver.shutdown().await,
+                            result = driver.restart_host() => { result?; }
+                        }
+                        if let Ok(st) = driver.status().await {
+                            crate::catalog::sync_catalog_from_status(
+                                Some(&catalog_path),
+                                &st,
+                                parallel_tool_calls,
+                            );
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.code,
+                            "provider_activation_in_progress" | "provider_activation_uncommitted"
+                        ) =>
+                    {
+                        // Health is available while the supervisor owns the
+                        // fence. Start the optional host only after release,
+                        // via the same idempotent host owner as normal reads.
+                        let driver = Arc::clone(&driver);
+                        let threads = Arc::clone(&threads);
+                        let catalog_path = catalog_path.clone();
+                        tokio::spawn(async move {
+                            loop {
+                                match threads.activation_permit() {
+                                    Ok(_permit) => {
+                                        match driver.eager_status().await {
+                                            Ok(st) => {
+                                                crate::catalog::sync_catalog_from_status(Some(&catalog_path), &st, parallel_tool_calls);
+                                            }
+                                            Err(err) => eprintln!("chatgpt-provider: deferred eager host startup: {err}"),
+                                        }
+                                        break;
+                                    }
+                                    Err(err)
+                                        if matches!(
+                                            err.code,
+                                            "provider_activation_in_progress"
+                                                | "provider_activation_uncommitted"
+                                        ) =>
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(100)).await
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "chatgpt-provider: deferred eager host fence: {err}"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => return Err(e),
                 }
             }
 
@@ -416,15 +455,19 @@ mod tests {
     use tower_like::oneshot;
 
     struct MockDriver {
+        last_rename: Mutex<Option<Value>>,
         last_send: Mutex<Option<Value>>,
         reply: Value,
+        stream_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     }
 
     impl MockDriver {
         fn new(reply: Value) -> Arc<Self> {
             Arc::new(Self {
+                last_rename: Mutex::new(None),
                 last_send: Mutex::new(None),
                 reply,
+                stream_gate: Mutex::new(None),
             })
         }
     }
@@ -447,9 +490,15 @@ mod tests {
             Box::pin(async move { Ok(json!({"state":"ok","chat_id":p["chat_id"],"messages":[]})) })
         }
         fn rename_chat(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
-            Box::pin(
-                async move { Ok(json!({"state":"ok","chat_id":p["chat_id"],"title":p["title"]})) },
-            )
+            Box::pin(async move {
+                *self.last_rename.lock().unwrap() = Some(p.clone());
+                Ok(
+                    json!({"state":"ok","chat_id":p["chat_id"],"title":p["title"],
+                    "identity_verified":true,"title_verified":true,"title_attempt_id":p["title_attempt_id"],"title_nonce":p["title_nonce"],"title_effect_settled":true,
+                    "account_id":p["expected_account_id"],"user_id":p["expected_user_id"],
+                    "gizmo_id":p["expected_project_id"]}),
+                )
+            })
         }
         fn list_projects(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
             Box::pin(async { Ok(json!({"state":"ok","projects":[{"id":"p1","name":"Work"}]})) })
@@ -474,6 +523,7 @@ mod tests {
         ) -> BoxFuture<'_, Result<Value>> {
             use crate::cdp::{StreamEvent, StreamItemKind};
             let result = self.send_message(p);
+            let gate = self.stream_gate.lock().unwrap().clone();
             Box::pin(async move {
                 let reply = result.await?;
                 if let Some(snapshots) = reply["test_snapshots"].as_array() {
@@ -540,6 +590,9 @@ mod tests {
                             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                         }
                     }
+                }
+                if let Some(gate) = gate {
+                    gate.notified().await;
                 }
                 Ok(reply)
             })
@@ -733,6 +786,208 @@ mod tests {
         let body = to_bytes(r_ok.into_body(), 65536).await.unwrap();
         let val: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(val["auth_state"], "authenticated");
+    }
+
+    #[tokio::test]
+    async fn single_selection_send_fences_legacy_protocol_before_driver() {
+        let driver = MockDriver::new(json!({"state":"settled","chat_id":"fixture-chat"}));
+        let router = build_router(
+            driver.clone(),
+            Default::default(),
+            Default::default(),
+            "fixture-token".to_owned(),
+            Arc::new(RwLock::new(None)),
+        );
+        let request = |path: &str, media: &str, body: Value| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", "Bearer fixture-token")
+                .header("content-type", media)
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let media = "application/vnd.codex.selection-v1";
+        let body = json!({"prompt":"fixture","lane_id":"fixture-lane",
+            "expected_account_id":"fixture-account","project_id":null,
+            "model":"gpt-6-2-thinking","reasoning_effort":"max","orch_wake":true,"strict_project":true});
+        let old = oneshot(
+            router.clone(),
+            request("/control/send", "application/json", body.clone()),
+        )
+        .await;
+        assert_eq!(old.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(driver.last_send.lock().unwrap().is_none());
+        let retired = oneshot(
+            router.clone(),
+            request("/control/send/managed", media, body.clone()),
+        )
+        .await;
+        assert_eq!(retired.status(), StatusCode::NOT_FOUND);
+        let legacy = axum::Router::new().route(
+            "/control/send",
+            axum::routing::post(|_: axum::Json<Value>| async { StatusCode::IM_A_TEAPOT }),
+        );
+        assert_eq!(
+            oneshot(
+                legacy.clone(),
+                request("/control/send", "application/json", body.clone())
+            )
+            .await
+            .status(),
+            StatusCode::IM_A_TEAPOT
+        );
+        assert_eq!(
+            oneshot(legacy, request("/control/send", media, body.clone()))
+                .await
+                .status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        let no_pin = oneshot(
+            router.clone(),
+            request(
+                "/control/send",
+                media,
+                json!({"prompt":"fixture","lane_id":"fixture-lane","strict_project":true}),
+            ),
+        )
+        .await;
+        assert_eq!(no_pin.status(), StatusCode::BAD_REQUEST);
+        assert!(driver.last_send.lock().unwrap().is_none());
+        let v2 = "application/vnd.codex.selection-v2";
+        let mut pinned = body.clone();
+        pinned["expected_user_id"] = json!("fixture-user");
+        for (version, value) in [
+            (media, pinned.clone()),
+            (v2, body.clone()),
+            (
+                v2,
+                json!({"prompt":"fixture","lane_id":"fixture-lane","expected_user_id":"fixture-user","strict_project":true,"project_id":null}),
+            ),
+        ] {
+            assert_eq!(
+                oneshot(router.clone(), request("/control/send", version, value))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert!(driver.last_send.lock().unwrap().is_none());
+        }
+        let pinned_sent = oneshot(router.clone(), request("/control/send", v2, pinned)).await;
+        assert_eq!(pinned_sent.status(), StatusCode::OK);
+        assert_eq!(
+            driver.last_send.lock().unwrap().as_ref().unwrap()["expected_user_id"],
+            "fixture-user"
+        );
+        let sent = oneshot(router.clone(), request("/control/send", media, body)).await;
+        assert_eq!(sent.status(), StatusCode::OK);
+        let params = driver.last_send.lock().unwrap().clone().unwrap();
+        assert_eq!(params["strict_project"], true);
+        assert_eq!(params["orch_wake"], true);
+        assert_eq!(params["model"], "gpt-6-2-thinking");
+        assert_eq!(params["reasoning_effort"], "max");
+        assert_eq!(params["expected_account_id"], "fixture-account");
+        let independent=oneshot(router,request("/control/send",media,json!({"prompt":"fixture","lane_id":"fixture-other","reasoning_effort":"future-power"}))).await;
+        assert_eq!(independent.status(), StatusCode::OK);
+        let params = driver.last_send.lock().unwrap().clone().unwrap();
+        assert_eq!(params["orch_wake"], false);
+        assert_eq!(params["strict_project"], false);
+        assert!(params["model"].is_null());
+        assert_eq!(params["reasoning_effort"], "future-power");
+    }
+
+    #[tokio::test]
+    async fn title_protocol_fences_legacy_and_requires_exact_scope_before_driver() {
+        let driver = MockDriver::new(json!({}));
+        let router = build_router(
+            driver.clone(),
+            Default::default(),
+            Default::default(),
+            "fixture-token".to_owned(),
+            Arc::new(RwLock::new(None)),
+        );
+        let path = "/control/chats/fixture-chat/rename";
+        let request = |media: &str, body: Value| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", "Bearer fixture-token")
+                .header("content-type", media)
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let media = "application/vnd.codex.title-v2";
+        let scoped = json!({"title":"[W1] fixture","title_attempt_id":"a".repeat(64),"phase":"prepare","strict_project":true,
+            "expected_account_id":"fixture-account","expected_user_id":"fixture-user",
+            "expected_project_id":null});
+        assert_eq!(
+            oneshot(router.clone(), request("application/json", scoped.clone()))
+                .await
+                .status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert_eq!(
+            oneshot(
+                router.clone(),
+                request("application/vnd.codex.title-v1", scoped.clone())
+            )
+            .await
+            .status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        let legacy = axum::Router::new().route(
+            path,
+            axum::routing::post(|_: axum::Json<Value>| async { StatusCode::IM_A_TEAPOT }),
+        );
+        assert_eq!(
+            oneshot(legacy, request(media, scoped.clone()))
+                .await
+                .status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        for missing in [
+            "expected_user_id",
+            "expected_account_id",
+            "expected_project_id",
+        ] {
+            let mut bad = scoped.clone();
+            bad.as_object_mut().unwrap().remove(missing);
+            assert_eq!(
+                oneshot(router.clone(), request(media, bad)).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert!(driver.last_rename.lock().unwrap().is_none());
+        }
+        let r = oneshot(router.clone(), request(media, scoped)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let prepared: Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(prepared["state"], "prepared");
+        assert!(driver.last_rename.lock().unwrap().is_none());
+        let execute = json!({"phase":"execute","title_attempt_id":prepared["title_attempt_id"],"title_nonce":prepared["title_nonce"]});
+        let r = oneshot(router.clone(), request(media, execute.clone())).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let receipt: Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(receipt["title_receipt_durable"], true);
+        assert_eq!(receipt["title_verified"], true);
+        let args = driver.last_rename.lock().unwrap().clone().unwrap();
+        assert_eq!(args["expected_project_id"], Value::Null);
+        assert_eq!(args["strict_project"], true);
+        assert_eq!(args["expected_account_id"], "fixture-account");
+        *driver.last_rename.lock().unwrap() = None;
+        let replay = oneshot(router.clone(), request(media, execute.clone())).await;
+        let recovered: Value =
+            serde_json::from_slice(&to_bytes(replay.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(receipt, recovered);
+        assert!(driver.last_rename.lock().unwrap().is_none());
+        let mut observe = execute;
+        observe["phase"] = json!("observe");
+        let observed = oneshot(router, request(media, observe)).await;
+        let same: Value =
+            serde_json::from_slice(&to_bytes(observed.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(receipt, same);
+        assert!(driver.last_rename.lock().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -981,7 +1236,6 @@ mod tests {
             &Default::default(),
             Arc::new(Default::default()),
             Some("test".to_owned()),
-            None,
             json!({"input":"test","stream":true}),
         )
         .await
@@ -1049,7 +1303,6 @@ mod tests {
                 &Default::default(),
                 Arc::clone(&map),
                 Some("test-session".to_owned()),
-                None,
                 body,
             )
             .await
@@ -1083,7 +1336,6 @@ mod tests {
                     &Default::default(),
                     Arc::clone(&map),
                     Some("test-session".to_owned()),
-                    None,
                     second.clone(),
                 )
                 .await
@@ -1210,6 +1462,277 @@ wire_api = "responses"
             .any(|path| std::fs::read_to_string(path).is_ok_and(|log| {
                 log.contains("VISIBLE_FIXTURE_ANSWER") && log.contains("VISIBLE_FIXTURE_SUMMARY")
             })));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_observation_reads_persistent_lane_evidence_without_starting_host() {
+        use crate::cdp::NativeLaneFence;
+        use crate::session::{
+            NativePrepared, NativeRejection, NativeTurnReceipt, ResponseThreadMap,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "provider-local-observe-{}",
+            config::random_hex(8).unwrap()
+        ));
+        let state = root.join("state");
+        config::ensure_private_dir(&state).unwrap();
+        let store = Arc::new(ResponseThreadMap::open(&state).unwrap());
+        let scope = json!({"scope":"wire_only","picker_verified":false,
+            "account_id":"fixture-account","user_id":"fixture-user","project_id":null,
+            "catalog_scope":"chat","model":"future-reasoner","thinking_effort":"future-power"});
+        let prepare = || {
+            NativePrepared::from_value(&json!({"parent_id":"parent",
+            "inputs":[{"id":"original-input","role":"user"}],"selection":scope}))
+            .unwrap()
+        };
+        for (lane, chat) in [
+            ("settled-lane", "settled-chat"),
+            ("pending-lane", "pending-chat"),
+            ("rejected-lane", "rejected-chat"),
+        ] {
+            let fence = NativeLaneFence::new(&json!({"lane_id":lane,"chat_id":chat,
+                "strict_project":true,"project_id":null,"expected_account_id":"fixture-account"}))
+            .unwrap();
+            store.reserve_native(fence.admission().clone()).unwrap();
+            store
+                .prepare_native(lane, fence.nonce(), prepare())
+                .unwrap();
+            if lane == "settled-lane" {
+                let receipt=NativeTurnReceipt::from_value(&json!({"state":"settled","generating":false,"selection_settled":true,
+                    "lane_id":lane,"chat_id":chat,"remote_head":"old-head","message_id":"old-answer","selection":scope})).unwrap();
+                store.record_native(receipt, Some(fence.nonce())).unwrap();
+            } else if lane == "rejected-lane" {
+                store.reject_native(NativeRejection::from_value(fence.admission(),&json!({
+                    "state":"error","error":"backend_http_429","retry_after":"45","pre_dispatch":true})).unwrap()).unwrap();
+            }
+        }
+        drop(store);
+        let store = Arc::new(ResponseThreadMap::open(&state).unwrap());
+        let mut cfg = ProviderConfig::default();
+        cfg.host.rootfs = Some(root.join("must-not-start"));
+        cfg.host.profile_dir = Some(root.join("must-not-create"));
+        let driver = crate::driver::CdpDriver::new(
+            cfg.clone(),
+            root.clone(),
+            0,
+            Arc::new(RwLock::new(None)),
+            store.clone(),
+        );
+        let token = "fixture-control-token";
+        let router = build_router_with_threads(
+            driver.clone(),
+            cfg.model,
+            cfg.history,
+            cfg.mcp,
+            token.to_owned(),
+            Arc::new(RwLock::new(None)),
+            store.clone(),
+            None,
+            crate::stream::SSE_IDLE,
+        );
+        let before = std::fs::read(state.join("response_threads.json")).unwrap();
+        let request = |lane: &str, chat: Option<&str>, media: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/control/observe")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", media)
+                .body(Body::from(
+                    json!({"lane_id":lane,"chat_id":chat,"local_only":true}).to_string(),
+                ))
+                .unwrap()
+        };
+        assert_eq!(
+            oneshot(
+                router.clone(),
+                request("settled-lane", None, "application/json")
+            )
+            .await
+            .status(),
+            415
+        );
+        for (lane, chat, expected) in [
+            ("settled-lane", None, "settled"),
+            ("settled-lane", Some("wrong-chat"), "error"),
+            ("pending-lane", None, "error"),
+            ("rejected-lane", None, "error"),
+            ("absent-lane", None, "not_found"),
+        ] {
+            let response = oneshot(
+                router.clone(),
+                request(lane, chat, "application/vnd.codex.observation-v1"),
+            )
+            .await;
+            assert_eq!(response.status(), 200);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["state"], expected, "{body}");
+            match (lane, chat) {
+                ("settled-lane", None) => {
+                    assert_eq!(body["native_disposition_durable"], true);
+                    assert_eq!(body["historical_disposition"], true);
+                    assert_eq!(body["output_unavailable"], true);
+                    assert!(body["assistant_text"].is_null());
+                    assert_eq!(body["remote_head"], "old-head");
+                    assert!(body["ready_for_send"].is_null());
+                }
+                ("settled-lane", Some(_)) => {
+                    assert_eq!(body["error"], "durable_lane_identity_unconfirmed")
+                }
+                ("pending-lane", _) => {
+                    assert_eq!(body["remote_recovery_required"], true);
+                    assert_ne!(body["local_identity_missing"], true);
+                    assert_eq!(body["chat_id"], "pending-chat");
+                }
+                ("rejected-lane", _) => assert_eq!(body["native_pre_dispatch_durable"], true),
+                _ => assert_eq!(body["local_identity_missing"], true),
+            }
+        }
+        assert!(!driver.host_running().await);
+        assert!(!root.join("must-not-create").exists());
+        assert_eq!(
+            std::fs::read(state.join("response_threads.json")).unwrap(),
+            before
+        );
+        drop(router);
+        drop(driver);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn activation_fence_blocks_all_http_admission_and_holds_stream_owner() {
+        use std::os::unix::io::AsRawFd;
+        let root = std::env::temp_dir().join(format!(
+            "provider-activation-http-{}",
+            config::random_hex(8).unwrap()
+        ));
+        let state = root.join("state");
+        config::ensure_private_dir(&state).unwrap();
+        let threads = Arc::new(
+            crate::session::ResponseThreadMap::open(&state)
+                .unwrap()
+                .with_activation_lock(&root)
+                .unwrap(),
+        );
+        let path = root.join(".local/lib/codex/providers/chatgpt/.activation.lock");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let try_exclusive =
+            || unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(try_exclusive(), 0);
+        let driver = MockDriver::new(
+            json!({"state":"settled","chat_id":"fixture-chat","assistant_text":"fixture",
+            "test_snapshots":[{"item_id":"a","kind":"answer","text":"fixture","committed":true,"delay_ms":0}],
+            "test_delay_ms":0}),
+        );
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *driver.stream_gate.lock().unwrap() = Some(gate.clone());
+        let token = "fixture-control-token";
+        let router = build_router_with_threads(
+            driver.clone(),
+            Default::default(),
+            Default::default(),
+            config::McpConfig {
+                bridge_guidance: false,
+                ..Default::default()
+            },
+            token.to_owned(),
+            Arc::new(RwLock::new(None)),
+            threads.clone(),
+            None,
+            Duration::from_secs(5),
+        );
+        let health = oneshot(
+            router.clone(),
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let body: Value =
+            serde_json::from_slice(&to_bytes(health.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(body["activation_fenced"], true);
+        assert_eq!(body["activation_idle"], true);
+        for (method, uri) in [
+            ("GET", "/v1/models"),
+            ("GET", "/control/status"),
+            ("GET", "/control/chats/fixture"),
+            ("POST", "/control/send"),
+            ("POST", "/control/projects"),
+            ("POST", "/control/observe"),
+            ("POST", "/control/host/restart"),
+            ("POST", "/v1/responses"),
+        ] {
+            let response = oneshot(
+                router.clone(),
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), 503, "{method} {uri}");
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"], "provider_activation_in_progress");
+            assert_eq!(body["pre_dispatch"], true);
+        }
+        assert!(driver.last_send.lock().unwrap().is_none());
+        assert!(!state.join("response_threads.json").exists());
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+        // The ordinary oneshot helper buffers the entire response. Use an
+        // actual TCP stream and a deterministic completion barrier instead.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request_body =
+            json!({"input":"ordinary fixture","stream":true,"prompt_cache_key":"fixture"})
+                .to_string();
+        let request=format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",request_body.len(),request_body);
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut chunk = [0u8; 4096];
+            while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(n, 0);
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(bytes.starts_with(b"HTTP/1.1 200"));
+        assert_ne!(
+            try_exclusive(),
+            0,
+            "asynchronous stream must own shared permit"
+        );
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("response.completed"));
+        assert_eq!(try_exclusive(), 0);
+        server.abort();
+        let _ = server.await;
+        drop(lock);
+        drop(threads);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1367,8 +1890,10 @@ wire_api = "responses"
     async fn control_connectors_auth_and_validation() {
         let token = "tok-0123456789abcdef0123456789abcdef";
         let driver: Arc<dyn DriverBackend> = Arc::new(MockDriver {
+            last_rename: Mutex::new(None),
             reply: json!({"state":"settled","assistant_text":"ok","tool_calls":[]}),
             last_send: std::sync::Mutex::new(None),
+            stream_gate: Mutex::new(None),
         });
         let router = build_router(
             driver,
@@ -1526,26 +2051,25 @@ wire_api = "responses"
         let driver = Arc::new(ModelsMockDriver(json!({
             "state": "ok",
             "auth_state": "authenticated",
-            "models": [
-                { "slug": "gpt-5-6", "title": "GPT-5.6 Sol", "description": "Older", "max_tokens": 52815 },
-                { "slug": "gpt-5-6-instant", "title": "GPT-5.6 Sol", "max_tokens": 52815 },
-                { "slug": "gpt-5-6-thinking", "title": "GPT-5.6 Sol", "max_tokens": 262144 },
-                { "slug": "gpt-5-6-pro", "title": "GPT-5.6 Pro", "max_tokens": 410000 },
-                { "slug": "gpt-5-6-mini", "title": "GPT-5.6 Luna", "max_tokens": 137000 },
-                { "slug": "gpt-5-6-t-mini", "title": "GPT-5.6 Luna", "max_tokens": 262144 },
-                { "slug": "gpt-6-sol-wm", "title": "GPT-6 Sol", "max_tokens": 262144 },
-                { "slug": "research", "title": "Deep Research", "max_tokens": 34815 },
-                { "slug": "gpt-6", "title": "GPT-6", "max_tokens": 52815 },
-                { "slug": "gpt-6-instant", "title": "GPT-6", "max_tokens": 52815 },
-                { "slug": "gpt-6-thinking", "title": "GPT-6", "max_tokens": 262144 },
-                { "slug": "gpt-6-pro", "title": "GPT-6 Pro", "max_tokens": 410000 },
-                { "slug": "gpt-6-mini", "title": "GPT-6", "max_tokens": 137000 },
-                { "slug": "gpt-6-t-mini", "title": "GPT-6", "max_tokens": 262144 },
-                { "slug": "gpt-6-2", "title": "GPT-6.2", "max_tokens": 52815 },
-                { "slug": "gpt-6-2-instant", "title": "GPT-6.2", "max_tokens": 52815 },
-                { "slug": "gpt-6-2-thinking", "title": "GPT-6.2", "description": "Latest flagship", "max_tokens": 262144 },
-                { "slug": "chatgpt_alpha_model_external_access_reserved_gate_13", "title": "Gate", "tags": ["hidden"] }
-            ]
+            "account": {"account_id":"fixture-account"},
+            // Only the normalized owner projection is authoritative.
+            "models": [{"slug":"gpt-hidden","tags":["hidden"]}],
+            "model_authority": {
+                "account_id":"fixture-account", "scope":"chat",
+                "models":[
+                    {"slug":"future-reasoner","title":"Future Reasoner","description":"Latest",
+                        "max_tokens":262144,"efforts":["standard","extended","max"],
+                        "allows_no_effort":false,"default_effort":"extended"},
+                    {"slug":"fast-option","title":"Fast Option","description":null,
+                        "max_tokens":52815,"efforts":[],"allows_no_effort":true,"default_effort":null},
+                    {"slug":"old-reasoner","title":"Old Reasoner","description":null,
+                        "max_tokens":137000,"efforts":["min","extended"],
+                        "allows_no_effort":false,"default_effort":"min"},
+                    {"slug":"pro-option","title":"Pro Option","description":null,
+                        "max_tokens":410000,"efforts":["ultra"],
+                        "allows_no_effort":false,"default_effort":"ultra"}
+                ]
+            }
         })));
         let token = "tok-cat-1234567890abcdef";
         let model_cfg = config::ModelConfig {
@@ -1559,7 +2083,7 @@ wire_api = "responses"
             config::McpConfig::default(),
             token.to_owned(),
             Arc::new(RwLock::new(None)),
-            crate::responses::ResponseThreadMap::default(),
+            Arc::new(crate::responses::ResponseThreadMap::default()),
             Some(catalog_path.clone()),
             crate::stream::SSE_IDLE,
         );
@@ -1582,17 +2106,22 @@ wire_api = "responses"
             .iter()
             .filter_map(|x| x["id"].as_str())
             .collect();
-        assert!(!v1_ids.contains(&"gpt-6-sol-wm"));
-        assert!(!v1_ids.contains(&"chatgpt_alpha_model_external_access_reserved_gate_13"));
+        assert_eq!(
+            v1_ids,
+            [
+                "chatgpt-follow-latest",
+                "future-reasoner",
+                "fast-option",
+                "old-reasoner",
+                "pro-option"
+            ]
+        );
+        assert!(!v1_ids.contains(&"gpt-hidden"));
 
         let raw = std::fs::read_to_string(&catalog_path).unwrap();
         let cat: Value = serde_json::from_str(&raw).unwrap();
         let models = cat["models"].as_array().unwrap();
-        let visible: Vec<&Value> = models
-            .iter()
-            .filter(|m| m["visibility"] == "list")
-            .collect();
-        let visible_pairs: Vec<(&str, &str, i64)> = visible
+        let visible_pairs: Vec<(&str, &str, i64)> = models
             .iter()
             .map(|m| {
                 (
@@ -1605,49 +2134,31 @@ wire_api = "responses"
         assert_eq!(
             visible_pairs,
             vec![
-                ("gpt-6-2", "GPT-6.2", 1),
-                ("gpt-6", "GPT-6", 2),
-                ("gpt-6-pro", "GPT-6 Pro", 3),
-                ("gpt-6-mini", "GPT-6 Mini", 4),
-                ("gpt-5-6", "GPT-5.6", 5),
-                ("gpt-5-6-pro", "GPT-5.6 Pro", 6),
-                ("gpt-5-6-mini", "GPT-5.6 Mini", 7),
-                ("research", "Deep Research", 8),
+                ("chatgpt-follow-latest", "Follow Latest", 0),
+                ("future-reasoner", "Future Reasoner", 1),
+                ("fast-option", "Fast Option", 2),
+                ("old-reasoner", "Old Reasoner", 3),
+                ("pro-option", "Pro Option", 4),
             ]
         );
-        assert_eq!(visible[0]["default_reasoning_level"], "xhigh");
-        assert_eq!(visible[0]["context_window"], 1_000_000);
-        assert_eq!(visible[0]["auto_compact_token_limit"], 800_000);
-        assert_eq!(visible[0]["effective_context_window_percent"], 95);
-        assert_eq!(visible[0]["supports_reasoning_summaries"], json!(true));
-        assert_eq!(
-            visible[0]["supports_reasoning_summary_parameter"],
-            json!(true)
-        );
-        assert_eq!(
-            visible[0]["supported_reasoning_levels"]
-                .as_array()
-                .unwrap()
-                .len(),
-            6
-        );
-        // Pro has no "none" option
-        assert_eq!(
-            visible[2]["supported_reasoning_levels"]
-                .as_array()
-                .unwrap()
-                .len(),
-            5
-        );
-        // Research has empty efforts and default none
-        assert_eq!(visible[7]["default_reasoning_level"], "none");
-        assert_eq!(visible[7]["supported_reasoning_levels"], json!([]));
-        // Hidden entries preserve variants and exclude *-wm and reserved gates from picker
-        assert!(models
+        assert!(models[0]["default_reasoning_level"].is_null());
+        assert_eq!(models[0]["supported_reasoning_levels"], json!([]));
+        assert_eq!(models[1]["default_reasoning_level"], "high");
+        assert_eq!(models[1]["context_window"], 1_000_000);
+        assert_eq!(models[1]["auto_compact_token_limit"], 800_000);
+        assert_eq!(models[1]["effective_context_window_percent"], 95);
+        assert_eq!(models[1]["supports_reasoning_summaries"], true);
+        assert_eq!(models[1]["supports_reasoning_summary_parameter"], true);
+        let efforts: Vec<_> = models[1]["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
             .iter()
-            .filter(|m| m["slug"] == "gpt-6-sol-wm" || m["slug"] == "gpt-6-2-thinking")
-            .all(|m| m["visibility"] == "hide"));
-
+            .map(|e| e["effort"].as_str().unwrap())
+            .collect();
+        assert_eq!(efforts, ["medium", "high", "max"]);
+        assert!(models[2]["default_reasoning_level"].is_null());
+        assert_eq!(models[2]["supported_reasoning_levels"], json!([]));
+        assert_eq!(models[4]["default_reasoning_level"], "chatgpt-native:ultra");
         // Second sync via /control/status leaves identical inode untouched (no rewrite).
         let ino1 = std::fs::metadata(&catalog_path).unwrap().ino();
         let st_res = oneshot(
@@ -1663,25 +2174,22 @@ wire_api = "responses"
         assert_eq!(st_res.status(), StatusCode::OK);
         assert_eq!(std::fs::metadata(&catalog_path).unwrap().ino(), ino1);
 
-        // host_running: false fallback status must never clobber the persisted live catalog or live_models.
+        // Unavailable, old and wrong-account authority must never clobber
+        // the previously verified derived presentation.
         let before_raw = std::fs::read_to_string(&catalog_path).unwrap();
-        let live_set = crate::responses::new_live_model_set(["gpt-6-2-thinking".to_owned()], None);
-        crate::responses::sync_catalog_from_status(
-            Some(&catalog_path),
-            &json!({
-                "state": "ok",
-                "host_running": false,
-                "auth_state": "host_stopped",
-                "models": ["gpt-5-6"]
-            }),
-            &config::ModelConfig::default(),
-            Some(&live_set),
-            true,
-        );
-        assert_eq!(std::fs::metadata(&catalog_path).unwrap().ino(), ino1);
-        assert_eq!(std::fs::read_to_string(&catalog_path).unwrap(), before_raw);
-        assert!(live_set.read().unwrap().contains("gpt-6-2-thinking"));
-
+        for invalid in [
+            json!({"state":"ok","host_running":false,"auth_state":"host_stopped","models":["old"]}),
+            json!({"state":"ok","auth_state":"authenticated","account":{"account_id":"fixture-account"},"models":["old"]}),
+            json!({"state":"ok","auth_state":"authenticated","account":{"account_id":"other-account"},
+                "model_authority":{"scope":"chat","account_id":"fixture-account","models":[]}}),
+        ] {
+            assert!(
+                crate::catalog::sync_catalog_from_status(Some(&catalog_path), &invalid, true)
+                    .is_none()
+            );
+            assert_eq!(std::fs::metadata(&catalog_path).unwrap().ino(), ino1);
+            assert_eq!(std::fs::read_to_string(&catalog_path).unwrap(), before_raw);
+        }
         // print-codex-profile emits model_catalog_json and model_reasoning_summary in both modes.
         let standalone = format_codex_profile("127.0.0.1:4319", "gpt-6-2", &catalog_path, true);
         assert!(standalone.contains("model_catalog_json = "));
@@ -1696,48 +2204,23 @@ wire_api = "responses"
     }
 
     #[test]
-    fn effort_routing_maps_canonical_models_to_variant_slugs() {
-        let known: std::collections::HashSet<String> = [
-            "gpt-6-2",
-            "gpt-6-2-instant",
-            "gpt-6-2-thinking",
-            "gpt-6-mini",
-            "gpt-6-t-mini",
-            "gpt-6-pro",
-            "gpt-6-sol-wm",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-
-        assert_eq!(
-            crate::responses::resolve_dispatch_model_and_effort("gpt-6-2", Some("none"), &known),
-            ("gpt-6-2-instant".to_owned(), None)
-        );
-        assert_eq!(
-            crate::responses::resolve_dispatch_model_and_effort("gpt-6-2", Some("xhigh"), &known),
-            ("gpt-6-2-thinking".to_owned(), Some("xhigh".to_owned()))
-        );
-        assert_eq!(
-            crate::responses::resolve_dispatch_model_and_effort("gpt-6-mini", Some("high"), &known),
-            ("gpt-6-t-mini".to_owned(), Some("high".to_owned()))
-        );
-        assert_eq!(
-            crate::responses::resolve_dispatch_model_and_effort("gpt-6-mini", Some("none"), &known),
-            ("gpt-6-mini".to_owned(), None)
-        );
-        assert_eq!(
-            crate::responses::resolve_dispatch_model_and_effort("gpt-6-pro", Some("max"), &known),
-            ("gpt-6-pro".to_owned(), Some("max".to_owned()))
-        );
-        assert_eq!(
-            crate::responses::resolve_dispatch_model_and_effort(
-                "gpt-6-sol-wm",
-                Some("high"),
-                &known
-            ),
-            ("gpt-6-sol-wm".to_owned(), Some("high".to_owned()))
-        );
+    fn legacy_projection_is_replaced_only_with_logical_intent_not_synthetic_capability() {
+        let dir = env::temp_dir().join(format!(
+            "cgp-projection-migrate-{}-{}",
+            std::process::id(),
+            config::random_hex(4).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model-catalog.json");
+        std::fs::write(&path,b"{\"models\":[{\"slug\":\"old\",\"supported_reasoning_levels\":[{\"effort\":\"max\"}]}]}").unwrap();
+        crate::catalog::initialize_catalog(&path, false).unwrap();
+        let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let models = value["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["slug"], crate::catalog::FOLLOW_LATEST);
+        assert_eq!(models[0]["supported_reasoning_levels"], json!([]));
+        assert!(models[0]["default_reasoning_level"].is_null());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1780,7 +2263,6 @@ wire_api = "responses"
             &Default::default(),
             &Default::default(),
             Arc::new(Default::default()),
-            None,
             None,
             json!({"model": "gpt-6-2", "input": "hello", "stream": true, "tools": sigs_input}),
         )
@@ -1851,7 +2333,6 @@ wire_api = "responses"
             &Default::default(),
             &Default::default(),
             Arc::new(Default::default()),
-            None,
             None,
             json!({"model": "gpt-6-2", "input": "hello", "stream": false, "tools": sigs_input}),
         )
@@ -1965,7 +2446,6 @@ wire_api = "responses"
             &Default::default(),
             Arc::clone(&map),
             Some("str-sess".to_owned()),
-            None,
             json!({"input": "Same string prompt", "stream": true}),
         )
         .await
@@ -1982,7 +2462,6 @@ wire_api = "responses"
             &Default::default(),
             map,
             Some("str-sess".to_owned()),
-            None,
             json!({"input": "Same string prompt", "stream": true}),
         )
         .await
@@ -1991,7 +2470,7 @@ wire_api = "responses"
     }
 
     #[tokio::test]
-    async fn memory_utility_call_bypasses_session_lease_project_and_unknown_slug() {
+    async fn memory_utility_call_bypasses_session_lease_and_preserves_requested_intent() {
         let driver = MockDriver::new(json!({
             "state": "settled",
             "chat_id": "conv-mem-1",
@@ -2046,7 +2525,7 @@ wire_api = "responses"
             assert!(sent["project_id"].is_null());
             assert!(sent["chat_id"].is_null());
             assert_eq!(sent["temporary"], true);
-            assert_eq!(sent["model"], "gpt-6-2-instant");
+            assert_eq!(sent["model"], "gpt-6-luna");
             assert!(sent["reasoning_effort"].is_null());
             assert!(sent.get("local_function_signatures").is_none());
             let _ = to_bytes(resp_mem.into_body(), 65536).await.unwrap();
@@ -2080,7 +2559,8 @@ wire_api = "responses"
         let sent_user = driver.last_send.lock().unwrap().clone().unwrap();
         assert_eq!(sent_user["project_id"], "g-p-user-proj");
         assert!(sent_user["chat_id"].is_null());
-        assert_eq!(sent_user["model"], "gpt-6-2-thinking");
+        assert_eq!(sent_user["model"], "gpt-6-2");
+        assert_eq!(sent_user["reasoning_effort"], "high");
     }
 
     #[tokio::test]
@@ -2112,7 +2592,6 @@ wire_api = "responses"
                     threads.clone(),
                     Some("utility-fixture".into()),
                     Some(metadata.clone()),
-                    None,
                     std::time::Duration::from_secs(30),
                     json!({"input":"Utility fixture", "stream":stream}),
                 )
@@ -2147,6 +2626,108 @@ wire_api = "responses"
             }
         }
         assert!(threads.get("session:utility-fixture").is_none());
+    }
+
+    #[tokio::test]
+    async fn stock_utility_provenance_isolated_without_rewriting_model_intent() {
+        let driver = MockDriver::new(
+            json!({"state":"settled","chat_id":"utility-fixture","assistant_text":"fixture"}),
+        );
+        let router = build_router(
+            driver.clone(),
+            Default::default(),
+            config::HistoryConfig {
+                project_id: Some("g-p-fixture".into()),
+                ..Default::default()
+            },
+            "fixture-control-token".to_owned(),
+            Arc::new(RwLock::new(None)),
+        );
+        let cases = [
+            (
+                json!({"x-codex-turn-metadata":r#"{"request_kind":"turn","thread_source":"guardian_review"}"#}),
+                None,
+                None,
+                true,
+            ),
+            (
+                json!({"x-codex-turn-metadata":r#"{"request_kind":"turn","subagent_kind":"memory_consolidation"}"#}),
+                None,
+                None,
+                true,
+            ),
+            (
+                json!({"x-openai-subagent":"guardian"}),
+                Some("collab_spawn"),
+                None,
+                true,
+            ),
+            (json!({}), Some("memory_consolidation"), None, true),
+            (json!({}), None, Some("true"), true),
+            // Body/compatibility conflict must not override its canonical
+            // counterpart, or turn compaction into a disposable utility.
+            (
+                json!({"x-openai-subagent":"collab_spawn"}),
+                Some("guardian"),
+                None,
+                false,
+            ),
+            (
+                json!({"x-codex-turn-metadata":r#"{"request_kind":"compaction"}"#}),
+                Some("guardian"),
+                Some("true"),
+                false,
+            ),
+            (
+                json!({"x-openai-subagent":"compact"}),
+                Some("memory_consolidation"),
+                None,
+                false,
+            ),
+            (
+                json!({"x-codex-turn-metadata":r#"{"request_kind":"turn","thread_source":"user","x-openai-memgen-request":true}"#}),
+                None,
+                None,
+                false,
+            ),
+        ];
+        for (i, (client_metadata, subagent, memgen, temporary)) in cases.into_iter().enumerate() {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json");
+            if let Some(s) = subagent {
+                req = req.header("x-openai-subagent", s);
+            }
+            if let Some(s) = memgen {
+                req = req.header("x-openai-memgen-request", s);
+            }
+            let body = json!({"input":"Ordinary fixture, no prompt classifier match","stream":false,
+                "model":"future-reasoner","reasoning":{"effort":"future-power"},"prompt_cache_key":format!("fixture-{i}"),
+                "client_metadata":client_metadata});
+            let response = oneshot(
+                router.clone(),
+                req.body(Body::from(body.to_string())).unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "case {i}");
+            let sent = driver.last_send.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                sent["temporary"].as_bool().unwrap_or(false),
+                temporary,
+                "case {i}"
+            );
+            assert_eq!(sent["model"], "future-reasoner");
+            assert_eq!(sent["reasoning_effort"], "future-power");
+            assert_eq!(
+                sent["project_id"],
+                if temporary {
+                    Value::Null
+                } else {
+                    json!("g-p-fixture")
+                }
+            );
+        }
     }
 
     #[tokio::test]
@@ -2221,7 +2802,6 @@ wire_api = "responses"
             &history,
             threads.clone(),
             Some("projection-fixture".into()),
-            None,
             body.clone(),
         )
         .await
@@ -2283,7 +2863,6 @@ wire_api = "responses"
                 &history,
                 threads.clone(),
                 Some("projection-fixture".into()),
-                None,
                 request,
             )
             .await
@@ -2303,7 +2882,6 @@ wire_api = "responses"
             &history,
             threads.clone(),
             Some("projection-fixture".into()),
-            None,
             next,
         )
         .await
@@ -2331,6 +2909,74 @@ wire_api = "responses"
         );
         drop(threads);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn selection_persistence_failure_keeps_settled_prefix_in_both_response_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        for stream in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "native-persist-failure-{}",
+                config::random_hex(8).unwrap()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let threads = Arc::new(crate::responses::ResponseThreadMap::open(&dir).unwrap());
+            let driver = MockDriver::new(json!({"state":"settled","chat_id":"chat-persistence",
+                "account_id":"account-fixture","remote_head":"head-persistence","assistant_text":"Remote completed",
+                "selection_durable":false,"selection_persistence_error":"response_thread_map_write"}));
+            let history = config::HistoryConfig {
+                project_id: Some("g-p-fixture".into()),
+                ..Default::default()
+            };
+            let body = json!({"stream":stream,"input":[{"role":"user","content":"Do not replay"}]});
+            let result = crate::responses::handle_responses(
+                driver.clone(),
+                &Default::default(),
+                &history,
+                threads.clone(),
+                Some("persistence".into()),
+                body.clone(),
+            )
+            .await;
+            if stream {
+                let bytes = to_bytes(result.unwrap().into_body(), 65536).await.unwrap();
+                let sse = std::str::from_utf8(&bytes).unwrap();
+                assert!(
+                    sse.contains("response.failed")
+                        && sse.contains("native_selection_settlement_unconfirmed"),
+                    "{sse}"
+                );
+                assert!(!sse.contains("response.completed"));
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code,
+                    "native_selection_settlement_unconfirmed"
+                );
+            }
+            drop(threads);
+            let threads = Arc::new(crate::responses::ResponseThreadMap::open(&dir).unwrap());
+            let entry = threads.get("session:persistence").unwrap();
+            assert_eq!(entry.chat_id, "chat-persistence");
+            let binding = entry.native.unwrap();
+            assert_eq!(binding.remote_head.as_deref(), Some("head-persistence"));
+            assert!(binding.output_unavailable);
+            *driver.last_send.lock().unwrap() = None;
+            let err = crate::responses::handle_responses(
+                driver.clone(),
+                &Default::default(),
+                &history,
+                threads.clone(),
+                Some("persistence".into()),
+                body,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, "response_input_already_sent");
+            assert!(driver.last_send.lock().unwrap().is_none());
+            drop(threads);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -2383,7 +3029,6 @@ wire_api = "responses"
                     threads.clone(),
                     Some("machine-fixture".into()),
                     Some(metadata.clone()),
-                    None,
                     Duration::from_secs(30),
                     body,
                 )
@@ -2447,7 +3092,6 @@ wire_api = "responses"
             &history,
             threads.clone(),
             None,
-            None,
             json!({"input":[user.clone()],"stream":true}),
         )
         .await
@@ -2474,7 +3118,6 @@ wire_api = "responses"
             &Default::default(),
             &history,
             threads,
-            None,
             None,
             json!({"previous_response_id":response["id"], "input":input,"stream":false}),
         )
@@ -2522,7 +3165,6 @@ wire_api = "responses"
             &Default::default(),
             Arc::new(Default::default()),
             None,
-            None,
             json!({"input": "Check", "stream": true}),
         )
         .await
@@ -2555,7 +3197,6 @@ wire_api = "responses"
             &Default::default(),
             &Default::default(),
             Arc::new(Default::default()),
-            None,
             None,
             json!({"input": "Check", "stream": false}),
         )
@@ -2665,7 +3306,6 @@ wire_api = "responses"
             &Default::default(),
             &Default::default(),
             Arc::new(Default::default()),
-            None,
             None,
             None,
             Duration::from_millis(80),

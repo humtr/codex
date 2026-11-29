@@ -87,6 +87,7 @@ pub struct ModelConfig {
     #[serde(default = "default_reasoning_effort")]
     pub reasoning_effort: String,
     #[serde(default = "default_models")]
+    // Legacy config input only; never model capability or dispatch authority.
     pub available: Vec<String>,
 }
 
@@ -96,7 +97,7 @@ pub struct HistoryConfig {
     pub project_name: Option<String>,
     /// Optional explicit ChatGPT Project ID for background utility requests
     /// (`title_gen`, `memories`, `auto_review`). When unset (and `utility_project_name`
-    /// is unset), background utility calls run in a temporary chat on `-instant`.
+    /// is unset), background utility calls run in a temporary chat without changing selection policy.
     #[serde(default)]
     pub utility_project_id: Option<String>,
     /// Optional auto-created utility project name (created with `memory_scope: "project_v2"`
@@ -135,15 +136,15 @@ fn default_bind() -> String {
 }
 
 fn default_model() -> String {
-    "auto".to_owned()
+    crate::catalog::FOLLOW_LATEST.to_owned()
 }
 
 fn default_reasoning_effort() -> String {
-    "medium".to_owned()
+    String::new()
 }
 
 fn default_models() -> Vec<String> {
-    vec!["auto".to_owned()]
+    Vec::new()
 }
 
 fn default_sse_idle_secs() -> u64 {

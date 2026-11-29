@@ -11,7 +11,41 @@ const DRIVER_SRC = fs.readFileSync(
   "utf8"
 );
 
-function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, afterBackendCall = () => {}, orchWake = () => {} } = {}) {
+// Explicit raw AppHost-shaped fixture. No requested slug is used to
+// manufacture eligibility; tests can override either scope independently.
+const modelQuery = (gizmo = false) => "/models?iim=false&include_icons=false&is_gizmo=" + gizmo;
+const effortList = (...values) => values.map(thinking_effort => ({ thinking_effort }));
+const choice = (model_slug, lane, thinking_effort = null, preset_type = "available") =>
+  ({model_slug, lane, thinking_effort, preset_type});
+function fixtureCatalog() {
+  return {
+    models: [
+      {slug:"gpt-6-2-thinking", title:"GPT-6.2 Thinking", reasoning_type:"reasoning",
+        thinking_efforts:effortList("min","standard","extended","xhigh","max"), default_thinking_effort:"standard"},
+      {slug:"gpt-6-2-instant",title:"GPT-6.2 Instant",reasoning_type:"none"},
+      {slug:"auto",title:"Auto",reasoning_type:"auto"},
+      {slug:"gpt-5-6",title:"GPT-5.6",max_tokens:128000,reasoning_type:"none"},
+      {slug:"gpt-5-6-thinking",title:"GPT-5.6 Thinking",reasoning_type:"reasoning",
+        thinking_efforts:effortList("min","standard","max"),default_thinking_effort:"standard"},
+      {slug:"gpt-5-6-instant",title:"GPT-5.6 Instant",reasoning_type:"none"},
+      {slug:"gpt-hidden-thinking",title:"Hidden",tags:["hidden"],reasoning_type:"reasoning",
+        thinking_efforts:effortList("max")},
+    ],
+    versions:[
+      {id:"latest",slugs:["gpt-6-2-thinking","gpt-6-2-instant","auto","gpt-hidden-thinking"],
+        intelligence_presets:[choice("gpt-6-2-thinking","thinking","max"),choice("gpt-6-2-instant","instant"),choice("auto","auto"),choice("gpt-hidden-thinking","thinking","max")]},
+      {id:"older",slugs:["gpt-5-6","gpt-5-6-thinking","gpt-5-6-instant"],
+        intelligence_presets:[choice("gpt-5-6","instant"),choice("gpt-5-6-thinking","thinking","max"),choice("gpt-5-6-instant","instant")]},
+    ],
+    categories:[],slider_settings:[],
+  };
+}
+function snapshot(head, project = null) {
+  return {current_node:head, gizmo_id:project, mapping:{[head]:{parent:null,
+    message:{id:head,author:{role:"assistant"},content:{content_type:"text",parts:["Fixture"]}}}}};
+}
+
+function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, afterBackendCall = () => {}, catalog = fixtureCatalog(), preparationAck = (event,ack)=>ack(true) } = {}) {
   const startCalls = [];
   const cancelCalls = [];
   const stopCalls = [];
@@ -88,19 +122,25 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
     crypto: { randomUUID: () => `uuid-test-${++uuidSeq}`, subtle: webcrypto.subtle },
     __termuxMockCompletionClient: mockCompletionClient,
     __termuxMockLocalFunctionSubmit: localFunctionSubmit,
-    __termuxOrchWake: orchWake,
-    __termuxChatGptStream: (data) => streamUpdates.push(JSON.parse(data)),
+    __termuxChatGptStream: (data) => {
+      const event=JSON.parse(data);streamUpdates.push(event);
+      if(event.kind==="native_prepared") preparationAck(event,ok=>
+        sandbox.__termuxChatGptDriver.ackNativePreparation({lane_id:event.lane_id,nonce:event.nonce,ok}));
+    },
     fetch: async (reqUrl, opts = {}) => {
       afterBackendCall();
       const key = `${(opts.method || "GET").toUpperCase()} ${reqUrl}`;
-      const hit = apiMap[key] || apiMap[reqUrl];
+      const modelRequest = [modelQuery(), modelQuery(true)].some(p => reqUrl === "/backend-api" + p);
+      const hit = apiMap[key] || apiMap[reqUrl] ||
+        (modelRequest && catalog ? {status:200,body:catalog} : null);
       if (!hit) {
         return { ok: false, status: 404, text: async () => JSON.stringify({ error: "not_found" }) };
       }
-      const body = typeof hit.body === "function" ? hit.body(opts) : hit.body;
+      const status=typeof hit.status==="function" ? hit.status() : hit.status;
+      const body = typeof hit.body === "function" ? await hit.body(opts) : hit.body;
       return {
-        ok: hit.status >= 200 && hit.status < 300,
-        status: hit.status,
+        ok: status >= 200 && status < 300,
+        status,
         text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
       };
     },
@@ -118,26 +158,23 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
 }
 
 test("page_driver status, chats, linear branch read (no private thoughts), projects, project send, and tool callback parsing", async () => {
-  let time = Date.now();
+  let time = Date.now(), currentTitle = "Demo Chat";
   const { driver, startCalls } = createMockEnv({
     now: () => time,
     apiMap: {
       "GET /backend-api/me": {
         status: 200,
-        body: { id: "u1", name: "User", orgs: { data: [{ id: "acc-1", title: "Plus", is_personal: true }] } },
-      },
-      "GET /backend-api/models": {
-        status: 200,
-        body: { models: [{ slug: "gpt-5-6", title: "GPT-5.6", max_tokens: 128000 }] },
+        body: { id: "u1", account_id: "acc-1", name: "User", orgs: { data: [{ id: "acc-1", title: "Plus", is_personal: true }] } },
       },
       "GET /backend-api/conversations?offset=0&limit=20&order=updated&is_archived=false": {
         status: 200,
         body: { total: 2, items: [{ id: "conv-12345678", title: "Demo Chat", create_time: 100, update_time: 200 }] },
       },
+      "GET /backend-api/conversation/conv-12345678/stream_status": {status:200,body:{status:"COMPLETE"}},
       "GET /backend-api/conversation/conv-12345678": {
         status: 200,
-        body: {
-          title: "Demo Chat",
+        body: () => ({
+          title: currentTitle,
           gizmo_id: "g-p-1",
           current_node: "n3",
           mapping: {
@@ -152,9 +189,13 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
               },
             },
           },
-        },
+        }),
       },
-      "PATCH /backend-api/conversation/conv-12345678": { status: 200, body: { success: true } },
+      "PATCH /backend-api/conversation/conv-12345678": {status:200,body:opts=>{
+        assert.equal(opts.headers["X-OpenAI-Expected-Account-Id"],"acc-1");
+        currentTitle=JSON.parse(opts.body).title;
+        return {success:true};
+      }},
       "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0": {
         status: 200,
         body: { items: [{ gizmo: { gizmo: { id: "g-p-1", display: { name: "Proj 1" } } } }] },
@@ -170,11 +211,13 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
   assert.equal(st.auth_state, "authenticated");
   assert.equal(st.completion_ready, true);
   assert.equal(st.ui_state, "ready");
-  assert.equal(st.models[0].slug, "gpt-5-6");
-  assert.equal(st.models[0].title, "GPT-5.6");
-  assert.equal(st.models[0].description, null);
-  assert.equal(st.models[0].max_tokens, 128000);
-  assert.deepEqual(Array.from(st.models[0].tags), []);
+  const older = st.models.find(m => m.slug === "gpt-5-6");
+  assert.equal(older.title, "GPT-5.6");
+  assert.equal(older.description, null);
+  assert.equal(older.max_tokens, 128000);
+  assert.deepEqual(Array.from(older.tags), []);
+  assert.equal(st.model_authority.latest.model, "gpt-6-2-thinking");
+  assert.equal(st.model_authority.latest.thinking_effort, "max");
 
   const list = await driver.listChats({ limit: 20 });
   assert.equal(list.chats.length, 1);
@@ -184,9 +227,15 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
   assert.equal(rd.messages.length, 2);
   assert.ok(!JSON.stringify(rd).includes("PRIVATE_THOUGHT_MUST_NOT_LEAK"));
 
-  const ren = await driver.renameChat({ chat_id: "conv-12345678", title: "New Title" });
-  assert.equal(ren.state, "ok");
+  const ren = await driver.renameChat({ chat_id: "conv-12345678", title: "New Title",title_attempt_id:"a".repeat(64),title_nonce:"1".repeat(32) });
+  assert.equal(ren.state, "ok", JSON.stringify(ren));
+  assert.equal(ren.title_verified,true);
+  assert.equal(ren.title,"New Title");
+  assert.equal(currentTitle,"New Title");
 
+  // The verified rename adds two real reads; refill the shared owner budget
+  // before exercising unrelated project operations in this fixed-clock test.
+  time += 10_000;
   const projs = await driver.listProjects({});
   assert.equal(projs.projects[0].id, "g-p-1");
 
@@ -195,6 +244,8 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
   assert.equal(createdProj.project_id, "g-p-created");
   assert.equal(createdProj.name, "New Proj");
 
+  // Allow read-budget refill after status, listing, and project operations.
+  time += 10_000;
   // Multi-turn continuation on existing chat_id inherits current_node + gizmo_id + model + mapped reasoning_effort
   // and omits retired local_function_names/local_function_signatures.
   const sent = await driver.sendMessage({
@@ -221,14 +272,16 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
   assert.equal(wire.messages[0].content.parts[0], "List directory");
 
   time += 5000;
-  // Instant model must omit thinking_effort (ChatGPT returns 422 if sent on instant models).
-  await driver.sendMessage({
-    prompt: "Quick reply",
-    model: "gpt-5-6-instant",
-    reasoning_effort: "medium",
-    is_continuation: true,
-    wait_ms: 1000,
+  // Incompatible explicit intent is rejected, never silently dropped.
+  const rejected = await driver.sendMessage({
+    prompt: "Quick reply", model: "gpt-5-6-instant", reasoning_effort: "medium", wait_ms: 1000,
   });
+  assert.equal(rejected.error,"model_selection_unconfirmed");
+  assert.equal(startCalls.length,1);
+  const instant = await driver.sendMessage({
+    prompt: "Quick reply", model: "gpt-5-6-instant", reasoning_effort: "none", wait_ms: 1000,
+  });
+  assert.equal(instant.state,"settled",JSON.stringify(instant));
   assert.equal(startCalls[1].request.thinking_effort, undefined);
   assert.equal(startCalls[1].request.local_function_names, undefined);
   assert.equal(startCalls[1].request.local_function_signatures, undefined);
@@ -240,11 +293,7 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
     apiMap: {
       "GET /backend-api/me": {
         status: 200,
-        body: { id: "u1", name: "User", orgs: { data: [{ id: "acc-1", title: "Plus", is_personal: true }] } },
-      },
-      "GET /backend-api/models": {
-        status: 200,
-        body: { models: [{ slug: "gpt-6-sol-wm", title: "GPT-6 Sol" }] },
+        body: { id: "u1", account_id: "acc-1", name: "User", orgs: { data: [{ id: "acc-1", title: "Plus", is_personal: true }] } },
       },
     },
     completionBehavior(args) {
@@ -362,20 +411,14 @@ test("page_driver on app://- Electron origin uses connect-app-host Cap'n Web htt
   const routes = {
     "GET /me": {
       status: 200,
-      body: { id: "u-electron", name: "Desktop User", orgs: { data: [{ id: "acc-e1", title: "Plus", is_personal: true }] } },
+      body: { id: "u-electron", account_id: "acc-e1", name: "Desktop User", orgs: { data: [{ id: "acc-e1", title: "Plus", is_personal: true }] } },
     },
-    "GET /models": {
+    ["GET " + modelQuery()]: {
       status: 200,
       body: {
-        models: [
-          {
-            slug: "gpt-5-6",
-            title: "GPT-5.6",
-            description: "Flagship AppHost model",
-            max_tokens: 128000,
-            tags: ["default"],
-          },
-        ],
+        models:[{slug:"gpt-5-6",title:"GPT-5.6",description:"Flagship AppHost model",max_tokens:128000,tags:["default"],reasoning_type:"none"}],
+        versions:[{id:"latest",slugs:["gpt-5-6"],intelligence_presets:[choice("gpt-5-6","instant")]}],
+        categories:[],slider_settings:[],
       },
     },
     "GET /conversations?offset=0&limit=5&order=updated&is_archived=false": {
@@ -452,6 +495,8 @@ test("page_driver on app://- Electron origin uses connect-app-host Cap'n Web htt
   assert.equal(st.models[0].max_tokens, 128000);
   assert.deepEqual(Array.from(st.models[0].tags), ["default"]);
   assert.equal(seenRequests[0].headers["X-OpenAI-Attach-Auth"], "1");
+  assert.equal(seenRequests[1].url,modelQuery());
+  assert.equal(seenRequests[1].headers["X-OpenAI-Expected-Account-Id"],"acc-e1");
 
   const chats = await driver.listChats({ limit: 5 });
   assert.equal(chats.state, "ok");
@@ -468,16 +513,19 @@ test("page_driver on app://- Electron origin uses connect-app-host Cap'n Web htt
 
 test("page_driver does not leak stale text, surfaces MCP progress, observeChat reports async error, and listProjects cursor works", async () => {
   let streamErrCb = null;
+  let time = 100_000;
   const { driver, startCalls } = createMockEnv({
+    now: () => time,
     apiMap: {
       "GET /backend-api/me": {
         status: 200,
-        body: { id: "u1", name: "User", orgs: { data: [{ id: "acc-1", title: "Plus", is_personal: true }] } },
+        body: { id: "u1", account_id: "acc-1", name: "User", orgs: { data: [{ id: "acc-1", title: "Plus", is_personal: true }] } },
       },
       "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&cursor=page2": {
         status: 200,
         body: { items: [{ gizmo: { gizmo: { id: "g-p-2", display: { name: "Proj 2" } } } }], cursor: null },
       },
+      "GET /backend-api/conversation/conv-tool-only/stream_status": {status:200,body:{status:"COMPLETE"}},
       "GET /backend-api/conversation/conv-tool-only": {
         status: 200,
         body: {
@@ -532,6 +580,7 @@ test("page_driver does not leak stale text, surfaces MCP progress, observeChat r
   // 2. MCP progress emits secret-free reasoning summaries without leaking stale turn-1 text
   const res = await driver.sendMessage({
     chat_id: "conv-tool-only",
+    model:"gpt-6-2-thinking",reasoning_effort:"max",
     prompt: "Check status",
     wait_ms: 1000,
   });
@@ -544,6 +593,7 @@ test("page_driver does not leak stale text, surfaces MCP progress, observeChat r
   assert.ok(!res.reasoning_summary.includes("SECRET_STDOUT"));
   assert.equal(startCalls[0].request.local_function_names, undefined);
 
+  time += 6000;
   // 3. Async onError after in_progress MUST be surfaced by observeChat (not swallowed as settled!)
   const pending = await driver.sendMessage({ prompt: "Will fail async", wait_ms: 20 });
   assert.equal(pending.state, "in_progress");
@@ -740,7 +790,151 @@ test("page_driver observeChat inspects server stream_status for remote mobile/we
   assert.equal(settled.state, "settled");
   assert.equal(settled.generating, false);
   assert.equal(settled.remote_stream_status, "COMPLETE");
+  assert.equal(settled.ready_for_send, true);
   assert.equal(settled.assistant_text, "Done!");
+});
+
+test("known-chat readiness requires positive terminal stream and idle async activity", async () => {
+  let time = 100_000;
+  let remoteStatus = "COMPLETE";
+  let asyncStatus;
+  let historyReads = 0;
+  const chat = "conv-readiness";
+  const { driver } = createMockEnv({
+    now: () => time,
+    apiMap: {
+      [`GET /backend-api/conversation/${chat}/stream_status`]: {
+        status: 200, body: () => ({ status: remoteStatus }),
+      },
+      [`GET /backend-api/conversation/${chat}`]: {
+        status: 200, body: () => {
+          historyReads++;
+          return { async_status: asyncStatus, current_node: "n1",
+            mapping: { n1: { parent: null, message: {
+              id: "m1", author: { role: "assistant" },
+              content: { content_type: "text", parts: ["Previous answer"] },
+            } } } };
+        },
+      },
+    },
+  });
+  const observe = async () => {
+    time += 60_000;
+    return driver.observeChat({ chat_id: chat });
+  };
+  for (const status of ["UNAVAILABLE", "UNKNOWN_FUTURE", "", null, {}]) {
+    remoteStatus = status;
+    const result = await observe();
+    assert.equal(result.state, "error", JSON.stringify(result));
+    assert.notEqual(result.ready_for_send, true);
+    assert.notEqual(result.terminal_turn, true);
+  }
+  assert.equal(historyReads, 0, "old history cannot prove an unknown stream idle");
+  remoteStatus = "COMPLETE";
+  for (const activity of [3, 5, 6]) {
+    asyncStatus = activity;
+    const result = await observe();
+    assert.equal(result.state, "in_progress");
+    assert.equal(result.generating, true);
+    assert.notEqual(result.ready_for_send, true);
+  }
+  for (const activity of [1, 2, 7, 99, "3", {}]) {
+    asyncStatus = activity;
+    const result = await observe();
+    assert.equal(result.state, "error");
+    assert.equal(result.error, "conversation_activity_unconfirmed");
+    assert.notEqual(result.ready_for_send, true);
+    assert.notEqual(result.terminal_turn, true);
+  }
+  for (const activity of [undefined, null, 4]) {
+    asyncStatus = activity;
+    const result = await observe();
+    assert.equal(result.state, "settled");
+    assert.equal(result.ready_for_send, true);
+    assert.equal(result.chat_id, chat);
+    assert.equal(result.generating, false);
+  }
+  remoteStatus = "FAILURE";
+  const failed = await observe();
+  assert.equal(failed.state, "error");
+  assert.equal(failed.error, "remote_stream_failed");
+  assert.equal(failed.ready_for_send, true);
+  assert.notEqual(failed.terminal_turn, true);
+  assert.equal(failed.assistant_text, undefined);
+  // A remote readiness read can never stand in for an explicit local lane.
+  const missing = await driver.observeChat({ chat_id: chat, lane_id: "missing" });
+  assert.equal(missing.state, "not_found");
+  assert.notEqual(missing.ready_for_send, true);
+});
+
+test("COMPLETE requires confirmed conversation read and explicit lane identity", async () => {
+  let time = 100_000;
+  const valid = {
+    current_node: "n2", mapping: {
+      n1: { parent: null, message: { id: "m1", author: { role: "user" },
+        content: { content_type: "text", parts: ["Check"] } } },
+      n2: { parent: "n1", message: { id: "m2", author: { role: "assistant" },
+        content: { content_type: "text", parts: ["Fresh attached answer"] } } },
+    },
+  };
+  const read = { status: 503, body: { error: "unavailable" } };
+  const chat = "conv-read-recovery";
+  const { driver } = createMockEnv({
+    now: () => time,
+    apiMap: {
+      [`GET /backend-api/conversation/${chat}/stream_status`]: {
+        status: 200, body: { status: "COMPLETE" },
+      },
+      [`GET /backend-api/conversation/${chat}`]: read,
+    },
+  });
+  for (const [status, body] of [[503, { error: "unavailable" }],
+      [404, { error: "not_found" }], [200, "invalid json"], [200, {}],
+      [200, { current_node: "n2", mapping: { n2: { ...valid.mapping.n2, parent: "missing" } } }],
+      [200, { current_node: "n2", mapping: { n2: { ...valid.mapping.n2, parent: "n2" } } }]]) {
+    time += 60_000;
+    Object.assign(read, { status, body });
+    const result = await driver.observeChat({ chat_id: chat });
+    assert.equal(result.state, "error", JSON.stringify(result));
+    assert.notEqual(result.terminal_turn, true);
+  }
+  time += 60_000;
+  Object.assign(read, { status: 200, body: valid });
+  const settled = await driver.observeChat({ chat_id: chat });
+  assert.equal(settled.state, "settled");
+  assert.equal(settled.assistant_text, "Fresh attached answer");
+  assert.equal((await driver.observeChat({ chat_id: chat, lane_id: "missing" })).state, "not_found");
+});
+
+test("explicit local absence is identity-bound after restart and settled-lane eviction", async () => {
+  let time = 100_000;
+  const options = { now: () => time,
+    apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "fixture" } } } };
+  const original = createMockEnv(options);
+  const first = await original.driver.sendMessage({ prompt: "original", lane_id: "evicted-lane", wait_ms: 1000 });
+  assert.equal(first.state, "settled");
+  const chat = first.chat_id;
+  const lookup = { lane_id: "evicted-lane", ...(chat ? { chat_id: chat } : {}), local_only: true };
+  const known = await original.driver.observeChat(lookup);
+  assert.equal(known.state, "settled");
+  assert.notEqual(known.local_identity_missing, true);
+  const mismatch = await original.driver.observeChat({ ...lookup, chat_id: "wrong-chat" });
+  assert.equal(mismatch.state, "not_found");
+  assert.notEqual(mismatch.local_identity_missing, true);
+  const restarted = createMockEnv(options);
+  const absence = { state: "not_found", generating: false, local_identity_missing: true,
+    lane_id: "evicted-lane", chat_id: chat || null };
+  assert.deepEqual({ ...await restarted.driver.observeChat(lookup) }, absence);
+  assert.deepEqual({ ...await restarted.driver.observeChat({ lane_id: "evicted-lane", local_only: true }) },
+    { ...absence, chat_id: null });
+  assert.equal(restarted.startCalls.length, 0);
+  for (let i = 0; i < 33; i++) {
+    time += 61_000;
+    const sent = await original.driver.sendMessage({ prompt: `other ${i}`, lane_id: `other-${i}`, wait_ms: 1000 });
+    assert.equal(sent.state, "settled", JSON.stringify(sent));
+  }
+  assert.deepEqual({ ...await original.driver.observeChat(lookup) }, absence);
+  assert.equal(original.startCalls.length, 34);
 });
 
 test("pinned send verifies the live account and the continued chat's project before dispatch", async () => {
@@ -749,7 +943,7 @@ test("pinned send verifies the live account and the continued chat's project bef
     apiMap: {
       "GET /backend-api/me": { status: 200, body: () => ({ account_id: account }) },
       "GET /backend-api/conversation/conv-other-project": {
-        status: 200, body: { gizmo_id: "g-p-other", current_node: "node" },
+        status: 200, body: snapshot("node","g-p-other"),
       },
     },
   });
@@ -765,6 +959,580 @@ test("pinned send verifies the live account and the continued chat's project bef
   account = "acct-replaced";
   assert.equal((await driver.sendMessage(params)).error, "pinned_account_mismatch");
   assert.equal(startCalls.length, 1);
+});
+
+test("pinned chat and project reads require exact current native account and user",async()=>{
+  let account="acct-fixture",user="user-fixture",changed=false,reads=0,time=100000;
+  const pins={expected_account_id:"acct-fixture",expected_user_id:"user-fixture"};
+  const env=createMockEnv({now:()=>time,apiMap:{
+    "GET /backend-api/me":{status:200,body:()=>({id:user,account_id:account})},
+    "GET /backend-api/conversation/chat-fixture":{status:200,body:opts=>{
+      reads++;assert.equal(opts.headers["X-OpenAI-Expected-Account-Id"],"acct-fixture");
+      if(changed)user="other-user";
+      return snapshot("node","g-p-fixture");
+    }},
+    "GET /backend-api/gizmos/g-p-fixture":{status:200,body:opts=>{
+      reads++;assert.equal(opts.headers["X-OpenAI-Expected-Account-Id"],"acct-fixture");
+      return {gizmo:{id:"g-p-fixture",display:{name:"Fixture"}}};
+    }}
+  }});
+  const read=async(extra={})=>{
+    time+=61000;
+    return env.driver.readChat({chat_id:"chat-fixture",...pins,...extra});
+  };
+  let c=await read();
+  assert.equal(c.identity_verified,true,JSON.stringify(c));
+  assert.equal(c.account_id,"acct-fixture");assert.equal(c.user_id,"user-fixture");
+  assert.equal(c.gizmo_id,"g-p-fixture");
+  time+=61000;
+  const p=await env.driver.readProject({project_id:"g-p-fixture",metadata_only:true,...pins});
+  assert.equal(p.identity_verified,true,JSON.stringify(p));
+  assert.equal(p.project_id,"g-p-fixture");assert.equal(p.name,"Fixture");
+  assert.equal(reads,2);
+  assert.equal((await read({expected_user_id:null})).error,"pinned_read_identity_unconfirmed");
+  account="other-account";
+  assert.equal((await read()).error,"pinned_read_identity_unconfirmed");
+  account="acct-fixture";user="other-user";
+  assert.equal((await read()).error,"pinned_read_identity_unconfirmed");
+  assert.equal(reads,2);
+  user="user-fixture";changed=true;
+  c=await read();
+  assert.equal(c.error,"pinned_read_identity_unconfirmed");
+  assert.equal(c.messages,undefined);
+  assert.equal(reads,3);
+  assert.equal(env.startCalls.length,0);
+});
+
+test("title admission distinguishes transient identity reads and contradictory conversation identity",async()=>{
+  let time=100000,meStatus=503,other=false,writes=0;
+  const pins={expected_account_id:"acct-title",expected_user_id:"user-title",strict_project:true,expected_project_id:"g-p-title"};
+  const env=createMockEnv({now:()=>time,apiMap:{
+    "GET /backend-api/me":{status:()=>meStatus,body:()=>({id:"user-title",account_id:"acct-title"})},
+    "GET /backend-api/conversation/chat-title":{status:200,body:()=>({...snapshot("node","g-p-title"),conversation_id:other?"other-chat":"chat-title",title:"Original"})},
+    "PATCH /backend-api/conversation/chat-title":{status:200,body:()=>{writes++;return {success:true};}}
+  }});
+  let result=await env.driver.renameChat({chat_id:"chat-title",title:"New",title_attempt_id:"b".repeat(64),title_nonce:"1".repeat(32),...pins});
+  assert.equal(result.error,"backend_http_503");assert.equal(writes,0);
+  time+=61000;meStatus=200;other=true;
+  result=await env.driver.readChat({chat_id:"chat-title",...pins});
+  assert.equal(result.state,"error");assert.equal(result.identity_verified,undefined);assert.equal(writes,0);
+});
+
+test("title reconciliation verifies scope and terminal readback without replaying an uncertain write",async()=>{
+  let account="acct-title",user="user-title",project="g-p-title",title="Auto title";
+  let writes=0,reads=0,time=100000,mode="success",readMode=null,seq=0,release,entered;
+  const pins={expected_account_id:account,expected_user_id:user,strict_project:true,expected_project_id:project};
+  const env=createMockEnv({now:()=>time,apiMap:{
+    "GET /backend-api/me":{status:200,body:()=>({id:user,account_id:account})},
+    "GET /backend-api/conversation/chat-title":{status:200,body:opts=>{
+      assert.equal(opts.headers["X-OpenAI-Expected-Account-Id"],"acct-title");reads++;
+      if(readMode==="account-change")user="other-user";
+      if(readMode==="missing-title")return {gizmo_id:project};
+      return {conversation_id:"chat-title",gizmo_id:project,title};
+    }},
+    "PATCH /backend-api/conversation/chat-title":{status:200,body:async opts=>{
+      assert.equal(opts.headers["X-OpenAI-Expected-Account-Id"],"acct-title");writes++;
+      if(mode==="delayed") {entered();await new Promise(r=>release=r);}
+      title=JSON.parse(opts.body).title;
+      if(mode==="lost")throw Error("connection lost after mutation");
+      if(mode==="overwritten")title="Generated late title";
+      return {success:true};
+    }}
+  }});
+  const request=(extra={})=>({chat_id:"chat-title",title:"Canonical title",...pins,title_attempt_id:(++seq).toString(16).padStart(64,"0"),title_nonce:"1".repeat(32),...extra});
+  const rename=async(extra={})=>{time+=61000;return env.driver.renameChat(request(extra));};
+  mode="delayed";const first=request();const started=new Promise(r=>entered=r);
+  const active=env.driver.renameChat(first);await started;
+  assert.equal((await env.driver.renameChat({...first,observe_only:true})).state,"pending");
+  assert.equal((await env.driver.renameChat(first)).state,"pending");assert.equal(writes,1);
+  release();const completed=await active;assert.equal(completed.title_effect_settled,true);assert.equal(completed.title_verified,true);
+  assert.equal((await env.driver.renameChat({...first,observe_only:true})).title_verified,true);assert.equal(writes,1);
+  mode="success";let result=await rename();assert.equal(result.title_verified,true);assert.equal(result.changed,false);assert.equal(writes,1);
+  title="Generated late title";mode="overwritten";result=await rename();assert.equal(result.error,"rename_title_unconfirmed");assert.equal(result.title_effect_settled,true);assert.equal(writes,2);
+  mode="success";result=await rename();assert.equal(result.title_verified,true);assert.equal(result.changed,true);assert.equal(writes,3);
+  title="Different title";project="other-project";assert.equal((await rename()).error,"rename_project_mismatch");assert.equal(writes,3);
+  project="g-p-title";account="other-account";const before=reads;assert.equal((await rename()).error,"rename_identity_unconfirmed");assert.equal(reads,before);assert.equal(writes,3);
+  account="acct-title";readMode="account-change";assert.equal((await rename()).error,"rename_identity_unconfirmed");assert.equal(writes,3);
+  user="user-title";readMode="missing-title";assert.equal((await rename()).error,"rename_title_unconfirmed");assert.equal(writes,3);
+  readMode=null;project=null;assert.equal((await rename({expected_project_id:null})).title_verified,true);assert.equal(writes,4);
+  mode="lost";title="Different";time+=61000;const unknown=request({expected_project_id:null});
+  result=await env.driver.renameChat(unknown);assert.equal(result.state,"pending");assert.equal(result.title_effect_settled,undefined);assert.equal(writes,5);
+  assert.equal((await env.driver.renameChat({...unknown,observe_only:true})).state,"pending");assert.equal(writes,5);
+  assert.equal(env.startCalls.length,0);
+});
+
+test("pinned user rejects another member of the same native account before effect", async()=>{
+  let time=Date.now(),user="different-user";
+  const env=createMockEnv({now:()=>time,apiMap:{
+    "GET /backend-api/me":{status:200,body:()=>({account_id:"same-account",id:user})},
+    ["GET /backend-api"+modelQuery()]:{status:200,body:fixtureCatalog()},
+  }});
+  const send=(lane)=>env.driver.sendMessage({lane_id:lane,prompt:"fixture",wait_ms:50,
+    strict_project:true,expected_account_id:"same-account",expected_user_id:"original-user",project_id:null,
+    model:"gpt-6-2-thinking",reasoning_effort:"max"});
+  const wrong=await send("wrong-user");
+  assert.equal(wrong.error,"pinned_user_mismatch",JSON.stringify(wrong));
+  assert.equal(wrong.pre_dispatch,true);
+  assert.equal(env.startCalls.length,0);
+  user="original-user";time+=61_000;
+  const correct=await send("correct-user");
+  assert.equal(correct.state,"settled",JSON.stringify(correct));
+  assert.equal(correct.selection.user_id,"original-user");
+  assert.equal(env.startCalls.length,1);
+  user="different-user";time+=61_000;
+  const changed=await send("changed-user");
+  assert.equal(changed.error,"pinned_user_mismatch",JSON.stringify(changed));
+  assert.equal(env.startCalls.length,1);
+});
+
+test("all native sends resolve authoritative choices, not suffixes or unverified picker claims", async () => {
+  let time = Date.now();
+  let account = "acct-original";
+  let raw = fixtureCatalog();
+  const { driver, startCalls } = createMockEnv({
+    now: () => time,
+    apiMap: {
+      "GET /backend-api/me": { status: 200, body: () => ({ account_id: account }) },
+      ["GET /backend-api" + modelQuery()]: { status: 200, body: () => raw },
+      ["GET /backend-api" + modelQuery(true)]: { status: 200, body: () => raw },
+      "GET /backend-api/conversation/conv-managed/stream_status": {status:200,body:{status:"COMPLETE"}},
+      "GET /backend-api/conversation/conv-managed": { status: 200, body: snapshot("node","g-p-managed") },
+      "GET /backend-api/conversation/conv-unscoped": { status: 200, body: snapshot("node") },
+    },
+  });
+  let lane = 0;
+  const send = (selection, managed = false) => {
+    time += 61_000;
+    return driver.sendMessage({ expected_account_id:"acct-original", lane_id:`selection-${++lane}`,
+      prompt:"Selection",wait_ms:50,strict_project:managed,orch_wake:managed,...selection });
+  };
+  for (const [selection, model, effort, managed] of [
+    [{}, "gpt-6-2-thinking","max",false],
+    [{model:"chatgpt-follow-latest",reasoning_effort:"none"}, "gpt-6-2-thinking","max",false],
+    [{model:"gpt-6-2-thinking",reasoning_effort:"max"},"gpt-6-2-thinking","max",true],
+    [{model:"gpt-6-2-instant",reasoning_effort:"none"},"gpt-6-2-instant",null,false],
+    [{model:"auto"},"auto",null,true],
+  ]) {
+    const receipt=await send(selection,managed);
+    assert.equal(receipt.state,"settled",JSON.stringify(receipt));
+    assert.equal(receipt.selection.scope,"wire_only");
+    assert.equal(receipt.selection.model,model);
+    assert.equal(receipt.selection.thinking_effort,effort);
+    assert.equal(receipt.selection.account_id,"acct-original");
+    assert.equal(receipt.selection.picker_verified,false);
+    const {request,expectedAccountId}=startCalls.at(-1);
+    assert.equal(expectedAccountId,"acct-original");
+    assert.equal(request.model,model);
+    assert.equal(request.thinking_effort??null,effort);
+  }
+  const continued=await send({model:"gpt-6-2-thinking",reasoning_effort:"max",
+    project_id:"g-p-managed",chat_id:"conv-managed"},true);
+  assert.equal(continued.state,"settled",JSON.stringify(continued));
+  assert.equal(startCalls.at(-1).request.conversation_id,"conv-managed");
+  assert.equal(continued.selection.catalog_scope,"gizmo");
+  const count=startCalls.length;
+  for (const [selection,error] of [
+    [{chat_id:"conv-managed",project_id:"g-p-managed"},"model_selection_unconfirmed"],
+    [{model:"chatgpt-follow-latest",reasoning_effort:"max"},"model_selection_unconfirmed"],
+    [{model:"gpt-6-2-thinking",reasoning_effort:"bogus"},"model_selection_unconfirmed"],
+    [{model:"gpt-6-2-instant",reasoning_effort:"max"},"model_selection_unconfirmed"],
+    [{model:"auto",reasoning_effort:"max"},"model_selection_unconfirmed"],
+    [{model:"unknown-thinking",reasoning_effort:"max"},"model_selection_unconfirmed"],
+    [{model:"gpt-hidden-thinking",reasoning_effort:"max"},"model_selection_unconfirmed"],
+    [{model:"gpt-6-2-thinking",reasoning_effort:"max",chat_id:"conv-managed"},"pinned_project_mismatch"],
+    [{model:"auto",project_id:"g-p-managed",chat_id:"conv-unscoped"},"pinned_project_mismatch"],
+  ]) {
+    const receipt=await send(selection,true);
+    assert.equal(receipt.error,error,JSON.stringify(receipt));
+    assert.equal(receipt.pre_dispatch,true);
+    assert.equal(startCalls.length,count);
+  }
+  raw=null;
+  assert.equal((await send({model:"gpt-6-2-thinking",reasoning_effort:"max"})).error,"model_authority_unconfirmed");
+  account="acct-changed";
+  assert.equal((await send({model:"auto"})).error,"pinned_account_mismatch");
+  assert.equal(startCalls.length,count);
+});
+
+test("native admission rechecks the exact reserved chat after selection and before effect", async () => {
+  const chat = "conv-fence";
+  let time = 100_000;
+  let reads = 0;
+  let streamState = "COMPLETE";
+  let lateHead = "head-a";
+  let lateAsync = null;
+  let lateProject = "project-a";
+  const {driver,startCalls} = createMockEnv({
+    now: () => time,
+    apiMap: {
+      "GET /backend-api/me": {status:200,body:{id:"u",account_id:"acct"}},
+      [`GET /backend-api/conversation/${chat}`]: {status:200,body:opts => {
+        assert.equal(opts.headers["X-OpenAI-Expected-Account-Id"],"acct");
+        const first = reads++ === 0;
+        return {...snapshot(first ? "head-a" : lateHead, first ? "project-a" : lateProject),
+          async_status:first ? null : lateAsync};
+      }},
+      [`GET /backend-api/conversation/${chat}/stream_status`]: {status:200,body:opts => {
+        assert.equal(opts.headers["X-OpenAI-Expected-Account-Id"],"acct");
+        return {status:streamState};
+      }},
+    },
+  });
+  const send = async (label) => {
+    time += 61_000;
+    reads = 0;
+    return driver.sendMessage({lane_id:label,chat_id:chat,project_id:"project-a",
+      expected_account_id:"acct",model:"gpt-6-2-thinking",reasoning_effort:"max",
+      prompt:"fixture",wait_ms:1000});
+  };
+  streamState = "IS_STREAMING";
+  let result = await send("busy");
+  assert.equal(result.error,"conversation_busy",JSON.stringify(result));
+  assert.equal(result.pre_dispatch,true);
+  streamState = "UNRECOGNIZED";
+  assert.equal((await send("unknown")).error,"stream_status_unconfirmed");
+  streamState = "COMPLETE";
+  lateAsync = 5;
+  assert.equal((await send("async")).error,"conversation_busy");
+  lateAsync = 99;
+  assert.equal((await send("unknown-async")).error,"conversation_activity_unconfirmed");
+  lateAsync = null;
+  lateHead = "head-b";
+  assert.equal((await send("head-changed")).error,"conversation_changed");
+  lateHead = "head-a";
+  lateProject = "project-b";
+  assert.equal((await send("project-changed")).error,"conversation_changed");
+  assert.equal(startCalls.length,0);
+  assert.equal((await driver.observeChat({lane_id:"head-changed",local_only:true})).selection,undefined);
+  lateProject = "project-a";
+  streamState = "FAILURE"; // confirmed prior failure is idle, not a successful prior turn
+  result = await send("ready");
+  assert.equal(result.state,"settled",JSON.stringify(result));
+  assert.equal(startCalls.length,1);
+  const observed = await driver.observeChat({lane_id:"ready",chat_id:chat,local_only:true});
+  assert.equal(observed.selection.model,"gpt-6-2-thinking");
+  assert.equal(observed.selection.thinking_effort,"max");
+});
+
+test("future catalog choices use authoritative version and effort order, not names or fabricated fallback", async () => {
+  let time=100_000;
+  const raw=fixtureCatalog();
+  raw.models.push({slug:"future-r",title:"Future",reasoning_type:"reasoning",
+    thinking_efforts:effortList("max","new-power","min"),default_thinking_effort:"min"});
+  raw.versions.unshift({id:"disabled-copy",disabled:true,slugs:["future-r"],
+    intelligence_presets:[choice("future-r","thinking","new-power")]});
+  raw.versions.find(v=>v.id==="latest").slugs.unshift("future-r");
+  raw.versions.find(v=>v.id==="latest").intelligence_presets.unshift(choice("future-r","thinking","max"));
+  raw.slider_settings=[{model_slug:"future-r",thinking_effort:"min"},{model_slug:"future-r",thinking_effort:"max"},{model_slug:"future-r",thinking_effort:"new-power"}];
+  const {driver,startCalls}=createMockEnv({now:()=>time,catalog:raw,
+    apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"acct"}}}});
+  const send=async (opts={})=>{
+    time+=61_000;
+    return driver.sendMessage({prompt:"fixture",wait_ms:1000,...opts});
+  };
+  let result=await send();
+  assert.equal(result.selection.model,"future-r",JSON.stringify(result));
+  assert.equal(result.selection.thinking_effort,"new-power");
+  result=await send({model:"future-r",reasoning_effort:"min"});
+  assert.equal(result.selection.thinking_effort,"min");
+  const count=startCalls.length;
+  raw.slider_settings=[];
+  result=await send();
+  assert.equal(result.error,"model_selection_unconfirmed",JSON.stringify(result));
+  assert.equal(startCalls.length,count,"unknown latest order must not silently fall back to older model");
+  // An explicit supported pair remains meaningful when total order is unknown.
+  result=await send({model:"future-r",reasoning_effort:"new-power"});
+  assert.equal(result.selection.thinking_effort,"new-power");
+  raw.models.find(m=>m.slug==="future-r").thinking_efforts.push({});
+  result=await send();
+  assert.equal(result.error,"model_authority_unconfirmed");
+  assert.equal(startCalls.length,count+1);
+});
+
+test("continuation assertions cannot change or invent the existing owner selection", async () => {
+  let time=100_000;
+  let head="head-first";
+  let sent=0;
+  const {driver,startCalls}=createMockEnv({now:()=>time,
+    apiMap:{
+      "GET /backend-api/me":{status:200,body:{account_id:"acct"}},
+      "GET /backend-api/conversation/conv-preserve":{status:200,body:()=>snapshot(head)},
+      "GET /backend-api/conversation/conv-preserve/stream_status":{status:200,body:{status:"COMPLETE"}},
+    },
+    completionBehavior(args) {
+      const id=++sent===1 ? "head-first" : "head-next";
+      queueMicrotask(()=>{
+        args.onDecodedEvent({update:{type:"message",conversationId:"conv-preserve",
+          message:{id,author:{role:"assistant"},recipient:"all",channel:"final",
+            status:"finished_successfully",end_turn:true,content:{content_type:"text",parts:["fixture"]}}}});
+        args.onComplete({reason:"done"});
+      });
+      return {streamRequestId:"stream-preserve-"+sent};
+    }
+  });
+  const first=await driver.sendMessage({prompt:"new",wait_ms:1000,
+    model:"gpt-6-2-thinking",reasoning_effort:"max",lane_id:"initial"});
+  assert.equal(first.state,"settled",JSON.stringify(first));
+  const send=async (model,effort)=>{
+    time+=61_000;
+    return driver.sendMessage({prompt:"continue",wait_ms:1000,chat_id:"conv-preserve",
+      model,reasoning_effort:effort,preserve_selection:true,expected_account_id:"acct",
+      bound_selections:[first.native_settlement]});
+  };
+  const change=await send("gpt-6-2-thinking","high");
+  assert.equal(change.error,"model_selection_unconfirmed",JSON.stringify(change));
+  assert.equal(change.pre_dispatch,true);
+  head="external-head";
+  const stale=await send("gpt-6-2-thinking","max");
+  assert.equal(stale.error,"model_selection_unconfirmed",JSON.stringify(stale));
+  assert.equal(startCalls.length,1);
+  head="head-first";
+  const preserved=await send("gpt-6-2-thinking","max");
+  assert.equal(preserved.state,"settled",JSON.stringify(preserved));
+  assert.equal(preserved.selection.thinking_effort,"max");
+  assert.equal(startCalls.length,2);
+});
+
+test("bounded control completion emits the original settlement independently of stream subscription", async()=>{
+  let args;
+  const env=createMockEnv({
+    apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"acct"}}},
+    completionBehavior(a){args=a;return {streamRequestId:"control-request"};}
+  });
+  const pending=await env.driver.sendMessage({prompt:"control",lane_id:"control-lane",
+    owner_receipt_nonce:"nonce-1",model:"gpt-6-2-thinking",reasoning_effort:"max",wait_ms:0});
+  assert.equal(pending.state,"in_progress");
+  assert.equal(env.streamUpdates.length,1);
+  const preparation=env.streamUpdates[0];
+  assert.equal(preparation.kind,"native_prepared");
+  assert.equal(preparation.prepared.parent_id,args.request.parent_message_id);
+  assert.equal(preparation.prepared.inputs[0].id,args.request.messages[0].id);
+  assert.equal(preparation.prepared.selection.thinking_effort,"max");
+  args.onDecodedEvent({update:{type:"message",conversationId:"control-chat",
+    message:{id:"control-head",author:{role:"assistant"},recipient:"all",channel:"final",
+      status:"finished_successfully",end_turn:true,content:{content_type:"text",parts:["done"]}}}});
+  args.onComplete({reason:"done"});
+  args.onComplete({reason:"done"});
+  const events=env.streamUpdates.filter(e=>e.kind==="native_finished");
+  assert.equal(events.length,1);
+  const event=events[0];
+  assert.equal(event.lane_id,"control-lane");
+  assert.equal(event.nonce,"nonce-1");
+  assert.equal(event.receipt.chat_id,"control-chat");
+  assert.equal(event.receipt.remote_head,"control-head");
+  assert.equal(event.receipt.selection.thinking_effort,"max");
+  const observed=await env.driver.observeChat({lane_id:"control-lane",chat_id:"control-chat"});
+  assert.deepEqual(JSON.parse(JSON.stringify(observed.native_settlement)),event.receipt);
+  const replay=await env.driver.sendMessage({prompt:"control",lane_id:"control-lane",wait_ms:0});
+  assert.equal(replay.pre_dispatch,false);
+  assert.equal(env.startCalls.length,1);
+});
+
+test("native request cannot dispatch before exact durable preparation acknowledgement",async()=>{
+  let event,ack,notify;
+  const prepared=new Promise(resolve=>{notify=resolve;});
+  const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"acct"}}},
+    preparationAck(e,a){event=e;ack=a;notify();}});
+  const pending=env.driver.sendMessage({prompt:"prepared",lane_id:"lane",owner_receipt_nonce:"nonce",wait_ms:1000});
+  await prepared;
+  assert.equal(env.startCalls.length,0);
+  assert.equal(env.driver.ackNativePreparation({lane_id:event.lane_id,nonce:"wrong",ok:true}),false);
+  assert.equal(env.startCalls.length,0);
+  ack(false);
+  const rejected=await pending;
+  assert.equal(rejected.error,"native_preparation_unconfirmed");
+  assert.equal(rejected.pre_dispatch,true);
+  assert.equal(env.startCalls.length,0);
+  const finished=env.streamUpdates.filter(e=>e.kind==="native_finished");
+  assert.equal(finished.length,1);
+  assert.equal(finished[0].dispatched,false);
+  assert.equal(finished[0].receipt,null);
+  assert.equal(finished[0].rejection.error,rejected.error);
+  assert.equal(finished[0].rejection.pre_dispatch,true);
+  assert.equal(finished[0].rejection.lane_id,"lane");
+  assert.equal(env.driver.ackNativePreparation({lane_id:event.lane_id,nonce:event.nonce,ok:true}),false);
+});
+test("aborted, unknown and missing native completion reasons never establish settlement",async()=>{
+  for (const reason of ["aborted","eof","future-reason",undefined]) {
+    let args;
+    const env=createMockEnv({
+      apiMap:{"GET /backend-api/me":{status:200,body:{id:"fixture-user",account_id:"fixture-acct"}}},
+      completionBehavior(a){args=a;return {streamRequestId:"request"};}
+    });
+    const pending=await env.driver.sendMessage({prompt:"original",lane_id:"original-lane",
+      owner_receipt_nonce:"fixture-nonce",wait_ms:0});
+    assert.equal(pending.state,"in_progress");
+    assert.equal(args.expectedAccountId,"fixture-acct");
+    assert.deepEqual(JSON.parse(JSON.stringify(args.expectedIdentity)),{accountId:"fixture-acct",userId:"fixture-user"});
+    args.assertRequestCurrent();
+    args.onDecodedEvent({update:{type:"message",conversationId:"fixture-chat",
+      message:{id:"fixture-head",author:{role:"assistant"},recipient:"all",channel:"final",
+        status:"finished_successfully",end_turn:true,content:{content_type:"text",parts:["partial"]}}}});
+    args.onComplete(reason===undefined ? {} : {reason});
+    args.onComplete({reason:"done"}); // a late callback cannot reverse the outcome
+    assert.throws(()=>args.assertRequestCurrent());
+    const finished=env.streamUpdates.filter(e=>e.kind==="native_finished");
+    assert.equal(finished.length,1);
+    assert.equal(finished[0].dispatched,true);
+    assert.equal(finished[0].completed,false);
+    assert.equal(finished[0].receipt,null);
+    const observed=await env.driver.observeChat({lane_id:"original-lane",chat_id:"fixture-chat"});
+    assert.equal(observed.state,"error",JSON.stringify(observed));
+    assert.equal(observed.error,"native_completion_unconfirmed");
+    assert.equal(observed.native_settlement,undefined);
+    assert.equal(env.startCalls.length,1);
+  }
+});
+
+test("lost native completion reconciles only its prepared input branch and terminal evidence",async()=>{
+  let status="COMPLETE",account="acct",user="user-fixture",project="g-p-fixture";
+  let time=100_000,reads=0;
+  let head="answer",parent="parent",inputId="original-user",endTurn=true,extra=false,partial=false;
+  const selection={scope:"wire_only",picker_verified:false,model:"future-reasoner",
+    thinking_effort:"future-power",account_id:"acct",project_id:"g-p-fixture",catalog_scope:"gizmo"};
+  selection.user_id="user-fixture";
+  const prepared={parent_id:"parent",
+    inputs:[{id:"original-user",role:"user"},{id:"original-dev",role:"developer"}],selection};
+  const pending={lane_id:"original-lane",nonce:"original-nonce",chat_id:"original-chat",
+    prepared,stop_confirmed:false,temporary:false};
+  function conversation(){
+    const mapping={
+      parent:{parent:null,message:null},
+      other:{parent:null,message:null},
+      input:{parent,message:{id:inputId,author:{role:"user"},content:{parts:["same text is not proof"]}}},
+      developer:{parent:"input",message:{id:"original-dev",author:{role:"developer"},content:{parts:["fixture"]}}},
+      answer:{parent:extra?"foreign":"developer",message:{id:"answer",author:{role:"assistant"},
+        recipient:"all",channel:"final",status:partial?"in_progress":"finished_successfully",
+        end_turn:endTurn,content:{content_type:"text",parts:["exact result"]}}},
+      foreign:{parent:"developer",message:{id:"foreign-user",author:{role:"user"},content:{parts:["another turn"]}}},
+    };
+    return {current_node:head,gizmo_id:project,mapping};
+  }
+  const env=createMockEnv({now:()=>time,afterBackendCall:()=>reads++,apiMap:{
+    "GET /backend-api/me":{status:200,body:()=>({id:user,account_id:account})},
+    "GET /backend-api/conversation/original-chat":{status:200,body:()=>conversation()},
+    "GET /backend-api/conversation/original-chat/stream_status":{status:200,body:()=>({status})},
+  }});
+  const observe=async(overrides={})=>{
+    time+=61_000;
+    return env.driver.observeChat({lane_id:"original-lane",pending_native:pending,...overrides});
+  };
+  const local=await observe({local_only:true});
+  assert.equal(local.state,"error");
+  assert.equal(local.remote_recovery_required,true);
+  assert.notEqual(local.local_identity_missing,true);
+  assert.equal(reads,0,"local pending proof must not read the backend");
+  const success=await observe();
+  assert.ok(reads>0);
+  assert.equal(success.state,"settled",JSON.stringify(success));
+  assert.equal(success.native_recovered,true);
+  assert.equal(success.native_settlement.selection.model,"future-reasoner");
+  assert.equal(success.native_settlement.selection.thinking_effort,"future-power");
+  assert.equal(success.native_settlement.remote_head,"answer");
+  assert.equal(success.assistant_text,"exact result");
+  for (const mutate of [
+    ()=>{inputId="other-user";},()=>{inputId="original-user";parent="other";},
+    ()=>{parent="parent";extra=true;},()=>{extra=false;project="other-project";},
+    ()=>{project="g-p-fixture";account="other";},()=>{account="acct";user="other-user";},
+    ()=>{user="user-fixture";status="IS_STREAMING";},
+  ]) {
+    mutate();const r=await observe();
+    assert.equal(r.state,"error",JSON.stringify(r));
+    assert.equal(r.native_settlement,undefined);
+    assert.notEqual(r.local_identity_missing,true);
+  }
+  status="FAILURE";head="developer";
+  const failed=await observe();
+  assert.equal(failed.state,"error",JSON.stringify(failed));
+  assert.equal(failed.error,"remote_stream_failed");
+  assert.equal(failed.terminal_turn,true);
+  assert.equal(failed.native_settlement.selection_settled,false);
+  assert.equal(failed.native_settlement.message_id,null);
+  status="COMPLETE";head="answer";endTurn=false;partial=true;
+  assert.equal((await observe()).error,"native_reconciliation_required");
+  pending.stop_confirmed=true;
+  const stopped=await observe();
+  assert.equal(stopped.state,"stopped",JSON.stringify(stopped));
+  assert.equal(stopped.native_settlement.selection_settled,false);
+  pending.chat_id=null;
+  assert.equal((await observe()).error,"native_reconciliation_required","no scan for an unknown new chat");
+  const explicit=await observe({chat_id:"original-chat"});
+  assert.equal(explicit.state,"stopped");
+  assert.equal(env.startCalls.length,0);
+});
+
+test("historical lane proof is local; explicit recovery reads only the original public result",async()=>{
+  let head="saved-head",account="acct",project="g-p-fixture",status="COMPLETE";
+  let time=100_000,reads=0,streamReads=0,originalPresent=true,hidden=false,messageId="saved-head";
+  const receipt={state:"settled",generating:false,selection_settled:true,lane_id:"saved-lane",
+    chat_id:"saved-chat",remote_head:"saved-head",message_id:"saved-head",
+    selection:{scope:"wire_only",picker_verified:false,model:"gpt-6-2-thinking",
+      thinking_effort:"max",account_id:"acct",project_id:"g-p-fixture",catalog_scope:"gizmo"}};
+  const conversation=()=>{
+    const saved={parent:null,message:{id:messageId,author:{role:"assistant"},channel:"final",
+      status:"finished_successfully",end_turn:true,
+      metadata:{is_visually_hidden_from_conversation:hidden},content:{content_type:"text",parts:["Original exact result"]}}};
+    const mapping=originalPresent?{"saved-head":saved}:{};
+    if(head!=="saved-head") mapping[head]={parent:originalPresent?"saved-head":null,message:{id:head,
+      author:{role:"assistant"},channel:"final",status:"finished_successfully",end_turn:true,
+      content:{content_type:"text",parts:["Unrelated newer result"]}}};
+    return {current_node:head,gizmo_id:project,mapping};
+  };
+  const env=createMockEnv({now:()=>time,afterBackendCall:()=>reads++,apiMap:{
+    "GET /backend-api/me":{status:200,body:()=>({account_id:account})},
+    "GET /backend-api/conversation/saved-chat":{status:200,body:()=>conversation()},
+    "GET /backend-api/conversation/saved-chat/stream_status":{status:200,body:()=>{streamReads++;return {status};}}
+  }});
+  const observe=async(extra={})=>{
+    time+=61_000;
+    return env.driver.observeChat({lane_id:"saved-lane",durable_lane:receipt,...extra});
+  };
+  const pending=await env.driver.observeChat({lane_id:"uncertain-lane",pending_native:true,local_only:true});
+  assert.equal(pending.error,"native_reconciliation_required");
+  assert.notEqual(pending.local_identity_missing,true);
+  const local=await observe({local_only:true});
+  assert.equal(local.state,"settled");
+  assert.equal(local.historical_disposition,true);
+  assert.equal(local.output_unavailable,true);
+  assert.equal(local.assistant_text,undefined);
+  assert.equal(reads,0);
+  assert.equal((await observe({chat_id:"wrong-chat",local_only:true})).error,"durable_lane_identity_unconfirmed");
+  assert.equal(reads,0);
+  const first=await observe();
+  assert.equal(first.state,"settled",JSON.stringify(first));
+  assert.equal(first.chat_id,"saved-chat");
+  assert.equal(first.selection.thinking_effort,"max");
+  assert.equal(first.output_unavailable,false);
+  assert.equal(first.assistant_text,"Original exact result");
+  head="advanced-head";status="IS_STREAMING";
+  const advanced=await observe();
+  assert.equal(advanced.state,"settled");
+  assert.equal(advanced.assistant_text,"Original exact result");
+  assert.equal(streamReads,0,"historical proof and original output are not current readiness");
+  for(const mutate of [
+    ()=>{originalPresent=false;},()=>{originalPresent=true;messageId="other-message";},
+    ()=>{messageId="saved-head";hidden=true;},()=>{hidden=false;project=null;},
+    ()=>{project="g-p-fixture";account="other-account";}
+  ]){
+    mutate();const before=reads;
+    const l=await observe({local_only:true});
+    assert.equal(l.state,"settled");assert.equal(l.output_unavailable,true);assert.equal(reads,before);
+    const r=await observe();
+    assert.equal(r.state,"settled",JSON.stringify(r));
+    assert.equal(r.output_unavailable,true);
+    assert.equal(r.assistant_text,undefined);
+    assert.ok(r.output_error);
+  }
+  account="acct";head="saved-head";status="COMPLETE";
+  time+=61_000;
+  const next=await env.driver.sendMessage({prompt:"continue",chat_id:"saved-chat",
+    expected_account_id:"acct",project_id:"g-p-fixture",strict_project:true,
+    preserve_selection:true,lane_id:"new-lane",bound_selections:[receipt],wait_ms:1000});
+  assert.equal(next.state,"settled",JSON.stringify(next));
+  assert.equal(next.selection.model,"gpt-6-2-thinking");
+  assert.equal(next.selection.thinking_effort,"max");
+  assert.equal(env.startCalls.length,1);
+  assert.ok(streamReads>0,"new effect still requires current readiness");
 });
 
 test("legacy user pin verifies the native AppHost account instead of using membership order", async () => {
@@ -898,7 +1666,7 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
     ["lane", "answer:ans-1", "answer", "  Final 한국어 🚀 answer\nLine 2", true],
   ]);
 
-  callbacks.onComplete();
+  callbacks.onComplete({reason:"done"});
   const settled = await result;
   assert.equal(settled.state, "settled");
   assert.equal(settled.account_id, "acc-1");
@@ -961,7 +1729,7 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   nonStreamCallbacks.onDecodedEvent({
     update: { type: "message", conversationId: "conv-ns", message: message("a1", { content_type: "text", parts: ["Final NS"] }, undefined, { status: "finished_successfully" }) },
   });
-  nonStreamCallbacks.onComplete();
+  nonStreamCallbacks.onComplete({reason:"done"});
   const nsSettled = await nsPromise;
   assert.deepEqual(JSON.parse(JSON.stringify(nsSettled.items)), [
     { id: "thought:t1:1", kind: "reasoning_summary", text: "**Thinking step**\nPRIVATE_THOUGHT_BODY" },
@@ -976,6 +1744,8 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
   const env = createMockEnv({
     apiMap: {
       "GET /backend-api/me": { status: 200, body: () => { apiHits.push("GET /me"); return { account_id: "acc-mcp" }; } },
+      "GET /backend-api/conversation/conv-mcp-1/stream_status": {status:200,body:{status:"COMPLETE"}},
+      "GET /backend-api/conversation/conv-mcp-1": {status:200,body:snapshot("ans-mcp-1")},
     },
     completionBehavior(args) {
       queueMicrotask(() => {
@@ -994,7 +1764,7 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
             },
           },
         });
-        args.onComplete();
+        args.onComplete({reason:"done"});
       });
       return { streamRequestId: "stream-mcp-1" };
     },
@@ -1038,6 +1808,7 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
     chat_id: first.chat_id,
     expected_account_id: first.account_id,
     model: "gpt-6-2-thinking",
+    bound_selections:[first.native_settlement],
     wait_ms: 1000,
     native_candidate: {
       parent_message_id: first.remote_head,
@@ -1102,7 +1873,7 @@ test("MCP single-turn resolves native account pin and rejects chat identity swit
               },
             },
           });
-          args.onComplete();
+          args.onComplete({reason:"done"});
         });
         return { streamRequestId: "stream-pin" };
       },
@@ -1127,11 +1898,13 @@ test("MCP single-turn resolves native account pin and rejects chat identity swit
   }
 
   const switched = createMockEnv({
-    apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "acc-1" } } },
+    apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "acc-1" } },
+      "GET /backend-api/conversation/conv-expected/stream_status": {status:200,body:{status:"COMPLETE"}},
+      "GET /backend-api/conversation/conv-expected":{status:200,body:snapshot("p-1")} },
     completionBehavior(args) {
       queueMicrotask(() => {
         args.onDecodedEvent({ update: { type: "message", conversationId: "wrong-chat" } });
-        args.onComplete();
+        args.onComplete({reason:"done"});
       });
       return { streamRequestId: "stream-switch" };
     },
@@ -1139,7 +1912,7 @@ test("MCP single-turn resolves native account pin and rejects chat identity swit
   const res = await switched.driver.sendMessage({
     chat_id: "conv-expected",
     expected_account_id: "acc-1",
-    model: "gpt-6-2-thinking",
+    model: "gpt-6-2-thinking",reasoning_effort:"max",
     wait_ms: 1000,
     native_candidate: {
       parent_message_id: "p-1",
@@ -1179,7 +1952,7 @@ test("temporary chats and project-only memory_scope work on createProject", asyn
             },
           },
         });
-        args.onComplete();
+        args.onComplete({reason:"done"});
       });
       return { streamRequestId: "stream-temp" };
     },
@@ -1236,7 +2009,7 @@ test("live eligible snapshots grow before completion and retain revised settled 
   const live = streamUpdates.filter((e) => e.streamable && !e.committed);
   assert.deepEqual(live.map((e) => e.text), ["Looking", "Looking now", "한국어", "한국어 🚀"]);
   update("a", "final", "rewritten");
-  callbacks.onComplete({ usage: { input_tokens: 12, output_tokens: 3 } });
+  callbacks.onComplete({ reason:"done", usage: { input_tokens: 12, output_tokens: 3 } });
   const settled = await pending;
   assert.equal(settled.assistant_text, "rewritten");
   assert.equal(settled.items.find((item) => item.kind === "answer").text, "rewritten");
@@ -1253,7 +2026,7 @@ test("Retry-After propagates and rejects subsequent dispatches without replay un
       if (count === 1) {
         args.onError({ responseStatus: 429, error: "Too Many Requests", responseHeaders: { "Retry-After": "30" } });
       } else {
-        args.onComplete();
+        args.onComplete({reason:"done"});
       }
       return { streamRequestId: `rl-${count}` };
     },
@@ -1361,7 +2134,7 @@ test("resumed extension after early commit reuses one ext item instead of duplic
         end_turn: true,
         content: { content_type: "text", parts: ["Part 1.\nPart 2 grows completely."] },
       });
-      onComplete({});
+      onComplete({reason:"done"});
       return { streamRequestId: "ext-1" };
     },
   });
@@ -1378,12 +2151,14 @@ test("continuation syncs advanced ChatGPT App current_node and surfaces missed t
   const env = createMockEnv({
     apiMap: {
       "GET /backend-api/me": { status: 200, body: { account_id: "acc-1" } },
+      "GET /backend-api/conversation/chat-sync/stream_status": {status:200,body:{status:"COMPLETE"}},
       "GET /backend-api/conversation/chat-sync": {
         status: 200,
         body: {
           current_node: "app-asst-3",
           gizmo_id: "g-p-codex",
           mapping: {
+            "root": {parent:null},
             "codex-asst-2": {
               id: "codex-asst-2",
               parent: "root",
@@ -1418,7 +2193,7 @@ test("continuation syncs advanced ChatGPT App current_node and surfaces missed t
           },
         },
       });
-      onComplete({});
+      onComplete({reason:"done"});
       return { streamRequestId: "sync-4" };
     },
   });
@@ -1426,6 +2201,7 @@ test("continuation syncs advanced ChatGPT App current_node and surfaces missed t
     lane_id: "sync-lane",
     chat_id: "chat-sync",
     project_id: "g-p-codex",
+    model:"gpt-6-2-thinking",reasoning_effort:"max",
     push_events: true,
     native_candidate: {
       parent_message_id: "codex-asst-2",
@@ -1483,13 +2259,12 @@ test("one conversation fetch serves concurrent reads and read admission fails fa
 
 test("send admission enforces burst and minute and wakes once per accepted Orch turn", async () => {
   let time = 100_000;
-  const wakes = [];
-  const {driver, startCalls} = createMockEnv({
+  const {driver, startCalls,streamUpdates} = createMockEnv({
     now: () => time,
-    orchWake: (payload) => wakes.push(payload),
     apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "fixture" } } },
   });
-  const send = () => driver.sendMessage({ prompt: "test", wait_ms: 1000, orch_wake: true });
+  const send = () => driver.sendMessage({ prompt: "test", wait_ms: 1000, orch_wake: true,
+    owner_receipt_nonce:"fixture-nonce"});
   for (let index = 0; index < 3; index++) assert.equal((await send()).state, "settled");
   const burst = await send();
   assert.equal(burst.error, "local_rate_limit");
@@ -1504,7 +2279,10 @@ test("send admission enforces burst and minute and wakes once per accepted Orch 
   assert.equal(minute.error, "local_rate_limit");
   assert.equal(minute.retry_after, "20");
   assert.equal(startCalls.length, 10);
-  assert.deepEqual(wakes, Array(10).fill("settled"));
+  const finished=streamUpdates.filter(e=>e.kind==="native_finished" && e.dispatched===true);
+  assert.equal(finished.length,10);
+  assert.ok(finished.every(e=>e.nonce==="fixture-nonce" && e.receipt?.selection_settled===true));
+  assert.equal(new Set(finished.map(e=>e.lane_id)).size,10);
 });
 
 test("pinned project metadata uses one direct read and account checks expire after 30 seconds", async () => {
@@ -1653,14 +2431,14 @@ test("historical send admission and async 429 are lane outcomes, not chat readin
     },
     completionBehavior(args) {
       callback = args;
-      if (!hold) args.onComplete();
+      if (!hold) args.onComplete({reason:"done"});
       return { streamRequestId: "stream-history" };
     },
   });
   for (let i = 0; i < 3; i++) {
     assert.equal((await driver.sendMessage({ prompt: "burst", lane_id: `burst-${i}`, wait_ms: 10 })).state, "settled");
   }
-  const rejected = await driver.sendMessage({ chat_id: chat, lane_id: "rejected", prompt: "retry", wait_ms: 10 });
+  const rejected = await driver.sendMessage({ chat_id: chat, lane_id: "rejected", model:"gpt-6-2-thinking",reasoning_effort:"max", prompt: "retry", wait_ms: 10 });
   assert.equal(rejected.error, "local_rate_limit");
   assert.equal(startCalls.length, 3);
   const history = await driver.observeChat({ chat_id: chat, lane_id: "rejected", local_only: true });
@@ -1674,7 +2452,7 @@ test("historical send admission and async 429 are lane outcomes, not chat readin
   assert.equal(streamReads, 2, "must consult the current stream rather than the terminal error");
   time += 6000;
   hold = true;
-  const accepted = await driver.sendMessage({ chat_id: chat, lane_id: "accepted", prompt: "retry", wait_ms: 0 });
+  const accepted = await driver.sendMessage({ chat_id: chat, lane_id: "accepted", model:"gpt-6-2-thinking",reasoning_effort:"max", prompt: "retry", wait_ms: 0 });
   assert.equal(accepted.state, "in_progress");
   assert.equal(startCalls.length, 4);
   callback.onError({ responseStatus: 429, message: "rate limited", responseHeaders: { "Retry-After": "5" } });
@@ -1694,7 +2472,7 @@ test("historical send admission and async 429 are lane outcomes, not chat readin
   assert.equal((await driver.observeChat({ chat_id: chat })).state, "settled");
   hold = false;
   time += 6000;
-  assert.equal((await driver.sendMessage({ chat_id: chat, lane_id: "recovered", prompt: "resume", wait_ms: 10 })).state, "settled");
+  assert.equal((await driver.sendMessage({ chat_id: chat, lane_id: "recovered", model:"gpt-6-2-thinking",reasoning_effort:"max", prompt: "resume", wait_ms: 10 })).state, "settled");
   assert.equal(startCalls.length, 5);
 });
 
