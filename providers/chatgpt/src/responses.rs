@@ -117,6 +117,25 @@ pub async fn handle_original_responses(
         }
         return Ok(Json(result).into_response());
     }
+    // Producer review utilities impose tool/permission and approval limits.
+    // The current native client proves send/cancel, not equivalent enforced
+    // tool authority. Prompt omission or
+    // filtering a later result cannot prevent a disallowed remote effect.
+    // Existing settled originals above remain readable without new effects.
+    // Phase-one detached memory shares this source label but does not carry
+    // phase-two consolidation's enforced policy. Unverified legacy aliases
+    // do not establish that policy either.
+    let restricted_consolidation = original.purpose == Purpose::Memory
+        && !original.detached_utility()
+        && ["thread_source", "subagent_kind", "x-openai-subagent"]
+            .iter()
+            .any(|field| metadata[*field] == "memory_consolidation");
+    if matches!(original.purpose, Purpose::Guardian | Purpose::Review) || restricted_consolidation {
+        return Err(ProviderError::unavailable(
+            "native_execution_policy_unavailable",
+            "native execution cannot enforce this utility's required tool and permission policy",
+        ));
+    }
     if original.purpose == Purpose::Compaction && route.persistent.is_none() {
         return Err(ProviderError::unavailable(
             "producer_compaction_unavailable",

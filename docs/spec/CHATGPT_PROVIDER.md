@@ -526,6 +526,21 @@ product's final normal-delivery path.
     An explicit utility project, or a utility bound to a persistent producer
     thread, uses its own persistent conversation and exact head.
     Utility context never overrides model intent.
+    Guardian also requires its producer's enforced tool allowlist, read-only
+    permission ceiling, managed sandbox and approval Never. Review requires
+    disabled web search/collaboration and approval Never. Persistent memory
+    consolidation also constrains MCP/apps/collaboration and approval, with
+    the producer's managed sandbox restrictions when applicable. The current
+    native CompletionClient surface proves no equivalent enforcement. New
+    Guardian, Review and non-detached `memory_consolidation` effects therefore fail before producer reads, original reservation, project
+    assignment or native dispatch with `native_execution_policy_unavailable`.
+    Existing settled originals remain readable. Omitted bridge guidance,
+    prompt instructions and output filtering are not permission enforcement;
+    a synthetic projector/owner test does not qualify restricted utility
+    execution. Detached phase-one memory remains distinct by its typed
+    `request_kind=memory` identity, not its shared memory-consolidation source
+    label. Empty local tool specs alone do not establish a Native tool ban;
+    other purposes retain the independent Native MCP execution contract.
     Persistent routes require the saved bound source; stock ephemeral title
     forks with no saved rollout are not yet qualified and never cause an
     automatic downgrade to wire-only authority.

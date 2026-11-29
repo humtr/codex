@@ -3703,7 +3703,7 @@ wire_api = "responses"
             "fixture-control-token".into(),
             Arc::new(RwLock::new(None)),
         );
-        for (i, source) in ["thread_title", "memory_consolidation", "user"]
+        for (i, source) in ["thread_title", "memory_generation", "user"]
             .into_iter()
             .enumerate()
         {
@@ -3745,38 +3745,79 @@ wire_api = "responses"
     }
 
     #[tokio::test]
-    async fn sqlite_child_identity_and_utility_continuation_share_original_owner() {
+    async fn restricted_utility_authority_is_rejected_before_any_effect_or_original_claim() {
         use std::sync::atomic::Ordering;
-        for (source, typed_kind, compatibility, saved_source, harness) in [
-            (
-                "guardian_review",
-                None,
-                "guardian",
-                json!({"internal":"guardian"}),
-                true,
-            ),
-            (
-                "subagent",
-                Some("review"),
-                "review",
-                json!({"subagent":"review"}),
-                false,
-            ),
-            (
-                "subagent",
-                Some("thread_spawn"),
-                "collab_spawn",
-                json!({"subagent":{"thread_spawn":{"parent_thread_id":"parent-thread","depth":2}}}),
-                false,
-            ),
-            (
-                "memory_consolidation",
-                None,
-                "memory_consolidation",
-                json!({"internal":"memory_consolidation"}),
-                false,
-            ),
+        let root =
+            std::env::temp_dir().join(format!("guardian-{}", config::random_hex(6).unwrap()));
+        config::ensure_private_dir(&root).unwrap();
+        let history = producer_history(Default::default());
+        let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+        store
+            .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                "fixture",
+                &history.producer_routes["fixture"],
+            ))
+            .unwrap();
+        let state_path = root.join("response_threads.json");
+        let before = std::fs::read(&state_path).unwrap();
+        let driver = MockDriver::new(json!({"state":"settled","assistant_text":"must not run"}));
+        let router = original_fixture_router(store.clone(), driver.clone(), history);
+        for (source, kind) in [
+            ("guardian_review", Some("guardian")),
+            ("subagent", Some("review")),
+            ("memory_consolidation", None),
         ] {
+            let mut meta = stock_meta("restricted-thread", "restricted-turn", source);
+            if let Some(kind) = kind {
+                meta["subagent_kind"] = json!(kind);
+                meta["parent_thread_id"] = json!("parent-thread");
+            }
+            meta["session_id"] = json!("root-session");
+            for stream in [false, true] {
+                for retry in [false, true] {
+                    let (status, error) = original_fixture_call(
+                        router.clone(),
+                        "fixture",
+                        "guardian-original",
+                        json!({"input":"Inspect this request", "stream":stream}),
+                        retry,
+                        Some(meta.clone()),
+                    )
+                    .await;
+                    if retry {
+                        // Original ownership precedes new-effect capability checks.
+                        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+                        assert_eq!(error["error"], "original_retry_unavailable");
+                    } else {
+                        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+                        assert_eq!(error["error"], "native_execution_policy_unavailable");
+                    }
+                    assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
+                    assert_eq!(driver.fixture_project_posts.load(Ordering::SeqCst), 0);
+                    assert_eq!(driver.fixture_project_reads.load(Ordering::SeqCst), 0);
+                    assert_eq!(driver.fixture_stops.load(Ordering::SeqCst), 0);
+                    assert_eq!(std::fs::read(&state_path).unwrap(), before);
+                }
+            }
+        }
+        let old_store = Arc::downgrade(&store);
+        drop(router);
+        drop(driver);
+        drop(store);
+        await_fixture_store_drop(old_store).await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_child_identity_and_continuation_share_original_owner() {
+        use std::sync::atomic::Ordering;
+        for (source, typed_kind, compatibility, saved_source, harness) in [(
+            "subagent",
+            Some("thread_spawn"),
+            "collab_spawn",
+            json!({"subagent":{"thread_spawn":{"parent_thread_id":"parent-thread","depth":2}}}),
+            false,
+        )] {
             let child = source != "memory_consolidation";
             let root =
                 std::env::temp_dir().join(format!("child-{}", config::random_hex(6).unwrap()));
