@@ -668,6 +668,43 @@ mod tests {
         assert_eq!(sibling.finish().unwrap().signal(), Some(libc::SIGKILL));
     }
 
+    // A signal and pipe EOF are not a wait receipt for a non-child process.
+    // Observe its terminal state within the caller's existing deadline; never
+    // accept an alive descendant or hide a permission/other procfs error.
+    fn assert_descendant_terminated(pid: u32, deadline: Instant) {
+        loop {
+            let observed = fs::read_to_string(format!("/proc/{pid}/stat"));
+            let observed_at = Instant::now();
+            match observed {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    assert!(
+                        observed_at < deadline,
+                        "owned descendant {pid} was absent, but not observed within the deadline"
+                    );
+                    return;
+                }
+                Err(error) => panic!("cannot observe owned descendant {pid}: {error}"),
+                Ok(stat) => {
+                    let state = stat.rsplit_once(')').unwrap().1.trim_start();
+                    if state.starts_with('Z') {
+                        assert!(
+                            observed_at < deadline,
+                            "owned descendant {pid} was terminal, but not observed within the deadline"
+                        );
+                        return;
+                    }
+                    let remaining = deadline
+                        .checked_duration_since(observed_at)
+                        .filter(|remaining| !remaining.is_zero())
+                        .unwrap_or_else(|| {
+                            panic!("owned descendant {pid} is still nonterminal: {state}")
+                        });
+                    thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+            }
+        }
+    }
+
     #[test]
     fn normal_exit_cleans_descendants_without_losing_original_exit_status() {
         let root = fixture();
@@ -683,23 +720,13 @@ mod tests {
         assert_eq!(result["signal"], Value::Null);
         assert_eq!(result["stdout"], "completed");
         assert!(!result["stdout_truncated"].as_bool().unwrap());
-        assert!(started.elapsed() < Duration::from_secs(2));
         let pid: u32 = fs::read_to_string(&child_pid)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
-        assert!(
-            stat.is_err()
-                || stat
-                    .unwrap()
-                    .rsplit_once(')')
-                    .unwrap()
-                    .1
-                    .trim_start()
-                    .starts_with('Z')
-        );
+        assert_descendant_terminated(pid, started + Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(2));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -903,18 +930,7 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        thread::sleep(Duration::from_millis(80));
-        let stat = fs::read_to_string(format!("/proc/{bg_pid}/stat"));
-        assert!(
-            stat.is_err()
-                || stat
-                    .unwrap()
-                    .rsplit_once(')')
-                    .unwrap()
-                    .1
-                    .trim_start()
-                    .starts_with('Z')
-        );
+        assert_descendant_terminated(bg_pid as u32, Instant::now() + Duration::from_millis(80));
         let _ = fs::remove_dir_all(&root);
     }
 
