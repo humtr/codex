@@ -628,12 +628,22 @@ distinct turns, and positively linked compaction remain supported; pending
 compaction fences subsequent effects.
 
 An explicitly configured non-daemon `sqlite_index` under `sqlite_home`
-currently returns `producer_index_unavailable` before opening the index or
-starting native effects. A portable, exact bound-parameter, read-only live-WAL
-reader with verified schema/owner/path and no persistent side effects has not
-been qualified; no daemon fallback, user corpus scan, subprocess query, or
-immutable stale snapshot is authorized. This is a remaining P1-2 limitation,
-not a claim of complete CLI/TUI index-route support.
+uses the same persistent-route admission and contained-rollout evidence as
+the daemon route. A bundled SQLite reader looks up only the exact bound
+thread parameter in the ordinary upstream `threads` table and verifies its
+provider and required schema. The configured index and existing sidecars
+must be canonical, owned regular files; their physical identities are
+rechecked before admitting the result. SQLite retains live-WAL consistency
+with a read-only connection and read-only shared memory. The adapter never
+creates or modifies the index or sidecars, disables locking, substitutes an
+immutable snapshot, invokes a query subprocess, scans a corpus, or falls back
+to a daemon. A missing or unsupported index, unsafe path, unavailable WAL
+state or concurrent file replacement fails before native effect with
+`producer_index_unavailable`; contradictory provider identity is rejected.
+Linux tests cover a live separate-process WAL writer, unchanged persistent
+bytes and identities, and the shared HTTP original/continuation/replay and
+compaction lifecycle. Android and actual CLI/TUI corpus qualification remain
+separate required boundaries.
 
 - **Local authenticated `/control/*` plane (for Slice 6 `@TermuxChatGPT`):**
   Every `/control/*` endpoint requires constant-time `Authorization: Bearer`

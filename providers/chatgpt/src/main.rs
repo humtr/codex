@@ -14,6 +14,7 @@ mod host;
 mod orch_wake;
 mod presentation;
 mod producer;
+mod producer_index;
 mod project;
 mod responses;
 mod server;
@@ -1879,6 +1880,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn persistent_producer_original_batch_and_compaction_http() {
+        exercise_persistent_producer_original_batch_and_compaction(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqlite_producer_original_batch_and_compaction_http() {
+        exercise_persistent_producer_original_batch_and_compaction(true).await;
+    }
+
+    async fn exercise_persistent_producer_original_batch_and_compaction(sqlite: bool) {
         use axum::extract::ws::{Message, WebSocketUpgrade};
         use codex_daemon_client::{CodexAuthEvidence, CodexBinding, CodexRoute};
         use std::sync::atomic::Ordering;
@@ -1889,7 +1899,11 @@ mod tests {
         let state = root.join("state");
         config::ensure_private_dir(&state).unwrap();
         let sock = root.join("s");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let listener = if sqlite {
+            None
+        } else {
+            Some(tokio::net::UnixListener::bind(&sock).unwrap())
+        };
         let app=axum::Router::new().route("/",axum::routing::get({
             let root=root.clone();let rollout=rollout.clone();
             move |ws:WebSocketUpgrade| {
@@ -1913,14 +1927,30 @@ mod tests {
                 })}
             }
         }));
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+        let server = listener.map(|listener| {
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            })
         });
+        let index = root.join("state.sqlite");
+        if sqlite {
+            let db = rusqlite::Connection::open(&index).unwrap();
+            db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,model_provider TEXT NOT NULL);").unwrap();
+            db.execute(
+                "INSERT INTO threads VALUES(?1,?2,?3)",
+                [
+                    "fixture-thread",
+                    rollout.to_str().unwrap(),
+                    "fixture-provider",
+                ],
+            )
+            .unwrap();
+        }
         let mut history = producer_history(Default::default());
         let route = history.producer_routes.get_mut("fixture").unwrap();
         route.clean_wire_only = false;
         route.persistent = Some(crate::producer::PersistentRoute {
-            owner: Some(CodexBinding {
+            owner: (!sqlite).then_some(CodexBinding {
                 route: CodexRoute::Socket { path: sock },
                 reported_home: root.clone(),
                 auth: CodexAuthEvidence {
@@ -1929,7 +1959,7 @@ mod tests {
                     user_id: None,
                 },
             }),
-            sqlite_index: None,
+            sqlite_index: sqlite.then_some(index),
             sqlite_home: Some(root.clone()),
             sessions_root: root.clone(),
             model_provider: "fixture-provider".into(),
@@ -2098,7 +2128,9 @@ mod tests {
         assert_eq!(p["native_candidate"]["messages"][0]["parts"], json!(["C"]));
         assert_eq!(p["native_candidate"]["parent_message_id"], "fixture-head-3");
         assert_eq!(d.fixture_calls.load(Ordering::SeqCst), 4);
-        server.abort();
+        if let Some(server) = server {
+            server.abort();
+        }
         drop(router);
         drop(d);
         drop(store);

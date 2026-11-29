@@ -736,8 +736,8 @@ mod tests {
 #[serde(deny_unknown_fields)]
 pub struct PersistentRoute {
     pub owner: Option<codex_daemon_client::CodexBinding>,
-    // Explicit non-daemon route. Never open this index with an unqualified
-    // reader or silently downgrade a persistent route to wire-only.
+    // Explicit non-daemon route. Shares exact contained rollout verification
+    // with the daemon route; never falls back or scans a corpus.
     pub sqlite_index: Option<std::path::PathBuf>,
     #[serde(default)]
     pub sqlite_home: Option<std::path::PathBuf>,
@@ -885,33 +885,40 @@ impl PersistentRoute {
             .as_str()
             .filter(|s| token(s))
             .ok_or_else(provenance_unavailable)?;
-        let owner = self.owner.as_ref().ok_or_else(|| {
-            ProviderError::unavailable(
-                "producer_index_unavailable",
-                "the explicit SQLite route has no qualified portable live-WAL read-only reader",
+        let path = if let Some(owner) = &self.owner {
+            let mut client = owner
+                .connect(
+                    Duration::from_secs(3),
+                    "chatgpt-provider",
+                    env!("CARGO_PKG_VERSION"),
+                )
+                .map_err(|_| provenance_unavailable())?;
+            let raw = client
+                .read_thread_raw(thread, false)
+                .map_err(|_| provenance_unavailable())?;
+            client.close();
+            let snapshot = codex_daemon_client::exact_thread(&raw, thread)
+                .map_err(|_| provenance_unavailable())?;
+            if snapshot["modelProvider"] != self.model_provider {
+                return Err(contradiction());
+            }
+            std::path::PathBuf::from(
+                snapshot["path"]
+                    .as_str()
+                    .ok_or_else(provenance_unavailable)?,
             )
-        })?;
-        let mut client = owner
-            .connect(
-                Duration::from_secs(3),
-                "chatgpt-provider",
-                env!("CARGO_PKG_VERSION"),
-            )
-            .map_err(|_| provenance_unavailable())?;
-        let raw = client
-            .read_thread_raw(thread, false)
-            .map_err(|_| provenance_unavailable())?;
-        client.close();
-        let snapshot = codex_daemon_client::exact_thread(&raw, thread)
-            .map_err(|_| provenance_unavailable())?;
-        if snapshot["modelProvider"] != self.model_provider {
-            return Err(contradiction());
-        }
-        let path = std::path::PathBuf::from(
-            snapshot["path"]
-                .as_str()
-                .ok_or_else(provenance_unavailable)?,
-        );
+        } else {
+            crate::producer_index::lookup_thread(
+                self.sqlite_index
+                    .as_deref()
+                    .ok_or_else(provenance_unavailable)?,
+                self.sqlite_home
+                    .as_deref()
+                    .ok_or_else(provenance_unavailable)?,
+                thread,
+                &self.model_provider,
+            )?
+        };
         let root = fs::canonicalize(&self.sessions_root).map_err(|_| provenance_unavailable())?;
         let root_stat = fs::symlink_metadata(&root).map_err(|_| provenance_unavailable())?;
         let sqlite_home = self
