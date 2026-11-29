@@ -79,57 +79,6 @@ pub fn derive_auto_project_name(cwd: Option<&str>) -> String {
     }
 }
 
-/// Build slim wire messages for background utility calls (omits heavy Codex boilerplate).
-pub fn build_utility_wire_messages(body: &Value) -> Result<Vec<Value>> {
-    let mut messages = Vec::new();
-    match body.get("input") {
-        Some(Value::String(s)) if !s.trim().is_empty() => {
-            messages.push(json!({
-                "id": wire_uuid()?,
-                "role": "user",
-                "parts": [s],
-            }));
-        }
-        Some(Value::Array(items)) => {
-            for item in items {
-                let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
-                if !matches!(role, "user" | "developer") {
-                    continue;
-                }
-                let text = extract_content_text(item.get("content"));
-                if text.trim().is_empty() {
-                    continue;
-                }
-                messages.push(json!({
-                    "id": wire_uuid()?,
-                    "role": role,
-                    "parts": [text],
-                }));
-            }
-        }
-        _ => {}
-    }
-    if let Some(inst) = body
-        .get("instructions")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        messages.push(json!({
-            "id": wire_uuid()?,
-            "role": "developer",
-            "parts": [inst],
-            "one_turn": true,
-        }));
-    }
-    if messages.is_empty() {
-        return Err(ProviderError::bad_request(
-            "responses_input_required",
-            "utility request had no usable prompt text",
-        ));
-    }
-    Ok(messages)
-}
-
 fn text_parts(value: &Value, allow_empty: bool) -> Result<Vec<String>> {
     let err = || {
         ProviderError::bad_request(
@@ -280,6 +229,13 @@ pub fn canonical_item(item: &Value) -> Result<Option<Value>> {
 
 pub fn canonical_input(body: &Value) -> Result<Vec<Value>> {
     match body.get("input") {
+        None | Some(Value::Null)
+            if body["instructions"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()) =>
+        {
+            Ok(Vec::new())
+        }
         Some(Value::String(text)) if !text.trim().is_empty() => Ok(vec![canonical_item(
             &json!({"role": "user", "content": text}),
         )?
@@ -369,6 +325,53 @@ impl TurnPlan {
         active_connectors: &[String],
         mcp_cfg: &McpConfig,
         adoption_prefix: Option<usize>,
+    ) -> Result<Self> {
+        Self::prepare_input(
+            body,
+            previous,
+            response_id,
+            evidence,
+            cwd,
+            active_connectors,
+            mcp_cfg,
+            adoption_prefix,
+            false,
+        )
+    }
+
+    /// Utility lifetime does not change the typed input contract or prefix
+    /// authority. A bound utility continues its own native conversation;
+    /// unbound historical items never disappear during prompt projection.
+    pub fn prepare_utility(
+        body: &Value,
+        previous: Option<&ThreadEntry>,
+        response_id: &str,
+        evidence: Option<&crate::producer::ProducerEvidence>,
+    ) -> Result<Self> {
+        Self::prepare_input(
+            body,
+            previous,
+            response_id,
+            evidence,
+            None,
+            &[],
+            &McpConfig::default(),
+            None,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_input(
+        body: &Value,
+        previous: Option<&ThreadEntry>,
+        response_id: &str,
+        evidence: Option<&crate::producer::ProducerEvidence>,
+        cwd: Option<&str>,
+        active_connectors: &[String],
+        mcp_cfg: &McpConfig,
+        adoption_prefix: Option<usize>,
+        utility: bool,
     ) -> Result<Self> {
         let instructions = match body.get("instructions") {
             None | Some(Value::Null) => None,
@@ -490,7 +493,7 @@ impl TurnPlan {
             (0, [0; 32], canonical.as_slice(), wire_uuid()?)
         };
 
-        if tail.is_empty() {
+        if tail.is_empty() && !(utility && previous.is_none() && instructions.is_some()) {
             return Err(ProviderError::bad_request(
                 "response_input_already_sent",
                 "no new input follows the committed response",
@@ -529,10 +532,6 @@ impl TurnPlan {
                         "client-side local_function tool outputs are retired; use ChatGPT remote MCP connectors in single-turn mode",
                     ));
                 }
-                // Historical assistant/reasoning/call items may appear when resuming an older
-                // compacted transcript on a fresh handoff; skip them and forward user/developer.
-                Some("message" | "reasoning" | "function_call" | "custom_tool_call")
-                    if previous.is_none() => {}
                 _ => {
                     return Err(ProviderError::bad_request(
                         "native_input_unsupported",
@@ -541,9 +540,10 @@ impl TurnPlan {
                 }
             }
         }
-        if !messages
-            .iter()
-            .any(|message| message["role"] == "user" && message["hidden"] != true)
+        if !utility
+            && !messages
+                .iter()
+                .any(|message| message["role"] == "user" && message["hidden"] != true)
         {
             return Err(ProviderError::bad_request(
                 "native_user_input_required",
@@ -551,7 +551,11 @@ impl TurnPlan {
             ));
         }
 
-        let bridge = format_mcp_bridge_directive(cwd, active_connectors, mcp_cfg);
+        let bridge = if utility {
+            None
+        } else {
+            format_mcp_bridge_directive(cwd, active_connectors, mcp_cfg)
+        };
         let combined_developer = match (instructions, bridge) {
             (Some(inst), Some(guide)) => Some(format!("{inst}\n\n{guide}")),
             (Some(inst), None) => Some(inst.to_owned()),

@@ -194,6 +194,7 @@ pub fn metadata(headers: &HeaderMap, body: &Value) -> Result<Map<String, Value>>
         "root_turn_id",
         "parent_turn_id",
         "parent_thread_id",
+        "forked_from_thread_id",
         "window_id",
         "context_window_id",
         "installation_id",
@@ -212,11 +213,9 @@ pub fn metadata(headers: &HeaderMap, body: &Value) -> Result<Map<String, Value>>
     {
         return Err(invalid());
     }
-    if let (Some(thread), Some(session)) = (m.get("thread_id"), m.get("session_id")) {
-        if thread != session && m.get("parent_thread_id") != Some(session) {
-            return Err(invalid());
-        }
-    }
+    // Session/controller, thread and parent identities are independent
+    // producer declarations. Their causal relationship belongs to the
+    // bound SessionMeta, not a transport-level equality heuristic.
     if let Some(parent) = m.get("parent_thread_id") {
         if m.get("thread_id") == Some(parent) {
             return Err(invalid());
@@ -239,6 +238,24 @@ pub enum Purpose {
     Review,
     Raw,
 }
+
+fn declared_subagent(m: &Map<String, Value>) -> Result<Option<&str>> {
+    let typed = m.get("subagent_kind").and_then(Value::as_str);
+    // Core's compatibility header is a projection of SessionSource. It
+    // intentionally uses collab_spawn for the typed thread_spawn variant.
+    let compatibility = m
+        .get("x-openai-subagent")
+        .and_then(Value::as_str)
+        .map(|kind| match kind {
+            "collab_spawn" => "thread_spawn",
+            kind => kind,
+        });
+    if typed.zip(compatibility).is_some_and(|(a, b)| a != b) {
+        return Err(invalid());
+    }
+    Ok(typed.or(compatibility))
+}
+
 impl Purpose {
     pub fn utility(self) -> bool {
         matches!(
@@ -252,21 +269,34 @@ impl Purpose {
             .and_then(Value::as_str)
             .unwrap_or("turn");
         let source = m.get("thread_source").and_then(Value::as_str);
-        let sub = m.get("subagent_kind").and_then(Value::as_str);
-        let compat = m.get("x-openai-subagent").and_then(Value::as_str);
-        if sub.zip(compat).is_some_and(|(a, b)| a != b) {
-            return Err(invalid());
-        }
         let memory = m.get("x-openai-memgen-request") == Some(&Value::Bool(true));
-        let s = sub.or(compat);
+        let s = declared_subagent(m)?;
+        let purpose = match (source, s, memory) {
+            (Some("thread_title"), None, false) => Self::Title,
+            (Some("guardian_review"), Some("guardian"), false) => Self::Guardian,
+            (Some("subagent"), Some("review"), false) => Self::Review,
+            (Some("subagent"), Some("thread_spawn"), false) => Self::Ordinary,
+            (
+                Some("memory_consolidation" | "memory_generation" | "memories"),
+                None | Some("memory_consolidation" | "memory_generation"),
+                _,
+            )
+            | (None, Some("memory_consolidation" | "memory_generation"), _)
+            | (None, None, true) => Self::Memory,
+            (None | Some("user"), None, false) => Self::Ordinary,
+            _ => {
+                return Err(ProviderError::unavailable(
+                    "producer_purpose_unavailable",
+                    "unsupported or contradictory declared producer purpose",
+                ))
+            }
+        };
         if kind == "compaction" {
             let c = m
                 .get("compaction")
                 .and_then(Value::as_object)
                 .ok_or_else(invalid)?;
-            if source.is_some_and(|s| s != "user")
-                || memory
-                || s.is_some()
+            if purpose != Self::Ordinary
                 || !["trigger", "reason", "implementation", "phase", "strategy"]
                     .iter()
                     .all(|k| c.get(*k).and_then(Value::as_str).is_some_and(token))
@@ -287,26 +317,24 @@ impl Purpose {
             }
             return Ok(Self::Compaction);
         }
-        if kind != "turn" || m.contains_key("compaction") {
+        if m.contains_key("compaction") {
             return Err(invalid());
         }
-        let purpose = match (source, s, memory) {
-            (Some("thread_title"), None, false) => Self::Title,
-            (Some("guardian_review"), Some("guardian"), false) => Self::Guardian,
-            (Some("subagent"), Some("review"), false) => Self::Review,
-            (Some("memory_consolidation" | "memory_generation" | "memories"), None, _) => {
-                Self::Memory
+        if kind == "memory" {
+            // Detached memory has one independently allocated root turn and
+            // no context window. Its compatibility projection still names
+            // the source thread; it must not borrow that thread's lifecycle.
+            if purpose != Self::Memory
+                || m.get("root_turn_id") != m.get("turn_id")
+                || !m.contains_key("turn_id")
+                || m.contains_key("parent_thread_id")
+                || m.contains_key("parent_turn_id")
+            {
+                return Err(invalid());
             }
-            (None, Some("memory_consolidation" | "memory_generation"), _) => Self::Memory,
-            (None, None, true) => Self::Memory,
-            (None | Some("user"), None, false) => Self::Ordinary,
-            _ => {
-                return Err(ProviderError::unavailable(
-                    "producer_purpose_unavailable",
-                    "unsupported or contradictory declared producer purpose",
-                ))
-            }
-        };
+        } else if kind != "turn" {
+            return Err(invalid());
+        }
         Ok(purpose)
     }
 }
@@ -486,7 +514,7 @@ impl OriginalRequest {
                     } else {
                         self.key.starts_with("stock:")
                             && self.thread_key.starts_with("session:")
-                            && self.window.is_some()
+                            && (self.window.is_some() || self.detached_utility())
                     }
             })
     }
@@ -511,6 +539,11 @@ impl OriginalRequest {
                 && Self::raw_id(&self.key)
                     .zip(Self::raw_id(&other.key))
                     .is_some_and(|(a, b)| a == b))
+    }
+    pub fn detached_utility(&self) -> bool {
+        self.purpose == Purpose::Memory
+            && self.window.is_none()
+            && self.thread_key.starts_with("session:memory:")
     }
     pub fn matches_thread_key(&self, key: &str) -> bool {
         self.thread_key == key
@@ -590,15 +623,31 @@ impl OriginalRequest {
                         return Err(invalid());
                     }
                     let purpose = Purpose::from_metadata(m)?;
-                    let window = m
-                        .get("context_window_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| token(s))
-                        .ok_or_else(invalid)?
-                        .to_owned();
+                    if matches!(
+                        m.get("thread_source").and_then(Value::as_str),
+                        Some("subagent" | "guardian_review")
+                    ) && !m.contains_key("parent_thread_id")
+                    {
+                        return Err(invalid());
+                    }
+                    let detached = m.get("request_kind").and_then(Value::as_str) == Some("memory");
+                    let window = if detached {
+                        if m.contains_key("context_window_id") {
+                            return Err(invalid());
+                        }
+                        None
+                    } else {
+                        Some(
+                            m.get("context_window_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| token(s))
+                                .ok_or_else(invalid)?
+                                .to_owned(),
+                        )
+                    };
                     let turn_key = serde_json::to_string(&(t, u)).map_err(|_| invalid())?;
                     let sub = if purpose == Purpose::Compaction {
-                        window.clone()
+                        window.clone().ok_or_else(invalid)?
                     } else if purpose == Purpose::Ordinary {
                         // This is a candidate batch locator, NOT evidence of
                         // permission. It does not depend on current route.
@@ -629,7 +678,16 @@ impl OriginalRequest {
                         "stock:{}",
                         serde_json::to_string(&(t, u, purpose, sub)).map_err(|_| invalid())?
                     );
-                    (format!("session:{t}"), turn_key, key, purpose, Some(window))
+                    let thread_key = if detached {
+                        let identity: String = sha256_bytes(turn_key.as_bytes())
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        format!("session:memory:{identity}")
+                    } else {
+                        format!("session:{t}")
+                    };
+                    (thread_key, turn_key, key, purpose, window)
                 }
                 (None, None) => {
                     let id = header(headers, "x-codex-operation-id")?
@@ -1123,6 +1181,8 @@ fn join_rollout(
         .filter(|s| token(s))
         .ok_or_else(provenance_unavailable)?;
     let compacting = meta["request_kind"] == "compaction";
+    let declared = meta.as_object().ok_or_else(provenance_unavailable)?;
+    let utility = Purpose::from_metadata(declared)?.utility();
     let mut identity = false;
     let mut cwd: Option<String> = None;
     let mut current_window = None;
@@ -1141,16 +1201,53 @@ fn join_rollout(
                     || p["id"] != thread
                     || p["session_id"] != meta["session_id"]
                     || p["model_provider"] != provider
+                    || p["parent_thread_id"] != meta["parent_thread_id"]
+                    || (p["forked_from_id"] != meta["forked_from_thread_id"]
+                        && (meta["parent_thread_id"].is_null()
+                            || !meta["forked_from_thread_id"].is_null()))
+                {
+                    return Err(contradiction());
+                }
+                if !meta["parent_thread_id"].is_null() {
+                    if p["thread_source"] != meta["thread_source"] {
+                        return Err(contradiction());
+                    }
+                    let source_matches = match declared_subagent(declared)? {
+                        Some("thread_spawn") => {
+                            p["source"]["subagent"]["thread_spawn"]["parent_thread_id"]
+                                == meta["parent_thread_id"]
+                        }
+                        Some("review") => p["source"]["subagent"] == "review",
+                        Some("guardian") => {
+                            p["source"]["internal"] == "guardian"
+                                || p["source"]["subagent"]["other"] == "guardian"
+                        }
+                        _ => false,
+                    };
+                    if !source_matches {
+                        return Err(contradiction());
+                    }
+                } else if p.get("thread_source").is_some()
+                    && p["thread_source"] != meta["thread_source"]
                 {
                     return Err(contradiction());
                 }
                 identity = true;
+                // A newly allocated child can carry inherited history. Its
+                // origin must be adopted from positive lineage, never from
+                // a fresh UUID or a first local task event. Core omits the
+                // wire fork projection for children; the saved fork remains
+                // authoritative even when the request does not repeat it.
+                prior_turns |= !p["forked_from_id"].is_null() || !p["history_base"].is_null();
                 current_window = p["context_window"]["window_id"]
                     .as_str()
                     .filter(|s| token(s))
                     .map(str::to_owned);
             }
             Some("turn_context") if p["turn_id"] == turn => {
+                if !meta["root_turn_id"].is_null() && p["root_turn_id"] != meta["root_turn_id"] {
+                    return Err(contradiction());
+                }
                 let c = p["cwd"]
                     .as_str()
                     .filter(|s| {
@@ -1350,7 +1447,11 @@ fn join_rollout(
         }
         index += 1;
     }
-    if !compacting && !users.iter().any(|(_, f)| f.genuine && f.turn_id == turn) {
+    if !compacting
+        && !users.iter().any(|(i, f)| {
+            f.turn_id == turn && (f.genuine || (utility && hidden_indices.contains(i)))
+        })
+    {
         return Err(provenance_unavailable());
     }
     // A later already-recorded genuine user item may be a concurrent

@@ -3745,6 +3745,367 @@ wire_api = "responses"
     }
 
     #[tokio::test]
+    async fn sqlite_child_identity_and_utility_continuation_share_original_owner() {
+        use std::sync::atomic::Ordering;
+        for (source, typed_kind, compatibility, saved_source, harness) in [
+            (
+                "guardian_review",
+                None,
+                "guardian",
+                json!({"internal":"guardian"}),
+                true,
+            ),
+            (
+                "subagent",
+                Some("review"),
+                "review",
+                json!({"subagent":"review"}),
+                false,
+            ),
+            (
+                "subagent",
+                Some("thread_spawn"),
+                "collab_spawn",
+                json!({"subagent":{"thread_spawn":{"parent_thread_id":"parent-thread","depth":2}}}),
+                false,
+            ),
+            (
+                "memory_consolidation",
+                None,
+                "memory_consolidation",
+                json!({"internal":"memory_consolidation"}),
+                false,
+            ),
+        ] {
+            let child = source != "memory_consolidation";
+            let root =
+                std::env::temp_dir().join(format!("child-{}", config::random_hex(6).unwrap()));
+            config::ensure_private_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let state = root.join("state");
+            let rollout = root.join("child.jsonl");
+            let index = root.join("state.sqlite");
+            config::ensure_private_dir(&state).unwrap();
+            let db = rusqlite::Connection::open(&index).unwrap();
+            db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,model_provider TEXT NOT NULL);").unwrap();
+            db.execute(
+                "INSERT INTO threads VALUES(?1,?2,?3)",
+                [
+                    "child-thread",
+                    rollout.to_str().unwrap(),
+                    "fixture-provider",
+                ],
+            )
+            .unwrap();
+            drop(db);
+            let mut history = producer_history(Default::default());
+            let route = history.producer_routes.get_mut("fixture").unwrap();
+            route.clean_wire_only = false;
+            route.persistent = Some(crate::producer::PersistentRoute {
+                owner: None,
+                sqlite_index: Some(index),
+                sqlite_home: Some(root.clone()),
+                sessions_root: root.clone(),
+                model_provider: "fixture-provider".into(),
+            });
+            let store = Arc::new(crate::session::ResponseThreadMap::open(&state).unwrap());
+            store
+                .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                    "fixture", route,
+                ))
+                .unwrap();
+            let driver =
+                MockDriver::new(json!({"state":"settled","assistant_text":"review result"}));
+            let router = original_fixture_router(store.clone(), driver.clone(), history.clone());
+            let raw = |id: &str, turn: &str, text: &str| {
+                json!({"type":"message","id":id,"role":"user",
+                "content":[{"type":"input_text","text":text}],"internal_chat_message_metadata_passthrough":{
+                    "turn_id":turn,"content_item_kinds":[if harness {"guardian.review"} else {"user.text"}],
+                    "content_item_metadata":[{"provenance":{"type":if harness {"harness"} else {"user"}}}]}})
+            };
+            let wire = |v: &Value| {
+                let mut v = v.clone();
+                v.as_object_mut()
+                    .unwrap()
+                    .remove("internal_chat_message_metadata_passthrough");
+                v
+            };
+            let metadata = |turn: &str| {
+                let mut m = stock_meta("child-thread", turn, source);
+                m["session_id"] = json!("root-thread");
+                m["root_turn_id"] = json!("root-turn");
+                if child {
+                    m["parent_thread_id"] = json!("parent-thread");
+                    m["parent_turn_id"] = json!("parent-turn");
+                }
+                if let Some(kind) = typed_kind {
+                    m["subagent_kind"] = json!(kind);
+                }
+                m
+            };
+            let first_user = raw("child-input-1", "child-turn-1", "first child task");
+            let mut rows = vec![
+                json!({"type":"session_meta","payload":{"id":"child-thread","session_id":"root-thread",
+                    "parent_thread_id":child.then_some("parent-thread"),"thread_source":source,"source":saved_source,
+                    "model_provider":"fixture-provider","context_window":{"window_id":"window-1"}}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"child-turn-1"}}),
+                json!({"type":"turn_context","payload":{"turn_id":"child-turn-1","root_turn_id":"root-turn","cwd":root}}),
+                json!({"type":"response_item","payload":first_user}),
+            ];
+            let write = |rows: &[Value]| {
+                std::fs::write(
+                    &rollout,
+                    rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+                )
+                .unwrap()
+            };
+            write(&rows);
+            let send = |m: Value, b: Value| {
+                let router = router.clone();
+                async move {
+                    let r = oneshot(
+                        router,
+                        producer_request("ignored")
+                            .header("x-codex-turn-metadata", m.to_string())
+                            .header("x-openai-subagent", compatibility)
+                            .body(Body::from(b.to_string()))
+                            .unwrap(),
+                    )
+                    .await;
+                    let status = r.status();
+                    let bytes = to_bytes(r.into_body(), 1_048_576).await.unwrap();
+                    (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+                }
+            };
+            let first = json!({"stream":false,"input":[wire(&first_user)],"model":"gpt-6-2","reasoning":{"effort":"high"}});
+            if child {
+                let mut forked_rows = rows.clone();
+                forked_rows[0]["payload"]["forked_from_id"] = json!("parent-thread");
+                write(&forked_rows);
+                let inherited = metadata("child-turn-1");
+                let (status, error) = send(inherited, first.clone()).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+                assert_eq!(error["error"], "producer_context_unavailable");
+                assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
+                write(&rows);
+            }
+            let mut wrong = metadata("child-turn-1");
+            wrong["parent_thread_id"] = json!("other-parent");
+            let (status, error) = send(wrong, first.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+            assert_eq!(error["error"], "producer_provenance_conflict", "{error}");
+            assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
+            let (status, result) = send(metadata("child-turn-1"), first.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{source} {result}");
+            let sent = driver.last_send.lock().unwrap().clone().unwrap();
+            assert_eq!(sent["temporary"], false);
+            assert_eq!(sent["model"], "gpt-6-2");
+            assert_eq!(sent["reasoning_effort"], "high");
+            assert_eq!(
+                sent["native_candidate"]["messages"][0]["hidden"] == true,
+                harness
+            );
+            assert!(store.get("session:parent-thread").is_none());
+            assert!(store.get("session:root-thread").is_none());
+            assert!(store.get("session:child-thread").is_some());
+            let second_user = raw("child-input-2", "child-turn-2", "second child task");
+            rows.push(json!({"type":"response_item","payload":result["output"][0]}));
+            rows.push(json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"child-turn-1"}}));
+            rows.push(json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"child-turn-2"}}));
+            rows.push(json!({"type":"turn_context","payload":{"turn_id":"child-turn-2","root_turn_id":"root-turn","cwd":root}}));
+            rows.push(json!({"type":"response_item","payload":second_user}));
+            write(&rows);
+            let second = json!({"stream":false,"input":[wire(&first_user),result["output"][0],wire(&second_user)],
+                "model":"gpt-6-2","reasoning":{"effort":"high"}});
+            let (status, next) = send(metadata("child-turn-2"), second.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{source} {next}");
+            let sent = driver.last_send.lock().unwrap().clone().unwrap();
+            assert_eq!(sent["chat_id"], "fixture-chat");
+            assert_eq!(
+                sent["native_candidate"]["parent_message_id"],
+                "fixture-head-1"
+            );
+            let users: Vec<_> = sent["native_candidate"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "user")
+                .collect();
+            assert_eq!(users.len(), 1);
+            assert_eq!(users[0]["parts"], json!(["second child task"]));
+            let (_, replay) = send(metadata("child-turn-2"), second.clone()).await;
+            assert_eq!(replay["id"], next["id"]);
+            assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 2);
+            drop(router);
+            drop(driver);
+            drop(store);
+            let reopened = Arc::new(crate::session::ResponseThreadMap::open(&state).unwrap());
+            let retained_driver =
+                MockDriver::new(json!({"state":"settled","assistant_text":"must not execute"}));
+            let retained_router =
+                original_fixture_router(reopened, retained_driver.clone(), history);
+            let replay = oneshot(
+                retained_router,
+                producer_request("ignored")
+                    .header(
+                        "x-codex-turn-metadata",
+                        metadata("child-turn-2").to_string(),
+                    )
+                    .header("x-openai-subagent", compatibility)
+                    .body(Body::from(second.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(replay.status(), StatusCode::OK);
+            assert_eq!(retained_driver.fixture_calls.load(Ordering::SeqCst), 0);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn detached_memory_operation_keeps_source_thread_and_exact_retry_independent() {
+        use std::sync::atomic::Ordering;
+        let root = std::env::temp_dir().join(format!("memory-{}", config::random_hex(6).unwrap()));
+        config::ensure_private_dir(&root).unwrap();
+        let store = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+        let history = producer_history(Default::default());
+        store
+            .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(
+                "fixture",
+                &history.producer_routes["fixture"],
+            ))
+            .unwrap();
+        let driver = MockDriver::new(json!({"state":"settled","assistant_text":"result"}));
+        let router = original_fixture_router(store.clone(), driver.clone(), history);
+        let normal = json!({"stream":false,"input":"first user task"});
+        let response = oneshot(
+            router.clone(),
+            producer_request("ignored")
+                .header(
+                    "x-codex-turn-metadata",
+                    stock_meta("source-thread", "turn-1", "user").to_string(),
+                )
+                .body(Body::from(normal.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let first: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        // Core's detached memory canonical blob has no thread or window;
+        // those compatibility fields remain on client_metadata.
+        let memory = json!({"stream":false,"model":"gpt-6-2","reasoning":{"effort":"high"},
+            "input":[{"role":"developer","content":[{"type":"input_text","text":"Summarize the supplied memory input."}]}],
+            "client_metadata":{"thread_id":"source-thread","session_id":"source-thread",
+                "turn_id":"memory-turn","root_turn_id":"memory-turn","x-codex-installation-id":"fixture-install",
+                "x-codex-window-id":"source-thread:0","x-codex-turn-metadata":json!({"request_kind":"memory",
+                    "thread_source":"memory_consolidation","turn_id":"memory-turn","root_turn_id":"memory-turn"}).to_string()}});
+        let mut original_result = None;
+        for _ in 0..2 {
+            let response = oneshot(
+                router.clone(),
+                producer_request("ignored")
+                    .body(Body::from(memory.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let result: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            if let Some(prior) = &original_result {
+                assert_eq!(prior, &result);
+            } else {
+                original_result = Some(result);
+            }
+        }
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 2);
+        let sent = driver.last_send.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["temporary"], true);
+        assert!(sent["chat_id"].is_null());
+        assert!(sent["response_key"].is_null());
+        assert_eq!(
+            store
+                .get("session:source-thread")
+                .unwrap()
+                .native
+                .unwrap()
+                .remote_head
+                .as_deref(),
+            Some("fixture-head-1")
+        );
+        let response=oneshot(router,producer_request("ignored")
+            .header("x-codex-turn-metadata",stock_meta("source-thread","turn-2","user").to_string())
+            .body(Body::from(json!({"stream":false,"previous_response_id":first["id"],"input":"next user task"}).to_string())).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            driver.last_send.lock().unwrap().as_ref().unwrap()["native_candidate"]
+                ["parent_message_id"],
+            "fixture-head-1"
+        );
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn utility_input_uses_common_typed_projection_without_silent_loss() {
+        let driver = MockDriver::new(json!({"state":"settled","assistant_text":"unused"}));
+        let threads = Arc::new(crate::responses::ResponseThreadMap::default());
+        for input in [
+            json!([{"role":"user","content":[{"type":"input_image","image_url":"https://example.invalid/image"}]}]),
+            json!([{"role":"assistant","content":"history must not disappear"},{"role":"user","content":"new task"}]),
+            json!([{"type":"function_call_output","call_id":"old-call","output":"must not disappear"},{"role":"user","content":"new task"}]),
+        ] {
+            let result = crate::responses::handle_responses_with_metadata(
+                driver.clone(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                threads.clone(),
+                None,
+                Some(json!({"request_kind":"turn","thread_source":"thread_title"})),
+                std::time::Duration::from_secs(30),
+                json!({"stream":false,"input":input}),
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(
+                driver
+                    .fixture_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+        }
+        crate::responses::handle_responses_with_metadata(
+            driver.clone(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            threads,
+            None,
+            Some(json!({"request_kind":"turn","thread_source":"thread_title"})),
+            std::time::Duration::from_secs(30),
+            json!({"stream":false,"instructions":"An instructions-only utility task."}),
+        )
+        .await
+        .unwrap();
+        let sent = driver.last_send.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            sent["native_candidate"]["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(sent["native_candidate"]["messages"][0]["role"], "developer");
+        assert_eq!(
+            sent["native_candidate"]["messages"][0]["parts"],
+            json!(["An instructions-only utility task."])
+        );
+        assert_eq!(sent["native_candidate"]["messages"][0]["one_turn"], true);
+    }
+
+    #[tokio::test]
     async fn upstream_body_metadata_protects_structured_title() {
         let raw = r#"{"title":"<badge>literal</badge>"}"#;
         let driver = MockDriver::new(json!({

@@ -466,8 +466,10 @@ product's final normal-delivery path.
   - The bound owner, project, current head, and exact submitted input prefix
     remain authoritative. An incompatible prefix or changed native head does
     not grant a fresh conversation. Compaction requires positive replacement
-    lineage; the supported synthetic lineage path is not full stock
-    compaction/child/utility qualification.
+    lineage. Exact first-child and bound-child continuation use the same
+    producer and original-operation owner. Copied or forked inherited history
+    still requires positive context-only adoption; it is not a fresh input
+    merely because a child thread ID is new.
   - Persistence or schema changes must preserve original continuation and
     unsettled effect identities and receipts, reconcile against their actual
     owners and retain unknown outcomes. Require atomic migration, exclude
@@ -514,14 +516,35 @@ product's final normal-delivery path.
     authorize a replacement for an uncertain original.
   - **Declared utility lifetime:** only the typed producer purpose (consistent
     body/header provenance) selects title/memory/guardian/review behavior.
-    A prompt signature is not authority. A supported first isolated utility
-    may use a temporary chat without a persistent conversation binding;
-    its exact correlated completion is retained before release. An explicitly
-    configured utility project may use a persistent project chat. Utility
-    context does not override model intent or prove unused history. Child,
-    persistent utility parent/continuation, and broader compaction adoption
-    remain separate required closures; unsupported paths report typed
-    unavailability rather than create another conversation.
+    A prompt signature is not authority. Utility and ordinary requests share
+    the typed input parser, exact-prefix planner, frozen original intent,
+    native dispatch and final publication path. Unsupported image, assistant
+    or tool history cannot silently disappear from a utility prompt. An
+    established exact prefix supplies history without submitting it again.
+    Title and memory work may use a temporary unscoped chat; its correlated
+    completion remains durable without a persistent conversation binding.
+    An explicit utility project, or a utility bound to a persistent producer
+    thread, uses its own persistent conversation and exact head.
+    Utility context never overrides model intent.
+    Persistent routes require the saved bound source; stock ephemeral title
+    forks with no saved rollout are not yet qualified and never cause an
+    automatic downgrade to wire-only authority.
+  - **Core producer identity:** session/controller, thread and immediate
+    parent IDs are independent producer fields. The Wrapper validates them
+    against the saved `SessionMeta`, without inferring equality from source
+    labels; this preserves both nested children and internal memory threads
+    whose session/controller ID differs without an immediate parent.
+    The compatibility `collab_spawn` header projects the typed
+    `thread_spawn` kind. A child request must join the bound rollout's root,
+    parent, thread source, typed source and current root turn before effects.
+    First child work without inherited history and subsequent exact-prefix
+    continuation use the child's existing original owner and never mutate
+    a parent binding. Copied/forked context requires explicit positive
+    adoption; a UUID or first task event cannot confer that authority.
+    Detached `request_kind = memory` work owns its independently allocated
+    root turn and omits the context window. Its original identity is retained
+    separately from its source thread's execution lifetime, so an exact retry
+    returns the original result without borrowing or changing the source head.
   - **Project phase:** freeze the intended unscoped, existing-ID, or explicitly
     authorized create scope before project effects. A configured project or
     verified producer cwd may derive the target; wire metadata cannot silently

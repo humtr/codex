@@ -2196,10 +2196,12 @@ impl ResponseThreadMap {
                 ));
             }
             if let Some(last) = latest {
-                if last.request.purpose.utility() || request.purpose.utility() {
+                if (last.request.purpose.utility() || request.purpose.utility())
+                    && last.request.purpose != request.purpose
+                {
                     return Err(ProviderError::unavailable(
                         "producer_utility_continuity_unavailable",
-                        "exact isolated utility reattachment unavailable",
+                        "a utility conversation cannot change its declared purpose",
                     ));
                 }
                 let binding = next
@@ -2288,7 +2290,13 @@ impl ResponseThreadMap {
                         covered.push(item.clone());
                     }
                 }
-                if !compacting && !covered.iter().any(|i| i.genuine && i.turn_id == e.turn_id) {
+                let new_input = e.users.iter().any(|(index, item)| {
+                    item.turn_id == e.turn_id
+                        && covered.contains(item)
+                        && (item.genuine
+                            || (request.purpose.utility() && e.hidden_indices.contains(index)))
+                });
+                if !compacting && !new_input {
                     return Err(ProviderError::unavailable(
                         "producer_provenance_unavailable",
                         "no positively new genuine source input",

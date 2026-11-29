@@ -15,8 +15,8 @@ use crate::error::{ProviderError, Result};
 use crate::producer::{OriginalRequest, ProducerEvidence, ProjectScope, Purpose};
 use crate::project::{self, OwnerIdentity};
 use crate::session::{
-    sha256_bytes, wire_uuid, NativeInputIdentity, NativeResponseInput, OriginalHead,
-    OriginalIntent, ThreadLease,
+    sha256_bytes, NativeInputIdentity, NativeResponseInput, OriginalHead, OriginalIntent,
+    ThreadLease,
 };
 #[cfg(test)]
 use crate::stream::SSE_IDLE;
@@ -26,8 +26,7 @@ use crate::stream::{
     SSE_LIMIT,
 };
 use crate::turn::{
-    build_utility_wire_messages, derive_auto_project_name, is_background_utility_request,
-    is_compaction_request, TurnPlan,
+    derive_auto_project_name, is_background_utility_request, is_compaction_request, TurnPlan,
 };
 use axum::{
     http::{header, StatusCode},
@@ -124,28 +123,28 @@ pub async fn handle_original_responses(
             "exact compaction settlement/adoption not yet qualified",
         ));
     }
-    if matches!(original.purpose, Purpose::Guardian | Purpose::Review)
-        || metadata.get("parent_thread_id").is_some()
-    {
+    if metadata.get("parent_thread_id").is_some() && route.persistent.is_none() {
         return Err(ProviderError::unavailable(
             "producer_child_context_unavailable",
-            "exact child and parent continuity is unavailable",
+            "child requests require their bound producer rollout and parent identity",
         ));
     }
-    let evidence = match (&route.persistent, original.purpose) {
-        (Some(persistent), Purpose::Ordinary | Purpose::Compaction) => {
+    let evidence = match &route.persistent {
+        Some(persistent) if !original.detached_utility() => {
             Some(persistent.evidence(&metadata, &body).await?)
         }
         _ => None,
     };
-    if evidence.is_none() && !route.clean_wire_only {
+    if evidence.is_none() && !route.clean_wire_only && !original.detached_utility() {
         return Err(ProviderError::unavailable(
             "producer_context_unavailable",
             "explicit wire-only authorization or persistent producer evidence is required",
         ));
     }
     let clean = threads.producer_cohort_admitted(&original)?
-        && (route.clean_wire_only || evidence.as_ref().is_some_and(|e| e.first_turn));
+        && (route.clean_wire_only
+            || original.detached_utility()
+            || evidence.as_ref().is_some_and(|e| e.first_turn));
     let session_hint = Some(original.thread_key.clone());
     handle_responses_inner(
         driver,
@@ -366,87 +365,6 @@ async fn handle_responses_inner(
         ResponsesEncoder::new(resp_id.clone(), model.unwrap_or(FOLLOW_LATEST).to_owned());
     encoder.input_tokens = estimate_tokens(&json!([body["input"], body["instructions"]]));
 
-    if utility {
-        let mut util_messages = build_utility_wire_messages(&body)?;
-        if let Some(r) = &resume {
-            restore_candidate_inputs(&mut util_messages, &r.inputs)?;
-        }
-        let parent = match &resume {
-            Some(r) => r.parent.clone(),
-            None => wire_uuid()?,
-        };
-        let mut owner = None;
-        let util_project_id = if let Some((request, clean, route, evidence)) = &original {
-            let identity = OwnerIdentity::current(&driver).await?;
-            let scope = configured_project(route, history_cfg, None, true)?;
-            threads.reserve_original(
-                request,
-                &resp_id,
-                &lane_id,
-                *clean,
-                evidence.as_ref().map(|e| (e, 0)),
-                &identity,
-                OriginalIntent {
-                    project_scope: scope.clone(),
-                    prior: None,
-                    input: None,
-                    parent: parent.clone(),
-                    candidate_digest: candidate_digest(&util_messages),
-                    candidate_inputs: NativeInputIdentity::candidate_inputs(&util_messages)?,
-                    evidence_digest: evidence.as_ref().map(ProducerEvidence::fingerprint),
-                    physical_rollout: evidence.as_ref().and_then(|e| e.physical.clone()),
-                    cwd: None,
-                    model: model.map(str::to_owned),
-                    effort: effort.map(str::to_owned),
-                    temporary: scope == ProjectScope::Unscoped,
-                },
-                retry,
-            )?;
-            let project =
-                resolve_project(&threads, &driver, &identity, request, scope, true).await?;
-            threads.bind_original_project(request, project.clone())?;
-            owner = Some(identity);
-            project
-        } else {
-            history_cfg.utility_project_id.clone()
-        };
-        let temporary = util_project_id.is_none();
-        let send_payload = json!({
-            "lane_id": lane_id,
-            "chat_id": null,
-            "project_id": util_project_id,
-            "temporary": temporary,
-            "expected_account_id":owner.as_ref().map(|o|&o.account_id),
-            "expected_user_id":owner.as_ref().map(|o|&o.user_id),
-            "strict_project":owner.is_some(),
-            "frozen_original_parent": original.is_some(),
-            "prompt": "",
-            "model": model,
-            "reasoning_effort": effort,
-            "native_candidate": {
-                "messages": util_messages,
-                "parent_message_id": parent
-            },
-            "wait_ms": RESPONSES_WAIT_MS
-        });
-        return dispatch_responses_turn(
-            driver,
-            threads,
-            original_lease,
-            None,
-            None,
-            None,
-            send_payload,
-            lane_id,
-            original.map(|(request, _, _, _)| request),
-            assembly,
-            encoder,
-            stream,
-            sse_idle,
-        )
-        .await;
-    }
-
     let mut session_key = session_hint
         .or_else(|| {
             body.get("prompt_cache_key")
@@ -495,17 +413,20 @@ async fn handle_responses_inner(
     let bound_project = prior.as_ref().map(|e| e.project_id.clone());
     let evidence = original.as_ref().and_then(|(_, _, _, e)| e.as_ref());
     let cwd = evidence.map(|e| e.cwd.as_str());
-    let active_connectors = if mcp_cfg.bridge_guidance && mcp_cfg.preferred_connectors.is_empty() {
-        threads.active_mcp_connectors(&driver).await
-    } else {
-        Vec::new()
-    };
+    let active_connectors =
+        if !utility && mcp_cfg.bridge_guidance && mcp_cfg.preferred_connectors.is_empty() {
+            threads.active_mcp_connectors(&driver).await
+        } else {
+            Vec::new()
+        };
 
     let adoption_prefix = match &original {
         Some((request, _, _, _)) => threads.compaction_adoption_prefix(request, evidence)?,
         None => None,
     };
-    let mut plan = if original
+    let mut plan = if utility {
+        TurnPlan::prepare_utility(&body, prior.as_ref(), &resp_id, evidence)?
+    } else if original
         .as_ref()
         .is_some_and(|(r, _, _, _)| r.purpose == Purpose::Compaction)
     {
@@ -539,6 +460,7 @@ async fn handle_responses_inner(
         restore_candidate_inputs(&mut plan.messages, &r.inputs)?;
     }
     let mut owner = None;
+    let temporary;
     let effective_project_id = if let Some((request, clean, route, evidence)) = &original {
         // Request metadata cannot pick a new scope; explicit null is
         // checked against the admitted unscoped destination, not absence.
@@ -550,7 +472,7 @@ async fn handle_responses_inner(
                     "current native owner differs from original binding",
                 ));
             }
-            match &route.project_scope {
+            match route.project_scope.as_ref().filter(|_| !utility) {
                 Some(ProjectScope::Unscoped) if bound.is_some() => {
                     return Err(ProviderError::unavailable(
                         "project_scope_transition_required",
@@ -572,7 +494,7 @@ async fn handle_responses_inner(
                 None => ProjectScope::Unscoped,
             }
         } else {
-            configured_project(route, history_cfg, cwd, false)?
+            configured_project(route, history_cfg, cwd, utility)?
         };
         if let Some(value) = turn_metadata.as_ref().and_then(|m| m.get("project_id")) {
             let matches = match &scope {
@@ -587,6 +509,9 @@ async fn handle_responses_inner(
                 ));
             }
         }
+        // An exact persistent producer owns a continuable thread. Detached
+        // utility work has an original operation but no persistent binding.
+        temporary = utility && scope == ProjectScope::Unscoped && evidence.is_none();
         threads.reserve_original(
             request,
             &resp_id,
@@ -597,7 +522,7 @@ async fn handle_responses_inner(
             OriginalIntent {
                 project_scope: scope.clone(),
                 prior: prior.as_ref().map(OriginalHead::from_entry).transpose()?,
-                input: Some(NativeResponseInput {
+                input: (!temporary).then_some(NativeResponseInput {
                     len: plan.input_len,
                     digest: plan.input_digest,
                 }),
@@ -609,16 +534,25 @@ async fn handle_responses_inner(
                 cwd: cwd.map(str::to_owned),
                 model: model.map(str::to_owned),
                 effort: effort.map(str::to_owned),
-                temporary: false,
+                temporary,
             },
             retry,
         )?;
-        let project = resolve_project(&threads, &driver, &identity, request, scope, false).await?;
+        let project =
+            resolve_project(&threads, &driver, &identity, request, scope, utility).await?;
         threads.bind_original_project(request, project.clone())?;
         owner = Some(identity);
         project
     } else {
-        bound_project.unwrap_or_else(|| history_cfg.project_id.clone())
+        let project = bound_project.unwrap_or_else(|| {
+            if utility {
+                history_cfg.utility_project_id.clone()
+            } else {
+                history_cfg.project_id.clone()
+            }
+        });
+        temporary = utility && project.is_none();
+        project
     };
     let send_payload = json!({
         "lane_id": lane_id,
@@ -628,13 +562,14 @@ async fn handle_responses_inner(
         "strict_project":owner.is_some(),
             "frozen_original_parent": original.is_some(),
         "project_id": effective_project_id,
+        "temporary": temporary,
         "prompt": "",
         "model": model,
         "reasoning_effort": effort,
         "is_continuation": prior.is_some(),
         "selection_continuation": selection_continuation,
-        "response_key":session_key.clone().unwrap_or_else(||format!("response:{resp_id}")),
-        "response_input":{"len":plan.input_len,"digest":plan.input_digest},
+        "response_key":(!temporary).then(||session_key.clone().unwrap_or_else(||format!("response:{resp_id}"))),
+        "response_input":(!temporary).then(||json!({"len":plan.input_len,"digest":plan.input_digest})),
         "native_candidate": {
             "messages": plan.messages,
             "parent_message_id": plan.parent
@@ -646,8 +581,8 @@ async fn handle_responses_inner(
         driver,
         threads,
         lease,
-        session_key,
-        Some(plan),
+        if temporary { None } else { session_key },
+        (!temporary).then_some(plan),
         effective_project_id,
         send_payload,
         lane_id,
