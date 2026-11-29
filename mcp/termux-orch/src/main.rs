@@ -18,6 +18,9 @@ mod shell_job;
 mod wake;
 mod workspace;
 
+#[cfg(test)]
+mod lifecycle_tests;
+
 use crate::ledger::Ledger;
 use crate::mcp::{build_static_tools, OrchMcpHandler};
 use crate::owners::{OwnerClient, OwnerConfig};
@@ -2587,7 +2590,7 @@ mod tests {
                     } else {
                         "user-fixture"
                     };
-                    let scoped = first.contains("expected_account_id=native-account")
+                    let scoped = first.contains(&format!("expected_account_id={account}"))
                         && first.contains("expected_user_id=user-fixture");
                     let mut reply = if first.starts_with("GET /control/status") {
                         json!({"state":"ok","auth_state":"authenticated","pinned_send":true,
@@ -2843,8 +2846,18 @@ mod tests {
                                 json!({"state":"ok","pinned_send":true,"auth_state":"unknown"})
                             }
                         } else if first.starts_with("POST /control/projects") {
+                            assert!(
+                                req.contains("Content-Type: application/vnd.codex.project-v1\r\n")
+                            );
+                            assert_eq!(body["expected_account_id"], "acc-1");
+                            assert_eq!(body["expected_user_id"], "u1");
+                            assert!(body["operation_id"]
+                                .as_str()
+                                .is_some_and(|id| !id.is_empty()));
                             st.projects.push(body["name"].as_str().unwrap().to_owned());
-                            json!({"state":"ok","project_id":"g-p-orch1","name":body["name"]})
+                            json!({"state":"ok","project_id":"g-p-orch1","name":body["name"],
+                                "operation_id":body["operation_id"],"account_id":"acc-1","user_id":"u1",
+                                "identity_verified":true,"project_receipt_durable":true,"project_effect_settled":true})
                         } else if first
                             .starts_with("GET /control/projects/g-p-orch1?metadata_only=true")
                         {
@@ -5159,6 +5172,7 @@ mod tests {
             goal: "Test".to_owned(),
             completion_criteria: vec![],
             state: "running".to_owned(),
+            detachment: None,
             account_id: Some("acc-rl".to_owned()),
             account_user_id: Some("u1".to_owned()),
             project_id: Some("proj-1".to_owned()),
@@ -6248,7 +6262,7 @@ mod tests {
                             .unwrap();
                         let req = read_mock_http_request(&mut stream).unwrap();
                         let first = req.lines().next().unwrap_or("");
-                        let body = if first.starts_with("GET /control/status") {
+                        let mut body = if first.starts_with("GET /control/status") {
                             json!({"state":"ok","pinned_send":true,"auth_state":"authenticated","account":{"account_id":"acc-m","id":"u1"}})
                         } else if first
                             .starts_with("GET /control/projects/proj-codex?metadata_only=true")
@@ -6257,7 +6271,7 @@ mod tests {
                         } else if first.starts_with("GET /control/projects/proj-codex") {
                             json!({"state":"ok","chats": proj_chats, "next_cursor": "more-p"})
                         } else if first.starts_with("GET /control/projects") {
-                            json!({"state":"ok","projects":[{"id":"proj-codex","name":"Codex"}]})
+                            json!({"state":"ok","projects":[{"id":"proj-codex","name":"Codex"}],"next_cursor":null})
                         } else if first.starts_with("GET /control/chats?") {
                             json!({"state":"ok","chats": top_chats, "next_cursor": "more-t"})
                         } else if first.starts_with("GET /control/chats/") {
@@ -6280,6 +6294,13 @@ mod tests {
                         } else {
                             json!({"state":"ok"})
                         };
+                        if first.contains("expected_account_id=acc-m")
+                            && first.contains("expected_user_id=u1")
+                        {
+                            body["identity_verified"] = json!(true);
+                            body["account_id"] = json!("acc-m");
+                            body["user_id"] = json!("u1");
+                        }
                         let payload = body.to_string();
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

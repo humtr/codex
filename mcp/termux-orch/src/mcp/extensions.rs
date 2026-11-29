@@ -19,6 +19,7 @@ impl OrchMcpHandler {
                 .ledger
                 .load_work_for_update(&id)
                 .map_err(|e| e.to_string())?;
+            work.require_attached().map_err(str::to_owned)?;
             let owner = work
                 .session_owner(backend, reference)
                 .map_err(|e| e.to_string())?
@@ -117,6 +118,7 @@ impl OrchMcpHandler {
                 .ledger
                 .load_work_for_update(&id)
                 .map_err(|e| e.to_string())?;
+            work.require_attached().map_err(str::to_owned)?;
             let lease = self
                 .ledger
                 .lock_session_metadata(backend, reference)
@@ -157,6 +159,85 @@ impl OrchMcpHandler {
             }
         };
         match action {
+            "detach_work" => {
+                if let Err(error) = check_allowed_keys(
+                    ext_args,
+                    &[
+                        "call_id",
+                        "work_id",
+                        "reason",
+                        "expected_lead_generation",
+                        "lead_ref_id",
+                    ],
+                ) {
+                    return self.extensions.validation_error(action, &error);
+                }
+                let Some(wid) = ext_args
+                    .get("work_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| is_safe_work_id(id))
+                else {
+                    return self
+                        .extensions
+                        .validation_error(action, "valid work_id required");
+                };
+                let Some(reason) =
+                    ext_args
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .filter(|reason| {
+                            !reason.trim().is_empty()
+                                && reason.len() <= 2000
+                                && !reason.contains('\0')
+                        })
+                else {
+                    return self
+                        .extensions
+                        .validation_error(action, "reason (1..=2000 bytes, no NUL) required");
+                };
+                self.with_call_id_receipt(
+                    &Value::Object(ext_args.clone()),
+                    "orch_call:detach_work",
+                    || {
+                        use LocalDisposition::{NoEffect, Recorded, Unresolved};
+                        let _lock = match self.ledger.lock_work(wid) {
+                            Ok(lock) => lock,
+                            Err(error) => {
+                                return (fail("ledger_lock_failed", error.to_string()), NoEffect)
+                            }
+                        };
+                        // Do not require remote or historical projection recovery
+                        // to revoke local authority over an intact Work snapshot.
+                        let mut work = match self.ledger.load_work(wid) {
+                            Ok(work) => work,
+                            Err(error) => {
+                                return (fail("work_not_found", error.to_string()), NoEffect)
+                            }
+                        };
+                        if let Err(error) = check_lead_fence(&work, ext_args, true) {
+                            return (error, NoEffect);
+                        }
+                        let call_id = ext_args["call_id"]
+                            .as_str()
+                            .expect("validated receipt identity");
+                        if let Err(error) = work.detach(call_id, reason) {
+                            return (fail(error, &work.state), NoEffect);
+                        }
+                        if let Err(error) = self.ledger.commit_detachment(&mut work) {
+                            return (
+                                fail("work_detachment_commit_failed", error.to_string()),
+                                Unresolved,
+                            );
+                        }
+                        (
+                            json!({"state":"ok", "work_id":wid, "work_state":work.state,
+                        "local_scheduling_revoked":true, "remote_settlement_claimed":false,
+                        "original_claims_retained":true, "detachment":work.detachment}),
+                            Recorded,
+                        )
+                    },
+                )
+            }
             "operation_status" => {
                 let id = ext_args
                     .get("operation_id")
@@ -174,7 +255,6 @@ impl OrchMcpHandler {
                 let active = works.iter().filter(|w| !w.is_terminal()).count();
                 let active_chatgpt: usize = works
                     .iter()
-                    .filter(|w| !w.is_terminal())
                     .map(|w| {
                         w.participants
                             .iter()
@@ -182,13 +262,19 @@ impl OrchMcpHandler {
                             .count()
                     })
                     .sum();
-                let pending: usize = works.iter().map(|w| w.pending_deliveries.len()).sum();
+                let pending: usize = works
+                    .iter()
+                    .filter(|w| !w.is_detached())
+                    .map(|w| w.pending_deliveries.len())
+                    .sum();
+                let detached = works.iter().filter(|w| w.is_detached()).count();
                 let health = crate::wake::request(false).unwrap_or(Value::Null);
                 json!({
                     "state": "ok",
                     "state_root": self.ledger.root().display().to_string(),
                     "total_works": works.len(),
                     "active_works": active,
+                    "detached_works": detached,
                     "active_chatgpt_workers": active_chatgpt,
                     "max_concurrent_chatgpt": self.owners.max_concurrent_chatgpt(),
                     "pending_deliveries": pending,

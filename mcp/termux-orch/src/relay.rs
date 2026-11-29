@@ -1040,6 +1040,12 @@ impl RelayEngine {
             .load_work_for_update(work_id)
             .map_err(|e| e.to_string())?;
         let mut summary = TickSummary::default();
+        // Revocation ends this runtime's authority over the Work, including
+        // observations and metadata. Retained uncertainty is evidence, not
+        // an invitation to resume reconciliation on a later tick.
+        if work.is_detached() {
+            return Ok(summary);
+        }
         if work.is_terminal()
             && work.lead_effect_available()
             && work.pending_deliveries.is_empty()

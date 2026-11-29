@@ -25,6 +25,9 @@ pub const WORK_SCHEMA: &str = "termux-orch-work-v1";
 /// canonical round/scope state is written using the full v2 contract.
 pub const ROUND_SCHEMA: &str = "termux-orch-work-round-v1";
 pub const SCOPED_REVIEW_SCHEMA: &str = "termux-orch-work-v2";
+/// Administrative revocation is not an owner settlement. Earlier writers
+/// must reject this schema rather than treat the new state as runnable.
+pub const DETACHED_WORK_SCHEMA: &str = "termux-orch-work-detached-v1";
 pub const DEFAULT_MAX_WAKEUPS: u32 = 20;
 pub const DEFAULT_MAX_WALL_SECS: u64 = 14_400; // 4 hours
 pub const DEFAULT_MAX_CONCURRENT_WORKERS: u32 = 8;
@@ -1199,6 +1202,8 @@ pub struct WorkRecord {
     pub completion_criteria: Vec<String>,
     /// `"running"`, `"waiting"`, `"waiting_user"`, `"completed"`, `"failed"`, `"cancelled"`
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detachment: Option<WorkDetachment>,
     pub account_id: Option<String>,
     /// Verified user paired with the native account at Work admission.
     /// Older records do not gain authority by reading the current user.
@@ -1248,6 +1253,17 @@ pub struct WorkRecord {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// The Work snapshot owns local scheduling revocation. Original owner
+/// records remain in place and keep their unresolved disposition and claims.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkDetachment {
+    pub call_id: String,
+    pub reason: String,
+    pub previous_state: String,
+    pub detached_at_unix: u64,
+}
+
 /// Borrow the existing durable Work authority without copying or storing
 /// a second identity. Legacy missing user pins permit only original-lane
 /// historical evidence, never a new managed ChatGPT effect.
@@ -1268,6 +1284,25 @@ impl WorkRecord {
     }
 
     fn check_schema(&self) -> io::Result<()> {
+        let detached = self.schema == DETACHED_WORK_SCHEMA;
+        if detached != self.is_detached()
+            || detached != self.detachment.is_some()
+            || self.detachment.as_ref().is_some_and(|revocation| {
+                revocation.call_id.is_empty()
+                    || revocation.call_id.len() > 160
+                    || revocation.call_id.contains('\0')
+                    || revocation.reason.trim().is_empty()
+                    || revocation.reason.len() > 2000
+                    || revocation.reason.contains('\0')
+                    || revocation.previous_state == "detached"
+                    || self.wait_set.as_ref().is_some_and(|wait| wait.armed)
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Work scheduling revocation",
+            ));
+        }
         for participant in &self.participants {
             participant.known_codex_completion()?;
         }
@@ -1309,7 +1344,8 @@ impl WorkRecord {
                 "notification_only_disposition_conflict",
             ));
         }
-        if self.schema == SCOPED_REVIEW_SCHEMA
+        if detached
+            || self.schema == SCOPED_REVIEW_SCHEMA
             || (matches!(self.schema.as_str(), WORK_SCHEMA | ROUND_SCHEMA)
                 && !notification_only
                 && !scoped
@@ -1329,8 +1365,50 @@ impl WorkRecord {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.state.as_str(),
-            "completed" | "failed" | "failed_verification" | "cancelled"
+            "completed" | "failed" | "failed_verification" | "cancelled" | "detached"
         )
+    }
+
+    pub fn is_detached(&self) -> bool {
+        self.state == "detached"
+    }
+
+    /// Common admission gate for local control and managed metadata. Reading
+    /// historical evidence remains available without reviving scheduling.
+    pub(crate) fn require_attached(&self) -> Result<(), &'static str> {
+        if self.is_detached() {
+            Err("work_detached")
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn detach(&mut self, call_id: &str, reason: &str) -> Result<(), &'static str> {
+        if self.is_terminal() {
+            return Err("work_already_terminal");
+        }
+        if call_id.is_empty()
+            || call_id.len() > 160
+            || call_id.contains('\0')
+            || reason.trim().is_empty()
+            || reason.len() > 2000
+            || reason.contains('\0')
+        {
+            return Err("invalid_detachment");
+        }
+        self.detachment = Some(WorkDetachment {
+            call_id: call_id.to_owned(),
+            reason: reason.to_owned(),
+            previous_state: self.state.clone(),
+            detached_at_unix: now_unix(),
+        });
+        self.state = "detached".to_owned();
+        self.schema = DETACHED_WORK_SCHEMA.to_owned();
+        if let Some(wait) = self.wait_set.as_mut() {
+            wait.armed = false;
+        }
+        self.updated_at_unix = now_unix();
+        Ok(())
     }
 
     pub fn can_start(&self) -> bool {
@@ -1992,10 +2070,11 @@ impl WorkRecord {
     /// Explicit metadata is not allowed to race an unresolved Work-owned
     /// launch or a later assignment that can still generate its own title.
     pub(crate) fn manual_title_ready(&self, backend: &str, reference: &str) -> bool {
-        !self
-            .pending_lead
-            .iter()
-            .any(|l| l.kind == backend && l.ref_id == reference)
+        !self.is_detached()
+            && !self
+                .pending_lead
+                .iter()
+                .any(|l| l.kind == backend && l.ref_id == reference)
             && !self
                 .lead_rollover
                 .iter()
@@ -2958,9 +3037,11 @@ impl Ledger {
             ));
         }
         let stored_schema = work.schema.clone();
-        work.import_lead_history()?;
-        if stored_schema == ROUND_SCHEMA {
-            work.schema = SCOPED_REVIEW_SCHEMA.to_owned();
+        if !work.is_detached() {
+            work.import_lead_history()?;
+            if stored_schema == ROUND_SCHEMA {
+                work.schema = SCOPED_REVIEW_SCHEMA.to_owned();
+            }
         }
         Ok((stored_schema, work))
     }
@@ -2971,12 +3052,50 @@ impl Ledger {
         let mut work = self.load_work(work_id)?;
         work.admitted_claims
             .replace(Some((work.work_id.clone(), work.session_claims())));
+        if work.is_detached() {
+            self.project_detachment(&mut work)?;
+            return Ok(work);
+        }
         if self.import_legacy_front(&mut work)? {
             self.save_work(&work)?;
         }
         self.project_front_rebind(&mut work)?;
         self.recover_participant_settlements(&mut work)?;
         Ok(work)
+    }
+
+    /// Snapshot-first revocation fences scheduling even if the audit append
+    /// fails. The existing Inbox projection is recoverable without an owner
+    /// call; no participant, round, delivery or claim is rewritten.
+    pub(crate) fn commit_detachment(&self, work: &mut WorkRecord) -> io::Result<()> {
+        self.save_work(work)?;
+        self.project_detachment(work)
+    }
+
+    fn project_detachment(&self, work: &mut WorkRecord) -> io::Result<()> {
+        let Some(revocation) = work.detachment.clone() else {
+            return Ok(());
+        };
+        let data = serde_json::to_value(&revocation).map_err(io::Error::other)?;
+        let old_seq = work.last_seq;
+        let (event, appended) = self.append_event_if_absent(
+            work,
+            "work:detached",
+            "work.detached",
+            "operator",
+            "Local scheduling revoked; original owner outcomes and claims retained",
+            data.clone(),
+        )?;
+        if event.kind != "work.detached" || event.actor != "operator" || event.data != data {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Work detachment audit conflict",
+            ));
+        }
+        if appended || work.last_seq != old_seq {
+            self.save_work(work)?;
+        }
+        Ok(())
     }
 
     fn recover_participant_settlements(&self, work: &mut WorkRecord) -> io::Result<()> {

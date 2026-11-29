@@ -191,7 +191,7 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
 
 1. **`Work Ledger` (`work.json` + `checkpoint.md`):**
    - `work.json` holds `work_id`, `title`, `tier` (`direct | orchestrated`),
-     `goal`, `completion_criteria[]`, `state` (`running | waiting | waiting_user | cancelling | completed | failed | failed_verification | cancelled`),
+     `goal`, `completion_criteria[]`, `state` (`running | waiting | waiting_user | cancelling | completed | failed | failed_verification | cancelled | detached`),
      pinned `(account_id, account_user_id, project_id)`, `delivery_mode` (`inject_and_notify`
      default | `notify_only`), `front: { latest_chat_id, generation, history[] }`,
      `lead: Option<{ kind, ref_id, profile?, generation }>`, and Work-owned
@@ -556,6 +556,40 @@ a successful model selection or a usable new Lead.
   failed stop is not a terminal receipt. A stopped worker is not a successful
   worker. Cancellation stays pending while an owner is unconfirmed. Attached
   sessions retain their original owner.
+- **Explicit administrative detachment:** `orch_call(action="detach_work")`
+  accepts a stable `call_id`, exact `work_id`, a nonempty bounded `reason`, and
+  the existing optional Lead generation/reference fence. It revokes the
+  Runtime's local scheduling authority when the operator deliberately
+  continues independently. This local operation uses the common transport
+  receipt and Work lock; it requires neither a healthy Provider nor a settled
+  original owner. It does not stop a process, release an unresolved remote
+  session, transfer a writer's workspace, or manufacture successful or
+  cancelled participant outcomes.
+  The Work snapshot atomically records `state=detached`, the original state,
+  call ID, reason and time, and disarms its Wait-Set. The snapshot commits
+  before the recoverable `work.detached` Inbox event. Retain all original
+  participants, Lead bindings/history/rounds, pending deliveries, metadata
+  receipts, outcome evidence, cursors and ownership claims. An unavailable
+  event projection cannot restore scheduling. A detached Work never resumes:
+  ticks, queued mutations, reports, rebinding, budget extension, rollover and
+  managed metadata operations cannot observe, stop, send or rename through
+  it. Local historical read/list/checkpoint/Inbox and exact transport replay
+  remain available. Neither a later user event nor a formerly armed wait is
+  renewed authority. Other Works continue independently.
+  Unresolved session and overlapping workspace claims remain fenced;
+  unknown ChatGPT participants continue to count against account capacity.
+  An operator may develop in a separate preserved source directory, but must
+  establish actual owner termination before reusing an unresolved writer's
+  directory or remote session. Detachment is distinct from graceful
+  cancellation and from remote settlement.
+  Only explicitly detached records use `termux-orch-work-detached-v1`;
+  existing Works are not migrated merely by installing the new binary. The
+  decoder requires this schema, the detached disposition and its audit data
+  to agree, and refuses a rearmed wait or a downgraded schema. Older readers
+  reject the new schema instead of reviving a Work. After using detachment,
+  a rollback candidate must support this format; an older inventory reader
+  that rejects it is not a qualified rollback. No runtime record is deleted
+  or rewritten into an older format to make such a rollback pass.
 - **Verification and completion:** A registered verifier supplies a result
   separately from the terminal status of its turn. A model verifier returns
   the assigned challenge, a `pass`, `fail`, or `inconclusive` verdict, and
@@ -798,7 +832,7 @@ a successful model selection or a usable new Lead.
   3. `orch_dispatch` (`register_worker | register_verifier | wait_set | wait_clear`)
   4. `orch_report` (`milestone | need_user | complete | fail`)
   5. `orch_catalog`
-  6. `orch_call` (`lead_rollover`, `budget_extend`, `reconcile_delivery`, `relay_status`, `rename_session`, `operation_status`)
+  6. `orch_call` (`lead_rollover`, `budget_extend`, `reconcile_delivery`, `relay_status`, `rename_session`, `operation_status`, `detach_work`)
 - **Phased delivery split:**
   - **Slice 7A:** `chatgpt-provider` server `stream_status` observation +
     `mcp/termux-orch` (`Work Ledger`, `Typed Inbox`, `Wait-Set`, Tier 1–3,

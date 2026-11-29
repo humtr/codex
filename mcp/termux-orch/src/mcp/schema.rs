@@ -188,6 +188,23 @@ pub fn build_extension_registry() -> ExtensionRegistry {
     let mut reg = ExtensionRegistry::new(STATIC_TOOL_NAMES.iter().copied());
     let specs = [
         ExtensionSpec::new(
+            "detach_work",
+            "Explicitly revoke a Work's local scheduling without claiming remote settlement. Preserve original effects and session/workspace claims; the Work cannot resume.",
+            json!({
+                "type":"object",
+                "properties": {
+                    "call_id":{"type":"string","minLength":1,"maxLength":160},
+                    "work_id":{"type":"string","minLength":1,"maxLength":96},
+                    "reason":{"type":"string","minLength":1,"maxLength":2000},
+                    "expected_lead_generation":{"type":"integer","minimum":1,"maximum":4294967295u32},
+                    "lead_ref_id":{"type":"string","minLength":1,"maxLength":128}
+                },
+                "required":["call_id","work_id","reason"],
+                "additionalProperties":false
+            }),
+            true,
+        ),
+        ExtensionSpec::new(
             "operation_status",
             "Read an asynchronous owner operation receipt by operation_id.",
             json!({"type":"object","properties":{"operation_id":{"type":"string","minLength":64,"maxLength":64}},

@@ -8,7 +8,7 @@
 //! 4. `orch_report`   — `milestone | need_user | complete | fail`
 //! 5. `orch_catalog`  — lists strictly disjoint extension actions
 //! 6. `orch_call`     — invokes allowlisted extension action (`lead_rollover`, `budget_extend`,
-//!    `reconcile_delivery`, `relay_status`, `rename_session`)
+//!    `reconcile_delivery`, `relay_status`, `rename_session`, `detach_work`)
 
 use crate::ledger::{
     format_front_title, format_lead_title, format_participant_title, generate_id, is_safe_work_id,
@@ -888,6 +888,12 @@ fn check_lead_fence(
     args: &Map<String, Value>,
     fence_ref: bool,
 ) -> Result<(), Value> {
+    work.require_attached().map_err(|code| {
+        fail(
+            code,
+            "Local scheduling was explicitly revoked; retained effects are historical",
+        )
+    })?;
     let generation = args.get("expected_lead_generation");
     let reference = args.get("lead_ref_id").filter(|_| fence_ref);
     if generation.is_none() && reference.is_none() {

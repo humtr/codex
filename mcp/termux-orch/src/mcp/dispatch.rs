@@ -599,7 +599,7 @@ impl OrchMcpHandler {
             };
             let active_chatgpt: usize = works
                 .iter()
-                .filter(|w| !w.is_terminal() && w.account_id == work.account_id)
+                .filter(|w| w.account_id == work.account_id)
                 .map(|w| {
                     w.participants
                         .iter()

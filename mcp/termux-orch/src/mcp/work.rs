@@ -307,6 +307,7 @@ impl OrchMcpHandler {
             goal: goal.to_owned(),
             completion_criteria: criteria,
             state: "running".to_owned(),
+            detachment: None,
             account_id,
             account_user_id,
             project_id: project_id.clone(),
@@ -346,9 +347,6 @@ impl OrchMcpHandler {
             Err(e) => return (fail("ledger_lock_failed", e.to_string()), after_project),
         };
         if let Some(front) = work.front.latest_chat_id.as_deref() {
-            if let Err(error) = self.reconcile_title_claim("chatgpt", front) {
-                return (fail("session_binding_conflict", error), after_project);
-            }
             if self
                 .ledger
                 .session_claimed(&work, "chatgpt", front, "front", None)
@@ -361,6 +359,9 @@ impl OrchMcpHandler {
                     ),
                     after_project,
                 );
+            }
+            if let Err(error) = self.reconcile_title_claim("chatgpt", front) {
+                return (fail("session_binding_conflict", error), after_project);
             }
         }
         if let Err(e) = self.ledger.append_event_if_absent(
