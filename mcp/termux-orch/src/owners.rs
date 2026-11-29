@@ -5,8 +5,8 @@
 //! - User notifications: `termux-notification` (optional, non-fatal if absent).
 
 use crate::http_client::{
-    parse_loopback_base_url, read_control_token, request_json, url_encode, HttpClientError,
-    LoopbackEndpoint,
+    parse_loopback_base_url, read_control_token, request_json, url_encode, ControlSendVersion,
+    HttpClientError, LoopbackEndpoint,
 };
 use crate::ledger::{
     now_unix, truncate_chars, ChatGptScope, CodexBinding, Ledger, MetadataAttempt, MetadataLease,
@@ -386,19 +386,27 @@ impl OwnerClient {
             &self.gate.remote_chatgpt_calls
         };
         counter.fetch_add(1, Ordering::AcqRel);
-        let resp =
-            request_json(&ep, method, path, Some(&token), body, timeout).map_err(|e| match e {
-                HttpClientError::Unavailable(c, d) | HttpClientError::Config(c, d) => {
-                    if title_start {
-                        format!("title_pre_dispatch: {c}: {d}")
-                    } else {
-                        format!("{c}: {d}")
-                    }
+        let resp = request_json(
+            &ep,
+            method,
+            path,
+            Some(&token),
+            body,
+            timeout,
+            ControlSendVersion::V2,
+        )
+        .map_err(|e| match e {
+            HttpClientError::Unavailable(c, d) | HttpClientError::Config(c, d) => {
+                if title_start {
+                    format!("title_pre_dispatch: {c}: {d}")
+                } else {
+                    format!("{c}: {d}")
                 }
-                HttpClientError::TransportLost(d) => {
-                    format!("chatgpt_provider_transport_lost: {d}")
-                }
-            })?;
+            }
+            HttpClientError::TransportLost(d) => {
+                format!("chatgpt_provider_transport_lost: {d}")
+            }
+        })?;
         // Older JSON extractors reject the new media type before any effect.
         if path == SELECTION_SEND && matches!(resp.status, 400 | 401 | 403 | 415) {
             return Ok(

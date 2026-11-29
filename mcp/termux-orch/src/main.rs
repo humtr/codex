@@ -7,7 +7,6 @@
 //! - `termux-orch status`                                        — inspect state root & works summary
 //! - `termux-orch --describe-tools | --version | --help`
 
-mod http_client;
 mod ledger;
 mod mcp;
 mod owners;
@@ -25,7 +24,7 @@ use crate::ledger::Ledger;
 use crate::mcp::{build_static_tools, OrchMcpHandler};
 use crate::owners::{OwnerClient, OwnerConfig};
 use crate::relay::{run_relay_daemon, RelayEngine};
-use mcp_kit::serve_stdio;
+use mcp_kit::{http_client, serve_stdio};
 use serde_json::json;
 use std::env;
 use std::path::PathBuf;

@@ -95,6 +95,11 @@ upstream capabilities, not guessed fields.
 
 ## 4. Transport Deduplication & Partial Outage Isolation
 
+- The shared daemon client bounds each handshake and RPC with one absolute
+  monotonic deadline. Unrelated notifications, ping/pong traffic and partial
+  frame progress cannot extend it. This is distinct from `wait_ms` for observing
+  turn completion. A transport/protocol failure makes that connection unusable
+  for later RPCs; it never proves an already submitted mutation did not execute.
 - Validate shape and stable logical intent (including explicit profile,
   selection, cwd and requested target, excluding `wait_ms`), then inspect the
   original receipt or conflict before mutable cwd, profile, auth or daemon

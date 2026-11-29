@@ -21,6 +21,10 @@ authenticated `/control/*` plane of
   `http://127.0.0.1:4319`) must be a literal loopback address (`127.0.0.0/8`,
   `[::1]`, or `localhost` with a non-zero port — never issuing external DNS);
   non-loopback or non-HTTP URLs are rejected before reading the bearer token.
+  `mcp-kit` owns the common parser, token checks and absolute per-request
+  deadline used by this connector and Orch. This connector explicitly selects
+  selection-v1 for send; Orch's selection-v2 owner fence remains distinct.
+  See the [shared transport contract](BRIDGE.md#2-common-mcp-policy-across-all-3-connectors).
 - **Zero Wrapper coupling:** Runs as an independent workspace and binary
   (`~/.local/lib/codex/mcp/termux-chatgpt/current/termux-chatgpt-mcp`,
   `$PREFIX/bin/termux-chatgpt-mcp`), with zero compile-time or runtime

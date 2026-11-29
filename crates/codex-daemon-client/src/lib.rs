@@ -937,10 +937,18 @@ pub struct DaemonVersionInfo {
     pub app_server_version: Option<String>,
 }
 
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
+fn remaining_budget(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "daemon request deadline elapsed"))
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<UnixStream>,
     line: &mut String,
     remaining: usize,
+    deadline: Instant,
 ) -> Result<usize> {
     let mut bytes = Vec::with_capacity(remaining.min(256));
     loop {
@@ -949,6 +957,9 @@ fn read_bounded_line<R: BufRead>(
                 "HTTP upgrade headers exceed limit".into(),
             ));
         }
+        reader
+            .get_ref()
+            .set_read_timeout(Some(remaining_budget(deadline)?))?;
         let available = reader.fill_buf()?;
         if available.is_empty() {
             return Ok(bytes.len());
@@ -977,6 +988,7 @@ pub struct DaemonClient {
     notifications: Vec<Value>,
     reported_home: Option<PathBuf>,
     poisoned: bool,
+    timeout: Duration,
 }
 
 impl DaemonClient {
@@ -1009,9 +1021,6 @@ impl DaemonClient {
                 DaemonError::Io(err)
             }
         })?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-
         let writer = stream.try_clone()?;
         let reader = BufReader::new(stream);
         let mut client = Self {
@@ -1021,22 +1030,16 @@ impl DaemonClient {
             notifications: Vec::new(),
             reported_home: None,
             poisoned: false,
+            timeout: timeout.min(HANDSHAKE_TIMEOUT),
         };
-        client
-            .reader
-            .get_ref()
-            .set_read_timeout(Some(timeout.min(HANDSHAKE_TIMEOUT)))?;
-        client
-            .writer
-            .set_write_timeout(Some(timeout.min(HANDSHAKE_TIMEOUT)))?;
         client.ws_handshake()?;
         client.initialize(client_name, client_version)?;
-        client.reader.get_ref().set_read_timeout(Some(timeout))?;
-        client.writer.set_write_timeout(Some(timeout))?;
+        client.timeout = timeout;
         Ok(client)
     }
 
     fn ws_handshake(&mut self) -> Result<()> {
+        let deadline = self.deadline()?;
         let key_bytes = make_nonce_16();
         let ws_key = base64_encode(&key_bytes);
         let req = format!(
@@ -1047,12 +1050,16 @@ impl DaemonClient {
              Sec-WebSocket-Key: {ws_key}\r\n\
              Sec-WebSocket-Version: 13\r\n\r\n"
         );
-        self.writer.write_all(req.as_bytes())?;
-        self.writer.flush()?;
+        self.write_all_before(req.as_bytes(), deadline)?;
 
         let mut total = 0usize;
         let mut status_line = String::new();
-        let n = read_bounded_line(&mut self.reader, &mut status_line, MAX_HTTP_HEADER_BYTES)?;
+        let n = read_bounded_line(
+            &mut self.reader,
+            &mut status_line,
+            MAX_HTTP_HEADER_BYTES,
+            deadline,
+        )?;
         if n == 0 {
             return Err(DaemonError::Handshake(
                 "unexpected EOF during upgrade".to_owned(),
@@ -1073,6 +1080,7 @@ impl DaemonClient {
                 &mut self.reader,
                 &mut line,
                 MAX_HTTP_HEADER_BYTES.saturating_sub(total),
+                deadline,
             )?;
             if n == 0 {
                 return Err(DaemonError::Handshake(
@@ -1135,13 +1143,14 @@ impl DaemonClient {
 
     pub fn notify(&mut self, method: &str, params: Value) -> Result<()> {
         self.ensure_usable()?;
+        let deadline = self.deadline()?;
         let payload = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params
         }))
         .map_err(|err| DaemonError::Protocol(err.to_string()))?;
-        let result = self.write_ws_frame(0x1, payload.as_bytes());
+        let result = self.write_ws_frame(0x1, payload.as_bytes(), deadline);
         if result.is_err() {
             self.poisoned = true;
         }
@@ -1160,6 +1169,9 @@ impl DaemonClient {
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.ensure_usable()?;
+        // One request budget spans its write, unrelated events, fragments
+        // and matching reply. Turn completion polling is a separate caller.
+        let deadline = self.deadline()?;
         let id = self.next_id;
         self.next_id += 1;
         let payload = serde_json::to_string(&json!({
@@ -1169,13 +1181,13 @@ impl DaemonClient {
             "params": params
         }))
         .map_err(|err| DaemonError::Protocol(err.to_string()))?;
-        if let Err(err) = self.write_ws_frame(0x1, payload.as_bytes()) {
+        if let Err(err) = self.write_ws_frame(0x1, payload.as_bytes(), deadline) {
             self.poisoned = true;
             return Err(err);
         }
 
         loop {
-            let text = match self.read_ws_text() {
+            let text = match self.read_ws_text(deadline) {
                 Ok(text) => text,
                 Err(err) => {
                     self.poisoned = true;
@@ -1475,10 +1487,47 @@ impl DaemonClient {
     }
 
     pub fn close(&mut self) {
-        let _ = self.write_ws_frame(0x8, &[]);
+        let _ = self
+            .deadline()
+            .and_then(|deadline| self.write_ws_frame(0x8, &[], deadline));
     }
 
-    fn write_ws_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
+    fn deadline(&self) -> Result<Instant> {
+        Instant::now()
+            .checked_add(self.timeout)
+            .ok_or_else(|| DaemonError::Protocol("daemon request timeout is too large".into()))
+    }
+
+    fn write_all_before(&mut self, mut bytes: &[u8], deadline: Instant) -> Result<()> {
+        while !bytes.is_empty() {
+            self.writer
+                .set_write_timeout(Some(remaining_budget(deadline)?))?;
+            match self.writer.write(bytes) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_exact_before(&mut self, mut bytes: &mut [u8], deadline: Instant) -> Result<()> {
+        while !bytes.is_empty() {
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(remaining_budget(deadline)?))?;
+            match self.reader.read(bytes) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+                Ok(n) => bytes = &mut bytes[n..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_ws_frame(&mut self, opcode: u8, payload: &[u8], deadline: Instant) -> Result<()> {
         if payload.len() > MAX_WS_FRAME_BYTES {
             return Err(DaemonError::Protocol(
                 "outgoing WebSocket frame exceeds 16 MiB".to_owned(),
@@ -1502,29 +1551,28 @@ impl DaemonClient {
         for (i, &b) in payload.iter().enumerate() {
             masked.push(b ^ mask[i & 3]);
         }
-        self.writer.write_all(&hdr)?;
-        self.writer.write_all(&masked)?;
-        self.writer.flush()?;
+        self.write_all_before(&hdr, deadline)?;
+        self.write_all_before(&masked, deadline)?;
         Ok(())
     }
 
-    fn read_ws_text(&mut self) -> Result<String> {
+    fn read_ws_text(&mut self, deadline: Instant) -> Result<String> {
         let mut message = Vec::new();
         let mut in_continuation = false;
         loop {
             let mut hdr = [0u8; 2];
-            self.reader.read_exact(&mut hdr)?;
+            self.read_exact_before(&mut hdr, deadline)?;
             let fin = (hdr[0] & 0x80) != 0;
             let opcode = hdr[0] & 0x0f;
             let masked = (hdr[1] & 0x80) != 0;
             let mut len = (hdr[1] & 0x7f) as u64;
             if len == 126 {
                 let mut ext = [0u8; 2];
-                self.reader.read_exact(&mut ext)?;
+                self.read_exact_before(&mut ext, deadline)?;
                 len = u16::from_be_bytes(ext) as u64;
             } else if len == 127 {
                 let mut ext = [0u8; 8];
-                self.reader.read_exact(&mut ext)?;
+                self.read_exact_before(&mut ext, deadline)?;
                 len = u64::from_be_bytes(ext);
             }
             if len as usize > MAX_WS_FRAME_BYTES {
@@ -1534,13 +1582,13 @@ impl DaemonClient {
             }
             let mask_key = if masked {
                 let mut m = [0u8; 4];
-                self.reader.read_exact(&mut m)?;
+                self.read_exact_before(&mut m, deadline)?;
                 Some(m)
             } else {
                 None
             };
             let mut payload = vec![0u8; len as usize];
-            self.reader.read_exact(&mut payload)?;
+            self.read_exact_before(&mut payload, deadline)?;
             if let Some(m) = mask_key {
                 for (i, b) in payload.iter_mut().enumerate() {
                     *b ^= m[i & 3];
@@ -1550,7 +1598,7 @@ impl DaemonClient {
             match opcode {
                 0x9 => {
                     // Ping -> reply Pong
-                    self.write_ws_frame(0xA, &payload)?;
+                    self.write_ws_frame(0xA, &payload, deadline)?;
                 }
                 0xA => {
                     // Pong -> ignore
@@ -2230,11 +2278,110 @@ mod tests {
             notifications: Vec::new(),
             reported_home: None,
             poisoned: false,
+            timeout: Duration::from_secs(1),
         };
         assert!(client.call("mutating/request", json!({})).is_err());
         assert!(client.poisoned);
         let second = client.call("mutating/request", json!({})).unwrap_err();
         assert!(matches!(second, DaemonError::Protocol(message) if message.contains("unusable")));
+    }
+
+    fn client_pair(timeout: Duration) -> (DaemonClient, UnixStream) {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
+        let writer = stream.try_clone().unwrap();
+        (
+            DaemonClient {
+                reader: BufReader::new(stream),
+                writer,
+                next_id: 1,
+                notifications: Vec::new(),
+                reported_home: None,
+                poisoned: false,
+                timeout,
+            },
+            peer,
+        )
+    }
+
+    #[test]
+    fn rpc_budget_is_not_renewed_by_notifications_pings_or_partial_payload() {
+        for mode in ["notification", "ping", "partial"] {
+            let (mut client, mut peer) = client_pair(Duration::from_millis(150));
+            let server = thread::spawn(move || {
+                let mut requests = BufReader::new(peer.try_clone().unwrap());
+                let (_, request) = server_read_ws_text(&mut requests);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&request).unwrap()["method"],
+                    "original/mutation"
+                );
+                let frame = match mode {
+                    "notification" => {
+                        let body = br#"{"method":"activity","params":{}}"#;
+                        let mut frame = vec![0x81, body.len() as u8];
+                        frame.extend_from_slice(body);
+                        frame
+                    }
+                    "ping" => vec![0x89, 1, b'p'],
+                    "partial" => {
+                        peer.write_all(&[0x81, 100]).unwrap();
+                        vec![b' ']
+                    }
+                    _ => unreachable!(),
+                };
+                let until = Instant::now() + Duration::from_millis(750);
+                while Instant::now() < until {
+                    if peer.write_all(&frame).is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+            });
+            let started = Instant::now();
+            let result = client.call("original/mutation", json!({}));
+            let elapsed = started.elapsed();
+            assert!(result.is_err());
+            assert!(client.poisoned);
+            assert!(elapsed >= Duration::from_millis(100));
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "{mode} renewed the call budget: {elapsed:?}"
+            );
+            assert!(
+                matches!(client.call("original/mutation", json!({})), Err(DaemonError::Protocol(message)) if message.contains("unusable"))
+            );
+            drop(client);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn bounded_rpc_preserves_successful_interleaved_notifications_and_fragments() {
+        let (mut client, mut peer) = client_pair(Duration::from_secs(2));
+        let server = thread::spawn(move || {
+            let mut requests = BufReader::new(peer.try_clone().unwrap());
+            let (_, request) = server_read_ws_text(&mut requests);
+            let id = serde_json::from_slice::<Value>(&request).unwrap()["id"].clone();
+            server_write_ws(&mut peer, true, 0x9, b"ping");
+            server_write_ws(&mut peer, true, 0x1, br#"{"method":"activity"}"#);
+            let response = json!({"id":id,"result":{"original":"settled"}}).to_string();
+            let mid = response.len() / 2;
+            server_write_ws(&mut peer, false, 0x1, &response.as_bytes()[..mid]);
+            server_write_ws(&mut peer, true, 0x0, &response.as_bytes()[mid..]);
+            assert_eq!(server_read_ws_text(&mut requests), (0xA, b"ping".to_vec()));
+        });
+        assert_eq!(
+            client.call("original/read", json!({})).unwrap(),
+            json!({"original":"settled"})
+        );
+        assert!(!client.poisoned);
+        assert_eq!(
+            client.drain_notifications(),
+            vec![json!({"method":"activity"})]
+        );
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]

@@ -7,6 +7,9 @@
 //! - Atomic `O_NOFOLLOW` + `fsync` `call_id` transport deduplication receipt store (`0700`/`0600`).
 //! - Pure-Rust FIPS 180-4 SHA-256 and Base64 (zero extra crypto crates).
 //! - Bounded newline-delimited MCP stdio JSON-RPC 2.0 server loop.
+//! - Common loopback HTTP control transport with one deadline per request.
+
+pub mod http_client;
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};

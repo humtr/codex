@@ -58,9 +58,10 @@ retired pre-rewrite (`0.167.x`) history consult
      An eligible retry preserves the prior prepared effective selection. A local-only read never
      commits temporary cessation. Route configuration or missing receipt
      is not corpus admission; separate grants cannot share or nest
-     canonical sessions-root or SQLite-home containment domains. The exact daemon-backed
-     producer route is distinct from the not-yet-qualified direct SQLite
-     route; neither creates a second executor or requires a daemon for a
+     canonical sessions-root or SQLite-home containment domains. The exact daemon-backed and read-only SQLite producer routes join the same
+     contained-rollout verifier. SQLite live-WAL and HTTP lifecycle checks
+     establish source integration, not Android or existing-corpus qualification;
+     neither route creates a second executor or requires a daemon for a
      wire-only route.
    - **Each MCP worker (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`)** is
      an independent stateless stdio process sharing only `crates/mcp-kit`
@@ -94,6 +95,25 @@ retired pre-rewrite (`0.167.x`) history consult
   Validation failures return exact `expected_schema` (or `available_actions`)
   so remote clients self-correct without connector refresh. `@TermuxShell`
   permanently exposes only its single static `termux_shell` tool.
+- **Common bounded transports:** The shared `mcp-kit` loopback HTTP client
+  owns endpoint validation, private token admission, HTTP parsing and transport
+  uncertainty for both standalone ChatGPT MCP and Orch. The caller explicitly
+  selects the Provider send contract: standalone uses selection-v1; managed
+  Orch uses selection-v2 with its required pinned owner fence. Sharing a parser
+  never downgrades that admission contract or retries an unsupported version.
+  Token admission opens without following the final symlink or blocking on a
+  special file, then checks the opened regular file's owner and private mode.
+  Each HTTP request has one monotonic deadline spanning connection, writes,
+  informational headers and body/chunk reads. The shared daemon client likewise
+  gives each WebSocket handshake and JSON-RPC exchange one deadline spanning
+  writes, frames, fragments, pings and unrelated notifications. Byte progress
+  cannot renew a bounded exchange. The caller's turn-completion wait remains a
+  separate observation budget; the daemon socket connect precedes its handshake
+  budget. These deadlines do not truncate a long-lived
+  owner turn or create an effect retry. HTTP failure after writes may have begun
+  retains delivery uncertainty. A daemon transport/protocol failure poisons
+  that connection before any later RPC; callers recover the original effect through its owner
+  and receipt, never by sending it again on a fresh connection.
 - **Transport deduplication receipts (not task DBs):** The existing private
   connector receipt store owns a call ID, its exact accepted fingerprint and
   an opaque, non-reused attempt capability. Validate request shape and recover

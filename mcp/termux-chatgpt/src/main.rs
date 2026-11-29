@@ -5,11 +5,9 @@
 //! slots). Owns zero local code execution privilege, zero shadow task DB, zero CDP connection,
 //! and zero `crates/wrapper` coupling.
 
-mod http_client;
-
-use http_client::{
+use mcp_kit::http_client::{
     check_healthz, parse_loopback_base_url, read_control_token, request_json, url_encode,
-    HttpClientError, LoopbackEndpoint,
+    ControlSendVersion, HttpClientError, LoopbackEndpoint,
 };
 use mcp_kit::{
     receipt_transition_failure, receipt_uncertain, receipt_unresolved_observation, serve_stdio,
@@ -432,7 +430,15 @@ impl TermuxChatGptServer {
     ) -> Result<Value, HttpClientError> {
         let ep = self.resolve_endpoint()?;
         let token = self.resolve_token()?;
-        let resp = request_json(&ep, method, path_and_query, Some(&token), body, timeout)?;
+        let resp = request_json(
+            &ep,
+            method,
+            path_and_query,
+            Some(&token),
+            body,
+            timeout,
+            ControlSendVersion::V1,
+        )?;
         if resp.status >= 200 && resp.status < 300 {
             if let Some(val) = resp.json {
                 return Ok(val);
@@ -505,6 +511,7 @@ impl TermuxChatGptServer {
             Some(&token),
             None,
             CONTROL_READ_TIMEOUT,
+            ControlSendVersion::V1,
         ) {
             Ok(resp) => {
                 if resp.status >= 200 && resp.status < 300 {
@@ -921,6 +928,7 @@ impl TermuxChatGptServer {
             Some(&token),
             Some(&payload),
             timeout,
+            ControlSendVersion::V1,
         ) {
             Ok(resp) => {
                 let explicit_control_error = resp
