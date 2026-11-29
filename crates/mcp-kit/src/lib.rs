@@ -654,9 +654,17 @@ impl ReceiptStore {
         if token.progress_digest.as_deref() == Some(digest.as_str()) {
             return Err("receipt_progress_unchanged");
         }
+        // Bytes may recur after another owner phase. Rotate the existing
+        // capability generation so an older clone never regains authority.
+        let generation = token
+            .generation
+            .checked_add(1)
+            .ok_or("receipt_claim_generation_exhausted")?;
         record["progress"] = next.clone();
         record["progress_digest"] = json!(digest);
+        record["claim_generation"] = json!(generation);
         self.replace_record(&dir, &token.path, &record)?;
+        token.generation = generation;
         token.progress_digest = Some(digest);
         token.progress_advanced = true;
         Ok(())
@@ -1534,6 +1542,57 @@ mod tests {
         assert!(hidden.is_none());
         let (known, _) = store.inspect_migrating("old", fp, "v2:", &["old-fp"]);
         assert_eq!(known["private_result"], "old result");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repeated_progress_never_revives_a_prior_effect_capability() {
+        let dir = tmp_dir("mcp-kit-progress-aba");
+        let store = ReceiptStore::open(dir.clone(), "test-receipt", "conflict").unwrap();
+        let initial = json!({"phase":"reserved","route":"original"});
+        let assigned = json!({"phase":"thread_bound","route":"original","thread_id":"t"});
+        let ReceiptClaim::Acquired(mut current) =
+            store.claim_with_progress("one", "original", &initial)
+        else {
+            panic!("claim");
+        };
+        let mut stale = current.clone();
+        store.advance_started(&mut current, &assigned).unwrap();
+        store.advance_started(&mut current, &initial).unwrap();
+        assert!(
+            store.release_not_sent(&stale).is_err(),
+            "A→B→A must not renew no-effect authority"
+        );
+        assert!(store.advance_started(&mut stale, &assigned).is_err());
+        assert!(store
+            .commit(&stale, &json!({"state":"ok","result":"stale"}))
+            .is_err());
+        assert_eq!(
+            store.release_not_sent(&current),
+            Err("receipt_progress_already_advanced")
+        );
+        let terminal = json!({"state":"ok","result":"current"});
+        store.commit(&current, &terminal).unwrap();
+        assert_eq!(store.inspect("one", &["original"])["result"], "current");
+
+        let ReceiptClaim::Acquired(mut boundary) =
+            store.claim_with_progress("limit", "limit", &initial)
+        else {
+            panic!("claim");
+        };
+        let path = store.receipt_path("limit");
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        boundary.generation = u64::MAX;
+        record["claim_generation"] = json!(u64::MAX);
+        fs::write(&path, record.to_string()).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            store.advance_started(&mut boundary, &assigned),
+            Err("receipt_claim_generation_exhausted")
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(boundary.progress_digest, Some(outcome_digest(&initial)));
+        store.commit(&boundary, &terminal).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

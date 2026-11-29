@@ -105,6 +105,10 @@ retired pre-rewrite (`0.167.x`) history consult
   An owner that needs durable assigned identity before a later mutation may
   reserve and advance bounded original progress in that same record, using
   the claim nonce, generation, phase and exact previous progress digest.
+  Each durable progress advance also increments that existing capability
+  generation; repeating earlier progress bytes never revives an older token.
+  Generation exhaustion fails before changing the record. The caller's
+  capability advances only after the new generation is durably published.
   Persist the assigned identity before the next RPC. A positively released
   progress-bearing attempt retains its original scope; reclaim requires
   that same frozen progress, not a newly resolved route.
