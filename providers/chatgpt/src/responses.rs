@@ -465,6 +465,11 @@ async fn handle_responses_inner(
         Some((request, _, _, _)) => threads.compaction_adoption_prefix(request, evidence)?,
         None => None,
     };
+    let canonical = crate::turn::canonical_input(&planning_body)?;
+    let rejected_context = match &original {
+        Some((request, _, _, _)) => threads.rejected_context(request, evidence, &canonical)?,
+        None => None,
+    };
     let mut plan = if utility {
         TurnPlan::prepare_utility(&planning_body, prior.as_ref(), &resp_id, evidence)?
     } else if original
@@ -488,6 +493,7 @@ async fn handle_responses_inner(
             &active_connectors,
             mcp_cfg,
             adoption_prefix,
+            rejected_context.as_ref(),
         )?
     } else {
         TurnPlan::prepare(
@@ -584,6 +590,9 @@ async fn handle_responses_inner(
                 temporary,
             },
             retry,
+            rejected_context
+                .as_ref()
+                .map(|proof| (proof, canonical.as_slice())),
         )?;
         let project =
             resolve_project(&threads, &driver, &identity, request, scope, utility).await?;

@@ -691,6 +691,33 @@ resolver establishes the first effective selection.
 Other rejection classes, deadlines not yet qualified, accepted failure,
 stop, stream loss or unknown outcome do not authorize another native send.
 
+A later ordinary source-owned turn may continue an already bound conversation
+past a contiguous suffix of positively rejected Native operations. The common
+state owner derives this permission from the exact last settled Native receipt,
+account/user/project/head and completed canonical input prefix, plus every
+intervening ordinary Original's unchanged prior anchor, physical source,
+monotonically extending input digest and positively sourced genuine user IDs.
+Every retained attempt must have an exact nonce- and scope-correlated,
+non-stopped pre-dispatch rejection, with no accepted, pending, unknown or
+contradictory Native fact. Raw wire-only callers, utility or compaction history,
+missing source proof, changed bytes or scope, and unsupported intervening
+assistant, tool, developer or anonymous items do not establish this permission.
+
+The rejected source interval is rendered through the shared bounded historical
+context projection, with its exact text, roles and source IDs explicitly quoted
+as nonacting data. Only positively new genuine users from the new current turn
+are active input. The ordinary completed-prefix and Native-head checks remain
+unchanged; this is not replacement-history or compaction adoption. Recompute the
+derived interval under the same reservation lock before admitting the new
+Original. Exact pre-native reentry excludes its own reservation and preserves
+its frozen candidate identities and digest. Retain all prior rejected Originals,
+attempts, reasons, relative Retry-After values and coverage verbatim. A historical
+rejection does not assert whole-operation no-effect, expire a cooldown, retry an
+old operation or establish a new model choice: existing project facts remain,
+and the ordinary current selection, readiness, Native budget, preparation/ACK
+and contradiction fences still govern the new input. This creates no new ledger
+or stored schema field.
+
 Persist the native terminal fact and canonical public response/input-prefix
 disposition in the same owner before terminal delivery. An exact retry after
 lost publication reconciles against the durable original receipt, never

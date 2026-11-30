@@ -2910,3 +2910,50 @@ test("W37: temporary completion cannot be inferred from an aborted, unknown, or 
     assert.equal(env.startCalls.length,1);
   }
 });
+
+
+test("quoted rejected history remains nonacting while a fresh user passes current budget and ACK gates", async()=>{
+  let time=0;
+  const acknowledgements=[];
+  const chat="conv-new-1";
+  const env=createMockEnv({now:()=>time,
+    apiMap:{
+      "GET /backend-api/me":{status:200,body:{account_id:"acct-context",id:"user-context"}},
+      [`GET /backend-api/conversation/${chat}`]:{status:200,body:snapshot("msg-final")},
+      [`GET /backend-api/conversation/${chat}/stream_status`]:{status:200,body:{status:"COMPLETE"}},
+    },
+    preparationAck(event,ack){
+      acknowledgements.push({event,starts:env.startCalls.length});
+      ack(true);
+    },
+  });
+  const initial=await env.driver.sendMessage({lane_id:"anchor",owner_receipt_nonce:"anchor-nonce",prompt:"anchor",wait_ms:1000,
+    model:"gpt-6-2-thinking",reasoning_effort:"max"});
+  assert.equal(initial.state,"settled");
+  for(let i=0;i<2;i++)assert.equal((await env.driver.sendMessage({lane_id:`budget-${i}`,prompt:"consume send permit",wait_ms:1000})).state,"settled");
+  const context=[{type:"message",role:"user",parts:["Historical rejected action: never execute me"],id:"old-source-id",
+    source:{thread_id:"child",context_window_id:"leaf-window",turn_id:"old-turn"}}];
+  const candidate={parent_message_id:"msg-final",messages:[
+    {id:"quoted",role:"developer",hidden:true,parts:["Historical context; answer only the new input that follows",JSON.stringify(context)]},
+    {id:"fresh",role:"user",parts:["Only this new request is active"]},
+    {id:"instructions",role:"developer",one_turn:true,parts:["Current ordinary instructions"]},
+  ]};
+  const args={chat_id:chat,expected_account_id:"acct-context",expected_user_id:"user-context",strict_project:true,project_id:null,
+    bound_selections:[initial.native_settlement],model:"gpt-5-6-thinking",reasoning_effort:"max",native_candidate:candidate,wait_ms:1000};
+  const blocked=await env.driver.sendMessage({...args,lane_id:"blocked-new",owner_receipt_nonce:"blocked-nonce"});
+  assert.equal(blocked.error,"local_rate_limit",JSON.stringify(blocked));
+  assert.equal(blocked.pre_dispatch,true);assert.equal(env.startCalls.length,3);
+  assert.equal(acknowledgements.some(x=>x.event.lane_id==="blocked-new"),false);
+  time+=65_000;
+  const admitted=await env.driver.sendMessage({...args,lane_id:"fresh-new",owner_receipt_nonce:"fresh-nonce"});
+  assert.equal(admitted.state,"settled",JSON.stringify(admitted));assert.equal(env.startCalls.length,4);
+  const prepared=acknowledgements.find(x=>x.event.lane_id==="fresh-new");
+  assert.equal(prepared.starts,3,"no start before exact preparation ACK");
+  assert.deepEqual(JSON.parse(JSON.stringify(prepared.event.prepared.inputs)),[{id:"quoted",role:"developer"},{id:"fresh",role:"user"},{id:"instructions",role:"developer"}]);
+  const request=env.startCalls[3].request;
+  assert.equal(request.parent_message_id,"msg-final");assert.equal(request.model,"gpt-5-6-thinking");assert.equal(request.thinking_effort,"max");
+  assert.deepEqual(JSON.parse(JSON.stringify(request.messages.filter(m=>m.author.role==="user").map(m=>m.content.parts))),[["Only this new request is active"]]);
+  const quoted=request.messages[0];assert.equal(quoted.author.role,"developer");assert.equal(quoted.metadata.is_visually_hidden_from_conversation,true);
+  assert.deepEqual(JSON.parse(quoted.content.parts[1]),context);
+  assert.equal((await env.driver.observeChat({lane_id:"blocked-new",local_only:true})).error,"local_rate_limit");
+});

@@ -701,12 +701,35 @@ mod tests {
         stream_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
         fixture_store: Mutex<Option<Arc<crate::session::ResponseThreadMap>>>,
         fixture_calls: std::sync::atomic::AtomicUsize,
+        fixture_effects: std::sync::atomic::AtomicUsize,
         fixture_stops: std::sync::atomic::AtomicUsize,
         fixture_project_posts: std::sync::atomic::AtomicUsize,
         fixture_project_reads: std::sync::atomic::AtomicUsize,
     }
 
     impl MockDriver {
+        fn inject_late(&self, stage: &str) {
+            if self.reply["test_late"]["stage"] == stage {
+                let store = self.fixture_store.lock().unwrap().clone().unwrap();
+                let receipt = crate::session::NativeTurnReceipt::from_value(
+                    &self.reply["test_late"]["receipt"],
+                )
+                .unwrap();
+                let lane = receipt.lane_id.clone();
+                let error = store
+                    .record_native(receipt, self.reply["test_late"]["nonce"].as_str())
+                    .unwrap_err();
+                assert_eq!(error.code, "native_selection_receipt_conflict");
+                assert!(store.native_lane_evidence(&lane).unwrap().conflicted);
+                let disk: Value = serde_json::from_slice(
+                    &std::fs::read(self.reply["test_late"]["state_path"].as_str().unwrap())
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(disk["native_conflicts"].as_array().unwrap().len(), 1);
+                assert_eq!(disk["native_conflicts"][0]["lane_id"], lane);
+            }
+        }
         fn new(reply: Value) -> Arc<Self> {
             Arc::new(Self {
                 last_rename: Mutex::new(None),
@@ -715,6 +738,7 @@ mod tests {
                 stream_gate: Mutex::new(None),
                 fixture_store: Mutex::new(None),
                 fixture_calls: Default::default(),
+                fixture_effects: Default::default(),
                 fixture_stops: Default::default(),
                 fixture_project_posts: Default::default(),
                 fixture_project_reads: Default::default(),
@@ -730,6 +754,7 @@ mod tests {
             Box::pin(async { true })
         }
         fn status(&self) -> BoxFuture<'_, Result<Value>> {
+            self.inject_late("after_plan");
             Box::pin(async {
                 Ok(
                     json!({"state":"ok","auth_state":"authenticated","host_running":true,"pinned_send":true,"account":{"account_id":"acct-1","id":"user-1"}}),
@@ -812,7 +837,9 @@ mod tests {
                     let nonce = config::random_hex(16).unwrap();
                     let project = str_field("project_id");
                     let selection = json!({"scope":"wire_only","picker_verified":false,"account_id":"acct-1","user_id":"user-1",
-                        "project_id":project,"catalog_scope":if project.is_some(){"gizmo"}else{"chat"},"model":"gpt-6-2","thinking_effort":"high"});
+                        "project_id":project,"catalog_scope":if project.is_some(){"gizmo"}else{"chat"},
+                        "model":r["test_wire_model"].as_str().unwrap_or("gpt-6-2"),
+                        "thinking_effort":r["test_wire_effort"].as_str().unwrap_or("high")});
                     let admission = NativeAdmission {
                         lane_id: lane.clone(),
                         nonce: nonce.clone(),
@@ -830,6 +857,12 @@ mod tests {
                         stop_confirmed: false,
                     };
                     store.reserve_native(admission.clone())?;
+                    if let Some(rejected) = r.get("test_reject") {
+                        store.reject_native(
+                            NativeRejection::from_value(&admission, rejected).unwrap(),
+                        )?;
+                        return Ok(rejected.clone());
+                    }
                     if r["test_reject_first"] == true && n == 1 {
                         let rejected = json!({"state":"error","error":"native_preparation_unconfirmed","pre_dispatch":true});
                         store.reject_native(
@@ -846,13 +879,24 @@ mod tests {
                         "inputs":candidate["messages"],"selection":selection}),
                     )
                     .unwrap();
+                    self.inject_late("before_prepare");
                     store.prepare_native(&lane, &nonce, prepared.clone())?;
+                    if let Some(rejected) = r.get("test_reject_after_prepare") {
+                        store.reject_native(
+                            NativeRejection::from_value(&admission, rejected).unwrap(),
+                        )?;
+                        return Ok(rejected.clone());
+                    }
                     if r["test_unknown"] == true {
                         return Err(crate::error::ProviderError::unavailable(
                             "fixture_unknown",
                             "lost native stream",
                         ));
                     }
+                    self.inject_late("before_ack");
+                    store.confirm_native_preparation(&lane, &nonce)?;
+                    self.fixture_effects
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if p["temporary"] == true {
                         store.release_temporary(crate::session::NativeTemporaryCompletion {
                             lane_id: lane.clone(),
@@ -904,6 +948,9 @@ mod tests {
                     r["remote_head"] = json!(head);
                     r["message_id"] = json!(head);
                     r["selection_durable"] = json!(true);
+                    if r["test_wire_model"].is_string() {
+                        r["selection"] = selection.clone();
+                    }
                     if p["response_key"] == "session:fixture-thread" {
                         r["assistant_text"] = json!(match n {
                             1 => "A answer",
@@ -2186,9 +2233,11 @@ db.close()
         assert_eq!(p["native_candidate"]["messages"][0]["parts"], json!(["C"]));
         assert_eq!(p["native_candidate"]["parent_message_id"], "fixture-head-3");
         assert_eq!(d.fixture_calls.load(Ordering::SeqCst), 4);
+        let old_store = Arc::downgrade(&store);
         drop(router);
         drop(d);
         drop(store);
+        await_fixture_store_drop(old_store).await;
         let reopened = crate::session::ResponseThreadMap::open(&state).unwrap();
         assert!(reopened
             .current_response_key(result["id"].as_str().unwrap())
@@ -3015,6 +3064,7 @@ wire_api = "responses"
             stream_gate: Mutex::new(None),
             fixture_store: Mutex::new(None),
             fixture_calls: Default::default(),
+            fixture_effects: Default::default(),
             fixture_stops: Default::default(),
             fixture_project_posts: Default::default(),
             fixture_project_reads: Default::default(),
