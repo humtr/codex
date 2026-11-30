@@ -39,19 +39,65 @@ local stock ingress and positive legacy-binding adoption. They require the
 applicable full CI, Android, authenticated, signed publication
 and activation gates; source completion alone closes none of those gates.
 
-Copied and referenced fork/history ownership now use the common source view.
-The immutable existing-corpus cutoff is integrated into the current
-activation owner and requires signed operational qualification. Remaining
-source work is to complete moved-source continuity and resolve restricted
-Native execution policy
-for Title, Guardian, Review and phase-two consolidation. Structured output is
-implemented at the common final-delivery boundary; it is no longer a missing
-implementation. Preserve the documented distinction between source-qualified
-local stock ingress and authenticated device acceptance. Reconcile source
-documentation and independently review the final integrated subject. Use
-meaningful commits and preserve the existing branch history. No new manager,
-model selector, index or effect ledger is justified
-when the rightful owner can enforce the invariant.
+Copied, referenced and moved fork/history ownership use the common source
+view. The immutable existing-corpus cutoff is integrated into the original
+activation owner; its signed Android pair, fixed-boundary crash recovery and
+actual schema-3 to schema-9 cutover are recorded in [CURRENT](../CURRENT.md).
+Do not repeat that cutoff or widen its frozen prior-ID set during compatible
+upgrades. Authenticated cross-entrypoint, fork/move and reconciliation cases
+retain their own acceptance boundaries.
+
+Restricted Native execution policy remains unresolved for Title, Guardian,
+Review and phase-two consolidation: the inspected installed Native interface
+cannot enforce their complete approval/tool restrictions. Preserve the typed
+`native_execution_policy_unavailable` refusal; ordinary successful inference,
+prompt instructions or disabled web alone do not qualify these utilities.
+Structured output is implemented at the common final-delivery boundary.
+Prepared-response public-output recovery was corrected after an authenticated
+Core consumer exposed an empty answer despite a nonempty saved Native message;
+source, signed pair and actual consumer results remain separately indexed in
+[CURRENT](../CURRENT.md). An actual fork then exposed the pinned Core cold-fork
+versus cold-resume window distinction. Its accepted common source resolver
+derives only finite validated leaf/source candidates and preserves all prefix,
+Original and Native-head gates. Exact signed candidate/rollback and actual
+same-child fork/resume acceptance remain separately recorded; source tests
+alone do not qualify those consumers. C76 fork and R75 same-child continuation
+passed. The subsequent C76 turn and the first C78 recovery each ended in a
+positive pre-dispatch `local_rate_limit` rejection. The common rejected-context
+correction passed source review and signed R77/C78 private compatibility;
+the actual C78 consumer reached that new admission path but remained failed.
+A separate unchanged-source fixture then demonstrated that cold scoped
+account/project and final readiness reads can exhaust the five-token burst
+before a full two-second refill fits the old 1500 ms pacing window. The
+bounded read-only pacing correction preserves all bucket capacities, refill
+rates, minute limits, waiter limits and current account/head/selection/ACK
+gates. Exact main and rollback source, all eight candidate CI workflows,
+signed R79/C80 admission and both-mask private compatibility passed. The actual
+C78-to-C80-to-R79-to-C80 transitions then passed independent review. Three new
+ordinary Core requests on the same existing child each completed and passed
+file-lineage and authenticated Native checks: initial C80 recovery, R79
+continuation and final C80 continuation. Existing Originals grew from six to
+nine solely through those three new requests; both failed Originals, the full
+failed source prefix, parent and fixed 421-ID cutoff remain intact. This
+closes the named rejected-context/pacing and compatible rollback consumer
+qualification. It does not establish the separate default-daemon, delegated,
+restricted Native policy or full MCP migration boundaries. Preserve both
+failed requests as history; do not retry their ended Core turns or treat a
+fresh child as proof of this same-child path. Exact evidence is in
+[CURRENT](../CURRENT.md#2026-11-30--actual-c80r79-roundtrip-and-same-child-recovery).
+Actual picker labels and wire effort IDs must still be linked by authoritative
+evidence, not an assumed label mapping.
+
+The signed S23 runner disables automatic admin-UI Core ownership for enrolled
+MCP services and passed the real Go/private-runit retirement matrix. Existing
+legacy runners still own protected official Core stdin pipes. They have no
+supported detach or complete all-thread quiescence interface; do not broaden
+the single-child retirement gate, force those owners down or treat ordinary
+poll reconnect as a full runner upgrade. Safe migration authority and actual
+MCP/relay activation remain outstanding. Reconcile source documentation and
+independently review the final integrated subject. Use meaningful commits and
+preserve existing history. No new manager, model selector, source index or
+effect ledger is justified when the rightful owner can enforce the invariant.
 
 Operational acceptance must establish actual old-owner quiescence, current
 account/profile and process identities, signed candidate and compatible
@@ -60,15 +106,16 @@ Do not infer picker evidence from requested fields or wire receipts. For
 Provider format migration, use the same state decoder, activation fence and
 compatible-pair transaction described in [SUPERVISION](spec/SUPERVISION.md),
 including real writes and continuation in both directions on disposable
-state before live cutover. The installed legacy schema lacks admission
-records: missing records and a momentary idle status do not prove quiescence.
-The cutoff must stop the old owner, confirm its AppHost profile lease has
-cleared, and capture existing IDs under the already-shared Core coordinator
-before granting new persistent threads. Recover the same fixed boundary after
-interruption; do not rescan and widen authority. No separate source index or
-effect ledger is required. Preserve protected upstream generations and
-profiles. Local source tests, CI, publication and activation remain separate
-outcomes.
+state before live cutover. The original schema-3 to schema-9 cutover has
+already established the immutable 421-ID prior-thread cohort under the shared
+Core coordinator, after old-owner and AppHost-profile lease clearance. Every
+compatible upgrade and rollback must preserve that same cohort, activation
+cutoff and state identity; interruption does not authorize a rescan or wider
+eligibility. Missing admission records in historical legacy data still do
+not prove nonexecution, and a momentary idle status is not an atomic drain.
+No separate source index or effect ledger is required. Preserve protected
+upstream generations and profiles. Local source tests, CI, publication and
+activation remain separate outcomes.
 
 ## 1. Ground Rules & Non-Negotiable Constraints
 

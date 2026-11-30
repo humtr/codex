@@ -9,28 +9,33 @@ for active execution; a historical Work is not an implicit execution owner.
 
 ## Current Live Operating Snapshot
 
-**Fresh independent Termux observations: 2026-11-30.** The last activated
-source remains the earlier signed deployment; the direct integration below
-has not replaced the live Provider. Source CI, signed publication, staged
-artifacts and selected/running generations are distinct observations.
+**Fresh Termux observations: 2026-11-30 21:48 KST.** Signed Provider C80
+is selected and running with R79 retained as rollback. Actual C78-to-C80,
+C80-to-R79 and R79-to-C80 transitions passed independent review. All three
+same-child ordinary Core consumers completed successfully and passed separate
+file-lineage and authenticated Native readback. Both earlier rejected requests
+remain failed historical records; only three genuinely new requests were
+executed. Other companion entries retain their independently observed state.
+Source CI, publication, private fixtures, activation, Native effects and
+delivery remain distinct evidence boundaries.
 
 | Boundary | Latest observed state and its scope |
 | --- | --- |
 | Wrapper | Signed C161 installer from `035129ed`, sequence 161, operationally applied. The Wrapper executable is byte-identical to the prior signed image: SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a`. |
 | Protected official upstream | Selected `0.172.0-faf17b`, retained `0.171.0-d8c43b-2`; both recorded archive hashes match the corresponding official release assets. The existing activation-state digest is unchanged. |
-| Provider | `0.1.0-6143ae0e`, sequence 70, previous `0.1.0-313a3f74` sequence 68. Running executable SHA-256 `520c8b967d4ed57b5bd960425d1ec57731d4e2b2a096ed3c6b900fd7f213f6d3`; authenticated and completion-ready at observation. |
+| Provider | C80 `0.1.0-ce15c8c1`, sequence 80, running PID 22226 / start ticks 81185178; R79 `0.1.0-4cc60beb`, sequence 79, retained as previous. Actual executable SHA-256 `4922605728d95272dfaab70d330bfc94709a5763173b7358f8700470b58189b8`; committed activation `fd43bf8c2d384d318ae707251b12b246`. Actual upgrade, rollback, return and same-child completion passed; the final same-account status is authenticated, ready and idle. |
 | Orch relay and MCP | `0.1.0-7342aa9c`, sequence 48, previous `0.1.0-cf02acab` sequence 47. The earlier automatic-continuation receipt remains historical; the retired development Work is not running again. |
 | Codex MCP | `0.1.0-313a3f74`, sequence 10, previous `0.1.0-baf81737`. |
 | Shell MCP | `0.1.0-eb19e206`, sequence 16, previous `0.1.0-baf81737`. Independent TermuxShell is available. |
 | ChatGPT MCP | `0.1.0-baf81737`, sequence 8, previous `0.1.0-0c6de280`. |
 | Codex-Ext | C25 `0.1.0-9fb7d46d`, sequence 25, operationally applied; previous `0.1.0-72348a3b` retained and executable. |
-| Tunnel runner | Selected `v0.0.21-612d2261`, sequence 19, previous `v0.0.21-72348a3b`; the separately preserved signed sequence 20 is not the selected generation. Verified S21 is staged and remains unselected, as described below. |
+| Tunnel runner | Selected `v0.0.21-612d2261`, sequence 19, previous `v0.0.21-72348a3b`; the separately preserved signed sequence 20 is not the selected generation. Verified S21, S22 and S23 are staged and remain unselected. Signed S23 passed the private actual-Go retirement qualification below; the four legacy production owners retain their separate migration block. |
 | AppHost and profiles | `26.1120.50957`, previous `26.1117.41037`; existing authenticated profile retained. The default home and seven managed profiles share the same physical sessions, archive, SQLite and writer-lock domain. |
-| Legacy Provider state | Schema 3, 113 saved bindings; two lack a native head. This format has no Original/native-admission records, so their absence does not establish zero pending or unknown effects. |
+| Provider durable state | Schema 9, 115 bindings, nine Originals and zero pending admissions. All six Originals present before the R79/C80 roundtrip, including both positive rejections, remain exact; three newly authorized requests added three settled Originals. All 113 legacy bindings remain preserved, including the nullable `native.lane_id: null` migration. The original cohort still freezes 421 prior IDs under activation `8904590af67e4321add88921efa82406`; the historical empty Original and two headless legacy bindings remain intact. |
 
-Fourteen current/previous companion manifests passed pinned-key signature
-checks and installed file checks. That inspection does not requalify their
-original downloaded archive bytes or every authenticated execution path.
+The earlier fourteen-manifest current/previous inspection passed pinned-key
+signature and installed-file checks. New artifact admission is recorded below.
+Neither inspection establishes every authenticated execution path.
 The protected profiles still use their existing header-free Provider config;
 no source candidate or generated replacement profile was applied to them.
 The point-in-time zero-active-turn status is not an atomic admission drain
@@ -38,14 +43,18 @@ or proof that every historical remote effect is settled.
 
 ### Unverified / Remaining Boundaries
 
-The [roadmap](docs/ROADMAP.md) owns the outstanding checks. In particular,
-the model/effort selection contract is not qualified: ordinary control,
-Responses and delegated dispatch have not been shown to preserve the
-authoritative account/session choice and actual Android picker. A later
-source candidate, request slug or wire receipt is not a new live acceptance.
-The independent whole-Wrapper integration requires its own exact-subject
-review, gates, signed publication and activation evidence; Cycle 1 does not
-qualify it. No active Work's status is
+The [roadmap](docs/ROADMAP.md) owns the outstanding checks. Authenticated
+ordinary control and the official no-daemon Core Responses consumer now have
+actual accepted receipts below. Explicit `gpt-6-2-thinking` / `max` is preserved
+at the account-scoped Native wire boundary. The inspected owned ChatGPT chat
+showed Latest and Extra High, but an authoritative mapping from that effort
+label to `max` is still unproved; receipts retain `scope: wire_only` and
+`picker_verified: false`. Default-daemon and full delegated acceptance remain
+separate. Restricted Title/Guardian/Review/consolidation policy remains
+unavailable in the inspected Native interface and fails closed. The four
+legacy Go/MCP owners cannot be replaced while preserving their protected
+Core stdin owners through a supported API. Staging and private qualification
+do not close those live migration boundaries. No active Work's status is
 inferred from this document.
 
 Other remaining boundaries include authenticated cross-entrypoint and
@@ -60,552 +69,400 @@ and [presentation](docs/ROADMAP.md#11-deferred-codex-presentation-improvements).
 
 ## Recent Verified Evidence (Newest-First)
 
+### 2026-11-30 — Actual C80/R79 roundtrip and same-child recovery
+
+The exact signed candidate `ce15c8c110ad5964fdfb2c5bfb158196d7091c9a`
+and compatible rollback `4cc60bebf0b799097c117e20d50b6f36469a664f`
+completed the planned operational sequence after source, publication,
+staging, private compatibility and independent admission. Root production Go
+`resume-live-provider-r79-c80/production-go.json`
+(`ad2b3a39279c9f0b9635ab845e2e9a9a923451ccd30c3d2e889c5265f83de4f0`)
+binds those exact proofs and a fresh unchanged C78 baseline.
+
+| Actual transition | Running PID / start ticks | Originals preserved within transition | Root completion SHA-256 |
+| --- | --- | ---: | --- |
+| `activation-1`: C78 to C80, previous R79 | 26424 / 81133877 | 6 | `5b570ab9824775ebf191e7ab3add3b8834f9752bdea440c5e45868f8d589b171` |
+| `rollback-1`: C80 to R79, previous C80 | 10768 / 81164330 | 7 | `7860102f69158c89233af0281d00ad7ee176a79725a7b1e95d8290675e7b860e` |
+| `return-c80-1`: R79 to C80, previous R79 | 22226 / 81185178 | 8 | `491d11d4c9ee24c477df8dea859d9791a45b21e12e827ab3ee132b7756b29193` |
+
+Each completion is under `resume-live-provider-r79-c80/<transition>/`.
+The unchanged S23 transaction and positive owner/idle guard established a new
+signed process incarnation, retired its predecessor, and retained the exact
+compatible rollback. Each supported Host restart was followed by the same
+known authenticated account, readiness and no active turns. Within each
+transition the entire Provider state before activation, after activation and
+after authentication is semantically identical. Only current, previous and
+the Provider process changed among 77 protected entries; all nine protected
+Core identities, 115 bindings, original cutoff and state identity survived.
+
+Independent receipts under
+`resume-supervision-review/provider-r79-c80-live/` are:
+
+| Receipt | SHA-256 |
+| --- | --- |
+| `activation-1.json` | `1eacd0125d9972f9087cbaf49f475e846338f91a740bee3deffd124e2b0ce07b` |
+| `rollback-1.json` | `9c6ed8f2f617ecada91088e7ec096b2cae124a23af8f15d9fca66f53e7a9f2be` |
+| `return-c80-1.json` | `0f920b8f50b9a88cdae4fd9e54ff9a49d78a87e2b46cbad9da0b7de36403a139` |
+| Connected transition readback `roundtrip.json` | `3ef18320ad9de2b53b2f4d33e6b73f34603d5a261c752e0e175de6b8f51b5fb5` |
+
+The ordinary consumers use the same existing Core child
+`01a22bf6-3b3e-7c02-80b2-c6bfea0abda4`, physical rollout, window, account,
+project and Native conversation. Each uses explicit `gpt-6-2-thinking` /
+`max`, zero HTTP/stream retries, and a new prompt that does not contain the
+expected marker. All three exit zero with exactly the remembered marker in
+Core stdout, answer file, durable completed public response and Native saved
+assistant message. The source parent and all unrelated bindings stay exact.
+
+| Consumer | Input / prior / completed prefix | New Original | Caller completion SHA-256 |
+| --- | --- | --- | --- |
+| `c80-recovery` | 13 / 10 / 14 | `resp_ccc54e6e1700b198` | `500cc19569afd3aa2e1ba65e7ac32f38fdf83dc261233829ccd0276919981e09` |
+| `r79-resume` | 15 / 14 / 16 | `resp_b4e3a46191413583` | `f1b9f555765d594ef12716260011d4827b9f8920af02e17510e4359a9be423e2` |
+| `c80-resume` | 17 / 16 / 18 | `resp_0aa1226ef34d8535` | `50535665a8fce80db0c6fd8dc869ee01e109ffafec62e3d00978be9ead357e36` |
+
+Caller completions are under `resume-paced-consumer-qualification/<leg>/`.
+Every leg adds exactly one genuinely new active/covered user, one Original
+and one settled fact, with zero pending admissions. The initial two rejected
+Originals `resp_3d70ab4200b52d71` and `resp_94a2fd620d67d77d`, their nonces,
+coverage and positive rejection evidence remain unchanged. The first recovery
+quotes exactly historical input interval `[10,12)` while dispatching only its
+new user. Later continuations retain that settled prefix without re-quoting
+or reactivating the rejected users. All failed source bytes remain in the same
+child file, which grows from 36 to 46, 56 and 66 rows. The parent remains its
+exact original 24 rows and digest `414e60139cef5bbdaf6ed9b1956681be7145257430fdc12c676330bc26bcc2ad`.
+
+| Consumer | File-only lineage receipt SHA-256 | Independent Native receipt SHA-256 |
+| --- | --- | --- |
+| `c80-recovery` | `54707ef2ae8499eee46df634529355091335aa8273f160f1509129c069eebeb5` | `a063469ae4f4c225d0bf53ac468bc597a61a98d9caccf885de82eb6119839ee2` |
+| `r79-resume` | `edb00eb6f75d02fee1b9e8c20330da99014d89c6f7a5c9670ff6c37868a7de25` | `930b3e072f9d2f554ed65dc3dd3573f1681b30bf64a1ab94a4dc09d8c7604a51` |
+| `c80-resume` | `e82ea290b7402a92ed7039efe0a0446c77251bccd97a7f4169a46cc22ea3cf1d` | `ad334f1e016382e6a5ec088e537b9d38ffaa20eae446d28dc2e46f0dcc84bb5f` |
+
+The file-only receipts are in
+`provider-live-lineage-review/paced-consumer/receipts/<leg>.json`;
+Native receipts are in
+`~/prj/codex-native-policy-resume-20261130/paced-native-<leg>/completed.json`.
+Each Native reviewer performs exactly two account-fenced conversation GETs,
+child and parent, with no generation. Public child messages progress from
+four to six, eight and ten; both rejected Native user IDs remain absent.
+The exact saved head and prepared new-user ID agree with each settled
+Original. Final Native head is `4072f544-fff6-4157-8d88-ab3fe9206c0f`.
+These reads verify public messages and scope. Hidden historical payload bytes
+retain their signed-planner/private-payload-test evidence boundary. Effective
+selection remains `scope: wire_only`, `picker_verified: false`; neither
+restricted Native policy nor a picker-to-engine mapping is inferred.
+The file-only Native aggregate binds all three accepted paths without further
+API calls: `~/prj/codex-native-policy-resume-20261130/paced-consumer-native-roundtrip-review.json`
+(`c62ffaf945686f46c638255b4cb074f990e2c3ca673a719502062f4df7373071`).
+
+Final fresh read-only status and preservation at 21:48:17 KST are recorded in
+`resume-final-evidence/final-live-c80/completed.json`
+(`dde549263f3a3307afc75f78d25cd8383adb14e3f4d03e695b5b7fbe085207f4`).
+The state digest is `c302be155d381542a0048090d7871c2d8bd3227b1fd50fbbc2b0d95ff5de1c44`:
+nine Originals, 115 bindings, zero admissions, the original 421-ID cutoff
+and state identity. Exactly the Provider selectors, process and authorized
+state write differ from the frozen C78 baseline; all other 73 protected
+entries and Core9 match. The six owned consumer/controller incarnations have
+terminated. Final account status is authenticated, ready and idle without a
+state change; this point-in-time observation is not an atomic global drain.
+Independent final acceptance is
+`resume-supervision-review/final-c80-consumer-review/completed.json`
+(`9b40d37790baad39286b2ffb7b7a85946954efbd348329733447077d2485273e`).
+It rechecks the complete consumer chain, fresh protected files/processes and
+saved account evidence. All eight preexisting durable Native selection records
+remain an exact prefix; only three matching settled records are appended,
+with no update or deletion. Each new selection binds its corresponding
+Original, prepared request and actual Native head in the same explicit
+account/project/model/effort scope.
+
+Two execution/reviewer-only mistakes remain preserved separately. Root call
+495 used an absent review field and exited before any launch intent or effect;
+its settled receipt and unchanged baseline authorized correcting the field,
+not replaying a transition. The final transition reviewer initially expected
+`rollback` instead of the frozen `activate` command; its corrected verifier
+changed only that expected literal after exact argv verification. No service
+or model operation was repeated, and no preservation predicate was relaxed.
+
+### 2026-11-30 — Signed R79/C80 admission and private compatibility
+
+Exact candidate source `ce15c8c110ad5964fdfb2c5bfb158196d7091c9a` passed
+all eight source/Android CI workflows. The earlier `20bbcb8` Shell CI failure
+remains preserved; this is the repaired descendant's fresh complete result.
+
+| Exact-source workflow | Successful run |
+| --- | --- |
+| ChatGPT Provider & AppHost CI | [46415720421](https://github.com/humtr/codex/actions/runs/46415720421) |
+| Codex-Ext CI | [46415720328](https://github.com/humtr/codex/actions/runs/46415720328) |
+| Termux-ChatGPT MCP CI | [46415720419](https://github.com/humtr/codex/actions/runs/46415720419) |
+| Termux-Codex MCP CI | [46415720348](https://github.com/humtr/codex/actions/runs/46415720348) |
+| Termux-Orch CI | [46415720243](https://github.com/humtr/codex/actions/runs/46415720243) |
+| Termux-Shell MCP CI | [46415720343](https://github.com/humtr/codex/actions/runs/46415720343) |
+| Tunnel-Client & Runit Supervision CI | [46415720365](https://github.com/humtr/codex/actions/runs/46415720365) |
+| Wrapper CI | [46415720342](https://github.com/humtr/codex/actions/runs/46415720342) |
+
+Signed prereleases use immutable lightweight tags bound to the reviewed
+source, the pinned Ed25519 key, exact manifest sequence, archive and internal
+file hashes. R79 published before C80; installation proceeded R79 then C80.
+
+| Image | Source / sequence | Signed publication | Actual Android binary SHA-256 |
+| --- | --- | --- | --- |
+| R79 | `4cc60bebf0b799097c117e20d50b6f36469a664f` / 79 | [chatgpt-provider-pro-20261130-r79](https://github.com/humtr/codex/releases/tag/chatgpt-provider-pro-20261130-r79); [workflow 46415655963](https://github.com/humtr/codex/actions/runs/46415655963) | `d3640519f688b960d699d8d1350996ad6efb31375544a3a3714eb58f9f1f49df` |
+| C80 | `ce15c8c110ad5964fdfb2c5bfb158196d7091c9a` / 80 | [chatgpt-provider-pro-20261130-c80](https://github.com/humtr/codex/releases/tag/chatgpt-provider-pro-20261130-c80); [workflow 46416788994](https://github.com/humtr/codex/actions/runs/46416788994) | `4922605728d95272dfaab70d330bfc94709a5763173b7358f8700470b58189b8` |
+
+The ordered stage completion is
+`resume-provider-r79-c80-staging/completed.json`
+(`bd75c90fc0ed9aa6bc6520dfa0a8c6fb77f2b8e7cade5e3ccde4318b1a1a8608`).
+Both installers used `--stage-only`; current/previous selections and all 77
+protected entries remained unchanged. The fresh launch preflight also matched
+all nine protected Core incarnations and the six-Original C78 state exactly
+against baseline `d0ec7f8799d7a5b4c7b407cef70744673d982ee8e329ac5b825621e5459aabce`.
+
+| Pinned artifact | R79 | C80 |
+| --- | --- | --- |
+| Archive | `d914d6a425acfc676591185ad13581a46c07d3d644a2dd992c22a6230a0639e9` | `dc63f04642279ded031256098090adf34ae3e812a85ba0058156e0590349500a` |
+| Signed manifest | `4e7366443dc02de9f981301140c93af29cbe6c5647e3d5b4b9bba6e37a215609` | `c3e676c4c127c0de9631ffab6db14f61e2b687659f9ef3a4df3e649872b50f35` |
+| Manifest signature | `0c2a3f031e2cc2cc71778e82de9ec8add2b27c43d6d35b05e7ec4bcff1c88a68` | `065176777a5a44d4b5696e36f5dc13d4de476b52d5ed6fb59194e0eb48ca3ba3` |
+| Installed manifest | `09cf06a8a6b9fa16eed65b61989e62624edd33e66b9cc4eae0a6e889fb088818` | `daa18b88e58df458706d1cb9346446bd1093f853516746837914cebb6d138ccc` |
+| Stage results | `a4940b97723f677ab72a2b2171e7a20deed494f302f2d978818663ec7f11336b` | `1969dfc1b86de914c0c0850585750de1e059e55ee73b23ec9d1efa9580ff5c03` |
+
+Independent artifact review rechecked GitHub workflow/release/tag identity,
+actual signatures, archive members and installed bytes. Its completion is
+`~/prj/codex-native-policy-resume-20261130/provider-r79-c80-artifact-review/completed.json`
+(`32b11755a24fd9d133e5b3950c0973f2786640dc502ed051a12a746934a46767`).
+All four staging snapshots exactly equal the 77-entry operational baseline.
+
+The frozen private plan
+`ab1f501c22ce4658e472849b85ed9ff6bf0bc0690bcc90972f5ff3b5751ae157`
+then completed once against these exact signed images. Under each umask 0022
+and 0077, the signed production CLI/HTTP/CDP fixture passed 11 cases with five
+mock Native effects, and the installed transaction fixture passed nine phases
+with two mock effects. The combined result covers 22 cases, 18 transaction
+phases and 14 mock effects, with no authenticated or production model effect.
+Six committed private C-to-R-to-C incarnations bind the exact generation,
+source, signature, executable, PID/start and activation receipt. Every effect
+has its preceding exact ACK; rejected attempts, uncertain-effect fencing and
+exact observation recovery remain intact. The fixed private cutoff and schema
+9 state survive real writes in both directions. Both cleanup exits are zero;
+all recorded owned fixture/controller processes are absent. The accepted
+unchanged-helper cutoff crash proof remains inherited, not rerun.
+
+| Evidence under `provider-pair-r79-c80/` | SHA-256 |
+| --- | --- |
+| Artifact pins | `5a5cffe56671333c7c7979254c0b10fc2dbaee364bbd45ba3a75a1e9ea4372bd` |
+| Completed master | `ee18e450f26307366bae6e42ecba7a67c3571ae63b92440bbd7076ec148483d7` |
+| Signed pair, both masks | `69185b2b3bbe577777c66c44676ac45d25f3e646956f7822f19a052e3681bda7` |
+| Installed transactions, both masks | `c9a708716796a22212f1d2971ed932af84ad73352819f2d9f7770c537d0aafbf` |
+
+Independent private acceptance is
+`~/prj/codex-native-policy-resume-20261130/provider-r79-c80-pair-independent-review-v3.json`
+(`3b1fd770a0d7fcdd46f7e642ee9c042d135f2d0bd3f9193fa38d408e3dac8bfa`).
+Earlier reviewer-only path/log-name mistakes remain saved; correcting those
+read-only bindings did not rerun the private suite or change its predicates.
+A fresh post-private comparison preserved all 77 production entries, nine
+Core incarnations, C78 marker, catalog and six-Original state exactly:
+`resume-paced-consumer-qualification/post-private-preservation.json`
+(`53cf69836fb5045a42858643413bf2eb91309e9d972c7883066350997d4c111a`).
+Authenticated same-child consumer plan
+`9d0d7ff70d48c778c7592945bad8cec0b6b7a072683fcfd35aaccd7bc58bdca2`
+retains its separate operational acceptance boundary.
+
+### 2026-11-30 — Cold-read pacing correction and source acceptance
+
+Main source `20bbcb800ba0c1301cfd8db5e76d4e9ffdb4242d` changes the existing
+read budget's one-shot maximum wait from 1500 ms to its complete 2000 ms
+refill interval. Read burst five, refill 0.5/s, rolling-minute cap 25,
+write burst three/refill 0.2/s/cap ten, write pacing 1500 ms, maximum four
+waiters and the original post-wait token recheck are unchanged. The normative
+Provider annex records this deliberate bounded behavior change. No token
+borrowing, refund, extra quota, cache substitution or automatic model retry
+was added. Page/driver generation 10 fences stale generation 9 execution.
+
+The same isolated reproducer, with production budget code untouched, first
+failed on the old exact JavaScript at both zero and 25 ms fixture latency:
+five required metered reads completed and the sixth final scoped conversation
+read was refused before preparation, ACK or Native start. The fixed code
+performs all six reads after one 2000/1776 ms wait, then preparation, ACK and
+exactly one fixture completion. This establishes the source counterexample;
+the failed live C78 receipt does not retain the exact failed subcall or raw
+`/me` branch, so that specific path is not retroactively asserted.
+
+The four focused test groups also retain fresh head/project/account checks,
+selection expiry, cooldown, stop and denied-ACK refusals, immediate minute-cap
+refusal, and four bounded waiters sharing only one available token. Full Node
+passed 51/51 with zero skips under umasks 0022 and 0077; the actual generated
+Rust/CDP stale-page guard passed its one matching test under both masks.
+Formatting and strict all-target Clippy passed. The initial global diff gate
+failed only on a root-owned history file's terminal blank line. Its failed
+receipt remains intact; removing exactly that blank line was followed by
+successful document-link and diff checks without rerunning unaffected suites.
+
+| Evidence under `provider-read-pacing-repair-v1/` | SHA-256 |
+| --- | --- |
+| Frozen main `candidate-main-v1.json` | `2137e56d9dee3e022627bc5dbcea301240cd3a48dc4903ef2f5e8babb382d48f` |
+| Unchanged-source expected failure `baseline-run-1/completed.json` | `9d7520d321742eb55224847011129ebaee16528b4c75d38c2f2ed486c6d27243` |
+| Same fixture on fixed source `fixed-run-1/completed.json` | `5afc4b6f9fb9b925ee704ffb53bf2be18f1f54dd7783eec35eb369545ec3c2dd` |
+| Focused proof `focused-1/completed.json` | `97cd0aefa6175ba4770128061bc017a8dd2951c96555a9b4cdcc34bdbf90600b` |
+| Accepted composite `final-main-v1.json` | `4b7bfb52654be40bd47175fdebadebc1f28830f9983e7aa02f968f20ee175779` |
+| Preserved original nonpass `gates-main-v1/completed.json` | `c5e770b78e2cbdcd091cc9b36a34b51e22db6971049c726833cf432ed3a1c535` |
+| Bounded gate recovery `gate-recovery-main-v1/completed.json` | `58ab63b8e7704ecbd1b7cfe63538e6cd3f5e803925689c7bf4316f7b770cf833` |
+
+Independent source/gate acceptance is
+`resume-supervision-review/read-pacing-main-v1-final-review.json`
+(`eb98758f31580959f72a8d0c9d949c907b981b0c229b3e893d335f482d9ac4d6`)
+and `~/prj/codex-native-policy-resume-20261130/provider-read-pacing-main-independent-review.json`
+(`d2a692310d327ca5dca221a964de2165c4cdd1aa448608e93558a7a009b93b85`).
+The independent exact four-file commit binding is
+`resume-supervision-review/read-pacing-main-commit-binding.json`
+(`ee305b3a95803c9a5eb7e713f41e89ab1a4bafddb3f9f9505dbc36bbcdd26735`).
+Rollback source `4cc60bebf0b799097c117e20d50b6f36469a664f` applies the same
+four-file change to R77. Its three runtime/test files match main exactly;
+the R-specific physical equality, session, producer and daemon-client files
+remain unchanged. Frozen manifest `d1a1e1eebea352da38b86eb6ee5c7cfc2a9bf6c02c04e96f6961f8d1e501c413`,
+raw gate completion `93f7821daf969806936b9a0d92ece7786f85fbd78c35470115048940cb7e7744`
+and final readback `89f963f3f69f0b18562dd5f1cb36f0868f1cb831b32793e018f04be96375a176`
+record the same Node 51/51 and one actual generation-guard test per mask,
+formatting, strict Clippy, 24 document links and clean diff. Independent R
+acceptance is `0e984cfb83b4e96f2e5b24e07289a362365d226d67e5ff9a4c9413ac35368261`
+under the Native reviewer directory and
+`faf0d2a18846a6462774c80f26f1a31324463737e2f5d34d7818130a53a12066`
+under `resume-supervision-review/read-pacing-r79-v1-final-review.json`.
+
+The initial main commit's Shell CI run
+[46414770639](https://github.com/humtr/codex/actions/runs/46414770639)
+failed in a test-only `/proc/PID/stat` observer: a vanished task produced
+`ESRCH`, while the assertion accepted only `NotFound`. Official Linux procfs
+source confirms that the already-open inode can return `ESRCH` after its task
+disappears. Descendant commit `ce15c8c110ad5964fdfb2c5bfb158196d7091c9a`
+recognizes that absence in the same bounded assertion. All production Shell
+bytes, existing deadlines, alive-process polling and other-error refusal are
+unchanged, as are the four accepted Provider files. The failed CI is retained;
+it was not relabeled as success or blindly rerun. Shell formatting, strict
+Clippy and all 12 unit plus one stdio integration tests passed under each mask.
+The gate receipt is `shell-procfs-observer-repair-v1/completed.json`
+(`9c834727926fb8f86d6a441d17d40174dfbd253347f74203de911e48d1f496f3`),
+and independent acceptance is
+`resume-supervision-review/shell-procfs-observer-final-review.json`
+(`08083d25a3c018a4945bb242bf9b4d9a89844781274c5c1731dbac0820ab1f9b`).
+The exact C80/R79 commit binding is
+`resume-supervision-review/read-pacing-r79-c80-commit-binding.json`
+(`f99e9cec44f596c228c7455d95fcedce90d3874befe87799cbbfd0f9c20324c8`).
+These receipts establish source/local qualification only. Exact-source CI and
+signed admission are recorded above; private compatibility and authenticated
+same-child operation remain distinct evidence boundaries.
+
+### 2026-11-30 — Actual C78 activation and retained second local rejection
+
+See [preserved dated evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#2026-11-30--actual-c78-activation-and-retained-second-local-rejection).
+
+### 2026-11-30 — Signed R77/C78 admission and private compatibility
+
+See [preserved dated evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#2026-11-30--signed-r77c78-admission-and-private-compatibility).
+
+### 2026-11-30 — Positive rejection continuation: source and local qualification
+
+See [preserved dated evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#2026-11-30--positive-rejection-continuation-source-and-local-qualification).
+
+### 2026-11-30 — Actual C76/R75 roundtrip, fork continuity and retained local rejection
+
+[Preserved dated evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#2026-11-30--actual-c76r75-roundtrip-fork-continuity-and-retained-local-rejection).
+
+### 2026-11-30 — Core fork hydration diagnosis and accepted source correction
+
+[Preserved dated evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#2026-11-30--core-fork-hydration-diagnosis-and-accepted-source-correction).
+
+#### Exact signed R75/C76 publication and staging
+
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#exact-signed-r75c76-publication-and-staging).
+
+#### Exact signed R75/C76 private pair qualification
+
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#exact-signed-r75c76-private-pair-qualification).
+
+### 2026-11-30 — Signed R73/C74 output repair and actual Core acceptance
+
+[Preserved dated evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#2026-11-30--signed-r73c74-output-repair-and-actual-core-acceptance).
+
+#### Actual compatible activation, rollback and preserved state
+
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#actual-compatible-activation-rollback-and-preserved-state).
+
+#### Actual official-Core continuation and original-output preservation
+
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#actual-official-core-continuation-and-original-output-preservation).
+
+#### Actual signed ChatGPT MCP C10 consumer and exact replay
+
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#actual-signed-chatgpt-mcp-c10-consumer-and-exact-replay).
+
+### 2026-11-30 — Signed S23 MCP ownership correction and actual Go qualification
+
+[Preserved dated evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#2026-11-30--signed-s23-mcp-ownership-correction-and-actual-go-qualification).
+
+#### Signed S23 publication and staging
+
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#signed-s23-publication-and-staging).
+
+#### Actual signed Go and Android runit: 40/40
+
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#actual-signed-go-and-android-runit-4040).
+
+#### Independent legacy migration boundary remains
+
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#independent-legacy-migration-boundary-remains).
+
+### 2026-11-30 — Resumed signed qualification and Provider activation
+
+[Preserved dated evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#2026-11-30--resumed-signed-qualification-and-provider-activation).
+
+#### New signed publication, staging and containment evidence
+
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#new-signed-publication-staging-and-containment-evidence).
+
+#### Provider R71/C72 actual signed qualification
+
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#provider-r71c72-actual-signed-qualification).
+
+#### Actual Provider activation and separate postverification
+
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#actual-provider-activation-and-separate-postverification).
+
 ### 2026-11-30 — Independent source integration and staged operational application
 
-The direct branch preserves the earlier checkpoint history and starts from
-`bee983e986aa6195cfbe4c5c1ebf7b4423e01e84`. Remote branch and exact source were
-read back independently; no old orchestration execution is required for this
-checkout. The independent TermuxShell connection recovered. The original, D7 and
-recovery working trees were compared with their preservation snapshots
-(166, 168 and 168 captured files, no differences); existing local changes and
-checkpoint history remain intact. The prior Work is cancelled with scheduling
-and delivery disarmed, and its administrative retirement records are intact.
-Its unresolved remote outcome remains unknown. It was neither resumed nor
-replayed to continue development. The direct checkout and this branch own the
-new work independently.
-
-- [`1fbd5dd8`](https://github.com/humtr/codex/commit/1fbd5dd823436ff950e0e2ff8392f96e53af4aff):
-  whole-profile publication through one no-replace filesystem boundary;
-  strict Rust checks, ten binary unit tests under both permission masks,
-  and independent review passed.
-- [`e836d0ce`](https://github.com/humtr/codex/commit/e836d0cedff9de36d3abcee3a3eb3b47731ac5ba):
-  common native/public finalization and exact recovery; Node 46/46 and
-  targeted HTTP cancellation, overflow/persisted-prefix and independent
-  review passed. The parity matrix covers twelve terminal/public-history
-  combinations without importing a later result.
-- [`58f72f44`](https://github.com/humtr/codex/commit/58f72f44fcea7546efd14e005f147bcad385aabc):
-  Work-owned local scheduling revocation preserving unresolved originals;
-  strict Rust checks, thirty binary unit tests under both masks and root
-  review passed. Crash-before-audit and queued pre-detachment mutation are
-  exercised without reaching an owner.
-- [`3b013865`](https://github.com/humtr/codex/commit/3b013865439ce1638d69154d0ae233aa39501181):
-  attempted read-only SQLite lookup into the existing producer verifier;
-  isolated source formatting/Clippy and three focused tests under both
-  masks passed, including a live separate-process WAL writer with unchanged
-  persistent bytes/inodes/modes and HTTP continuation/replay/compaction.
-  An independent reviewer checked the actual upstream schema and bundled VFS.
-  These tests missed clean WAL mode with absent sidecars; the later actual
-  creation defect below supersedes the no-write qualification.
-
-- [`6ab48e11`](https://github.com/humtr/codex/commit/6ab48e112a0dae5cbaf0580bb505745b6e3d3caa):
-  common durable progress rotates the existing receipt capability, preventing
-  an old token from becoming valid again; fourteen common tests pass under
-  both masks, including the reproduced old-token regression.
-- [`6a02ab78`](https://github.com/humtr/codex/commit/6a02ab78988cf609bbe2331233575a03f5ff904e):
-  one shell process-group guard observes exit without reaping, terminates
-  descendants while PID ownership is retained, then reaps once; twelve unit
-  and one compiled stdio test pass under both masks and independent review.
-- [`d7afed67`](https://github.com/humtr/codex/commit/d7afed6796c390f6c3ee9c155c6b5808b305db04):
-  explicit signed publication, immutable source tags, exact component release
-  selection, staging without selection, and one shared-HOME kernel lease.
-  Publisher/signature checks and cloud-applicable installer tests pass under
-  both masks, including cross-PREFIX and killed-parent helper ownership.
-- [`d4cb6da3`](https://github.com/humtr/codex/commit/d4cb6da3386432dddf87eed5538c1404a44bf8a7):
-  utility work joins the same typed input, prefix, original-operation and
-  finalization path. Persistent child and detached memory lifecycle tests
-  pass; this does not establish Guardian tool-policy enforcement.
-- [`f3c26614`](https://github.com/humtr/codex/commit/f3c26614a5ad6a46976210f4a970f96fb13a7a23):
-  one common HTTP client replaces the two MCP copies; absolute request/RPC
-  deadlines preserve effect uncertainty while preventing progress-renewed
-  timeouts. Real TCP/socketpair regressions, common tests and ChatGPT MCP
-  tests pass under both masks; independent root review passes.
-- [`a225475b`](https://github.com/humtr/codex/commit/a225475b791d0d55a8410b610b0c0ebd1c26bb2c):
-  repairs the four installer guard expressions rejected by the actual CI
-  ShellCheck 0.9.0. The original diagnostics were reproduced; corrected code
-  passes that version and 0.11.0, with six relevant installer tests under both
-  masks. No linter rule or test was suppressed.
-
-- [`a8283324`](https://github.com/humtr/codex/commit/a828332407a90d1f6b3e293724e364f7d3119d10):
-  one pre-effect refusal for Guardian, Review and positively identified
-  phase-two memory consolidation while their required enforced execution
-  policy is unproven at the Native boundary. Historical outcomes remain
-  first; JSON/SSE negative tests preserve state and zero effect counts under
-  both masks. Detached phase-one memory, child continuation and legacy
-  utility checks pass. This does not close restricted utility preservation.
-
-- [`8f816827`](https://github.com/humtr/codex/commit/8f81682702836a989c32263418b412e42906668b):
-  one structured-output validator at the common JSON/SSE delivery boundary;
-  exact bytes, historical replay, unavailable-output precedence and numeric
-  request-fingerprint compatibility are tested. External schema retrieval is
-  disabled; no new state owner or schema is introduced.
-- [`1edc5022`](https://github.com/humtr/codex/commit/1edc5022b423ef8a2801be76ad33ecddd6f82f60):
-  the shell test observes zombie/absence within its existing deadline;
-  production ownership and timeout policy are unchanged.
-- [`e295be53`](https://github.com/humtr/codex/commit/e295be53bc3cc50ca6e232b18effc1c55f4d321f)
-  and [`0b5c89e0`](https://github.com/humtr/codex/commit/0b5c89e0fe81917f5da7f7bb55f59c26359d1f0b):
-  explicit named historical-context frontiers and first-new-turn compaction
-  use the existing cohort/source verifier. Writer schema 7 is always emitted;
-  real old/new binaries prove the older reader refuses future writes.
-- [`17e4ad93`](https://github.com/humtr/codex/commit/17e4ad93ba79666d336cae999140cdac92d89a7e):
-  the existing service-stop owner retains observed descendant PID/start
-  identities across parent exit, reparenting and timeout recovery, including
-  direct services. Unknown process status cannot establish termination.
-  Actual Termux supervision tests pass 35/35 under both permission masks.
-- [`3ac36048`](https://github.com/humtr/codex/commit/3ac36048bb71fe50274b92953468da33f1e01580):
-  explicitly configured local stock ingress joins the same exact saved-source,
-  Original and cohort authority when both custom credentials are absent.
-  This is a deliberate local-caller trust policy, not process authentication;
-  invalid supplied credentials and detached utilities cannot use the fallback.
-- [`9fb7d46d`](https://github.com/humtr/codex/commit/9fb7d46d8cdf29242cea32013840d153aa6839c7):
-  an explicitly imported legacy binding can authorize only the first new
-  Original after account/project/head/prefix and conflict checks. Its retained
-  pre-effect retry uses its own frozen prior. No historical Native receipt,
-  request success or selection evidence is manufactured. Six focused tests
-  pass under both masks and independent review.
-- [`ea6028ff`](https://github.com/humtr/codex/commit/ea6028ffbe491ea651d79d46e448bcded5317ada):
-  Title joins the existing restricted-utility policy gate after historical
-  Original resolution. Official source requires read-only/Never and disabled
-  tool/environment authority; the installed Native client has not proven
-  equivalent enforcement. Root independently ran five Title checks. This
-  truthful refusal is not completion of restricted utility preservation.
-
-The following integrated source checkpoint adds one `SourceHistory` view
-for copied/referenced fork inheritance, exact ancestor bookmarks and
-leaf-owned lifecycle. Independent production-CLI replay reproduced and then
-closed the referenced-parent interruption defect under both masks without
-changing the source corpus. Named and anonymous startup envelopes, fresh
-fork execution, cached retry, subsequent child turns and negative ownership
-cases pass. The saved logical parent can locate only the bookmark's exact
-physical rollout; a different current parent and a wire-only hint fail.
-Integrated Title/local-stock/legacy/lineage suites pass 143 tests plus both
-17-test presentation suites under each mask, with one existing ignored test
-and the same isolated-host UDS limitation. Strict Clippy, formatting and
-Markdown links pass. Writer schema 8 refuses future fields in older states;
-actual old7/new8 binary probes verify the future-write fence. This does not
-complete the later mobility or legacy-cutoff work. The subsequent common
-predecessor correction excludes the exact pending operation when finding a
-compaction predecessor; independent before/after tests cover the first imported
-compaction and a pending following operation, project-phase failure, explicit
-preparation rejection, restart and exact retry without changing frozen intent.
+[Preserved dated evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#2026-11-30--independent-source-integration-and-staged-operational-application).
 
 #### Offline cutoff integration and actual source-index blocker
 
-The integrated candidate moves first legacy-stock admission into the existing
-signed activation transaction and response-state cohort. Protocol 3 verifies
-the inherited exclusive activation descriptor, exact installed image,
-pre-existing profile inode and state identity before any write. The one
-state owner captures the bounded Core writer/source boundary while holding
-Core's existing coordination lease through atomic publication and fsync.
-It reuses that cutoff after interruption. Exact old schema-3 bytes can be
-restored only while the change is metadata alone; new Originals, native or
-title facts, contexts, binding changes or unknown serialized facts refuse
-restoration. The supervisor closes a rollback durably before restarting the
-old owner. No old Native success or remote settlement is manufactured.
-
-Independent review found and closed a synthetic-identity admission gap:
-absence of a `session:memory:` key from a UUID census is not proof of a new
-Core thread. The common cutoff predicate now requires a canonical Core
-UUID, leaving ordinary unused cohorts and exact existing Original recovery
-on their own contracts. Review also binds the recorded cutoff digest under
-the same state lease before restoration and retains profile identity across
-a terminal rollback/restart gap. Serve and offline commands share one
-configuration parser; normal startup and the offline adapter share one
-installed-image verifier; ordinary writes and exact metadata restoration
-share the existing atomic publication helper. Writer schema is 9 and valid
-historical formats remain readable without probe-time rewrite.
-
-The integrated cloud suite passes 165 unit tests and both 17-test
-presentation suites per mask; one existing ignored case and the known
-pathname-UDS `EPERM` remain. Strict pinned Clippy and formatting pass. The
-supervision suite passes 39 tests per mask, plus four tunnel-build tests in
-the root integration run. The actual installed-path CLI fixture passes 34
-calls under each mask, covering inherited descriptor ownership, interruption
-before publication, same-ID replay, changed-cutoff rejection, actual old8
-refusal and exact legacy restoration. A further seven calls per mask prove
-that identical bytes at the same relative argument in a different working
-directory cannot impersonate the original state owner; the common store path
-is resolved to an absolute path before identity or access. These private
-fixture checks are not operational acceptance.
-
-An actual read-only context-capture diagnostic against source `1353d946`
-exposed a distinct pre-existing index-reader defect before any rollout was
-read: all 108 saved session bindings failed at the exact SQLite lookup.
-`mode=ro` plus `readonly_shm=1` still allowed SQLite to create a zero-byte WAL
-when the clean WAL database had no sidecars. The original syscall trace
-confirms successful creation, not merely a rejected open attempt. Main DB
-and Provider-state bytes, inode and modification time remained unchanged.
-The generated WAL and original evidence were preserved; the diagnostic was
-not replayed and no source eligibility conclusion is drawn from these index
-failures. The replacement removes production SQLite execution and its
-dependency, retaining historical fields only for exact state decoding and
-comparison. Core is the sole index owner; no custom VFS is added.
-
-The existing default Core daemon was then queried through official metadata
-operations without switching its account or configuration. It reported its
-actual signed-out model account (`requiresOpenaiAuth=true, account=null`).
-One initial saved key was unavailable; this was not generalized to the corpus.
-A separate legacy key positively joined to its saved first `SessionMeta`
-returned the exact requested ID, exact physical path and `chatgpt_desktop`
-provider, with the official `notLoaded` status. Main DB, sidecars, Provider
-state, auth/config and the sampled rollout retained their bytes, inode, mode
-and mtime across that successful read. Earlier owner reads created a shared
-memory sidecar; that Core-owned metadata effect is recorded separately from
-the original Provider-created WAL.
-
-At `c17af68e` the shared client separated exact source-account observation
-from the former execution login gate. A narrow source method reads one saved
-metadata object and returns only its path/provider, preserving the full
-frozen binding comparison; loaded-effect observations still reject
-`notLoaded`. No fake signed-in or `requiresOpenaiAuth=false` evidence is used.
-The later actual Codex C12 regression below required removing the duplicated
-execution login policy as well. Signed activation remains a separate gate.
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#offline-cutoff-integration-and-actual-source-index-blocker).
 
 #### CI and actual Termux gates
 
-All eight CI workflows passed at the Core-owner checkpoint `c17af68e`:
-[Wrapper](https://github.com/humtr/codex/actions/runs/46335015102),
-[Provider](https://github.com/humtr/codex/actions/runs/46335015138),
-[Orch](https://github.com/humtr/codex/actions/runs/46335015147),
-[Shell](https://github.com/humtr/codex/actions/runs/46335015109),
-[Codex MCP](https://github.com/humtr/codex/actions/runs/46335015146),
-[ChatGPT MCP](https://github.com/humtr/codex/actions/runs/46335015153),
-[Codex-Ext](https://github.com/humtr/codex/actions/runs/46335015118), and
-[Tunnel/supervision](https://github.com/humtr/codex/actions/runs/46335015137).
-
-The first actual Android run at that exact source exposed a shared permission
-defect: fourteen cutoff/profile tests failed because the path walker opened
-`/` with `O_RDONLY`, which this app UID cannot do. The preserved syscall trace
-locates `EACCES` before any state commit. The common walker now uses `O_PATH`
-for ancestors, retaining `O_NOFOLLOW | O_DIRECTORY`, and opens the actual
-directory or lock target for reading as before. It does not chmod platform
-paths or relax the physical-identity checks. A disposable search-only ancestor
-regression covers census, profile locking and intermediate-symlink rejection.
-Independent syscall review, formatting, strict Clippy and all twenty-two
-focused cutoff/activation tests pass under each cloud permission mask.
-The original native failures remain preserved; the corrected gates below
-are separate observations and do not relabel those failures as passes.
-
-The corrected `3381caab` subsequently passed all eight CI workflows and the
-actual Android suites under both masks: Provider 166 passing with one existing
-installed-CLI test still ignored, both presentation suites 17/17, common daemon
-client 14/14 and Node 46/46. The corrected production binary is
-`7ca4ab23fb00bec87de1e9ddbd5481547746bb5e9bf48a6e0f490e491ad79772`.
-The exact published source was archived separately and compared against every
-compiled source/lock/fixture byte. All 48 protected snapshot entries, static
-profile/config files and administrative-retirement records were unchanged.
-
-The exact-source read-only diagnostic queried all 108 legacy session keys:
-13 official metadata reads and production frontier captures succeeded, 83
-exact reads returned the owner's `thread not loaded` error, and 12 keys were
-rejected by its UUID parser. Four of the 13 successful raw locators were path
-aliases with identical device/inode, frontier and prefix proof; all 13 remain
-eligible captures. None was registered or replayed. The 113 saved Native
-bindings and their state bytes remain intact. Trace evidence records zero
-Wrapper write-capable opens of live source files. Core itself created empty
-WAL/32-KiB SHM sidecars during its metadata maintenance; this is separately
-observed and does not establish historical execution settlement.
-
-The next C source adds same-object rollout relocation through the existing
-physical verifier and Original owner. Device/inode, registered roots, full
-immutable basename and captured bytes must still match; frozen intent and
-fingerprints are not rewritten. No new state schema or authority is added.
-Cloud pure tests and compilation passed in the independent prototype; the
-final signed R/C qualification remains pending. R preserves
-these states but conservatively refuses the C-only relocated-source behavior.
-
-The integrated `a1667514` source subsequently passed actual Android Provider
-173 tests, both 17-test presentation suites, the common daemon client's 14
-tests and Node 46 tests under both masks. All seven added mobility tests
-passed in that execution. MCP 3 and Orch 28 unit tests also passed; their
-full integration execution and the separately corrected installed-Core
-consumer fixture are recorded independently and are not inferred from these
-unit counts. Protected selectors/processes, static profile/configuration and
-the retired Work evidence stayed unchanged.
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#ci-and-actual-termux-gates).
 
 #### Actual Android Codex and Orch integration qualification
 
-The corrected exact `2d58ecf0` Codex source passed all 11 integration tests
-under each of `0022` and `0077`. The production-identical `a1667514` Orch
-source passed all 59 integration tests under each mask; their 3 and 28 unit
-tests also passed separately. The controller checked source manifests and
-exact child executable hashes before and after every suite. Protected
-selectors/processes, static profile configuration and retired Work records
-stayed unchanged. The original `a1667514` Codex fixture failure remains in
-its original log; it is not relabelled as a success. These native and eight
-successful exact-source CI gates authorize new signed C13/C51 builds; they
-are not evidence of publication, staging or service activation.
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#actual-android-codex-and-orch-integration-qualification).
 
 #### Actual official Core consumer qualification
 
-The corrected installed-Core fixture uses a private official Codex 0.172.0
-home and its normal `app-server` source owner. Its configured credentialed
-persistent route passes the same ingress, cohort, source and Original checks
-as production; it is not labelled wire-only and no route check is bypassed.
-The actual CLI receives and stores both the reasoning summary and sanitized
-answer. Each permission mask (`0022`, `0077`) passed with exactly one mock
-Native send. The exact native test binary SHA-256 is
-`2e7059cf870f19890bb6a0389caed9502844f19d3df468842b376b0e2e01ecaf`.
-Pinned Rust formatting and strict Clippy passed. Protected selectors,
-process identities, static profile configuration and retirement records
-stayed unchanged. This closes the actual CLI consumer fixture; the Native
-response backend is still mocked, so it does not qualify authenticated model
-execution or operational activation.
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#actual-official-core-consumer-qualification).
 
 #### Signed Provider R71 staging
 
-[R71](https://github.com/humtr/codex/releases/tag/chatgpt-provider-pro-20261130-r71)
-was published from exact `3381caab` by
-[run 46337737577](https://github.com/humtr/codex/actions/runs/46337737577).
-All three jobs passed. Actual Termux verification checked the pinned Ed25519
-key, the four published assets, source and sequence, every internal hash,
-AArch64 Android executable format and actual version execution. Archive
-SHA-256 is `283c16c8ef4853ced293c27183d1cd81bd045f0108cca67792bcc023b5864d55`;
-the installed executable is `e4bac1082019291c6ff1ed069e3b1dc99e11388036d8b303a30050878d3717d4`.
-One stage-only installation admitted sequence 71 and left 81 protected
-metadata entries unchanged. Provider current/previous remain
-`6143ae0e`/`313a3f74`; this is not operational activation.
-
-An unapplied configuration candidate preserves the existing server/history
-settings and adds one explicit shared-Core route, its scoped credential,
-the true signed-out owner observation, the common active/archive parent and
-local stock access. Installed R71 parsed and probed this candidate as protocol
-3, writer 9, existing disk schema 3 without changing live configuration or
-state. No old corpus is attested unused, and the legacy format's absent
-admission records are not treated as zero unknown remote effects.
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#signed-provider-r71-staging).
 
 #### Wrapper and Codex-Ext operational application
 
-[Wrapper C161](https://github.com/humtr/codex/releases/tag/wrapper-pro-20261130-c161)
-was built and signed by [workflow 46334839499](https://github.com/humtr/codex/actions/runs/46334839499)
-at `035129ed`. Device verification checked the pinned key, external and internal
-hashes, archive contents and actual Bionic execution. Archive SHA-256 is
-`4942f9a4ab80320b40c5f8b17a044c566ce7ce867e198e0adf50dc81caafa945`;
-the applied signed installer is `6d38d8fddd86194ac739c3213ddd53d51229c4a31763023006921c0dd05e1c86`.
-Its explicit skip-upstream/no-setup installation applied only Wrapper C161 and
-[Codex-Ext C25](https://github.com/humtr/codex/releases/tag/codex-ext-pro-20261130-c25).
-The latter's selected/prefix binary SHA-256 is
-`6a3f4a805e478b14c69ecf3c0cd301e26fa641f86571a67a688eefbbaa287962`.
-All 73 protected comparison entries, including service process incarnations,
-official activation state and static profile/auth files, stayed unchanged.
-Only the two requested prefix files and Codex-Ext current/previous links
-changed. The installer completed with no pending journal. Installed Wrapper
-help, official Codex 0.172.0, the new `cdx` alias and the retained prior
-Codex-Ext binary executed successfully. This is not Provider/MCP activation.
-
-A subsequent actual signed Codex C12 read-only `codex_status` preflight against
-the existing `janmori101` daemon failed with `codex_authentication_required`,
-while the old live MCP's same read succeeded. The candidate incorrectly
-equates default-provider login with local daemon ownership. Its activation
-is withheld pending a common-client correction; no profile/auth file changed.
-
-The corrected common connection path records the exact same-connection
-`account/read(refreshToken:false)` evidence for both source reads and model
-operations. Official Core 0.172 sources derive that response from its
-thread-independent default-provider configuration; it cannot determine the
-credentials required by every explicit or existing thread. Core therefore
-retains credential policy, while the shared client retains route, reported
-home, well-formed account evidence and full frozen-binding equality. The
-separate observation helper and blanket login predicate are removed. A
-signed-in original changing to signed out still fails before domain RPCs.
-Authentication errors received after a submitted mutation retain the
-existing thread/turn uncertainty and cannot authorize replay. This source
-correction requires new signed Codex/Orch artifacts and actual qualification;
-the staged C12/C50 artifacts are not claimed fixed.
-
-Independent regression coverage now includes custom-provider new/resumed/
-loaded threads under the exact null observation, process restart and receipt
-replay, signed-in-to-null and other-user binding changes, and authentication-
-looking errors after thread/turn RPC submission. Codex and Orch formatting,
-strict all-target Clippy and runnable test compilation passed with pinned
-Rust 1.99.1. The common client passed 13 pure tests under both umasks; its
-socket fixture and the new MCP/Orch execution fixtures encounter this cloud
-host's `UnixListener::bind` EPERM. Those are recorded as blocked, not passed;
-complete CI and actual Termux execution remain required. Documentation links
-and heading anchors passed.
-
-The first integrated Codex CI at `a1667514` exposed one new fixture mismatch:
-an explicit provider correctly uses Core `thread/resume` even for a loaded
-thread, while the test expected a read-only loaded path. The fixture now
-separately covers preserved bound provider and explicit provider selection,
-retaining exact owner, original, dispatch-count and replay assertions. This
-does not change production routing. All eight CI workflows passed at the
-corrected `2d58ecf0` checkpoint, including
-[Codex MCP](https://github.com/humtr/codex/actions/runs/46338805196) and
-[Orch](https://github.com/humtr/codex/actions/runs/46338805164).
-Actual full MCP/Orch integration gates remain separately in progress.
-
-A separate actual `janmori101` read through the source-built `a1667514`
-Codex MCP returned `state=ok`, a running daemon and zero loaded threads.
-Its executable SHA-256 is
-`a7f7990eab0f30076fd43065f920a7b3cdfda1d36790cbe2ce129251c1e90824`.
-Default and named-profile auth/config bytes, inode, mode and mtime were
-unchanged; no model turn or account switch occurred. This closes the C12
-regression for the actual corrected source, with signed-artifact verification
-and activation still separate.
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#wrapper-and-codex-ext-operational-application).
 
 #### Earlier integration gates
 
-All eight CI workflows also passed at the later cutoff checkpoint `035129ed`:
-[Wrapper](https://github.com/humtr/codex/actions/runs/46333800195),
-[Provider](https://github.com/humtr/codex/actions/runs/46333800199),
-[Orch](https://github.com/humtr/codex/actions/runs/46333800215),
-[Shell](https://github.com/humtr/codex/actions/runs/46333800263),
-[Codex MCP](https://github.com/humtr/codex/actions/runs/46333800346),
-[ChatGPT MCP](https://github.com/humtr/codex/actions/runs/46333800203),
-[Codex-Ext](https://github.com/humtr/codex/actions/runs/46333800225), and
-[Tunnel/supervision](https://github.com/humtr/codex/actions/runs/46333800257).
-
-All eight CI workflows passed at `1353d946`:
-[Wrapper](https://github.com/humtr/codex/actions/runs/46331395379),
-[Provider](https://github.com/humtr/codex/actions/runs/46331395358),
-[Orch](https://github.com/humtr/codex/actions/runs/46331395370),
-[Shell](https://github.com/humtr/codex/actions/runs/46331395530),
-[Codex MCP](https://github.com/humtr/codex/actions/runs/46331395376),
-[ChatGPT MCP](https://github.com/humtr/codex/actions/runs/46331395360),
-[Codex-Ext](https://github.com/humtr/codex/actions/runs/46331395425), and
-[Tunnel/supervision](https://github.com/humtr/codex/actions/runs/46331395369).
-The earlier `9fb7d46d` companion-release subject passed the same eight workflows.
-Earlier CI failures and their repairs remain in Git/run history; later source
-requires its own results. [Draft PR 36](https://github.com/humtr/codex/pull/36)
-uses the repository's unchanged full gates.
-
-The fallback host rejects pathname AF_UNIX binds with `EPERM`; those local
-fixtures are recorded as unavailable, not skipped or called passing. Actual
-Termux runs close that environment gap for their exact source subjects:
-
-| Actual Termux subject | Tests passing under each of umask 0022 and 0077 |
-| --- | --- |
-| `1edc5022` common transport and shell | mcp-kit 19; daemon client 12 including real UDS; Shell 12 unit + 1 compiled stdio |
-| `e295be53` Provider | 120 unit, one existing ignored; presentation 17 + 17 |
-| `e295be53` Orch | 28 unit + 57 integration |
-| `e295be53` Codex MCP / ChatGPT MCP | 3 + 10 / 2 + 5 |
-| `e295be53` Codex-Ext / Wrapper | 10 + 9 / 96 + 20 |
-| `e295be53` Page Driver / AppHost manager | 46 Node / 8 Python; document links also pass |
-| `17e4ad93` supervision | 35 Python, including the newer stop-owner regressions |
-
-These native runs use installed Termux Rust 1.100.0; pinned Rust 1.99.1 is
-separately covered by CI. The earlier native full runner invoked the
-supervision module incorrectly and failed before tests with
-`ModuleNotFoundError: scripts`. That original failure is retained; the corrected
-unittest-discovery invocation at the later `17e4ad93` subject passes above.
-These are synthetic/owned fixtures, not authenticated live inference.
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#earlier-integration-gates).
 
 #### Signed companion pairs and Android compatibility
 
-Nine explicit signed CI publications have been downloaded, verified and
-staged on the actual Termux host. R uses the existing `d4cb6da3` checkpoint;
-C uses `9fb7d46d`. Their common receipt state owner and Orch ledger/request
-owners are unchanged between these subjects. C includes the common HTTP
-transport and deadline consolidation. Shell production behavior is identical
-between the two subjects; its distinct signed binary hashes are not evidence
-of a different effect contract.
-
-| Component | Compatible retained R | Candidate C |
-| --- | --- | --- |
-| Shell MCP | [sequence 17](https://github.com/humtr/codex/releases/tag/termux-shell-mcp-pro-20261130-r17) | [sequence 18](https://github.com/humtr/codex/releases/tag/termux-shell-mcp-pro-20261130-c18) |
-| Codex MCP | [sequence 11](https://github.com/humtr/codex/releases/tag/termux-codex-mcp-pro-20261130-r11) | [sequence 12](https://github.com/humtr/codex/releases/tag/termux-codex-mcp-pro-20261130-c12) |
-| ChatGPT MCP | [sequence 9](https://github.com/humtr/codex/releases/tag/termux-chatgpt-mcp-pro-20261130-r9) | [sequence 10](https://github.com/humtr/codex/releases/tag/termux-chatgpt-mcp-pro-20261130-c10) |
-| Orch | [sequence 49](https://github.com/humtr/codex/releases/tag/termux-orch-pro-20261130-r49) | [sequence 50](https://github.com/humtr/codex/releases/tag/termux-orch-pro-20261130-c50) |
-| Codex-Ext | existing format-compatible selected generation retained | [sequence 25](https://github.com/humtr/codex/releases/tag/codex-ext-pro-20261130-c25) |
-
-All nine staged artifacts passed pinned Ed25519 manifest, external archive,
-embedded binary, installed binary and version checks. The completed installer
-record reports nine staged generations and 48 protected observed entries
-unchanged. The four MCP/Orch component pairs remain unselected. A second
-independent Android execution check verified all nine binaries again and
-exercised Shell and Orch R/C in private fixtures under both `0022` and `0077`.
-Shell R→C→R preserved 516 receipt identities per mask, changed-call refusal,
-the original unknown after observer death, and expired-result identities
-after 512 successful calls. Only four intended fixture marker writes occurred.
-Orch's v1/round-v1/v2 imports, supported detachment, exact replay, mutation
-fencing and unresolved evidence preservation passed through the actual MCP
-binaries. Equivalent Linux source-build fixtures and 24 targeted unit-test
-cases also passed. The selected/previous links and installed binary
-inode/mode/hash observations did not change during the private Android runs.
-
-These are publication, staging and compatibility results. They do not assert
-operational activation or remote settlement. Older selected MCP receipt
-pruning and Orch readers cannot preserve all new retained state, so those
-older images must not be chosen as the compatible rollback after new writes.
-
-Codex R11 and Orch R49 retain one further availability limit: their former
-default-provider login gate refuses the actual true/null owner observation.
-Their serialized binding shape remains compatible, settled receipts retain
-local replay, and pending originals stay fenced with their original IDs;
-Orch may record an accurate route-unverified notice. They are containment
-rollback images, not proof of full custom-provider availability. Recovery
-to the corrected signed C must preserve and resume those same originals.
-The staged Codex C12 and Orch C50 share this old gate and are withheld from
-final activation; a newer signed correction is required.
-
-The first integrated idle-retirement CI at `3a4dd43d` correctly refused an
-unreadable live `/proc/1/task/1/fd` on the shared Linux runner. The positive
-second-writer fixture now bounds only its top-level inventory to its owned
-processes while retaining real task/FD/flag/incarnation reads. Production
-continues to refuse incomplete observations; the other permission, task
-reuse, zombie-leader and work-bound cases retain that requirement. No runtime
-check or CI rule is disabled. The original failed run
-[46340025017](https://github.com/humtr/codex/actions/runs/46340025017) remains
-failed and is preserved separately from the corrected qualification.
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#signed-companion-pairs-and-android-compatibility).
 
 #### Signed S21 and remaining activation boundary
 
-The immutable tag
-[`tunnel-client-pro-20261130-s21`](https://github.com/humtr/codex/releases/tag/tunnel-client-pro-20261130-s21)
-peels to `17e4ad93ba79666d336cae999140cdac92d89a7e`.
-The explicit [signed CI run](https://github.com/humtr/codex/actions/runs/46327784947)
-passed and published a prerelease with sequence 21. Actual Termux download
-verified the pinned Ed25519 key, exact source/sequence, external archive and
-all four internal files. Archive SHA-256 is
-`0350159bb6ffeef213a080f201f273204216fbd23f56327fb5f21d9913583075`;
-helper SHA-256 is
-`f6501be9b1d81b6c927be2ad4be9dee1f1b9a0190ac58d8bbcd8967575f723cc`.
-The signed installer then admitted `v0.0.21-17e4ad93` with `--stage-only`.
-All four installed internal hashes match, the immutable helper reports
-Provider activation protocol 2, and its read-only status resolves the existing
-running `6143ae0e` Provider. Forty-eight captured selector, executable, config,
-service-script and service-process entries remain identical before/after
-staging and status. The selected tunnel and every recorded current/previous
-pair remain unchanged. The initial private observation harness failed before
-invoking the installer on a non-service file and an empty PID file; those
-results are retained, and the corrected collector completed successfully.
-S21 supplies a verified management helper; it does not yet include the new
-legacy-corpus cutoff or establish Provider activation.
-
-The later supervision candidate adds one scoped idle-MCP retirement path
-inside the existing activation owner and `active-generation.json`. The same
-pending intent owns stop, failed-start cleanup, rollback and interrupted
-recovery; it is not a second manager or journal. The owner pins verified
-runner/leaf images through pidfds, proves the sole idle stdin boundary,
-durably records each stop obligation, obtains runit's same-PID want-down
-acknowledgement and retires the runner without resuming queued requests.
-Originally-running companions remain obligations until the whole group
-restarts. A fresh attempted process requires fresh proof, and an initial
-uncommitted hold can be cancelled without claiming a completed retirement.
-
-Actual Android fixtures exposed a legitimate ARM64 syscall restart frame
-after STOP and transient process-observation failures; these original
-refusals are preserved. The candidate recognizes only the exact saved
-restart frame. Independent review also reproduced a zombie process leader
-whose live worker still held a pipe writer. One bounded common reader now
-examines each live task's FD table and exact incarnation, instead of assuming
-the leader's state describes every task. Unsupported or unavailable proof
-still refuses. Earlier frozen helper versions passed 80 host crash cases
-and later targeted host regressions; final candidate
-`afe183edde26f0c7b9121b4f6240181ea614f7604647c7a6a44d2b1fc4191d29`
-requires its own final Android matrix and independent acceptance. No live
-service has been signalled through this new path, and S22 is not yet published.
-
-Full Provider cutover still requires the existing activation owner to close
-old admission and prove process/profile lease release before freezing the
-existing-corpus boundary. Actual source and Termux fixtures establish a
-bounded lease-first census using Core's existing shared coordination lock;
-a directory-timestamp alternative was disproved by a real move race and
-rejected. The census is an exclusion boundary, not remote-effect settlement.
-Lineage/fork and moved-source qualification, compatible signed Provider R/C,
-actual model/effort consumer evidence and restricted Native policies remain
-open. No live Provider or protected upstream/profile was switched by these
-source and publication steps.
+See [preserved evidence](docs/history/RESUMED_QUALIFICATION_20261130.md#signed-s21-and-remaining-activation-boundary).
 
 ### 2026-11-29 — Signed Orch continuity repair and live automatic reentry
 
@@ -712,6 +569,9 @@ source and publication steps.
   here does not claim that formal final verdict in advance.
 
 ## Historical Archives
+
+The [resumed 30 November qualification archive](docs/history/RESUMED_QUALIFICATION_20261130.md)
+preserves earlier signed cutovers, successful consumers and retained failures.
 
 - [Stage 2 milestones, earlier operating snapshots and dated receipts](docs/history/STAGE2_MILESTONES.md) (2026-11-22 to 2026-11-28).
 - [Stage 1 milestones and dated receipts](docs/history/STAGE1_MILESTONES.md) (2026-11-16 to 2026-11-22).
