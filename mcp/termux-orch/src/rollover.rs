@@ -637,7 +637,7 @@ impl<'a> Rollover<'a> {
         work.lead_rollover = None;
         work.lead_replay = work.can_start().then_some(LeadReplay {
             through_seq: event.seq,
-            dispatched_until: None,
+            legacy_dispatched_until: None,
         });
         work.pending_deliveries
             .retain(|d| d.target != "lead" || d.notification_only_reason.is_some());
@@ -748,69 +748,72 @@ impl<'a> Rollover<'a> {
         Ok(())
     }
 
+    /// Project the retained inventory's exact batch before the common terminal
+    /// event. Callers validate that inventory once; this performs no owner
+    /// request and also runs during cancellation.
+    pub(crate) fn project_replay(&self, work: &mut WorkRecord) -> Result<(), String> {
+        let Some(replay) = work.lead_replay.clone() else {
+            return Ok(());
+        };
+        let Some(round) = work
+            .replay_round()
+            .cloned()
+            .filter(|round| !round.unresolved() && !round.projected)
+        else {
+            return Ok(());
+        };
+        let LeadRoundPurpose::Replay {
+            through_seq: through,
+            ..
+        } = round.purpose
+        else {
+            unreachable!("replay round");
+        };
+        if let Some(rejection) = round.rejection() {
+            return match rejection {
+                LeadRejection::RetryAt(_) => Ok(()),
+                LeadRejection::Selection | LeadRejection::Authority => self.pause_admission(
+                    work,
+                    &format!(
+                        "replay-L{}-{}-{}",
+                        round.generation, work.consumed_seq, replay.through_seq
+                    ),
+                    round.error.as_deref().unwrap_or("lead_replay_rejected"),
+                ),
+                LeadRejection::Context | LeadRejection::Pause => {
+                    work.lead_replay = None;
+                    self.pause_round(work, &round, "replay rejected; Inbox cursor retained")
+                }
+            };
+        }
+        if round.disposition != Some(RoundDisposition::Completed) || !round.accepted {
+            work.lead_replay = None;
+            return self.pause_round(
+                work,
+                &round,
+                "replay turn did not complete; Inbox cursor retained",
+            );
+        }
+        // Cursor advancement retires the batch. There is no second dispatch
+        // record to clear and no later remote head to revalidate.
+        work.consumed_seq = through;
+        if through >= replay.through_seq {
+            work.lead_replay = None;
+        }
+        work.lead
+            .as_mut()
+            .expect("replay owner")
+            .rollover_internal_turns += 1;
+        self.save(work)
+    }
+
     pub fn replay(&self, work: &mut WorkRecord) -> Result<(), String> {
-        let mut replay = work.lead_replay.clone().ok_or("lead_replay_missing")?;
+        let replay = work.lead_replay.clone().ok_or("lead_replay_missing")?;
         let lead = work.lead.clone().ok_or("lead_not_bound")?;
-        // The same frozen prefix owns admission irrespective of which
-        // connection detects the refusal. Actual attempted lanes retain
-        // their separate immutable round receipts.
         let replay_scope = format!(
             "replay-L{}-{}-{}",
             lead.generation, work.consumed_seq, replay.through_seq
         );
-        if let Some(through) = replay.dispatched_until {
-            if through <= work.consumed_seq
-                || through > replay.through_seq
-                || replay.through_seq > work.last_seq
-            {
-                return Err("lead_replay_prefix_unconfirmed".to_owned());
-            }
-            let Some(round)=work.lead_round.clone().filter(|r|r.owns_lead(&lead)
-                && matches!(r.purpose,LeadRoundPurpose::Replay{through_seq,..} if through_seq==through)) else {
-                return Err("lead_replay_round_unconfirmed".to_owned());
-            };
-            if round.unresolved() {
-                return Ok(());
-            }
-            if let Some(rejection) = round.rejection() {
-                replay.dispatched_until = None;
-                work.lead_replay = Some(replay);
-                match rejection {
-                    LeadRejection::RetryAt(_) => self.save(work)?,
-                    LeadRejection::Selection | LeadRejection::Authority => self.pause_admission(
-                        work,
-                        &replay_scope,
-                        round.error.as_deref().unwrap_or("lead_replay_rejected"),
-                    )?,
-                    LeadRejection::Context | LeadRejection::Pause => {
-                        work.lead_replay = None;
-                        self.pause_round(work, &round, "replay rejected; Inbox cursor retained")?;
-                    }
-                }
-                return Ok(());
-            }
-            if round.disposition != Some(RoundDisposition::Completed) || !round.accepted {
-                work.lead_replay = None;
-                self.pause_round(
-                    work,
-                    &round,
-                    "replay turn did not complete; Inbox cursor retained",
-                )?;
-                return Ok(());
-            }
-            // A stored exact terminal receipt is not revalidated against
-            // a later chat head. The cursor and scheduling projection are
-            // saved together, before another replay effect can begin.
-            work.consumed_seq = work.consumed_seq.max(through);
-            if through >= replay.through_seq {
-                work.lead_replay = None;
-            } else {
-                replay.dispatched_until = None;
-                work.lead_replay = Some(replay);
-            }
-            work.lead.as_mut().unwrap().rollover_internal_turns += 1;
-            return self.save(work);
-        }
         if !work.can_wake_lead() || !work.lead_effect_available() {
             return Ok(());
         }
@@ -919,8 +922,6 @@ impl<'a> Rollover<'a> {
             return Ok(());
         }
         work.begin_lead_round(LeadRound::new(lane, &lead, purpose))?;
-        replay.dispatched_until = Some(last_seq);
-        work.lead_replay = Some(replay);
         self.save(work)?;
         // Failure leaves exact original round for the next observation.
         // A known pre-effect rejection is projected by this same replay owner.

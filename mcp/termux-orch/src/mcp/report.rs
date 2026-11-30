@@ -249,10 +249,9 @@ impl OrchMcpHandler {
                     if work.lead_rollover.as_ref().is_some_and(|r| !r.dispatched) {
                         work.lead_rollover = None;
                     }
-                    if work
-                        .lead_replay
-                        .as_ref()
-                        .is_some_and(|r| r.dispatched_until.is_none())
+                    if work.lead_replay.is_some()
+                        && work.replay_round().is_none()
+                        && work.retained_lead_effect().is_ok()
                     {
                         work.lead_replay = None;
                     }

@@ -656,6 +656,7 @@ impl RelayEngine {
         if work.retained_lead_effect().is_err() {
             return Ok(());
         }
+        crate::rollover::Rollover::new(&self.ledger, &self.owners).project_replay(work)?;
         let Some(round) = work
             .lead_round
             .clone()
@@ -682,11 +683,9 @@ impl RelayEngine {
             })
             || (matches!(round.purpose, LeadRoundPurpose::Bootstrap)
                 && work.lead_rollover.as_ref().is_some_and(|r| r.dispatched))
-            || (matches!(round.purpose, LeadRoundPurpose::Replay { .. })
-                && work
-                    .lead_replay
-                    .as_ref()
-                    .is_some_and(|r| r.dispatched_until.is_some()))
+            || work.replay_round().is_some_and(|pending| {
+                pending.lane_id == round.lane_id && round.rejection().is_none()
+            })
         {
             return Ok(());
         }
@@ -1066,15 +1065,8 @@ impl RelayEngine {
         // Project committed evidence before cancellation/terminal cleanup.
         // No new effect is possible through these recovery branches.
         rollover.recover_committed_handoff(&mut work)?;
-        if !work.can_start()
-            && work.retained_lead_effect().is_ok()
-            && work
-                .lead_replay
-                .as_ref()
-                .is_some_and(|r| r.dispatched_until.is_some())
-            && work.lead_round.as_ref().is_some_and(|r| !r.unresolved())
-        {
-            rollover.replay(&mut work)?;
+        if work.retained_lead_effect().is_ok() {
+            rollover.project_replay(&mut work)?;
         }
         // Reconcile participant owners independently of Lead scheduling.
         if !work.is_terminal() {
@@ -1501,11 +1493,11 @@ impl RelayEngine {
                 work.lead_rollover = None;
                 dirty = true;
             }
-            if work.lead_replay.as_ref().is_some_and(|replay| replay.dispatched_until.is_none()
-                || round.is_some_and(|r| !r.unresolved() && matches!(r.purpose,
-                    LeadRoundPurpose::Replay{through_seq,..} if Some(through_seq)==replay.dispatched_until))) {
-                work.lead_replay=None;
-                dirty=true;
+            if work.lead_replay.is_some()
+                && work.replay_round().is_none_or(|round| !round.unresolved())
+            {
+                work.lead_replay = None;
+                dirty = true;
             }
             if dirty {
                 self.ledger.save_work(&work).map_err(|e| e.to_string())?;
@@ -1530,10 +1522,8 @@ impl RelayEngine {
         self.project_lead_round(&mut work, now)?;
         self.reconcile_session_titles_or_defer(&mut work, now);
         if work.can_start()
-            && work
-                .lead_replay
-                .as_ref()
-                .is_some_and(|replay| work.can_wake_lead() || replay.dispatched_until.is_some())
+            && work.lead_replay.is_some()
+            && (work.can_wake_lead() || work.replay_round().is_some())
         {
             if let Err(error) = rollover.replay(&mut work) {
                 relay_log(
@@ -1906,7 +1896,8 @@ impl RelayEngine {
                 )?;
             }
         }
-        let lead_settled = if work.retained_lead_effect().is_err() {
+        let retained = work.retained_lead_effect();
+        let lead_settled = if retained.is_err() {
             false
         } else if let Some(round) = work.lead_round.as_ref() {
             if round.unresolved()
@@ -1947,22 +1938,13 @@ impl RelayEngine {
         } else {
             // A legacy attached session owns no launch. Historical wakeups
             // discarded their identity; they cannot be declared stopped.
-            work.pending_lead.is_none()
-                && work.lead_rollover.as_ref().is_none_or(|r| !r.dispatched)
-                && work
-                    .lead_replay
-                    .as_ref()
-                    .is_none_or(|r| r.dispatched_until.is_none())
-                && !work
-                    .pending_deliveries
-                    .iter()
-                    .any(|d| d.target == "lead" && d.dispatch.is_some())
+            retained.as_ref().is_ok_and(Option::is_none)
                 && work
                     .lead
                     .as_ref()
                     .is_none_or(|lead| lead.dispatch_id.is_none())
         };
-        if !lead_settled && work.lead_round.is_none() && work.retained_lead_effect().is_ok() {
+        if !lead_settled && work.lead_round.is_none() && retained.is_ok() {
             self.notice_lead_reconciliation(
                 work,
                 None,

@@ -354,7 +354,13 @@ a successful model selection or a usable new Lead.
   generation, backend/profile, original lane/marker, conversation/thread
   and exact Codex turn ID, admission and terminal disposition. Pending
   delivery/launch/rollover/replay fields schedule the same effect; they
-  must not replace or discard its execution identity. The session binding
+  must not replace or discard its execution identity. Replay intent retains
+  its frozen Inbox upper bound; the current round and completed cursor alone
+  determine the attempted batch. The older `dispatched_until` snapshot/API
+  field is a derived compatibility view, not another execution authority.
+  Import an older attempted batch only when its exact identity agrees with
+  the retained round; preserve conflicting evidence for reconciliation.
+  The session binding
   and Work-owned Lead history retain original creation lineage independently
   of successful binding. The round is recorded before possible
   dispatch; a known pre-effect rejection is distinct from a terminal

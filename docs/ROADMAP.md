@@ -12,6 +12,15 @@ are not instructions to reintroduce retired architecture.
 
 ## 0. Independent whole-Wrapper integration
 
+The actual C80 long-task failure recorded in CURRENT reopens the public-output
+qualification. The fresh rework branch first removes cross-message output
+poisoning and premature answer commitment, and absorbs replay dispatch state
+into the existing LeadRound. Verify substantive long tool-using work through the
+ordinary `codex -p chatgpt` consumer after signed deployment; short marker replies
+cannot close that boundary. Compare each responsibility with baseline 97831be,
+retain useful old behavior and independently justified new ownership, and
+remove superseded writers as their replacement is qualified.
+
 The 2026-11-30 mandate replaces the earlier P0-then-Cycle-2 execution order.
 The primary developer independently owns the preserved source, integration,
 release and authorized operational application. An earlier Work, Lead,
@@ -89,12 +98,14 @@ Actual picker labels and wire effort IDs must still be linked by authoritative
 evidence, not an assumed label mapping.
 
 The signed S23 runner disables automatic admin-UI Core ownership for enrolled
-MCP services and passed the real Go/private-runit retirement matrix. Existing
-legacy runners still own protected official Core stdin pipes. They have no
-supported detach or complete all-thread quiescence interface; do not broaden
-the single-child retirement gate, force those owners down or treat ordinary
-poll reconnect as a full runner upgrade. Safe migration authority and actual
-MCP/relay activation remain outstanding. Reconcile source documentation and
+MCP services and passed the real Go/private-runit retirement matrix. On
+2026-12-01 the user authorized scoped normal shutdown and restart. The existing
+normal supervisor lifecycle can close a legacy Go/MCP/Core tree; its private
+actual S19/C16/Core 0.172 shutdown proof removes the need for hot stdin-owner
+adoption. Do not broaden the separate single-child idle-retirement gate. Drain
+real work, preserve persistent state and unrelated owners, update enrollment
+arguments with the tunnel generation, and retain the matching old arguments
+for rollback. Actual signed MCP/relay replacement remains to be performed. Reconcile source documentation and
 independently review the final integrated subject. Use meaningful commits and
 preserve existing history. No new manager, model selector, source index or
 effect ledger is justified when the rightful owner can enforce the invariant.

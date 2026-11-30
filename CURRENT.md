@@ -1,5 +1,38 @@
 # Current Operating State and Verified Evidence
 
+## 2026-12-01 — Rework in progress after a real long-task failure
+
+The active C80 runtime is not qualified for ordinary long-task completion.
+After the 2026-11-30 marker-only checks, an actual `codex -p chatgpt` comparison
+request ended with `the native result cannot be safely published`. Its native
+public answer contained 15,458 characters; the Core rollout retained a
+1,037-character answer fragment. The original remains `projection_unavailable`,
+with successful native settlement and no public message identity. It has not
+been resent or rewritten as success. Schema 9 now has 116 bindings, ten
+Originals, twelve native selections and zero native admissions at the fresh
+2026-12-01 readback. The fixed 421-ID cutoff and all prior facts remain intact.
+
+Unmodified baseline/C80 differential fixtures establish a regression class:
+a distinct private completed message erases an otherwise public answer only
+in C80. They do not reconstruct the missing event trace of the actual failed
+request. Both versions also prematurely commit native answer snapshots,
+which can discard a later same-ID rewrite or split a strict extension with
+an invented separator. The rework branch gives the full answer one item and
+one turn-completion owner, keeps native head and public answer identities
+separate, and applies exact public-answer recovery inside the original branch.
+Source and synthetic checks are not yet a live-resolution claim.
+
+The user has explicitly authorized scoped normal shutdown, replacement and
+restart. Preserving every old Core PID is no longer a prerequisite. A private
+actual S19 tunnel, C16 Shell and official Core 0.172 tree exited through the
+existing supervisor's normal `sv down` path without force. Live migration still
+requires draining affected work, retaining profiles/state, and replacing only
+the enrolled owners. The unrelated services and historical unknown effects
+remain protected. The earlier November receipts below retain their original,
+limited scope; they do not establish this new long-task boundary.
+
+---
+
 This document is a dated evidence index, not a contract or a second Work ledger.
 [SPEC](SPEC.md) and its annexes own requirements; [ARCHITECTURE](docs/ARCHITECTURE.md)
 maps the actual source; [ROADMAP](docs/ROADMAP.md) identifies remaining qualification.

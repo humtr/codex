@@ -1501,7 +1501,7 @@ mod tests {
             if mode == "legacy-replay-fenced" {
                 let replay = work.lead_replay.as_ref().unwrap();
                 assert_eq!(replay.through_seq, cutoff);
-                assert!(replay.dispatched_until.is_none());
+                assert!(work.replay_round().is_none());
                 assert_eq!(work.lead_round.as_ref().unwrap().lane_id, lane);
                 assert_eq!(
                     events
@@ -1724,7 +1724,7 @@ mod tests {
                 if matches!(mode, "replay" | "replay-gap" | "malformed" | "oversized") {
                     w.lead_replay = Some(LeadReplay {
                         through_seq: w.last_seq,
-                        dispatched_until: None,
+                        legacy_dispatched_until: None,
                     });
                 }
                 ledger.save_work(&w).unwrap();

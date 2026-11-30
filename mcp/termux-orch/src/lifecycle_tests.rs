@@ -403,3 +403,104 @@ fn detached_admission_fences_stale_callers_and_schema_downgrades() {
     assert_eq!(status["error"], "work_detached");
     assert_eq!(f.owners.remote_chatgpt_calls(), 0);
 }
+
+#[test]
+fn replay_import_and_cursor_projection_share_one_original_round() {
+    use ledger::{LeadReplay, LeadRoundPurpose, RoundDisposition};
+    let f = Fixture::new();
+    let mut work = f.work("work_replay_import");
+    let lead = serde_json::from_value(json!({
+        "kind":"chatgpt","ref_id":"original-lead","profile":null,
+        "generation":2,"history":[],"rollover_internal_turns":1,
+        "dispatch_id":"dispatch_original","turn_id":null
+    }))
+    .unwrap();
+    work.bind_lead(lead);
+    work.schema = ledger::WORK_SCHEMA.to_owned();
+    work.account_user_id = None;
+    work.consumed_seq = 2;
+    work.last_seq = 10;
+    work.lead_replay = Some(LeadReplay {
+        through_seq: 10,
+        legacy_dispatched_until: Some(5),
+    });
+    let dir = f.ledger.work_dir(&work.work_id).unwrap();
+    ledger::ensure_private_dir(&dir).unwrap();
+    let file = dir.join("work.json");
+    let original = serde_json::to_vec(&work).unwrap();
+    ledger::write_atomic_private(&file, &original).unwrap();
+
+    let mut imported = f.ledger.load_work(&work.work_id).unwrap();
+    let round = imported.lead_round.as_ref().unwrap();
+    assert_eq!(round.lane_id, "work_replay_import_L2_inbox_5");
+    assert_eq!(
+        round.purpose,
+        LeadRoundPurpose::Replay {
+            through_seq: 5,
+            final_batch: false
+        }
+    );
+    assert!(round.unresolved() && !round.accepted && !round.projected);
+    assert!(imported
+        .lead_replay
+        .as_ref()
+        .unwrap()
+        .legacy_dispatched_until
+        .is_none());
+    assert!(!imported.lead_effect_available());
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        original,
+        "read-only import must not rewrite evidence"
+    );
+
+    f.ledger.save_work(&imported).unwrap();
+    let pending: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        pending["lead_replay"]["dispatched_until"], 5,
+        "v2 readers retain pending ownership"
+    );
+    assert_eq!(pending["lead_round"]["accepted"], false);
+    assert_eq!(pending["lead_round"]["disposition"], Value::Null);
+    assert_eq!(pending["consumed_seq"], 2);
+    imported = f.ledger.load_work(&work.work_id).unwrap();
+    assert!(imported.retained_lead_effect().unwrap().is_some());
+
+    let round = imported.lead_round.as_mut().unwrap();
+    round.accepted = true;
+    round.disposition = Some(RoundDisposition::Completed);
+    f.ledger.save_work(&imported).unwrap();
+    let rollover = crate::rollover::Rollover::new(&f.ledger, &f.owners);
+    rollover.project_replay(&mut imported).unwrap();
+    rollover.project_replay(&mut imported).unwrap();
+    assert_eq!(imported.consumed_seq, 5);
+    assert_eq!(imported.lead.as_ref().unwrap().rollover_internal_turns, 2);
+    assert_eq!(imported.lead_replay.as_ref().unwrap().through_seq, 10);
+    assert!(imported.replay_round().is_none());
+    let settled: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert!(settled["lead_replay"]["dispatched_until"].is_null());
+    assert_eq!(settled["consumed_seq"], 5);
+    assert_eq!(f.owners.remote_chatgpt_calls(), 0);
+
+    // A different legacy prefix must remain unknown rather than overwrite
+    // the exact current attempt or become permission to schedule another.
+    let mut contradictory = pending;
+    contradictory["lead_replay"]["dispatched_until"] = json!(6);
+    ledger::write_atomic_private(&file, &serde_json::to_vec(&contradictory).unwrap()).unwrap();
+    let retained = f.ledger.load_work(&work.work_id).unwrap();
+    assert!(retained.retained_lead_effect().is_err());
+    assert!(!retained.lead_effect_available());
+    f.ledger.save_work(&retained).unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["lead_replay"]["dispatched_until"], 6);
+    assert_eq!(saved["lead_round"]["purpose"]["through_seq"], 5);
+
+    // Snapshot derivation preserves the ledger's fallible serialization
+    // contract and cannot replace the prior state with a partial write.
+    use std::os::unix::ffi::OsStringExt;
+    let before = fs::read(&file).unwrap();
+    let mut invalid_path = retained;
+    invalid_path.review_cwd = Some(PathBuf::from(std::ffi::OsString::from_vec(vec![0xff])));
+    assert!(f.ledger.save_work(&invalid_path).is_err());
+    assert_eq!(fs::read(&file).unwrap(), before);
+}

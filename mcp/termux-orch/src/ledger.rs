@@ -1000,7 +1000,14 @@ impl LeadRollover {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeadReplay {
     pub through_seq: u64,
-    pub dispatched_until: Option<u64>,
+    /// Input-only compatibility evidence. A valid legacy attempt is absorbed
+    /// into LeadRound at load; current scheduling never writes this field.
+    #[serde(
+        default,
+        rename = "dispatched_until",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub legacy_dispatched_until: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1489,13 +1496,15 @@ impl WorkRecord {
         if let Some(replay) = self
             .lead_replay
             .as_ref()
-            .filter(|r| r.dispatched_until.is_some())
+            .filter(|r| r.legacy_dispatched_until.is_some())
         {
             let lead = self
                 .lead
                 .as_ref()
                 .ok_or("legacy_lead_effect_identity_unconfirmed")?;
-            let through = replay.dispatched_until.expect("dispatched replay");
+            let through = replay
+                .legacy_dispatched_until
+                .expect("legacy dispatched replay");
             if through <= self.consumed_seq || through > replay.through_seq {
                 return Err("legacy_lead_effect_identity_unconfirmed");
             }
@@ -1515,6 +1524,15 @@ impl WorkRecord {
                     format!("{}_L{}_inbox_{}", self.work_id, lead.generation, through)
                 });
             add(LeadRound::new(lane, lead, purpose))?;
+        } else if let Some(round) = self.replay_round().filter(|round| !round.projected) {
+            let LeadRoundPurpose::Replay { through_seq, .. } = round.purpose else {
+                unreachable!("replay round");
+            };
+            let replay = self.lead_replay.as_ref().expect("replay intent");
+            if through_seq > replay.through_seq || replay.through_seq > self.last_seq {
+                return Err("legacy_lead_effect_identity_unconfirmed");
+            }
+            add(round.clone())?;
         }
         for delivery in self
             .pending_deliveries
@@ -1571,6 +1589,42 @@ impl WorkRecord {
             }
         }
         Ok(found)
+    }
+
+    /// The current batch belongs to the round, not a second dispatch flag.
+    /// A completed batch ceases to be pending when its cursor is projected;
+    /// a rejected batch retains its exact deadline until a new round replaces it.
+    pub fn replay_round(&self) -> Option<&LeadRound> {
+        self.lead_replay.as_ref()?;
+        let lead = self.lead.as_ref()?;
+        self.lead_round.as_ref().filter(|round| {
+            round.owns_lead(lead)
+                && matches!(round.purpose, LeadRoundPurpose::Replay { through_seq, .. }
+                    if through_seq > self.consumed_seq)
+        })
+    }
+
+    /// Preserve conflicting legacy evidence for the existing reconciliation
+    /// path. A successful import only supplies the original identity; it does
+    /// not establish admission, completion or a new scheduling permission.
+    fn import_replay_round(&mut self) {
+        if self
+            .lead_replay
+            .as_ref()
+            .is_none_or(|replay| replay.legacy_dispatched_until.is_none())
+        {
+            return;
+        }
+        if let Ok(Some(round)) = self.retained_lead_effect() {
+            self.lead_round.get_or_insert(round);
+            self.lead_replay
+                .as_mut()
+                .expect("legacy replay")
+                .legacy_dispatched_until = None;
+            if self.schema == WORK_SCHEMA {
+                self.schema = SCOPED_REVIEW_SCHEMA.to_owned();
+            }
+        }
     }
 
     pub fn lead_effect_available(&self) -> bool {
@@ -1758,8 +1812,26 @@ impl WorkRecord {
         })
     }
 
+    /// Existing v2 readers receive their historical dispatch view, derived
+    /// from the current owner. The compatibility field is never a new writer.
+    fn snapshot(&self) -> serde_json::Result<Value> {
+        let mut value = serde_json::to_value(self)?;
+        if let Some(replay) = &self.lead_replay {
+            let attempted = self
+                .replay_round()
+                .filter(|round| !round.projected)
+                .and_then(|round| match round.purpose {
+                    LeadRoundPurpose::Replay { through_seq, .. } => Some(through_seq),
+                    _ => None,
+                });
+            value["lead_replay"]["dispatched_until"] =
+                serde_json::json!(replay.legacy_dispatched_until.or(attempted));
+        }
+        Ok(value)
+    }
+
     pub fn work_view(&self) -> Value {
-        let mut value = serde_json::to_value(self).expect("serializable Work");
+        let mut value = self.snapshot().expect("serializable Work");
         value["lead"] = serde_json::to_value(self.lead_view()).expect("serializable Lead view");
         value
     }
@@ -2749,7 +2821,9 @@ impl Ledger {
         let _admission = self.admit_session_changes(work, &current, required)?;
         let dir = self.work_dir(&work.work_id)?;
         ensure_private_dir(&dir)?;
-        let bytes = serde_json::to_vec_pretty(work)
+        let bytes = work
+            .snapshot()
+            .and_then(|value| serde_json::to_vec_pretty(&value))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_atomic_private(&dir.join("work.json"), &bytes)?;
         work.admitted_claims
@@ -3038,6 +3112,7 @@ impl Ledger {
         }
         let stored_schema = work.schema.clone();
         if !work.is_detached() {
+            work.import_replay_round();
             work.import_lead_history()?;
             if stored_schema == ROUND_SCHEMA {
                 work.schema = SCOPED_REVIEW_SCHEMA.to_owned();
