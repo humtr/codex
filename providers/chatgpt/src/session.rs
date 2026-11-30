@@ -2007,7 +2007,7 @@ impl ResponseThreadMap {
             .originals
             .iter()
             .rev()
-            .find(|o| o.request.same_thread(request))
+            .find(|o| o.request.same_thread(request) && !o.request.same_operation(request))
         else {
             if evidence.is_some_and(|e| e.context_import.is_some()) {
                 return Ok(None);

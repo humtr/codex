@@ -831,6 +831,13 @@ that initial compaction. The completed original, summary digest, replacement
 window and following new user input use the existing compaction adoption
 owner. Unavailable summary output does not authorize another dispatch.
 
+Compaction adoption selects the preceding Original, excluding the exact
+operation being resumed. A pending compaction does not require its own
+not-yet-produced replacement; a pending operation after a completed
+compaction still requires that preceding compaction's exact replacement
+proof. Full frozen intent equality and the existing native phase gates
+continue to own pre-effect resumption and positively rejected retries.
+
 Every submitted historical user, assistant, tool, reasoning-summary and
 developer item must join its saved source in order. They are transmitted
 as an escaped, bounded array of the existing canonical item representation,

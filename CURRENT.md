@@ -180,7 +180,11 @@ Integrated Title/local-stock/legacy/lineage suites pass 143 tests plus both
 and the same isolated-host UDS limitation. Strict Clippy, formatting and
 Markdown links pass. Writer schema 8 refuses future fields in older states;
 actual old7/new8 binary probes verify the future-write fence. This does not
-complete the later mobility, legacy-cutoff or pending-compaction retry work.
+complete the later mobility or legacy-cutoff work. The subsequent common
+predecessor correction excludes the exact pending operation when finding a
+compaction predecessor; independent before/after tests cover the first imported
+compaction and a pending following operation, project-phase failure, explicit
+preparation rejection, restart and exact retry without changing frozen intent.
 
 #### CI and actual Termux gates
 
