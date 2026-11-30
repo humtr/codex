@@ -98,10 +98,12 @@ persistent clients when both custom producer headers are absent. The same
 saved-source, cohort and Original checks still apply; invalid supplied
 credentials never fall back to local trust. This is an operator choice to
 trust local callers, not proof of their process identity. Detached utilities
-remain credential-required. Direct SQLite reading and context tests have
-actual Termux coverage for their recorded source; signed Provider migration,
-full session continuity and the actual model/effort consumer still require
-qualification. New restricted Title/Guardian/Review/consolidation effects
+remain credential-required. Core is the sole source-index owner; the Provider
+reads exact saved metadata through its existing daemon and verifies the
+contained rollout. Historical SQLite route fields remain readable, but direct
+index access is unsupported after an actual clean-WAL write defect. Signed
+Provider migration, full session continuity and the actual model/effort
+consumer still require qualification. New restricted Title/Guardian/Review/consolidation effects
 are refused until equivalent Native tool and permission enforcement is proven;
 historical Original delivery and reconciliation retain their own lifecycle.
 

@@ -977,8 +977,8 @@ mod tests {
 #[serde(deny_unknown_fields)]
 pub struct PersistentRoute {
     pub owner: Option<codex_daemon_client::CodexBinding>,
-    // Explicit non-daemon route. Shares exact contained rollout verification
-    // with the daemon route; never falls back or scans a corpus.
+    // Historical authority evidence only. Keep it decodable and comparable;
+    // current configuration and execution reject direct SQLite access.
     pub sqlite_index: Option<std::path::PathBuf>,
     #[serde(default)]
     pub sqlite_home: Option<std::path::PathBuf>,
@@ -1764,47 +1764,27 @@ impl PersistentRoute {
         Ok(frontier)
     }
 
-    fn indexed_thread(&self, thread: &str) -> Result<crate::producer_index::IndexedThread> {
+    fn indexed_thread(&self, thread: &str) -> Result<codex_daemon_client::ThreadMetadata> {
         use std::time::Duration;
         if !token(thread) {
             return Err(provenance_unavailable());
         }
-        if let Some(owner) = &self.owner {
-            let mut client = owner
-                .connect(
-                    Duration::from_secs(3),
-                    "chatgpt-provider",
-                    env!("CARGO_PKG_VERSION"),
-                )
-                .map_err(|_| provenance_unavailable())?;
-            let raw = client
-                .read_thread_raw(thread, false)
-                .map_err(|_| provenance_unavailable())?;
-            client.close();
-            let snapshot = codex_daemon_client::exact_thread(&raw, thread)
-                .map_err(|_| provenance_unavailable())?;
-            Ok(crate::producer_index::IndexedThread {
-                path: std::path::PathBuf::from(
-                    snapshot["path"]
-                        .as_str()
-                        .ok_or_else(provenance_unavailable)?,
-                ),
-                model_provider: snapshot["modelProvider"]
-                    .as_str()
-                    .ok_or_else(provenance_unavailable)?
-                    .to_owned(),
-            })
-        } else {
-            crate::producer_index::lookup_thread(
-                self.sqlite_index
-                    .as_deref()
-                    .ok_or_else(provenance_unavailable)?,
-                self.sqlite_home
-                    .as_deref()
-                    .ok_or_else(provenance_unavailable)?,
-                thread,
-            )
+        if self.sqlite_index.is_some() {
+            return Err(ProviderError::bad_request(
+                "producer_route_unsupported",
+                "direct SQLite source access is unsupported; configure the exact Core owner",
+            ));
         }
+        self.owner
+            .as_ref()
+            .ok_or_else(provenance_unavailable)?
+            .read_thread_metadata(
+                thread,
+                Duration::from_secs(3),
+                "chatgpt-provider",
+                env!("CARGO_PKG_VERSION"),
+            )
+            .map_err(|_| provenance_unavailable())
     }
 
     fn rollout_path(&self, thread: &str) -> Result<std::path::PathBuf> {

@@ -17,7 +17,6 @@ mod output_format;
 mod presentation;
 mod producer;
 mod producer_cutoff;
-mod producer_index;
 mod project;
 mod responses;
 mod server;
@@ -685,6 +684,9 @@ mod tests {
 
     use std::time::Duration;
     use tower_like::oneshot;
+
+    mod core_owner;
+    use core_owner::CoreOwnerFixture;
 
     mod legacy_context;
     mod local_stock;
@@ -1865,6 +1867,28 @@ mod tests {
         config::ensure_private_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         let index = root.join("state_5.sqlite");
+        // Reproduce the actual closed-WAL state: opening it with SQLite's
+        // mode=ro used to create an empty WAL before reporting unavailability.
+        let create_index = r#"
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+db.execute('PRAGMA journal_mode=WAL')
+db.execute('CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,model_provider TEXT NOT NULL)')
+db.execute('INSERT INTO threads VALUES(?,?,?)', ('index-thread',sys.argv[2],'fixture-provider'))
+db.commit()
+db.close()
+"#;
+        assert!(std::process::Command::new("python3")
+            .args(["-c", create_index])
+            .arg(&index)
+            .arg(root.join("source.jsonl"))
+            .status()
+            .unwrap()
+            .success());
+        assert!(!root.join("state_5.sqlite-wal").exists());
+        assert!(!root.join("state_5.sqlite-shm").exists());
+        let before = std::fs::read(&index).unwrap();
+        let before_metadata = std::fs::metadata(&index).unwrap();
         let mut history = producer_history(Default::default());
         let route = history.producer_routes.get_mut("fixture").unwrap();
         route.clean_wire_only = false;
@@ -1886,10 +1910,25 @@ mod tests {
         let (status,result)=original_fixture_call(router.clone(),"fixture","ignored",
             json!({"input":[{"type":"message","id":"a","role":"user","content":[{"type":"input_text","text":"fixture"}]}],"stream":false}),
             false,Some(stock_meta("index-thread","index-turn","user"))).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
-        assert_eq!(result["error"], "producer_index_unavailable");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        assert_eq!(result["error"], "producer_route_unsupported");
         assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
-        assert!(!index.exists());
+        assert_eq!(driver.fixture_project_posts.load(Ordering::SeqCst), 0);
+        assert_eq!(driver.fixture_stops.load(Ordering::SeqCst), 0);
+        use std::os::unix::fs::MetadataExt;
+        let after_metadata = std::fs::metadata(&index).unwrap();
+        assert_eq!(std::fs::read(&index).unwrap(), before);
+        assert_eq!(after_metadata.dev(), before_metadata.dev());
+        assert_eq!(after_metadata.ino(), before_metadata.ino());
+        assert_eq!(after_metadata.mode(), before_metadata.mode());
+        assert_eq!(after_metadata.mtime(), before_metadata.mtime());
+        assert_eq!(after_metadata.mtime_nsec(), before_metadata.mtime_nsec());
+        assert_eq!(after_metadata.ctime(), before_metadata.ctime());
+        assert_eq!(after_metadata.ctime_nsec(), before_metadata.ctime_nsec());
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(root.join("response_threads.json")).unwrap())
+                .unwrap();
+        assert!(persisted["originals"].as_array().unwrap().is_empty());
         assert!(!root.join("state_5.sqlite-wal").exists());
         assert!(!root.join("state_5.sqlite-shm").exists());
         let old_store = Arc::downgrade(&store);
@@ -1964,17 +2003,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn persistent_producer_original_batch_and_compaction_http() {
-        exercise_persistent_producer_original_batch_and_compaction(false).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn sqlite_producer_original_batch_and_compaction_http() {
-        exercise_persistent_producer_original_batch_and_compaction(true).await;
-    }
-
-    async fn exercise_persistent_producer_original_batch_and_compaction(sqlite: bool) {
-        use axum::extract::ws::{Message, WebSocketUpgrade};
-        use codex_daemon_client::{CodexAuthEvidence, CodexBinding, CodexRoute};
         use std::sync::atomic::Ordering;
         let root = std::env::temp_dir().join(format!("p{}", config::random_hex(4).unwrap()));
         config::ensure_private_dir(&root).unwrap();
@@ -1982,68 +2010,14 @@ mod tests {
         let rollout = root.join("rollout.jsonl");
         let state = root.join("state");
         config::ensure_private_dir(&state).unwrap();
-        let sock = root.join("s");
-        let listener = if sqlite {
-            None
-        } else {
-            Some(tokio::net::UnixListener::bind(&sock).unwrap())
-        };
-        let app=axum::Router::new().route("/",axum::routing::get({
-            let root=root.clone();let rollout=rollout.clone();
-            move |ws:WebSocketUpgrade| {
-                let root=root.clone();let rollout=rollout.clone();
-                async move {ws.on_upgrade(move |mut socket|async move{
-                    while let Some(Ok(Message::Text(msg)))=socket.recv().await {
-                        let v:Value=serde_json::from_str(msg.as_str()).unwrap();
-                        if v["method"]=="initialized"{continue;}
-                        let result=match v["method"].as_str(){
-                            Some("initialize")=>json!({"codexHome":root,"userAgent":"fixture"}),
-                            Some("account/read")=>json!({"requiresOpenaiAuth":false,"account":null}),
-                            Some("thread/read")=>{
-                                assert_eq!(v["params"]["threadId"],"fixture-thread");
-                                assert_eq!(v["params"]["includeTurns"],false);
-                                json!({"thread":{"id":"fixture-thread","status":{"type":"active"},"modelProvider":"fixture-provider","path":rollout}})
-                            },
-                            method=>panic!("unexpected fixture RPC {method:?}"),
-                        };
-                        if socket.send(Message::Text(json!({"id":v["id"],"result":result}).to_string().into())).await.is_err(){break;}
-                    }
-                })}
-            }
-        }));
-        let server = listener.map(|listener| {
-            tokio::spawn(async move {
-                axum::serve(listener, app).await.unwrap();
-            })
-        });
-        let index = root.join("state.sqlite");
-        if sqlite {
-            let db = rusqlite::Connection::open(&index).unwrap();
-            db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,model_provider TEXT NOT NULL);").unwrap();
-            db.execute(
-                "INSERT INTO threads VALUES(?1,?2,?3)",
-                [
-                    "fixture-thread",
-                    rollout.to_str().unwrap(),
-                    "fixture-provider",
-                ],
-            )
-            .unwrap();
-        }
+        let owner = CoreOwnerFixture::new(&root);
+        owner.set_thread("fixture-thread", &rollout, "fixture-provider");
         let mut history = producer_history(Default::default());
         let route = history.producer_routes.get_mut("fixture").unwrap();
         route.clean_wire_only = false;
         route.persistent = Some(crate::producer::PersistentRoute {
-            owner: (!sqlite).then_some(CodexBinding {
-                route: CodexRoute::Socket { path: sock },
-                reported_home: root.clone(),
-                auth: CodexAuthEvidence {
-                    requires_openai_auth: false,
-                    account_type: None,
-                    user_id: None,
-                },
-            }),
-            sqlite_index: sqlite.then_some(index),
+            owner: Some(owner.binding()),
+            sqlite_index: None,
             sqlite_home: Some(root.clone()),
             sessions_root: root.clone(),
             model_provider: "fixture-provider".into(),
@@ -2212,9 +2186,6 @@ mod tests {
         assert_eq!(p["native_candidate"]["messages"][0]["parts"], json!(["C"]));
         assert_eq!(p["native_candidate"]["parent_message_id"], "fixture-head-3");
         assert_eq!(d.fixture_calls.load(Ordering::SeqCst), 4);
-        if let Some(server) = server {
-            server.abort();
-        }
         drop(router);
         drop(d);
         drop(store);
@@ -3906,7 +3877,7 @@ wire_api = "responses"
     }
 
     #[tokio::test]
-    async fn sqlite_child_identity_and_continuation_share_original_owner() {
+    async fn persistent_child_identity_and_continuation_share_original_owner() {
         use std::sync::atomic::Ordering;
         for (source, typed_kind, compatibility, saved_source, harness) in [(
             "subagent",
@@ -3922,26 +3893,15 @@ wire_api = "responses"
             let root = root.canonicalize().unwrap();
             let state = root.join("state");
             let rollout = root.join("child.jsonl");
-            let index = root.join("state.sqlite");
             config::ensure_private_dir(&state).unwrap();
-            let db = rusqlite::Connection::open(&index).unwrap();
-            db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,model_provider TEXT NOT NULL);").unwrap();
-            db.execute(
-                "INSERT INTO threads VALUES(?1,?2,?3)",
-                [
-                    "child-thread",
-                    rollout.to_str().unwrap(),
-                    "fixture-provider",
-                ],
-            )
-            .unwrap();
-            drop(db);
+            let owner = CoreOwnerFixture::new(&root);
+            owner.set_thread("child-thread", &rollout, "fixture-provider");
             let mut history = producer_history(Default::default());
             let route = history.producer_routes.get_mut("fixture").unwrap();
             route.clean_wire_only = false;
             route.persistent = Some(crate::producer::PersistentRoute {
-                owner: None,
-                sqlite_index: Some(index),
+                owner: Some(owner.binding()),
+                sqlite_index: None,
                 sqlite_home: Some(root.clone()),
                 sessions_root: root.clone(),
                 model_provider: "fixture-provider".into(),
@@ -4349,21 +4309,14 @@ wire_api = "responses"
         let state = root.join("state");
         config::ensure_private_dir(&state).unwrap();
         let rollout = root.join("historical.jsonl");
-        let index = root.join("state.sqlite");
-        let db = rusqlite::Connection::open(&index).unwrap();
-        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,model_provider TEXT NOT NULL);").unwrap();
-        db.execute(
-            "INSERT INTO threads VALUES(?1,?2,?3)",
-            ["historical", rollout.to_str().unwrap(), "fixture-provider"],
-        )
-        .unwrap();
-        drop(db);
+        let owner = CoreOwnerFixture::new(&root);
+        owner.set_thread("historical", &rollout, "fixture-provider");
         let mut history = producer_history(Default::default());
         let route = history.producer_routes.get_mut("fixture").unwrap();
         route.clean_wire_only = false;
         route.persistent = Some(crate::producer::PersistentRoute {
-            owner: None,
-            sqlite_index: Some(index),
+            owner: Some(owner.binding()),
+            sqlite_index: None,
             sqlite_home: Some(root.clone()),
             sessions_root: root.clone(),
             model_provider: "fixture-provider".into(),
@@ -4616,25 +4569,14 @@ wire_api = "responses"
             let state = root.join("state");
             config::ensure_private_dir(&state).unwrap();
             let rollout = root.join("source.jsonl");
-            let index = root.join("state.sqlite");
-            let db = rusqlite::Connection::open(&index).unwrap();
-            db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,model_provider TEXT NOT NULL);").unwrap();
-            db.execute(
-                "INSERT INTO threads VALUES(?1,?2,?3)",
-                [
-                    "import-compact",
-                    rollout.to_str().unwrap(),
-                    "fixture-provider",
-                ],
-            )
-            .unwrap();
-            drop(db);
+            let owner = CoreOwnerFixture::new(&root);
+            owner.set_thread("import-compact", &rollout, "fixture-provider");
             let mut history = producer_history(Default::default());
             let route = history.producer_routes.get_mut("fixture").unwrap();
             route.clean_wire_only = false;
             route.persistent = Some(crate::producer::PersistentRoute {
-                owner: None,
-                sqlite_index: Some(index),
+                owner: Some(owner.binding()),
+                sqlite_index: None,
                 sqlite_home: Some(root.clone()),
                 sessions_root: root.clone(),
                 model_provider: "fixture-provider".into(),

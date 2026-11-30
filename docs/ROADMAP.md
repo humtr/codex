@@ -31,8 +31,8 @@ current tests. [ARCHITECTURE](ARCHITECTURE.md) maps implemented routes;
 Completed source units on the direct branch include whole-profile atomic
 publication, common JSON/SSE finalization independent of native cessation,
 exact original-output recovery, local Work scheduling revocation, a
-read-only SQLite route into the same persisted producer lifecycle, shared
-HTTP transport, absolute transport deadlines, non-reused receipt capabilities,
+Core-owned source metadata route into the same persisted producer lifecycle,
+shared HTTP transport, absolute transport deadlines, non-reused receipt capabilities,
 shell child/group ownership, shared-HOME signed component admission,
 structured JSON/SSE delivery validation, explicit named context frontiers,
 local stock ingress and positive legacy-binding adoption. They require the
@@ -40,9 +40,10 @@ applicable full CI, Android, authenticated, signed publication
 and activation gates; source completion alone closes none of those gates.
 
 Copied and referenced fork/history ownership now use the common source view.
-Remaining source work is to complete moved-source continuity, integrate the
-immutable existing-corpus cutoff into
-the current activation owner, and resolve restricted Native execution policy
+The immutable existing-corpus cutoff is integrated into the current
+activation owner and requires signed operational qualification. Remaining
+source work is to complete moved-source continuity and resolve restricted
+Native execution policy
 for Title, Guardian, Review and phase-two consolidation. Structured output is
 implemented at the common final-delivery boundary; it is no longer a missing
 implementation. Preserve the documented distinction between source-qualified

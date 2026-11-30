@@ -722,8 +722,9 @@ who has positively established an unused authorized corpus invokes
 The existing response-state writer records the grant; overlapping or changed
 corpus identity cannot be provisioned as unused. For persistent routes the
 grant includes canonical owned sessions root and SQLite-home device/inode
-identities, with the configured model provider and exact daemon owner or
-explicit index path. Separate grants cannot share or nest either canonical
+identities, with the configured model provider and exact Core daemon owner.
+The historical `sqlite_home` name identifies the physical shared source home;
+it does not authorize the Provider to open the Core index. Separate grants cannot share or nest either canonical
 containment domain (including root/home cross-overlap), or alias a physical
 root or home. An identical grant is idempotent; disjoint grants are
 permitted. Stored overlap or unknown identity fails closed; physical
@@ -935,23 +936,36 @@ reject the affected batch before effect. Exact supported same-turn A+B,
 distinct turns, and positively linked compaction remain supported; pending
 compaction fences subsequent effects.
 
-An explicitly configured non-daemon `sqlite_index` under `sqlite_home`
-uses the same persistent-route admission and contained-rollout evidence as
-the daemon route. A bundled SQLite reader looks up only the exact bound
-thread parameter in the ordinary upstream `threads` table and verifies its
-provider and required schema. The configured index and existing sidecars
-must be canonical, owned regular files; their physical identities are
-rechecked before admitting the result. SQLite retains live-WAL consistency
-with a read-only connection and read-only shared memory. The adapter never
-creates or modifies the index or sidecars, disables locking, substitutes an
-immutable snapshot, invokes a query subprocess, scans a corpus, or falls back
-to a daemon. A missing or unsupported index, unsafe path, unavailable WAL
-state or concurrent file replacement fails before native effect with
-`producer_index_unavailable`; contradictory provider identity is rejected.
-Linux tests cover a live separate-process WAL writer, unchanged persistent
-bytes and identities, and the shared HTTP original/continuation/replay and
-compaction lifecycle. Android and actual CLI/TUI corpus qualification remain
-separate required boundaries.
+Core owns the source index and any index maintenance. The Provider uses the
+shared daemon client's narrow `CodexBinding::read_thread_metadata` operation:
+it connects to the frozen route, verifies the reported home and exact
+non-secret account observation on that connection, reads only the requested
+`thread/read` with `includeTurns=false`, and closes the connection. No general
+execution client escapes this method. It accepts a correctly identified
+saved `notLoaded` thread with an absolute path and provider; active-effect
+observations retain their existing loaded-thread requirement. The returned
+path is still subject to the same physical containment, owned-file, source
+identity and causal-frontier checks. A missing owner or unavailable exact
+thread never selects another route, file scan or SQLite fallback.
+
+A daemon can own saved local metadata while its model account is signed out.
+Source binding preserves the actual `requiresOpenaiAuth=true, account=null`
+observation without replacing it with an unauthenticated-provider claim.
+An authenticated binding changing to signed out, or the reverse, remains a
+binding mismatch. Execution-capable `connect_bound` and `CodexBinding::connect`
+still require the original authentication checks. Inconsistent account/user
+observations are rejected in both paths. Core's own legitimate index repair
+is an owner operation, not a Provider read-only-filesystem guarantee.
+
+Historical `sqlite_index` authority fields remain decodable and comparable
+so old state can be inspected without rewriting its evidence. Current
+configuration and direct source execution reject that route with
+`producer_route_unsupported` before opening the index. There is no bundled
+SQLite dependency or custom VFS in production. Actual Android qualification
+found that the former `mode=ro` / `readonly_shm=1` reader could create a zero-byte
+WAL for a clean database without sidecars. Removing the duplicate index owner
+eliminates this path; a closed-WAL negative regression checks unchanged DB
+identity/bytes/metadata, absent sidecars and zero Native effects.
 
 - **Local authenticated `/control/*` plane (for Slice 6 `@TermuxChatGPT`):**
   Every `/control/*` endpoint requires constant-time `Authorization: Bearer`

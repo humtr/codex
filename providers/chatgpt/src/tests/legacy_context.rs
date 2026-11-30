@@ -7,6 +7,7 @@ struct LegacySource {
     root: PathBuf,
     state: PathBuf,
     rollout: PathBuf,
+    _owner: CoreOwnerFixture,
     rows: Vec<Value>,
     old: Vec<Value>,
     history: config::HistoryConfig,
@@ -39,21 +40,14 @@ impl LegacySource {
         let state = root.join("state");
         config::ensure_private_dir(&state).unwrap();
         let rollout = root.join("legacy.jsonl");
-        let index = root.join("state.sqlite");
-        let db = rusqlite::Connection::open(&index).unwrap();
-        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,model_provider TEXT NOT NULL);").unwrap();
-        db.execute(
-            "INSERT INTO threads VALUES(?1,?2,?3)",
-            ["legacy", rollout.to_str().unwrap(), "fixture-provider"],
-        )
-        .unwrap();
-        drop(db);
+        let owner = CoreOwnerFixture::new(&root);
+        owner.set_thread("legacy", &rollout, "fixture-provider");
         let mut history = producer_history(Default::default());
         let route = history.producer_routes.get_mut("fixture").unwrap();
         route.clean_wire_only = false;
         route.persistent = Some(crate::producer::PersistentRoute {
-            owner: None,
-            sqlite_index: Some(index),
+            owner: Some(owner.binding()),
+            sqlite_index: None,
             sqlite_home: Some(root.clone()),
             sessions_root: root.clone(),
             model_provider: "fixture-provider".into(),
@@ -111,6 +105,7 @@ impl LegacySource {
             root,
             state,
             rollout,
+            _owner: owner,
             rows,
             old,
             history,

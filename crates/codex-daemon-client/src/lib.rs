@@ -452,6 +452,33 @@ impl CodexRoute {
         client_name: &str,
         client_version: &str,
     ) -> std::result::Result<(DaemonClient, CodexBinding), CodexConnectError> {
+        let (client, binding) = self.connect_observed(timeout, client_name, client_version)?;
+        binding
+            .auth
+            .require_authenticated()
+            .map_err(CodexConnectError::OwnerEvidence)?;
+        Ok((client, binding))
+    }
+
+    /// Capture the exact source owner without granting an execution client.
+    /// A signed-out daemon can still own persisted local thread metadata.
+    pub fn source_binding(
+        &self,
+        timeout: Duration,
+        client_name: &str,
+        client_version: &str,
+    ) -> std::result::Result<CodexBinding, CodexConnectError> {
+        let (mut client, binding) = self.connect_observed(timeout, client_name, client_version)?;
+        client.close();
+        Ok(binding)
+    }
+
+    fn connect_observed(
+        &self,
+        timeout: Duration,
+        client_name: &str,
+        client_version: &str,
+    ) -> std::result::Result<(DaemonClient, CodexBinding), CodexConnectError> {
         let mut client = self.connect(timeout, client_name, client_version)?;
         let binding = self
             .connection_evidence(&mut client)
@@ -492,8 +519,8 @@ impl CodexAuthEvidence {
             .as_bool()
             .ok_or_else(malformed)?;
         let account_type = match response.get("account") {
-            None | Some(Value::Null) if !requires_openai_auth => None,
-            None | Some(Value::Null) => return Err("codex_authentication_required".to_owned()),
+            None if requires_openai_auth => return Err(malformed()),
+            None | Some(Value::Null) => None,
             Some(account) => Some(
                 account["type"]
                     .as_str()
@@ -523,9 +550,41 @@ impl CodexAuthEvidence {
             user_id,
         })
     }
+
+    fn require_authenticated(&self) -> std::result::Result<(), String> {
+        if self.requires_openai_auth && self.account_type.is_none() {
+            return Err("codex_authentication_required".to_owned());
+        }
+        Ok(())
+    }
 }
 
 impl CodexBinding {
+    /// Read one exact stored thread from the frozen source owner. No client
+    /// escapes this method and no model execution or thread loading occurs.
+    /// Account evidence remains exact, including a genuinely signed-out owner.
+    pub fn read_thread_metadata(
+        &self,
+        thread_id: &str,
+        timeout: Duration,
+        client_name: &str,
+        client_version: &str,
+    ) -> std::result::Result<ThreadMetadata, String> {
+        if assigned_id(&Value::String(thread_id.to_owned())) != Some(thread_id) {
+            return Err("codex_observation_thread_mismatch".to_owned());
+        }
+        let (mut client, observed) = self
+            .route
+            .connect_observed(timeout, client_name, client_version)
+            .map_err(|e| e.to_string())?;
+        if observed != *self {
+            return Err("codex_bound_identity_mismatch".to_owned());
+        }
+        let raw = client.read_thread_raw(thread_id, false);
+        client.close();
+        ThreadMetadata::from_response(&raw.map_err(|e| e.to_string())?, thread_id)
+    }
+
     pub fn connect(
         &self,
         timeout: Duration,
@@ -540,6 +599,32 @@ impl CodexBinding {
             return Err("codex_bound_identity_mismatch".to_owned());
         }
         Ok(client)
+    }
+}
+
+/// Only the official owner's exact location and provider observation. The
+/// consumer still verifies the configured physical corpus and source bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadMetadata {
+    pub path: PathBuf,
+    pub model_provider: String,
+}
+
+impl ThreadMetadata {
+    fn from_response(raw: &Value, thread_id: &str) -> std::result::Result<Self, String> {
+        let thread = exact_thread_snapshot(raw, thread_id)?;
+        let path = thread["path"]
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|path| absolute_route_path(path))
+            .ok_or("codex_thread_source_unconfirmed")?;
+        let model_provider = assigned_id(&thread["modelProvider"])
+            .ok_or("codex_thread_source_unconfirmed")?
+            .to_owned();
+        Ok(Self {
+            path,
+            model_provider,
+        })
     }
 }
 
@@ -625,13 +710,24 @@ fn assigned_id(value: &Value) -> Option<&str> {
 /// Verify an exact official thread/read snapshot before interpreting its
 /// turn history. NotLoaded, malformed or a different thread is unavailable.
 pub fn exact_thread<'a>(raw: &'a Value, thread_id: &str) -> std::result::Result<&'a Value, String> {
+    let thread = exact_thread_snapshot(raw, thread_id)?;
+    if thread["status"]["type"] == "notLoaded" {
+        return Err("codex_thread_snapshot_unavailable".to_owned());
+    }
+    Ok(thread)
+}
+
+fn exact_thread_snapshot<'a>(
+    raw: &'a Value,
+    thread_id: &str,
+) -> std::result::Result<&'a Value, String> {
     let thread = &raw["thread"];
     if assigned_id(&thread["id"]) != Some(thread_id) {
         return Err("codex_observation_thread_mismatch".to_owned());
     }
     if !matches!(
         thread["status"]["type"].as_str(),
-        Some("idle" | "active" | "systemError")
+        Some("idle" | "active" | "systemError" | "notLoaded")
     ) {
         return Err("codex_thread_snapshot_unavailable".to_owned());
     }
@@ -1957,6 +2053,67 @@ mod tests {
             .unwrap()
             .push(duplicate);
         assert!(active_turn(exact_thread(&raw, "t").unwrap(), None).is_err());
+    }
+
+    #[test]
+    fn signed_out_source_evidence_does_not_authorize_execution() {
+        let raw = json!({"requiresOpenaiAuth":true,"account":null});
+        let observed = CodexAuthEvidence::from_response(&raw).unwrap();
+        assert!(observed.requires_openai_auth);
+        assert_eq!(observed.account_type, None);
+        assert_eq!(observed.user_id, None);
+        assert_eq!(
+            observed.require_authenticated().unwrap_err(),
+            "codex_authentication_required"
+        );
+        let serialized = serde_json::to_value(&observed).unwrap();
+        assert_eq!(serialized["requires_openai_auth"], true);
+        assert!(serialized["account_type"].is_null());
+        assert_eq!(
+            serde_json::from_value::<CodexAuthEvidence>(serialized).unwrap(),
+            observed
+        );
+        for raw in [
+            json!({"requiresOpenaiAuth":true}),
+            json!({"requiresOpenaiAuth":true,"account":null,"userId":"other"}),
+            json!({"requiresOpenaiAuth":true,"account":{"type":"chatgpt"}}),
+        ] {
+            assert!(CodexAuthEvidence::from_response(&raw).is_err());
+        }
+        let signed_in = CodexAuthEvidence::from_response(&json!({
+            "requiresOpenaiAuth":true,"account":{"type":"chatgpt"},"userId":"owner"
+        }))
+        .unwrap();
+        assert_ne!(observed, signed_in);
+        assert!(signed_in.require_authenticated().is_ok());
+    }
+
+    #[test]
+    fn stored_metadata_accepts_not_loaded_without_relaxing_effect_observation() {
+        let raw = json!({"thread":{"id":"saved", "status":{"type":"notLoaded"},
+            "path":"/owner/sessions/rollout.jsonl", "modelProvider":"chatgpt_desktop"}});
+        let metadata = ThreadMetadata::from_response(&raw, "saved").unwrap();
+        assert_eq!(
+            metadata.path,
+            PathBuf::from("/owner/sessions/rollout.jsonl")
+        );
+        assert_eq!(metadata.model_provider, "chatgpt_desktop");
+        assert!(exact_thread(&raw, "saved").is_err());
+        assert!(ThreadMetadata::from_response(&raw, "different").is_err());
+        for (field, value) in [
+            ("path", Value::Null),
+            ("path", json!("relative.jsonl")),
+            ("path", json!("/owner/../elsewhere.jsonl")),
+            ("modelProvider", json!("")),
+            ("status", json!({"type":"future"})),
+        ] {
+            let mut bad = raw.clone();
+            bad["thread"][field] = value;
+            assert!(ThreadMetadata::from_response(&bad, "saved").is_err());
+        }
+        let mut active = raw.clone();
+        active["thread"]["status"]["type"] = json!("active");
+        assert!(exact_thread(&active, "saved").is_ok());
     }
 
     #[test]

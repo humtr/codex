@@ -300,6 +300,18 @@ impl ProviderConfig {
                     "invalid configured producer credential or corpus",
                 ));
             }
+            // Keep historical serialized authority readable, but never execute
+            // the retired direct SQLite path or silently substitute an owner.
+            if cfg
+                .persistent
+                .as_ref()
+                .is_some_and(|p| p.sqlite_index.is_some())
+            {
+                return Err(ProviderError::bad_request(
+                    "producer_route_unsupported",
+                    "direct SQLite producer lookup is unsupported; configure an explicit official Core owner",
+                ));
+            }
         }
         Ok(())
     }
@@ -486,6 +498,63 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_sqlite_authority_stays_decodable_but_cannot_configure_execution() {
+        let config: ProviderConfig = toml::from_str(
+            r#"
+[history.producer_routes.retired]
+credential_env = "OWNED_FIXTURE_TOKEN"
+installation_id = "fixture-install"
+scope = "fixture-scope"
+corpus_id = "fixture-corpus"
+[history.producer_routes.retired.persistent]
+sqlite_index = "/owned-fixture/state_5.sqlite"
+sqlite_home = "/owned-fixture"
+sessions_root = "/owned-fixture/sessions"
+model_provider = "fixture-provider"
+"#,
+        )
+        .unwrap();
+        let authority = crate::producer::ProducerAuthority::from_route(
+            "retired",
+            &config.history.producer_routes["retired"],
+        );
+        assert!(authority.valid());
+        let bytes = serde_json::to_vec(&authority).unwrap();
+        let decoded: crate::producer::ProducerAuthority = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, authority);
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "producer_route_unsupported"
+        );
+
+        // Configuration records the exact observed source owner. A Core that
+        // cannot make model requests can still own persistent thread metadata.
+        let mut current = config;
+        let persistent = current
+            .history
+            .producer_routes
+            .get_mut("retired")
+            .unwrap()
+            .persistent
+            .as_mut()
+            .unwrap();
+        persistent.sqlite_index = None;
+        persistent.owner = Some(codex_daemon_client::CodexBinding {
+            route: codex_daemon_client::CodexRoute::Socket {
+                path: "/owned-fixture/core.sock".into(),
+            },
+            reported_home: "/owned-fixture".into(),
+            auth: codex_daemon_client::CodexAuthEvidence {
+                requires_openai_auth: true,
+                account_type: None,
+                user_id: None,
+            },
+        });
+        current.validate().unwrap();
+    }
 
     #[test]
     fn server_sse_idle_secs_defaults_to_660_and_validates_bounds() {

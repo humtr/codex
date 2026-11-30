@@ -77,7 +77,7 @@ struct Fixture {
     root: PathBuf,
     state: PathBuf,
     rollout: PathBuf,
-    index: PathBuf,
+    owner: CoreOwnerFixture,
     route: crate::producer::PersistentRoute,
     authority: crate::producer::ProducerAuthority,
     history: config::HistoryConfig,
@@ -93,21 +93,14 @@ impl Fixture {
         let state = root.join("state");
         config::ensure_private_dir(&state).unwrap();
         let rollout = root.join(format!("rollout-2026-11-30T00-00-00-{CHILD}.jsonl"));
-        let index = root.join("state.sqlite");
-        let db = rusqlite::Connection::open(&index).unwrap();
-        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,model_provider TEXT NOT NULL);").unwrap();
-        db.execute(
-            "INSERT INTO threads VALUES(?1,?2,?3)",
-            [CHILD, rollout.to_str().unwrap(), "fixture-provider"],
-        )
-        .unwrap();
-        drop(db);
+        let owner = CoreOwnerFixture::new(&root);
+        owner.set_thread(CHILD, &rollout, "fixture-provider");
         let mut history = producer_history(Default::default());
         let configured = history.producer_routes.get_mut("fixture").unwrap();
         configured.clean_wire_only = false;
         configured.persistent = Some(crate::producer::PersistentRoute {
-            owner: None,
-            sqlite_index: Some(index.clone()),
+            owner: Some(owner.binding()),
+            sqlite_index: None,
             sqlite_home: Some(root.clone()),
             sessions_root: root.clone(),
             model_provider: "fixture-provider".into(),
@@ -122,7 +115,7 @@ impl Fixture {
             root,
             state,
             rollout,
-            index,
+            owner,
             route,
             authority,
             history,
@@ -132,12 +125,7 @@ impl Fixture {
         }
     }
     fn index(&self, thread: &str, path: &Path, provider: &str) {
-        let db = rusqlite::Connection::open(&self.index).unwrap();
-        db.execute(
-            "INSERT OR REPLACE INTO threads VALUES(?1,?2,?3)",
-            [thread, path.to_str().unwrap(), provider],
-        )
-        .unwrap();
+        self.owner.set_thread(thread, path, provider);
     }
     async fn send(&self, turn: &str, input: Vec<Value>) -> (StatusCode, Value) {
         let mut metadata = stock_meta(CHILD, turn, "user");

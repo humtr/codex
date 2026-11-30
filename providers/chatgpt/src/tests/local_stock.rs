@@ -6,6 +6,7 @@ struct StockFixture {
     root: PathBuf,
     state: PathBuf,
     rollout: PathBuf,
+    _owner: CoreOwnerFixture,
     history: config::HistoryConfig,
     store: Arc<crate::session::ResponseThreadMap>,
     metadata: Value,
@@ -38,26 +39,15 @@ impl StockFixture {
         let state = root.join("provider-state");
         config::ensure_private_dir(&state).unwrap();
         let rollout = root.join("source.jsonl");
-        let index = root.join("state.sqlite");
-        let db = rusqlite::Connection::open(&index).unwrap();
-        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT NOT NULL,model_provider TEXT NOT NULL);").unwrap();
-        db.execute(
-            "INSERT INTO threads VALUES(?1,?2,?3)",
-            [
-                "local-thread",
-                rollout.to_str().unwrap(),
-                "fixture-provider",
-            ],
-        )
-        .unwrap();
-        drop(db);
+        let owner = CoreOwnerFixture::new(&root);
+        owner.set_thread("local-thread", &rollout, "fixture-provider");
         let mut history = producer_history(Default::default());
         let configured = history.producer_routes.get_mut("fixture").unwrap();
         configured.clean_wire_only = false;
         configured.allow_local_stock = true;
         configured.persistent = Some(PersistentRoute {
-            owner: None,
-            sqlite_index: Some(index),
+            owner: Some(owner.binding()),
+            sqlite_index: None,
             sqlite_home: Some(root.clone()),
             sessions_root: root.clone(),
             model_provider: "fixture-provider".into(),
@@ -81,6 +71,7 @@ impl StockFixture {
             root,
             state,
             rollout,
+            _owner: owner,
             history,
             store,
             metadata: stock_meta("local-thread", "turn-1", "user"),

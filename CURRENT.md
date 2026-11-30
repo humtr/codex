@@ -89,11 +89,13 @@ new work independently.
   review passed. Crash-before-audit and queued pre-detachment mutation are
   exercised without reaching an owner.
 - [`3b013865`](https://github.com/humtr/codex/commit/3b013865439ce1638d69154d0ae233aa39501181):
-  exact read-only SQLite lookup into the existing producer verifier;
+  attempted read-only SQLite lookup into the existing producer verifier;
   isolated source formatting/Clippy and three focused tests under both
   masks passed, including a live separate-process WAL writer with unchanged
   persistent bytes/inodes/modes and HTTP continuation/replay/compaction.
   An independent reviewer checked the actual upstream schema and bundled VFS.
+  These tests missed clean WAL mode with absent sidecars; the later actual
+  creation defect below supersedes the no-write qualification.
 
 - [`6ab48e11`](https://github.com/humtr/codex/commit/6ab48e112a0dae5cbaf0580bb505745b6e3d3caa):
   common durable progress rotates the existing receipt capability, preventing
@@ -234,10 +236,41 @@ confirms successful creation, not merely a rejected open attempt. Main DB
 and Provider-state bytes, inode and modification time remained unchanged.
 The generated WAL and original evidence were preserved; the diagnostic was
 not replayed and no source eligibility conclusion is drawn from these index
-failures. Provider operational cutover remains blocked pending a proven
-no-write index boundary or the qualified existing daemon-owner lookup.
+failures. The replacement removes production SQLite execution and its
+dependency, retaining historical fields only for exact state decoding and
+comparison. Core is the sole index owner; no custom VFS is added.
+
+The existing default Core daemon was then queried through official metadata
+operations without switching its account or configuration. It reported its
+actual signed-out model account (`requiresOpenaiAuth=true, account=null`).
+One initial saved key was unavailable; this was not generalized to the corpus.
+A separate legacy key positively joined to its saved first `SessionMeta`
+returned the exact requested ID, exact physical path and `chatgpt_desktop`
+provider, with the official `notLoaded` status. Main DB, sidecars, Provider
+state, auth/config and the sampled rollout retained their bytes, inode, mode
+and mtime across that successful read. Earlier owner reads created a shared
+memory sidecar; that Core-owned metadata effect is recorded separately from
+the original Provider-created WAL.
+
+The shared client now separates exact account observation from permission to
+execute. A narrow source method reads one saved metadata object and returns
+only its path/provider, preserving the full frozen binding comparison.
+Execution-capable connections keep the prior authentication requirement;
+loaded-effect observations still reject `notLoaded`. No fake signed-in or
+`requiresOpenaiAuth=false` evidence is used. This source correction and its
+common-fixture migration require their own final gates and signed activation.
 
 #### CI and actual Termux gates
+
+All eight CI workflows also passed at the later cutoff checkpoint `035129ed`:
+[Wrapper](https://github.com/humtr/codex/actions/runs/46333800195),
+[Provider](https://github.com/humtr/codex/actions/runs/46333800199),
+[Orch](https://github.com/humtr/codex/actions/runs/46333800215),
+[Shell](https://github.com/humtr/codex/actions/runs/46333800263),
+[Codex MCP](https://github.com/humtr/codex/actions/runs/46333800346),
+[ChatGPT MCP](https://github.com/humtr/codex/actions/runs/46333800203),
+[Codex-Ext](https://github.com/humtr/codex/actions/runs/46333800225), and
+[Tunnel/supervision](https://github.com/humtr/codex/actions/runs/46333800257).
 
 All eight CI workflows passed at `1353d946`:
 [Wrapper](https://github.com/humtr/codex/actions/runs/46331395379),
