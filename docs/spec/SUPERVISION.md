@@ -95,14 +95,22 @@ in `stopped` with no running service PID.
   With companions, a busy guard also leaves the shared selection in place.
 - Activation and rollback hold the component's activation lock. When idle,
   activation stops the primary and all running companions and waits for their
-  observed MCP children to exit before changing `previous` and `current`.
+  observed descendants to exit before changing `previous` and `current`, for
+  direct services as well as tunnel runners. The stop owner records each
+  observed `(pid, start_ticks)`, discovers further descendants while their
+  observed parents remain alive, and keeps waiting after reparenting or a
+  stop timeout within the same supervisor invocation. A reused PID does not
+  inherit the old cleanup obligation; unreadable owned process state cannot
+  count as confirmed termination.
   It uses atomic symlink replacement and starts the companions before the
   primary. Each start requires a new `(pid, start_ticks)`, the matching
   executable, and readiness within the bounded timeout.
 - After a failed start or readiness check, activation stops the attempted
   services before restoring the prior selection. If an attempted service
   ignores the stop within the grace period, runit sends `SIGKILL` to that
-  service. Activation still waits for observed MCP children to exit and
+  service only if its observed incarnation still matches. The stop owner
+  does not signal observed descendants or unrelated sibling services.
+  Activation still waits for observed descendants to exit and
   reports incomplete recovery if any remain. The same readiness check
   applies to the restored primary service.
 - When a runner publishes the service's `health.url`, activation checks
@@ -168,6 +176,13 @@ in `stopped` with no running service PID.
   compatible recovery; never downgrade, restore stale state or erase
   pending admissions. The old v3 owner does not have the new admission
   lock; no source check or busy status alone proves its producers drained.
+  Process observations also do not fence a child that forks and reparents
+  entirely between observations, or recover an observation lost with a
+  supervisor process. Legacy cutover therefore needs positive evidence from
+  the existing cleanup owner as well: the old AppHost supervisor retains the
+  exact profile lease until its descendants are reaped. The stopped Provider
+  parent or a successful idle-status query alone is insufficient. Local
+  cleanup evidence does not settle an unknown remote Native operation.
 - Initial Provider enrollment is serialized by the activation owner.
   A new run script is published with the service down; initial selection
   is not commitment. For an enrolled stopped Provider, an explicit

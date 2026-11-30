@@ -11,6 +11,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import tarfile
 import tempfile
+import time
 import unittest
 
 from unittest import mock
@@ -21,6 +22,8 @@ from scripts.runit_service import (
     main as cli_main,
     preprocess_cli_argv,
     proc_child_exes,
+    proc_start_ticks,
+    _observe_owned_processes,
     atomic_symlink,
     PROVIDER_ACTIVATION_PROTOCOL,
 )
@@ -128,6 +131,177 @@ class RunitSupervisionTests(unittest.TestCase):
         )
         sup.runner_current_link.symlink_to(f"generations/{version}")
         return sup
+
+    def _live_stop_fixture(self, nested=False, late=False):
+        """An owned service exits before its descendant finishes cleanup."""
+        fixture = self.root / "stop-fixture.py"
+        release = self.root / "release-descendant"
+        fixture.write_text(
+            "import json,os,subprocess,sys,time\n"
+            "from pathlib import Path\n"
+            "role,release=sys.argv[1:]\n"
+            "if role=='late':\n"
+            " print('[]',flush=True);sys.stdin.readline()\n"
+            "if role=='leaf':\n"
+            " print('[]',flush=True)\n"
+            " deadline=time.monotonic()+10\n"
+            " while not Path(release).exists() and time.monotonic()<deadline: time.sleep(.01)\n"
+            "else:\n"
+            " child_role='branch' if role=='nested' else 'leaf'\n"
+            " child=subprocess.Popen([sys.executable,'-u',__file__,child_role,release],"
+            "stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)\n"
+            " descendants=json.loads(child.stdout.readline())\n"
+            " print(json.dumps([child.pid,*descendants]),flush=True)\n"
+            " sys.stdin.readline()\n"
+            " if child_role=='branch':\n"
+            "  child.stdin.write('stop\\n');child.stdin.flush();child.wait(timeout=2)\n"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-u", str(fixture),
+             "late" if late else "nested" if nested else "direct", str(release)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        children = json.loads(process.stdout.readline())
+        identities = [(pid, proc_start_ticks(pid)) for pid in children]
+        root_ticks = proc_start_ticks(process.pid)
+        self.assertIsNotNone(root_ticks)
+        self.assertTrue(all(ticks is not None for _, ticks in identities))
+        spawned = False
+
+        def stop_parent(action, _timeout):
+            nonlocal spawned
+            self.assertEqual(action, "down")
+            if process.poll() is None:
+                if late and not spawned:
+                    process.stdin.write("spawn\n")
+                    process.stdin.flush()
+                    identities.extend((pid, proc_start_ticks(pid))
+                                      for pid in json.loads(process.stdout.readline()))
+                    self.assertTrue(all(ticks is not None for _, ticks in identities))
+                    spawned = True
+                    return
+                process.stdin.write("stop\n")
+                process.stdin.flush()
+                process.wait(timeout=2)
+
+        def inspect():
+            if late and spawned:
+                stop_parent("down", 2)
+            return ({"state": "running", "pid": process.pid, "start_ticks": root_ticks}
+                    if process.poll() is None else {"state": "stopped"})
+
+        def cleanup():
+            release.touch()
+            stop_parent("down", 2)
+            stop_parent("down", 2)
+            deadline = time.monotonic() + 3
+            while any(proc_start_ticks(pid) == ticks for pid, ticks in identities):
+                if time.monotonic() >= deadline:
+                    self.fail("owned stop fixture did not exit after releasing its cleanup gate")
+                time.sleep(.01)
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                pipe.close()
+
+        self.addCleanup(cleanup)
+        return identities, inspect, stop_parent, release
+
+    def test_direct_service_stop_waits_for_observed_descendants(self):
+        identities, inspect, stop_parent, release = self._live_stop_fixture()
+        sup = ServiceSupervisor(component="providers/chatgpt", binary_name="chatgpt-provider",
+                                service_name="chatgpt-provider", home=self.home, prefix=self.prefix)
+        with mock.patch.object(sup, "_inspect_running", side_effect=inspect), mock.patch.object(
+            sup, "_run_sv", side_effect=stop_parent,
+        ):
+            with self.assertRaisesRegex(SupervisionError, "children stopped"):
+                sup._stop_service(timeout=.1)
+            self.assertTrue(any(proc_start_ticks(pid) == ticks for pid, ticks in identities))
+            # A failed stop must not forget the children when its parent is already down.
+            with self.assertRaisesRegex(SupervisionError, "children stopped"):
+                sup._stop_service(timeout=.1)
+            release.touch()
+            sup._stop_service(timeout=2)
+
+    def test_stop_observes_child_spawned_after_initial_snapshot(self):
+        identities, inspect, stop_parent, release = self._live_stop_fixture(late=True)
+        sup = ServiceSupervisor(component="mcp/termux-shell", binary_name="termux-shell-mcp",
+                                runner_component="transport/tunnel-client", runner_binary="tunnel-client",
+                                service_name="fixture", home=self.home, prefix=self.prefix)
+        with mock.patch.object(sup, "_inspect_running", side_effect=inspect), mock.patch.object(
+            sup, "_run_sv", side_effect=stop_parent,
+        ):
+            with self.assertRaisesRegex(SupervisionError, "children stopped"):
+                sup._stop_service(timeout=.1)
+            self.assertEqual(len(identities), 1)
+            self.assertEqual(proc_start_ticks(identities[0][0]), identities[0][1])
+            release.touch()
+            sup._stop_service(timeout=2)
+
+    def test_stop_observation_retains_orphans_but_excludes_reused_parents_and_siblings(self):
+        records = {100: ("S", 1, 99), 200: ("S", 1, 20), 300: ("S", 100, 30),
+                   400: ("S", 200, 40), 500: ("S", 1, 50), 600: ("Z", 200, 60)}
+        with mock.patch("scripts.runit_service._proc_record", side_effect=records.get), mock.patch(
+            "scripts.runit_service.Path.iterdir", return_value=[Path(f"/proc/{pid}") for pid in records],
+        ):
+            observed = _observe_owned_processes({(100, 10), (200, 20)})
+        self.assertEqual(observed, {(200, 20), (400, 40)})
+
+    def test_stop_observation_rejects_unreadable_owned_process(self):
+        ticks = proc_start_ticks(os.getpid())
+        with mock.patch("scripts.runit_service.Path.read_text", side_effect=PermissionError("denied")):
+            with self.assertRaisesRegex(SupervisionError, "cannot inspect process.*denied"):
+                _observe_owned_processes({(os.getpid(), ticks)})
+
+    def test_failed_observation_preserves_newly_proved_child_ownership(self):
+        records = {100: ("S", 1, 10), 200: ("S", 100, 20), 300: ("S", 100, 30)}
+        reads = {}
+
+        def read(pid):
+            reads[pid] = reads.get(pid, 0) + 1
+            if pid == 300 and reads[pid] > 1:
+                raise SupervisionError("injected process observation failure")
+            return records.get(pid)
+
+        known = {(100, 10)}
+        with mock.patch("scripts.runit_service._proc_record", side_effect=read), mock.patch(
+            "scripts.runit_service.Path.iterdir", return_value=[Path(f"/proc/{pid}") for pid in records],
+        ):
+            with self.assertRaisesRegex(SupervisionError, "observation failure"):
+                _observe_owned_processes(known)
+        self.assertIn((200, 20), known)
+
+    def test_forced_stop_does_not_signal_replaced_service_incarnation(self):
+        for replacement in ((200, 20), (100, 11)):
+            with self.subTest(replacement=replacement):
+                sup = ServiceSupervisor(component="transport/tunnel-client", binary_name="tunnel-client",
+                                        service_name="fixture", home=self.home, prefix=self.prefix,
+                                        proc_reader=lambda _: None)
+                current = {"state": "running", "pid": 100, "start_ticks": 10}
+                actions = []
+
+                def operate(action, _timeout):
+                    actions.append(action)
+                    current.update(pid=replacement[0], start_ticks=replacement[1])
+
+                with mock.patch.object(sup, "_inspect_running", side_effect=lambda: dict(current)), mock.patch.object(
+                    sup, "_run_sv", side_effect=operate,
+                ):
+                    with self.assertRaisesRegex(SupervisionError, "incarnation changed"):
+                        sup._stop_service(timeout=0, force=True)
+                self.assertEqual(actions, ["down"])
+
+    def test_service_stop_waits_for_observed_grandchild_after_both_parents_exit(self):
+        identities, inspect, stop_parent, release = self._live_stop_fixture(nested=True)
+        sup = ServiceSupervisor(component="transport/tunnel-client", binary_name="tunnel-client",
+                                service_name="fixture", home=self.home, prefix=self.prefix)
+        with mock.patch.object(sup, "_inspect_running", side_effect=inspect), mock.patch.object(
+            sup, "_run_sv", side_effect=stop_parent,
+        ):
+            with self.assertRaisesRegex(SupervisionError, "children stopped"):
+                sup._stop_service(timeout=.1)
+            self.assertIsNone(proc_start_ticks(identities[0][0]))
+            self.assertEqual(proc_start_ticks(identities[1][0]), identities[1][1])
+            release.touch()
+            sup._stop_service(timeout=2)
 
     def test_runner_generation_accepts_archive_and_direct_binary_signatures(self):
         binary = self._install_gen("v0.0.21-aabbccdd")

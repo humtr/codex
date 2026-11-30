@@ -179,21 +179,30 @@ def atomic_symlink(link_path: Path, target: str) -> None:
     fsync_dir(parent)
 
 
-def proc_start_ticks(pid: int) -> int | None:
+def _proc_record(pid: int) -> tuple[str, int, int] | None:
+    """Read one incarnation; an unreadable live process is not an exited one."""
     try:
         raw = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
+    except (FileNotFoundError, ProcessLookupError):
         return None
+    except OSError as error:
+        raise SupervisionError(f"cannot inspect process {pid}: {error}") from error
     parts = raw.rsplit(") ", 1)
     if len(parts) != 2:
-        return None
+        raise SupervisionError(f"invalid process status for {pid}")
     fields = parts[1].split()
-    if len(fields) < 20 or fields[0] in ("Z", "X"):
-        return None
     try:
-        return int(fields[19])
-    except ValueError:
+        return fields[0], int(fields[1]), int(fields[19])
+    except (ValueError, IndexError) as error:
+        raise SupervisionError(f"invalid process status for {pid}") from error
+
+
+def proc_start_ticks(pid: int) -> int | None:
+    try:
+        record = _proc_record(pid)
+    except SupervisionError:
         return None
+    return record[2] if record is not None and record[0] not in ("Z", "X") else None
 
 
 def proc_exe_path(pid: int) -> str | None:
@@ -213,22 +222,73 @@ def proc_children(pid: int, start_ticks: int) -> list[tuple[int, int, str]] | No
         if not entry.name.isdigit():
             continue
         try:
-            fields = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
-            if int(fields[1]) == pid and fields[0] not in ("Z", "X"):
+            child_pid = int(entry.name)
+            record = _proc_record(child_pid)
+            if record is not None and record[1] == pid and record[0] not in ("Z", "X"):
                 try:
                     exe = os.readlink(entry / "exe")
                 except OSError:
                     exe = ""
-                child_pid, child_ticks = int(entry.name), int(fields[19])
+                child_ticks = record[2]
                 if proc_start_ticks(child_pid) == child_ticks:
                     children.append((child_pid, child_ticks, exe))
-        except (OSError, ValueError, IndexError):
+        except (SupervisionError, ValueError):
             continue
     return children if proc_start_ticks(pid) == start_ticks else None
 
 
 def proc_child_exes(pid: int, start_ticks: int) -> list[str]:
     return [exe for _, _, exe in proc_children(pid, start_ticks) or ()]
+
+
+def _observe_owned_processes(known: set[tuple[int, int]]) -> set[tuple[int, int]]:
+    """Retain observed descendants after reparenting; never follow a reused PID.
+
+    This is an observation, not a kernel fork fence. A service's own cleanup
+    authority must still cover children that fork and reparent between scans.
+    """
+    def live(pid, ticks):
+        record = _proc_record(pid)
+        return (record is not None and record[0] not in ("Z", "X")
+                and record[2] == ticks)
+
+    owned = {pid: ticks for pid, ticks in known if live(pid, ticks)}
+    if not owned:
+        return set()
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError as error:
+        raise SupervisionError(f"cannot inspect service descendants: {error}") from error
+    records = {}
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            record = _proc_record(pid)
+        except SupervisionError:
+            if pid in owned:
+                raise
+            continue
+        if record is not None and record[0] not in ("Z", "X"):
+            records[pid] = record
+    pending = True
+    while pending:
+        pending = False
+        for pid, (_, parent, ticks) in records.items():
+            if pid in owned or parent not in owned:
+                continue
+            # Both sides of the observed edge must still have the captured
+            # identities. A new child of a reused parent PID is unrelated.
+            child = _proc_record(pid)
+            if (child is not None and child[0] not in ("Z", "X")
+                    and child[1:] == (parent, ticks) and live(parent, owned[parent])):
+                owned[pid] = ticks
+                # Preserve newly proved ownership even if a later process
+                # observation fails and this stop attempt must be retried.
+                known.add((pid, ticks))
+                pending = True
+    return {(pid, ticks) for pid, ticks in owned.items() if live(pid, ticks)}
 
 
 def normalize_command(cmd: list[str] | str | None) -> list[str] | None:
@@ -348,6 +408,9 @@ class ServiceSupervisor:
         self.prefix = prefix or Path(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"))
         self.sv_bin = sv_bin
         self._proc_reader = proc_reader
+        # The same stop/recovery owner retains its observed cleanup obligation
+        # after a timeout, even when runit already reports the parent down.
+        self._stopping_processes: set[tuple[int, int]] = set()
 
         self.comp_root = self.home / ".local/lib/codex" / self.component
         self.generations_dir = self.comp_root / "generations"
@@ -1612,17 +1675,19 @@ class ServiceSupervisor:
 
     def _stop_service(self, *, timeout: float, force: bool = False) -> None:
         before = self._inspect_running()
-        children = []
-        if self.has_runner and self._proc_reader is None and before.get("state") == "running":
-            children = proc_children(before["pid"], before["start_ticks"])
-            if children is None:
-                raise SupervisionError(f"cannot inspect children of '{self.service_name}'")
+        if self._proc_reader is None and before.get("state") == "running":
+            pid, ticks = before.get("pid"), before.get("start_ticks")
+            if not isinstance(pid, int) or not isinstance(ticks, int):
+                raise SupervisionError(f"cannot inspect process identity of '{self.service_name}'")
+            self._stopping_processes.add((pid, ticks))
+            self._stopping_processes = _observe_owned_processes(self._stopping_processes)
+
         def wait_stopped() -> bool:
             deadline = time.monotonic() + timeout
             while True:
-                if self._inspect_running().get("state") == "stopped" and not any(
-                    proc_start_ticks(pid) == ticks for pid, ticks, _ in children
-                ):
+                if self._proc_reader is None:
+                    self._stopping_processes = _observe_owned_processes(self._stopping_processes)
+                if self._inspect_running().get("state") == "stopped" and not self._stopping_processes:
                     return True
                 if time.monotonic() >= deadline:
                     return False
@@ -1631,7 +1696,12 @@ class ServiceSupervisor:
         self._run_sv("down", timeout)
         if wait_stopped():
             return
-        if force and self._inspect_running().get("state") == "running":
+        current = self._inspect_running()
+        if force and current.get("state") == "running":
+            if before.get("state") != "running" or any(
+                before.get(key) != current.get(key) for key in ("pid", "start_ticks")
+            ):
+                raise SupervisionError(f"service incarnation changed while stopping '{self.service_name}'")
             self._run_sv("kill", timeout)
             if wait_stopped():
                 return
