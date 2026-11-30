@@ -342,8 +342,18 @@ product's final normal-delivery path.
   - Messages are normalized per item ID and semantic channel (`reasoning_summary`,
     `commentary`, and `answer`), distinguishing uncommitted `Mutable` snapshots
     (`in_progress`) from append-only `Streaming` prefixes and `Committed`
-    outputs (`status !== "in_progress"`, `end_turn === true`, finished
-    `thoughts` entries, or turn settlement). Uncommitted snapshot revisions,
+    outputs. Public answers commit once at successful turn completion;
+    a finished native message is a stable prefix, not a second turn boundary.
+    Later snapshots of the same answer update that one item with exact bytes,
+    including across intervening commentary and private messages. A prior
+    pre-tool draft may become commentary while unpublished; a later answer
+    of that native identity still owns its complete text. Commentary suffix
+    bookkeeping never truncates or rewrites the answer. With the current
+    ordered Responses encoder, later progress may queue behind an open answer;
+    activity signals continue and all public items retain their order.
+    Commentary
+    and summaries retain per-message completion (finished status, `end_turn`,
+    finished `thoughts` entries, or turn settlement). Uncommitted snapshot revisions,
     insertions, or deletions update in-place without failing settled streams.
   - Simultaneous `commentary` + `reasoning` + MCP progress passthrough:
     - Public interim progress messages (`channel === "commentary"`,
@@ -389,9 +399,17 @@ product's final normal-delivery path.
       Live completion and exact prepared-branch recovery construct the same
       native receipt. An exactly correlated terminal assistant message may
       establish native completion even when its public content is hidden or
-      unsupported; retain its native head with no public message identity and
-      unavailable output. Missing live output may use only the exact original
-      settled head recovery, never the latest answer after an earlier input.
+      unsupported. The native head and last public answer are independent
+      identities: an unrelated private node cannot erase a public answer or
+      public progress. Only reclassification of the same already published
+      message is a visibility contradiction. Retain the public answer's exact
+      identity separately from the terminal native head. Original recovery
+      follows that recorded head back to the recorded public message without
+      crossing another user/developer input; it never starts at a newer head
+      or substitutes another answer. Prepared recovery proves the original
+      input branch first and applies the same public-answer classification and
+      exact-byte extraction within that branch. With no eligible public output,
+      report unavailability independently of native settlement.
   - `cdp.rs` delivers structured `StreamEvent` items through a per-lane
     non-blocking `LaneMailbox` that coalesces rapid mutable snapshots per item
     without stalling sibling lanes and queues committed/terminal events

@@ -1241,11 +1241,14 @@
       msg.end_turn === true && Boolean(modelToken(msg.id));
   }
 
-  function publicAnswerIdentity(msg) {
-    // The identity does not depend on recoverable text. An empty answer,
-    // a public summary, and a private final have distinct projections but
-    // each native terminal head remains the same across completion/recovery.
-    return publicMessageKind(msg)?.kind === "answer" && modelToken(msg.id) ? msg.id : null;
+  function completedPublicAnswer(msg) {
+    if (publicMessageKind(msg)?.kind !== "answer" || !modelToken(msg.id) ||
+        msg.status !== "finished_successfully" ||
+        (msg.end_turn !== true && msg.channel !== "final")) return null;
+    // Native completion and public output have independent identities. Keep
+    // exact bytes, including whitespace; display-history excerpts are not a
+    // source for either live publication or original-result recovery.
+    return {message_id:msg.id, assistant_text:extractRawPartsText(msg) || ""};
   }
 
   function nativeSettlement(laneId, chatId, head, selection, state, messageId = null) {
@@ -1366,10 +1369,26 @@
     if (i!==prepared.inputs.length) return null;
     const final=chain.at(-1);
     const successful=completedNativeMessage(final);
-    const messageId=successful ? publicAnswerIdentity(final) : null;
-    const answer=messageId ? extractTextFromMessage(final) : null;
-    return {successful, message_id:messageId,
-      assistant_text:answer?.text || "", output_unavailable:successful && !answer};
+    const answer=successful ? chain.slice().reverse().map(completedPublicAnswer).find(Boolean) : null;
+    const text=answer?.assistant_text || "";
+    const available=Boolean(text.trim()) && text.length<=MAX_TEXT_CHARS;
+    return {successful, message_id:answer?.message_id || null,
+      assistant_text:available ? text : "", output_unavailable:successful && !available};
+  }
+
+  function originalPublicAnswer(conv,head,messageId) {
+    const seen=new Set();
+    // The saved head is the upper bound, not necessarily the answer itself.
+    // Never cross another input or substitute a later conversation result.
+    for (let id=head; modelToken(id) && !seen.has(id);) {
+      if (!Object.hasOwn(conv.mapping,id)) return null;
+      seen.add(id);
+      const node=conv.mapping[id],msg=node?.message;
+      if (msg?.id===messageId) return completedPublicAnswer(msg);
+      if (msg?.author?.role==="user" || msg?.author?.role==="developer") return null;
+      id=node?.parent;
+    }
+    return null;
   }
 
   function extractMissedRemoteTurns(conv, afterNodeId) {
@@ -1983,14 +2002,11 @@
         !conv.mapping || !Object.hasOwn(conv.mapping,durable.remote_head)) {
       return unavailable("durable_lane_output_scope_unconfirmed");
     }
-    const msg=conv.mapping[durable.remote_head]?.message;
-    if (!msg || msg.id!==durable.message_id || msg.status!=="finished_successfully" ||
-        (msg.end_turn!==true && msg.channel!=="final") || publicMessageKind(msg)?.kind !== "answer") {
-      return unavailable("durable_lane_output_unavailable");
-    }
+    const answer=originalPublicAnswer(conv,durable.remote_head,durable.message_id);
+    if (!answer) return unavailable("durable_lane_output_unavailable");
     // Recovery is the same public output authority as live completion, not a
     // display-history excerpt. Preserve exact bytes and the live item bound.
-    const text=extractRawPartsText(msg);
+    const text=answer.assistant_text;
     if (typeof text!=="string" || !text.trim()) return unavailable("durable_lane_output_unavailable");
     if (text.length>MAX_TEXT_CHARS) return unavailable("native_content_bound");
     return {...historical,output_unavailable:false,assistant_text:text};
@@ -2797,7 +2813,6 @@
       return false;
     };
 
-    const msgTextItemId = new Map();
     const committedMsgText = new Map();
     const activeExtItemId = new Map();
     const activeExtFullText = new Map();
@@ -2820,7 +2835,7 @@
     const commitText = (item) => {
       item.committed = true;
       if (item.kind === "reasoning_summary") noteCommittedReasoning(item.text);
-      else {
+      else if (item.kind === "commentary") {
         if (item.msgKey) {
           if (activeExtItemId.get(item.msgKey) === item.id) {
             const full = activeExtFullText.get(item.msgKey);
@@ -2833,7 +2848,7 @@
             committedMsgText.set(item.msgKey, item.text);
           }
         }
-        if (item.kind === "commentary") noteCommittedCommentary(item.text);
+        noteCommittedCommentary(item.text);
       }
       publishText(item);
     };
@@ -2853,13 +2868,17 @@
       for (const item of turn.items.values()) {
         if (item.committed || item.msgKey === currentMsgKey || item.kind === "tool_call") continue;
         if (item.kind === "answer") {
-          if (!promoteInterimAnswer) continue;
+          if (!promoteInterimAnswer || item.streamable) continue;
           // A draft may be a pre-tool report, despite channel=final. Once
           // promoted to append-only, its published phase cannot change.
-          if (!item.streamable) {
-            item.kind = "commentary";
-            changedAnswer = true;
-          }
+          turn.items.delete(item.id);
+          emitStream({kind:"item_remove",item_id:item.id});
+          if (turn.messageId === item.msgKey) turn.messageId = null;
+          item.kind = "commentary";
+          item.id = `commentary:${item.msgKey}`;
+          changedAnswer = true;
+          if (turn.items.has(item.id)) continue;
+          turn.items.set(item.id,item);
         }
         if (item.kind === "commentary" && committedCommentaryTexts.has(item.text.trim())) removeDraft(item);
         else commitText(item);
@@ -2891,11 +2910,17 @@
       }
       // Retain the latest raw answer and its already-published phase. Rust
       // holds non-append revisions until settlement and checks the projection.
-      const streamable = Boolean(existing?.streamable || (!committed && eligible && extendsPrior && text.length > existing.text.length));
+      // A native message can finish before the turn, then receive a fuller
+      // snapshot. Answers stay one append-only stream until onComplete;
+      // only the turn owner commits them. Commentary/summaries retain their
+      // existing per-message completion contract.
+      const finalCommit = committed && itemKind !== "answer";
+      const streamable = Boolean(existing?.streamable || (!finalCommit && eligible &&
+        (committed || (extendsPrior && text.length > existing.text.length))));
       if (existing && existing.kind === itemKind && existing.text === text && !committed && existing.streamable === streamable) return;
-      const item = { id: itemId, kind: itemKind, text, committed: Boolean(committed), msgKey, streamable };
+      const item = { id: itemId, kind: itemKind, text, committed: Boolean(finalCommit), msgKey, streamable };
       turn.items.set(itemId, item);
-      if (committed) commitText(item);
+      if (finalCommit) commitText(item);
       else publishText(item);
     };
 
@@ -2924,8 +2949,9 @@
       const msgKey = String(msg.id || turn.messageId || `anon_${turn.items.size}`);
       const msgCommitted = isMessageCommitted(msg);
       const projection = publicMessageKind(msg);
-      if (completedNativeMessage(msg) && !turn.publicOutputUnavailable && !turn.error) {
-        turn.messageId = publicAnswerIdentity(msg);
+      const answer=completedPublicAnswer(msg);
+      if (answer && !turn.publicOutputUnavailable && !turn.error) {
+        turn.messageId = answer.message_id;
       }
       if (!projection || projection.kind === "user") {
         // A later hidden or internal snapshot must not be promoted by the
@@ -2933,7 +2959,6 @@
         // fail closed rather than commit or repeat the underlying effect.
         if (msg.id) {
           nonPublicMessageKeys.add(msgKey);
-          if (completedNativeMessage(msg)) turn.publicOutputUnavailable = true;
           for (const item of turn.items.values()) {
             if (item.msgKey !== msgKey) continue;
             if (item.committed || item.streamable) {
@@ -3025,14 +3050,20 @@
         return;
       }
       if (msg.id && kind === "answer") turn.messageId = msg.id;
-      const isCommentary = kind === "commentary";
-      const targetKind = kind;
-      const targetCommitted = msgCommitted;
+      if (kind === "answer") {
+        // One answer identity owns every complete snapshot. Earlier public
+        // commentary is a separate phase, never a prefix to subtract here.
+        upsertTextItem(`answer:${msgKey}`,kind,raw,msgCommitted,msgKey,true,
+          msgCommitted || msg.channel === "final");
+        syncDerivedAssistantText();
+        return;
+      }
 
-      // Enforce one canonical item per ChatGPT message key: once a message has
-      // already been committed (e.g. promoted to commentary before a tool call),
-      // late status/closing snapshots of the same message never duplicate it;
-      // only genuine strict-suffix extensions emit an incremental follow-up item.
+      // Commentary already delivered before more work is append-only. Its
+      // incremental extensions do not own or truncate a later final answer.
+      removeDraft(turn.items.get(`answer:${msgKey}`));
+      if (turn.messageId === msgKey) turn.messageId = null;
+      syncDerivedAssistantText();
       const priorCommitted = committedMsgText.get(msgKey);
       if (priorCommitted !== undefined) {
         const trimmedRaw = truncate(raw);
@@ -3050,18 +3081,18 @@
             let extId = activeExtItemId.get(msgKey);
             if (!extId) {
               suffixSeq += 1;
-              extId = `${msgTextItemId.get(msgKey) || `answer:${msgKey}`}:ext:${suffixSeq}`;
+              extId = `commentary:${msgKey}:ext:${suffixSeq}`;
               activeExtItemId.set(msgKey, extId);
             }
             activeExtFullText.set(msgKey, trimmedRaw);
             upsertTextItem(
               extId,
-              targetKind,
+              "commentary",
               suffix,
-              targetCommitted,
+              msgCommitted,
               msgKey,
               true,
-              !isCommentary && msg.channel === "final",
+              false,
             );
             syncDerivedAssistantText();
           }
@@ -3069,20 +3100,7 @@
         return;
       }
 
-      let canonicalId = msgTextItemId.get(msgKey);
-      if (!canonicalId) {
-        canonicalId = isCommentary ? `commentary:${msgKey}` : `answer:${msgKey}`;
-        msgTextItemId.set(msgKey, canonicalId);
-      } else if (isCommentary && canonicalId === `answer:${msgKey}`) {
-        const prev = turn.items.get(canonicalId);
-        if (prev && !prev.committed) {
-          removeDraft(prev);
-          canonicalId = `commentary:${msgKey}`;
-          msgTextItemId.set(msgKey, canonicalId);
-        }
-      }
-      upsertTextItem(canonicalId, targetKind, raw, targetCommitted, msgKey, true,
-        !isCommentary && msg.channel === "final");
+      upsertTextItem(`commentary:${msgKey}`, "commentary", raw, msgCommitted, msgKey, true, false);
       syncDerivedAssistantText();
     };
 

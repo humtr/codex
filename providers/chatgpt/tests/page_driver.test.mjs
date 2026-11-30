@@ -1755,7 +1755,7 @@ test("streaming projects only public summaries, titles, recaps, commentary and a
     ["lane", "commentary:pre-1", "commentary", "Step 1 preamble", true],
     ["lane", "answer:ans-1", "answer", "Draft A", false],
     ["lane", "answer:ans-1", "answer", "Replaced 한국어  text", false],
-    ["lane", "answer:ans-1", "answer", "  Final 한국어 🚀 answer\nLine 2", true],
+    ["lane", "answer:ans-1", "answer", "  Final 한국어 🚀 answer\nLine 2", false],
   ]);
 
   callbacks.onComplete({reason:"done"});
@@ -1869,7 +1869,9 @@ test("prepared and ordinary completions recover only their exact public head wit
   for (const candidate of [false, true]) for (const scenario of [
     "exact", "later_head", "missing_head", "wrong_message", "hidden", "wrong_project",
     "wrong_account", "empty", "whitespace", "oversized", "private_terminal",
+    "private_tail", "intervening_input", "cyclic_tail", "disconnected_answer",
   ]) {
+    const tail=["private_tail","intervening_input","cyclic_tail","disconnected_answer"].includes(scenario);
     let callbacks, ready, readingFinal = false, reads = 0;
     const started = new Promise(resolve => { ready = resolve; });
     const final = {id:"original-head",author:{role:"assistant"},recipient:"all",channel:"final",
@@ -1885,11 +1887,15 @@ test("prepared and ordinary completions recover only their exact public head wit
         account_id:readingFinal && scenario === "wrong_account" ? "other-account" : "owner-account"})},
       "GET /backend-api/conversation/original-chat":{status:200,body:() => {
         reads++;
-        return {conversation_id:"original-chat",current_node:scenario === "later_head" ? "later-head" : "original-head",
+        return {conversation_id:"original-chat",current_node:scenario === "later_head" ? "later-head" : tail ? "private-tail" : "original-head",
           gizmo_id:scenario === "wrong_project" ? "g-p-other" : null,
           mapping:{...(scenario === "missing_head" ? {} : {"original-head":{parent:null,message:saved}}),
             "later-head":{parent:"original-head",message:{...final,id:"later-head",
-              content:{content_type:"text",parts:["UNRELATED_LATER_RESULT"]}}}}};
+              content:{content_type:"text",parts:["UNRELATED_LATER_RESULT"]}}},
+            ...(tail ? {"private-tail":{parent:scenario === "cyclic_tail" ? "private-tail" :
+              scenario === "disconnected_answer" ? "absent" : scenario === "intervening_input" ? "foreign-input" : "original-head",
+              message:{...final,id:"private-tail",channel:"analysis",content:{content_type:"text",parts:["PRIVATE_TAIL"]}}},
+              "foreign-input":{parent:"original-head",message:{id:"foreign-input",author:{role:"user"},content:{content_type:"text",parts:["Other request"]}}}} : {})}};
       }},
     },completionBehavior(args){callbacks=args;ready();return {streamRequestId:"owned-recovery-fixture"};}});
     const pending = env.driver.sendMessage({lane_id:"original-lane",owner_receipt_nonce:"original-nonce",
@@ -1905,13 +1911,15 @@ test("prepared and ordinary completions recover only their exact public head wit
         content:{content_type:"text",parts:["PRIVATE_MUST_NOT_LEAK"]}}}});
     callbacks.onDecodedEvent({update:{type:"message",conversationId:"original-chat",
       message:{...final,...(scenario === "private_terminal" ? {metadata:{is_visually_hidden_from_conversation:true}} : {})}}});
+    if (tail) callbacks.onDecodedEvent({update:{type:"message",conversationId:"original-chat",
+      message:{...final,id:"private-tail",channel:"analysis",content:{content_type:"text",parts:["PRIVATE_TAIL"]}}}});
     readingFinal = true;
     callbacks.onComplete({reason:"done"});
     const result = await pending;
-    const available = ["exact", "later_head"].includes(scenario);
+    const available = ["exact", "later_head", "private_tail"].includes(scenario);
     assert.equal(result.state,"settled",scenario);
     assert.equal(result.native_completed,true,scenario);
-    assert.equal(result.native_settlement.remote_head,"original-head",scenario);
+    assert.equal(result.native_settlement.remote_head,tail ? "private-tail" : "original-head",scenario);
     assert.equal(result.native_settlement.message_id,scenario === "private_terminal" ? null : "original-head",scenario);
     assert.equal(result.output_unavailable,!available,scenario);
     assert.equal(result.assistant_text,available ? answer : "",scenario);
@@ -1929,10 +1937,107 @@ test("prepared and ordinary completions recover only their exact public head wit
     assert.equal(env.startCalls.length,1,scenario);
     assert.equal(env.stopCalls.length,0,scenario);
     assert.equal(env.cancelCalls.length,0,scenario);
-    for (const marker of ["PRIVATE_MUST_NOT_LEAK", "UNRELATED_LATER_RESULT"]) {
+    for (const marker of ["PRIVATE_MUST_NOT_LEAK", "UNRELATED_LATER_RESULT", "PRIVATE_TAIL"]) {
       assert.ok(!JSON.stringify(result).includes(marker),scenario);
       assert.ok(!JSON.stringify(env.streamUpdates).includes(marker),scenario);
     }
+  }
+});
+
+test("a separate private terminal never replaces the public answer in live or prepared recovery",async()=>{
+  const answer=" \n# 공개 결과\n원래 공백과 줄바꿈을 보존한다.\n ";
+  for (const order of ["before","after","unpublished_reclassification"]) {
+    let args,ready;
+    const started=new Promise(resolve=>{ready=resolve;});
+    const me={status:200,body:{id:"owner-user",account_id:"owner-account"}};
+    const env=createMockEnv({apiMap:{"GET /backend-api/me":me},
+      completionBehavior(a){args=a;ready();return {streamRequestId:"mixed"};}});
+    const pending=env.driver.sendMessage({prompt:"Original task",lane_id:"mixed-lane",
+      owner_receipt_nonce:"mixed-nonce",push_events:true});
+    await started;
+    const publicMessage={id:"public-answer",author:{role:"assistant"},recipient:"all",channel:"final",
+      status:"finished_successfully",end_turn:true,content:{content_type:"text",parts:[answer]}};
+    const privateMessage={...publicMessage,id:"private-node",channel:"analysis",
+      content:{content_type:"text",parts:["PRIVATE_NOT_AN_ANSWER"]}};
+    const emit=message=>args.onDecodedEvent({update:{type:"message",conversationId:"mixed-chat",message}});
+    if (order==="unpublished_reclassification") emit({...publicMessage,id:"private-node",
+      status:"in_progress",end_turn:false,content:{content_type:"text",parts:["Unpublished draft"]}});
+    const messages=order==="after" ? [publicMessage,privateMessage] : [privateMessage,publicMessage];
+    messages.forEach(emit);
+    args.onComplete({reason:"done"});
+    const result=await pending;
+    assert.equal(result.output_unavailable,false,order);
+    assert.equal(result.assistant_text,answer,order);
+    assert.equal(result.native_settlement.message_id,"public-answer",order);
+    assert.equal(result.native_settlement.remote_head,messages.at(-1).id,order);
+    assert.deepEqual(Array.from(result.items,i=>i.text),[answer],order);
+    assert.ok(!JSON.stringify(env.streamUpdates).includes("PRIVATE_NOT_AN_ANSWER"),order);
+    const prepared=env.streamUpdates.find(e=>e.kind==="native_prepared").prepared;
+    const input=args.request.messages[0];
+    const mapping={[prepared.parent_id]:{parent:null,message:null},[input.id]:{parent:prepared.parent_id,message:input}};
+    let parent=input.id;
+    for(const message of messages){mapping[message.id]={parent,message};parent=message.id;}
+    const restored=createMockEnv({apiMap:{"GET /backend-api/me":me,
+      "GET /backend-api/conversation/mixed-chat/stream_status":{status:200,body:{status:"COMPLETE"}},
+      "GET /backend-api/conversation/mixed-chat":{status:200,body:{current_node:parent,gizmo_id:null,mapping}}}});
+    const recovered=await restored.driver.observeChat({lane_id:"mixed-lane",chat_id:"mixed-chat",
+      pending_native:{lane_id:"mixed-lane",nonce:"mixed-nonce",chat_id:"mixed-chat",prepared,temporary:false}});
+    assert.equal(recovered.state,"settled",order);
+    assert.notEqual(recovered.output_unavailable,true,order);
+    assert.equal(recovered.assistant_text,answer,order);
+    assert.deepEqual(JSON.parse(JSON.stringify(recovered.native_settlement)),JSON.parse(JSON.stringify(result.native_settlement)),order);
+    assert.equal(restored.startCalls.length,0);
+  }
+});
+
+test("one answer retains the final native snapshot and commits once at turn completion",async()=>{
+  for (const rewritten of [false,true]) {
+    let args,ready;
+    const started=new Promise(resolve=>{ready=resolve;});
+    const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"acc-1"}}},
+      completionBehavior(a){args=a;ready();return {streamRequestId:"answer-lifetime"};}});
+    const pending=env.driver.sendMessage({lane_id:"answer-lifetime",prompt:"Long task",push_events:true});
+    await started;
+    const emit=(id,text,channel="final",end_turn=true)=>args.onDecodedEvent({update:{type:"message",
+      conversationId:"long-chat",message:{id,author:{role:"assistant"},recipient:"all",channel,
+        status:"finished_successfully",end_turn,content:{content_type:"text",parts:[text]}}}});
+    const short="# 상세 비교\n"+"이미 확인한 내용. ".repeat(70);
+    const final=(rewritten ? "수정한 서두\n" : short)+"\n| 항목 | 근거 | 평가 |\n"+"| 구현 | 실제 비교 | 통합 가능 |\n".repeat(600)+"\n ";
+    emit("answer",short);
+    emit("progress","도구 실행 결과를 확인합니다.","commentary",false);
+    emit("private-before","PRIVATE_BEFORE","analysis");
+    emit("answer",final);
+    emit("private-after","PRIVATE_AFTER","analysis");
+    assert.equal(env.streamUpdates.filter(e=>e.item_kind==="answer" && e.committed).length,0);
+    args.onComplete({reason:"done"});
+    const result=await pending;
+    assert.equal(result.assistant_text,final);
+    assert.equal(result.native_settlement.remote_head,"private-after");
+    assert.equal(result.native_settlement.message_id,"answer");
+    assert.deepEqual(Array.from(result.items.filter(i=>i.kind==="answer"),i=>i.text),[final]);
+    assert.equal(env.streamUpdates.filter(e=>e.item_kind==="answer" && e.committed).length,1);
+    assert.ok(!JSON.stringify(result).includes("PRIVATE_"));
+  }
+});
+
+test("an accepted commentary phase retires its answer draft without owning a later final answer",async()=>{
+  for (const laterAnswer of [false,true]) {
+    const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"acc-1"}}},
+      completionBehavior(args){
+        const emit=(text,channel,status,end_turn)=>args.onDecodedEvent({update:{type:"message",conversationId:"phase-chat",
+          message:{id:"same-message",author:{role:"assistant"},recipient:"all",channel,status,end_turn,
+            content:{content_type:"text",parts:[text]}}}});
+        emit("Unpublished answer draft","final","in_progress",false);
+        emit("Visible progress","commentary","finished_successfully",true);
+        if(laterAnswer) emit("Complete independent final answer","final","finished_successfully",true);
+        args.onComplete({reason:"done"});return {streamRequestId:"phase-stream"};
+      }});
+    const result=await env.driver.sendMessage({prompt:"Task",lane_id:"phase-lane",push_events:true});
+    assert.equal(result.output_unavailable,false);
+    assert.equal(result.assistant_text,laterAnswer ? "Complete independent final answer" : "");
+    assert.equal(result.message_id,laterAnswer ? "same-message" : null);
+    assert.deepEqual(Array.from(result.items,i=>[i.kind,i.text]),[
+      ["commentary","Visible progress"],...(laterAnswer ? [["answer","Complete independent final answer"]] : [])]);
   }
 });
 
@@ -1969,7 +2074,7 @@ test("live and recovered native completion preserve the same receipt independent
     args.onComplete({reason:"done"});
     const result=await pending;
     assert.equal(result.state,"settled");
-    assert.equal(result.output_unavailable,suppressed || emptyAnswer);
+    assert.equal(result.output_unavailable,(suppressed && !earlierPublic) || emptyAnswer);
     assert.equal(result.items.some(i=>i.text.includes("without final answer")),!suppressed&&!emptyAnswer);
     const finished=live.streamUpdates.filter(e=>e.kind==="native_finished");
     assert.equal(finished.length,1);
@@ -1979,7 +2084,7 @@ test("live and recovered native completion preserve the same receipt independent
     assert.equal(receipt.remote_head,"native-head");
     const retained=await live.driver.observeChat({lane_id:"original-lane",chat_id:"original-chat",local_only:true});
     assert.equal(retained.state,"settled");
-    assert.equal(retained.output_unavailable,suppressed || emptyAnswer);
+    assert.equal(retained.output_unavailable,(suppressed && !earlierPublic) || emptyAnswer);
     assert.equal(retained.assistant_text,"");
     assert.equal(live.streamUpdates.some(e=>e.kind==="item_upsert"),earlierPublic||(!suppressed&&(!emptyAnswer||Boolean(publicText))));
 
@@ -2407,7 +2512,7 @@ test("HTTP 429 without Retry-After header enforces default cooldown across readC
   assert.ok(Number(sendDuringCooldown.retry_after) > 0);
 });
 
-test("resumed extension after early commit reuses one ext item instead of duplicating chunks", async () => {
+test("a pre-tool draft remains commentary and the final answer retains its complete native text", async () => {
   const { driver } = createMockEnv({
     apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "acc-1" } } },
     completionBehavior({ onDecodedEvent, onComplete }) {
@@ -2455,10 +2560,10 @@ test("resumed extension after early commit reuses one ext item instead of duplic
   const settled = await driver.sendMessage({ lane_id: "ext-lane", prompt: "go", push_events: true });
   assert.equal(settled.state, "settled");
   const visible = settled.items.filter((i) => i.kind === "answer" || i.kind === "commentary");
-  assert.equal(visible.length, 3, `expected 3 items (initial + commentary + single resumed ext), got ${visible.length}`);
+  assert.equal(visible.length, 3, `expected 3 items (initial progress + commentary + complete answer), got ${visible.length}`);
   assert.equal(visible[0].text, "Part 1.");
   assert.equal(visible[1].text, "Checking details...");
-  assert.equal(visible[2].text, "Part 2 grows completely.");
+  assert.equal(visible[2].text, "Part 1.\nPart 2 grows completely.");
 });
 
 test("continuation syncs advanced ChatGPT App current_node and surfaces missed turns as commentary", async () => {

@@ -690,6 +690,7 @@ mod tests {
 
     mod legacy_context;
     mod local_stock;
+    mod native_projection;
     mod producer_lineage;
     mod structured_output;
     mod title_policy;

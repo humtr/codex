@@ -1,0 +1,51 @@
+// Synthetic Native callbacks through the unmodified production page driver.
+// Reuse the existing account-free AppHost fixture; never contact a backend.
+import fs from "node:fs";
+import vm from "node:vm";
+import { webcrypto } from "node:crypto";
+
+const source = fs.readFileSync(new URL("../../src/page_driver.js", import.meta.url), "utf8");
+const tests = fs.readFileSync(new URL("../page_driver.test.mjs", import.meta.url), "utf8");
+const start = tests.indexOf("const modelQuery");
+const end = tests.indexOf("// Only fixture clocks");
+if (start < 0 || end <= start) throw new Error("AppHost fixture is unavailable");
+const createMockEnv = Function("vm", "webcrypto", "DRIVER_SRC",
+  tests.slice(start, end) + ";return createMockEnv;")(vm, webcrypto, source);
+const scenario = process.argv[2];
+if (!["long_extension", "rewritten_answer", "json_extension", "commentary_answer", "promoted_draft"].includes(scenario)) {
+  throw new Error("Unknown native projection fixture");
+}
+const expected = scenario === "json_extension"
+  ? ' \n{"result":"' + "public-value-".repeat(1400) + '","count":1400}\n '
+  : Array.from({length:400}, (_, i) => `row ${String(i).padStart(4,"0")} | 공개 답변 | exact public response bytes\n`).join("");
+const initial = ["rewritten_answer", "commentary_answer"].includes(scenario)
+  ? "A previous message which was already visible." : expected.slice(0, 1037);
+const message = (id, text, extra = {}) => ({id, author:{role:"assistant"}, recipient:"all",
+  channel:"final", status:"finished_successfully", end_turn:true,
+  content:{content_type:"text",parts:[text]}, ...extra});
+const env = createMockEnv({
+  apiMap:{"GET /backend-api/me":{status:200,body:{id:"fixture-user",account_id:"fixture-account"}}},
+  completionBehavior(args) {
+    queueMicrotask(() => {
+      const emit = message => args.onDecodedEvent({update:{type:"message",conversationId:"projection-chat",message}});
+      emit(message("public-answer", initial, scenario === "commentary_answer"
+        ? {channel:"commentary",end_turn:false}
+        : scenario === "promoted_draft" ? {status:"in_progress",end_turn:false} : {}));
+      emit(message("tool-progress", "", {recipient:"TermuxShell.termux_shell", end_turn:false,
+        content:{content_type:"code",text:'{"command":"synthetic fixture only"}'}}));
+      emit(message("public-progress", "Checking the rest of the response.", {channel:"commentary",end_turn:false}));
+      emit(message("public-answer", expected));
+      emit(message("private-terminal", "SYNTHETIC_PRIVATE_MUST_NOT_LEAK", {
+        channel:"analysis", metadata:{is_visually_hidden_from_conversation:true}}));
+      args.onComplete({reason:"done"});
+    });
+    return {streamRequestId:"projection-stream"};
+  },
+});
+const settled = await env.driver.sendMessage({prompt:"Return the synthetic fixture response.",
+  model:"gpt-6-2-thinking",reasoning_effort:"max",lane_id:"projection-lane",
+  owner_receipt_nonce:"projection-nonce",push_events:true,wait_ms:0});
+const events = env.streamUpdates.filter(event =>
+  ["activity","item_upsert","item_remove","turn_completed"].includes(event.kind));
+process.stdout.write(JSON.stringify({expected,initial,settled,events,
+  starts:env.startCalls.length,stops:env.stopCalls.length,cancels:env.cancelCalls.length}));
