@@ -643,9 +643,9 @@ impl CdpDriver {
         // One current embedded owner generation fences both native
         // execution and metadata effects before invoking stale code.
         let method_guard = if method == "renameChat" {
-            "if (globalThis.__termuxChatGptDriver.selectionAuthorityVersion !== 9) return {state:'error',error:'model_authority_generation_mismatch',pre_dispatch:true}; if (globalThis.__termuxChatGptDriver.titleAuthorityVersion !== 2) return {state:'error',error:'title_authority_generation_mismatch',pre_dispatch:true};"
+            "if (globalThis.__termuxChatGptDriver.selectionAuthorityVersion !== 10) return {state:'error',error:'model_authority_generation_mismatch',pre_dispatch:true}; if (globalThis.__termuxChatGptDriver.titleAuthorityVersion !== 2) return {state:'error',error:'title_authority_generation_mismatch',pre_dispatch:true};"
         } else if matches!(method, "sendMessage" | "observeChat") {
-            "if (globalThis.__termuxChatGptDriver.selectionAuthorityVersion !== 9) return {state:'error',error:'model_authority_generation_mismatch',pre_dispatch:true};"
+            "if (globalThis.__termuxChatGptDriver.selectionAuthorityVersion !== 10) return {state:'error',error:'model_authority_generation_mismatch',pre_dispatch:true};"
         } else {
             ""
         };
@@ -1382,7 +1382,7 @@ mod original_owner_tests {
         use std::io::Write as _;
         use std::process::{Command, Stdio};
 
-        for version in [8, 9] {
+        for version in [9, 10] {
             let dir = fixture_dir("page-generation");
             let store = Arc::new(ResponseThreadMap::open(&dir).unwrap());
             let (driver, mut peer, _) = attached_fixture(store.clone(), &dir);
@@ -1441,14 +1441,14 @@ process.stdout.write(JSON.stringify({value,calls}));
                 String::from_utf8_lossy(&output.stderr)
             );
             let evaluated: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(evaluated["calls"], if version == 8 { 0 } else { 1 });
+            assert_eq!(evaluated["calls"], if version == 9 { 0 } else { 1 });
             reply(&mut peer, &request, evaluated["value"].clone()).await;
             let result = sending.await.unwrap();
             assert_eq!(result["state"], "error");
             assert_eq!(result["pre_dispatch"], true);
             assert_eq!(
                 result["error"],
-                if version == 8 {
+                if version == 9 {
                     "model_authority_generation_mismatch"
                 } else {
                     "owned_fixture_rejection"

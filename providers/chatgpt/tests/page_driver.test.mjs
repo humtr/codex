@@ -45,7 +45,7 @@ function snapshot(head, project = null) {
     message:{id:head,author:{role:"assistant"},content:{content_type:"text",parts:["Fixture"]}}}}};
 }
 
-function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, afterBackendCall = () => {}, catalog = fixtureCatalog(), preparationAck = (event,ack)=>ack(true) } = {}) {
+function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, timers = {setTimeout,clearTimeout}, afterBackendCall = () => {}, catalog = fixtureCatalog(), preparationAck = (event,ack)=>ack(true) } = {}) {
   const startCalls = [];
   const cancelCalls = [];
   const stopCalls = [];
@@ -128,7 +128,7 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
         sandbox.__termuxChatGptDriver.ackNativePreparation({lane_id:event.lane_id,nonce:event.nonce,ok}));
     },
     fetch: async (reqUrl, opts = {}) => {
-      afterBackendCall();
+      afterBackendCall(reqUrl, opts);
       const key = `${(opts.method || "GET").toUpperCase()} ${reqUrl}`;
       const modelRequest = [modelQuery(), modelQuery(true)].some(p => reqUrl === "/backend-api" + p);
       const hit = apiMap[key] || apiMap[reqUrl] ||
@@ -144,8 +144,9 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
         text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
       };
     },
-    setTimeout,
-    clearTimeout,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    performance: {now},
     AbortController,
     Intl,
     URL,
@@ -155,6 +156,80 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
   sandbox.globalThis = sandbox;
   vm.runInNewContext(DRIVER_SRC, sandbox);
   return { driver: sandbox.__termuxChatGptDriver, startCalls, cancelCalls, stopCalls, streamUpdates };
+}
+
+// Only fixture clocks/timers are controlled; production budget code runs intact.
+function controlledClock() {
+  let time=100_000,next=0;
+  const pending=new Map(),scheduled=[];
+  return {
+    now:()=>time,
+    elapse(ms){time+=ms;},
+    setTimeout(fn,delay){
+      const id=++next;
+      pending.set(id,{at:time+delay,fn});scheduled.push({at:time,delay});return id;
+    },
+    clearTimeout(id){pending.delete(id);},
+    scheduled,
+    pending(){return [...pending].map(([id,x])=>({id,remaining:x.at-time}));},
+    async drain(){await new Promise(setImmediate);},
+    async advance(ms){
+      time+=ms;
+      for(;;){
+        const due=[...pending].filter(([,x])=>x.at<=time).sort((a,b)=>a[1].at-b[1].at||a[0]-b[0]);
+        if(!due.length)break;
+        for(const [id,x] of due){if(pending.delete(id))x.fn();}
+        await new Promise(setImmediate);
+      }
+    },
+  };
+}
+
+function coldProjectFixture({latency=0,holdAck=false}={}) {
+  const clock=controlledClock(),trace=[];
+  const account="cold-account",user="cold-user",project="g-p-cold",chat="cold-chat",head="cold-head";
+  const state={account,user,project,head,meStatus:200,directAccount:false};
+  let acknowledge;
+  const env=createMockEnv({now:clock.now,timers:clock,
+    apiMap:{
+      "GET /backend-api/me":{status:()=>state.meStatus,
+        body:()=>({id:state.user,...(state.directAccount?{account_id:state.account}:{})})},
+      "GET /backend-api/accounts/check/v4-2023-04-27":{status:200,
+        body:{accounts:{[account]:{account:{account_id:account}}},account_ordering:[account]}},
+      [`GET /backend-api/gizmos/${project}`]:{status:200,
+        body:{gizmo:{gizmo:{id:project,display:{name:"Owned cold fixture"}}}}},
+      [`GET /backend-api/conversation/${chat}`]:{status:200,body:()=>snapshot(state.head,state.project)},
+      [`GET /backend-api/conversation/${chat}/stream_status`]:{status:200,body:{status:"COMPLETE"}},
+    },
+    afterBackendCall(url,opts){
+      trace.push({kind:"fetch",url,time:clock.now(),account:opts.headers?.["X-OpenAI-Expected-Account-Id"]??null});
+      clock.elapse(latency);
+    },
+    preparationAck(event,ack){
+      trace.push({kind:"prepared",time:clock.now(),event,starts:env.startCalls.length});
+      acknowledge=ok=>{trace.push({kind:"ack",ok,time:clock.now()});ack(ok);};
+      if(!holdAck)acknowledge(true);
+    },
+    completionBehavior(args){
+      trace.push({kind:"start",time:clock.now()});
+      args.onUpdate({type:"message",conversationId:chat,message:{id:"cold-answer",author:{role:"assistant"},
+        recipient:"all",channel:"final",status:"finished_successfully",content:{content_type:"text",parts:["Owned fixture answer"]}}});
+      args.onComplete({reason:"done"});return {streamRequestId:"cold-stream"};
+    },
+  });
+  const pins={expected_account_id:account,expected_user_id:user};
+  const request={...pins,project_id:project,strict_project:true,chat_id:chat,frozen_original_parent:true,
+    lane_id:"cold-lane",owner_receipt_nonce:"cold-nonce",model:"gpt-6-2-thinking",reasoning_effort:"max",wait_ms:1000,
+    native_candidate:{parent_message_id:head,messages:[
+      {id:"quoted",role:"developer",hidden:true,parts:["Historical nonacting context"]},
+      {id:"current",role:"user",parts:["Only this fresh input is active"]},
+      {id:"guide",role:"developer",one_turn:true,parts:["Current guidance"]},
+    ]}};
+  return {clock,trace,env,state,request,account,project,chat,head,
+    acknowledge:ok=>acknowledge(ok),
+    prepare:()=>env.driver.readProject({...pins,project_id:project,metadata_only:true}),
+    metered:()=>trace.filter(x=>x.kind==="fetch"&&!x.url.endsWith("/me")),
+  };
 }
 
 test("page_driver status, chats, linear branch read (no private thoughts), projects, project send, and tool callback parsing", async () => {
@@ -2473,43 +2548,30 @@ test("continuation syncs advanced ChatGPT App current_node and surfaces missed t
   assert.doesNotMatch(syncItem.text, /Hidden sync preamble/);
 });
 
-test("one conversation fetch serves concurrent reads and read admission fails fast at the burst and minute limits", async () => {
-  let time = 100_000;
-  let fetches = 0;
-  const { driver } = createMockEnv({
-    now: () => time,
-    afterBackendCall: () => { fetches++; },
-    apiMap: {
-      "GET /backend-api/conversation/original": { status: 200, body: { mapping: {}, title: "Original" } },
-      "GET /backend-api/me": { status: 200, body: { account_id: "fixture" } },
-    },
-  });
-  const reads = await Promise.all([driver.readChat({chat_id: "original", limit: 1}),
-    driver.readChat({chat_id: "original", limit: 2})]);
-  assert.deepEqual(reads.map(read => read.state), ["ok", "ok"]);
-  assert.equal(fetches, 1);
-  for (let index = 0; index < 4; index++) await driver.readChat({ chat_id: "original" });
-  assert.equal(fetches, 5);
-  const burst = await driver.readChat({ chat_id: "original" });
-  assert.equal(burst.error, "local_rate_limit");
-  assert.equal(burst.retry_after, "2");
-  assert.equal(fetches, 5);
-
-  for (let index = 0; index < 20; index++) {
-    time += 2000;
-    assert.equal((await driver.readChat({ chat_id: "original" })).state, "ok");
-  }
-  time += 2000;
-  const minute = await driver.readChat({ chat_id: "original" });
-  assert.equal(minute.error, "local_rate_limit");
-  assert.equal(minute.retry_after, "18");
-  assert.equal(fetches, 25);
-  const status = await driver.status({ account_only: true });
-  assert.equal(status.auth_state, "authenticated");
-  assert.equal(status.rate_limiter.read.rejected, 2);
-  assert.equal(fetches, 26);
-  time += 18000;
-  assert.equal((await driver.readChat({ chat_id: "original" })).state, "ok");
+test("coalesced reads pace one full refill while the rolling-minute limit remains immediate", async () => {
+  const clock=controlledClock();let fetches=0;
+  const {driver}=createMockEnv({now:clock.now,timers:clock,afterBackendCall:()=>{fetches++;},
+    apiMap:{
+      "GET /backend-api/conversation/original":{status:200,body:{mapping:{},title:"Original"}},
+      "GET /backend-api/me":{status:200,body:{account_id:"fixture"}},
+    }});
+  const reads=await Promise.all([driver.readChat({chat_id:"original",limit:1}),driver.readChat({chat_id:"original",limit:2})]);
+  assert.deepEqual(reads.map(x=>x.state),["ok","ok"]);assert.equal(fetches,1);
+  for(let i=0;i<4;i++)await driver.readChat({chat_id:"original"});assert.equal(fetches,5);
+  let pacedResult;const paced=driver.readChat({chat_id:"original"}).then(x=>{pacedResult=x;});
+  await clock.drain();assert.equal(pacedResult,undefined);assert.equal(fetches,5);
+  assert.deepEqual(clock.pending().map(x=>x.remaining),[2000]);
+  await clock.advance(1999);assert.equal(pacedResult,undefined);assert.equal(fetches,5);
+  await clock.advance(1);await paced;assert.equal(pacedResult.state,"ok");assert.equal(fetches,6);
+  for(let i=0;i<19;i++){await clock.advance(2000);assert.equal((await driver.readChat({chat_id:"original"})).state,"ok");}
+  assert.equal(fetches,25);await clock.advance(2000);
+  const minute=await driver.readChat({chat_id:"original"});
+  assert.equal(minute.error,"local_rate_limit");assert.equal(minute.retry_after,"18");assert.equal(fetches,25);
+  assert.equal(clock.pending().length,0,"minute cap never queues another wait");
+  const status=await driver.status({account_only:true});
+  assert.equal(status.rate_limiter.read.waited,1);assert.equal(status.rate_limiter.read.rejected,1);
+  assert.equal(fetches,26,"exempt identity check remains available");
+  await clock.advance(18000);assert.equal((await driver.readChat({chat_id:"original"})).state,"ok");
 });
 
 test("send admission enforces burst and minute and wakes once per accepted Orch turn", async () => {
@@ -2956,4 +3018,89 @@ test("quoted rejected history remains nonacting while a fresh user passes curren
   const quoted=request.messages[0];assert.equal(quoted.author.role,"developer");assert.equal(quoted.metadata.is_visually_hidden_from_conversation,true);
   assert.deepEqual(JSON.parse(quoted.content.parts[1]),context);
   assert.equal((await env.driver.observeChat({lane_id:"blocked-new",local_only:true})).error,"local_rate_limit");
+});
+
+
+test("cold scoped project send completes six required reads after one refill and only then ACK", async()=>{
+  for(const latency of [0,25]){
+    const f=coldProjectFixture({latency,holdAck:true});
+    assert.equal((await f.prepare()).state,"ok");
+    let result;const pending=f.env.driver.sendMessage(f.request).then(x=>{result=x;});
+    await f.clock.drain();
+    assert.equal(result,undefined);assert.equal(f.env.startCalls.length,0);
+    assert.equal(f.trace.some(x=>x.kind==="prepared"),false);
+    const waiting=f.clock.pending();assert.equal(waiting.length,1);
+    assert.ok(waiting[0].remaining>1500&&waiting[0].remaining<=2000);
+    assert.equal(f.metered().length,5,"final fresh conversation read must still be pending");
+    await f.clock.advance(waiting[0].remaining-1);
+    assert.equal(result,undefined);assert.equal(f.metered().length,5);
+    await f.clock.advance(1);
+    const expected=["/accounts/check/v4-2023-04-27",`/gizmos/${f.project}`,`/conversation/${f.chat}`,
+      modelQuery(true),`/conversation/${f.chat}/stream_status`,`/conversation/${f.chat}`];
+    assert.deepEqual(f.metered().map(x=>x.url),expected.map(x=>"/backend-api"+x));
+    for(const read of f.metered().slice(1))assert.equal(read.account,f.account);
+    const prepared=f.trace.find(x=>x.kind==="prepared");assert.ok(prepared);
+    assert.equal(prepared.starts,0);assert.equal(f.env.startCalls.length,0,"held ACK forbids start after fresh checks");
+    assert.equal(prepared.event.prepared.parent_id,f.head);
+    assert.equal(prepared.event.prepared.selection.model,"gpt-6-2-thinking");
+    assert.equal(prepared.event.prepared.selection.thinking_effort,"max");
+    f.acknowledge(true);await pending;
+    assert.equal(result.state,"settled",JSON.stringify(result));assert.equal(f.env.startCalls.length,1);
+    const order=f.trace.map(x=>x.kind);assert.ok(order.lastIndexOf("fetch")<order.indexOf("prepared"));
+    assert.ok(order.indexOf("prepared")<order.indexOf("ack")&&order.indexOf("ack")<order.indexOf("start"));
+    const request=f.env.startCalls[0].request;
+    assert.equal(request.parent_message_id,f.head);assert.equal(request.gizmo_id,f.project);
+    assert.deepEqual(JSON.parse(JSON.stringify(request.messages.map(x=>x.author.role))),["developer","user","developer"]);
+    const status=await f.env.driver.status({account_only:true});
+    assert.deepEqual(JSON.parse(JSON.stringify(status.rate_limiter)),{
+      read:{burst:5,refill_per_sec:0.5,per_minute:25,waited:1,rejected:0},
+      send:{burst:3,refill_per_sec:0.2,per_minute:10,waited:0,rejected:0},
+    });
+  }
+});
+
+test("full-refill read pacing preserves stop, head, project, identity, selection expiry and cooldown fences", async()=>{
+  for(const mode of ["stop","head","project","account","selection-expired","cooldown","ack-denied"]){
+    const f=coldProjectFixture({holdAck:mode==="ack-denied"});
+    assert.equal((await f.prepare()).state,"ok");
+    let result;const pending=f.env.driver.sendMessage(f.request).then(x=>{result=x;});
+    await f.clock.drain();assert.equal(result,undefined);assert.equal(f.metered().length,5);
+    assert.equal(f.env.startCalls.length,0);assert.equal(f.trace.some(x=>x.kind==="prepared"),false);
+    if(mode==="stop")await f.env.driver.stopGeneration({lane_id:f.request.lane_id});
+    if(mode==="head")f.state.head="changed-head";
+    if(mode==="project")f.state.project="g-p-changed";
+    if(mode==="account"){
+      f.state.account="changed-account";f.state.directAccount=true;
+      await f.env.driver.status({account_only:true});
+    }
+    if(mode==="selection-expired")f.clock.elapse(60_001); // delayed event loop cannot preserve expired catalog authority
+    if(mode==="cooldown"){
+      f.state.meStatus=429;await f.env.driver.status({account_only:true});
+    }
+    await f.clock.advance(2000);
+    if(mode==="ack-denied")f.acknowledge(false);
+    await pending;
+    assert.equal(f.env.startCalls.length,0,mode);assert.equal(result.pre_dispatch,true,mode);
+    const expected={head:"conversation_changed",project:"conversation_changed",account:"model_authority_changed",
+      "selection-expired":"model_authority_changed",cooldown:"backend_http_429","ack-denied":"native_preparation_unconfirmed"};
+    if(mode==="stop")assert.equal(result.state,"stopped");else assert.equal(result.error,expected[mode],mode+": "+JSON.stringify(result));
+    if(mode!=="ack-denied")assert.equal(f.trace.some(x=>x.kind==="prepared"),false,mode);
+    assert.equal(f.env.streamUpdates.some(x=>x.kind==="native_finished"&&x.dispatched===true),false,mode);
+  }
+});
+
+test("a complete read refill keeps four waiters bounded and grants only one available token", async()=>{
+  const clock=controlledClock();let fetches=0;const apiMap={"GET /backend-api/me":{status:200,body:{account_id:"fixture"}}};
+  for(const id of ["drain","w1","w2","w3","w4","overflow"])apiMap[`GET /backend-api/conversation/${id}`]={status:200,body:{mapping:{},title:id}};
+  const env=createMockEnv({now:clock.now,timers:clock,apiMap,afterBackendCall:()=>{fetches++;}});
+  for(let i=0;i<5;i++)assert.equal((await env.driver.readChat({chat_id:"drain"})).state,"ok");
+  const waiting=["w1","w2","w3","w4"].map(chat_id=>env.driver.readChat({chat_id}));
+  await clock.drain();assert.equal(clock.pending().length,4);
+  const overflow=await env.driver.readChat({chat_id:"overflow"});
+  assert.equal(overflow.error,"local_rate_limit");assert.equal(overflow.retry_after,"2");assert.equal(fetches,5);
+  await clock.advance(2000);const results=await Promise.all(waiting);
+  assert.equal(results.filter(x=>x.state==="ok").length,1);assert.equal(results.filter(x=>x.error==="local_rate_limit").length,3);
+  assert.equal(fetches,6);assert.equal(clock.pending().length,0,"a losing waiter cannot loop or borrow a token");
+  const status=await env.driver.status({account_only:true});
+  assert.equal(status.rate_limiter.read.waited,4);assert.equal(status.rate_limiter.read.rejected,4);
 });
