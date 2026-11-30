@@ -659,6 +659,7 @@ mod tests {
     mod legacy_context;
     mod local_stock;
     mod structured_output;
+    mod title_policy;
 
     struct MockDriver {
         last_rename: Mutex<Option<Value>>,
@@ -1530,8 +1531,16 @@ mod tests {
             reply["assistant_text"] = json!("fixture answer");
             let driver = MockDriver::new(reply);
             let router = original_fixture_router(store.clone(), driver.clone(), history.clone());
-            let body = json!({"input":"fixture input","stream":false});
-            let meta = utility.then(|| stock_meta("temp-thread", "temp-turn", "thread_title"));
+            let mut body = json!({"input":"fixture input","stream":false});
+            let meta = utility.then(|| {
+                let metadata = json!({"request_kind":"memory","thread_source":"memory_consolidation",
+                    "turn_id":"temp-turn","root_turn_id":"temp-turn"});
+                body["client_metadata"] = json!({"thread_id":"temp-thread","session_id":"temp-thread",
+                    "turn_id":"temp-turn","root_turn_id":"temp-turn",
+                    "x-codex-installation-id":"fixture-install","x-codex-window-id":"temp-thread:0",
+                    "x-codex-turn-metadata":metadata.to_string()});
+                metadata
+            });
             let (status, result) = original_fixture_call(
                 router.clone(),
                 "fixture",
@@ -3617,10 +3626,7 @@ wire_api = "responses"
                 {"role": "developer", "content": [{"type": "input_text", "text": "## Memory Writing Agent: Phase 1"}]}
             ]
         });
-        for (i, source) in ["memory_consolidation", "memories", "thread_title"]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, source) in ["memory_consolidation", "memories"].into_iter().enumerate() {
             let mut request_body = mem_body.clone();
             let metadata = if source == "memory_consolidation" {
                 // The real phase-one producer is detached request_kind=memory;
@@ -3688,6 +3694,8 @@ wire_api = "responses"
 
     #[tokio::test]
     async fn utility_projection_bypass_is_exact_for_title_memory_guardian() {
+        // This cfg(test)-only projector exercises byte handling. Restricted
+        // utilities are refused by the production original-operation handler.
         let raw = "  <badge color=\"success\">literal</badge> {metric.value}\n끝 ✅  ";
         let driver = MockDriver::new(json!({
             "state": "settled",
@@ -3763,10 +3771,7 @@ wire_api = "responses"
             "fixture-control-token".into(),
             Arc::new(RwLock::new(None)),
         );
-        for (i, source) in ["thread_title", "memory_generation", "user"]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, source) in ["memory_generation", "user"].into_iter().enumerate() {
             let meta = stock_meta(&format!("fixture-{i}"), "turn", source);
             let body = json!({"input":"Generate a concise task title","stream":false,"model":"future-reasoner",
                 "reasoning":{"effort":"future-power"},"client_metadata":{"x-codex-turn-metadata":meta.to_string()}});
@@ -3823,6 +3828,7 @@ wire_api = "responses"
         let driver = MockDriver::new(json!({"state":"settled","assistant_text":"must not run"}));
         let router = original_fixture_router(store.clone(), driver.clone(), history);
         for (source, kind) in [
+            ("thread_title", None),
             ("guardian_review", Some("guardian")),
             ("subagent", Some("review")),
             ("memory_consolidation", None),
@@ -4802,6 +4808,7 @@ wire_api = "responses"
 
     #[tokio::test]
     async fn utility_input_uses_common_typed_projection_without_silent_loss() {
+        // Projector coverage does not qualify production title permissions.
         let driver = MockDriver::new(json!({"state":"settled","assistant_text":"unused"}));
         let threads = Arc::new(crate::responses::ResponseThreadMap::default());
         for input in [
@@ -4859,7 +4866,7 @@ wire_api = "responses"
     }
 
     #[tokio::test]
-    async fn upstream_body_metadata_protects_structured_title() {
+    async fn upstream_body_metadata_preserves_title_identity_before_policy_gate() {
         let raw = r#"{"title":"<badge>literal</badge>"}"#;
         let driver = MockDriver::new(json!({
             "state":"settled", "chat_id":"conv-title", "assistant_text":raw,
@@ -4902,13 +4909,11 @@ wire_api = "responses"
                 .unwrap(),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let output: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
-        assert_eq!(output["output"][0]["content"][0]["text"], raw);
-        let sent = driver.last_send.lock().unwrap().clone().unwrap();
-        assert_eq!(sent["temporary"], true);
-        assert!(sent["chat_id"].is_null());
+        assert_eq!(output["error"], "native_execution_policy_unavailable");
+        assert!(driver.last_send.lock().unwrap().is_none());
     }
 
     #[tokio::test]

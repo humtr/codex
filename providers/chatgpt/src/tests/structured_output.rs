@@ -47,6 +47,12 @@ fn guardian_format() -> Value {
 async fn structured_output_upstream_schemas_preserve_exact_bytes_in_json_and_sse() {
     let cases = [
         (guardian_format(), " \n{\"outcome\":\"allow\"}\n"),
+        // Official 0.172 tui/src/app/thread_title.rs schema, submitted as an
+        // ordinary request. This proves JSON delivery, not title permissions.
+        (json!({"type":"json_schema","name":"codex_output_schema","strict":true,"schema":{
+            "type":"object","properties":{"title":{"type":"string","minLength":1,"maxLength":36}},
+            "required":["title"],"additionalProperties":false}}),
+            "{\"title\":\"<badge>literal</badge>\"}"),
         // Official 0.172 memories/write/src/phase1_output.rs V1 and V2.
         (json!({"type":"json_schema","name":"memory_v1","strict":true,"schema":{
             "type":"object","properties":{"rollout_summary":{"type":"string"},

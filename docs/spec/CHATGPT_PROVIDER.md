@@ -546,18 +546,25 @@ product's final normal-delivery path.
     native dispatch and final publication path. Unsupported image, assistant
     or tool history cannot silently disappear from a utility prompt. An
     established exact prefix supplies history without submitting it again.
-    Title and memory work may use a temporary unscoped chat; its correlated
+    Qualified utility work may use a temporary unscoped chat; its correlated
     completion remains durable without a persistent conversation binding.
     An explicit utility project, or a utility bound to a persistent producer
     thread, uses its own persistent conversation and exact head.
     Utility context never overrides model intent.
-    Guardian also requires its producer's enforced tool allowlist, read-only
+    Title requires read-only permissions, approval Never, disabled effective
+    MCP servers, built-in/extension tools and environment access. Official
+    Codex's `tui/src/temporary_structured_request.rs` enforces these settings
+    when creating the ephemeral `thread_title` thread, verifies read-only
+    settings, and reapplies the permission ceiling to its turn. This is a
+    producer policy, not a prompt convention or an empty tool list. Guardian
+    also requires its producer's enforced tool allowlist, read-only
     permission ceiling, managed sandbox and approval Never. Review requires
     disabled web search/collaboration and approval Never. Persistent memory
     consolidation also constrains MCP/apps/collaboration and approval, with
     the producer's managed sandbox restrictions when applicable. The current
     native CompletionClient surface proves no equivalent enforcement. New
-    Guardian, Review and non-detached `memory_consolidation` effects therefore fail before execution proof, original reservation, project
+    Title, Guardian, Review and non-detached `memory_consolidation` effects
+    therefore fail before execution proof, original reservation, project
     assignment or native dispatch with `native_execution_policy_unavailable`.
     Credentialed requests reject before producer reads; explicitly enabled
     local stock access first verifies its named source for historical access.
@@ -566,11 +573,18 @@ product's final normal-delivery path.
     a synthetic projector/owner test does not qualify restricted utility
     execution. Detached phase-one memory remains distinct by its typed
     `request_kind=memory` identity, not its shared memory-consolidation source
-    label. Empty local tool specs alone do not establish a Native tool ban;
+    label. Its producer builds a structured-output prompt and records the
+    startup thread's diagnostic permission label, without imposing Title's
+    read-only/Never policy. Empty local tool specs alone do not establish a
+    Native tool ban;
     other purposes retain the independent Native MCP execution contract.
     Persistent routes require the saved bound source; stock ephemeral title
     forks with no saved rollout are not yet qualified and never cause an
     automatic downgrade to wire-only authority.
+    These source requirements are verified against official Codex
+    [commit 3d86e43b](https://github.com/openai/codex/tree/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs):
+    the title helper above, `memories/write/src/phase1.rs`,
+    `memories/write/src/runtime.rs` and `core/src/sandbox_tags.rs`.
   - **Core producer identity:** session/controller, thread and immediate
     parent IDs are independent producer fields. The Wrapper validates them
     against the saved `SessionMeta`, without inferring equality from source

@@ -133,7 +133,7 @@ pub async fn handle_original_responses(
         }
         return Ok(Json(result).into_response());
     }
-    // Producer review utilities impose tool/permission and approval limits.
+    // Producer title/review utilities impose tool/permission and approval limits.
     // The current native client proves send/cancel, not equivalent enforced
     // tool authority. Prompt omission or
     // filtering a later result cannot prevent a disallowed remote effect.
@@ -146,7 +146,11 @@ pub async fn handle_original_responses(
         && ["thread_source", "subagent_kind", "x-openai-subagent"]
             .iter()
             .any(|field| metadata[*field] == "memory_consolidation");
-    if matches!(original.purpose, Purpose::Guardian | Purpose::Review) || restricted_consolidation {
+    if matches!(
+        original.purpose,
+        Purpose::Title | Purpose::Guardian | Purpose::Review
+    ) || restricted_consolidation
+    {
         return Err(ProviderError::unavailable(
             "native_execution_policy_unavailable",
             "native execution cannot enforce this utility's required tool and permission policy",
