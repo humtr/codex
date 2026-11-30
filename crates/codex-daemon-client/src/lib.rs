@@ -444,18 +444,19 @@ impl CodexRoute {
         .map_err(CodexConnectError::Daemon)
     }
 
-    /// Connect and verify owner evidence on that very connection, before
-    /// returning a client usable for owner-scoped reads or effects.
+    /// Connect and verify exact local-owner evidence on that connection.
+    /// account/read describes the daemon's default provider, not the
+    /// credentials required by every explicit or already-bound thread.
+    /// Core owns effective-provider authentication; this binding owns scope.
     pub fn connect_bound(
         &self,
         timeout: Duration,
         client_name: &str,
         client_version: &str,
     ) -> std::result::Result<(DaemonClient, CodexBinding), CodexConnectError> {
-        let (client, binding) = self.connect_observed(timeout, client_name, client_version)?;
-        binding
-            .auth
-            .require_authenticated()
+        let mut client = self.connect(timeout, client_name, client_version)?;
+        let binding = self
+            .connection_evidence(&mut client)
             .map_err(CodexConnectError::OwnerEvidence)?;
         Ok((client, binding))
     }
@@ -468,22 +469,9 @@ impl CodexRoute {
         client_name: &str,
         client_version: &str,
     ) -> std::result::Result<CodexBinding, CodexConnectError> {
-        let (mut client, binding) = self.connect_observed(timeout, client_name, client_version)?;
+        let (mut client, binding) = self.connect_bound(timeout, client_name, client_version)?;
         client.close();
         Ok(binding)
-    }
-
-    fn connect_observed(
-        &self,
-        timeout: Duration,
-        client_name: &str,
-        client_version: &str,
-    ) -> std::result::Result<(DaemonClient, CodexBinding), CodexConnectError> {
-        let mut client = self.connect(timeout, client_name, client_version)?;
-        let binding = self
-            .connection_evidence(&mut client)
-            .map_err(CodexConnectError::OwnerEvidence)?;
-        Ok((client, binding))
     }
 
     fn connection_evidence(
@@ -550,13 +538,6 @@ impl CodexAuthEvidence {
             user_id,
         })
     }
-
-    fn require_authenticated(&self) -> std::result::Result<(), String> {
-        if self.requires_openai_auth && self.account_type.is_none() {
-            return Err("codex_authentication_required".to_owned());
-        }
-        Ok(())
-    }
 }
 
 impl CodexBinding {
@@ -573,13 +554,7 @@ impl CodexBinding {
         if assigned_id(&Value::String(thread_id.to_owned())) != Some(thread_id) {
             return Err("codex_observation_thread_mismatch".to_owned());
         }
-        let (mut client, observed) = self
-            .route
-            .connect_observed(timeout, client_name, client_version)
-            .map_err(|e| e.to_string())?;
-        if observed != *self {
-            return Err("codex_bound_identity_mismatch".to_owned());
-        }
+        let mut client = self.connect(timeout, client_name, client_version)?;
         let raw = client.read_thread_raw(thread_id, false);
         client.close();
         ThreadMetadata::from_response(&raw.map_err(|e| e.to_string())?, thread_id)
@@ -2056,16 +2031,12 @@ mod tests {
     }
 
     #[test]
-    fn signed_out_source_evidence_does_not_authorize_execution() {
+    fn signed_out_evidence_is_exact_observation_not_provider_policy() {
         let raw = json!({"requiresOpenaiAuth":true,"account":null});
         let observed = CodexAuthEvidence::from_response(&raw).unwrap();
         assert!(observed.requires_openai_auth);
         assert_eq!(observed.account_type, None);
         assert_eq!(observed.user_id, None);
-        assert_eq!(
-            observed.require_authenticated().unwrap_err(),
-            "codex_authentication_required"
-        );
         let serialized = serde_json::to_value(&observed).unwrap();
         assert_eq!(serialized["requires_openai_auth"], true);
         assert!(serialized["account_type"].is_null());
@@ -2085,7 +2056,6 @@ mod tests {
         }))
         .unwrap();
         assert_ne!(observed, signed_in);
-        assert!(signed_in.require_authenticated().is_ok());
     }
 
     #[test]

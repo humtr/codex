@@ -3524,6 +3524,16 @@ fn codex_uncertain_dispatch_never_substitutes_marker_for_assigned_identity() {
 }
 
 #[test]
+fn codex_custom_provider_preserves_null_owner_through_dispatch_restart_and_replay() {
+    exercise_codex_authority_recovery("null-owner");
+}
+
+#[test]
+fn codex_core_auth_rpc_error_preserves_original_without_replay() {
+    exercise_codex_authority_recovery("null-rpc-auth-error");
+}
+
+#[test]
 fn codex_cancellation_preserves_original_turn_when_authentication_is_lost() {
     exercise_codex_authority_recovery("cancel");
 }
@@ -3629,7 +3639,9 @@ fn exercise_codex_authority_recovery(mode: &str) {
     let socket = root.join("daemon.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let auth = Arc::new(AtomicUsize::new(0)); // valid, different user, logged out
+    let auth = Arc::new(AtomicUsize::new(0)); // original observation, different user, logged out
+    let null_owner = matches!(mode, "null-owner" | "null-rpc-auth-error");
+    let auth_rpc_error = mode == "null-rpc-auth-error";
     let late_auth = Arc::new(AtomicUsize::new(0)); // change identity after successful readiness read
     let late = late_auth.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -3669,7 +3681,7 @@ fn exercise_codex_authority_recovery(mode: &str) {
     let title_writes = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let writes = title_writes.clone();
     let lose_manual_title = mode == "manual-title";
-    let lose_reply = mode == "dispatch";
+    let lose_reply = mode == "dispatch" || auth_rpc_error;
     let fixture_state = state.clone();
     let mode_trace = mode == "replay";
     let daemon = std::thread::spawn(move || {
@@ -3702,8 +3714,8 @@ fn exercise_codex_authority_recovery(mode: &str) {
                             return json!({"id":id,"error":{"code":-32000,"message":"fixture account RPC unavailable"}});
                         }
                         json!({"requiresOpenaiAuth":true,
-                            "account":if identity==2{Value::Null}else{json!({"type":"chatgpt","email":null,"planType":"plus"})},
-                            "userId":match identity{0=>json!("fixture-user"),1=>json!("other-user"),_=>Value::Null}})
+                            "account":if identity==2 || (identity==0 && null_owner){Value::Null}else{json!({"type":"chatgpt","email":null,"planType":"plus"})},
+                            "userId":match identity{0 if !null_owner=>json!("fixture-user"),1=>json!("other-user"),_=>Value::Null}})
                     }
                     "thread/read" => {
                         assert!(checked, "no thread read under a different identity");
@@ -3843,7 +3855,9 @@ fn exercise_codex_authority_recovery(mode: &str) {
                         );
                         // The owner accepted the turn, but its reply cannot prove it.
                         if lose_reply {
-                            return json!({"id":id,"error":{"code":-32000,"message":"fixture lost original turn reply"}});
+                            return json!({"id":id,"error":{"code":-32000,"message":if auth_rpc_error {
+                                "codex_authentication_required"
+                            } else {"fixture lost original turn reply"}}});
                         }
                         json!({"turn":original})
                     }
@@ -3898,7 +3912,12 @@ fn exercise_codex_authority_recovery(mode: &str) {
     } else if participant_output
         || matches!(
             mode,
-            "dispatch" | "cancel" | "selection" | "attached-output"
+            "dispatch"
+                | "null-owner"
+                | "null-rpc-auth-error"
+                | "cancel"
+                | "selection"
+                | "attached-output"
         )
     {
         json!({"action":"create","call_id":"create","tier":"direct","title":"Authority","goal":"Recover one original effect","delivery_mode":"notify_only"})
@@ -3913,6 +3932,50 @@ fn exercise_codex_authority_recovery(mode: &str) {
         mcp.call("orch_works", json!({"action":"read","work_id":wid}))["work"].clone()
     };
     match mode {
+        "null-owner" => {
+            let request = json!({"action":"register_worker","call_id":"null-worker","work_id":wid,
+                "backend":"codex","prompt":"Original custom-provider effect","cwd":root,"read_only":true,
+                "model":"fixture-model","model_provider":"fixture-provider","reasoning_effort":"fixture-effort"});
+            let launched = mcp.call("orch_dispatch", request.clone());
+            assert_eq!(launched["state"], "ok", "{launched}");
+            let original = launched["participant"].clone();
+            assert_eq!(original["ref_id"], "uncertain-thread");
+            assert_eq!(original["turn_id"], "exact-original-turn");
+            let binding = &original["codex_binding"];
+            assert_eq!(binding["auth"]["requires_openai_auth"], true);
+            assert!(
+                binding["auth"]["account_type"].is_null() && binding["auth"]["user_id"].is_null()
+            );
+            assert_eq!(starts.load(Ordering::Acquire), 1);
+            assert_eq!(turns.load(Ordering::Acquire), 1);
+            drop(mcp);
+            mcp = Mcp::start(&mut command());
+            let replay = mcp.call("orch_dispatch", request);
+            assert_eq!(replay["replayed_from_receipt"], true, "{replay}");
+            for field in [
+                "participant_id",
+                "dispatch_id",
+                "ref_id",
+                "turn_id",
+                "codex_binding",
+            ] {
+                assert_eq!(replay["participant"][field], original[field]);
+            }
+            tick("true");
+            let observed = read(&mut mcp);
+            let completed = &observed["participants"][0];
+            assert_eq!(completed["state"], "completed", "{observed}");
+            assert_eq!(completed["result_summary"], "original result");
+            for field in ["dispatch_id", "ref_id", "turn_id", "codex_binding"] {
+                assert_eq!(completed[field], original[field]);
+                assert_eq!(
+                    completed["original_codex_completion"][field],
+                    original[field]
+                );
+            }
+            assert_eq!(starts.load(Ordering::Acquire), 1);
+            assert_eq!(turns.load(Ordering::Acquire), 1);
+        }
         "attached-output" => {
             let attached = mcp.call("orch_dispatch", json!({"action":"register_worker","call_id":"attach","work_id":wid,"backend":"codex","ref_id":"uncertain-thread","read_only":true}));
             assert_eq!(attached["state"], "ok", "{attached}");
@@ -4475,7 +4538,7 @@ fn exercise_codex_authority_recovery(mode: &str) {
                             .unwrap()
                             .iter()
                             .filter(|e| e["kind"] == "lead.route_unverified"
-                                && e["data"]["reason"] == "codex_authentication_required")
+                                && e["data"]["reason"] == "codex_bound_identity_mismatch")
                             .count(),
                         1
                     );
@@ -4500,15 +4563,13 @@ fn exercise_codex_authority_recovery(mode: &str) {
                     .iter()
                     .filter(|e| e["kind"] == "lead.route_unverified")
                     .collect();
-                assert_eq!(notices.len(), 2, "{notices:?}");
-                assert_ne!(notices[0]["event_id"], notices[1]["event_id"]);
+                // A different user and a genuine signed-out observation
+                // contradict the same frozen owner. Coalesce that one cause
+                // while preserving the original replay prefix above.
+                assert_eq!(notices.len(), 1, "{notices:?}");
                 assert_eq!(
                     notices[0]["data"]["reason"],
                     "codex_bound_identity_mismatch"
-                );
-                assert_eq!(
-                    notices[1]["data"]["reason"],
-                    "codex_authentication_required"
                 );
             } else {
                 // An unavailable RPC is not proof of contradictory identity.
@@ -4533,7 +4594,7 @@ fn exercise_codex_authority_recovery(mode: &str) {
                         .unwrap()
                         .iter()
                         .filter(|e| e["kind"] == "lead.route_unverified"
-                            && e["data"]["reason"] == "codex_authentication_required")
+                            && e["data"]["reason"] == "codex_bound_identity_mismatch")
                         .count(),
                     1
                 );
@@ -4573,7 +4634,7 @@ fn exercise_codex_authority_recovery(mode: &str) {
                         .unwrap()
                         .iter()
                         .filter(|e| e["kind"] == "delivery.notification_only"
-                            && e["data"]["reason"] == "codex_authentication_required")
+                            && e["data"]["reason"] == "codex_bound_identity_mismatch")
                         .count(),
                     1
                 );
@@ -4678,19 +4739,50 @@ fn exercise_codex_authority_recovery(mode: &str) {
                         .unwrap()
                         .iter()
                         .filter(|e| e["kind"] == "lead.route_unverified"
-                            && e["data"]["reason"] == "codex_authentication_required")
+                            && e["data"]["reason"] == "codex_bound_identity_mismatch")
                         .count(),
                     1
                 );
             }
         }
-        "dispatch" => {
-            let launched=mcp.call("orch_dispatch",json!({"action":"register_worker","call_id":"uncertain","work_id":wid,"backend":"codex","prompt":"Original effect","cwd":root,"read_only":true}));
+        "dispatch" | "null-rpc-auth-error" => {
+            let mut request = json!({"action":"register_worker","call_id":"uncertain","work_id":wid,
+                "backend":"codex","prompt":"Original effect","cwd":root,"read_only":true});
+            if null_owner {
+                request["model"] = json!("fixture-model");
+                request["model_provider"] = json!("fixture-provider");
+                request["reasoning_effort"] = json!("fixture-effort");
+            }
+            let launched = mcp.call("orch_dispatch", request.clone());
             assert_eq!(launched["state"], "pending", "{launched}");
             let p = launched["participant"].clone();
             assert_eq!(p["ref_id"], "uncertain-thread");
             assert_eq!(p["state"], "dispatching");
             assert!(p["turn_id"].is_null());
+            if null_owner {
+                assert_eq!(p["codex_binding"]["auth"]["requires_openai_auth"], true);
+                assert!(p["codex_binding"]["auth"]["account_type"].is_null());
+                assert!(p["codex_binding"]["auth"]["user_id"].is_null());
+                assert_eq!(starts.load(Ordering::Acquire), 1);
+                assert_eq!(turns.load(Ordering::Acquire), 1);
+                // Even an authentication-looking RPC error after turn/start
+                // cannot release the original dispatch or invite a new turn.
+                drop(mcp);
+                mcp = Mcp::start(&mut command());
+                let replay = mcp.call("orch_dispatch", request);
+                assert_eq!(replay["replayed_from_receipt"], true, "{replay}");
+                for field in [
+                    "participant_id",
+                    "dispatch_id",
+                    "ref_id",
+                    "turn_id",
+                    "codex_binding",
+                ] {
+                    assert_eq!(replay["participant"][field], p[field]);
+                }
+                assert_eq!(starts.load(Ordering::Acquire), 1);
+                assert_eq!(turns.load(Ordering::Acquire), 1);
+            }
             auth.store(1, Ordering::Release);
             tick("true");
             let blocked = read(&mut mcp);
@@ -4762,7 +4854,7 @@ fn exercise_codex_authority_recovery(mode: &str) {
             assert!(p["result_summary"]
                 .as_str()
                 .unwrap()
-                .contains("codex_authentication_required"));
+                .contains("codex_bound_identity_mismatch"));
             auth.store(0, Ordering::Release);
             show_original.store(false, Ordering::Release);
             tick("true");
@@ -4780,6 +4872,8 @@ fn exercise_codex_authority_recovery(mode: &str) {
             || matches!(
                 mode,
                 "dispatch"
+                    | "null-owner"
+                    | "null-rpc-auth-error"
                     | "cancel"
                     | "bootstrap-race"
                     | "selection"
@@ -5239,7 +5333,7 @@ fn mcp_short_wait_returns_settled_result_with_live_relay_and_prevalidates_bad_ar
 }
 
 #[test]
-fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
+fn codex_launches_verify_owner_evidence_and_rollover_fence_creates_a_fresh_thread() {
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -5298,7 +5392,7 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
     let sock = root.join("daemon.sock");
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let authenticated = Arc::new(AtomicBool::new(false));
+    let owner_confirmed = Arc::new(AtomicBool::new(false));
     let one_admission = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     let starts = Arc::new(AtomicUsize::new(0));
@@ -5308,8 +5402,8 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
     let complete_bg = bootstrap_complete.clone();
     let review_output_malformed = Arc::new(AtomicBool::new(false));
     let malformed_bg = review_output_malformed.clone();
-    let (auth_bg, one_bg, stop_bg, starts_bg, resumes_bg, turns_bg) = (
-        authenticated.clone(),
+    let (owner_bg, one_bg, stop_bg, starts_bg, resumes_bg, turns_bg) = (
+        owner_confirmed.clone(),
         one_admission.clone(),
         stop.clone(),
         starts.clone(),
@@ -5335,9 +5429,16 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
                 let result = match request["method"].as_str().unwrap() {
                     "account/read" => {
                         assert_eq!(params["refreshToken"], false);
-                        checked =
-                            auth_bg.load(Ordering::Acquire) || one_bg.swap(false, Ordering::AcqRel);
-                        json!({"requiresOpenaiAuth":true,"account":if checked {json!({"type":"chatgpt","email":null,"planType":"plus"})} else {Value::Null},"userId":if checked {json!("fixture-user")} else {Value::Null}})
+                        checked = owner_bg.load(Ordering::Acquire)
+                            || one_bg.swap(false, Ordering::AcqRel);
+                        if checked {
+                            json!({"requiresOpenaiAuth":true,"account":{"type":"chatgpt","email":null,"planType":"plus"},"userId":"fixture-user"})
+                        } else {
+                            // A malformed owner response cannot establish a
+                            // binding. A genuine null account is valid and is
+                            // covered separately by the custom-provider cases.
+                            json!({"requiresOpenaiAuth":"unconfirmed","account":null})
+                        }
                     }
                     "thread/start" => {
                         assert!(
@@ -5465,7 +5566,7 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
     let direct = mcp.call(
         "orch_work",
         json!({"action":"create","call_id":"direct",
-        "tier":"direct","title":"Promote","goal":"Reject unauthenticated promotion"}),
+        "tier":"direct","title":"Promote","goal":"Reject malformed owner promotion"}),
     );
     let direct_id = direct["work_id"].as_str().unwrap();
     let rejected = mcp.call(
@@ -5478,7 +5579,7 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
     assert!(direct_read["work"]["lead"].is_null());
     assert!(direct_read["work"]["pending_lead"].is_null());
 
-    authenticated.store(true, Ordering::Release);
+    owner_confirmed.store(true, Ordering::Release);
     let old = mcp.call(
         "orch_work",
         json!({"action":"create","call_id":"old",
@@ -5487,7 +5588,7 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
         "lead_model":"stale-launch-hint","lead_reasoning_effort":"stale-effort"}),
     );
     assert_eq!(old["state"], "ok", "{old}");
-    authenticated.store(false, Ordering::Release);
+    owner_confirmed.store(false, Ordering::Release);
     let old_id = old["work_id"].as_str().unwrap();
     let rollover = |mcp: &mut Mcp, call_id: &str, wid: &str, fence: &str| {
         mcp.call(
@@ -5499,7 +5600,7 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
     };
     let rejected = rollover(&mut mcp, "rollover-denied", old_id, "old-thread");
     assert_eq!(rejected["error"], "codex_preflight_failed", "{rejected}");
-    // Admission was authenticated but the actual dispatch connection was not.
+    // Admission had valid owner evidence; the actual dispatch connection did not.
     one_admission.store(true, Ordering::Release);
     let race = rollover(&mut mcp, "rollover-race", old_id, "old-thread");
     assert_eq!(race["error"], "codex_preflight_failed", "{race}");
@@ -5528,9 +5629,9 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
         0
     );
 
-    // A real shell receipt triggers a pending Lead wake. Its known auth
-    // rejection must not leave a delivery dispatch to reconcile.
-    authenticated.store(true, Ordering::Release);
+    // A real shell receipt triggers a pending Lead wake. Malformed owner
+    // evidence must not leave a delivery dispatch to reconcile.
+    owner_confirmed.store(true, Ordering::Release);
     let wake = mcp.call(
         "orch_work",
         json!({"action":"create","call_id":"wake",
@@ -5538,7 +5639,7 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
         "lead_kind":"codex","lead_ref_id":"wake-thread"}),
     );
     assert_eq!(wake["state"], "ok", "{wake}");
-    authenticated.store(false, Ordering::Release);
+    owner_confirmed.store(false, Ordering::Release);
     let wake_id = wake["work_id"].as_str().unwrap();
     let worker = mcp.call(
         "orch_dispatch",
@@ -5569,7 +5670,7 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
             .unwrap()
             .iter()
             .filter(|e| e["kind"] == "delivery.notification_only"
-                && e["data"]["reason"] == "codex_authentication_required")
+                && e["data"]["reason"] == "codex_authentication_evidence_unconfirmed")
             .count(),
         1
     );
@@ -5585,7 +5686,7 @@ fn codex_launches_preflight_and_rollover_fence_creates_a_fresh_thread() {
     assert!(command().arg("tick").output().unwrap().status.success());
     // A valid fence is not a binding request: same-kind and cross-kind
     // rollovers must create distinct new owner threads and turns.
-    authenticated.store(true, Ordering::Release);
+    owner_confirmed.store(true, Ordering::Release);
     let stale = rollover(&mut mcp, "stale-fence", old_id, "wrong-thread");
     assert_eq!(stale["error"], "stale_lead_generation", "{stale}");
     let wait = mcp.call(

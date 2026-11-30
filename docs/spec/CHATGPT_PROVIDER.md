@@ -973,9 +973,12 @@ A daemon can own saved local metadata while its model account is signed out.
 Source binding preserves the actual `requiresOpenaiAuth=true, account=null`
 observation without replacing it with an unauthenticated-provider claim.
 An authenticated binding changing to signed out, or the reverse, remains a
-binding mismatch. Execution-capable `connect_bound` and `CodexBinding::connect`
-still require the original authentication checks. Inconsistent account/user
-observations are rejected in both paths. Core's own legitimate index repair
+binding mismatch. All connections use the same exact owner observation and
+frozen-binding comparison. Core owns the effective thread provider's
+credential policy: its default-provider `account/read` result is not a
+second Wrapper authentication gate. Inconsistent account/user observations
+are rejected before domain operations. An error after a submitted mutation
+does not prove no effect or permit replay. Core's own legitimate index repair
 is an owner operation, not a Provider read-only-filesystem guarantee.
 
 Historical `sqlite_index` authority fields remain decodable and comparable

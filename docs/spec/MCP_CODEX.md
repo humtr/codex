@@ -112,16 +112,22 @@ upstream capabilities, not guessed fields.
 - New admissions resolve the profile at its entrypoint, freeze the canonical
   Home/tmpdir or explicit Socket route and the same connection's
   `initialize.codexHome` and non-secret `account/read` evidence
-  (`refreshToken:false`) in the existing receipt before mutation. ChatGPT
-  requires a returned stable user ID, not a guessed account; other upstream
-  authentication modes retain upstream authority. An unavailable preflight
-  before admission is a retryable no-effect refusal. A released original
-  must retain its exact frozen scope and cannot be rebound on retry.
+  (`refreshToken:false`) in the existing receipt before mutation. A returned
+  ChatGPT account requires its stable user ID. A valid signed-out observation
+  (`requiresOpenaiAuth:true, account:null`) remains exact owner evidence:
+  `account/read` describes the daemon's default provider, not the effective
+  credentials of every explicit or already-bound thread. Core owns provider
+  selection and credential checks. The Wrapper rejects malformed evidence,
+  a different reported home, or any change to an original's frozen binding;
+  it does not impose a second default-provider login policy. An unavailable
+  preflight before admission is a retryable no-effect refusal. A released
+  original must retain its exact frozen scope and cannot be rebound on retry.
 - The shared daemon protocol records the exact returned thread identity
   (or exact loaded thread read) before `turn/start`, and the assigned turn
   before polling. An uncertain mutating RPC, missing/mismatched response,
   or failed durable identity write cannot authorize another mutation.
-  Generic JSON-RPC errors are not proof of no effect. A known partial
+  Generic JSON-RPC errors, including authentication errors after submitting
+  a mutation, are not proof of no effect. A known partial
   thread preparation followed by a positive selection refusal retains
   that identity, not a second thread creation on retry.
 - Steer/interrupt resolve the exact currently active turn, checking an

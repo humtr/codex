@@ -153,19 +153,15 @@ fn source_metadata_observation_never_grants_an_execution_client_or_changes_owner
     assert_eq!(metadata.model_provider, "fixture-provider");
     assert_eq!(owner.reads.load(Ordering::SeqCst), 1);
 
-    assert_eq!(
-        binding
-            .route
-            .connect_bound(timeout, "fixture", "1")
-            .err()
-            .unwrap()
-            .to_string(),
-        "codex_authentication_required"
-    );
-    assert_eq!(
-        binding.connect(timeout, "fixture", "1").err().unwrap(),
-        "codex_authentication_required"
-    );
+    // The local owner is the same even when its default OpenAI account is
+    // signed out. Core, not the connection adapter, owns provider eligibility.
+    let (mut client, connected) = binding
+        .route
+        .connect_bound(timeout, "fixture", "1")
+        .unwrap();
+    assert_eq!(connected, binding);
+    client.close();
+    binding.connect(timeout, "fixture", "1").unwrap().close();
     // The observed source owner changes after binding. Reject before asking
     // it for a thread, even though the new account could execute model calls.
     *owner.account.lock().unwrap() = json!({"requiresOpenaiAuth":true,"account":{"type":"apiKey"}});

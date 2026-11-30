@@ -252,13 +252,13 @@ and mtime across that successful read. Earlier owner reads created a shared
 memory sidecar; that Core-owned metadata effect is recorded separately from
 the original Provider-created WAL.
 
-The shared client now separates exact account observation from permission to
-execute. A narrow source method reads one saved metadata object and returns
-only its path/provider, preserving the full frozen binding comparison.
-Execution-capable connections keep the prior authentication requirement;
-loaded-effect observations still reject `notLoaded`. No fake signed-in or
-`requiresOpenaiAuth=false` evidence is used. This source correction and its
-common-fixture migration require their own final gates and signed activation.
+At `c17af68e` the shared client separated exact source-account observation
+from the former execution login gate. A narrow source method reads one saved
+metadata object and returns only its path/provider, preserving the full
+frozen binding comparison; loaded-effect observations still reject
+`notLoaded`. No fake signed-in or `requiresOpenaiAuth=false` evidence is used.
+The later actual Codex C12 regression below required removing the duplicated
+execution login policy as well. Signed activation remains a separate gate.
 
 #### CI and actual Termux gates
 
@@ -337,6 +337,31 @@ the existing `janmori101` daemon failed with `codex_authentication_required`,
 while the old live MCP's same read succeeded. The candidate incorrectly
 equates default-provider login with local daemon ownership. Its activation
 is withheld pending a common-client correction; no profile/auth file changed.
+
+The corrected common connection path records the exact same-connection
+`account/read(refreshToken:false)` evidence for both source reads and model
+operations. Official Core 0.172 sources derive that response from its
+thread-independent default-provider configuration; it cannot determine the
+credentials required by every explicit or existing thread. Core therefore
+retains credential policy, while the shared client retains route, reported
+home, well-formed account evidence and full frozen-binding equality. The
+separate observation helper and blanket login predicate are removed. A
+signed-in original changing to signed out still fails before domain RPCs.
+Authentication errors received after a submitted mutation retain the
+existing thread/turn uncertainty and cannot authorize replay. This source
+correction requires new signed Codex/Orch artifacts and actual qualification;
+the staged C12/C50 artifacts are not claimed fixed.
+
+Independent regression coverage now includes custom-provider new/resumed/
+loaded threads under the exact null observation, process restart and receipt
+replay, signed-in-to-null and other-user binding changes, and authentication-
+looking errors after thread/turn RPC submission. Codex and Orch formatting,
+strict all-target Clippy and runnable test compilation passed with pinned
+Rust 1.99.1. The common client passed 13 pure tests under both umasks; its
+socket fixture and the new MCP/Orch execution fixtures encounter this cloud
+host's `UnixListener::bind` EPERM. Those are recorded as blocked, not passed;
+complete CI and actual Termux execution remain required. Documentation links
+and heading anchors passed.
 
 #### Earlier integration gates
 

@@ -816,10 +816,18 @@ a successful model selection or a usable new Lead.
   `delivery_unknown` and allows a separate read without rebinding. Local
   reports persist delivery and can request an immediate relay wake.
   `reconcile_delivery` requests a wake and returns its acceptance separately
-  from delivery. Codex model launches check the selected daemon and its
-  authentication requirement before any thread start/resume or turn start,
-  including promotion, rollover, automatic verification and wake delivery.
-  Known pre-dispatch authentication rejection leaves no uncertain launch.
+  from delivery. Codex model launches verify the selected daemon's exact
+  home and non-secret account observation on the same connection before any
+  thread start/resume or turn start, including promotion, rollover,
+  automatic verification and wake delivery. The common client owns this
+  binding; Core owns the effective thread provider's credential policy.
+  A valid signed-out default-provider observation does not reject an explicit
+  custom provider or a read of the local owner. Malformed/unavailable owner
+  evidence and a changed frozen binding still refuse before dispatch.
+  Authentication errors returned after a mutating RPC preserve the existing
+  uncertain launch and original IDs; they never authorize redispatch.
+  Historical receipts for the former pre-dispatch authentication refusal
+  remain readable without applying that removed policy to new admissions.
 - **Provider admission and wake.** The [Provider contract](CHATGPT_PROVIDER.md#22-native-single-turn-execution-and-streaming)
   owns upstream read/write budgets, pacing, cooldown and coalescing.
   Runtime observes admission/cooldown before starting dependent work.
