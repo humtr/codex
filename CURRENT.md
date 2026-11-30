@@ -363,6 +363,13 @@ host's `UnixListener::bind` EPERM. Those are recorded as blocked, not passed;
 complete CI and actual Termux execution remain required. Documentation links
 and heading anchors passed.
 
+The first integrated Codex CI at `a1667514` exposed one new fixture mismatch:
+an explicit provider correctly uses Core `thread/resume` even for a loaded
+thread, while the test expected a read-only loaded path. The fixture now
+separately covers preserved bound provider and explicit provider selection,
+retaining exact owner, original, dispatch-count and replay assertions. This
+does not change production routing; its corrected execution gates are pending.
+
 #### Earlier integration gates
 
 All eight CI workflows also passed at the later cutoff checkpoint `035129ed`:

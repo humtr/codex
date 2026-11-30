@@ -989,7 +989,7 @@ fn coherent_optional_selection_and_loaded_explicit_change_are_supported() {
 
 #[test]
 fn custom_provider_null_owner_start_resume_and_loaded_retry_keep_one_original() {
-    for mode in ["new", "resume", "loaded"] {
+    for mode in ["new", "resume", "loaded", "loaded-explicit"] {
         let root = temp_dir("cn");
         let home = root.join("home/.codex");
         let listener = fixture_listener(&root, &home);
@@ -1020,7 +1020,7 @@ fn custom_provider_null_owner_start_resume_and_loaded_retry_keep_one_original() 
                 let result = match method {
                     "thread/loaded/list" => {
                         assert_ne!(mode, "new");
-                        json!({"data":if mode == "loaded" {vec!["custom-thread"]} else {vec![]}})
+                        json!({"data":if mode.starts_with("loaded") {vec!["custom-thread"]} else {vec![]}})
                     }
                     "thread/start" | "thread/resume" => {
                         let record = fixture_record(&scope, "custom-null");
@@ -1036,7 +1036,7 @@ fn custom_provider_null_owner_start_resume_and_loaded_retry_keep_one_original() 
                             assert_eq!(params["model"], "fixture-model");
                             assert_eq!(params["config"]["model_reasoning_effort"], "high");
                         } else {
-                            assert_eq!(mode, "resume");
+                            assert!(matches!(mode, "resume" | "loaded-explicit"));
                             resumed.fetch_add(1, Ordering::AcqRel);
                             assert_eq!(params["threadId"], "custom-thread");
                             assert!(params.get("model").is_none());
@@ -1091,6 +1091,12 @@ fn custom_provider_null_owner_start_resume_and_loaded_retry_keep_one_original() 
         if mode != "new" {
             args["thread_id"] = json!("custom-thread");
         }
+        if mode == "loaded" {
+            // Preserve the loaded thread's Core-bound custom provider. An
+            // explicit provider instead requires thread/resume even when
+            // already loaded; the loaded-explicit case covers that path.
+            args.as_object_mut().unwrap().remove("model_provider");
+        }
         let first = fixture_call(&root, Some(&home), args.clone());
         assert_eq!(first["state"], "in_progress", "{mode}: {first}");
         assert_eq!(first["turn_id"], "original-custom-turn");
@@ -1115,7 +1121,7 @@ fn custom_provider_null_owner_start_resume_and_loaded_retry_keep_one_original() 
         assert_eq!(starts.load(Ordering::Acquire), usize::from(mode == "new"));
         assert_eq!(
             resumes.load(Ordering::Acquire),
-            usize::from(mode == "resume")
+            usize::from(matches!(mode, "resume" | "loaded-explicit"))
         );
         assert_eq!(turns.load(Ordering::Acquire), 1);
         fs::remove_dir_all(root).unwrap();
