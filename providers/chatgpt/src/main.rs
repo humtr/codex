@@ -656,6 +656,7 @@ mod tests {
     use std::time::Duration;
     use tower_like::oneshot;
 
+    mod legacy_context;
     mod local_stock;
     mod structured_output;
 

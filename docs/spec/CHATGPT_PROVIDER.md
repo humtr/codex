@@ -735,11 +735,26 @@ have a new task start, matching turn context and positively joined new
 input after that frontier. A historical request, changed prefix, intervening
 task, or already published output is rejected before effect. Existing
 settled originals remain historical, and established native bindings with
-their valid original/receipt keep the ordinary continuity path. A legacy
-binding without exact original/head authority cannot be converted by
-context import; it requires actual original-head reconciliation or a
-separately authorized distinct child context. No binding is overwritten
-and no historical success is manufactured.
+their valid original/receipt keep the ordinary continuity path.
+
+A legacy native binding may anchor the first new Original after this exact
+source admission only when its existing account, chat, project, remote head
+and nonempty completed input prefix remain positively known. The binding is
+preserved, not converted into a historical Original, receipt, nonce or model
+selection. Its preserved account must match the currently authenticated
+account; only the new Original adopts the current authenticated user. This
+does not identify the historical user or certify historical execution.
+The submitted prefix must match the binding and the admitted context; a
+delta or missing/changed prefix cannot grant this transition. Existing
+admissions or conflicting continuation evidence still block dispatch.
+Native preparation must verify the same account, user, project and exact
+current head before sending only the separately proven new tail. A first
+pre-turn compaction uses that same native head and the normal replacement
+window owner. Once reserved, the new Original's frozen owner and prior own
+exact pre-effect reentry through the ordinary retry gates. Every subsequent
+request uses the ordinary Original/receipt lifecycle. Missing head, prefix,
+owner or effect disposition requires reconciliation; source import never
+repairs those facts or manufactures an earlier success.
 
 A first resumed task may compact before recording its new user input.
 Declared Responses/memento pre-turn compaction uses the new matching task

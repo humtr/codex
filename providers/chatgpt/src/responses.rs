@@ -509,12 +509,12 @@ async fn handle_responses_inner(
         // checked against the admitted unscoped destination, not absence.
         let identity = OwnerIdentity::current(&driver).await?;
         let scope = if let Some(bound) = bound_project.clone() {
-            if threads.original_binding_owner(prior.as_ref().expect("bound"))? != identity {
-                return Err(ProviderError::unavailable(
-                    "project_owner_mismatch",
-                    "current native owner differs from original binding",
-                ));
-            }
+            threads.check_original_binding_owner(
+                request,
+                prior.as_ref().expect("bound"),
+                evidence.as_ref().map(|e| (e, plan.tail_start)),
+                &identity,
+            )?;
             match route.project_scope.as_ref().filter(|_| !utility) {
                 Some(ProjectScope::Unscoped) if bound.is_some() => {
                     return Err(ProviderError::unavailable(

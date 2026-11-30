@@ -2072,6 +2072,79 @@ impl ResponseThreadMap {
         Self::adoption_prefix_for(&data, request, evidence)
     }
 
+    /// One explicit source transition admits historical context. It does
+    /// not certify an earlier native attempt or synthesize its Original.
+    fn context_import_admitted(
+        data: &ThreadFile,
+        request: &crate::producer::OriginalRequest,
+        evidence: Option<(&crate::producer::ProducerEvidence, usize)>,
+    ) -> bool {
+        let Some((evidence, tail)) = evidence else {
+            return false;
+        };
+        let Some(proof) = &evidence.context_import else {
+            return false;
+        };
+        proof.prefix_len == tail
+            && request.thread_key == format!("session:{}", proof.frontier.thread_id)
+            && request.authority.as_ref().is_some_and(|authority| {
+                data.producer_cohorts.iter().any(|cohort| {
+                    &cohort.authority == authority && cohort.contexts.contains(&proof.frontier)
+                })
+            })
+    }
+
+    fn positive_binding_anchor(entry: &ThreadEntry) -> Option<OriginalHead> {
+        let native = entry.native.as_ref()?;
+        if native.output_unavailable
+            || entry.input_len == 0
+            || entry.prefix_sha256 == [0; 32]
+            || entry
+                .account_id
+                .as_deref()
+                .is_none_or(|id| !crate::producer::token(id))
+        {
+            return None;
+        }
+        OriginalHead::from_entry(entry).ok()
+    }
+
+    /// The current binding itself remains the anchor for the first new
+    /// Original after explicit context admission. Every later operation
+    /// uses the ordinary Original/receipt lifecycle. No legacy ledger is
+    /// created and no missing receipt becomes a successful old outcome.
+    fn imported_binding<'a>(
+        data: &'a ThreadFile,
+        request: &crate::producer::OriginalRequest,
+        evidence: Option<(&crate::producer::ProducerEvidence, usize)>,
+    ) -> Option<&'a ThreadEntry> {
+        if !Self::context_import_admitted(data, request, evidence)
+            || evidence.is_none_or(|(_, tail)| tail == 0)
+            || data
+                .originals
+                .iter()
+                .any(|original| original.request.same_thread(request))
+            || data.thread_continuation_fenced(&request.thread_key)
+        {
+            return None;
+        }
+        let (_, entry) = data
+            .entries
+            .iter()
+            .find(|(key, _)| key == &request.thread_key)?;
+        let anchor = Self::positive_binding_anchor(entry)?;
+        if data.prior_continuation_fenced(&anchor)
+            || data.native_admissions.iter().any(|admission| {
+                admission.response_key.as_deref() == Some(&request.thread_key)
+                    || admission.chat_id.as_deref() == Some(&entry.chat_id)
+                    || admission.source_chat.as_deref() == Some(&entry.chat_id)
+            })
+        {
+            return None;
+        }
+        Some(entry)
+    }
+
     // Keep the original authorization, exact evidence and phase intent explicit at the owner boundary.
     #[allow(clippy::too_many_arguments)]
     pub fn reserve_original(
@@ -2256,28 +2329,31 @@ impl ResponseThreadMap {
                         "same-turn additional batch requires positive producer provenance",
                     ));
                 }
-            } else if !request.authority.as_ref().is_some_and(|authority| {
-                next.producer_cohorts.iter().any(|cohort| {
-                    &cohort.authority == authority
-                        && ((clean && !cohort.context_only)
-                            || evidence.is_some_and(|(e, tail)| {
-                                e.context_import.as_ref().is_some_and(|proof| {
-                                    proof.prefix_len == tail
-                                        && cohort.contexts.contains(&proof.frontier)
-                                        && request.thread_key
-                                            == format!("session:{}", proof.frontier.thread_id)
-                                })
-                            }))
-                })
-            }) || next
-                .entries
-                .iter()
-                .any(|(key, _)| key == &request.thread_key)
-            {
-                return Err(ProviderError::unavailable(
-                    "producer_context_unavailable",
-                    "new producer authority or exact legacy adoption is not established",
-                ));
+            } else {
+                let source_admitted = (clean
+                    && request.authority.as_ref().is_some_and(|authority| {
+                        next.producer_cohorts
+                            .iter()
+                            .any(|cohort| &cohort.authority == authority && !cohort.context_only)
+                    }))
+                    || Self::context_import_admitted(next, request, evidence);
+                let binding_admitted = !next
+                    .entries
+                    .iter()
+                    .any(|(key, _)| key == &request.thread_key)
+                    || Self::imported_binding(next, request, evidence).is_some_and(|entry| {
+                        entry.account_id.as_deref() == Some(owner.account_id.as_str())
+                            && intent
+                                .prior
+                                .as_ref()
+                                .is_some_and(|prior| prior.matches(entry))
+                    });
+                if !source_admitted || !binding_admitted {
+                    return Err(ProviderError::unavailable(
+                        "producer_context_unavailable",
+                        "new producer authority or exact legacy adoption is not established",
+                    ));
+                }
             }
             if let Some((e, tail_start)) = evidence {
                 if e.context_indices.iter().any(|index| *index >= tail_start) {
@@ -2451,15 +2527,16 @@ impl ResponseThreadMap {
         }
         self.update(|data| {
             let key = format!("session:{}", frontier.thread_id);
-            if data.entries.iter().any(|(current, _)| current == &key)
-                || data
-                    .originals
-                    .iter()
-                    .any(|original| original.request.thread_key == key)
+            if data.entries.iter().any(|(current, entry)| {
+                current == &key && Self::positive_binding_anchor(entry).is_none()
+            }) || data
+                .originals
+                .iter()
+                .any(|original| original.request.thread_key == key)
             {
                 return Err(ProviderError::unavailable(
                     "producer_context_conflict",
-                    "an existing native binding or original cannot be replaced by context import",
+                    "context import cannot replace an Original or an unanchored native binding",
                 ));
             }
             if let Some(existing) = data
@@ -3593,29 +3670,69 @@ impl ResponseThreadMap {
             Ok(true)
         })
     }
-    /// Pin the continuation to the actual original native account and user,
-    /// never the current picker or account membership guess.
-    pub fn original_binding_owner(
+    /// Existing receipts keep their exact account/user authority. An
+    /// explicitly imported binding without an Original instead anchors
+    /// the first new operation to its preserved account and current
+    /// authenticated user; Native preparation must still confirm that
+    /// exact chat/project/head before any send. This does not identify or
+    /// settle the historical user or execution.
+    pub fn check_original_binding_owner(
         &self,
+        request: &crate::producer::OriginalRequest,
         entry: &ThreadEntry,
-    ) -> Result<crate::project::OwnerIdentity> {
+        evidence: Option<(&crate::producer::ProducerEvidence, usize)>,
+        current: &crate::project::OwnerIdentity,
+    ) -> Result<()> {
         let state = self.data.lock().map_err(|_| {
             ProviderError::internal("response_thread_map_lock", "thread map lock poisoned")
         })?;
-        let receipt = state
-            .native_selections
-            .iter()
-            .find(|r| {
-                !state.conflicted(r)
-                    && r.outcome == NativeOutcome::Settled
-                    && Self::response_matches_receipt(entry, r)
-            })
-            .ok_or_else(|| {
-                ProviderError::unavailable(
-                    "native_reconciliation_required",
-                    "original binding owner unavailable",
-                )
-            })?;
+        let receipt = state.native_selections.iter().find(|r| {
+            !state.conflicted(r)
+                && r.outcome == NativeOutcome::Settled
+                && Self::response_matches_receipt(entry, r)
+        });
+        let Some(receipt) = receipt else {
+            // Once the new Original exists, its frozen authority owns exact
+            // pre-native reentry, including a positively rejected attempt.
+            // original_resume_ids and reserve_original retain the sole phase
+            // and retry decision; do not require a fictional legacy receipt.
+            let resumed = state.originals.iter().any(|original| {
+                &original.request == request
+                    && &original.owner == current
+                    && !state.original_conflicted(original)
+                    && !state.original_continuation_fenced(original)
+                    && original.intent.as_ref().is_some_and(|intent| {
+                        intent
+                            .prior
+                            .as_ref()
+                            .is_some_and(|prior| prior.matches(entry))
+                            && match &intent.project_scope {
+                                crate::producer::ProjectScope::Unscoped => {
+                                    entry.project_id.is_none()
+                                }
+                                crate::producer::ProjectScope::Existing { project_id } => {
+                                    entry.project_id.as_ref() == Some(project_id)
+                                }
+                                _ => false,
+                            }
+                    })
+            });
+            if current.valid()
+                && entry.account_id.as_deref() == Some(current.account_id.as_str())
+                && (resumed
+                    || Self::imported_binding(&state, request, evidence).is_some_and(|bound| {
+                        bound.project_id == entry.project_id
+                            && OriginalHead::from_entry(bound)
+                                .is_ok_and(|anchor| anchor.matches(entry))
+                    }))
+            {
+                return Ok(());
+            }
+            return Err(ProviderError::unavailable(
+                "native_reconciliation_required",
+                "original binding owner or explicitly imported continuation is unavailable",
+            ));
+        };
         if state.lane_continuation_fenced(&receipt.lane_id) {
             return Err(continuation_unavailable());
         }
@@ -3629,7 +3746,13 @@ impl ResponseThreadMap {
                 "original account/user pair unavailable",
             ));
         }
-        Ok(owner)
+        if &owner != current {
+            return Err(ProviderError::unavailable(
+                "project_owner_mismatch",
+                "current native owner differs from original binding",
+            ));
+        }
+        Ok(())
     }
 
     /// Best-effort cached discovery of active custom MCP connector names for the
