@@ -932,7 +932,31 @@ class ServiceSupervisor:
                 return self._enroll(exec_args=exec_args, extra_env=env, initially_down=True)
         return self._enroll(exec_args=exec_args, extra_env=extra_env)
 
+    def _mcp_enrollment_args(self, exec_args, extra_env):
+        args = list(exec_args)
+        if not (self.component in RELEASE_COMPONENTS and self.component.startswith("mcp/")
+                and self.runner_component == "transport/tunnel-client"
+                and self.runner_binary == "tunnel-client"):
+            return args
+        flag = "--admin-ui.codex-enabled"
+        disabled = {"false", "False", "FALSE", "f", "F", "0"}
+        # These services own only their MCP child. A separate explicit Codex
+        # bridge belongs to another transport owner, never this service tree.
+        if not args or args[0] != "run" or "--" in args:
+            raise SupervisionError("MCP tunnel enrollment requires an unambiguous run command")
+        for arg in args[1:]:
+            if arg == flag or (arg.startswith(flag + "=") and arg.split("=", 1)[1] not in disabled):
+                raise SupervisionError("MCP tunnel enrollment conflicts with an enabled Codex bridge")
+        env_value = (extra_env or {}).get("ADMIN_UI_CODEX_ENABLED", os.environ.get("ADMIN_UI_CODEX_ENABLED", ""))
+        if env_value and env_value not in disabled:
+            raise SupervisionError("MCP tunnel enrollment conflicts with ADMIN_UI_CODEX_ENABLED")
+        # CLI precedence is owned by tunnel-client's config loader. Do not add
+        # a second YAML parser here or mutate an existing user profile.
+        return ["run", flag + "=false", *(
+            arg for arg in args[1:] if not arg.startswith(flag + "="))]
+
     def _enroll(self, *, exec_args, extra_env=None, initially_down=False) -> dict:
+        exec_args = self._mcp_enrollment_args(exec_args, extra_env)
         selected = self.selected_generation()
         if not selected["valid"]:
             raise SupervisionError(

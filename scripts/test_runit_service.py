@@ -1371,6 +1371,72 @@ class RunitSupervisionTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
 
+    def test_mcp_enrollment_disables_codex_bridge_through_generated_run(self):
+        runner = (
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "print(json.dumps({'args': sys.argv[1:], 'policy': os.environ.get('ADMIN_UI_CODEX_ENABLED')}))\n"
+        ).encode()
+        self._install_gen("mcp-policy-runner", runner)
+        self._sup().activate("mcp-policy-runner")
+        for short, binary in (("shell", "termux-shell-mcp"), ("codex", "termux-codex-mcp"),
+                              ("chatgpt", "termux-chatgpt-mcp"), ("orch", "termux-orch")):
+            with self.subTest(component=short):
+                component = "mcp/termux-" + short
+                gdir = self.home / ".local/lib/codex" / component / "generations/mcp-policy"
+                gdir.mkdir(parents=True)
+                image = gdir / binary
+                image.write_bytes(b"unused MCP fixture")
+                image.chmod(0o700)
+                self._sign_test_generation(gdir, image)
+                sup = ServiceSupervisor(
+                    component=component, binary_name=binary,
+                    runner_component="transport/tunnel-client", runner_binary="tunnel-client",
+                    service_name="termux-" + short + "-tunnel", home=self.home, prefix=self.prefix,
+                    sv_bin=str(self.sv_bin), proc_reader=self._proc_reader,
+                )
+                sup.activate("mcp-policy")
+                profile = str(self.root / "existing-user-config.yaml")
+                args = ["run", "--config", profile, "--admin-ui.codex-enabled=false"]
+                with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "false"}):
+                    sup.enroll(exec_args=args)
+                script = sup.service_dir / "run"
+                result = subprocess.run(["sh", str(script)], text=True, capture_output=True, check=True)
+                self.assertEqual(json.loads(result.stdout)["args"], [
+                    "run", "--admin-ui.codex-enabled=false", "--config", profile])
+                # Refusals preserve the established enrollment and selection.
+                before = script.read_bytes()
+                current = os.readlink(sup.current_link)
+                for bad_args, bad_env in (
+                    (["run", "--admin-ui.codex-enabled=true"], {}),
+                    (["run", "--admin-ui.codex-enabled"], {}),
+                    (["run", "--admin-ui.codex-enabled=maybe"], {}),
+                    (["run", "--", "--admin-ui.codex-enabled=false"], {}),
+                    (["codex", "status"], {}),
+                    (["run"], {"ADMIN_UI_CODEX_ENABLED": "true"}),
+                    (["run"], {"ADMIN_UI_CODEX_ENABLED": "maybe"}),
+                ):
+                    with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "false"}):
+                        with self.assertRaisesRegex(SupervisionError, "MCP tunnel enrollment"):
+                            sup.enroll(exec_args=bad_args, extra_env=bad_env)
+                    self.assertEqual(script.read_bytes(), before)
+                    self.assertEqual(os.readlink(sup.current_link), current)
+                with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "true"}):
+                    with self.assertRaisesRegex(SupervisionError, "ADMIN_UI_CODEX_ENABLED"):
+                        sup.enroll(exec_args=["run"])
+                self.assertEqual(script.read_bytes(), before)
+                self.assertFalse(Path(profile).exists())
+
+    def test_direct_transport_enrollment_preserves_explicit_codex_bridge(self):
+        self._install_gen("explicit-codex")
+        sup = self._sup()
+        sup.activate("explicit-codex")
+        sup.enroll(exec_args=["run", "--admin-ui.codex-enabled=true"],
+                   extra_env={"ADMIN_UI_CODEX_ENABLED": "true"})
+        script = (sup.service_dir / "run").read_text()
+        self.assertIn("--admin-ui.codex-enabled=true", script)
+        self.assertNotIn("--admin-ui.codex-enabled=false", script)
+
     def test_runner_wrapped_mcp_service_activation_pending_and_rollback(self):
         # Install tunnel-client runner + two MCP binary generations
         b_tunnel = self._install_gen("v0.0.21", b"tunnel-21")
@@ -1713,7 +1779,7 @@ class RunitSupervisionTests(unittest.TestCase):
         )
         with mock.patch("scripts.runit_service.subprocess.run", side_effect=fake_run):
             orch_sup.activate("0.1.0")
-        orch_sup.enroll(exec_args=["mcp"])
+        orch_sup.enroll(exec_args=["run"])
         relay_sup.enroll(exec_args=["relay"])
         self.assertEqual(orch_sup.status()["activation_state"], "active")
 

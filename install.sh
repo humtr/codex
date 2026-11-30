@@ -1778,6 +1778,7 @@ health:
   listen_addr: "127.0.0.1:0"
   url_file: "$HOME/.local/state/codex/services/$st_svc/health.url"
 admin_ui:
+  codex_enabled: false
   open_browser: false
 log:
   level: info

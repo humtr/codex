@@ -53,6 +53,20 @@ services (`termux-shell-tunnel`, `termux-codex-tunnel`, `chatgpt-provider`,
   `termux-orch-tunnel` as the primary service and pass
   `--companion-service termux-orch-relay`. The activation receipt is stored under
   `$HOME/.local/state/codex/services/<service>/active-generation.json`.
+  Enrollment of these known MCP services explicitly disables the full-client
+  admin UI's independent Codex bridge with `--admin-ui.codex-enabled=false`.
+  Newly generated MCP YAML also declares `admin_ui.codex_enabled: false`.
+  The tunnel's existing config loader owns flag/environment/YAML precedence;
+  the supervisor does not rewrite an existing user profile. Conflicting
+  enrollment arguments or environment values are refused before service files
+  change. A compatible tunnel generation is required; an older executable
+  must reject the unknown flag rather than silently launch a Codex sidechannel.
+  With the bridge disabled, no bridge lifecycle or `/api/codex/*` request may
+  start a Core child. Other admin, health and MCP routes remain available.
+  Explicit `tunnel-client codex ...` commands and independent full-client
+  transports retain their own Codex bridge behavior. This enrollment rule
+  does not authorize retirement of an already-running legacy Core child;
+  idle MCP retirement still requires its exact single-child ownership proof.
 - **Hyphenated readiness / busy-check commands & timeout safety:**
   `--readiness-cmd` and `--busy-check-cmd` accept hyphenated subcommand flags
   (such as `curl -fsS http://127.0.0.1:4319/healthz`) cleanly; command timeouts
