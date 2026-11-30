@@ -945,11 +945,15 @@ mod tests {
             hidden_indices: Default::default(),
             context_import: None,
             context_indices: Default::default(),
+            hydration_windows: None,
         };
         assert_eq!(
             evidence.fingerprint(),
             sha256_bytes(br#"[null,"/fixture","window",[],"turn",null,null,[]]"#)
         );
+        let mut with_hydration = evidence.clone();
+        with_hydration.hydration_windows = Some(("window".into(), "fork-window".into()));
+        assert_eq!(with_hydration.fingerprint(), evidence.fingerprint());
     }
 
     #[test]
@@ -1090,6 +1094,7 @@ mod tests {
                 adoption: None,
                 hidden_indices: Default::default(),
                 context_indices: Default::default(),
+                hydration_windows: None,
                 context_import: Some(ContextImportProof {
                     frontier: ContextFrontier {
                         thread_id: "thread".into(),
@@ -1372,6 +1377,8 @@ pub struct ProducerEvidence {
     pub hidden_indices: std::collections::HashSet<usize>,
     pub context_import: Option<ContextImportProof>,
     pub context_indices: std::collections::HashSet<usize>,
+    // Recomputed source authority, not another stored frontier or intent field.
+    hydration_windows: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1383,6 +1390,19 @@ pub struct AdoptionProof {
     pub prefix_len: usize,
 }
 impl ProducerEvidence {
+    /// Hydration changes a source-proven window label, never the completed
+    /// input prefix or Native head. A checkpoint removes these alternatives.
+    pub fn permits_hydration(&self, previous: &str, physical: &PhysicalRollout) -> bool {
+        self.physical
+            .as_ref()
+            .is_some_and(|current| current.same_object(physical))
+            && self.hydration_windows.as_ref().is_some_and(|(cold, fork)| {
+                previous != self.window
+                    && [cold.as_str(), fork.as_str()].contains(&previous)
+                    && [cold.as_str(), fork.as_str()].contains(&self.window.as_str())
+            })
+    }
+
     /// Compare a relocated source in the existing Original's frozen
     /// representation. This never changes the durable intent or frontier.
     pub fn fingerprint_at_frozen_source(
@@ -1717,6 +1737,15 @@ struct SourceHistory<'a> {
     rows: Vec<HistoryRecord>,
     fragments: Vec<ContextFragment>,
     inherited_end: Option<u64>,
+    // Only an ordinary full fork with its exact immediate source header.
+    // Other child/reset shapes retain their existing single-window contract.
+    fork_window: Option<String>,
+}
+
+struct SourceWindows {
+    initial: Option<String>,
+    current: String,
+    hydration: Option<(String, String)>,
 }
 
 enum ContextSource<'a> {
@@ -1780,6 +1809,35 @@ impl<'a> SourceHistory<'a> {
                 return Err(contradiction());
             }
         }
+        let fork_window = if header["thread_source"] == "user"
+            && header["parent_thread_id"].is_null()
+            && owned_ordinal.is_none()
+        {
+            let source_header = if copied {
+                leaf.rows[1..boundary]
+                    .iter()
+                    .find(|(row, _)| row["type"] == "session_meta")
+                    .map(|(row, _)| &row["payload"])
+            } else {
+                parents
+                    .first()
+                    .filter(|parent| {
+                        Some(parent.owner.as_str()) == fork
+                        // After physical revert the bookmark alone is not the
+                        // logical source's canonical initialization header.
+                        && rollout_ids(&parent.physical.path)
+                            .is_some_and(|(_, rollout)| Some(rollout) == fork)
+                    })
+                    .map(|parent| &parent.rows[0].0["payload"])
+            };
+            source_header
+                .filter(|source| source["id"].as_str() == fork)
+                .and_then(|source| source["context_window"]["window_id"].as_str())
+                .filter(|window| token(window))
+                .map(str::to_owned)
+        } else {
+            None
+        };
         let inherited_startup = leaf.inherited_startup(&parents);
         let mut inherited_end =
             (boundary > 1 || !parents.is_empty()).then_some(leaf.rows[boundary - 1].1);
@@ -1842,16 +1900,132 @@ impl<'a> SourceHistory<'a> {
             rows,
             fragments,
             inherited_end,
+            fork_window,
         })
     }
 
-    fn inherited_frontier(&self, thread: &str) -> Result<Option<ContextFrontier>> {
+    /// Core persists the leaf's initial window, but a new ordinary fork
+    /// hydrates its immediate source's window. A later cold resume hydrates
+    /// the leaf's header. There is no durable runtime-mode discriminator:
+    /// request-only history_initialization cannot create a candidate here.
+    fn windows(
+        &self,
+        requested: Option<&str>,
+        captured: Option<&ContextFrontier>,
+    ) -> Result<SourceWindows> {
+        let cold = self.rows[0].row["payload"]["context_window"]["window_id"]
+            .as_str()
+            .filter(|window| token(window))
+            .map(str::to_owned);
+        let mut candidates = vec![cold];
+        // Rollback and incomplete inherited checkpoints need upstream's full
+        // surviving-segment replay. Disable only the new hydration authority;
+        // an existing cold/one-window path retains its original checks.
+        let modeled = self.fork_window.is_some()
+            && candidates[0].is_some()
+            && !self.rows.iter().any(|record| {
+                record.row["type"] == "event_msg"
+                    && record.row["payload"]["type"] == "thread_rolled_back"
+            })
+            && self
+                .rows
+                .iter()
+                .filter(|record| record.inherited)
+                .all(|record| {
+                    record.row["type"] != "compacted"
+                        || (record.row["payload"]["window_number"].as_u64().is_some()
+                            && record.row["payload"]["window_id"]
+                                .as_str()
+                                .is_some_and(token)
+                            && record.row["payload"]["replacement_history"].is_array())
+                });
+        if modeled {
+            if let Some(fork) = self
+                .fork_window
+                .as_ref()
+                .filter(|fork| Some(fork.as_str()) != candidates[0].as_deref())
+            {
+                candidates.push(Some(fork.clone()));
+            }
+            for record in self.rows.iter().filter(|record| record.inherited) {
+                if record.row["type"] == "compacted" {
+                    // The checkpoint's current ID replaces both seeds. Its
+                    // first/previous IDs are never alternative current IDs.
+                    candidates = vec![record.row["payload"]["window_id"]
+                        .as_str()
+                        .map(str::to_owned)];
+                }
+            }
+        }
+        let mut initial = None;
+        let mut checkpoint = false;
+        for record in self.rows.iter().filter(|record| !record.inherited) {
+            if record.row["type"] != "compacted" {
+                continue;
+            }
+            let payload = &record.row["payload"];
+            let previous = payload["previous_window_id"]
+                .as_str()
+                .filter(|window| token(window));
+            let next = payload["window_id"]
+                .as_str()
+                .filter(|window| token(window))
+                .ok_or_else(provenance_unavailable)?;
+            let old = captured.is_some_and(|frontier| record.captured(frontier));
+            if !old
+                && (previous == Some(next)
+                    || !candidates
+                        .iter()
+                        .any(|window| window.as_deref() == previous))
+            {
+                return Err(contradiction());
+            }
+            // A named captured checkpoint keeps its existing exact frontier;
+            // don't impose a new predecessor rule on its pre-capture history.
+            initial.get_or_insert_with(|| {
+                if old {
+                    candidates[0].clone()
+                } else {
+                    previous.map(str::to_owned)
+                }
+            });
+            candidates = vec![Some(next.to_owned())];
+            checkpoint = true;
+        }
+        let current = match requested {
+            Some(window)
+                if candidates
+                    .iter()
+                    .any(|candidate| candidate.as_deref() == Some(window)) =>
+            {
+                window.to_owned()
+            }
+            Some(_) => return Err(provenance_unavailable()),
+            None => candidates[0].clone().ok_or_else(provenance_unavailable)?,
+        };
+        let hydration = if checkpoint {
+            None
+        } else {
+            candidates
+                .get(1)
+                .and_then(|fork| candidates[0].as_ref().zip(fork.as_ref()))
+                .map(|(cold, fork)| (cold.clone(), fork.clone()))
+        };
+        Ok(SourceWindows {
+            initial: initial.unwrap_or_else(|| Some(current.clone())),
+            current,
+            hydration,
+        })
+    }
+
+    fn inherited_frontier(
+        &self,
+        thread: &str,
+        window: Option<&str>,
+    ) -> Result<Option<ContextFrontier>> {
         self.inherited_end
             .map(|end| {
-                let window = self.rows[0].row["payload"]["context_window"]["window_id"]
-                    .as_str()
-                    .filter(|id| token(id))
-                    .ok_or_else(provenance_unavailable)?;
+                let window = window.ok_or_else(provenance_unavailable)?;
                 Ok(ContextFrontier {
                     thread_id: thread.to_owned(),
                     window: window.to_owned(),
@@ -1897,8 +2071,9 @@ impl PersistentRoute {
     ) -> Result<ContextFrontier> {
         let source = self.read_rollout(thread)?;
         let history = self.source_history(&source, None, ancestor_paths)?;
+        let windows = history.windows(None, None)?;
         let mut identity = false;
-        let mut window = None;
+        let mut window = windows.initial;
         let mut active_turn: Option<String> = None;
         let mut terminal = false;
         let mut idle_tail_input = false;
@@ -1917,9 +2092,6 @@ impl PersistentRoute {
                         return Err(contradiction());
                     }
                     identity = true;
-                    window = payload["context_window"]["window_id"]
-                        .as_str()
-                        .map(str::to_owned);
                 }
                 Some("compacted") => {
                     if payload["previous_window_id"].as_str() != window.as_deref() {
@@ -2275,8 +2447,12 @@ impl PersistentRoute {
             }
             let history =
                 self.source_history(&source, context.map(|(frontier, _)| frontier), &[])?;
+            let windows = history.windows(
+                metadata["context_window_id"].as_str(),
+                context.map(|(frontier, _)| frontier),
+            )?;
             let inherited = if context.is_none() {
-                history.inherited_frontier(thread)?
+                history.inherited_frontier(thread, windows.initial.as_deref())?
             } else {
                 None
             };
@@ -2285,6 +2461,7 @@ impl PersistentRoute {
                 .or_else(|| inherited.as_ref().map(ContextSource::Inherited));
             let mut evidence = join_rollout(
                 &history,
+                &windows,
                 metadata,
                 body,
                 &self.model_provider,
@@ -2718,6 +2895,7 @@ fn validate_session_meta(payload: &Value, metadata: &Value, provider: &str) -> R
 
 fn join_rollout(
     history: &SourceHistory<'_>,
+    windows: &SourceWindows,
     meta: &Value,
     body: &Value,
     provider: &str,
@@ -2832,7 +3010,7 @@ fn join_rollout(
         .transpose()?;
     let mut identity = false;
     let mut cwd: Option<String> = None;
-    let mut current_window = None;
+    let mut current_window = windows.initial.clone();
     let mut prior_turns = false;
     let mut started = false;
     let mut settings_cwd = None;
@@ -2857,10 +3035,6 @@ fn join_rollout(
                 }
                 validate_session_meta(p, meta, provider)?;
                 identity = true;
-                current_window = p["context_window"]["window_id"]
-                    .as_str()
-                    .filter(|s| token(s))
-                    .map(str::to_owned);
             }
             Some("turn_context") if p["turn_id"] == turn => {
                 if !meta["root_turn_id"].is_null() && p["root_turn_id"] != meta["root_turn_id"] {
@@ -3006,7 +3180,11 @@ fn join_rollout(
             _ => {}
         }
     }
-    if !identity || !started || current_window.as_deref() != Some(window) {
+    if !identity
+        || !started
+        || current_window.as_deref() != Some(window)
+        || windows.current != window
+    {
         return Err(provenance_unavailable());
     }
     let alignment = context
@@ -3140,5 +3318,6 @@ fn join_rollout(
         hidden_indices,
         context_import,
         context_indices,
+        hydration_windows: windows.hydration.clone(),
     })
 }

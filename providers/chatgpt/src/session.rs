@@ -2057,10 +2057,32 @@ impl ResponseThreadMap {
             return Ok(Some(proof.prefix_len));
         }
         if last.request.window != request.window {
-            return Err(ProviderError::unavailable(
-                "producer_compaction_adoption_required",
-                "unadmitted context window change",
-            ));
+            let hydration = last.request.purpose == Purpose::Ordinary
+                && request.purpose == Purpose::Ordinary
+                && last.request.same_authority(request)
+                && evidence.is_some_and(|evidence| {
+                    request.window.as_deref() == Some(evidence.window.as_str())
+                        && last
+                            .request
+                            .window
+                            .as_deref()
+                            .zip(
+                                last.intent
+                                    .as_ref()
+                                    .and_then(|intent| intent.physical_rollout.as_ref()),
+                            )
+                            .is_some_and(|(previous, physical)| {
+                                evidence.permits_hydration(previous, physical)
+                            })
+                });
+            if !hydration {
+                return Err(ProviderError::unavailable(
+                    "producer_compaction_adoption_required",
+                    "unadmitted context window change",
+                ));
+            }
+            // No replacement-prefix permission: the ordinary complete prefix,
+            // covered user, settled prior and exact Native head gates still run.
         }
         Ok(None)
     }
