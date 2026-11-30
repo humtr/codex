@@ -4,6 +4,7 @@
 //! `codex -p chatgpt`) + authenticated local `/control/*` (for `@TermuxChatGPT`).
 //! Zero DDPE, zero MCP server, zero `shared_server`, zero Wrapper coupling.
 
+mod activation;
 mod catalog;
 mod cdp;
 mod config;
@@ -15,6 +16,7 @@ mod orch_wake;
 mod output_format;
 mod presentation;
 mod producer;
+mod producer_cutoff;
 mod producer_index;
 mod project;
 mod responses;
@@ -41,6 +43,69 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 
+/// Serve and both offline activation commands resolve one configuration.
+/// Cutoff authority arguments extend this parser without reinterpreting any
+/// serve flag or value (including a value that looks like another flag).
+fn load_serve_config(
+    args: &[String],
+    home: &Path,
+    mut cutoff: Option<&mut activation::Arguments>,
+) -> Result<ProviderConfig> {
+    let mut config_path = None;
+    let mut bind = None;
+    let mut state = None;
+    let mut rootfs = None;
+    let mut eager = false;
+    let mut index = 0;
+    while index < args.len() {
+        let value = || {
+            args.get(index + 1).ok_or_else(|| {
+                crate::error::ProviderError::bad_request(
+                    "provider_arguments_invalid",
+                    "serve argument requires a value",
+                )
+            })
+        };
+        match args[index].as_str() {
+            "--config" => config_path = Some(PathBuf::from(value()?)),
+            "--bind" => bind = Some(value()?.clone()),
+            "--state" => state = Some(PathBuf::from(value()?)),
+            "--rootfs" => rootfs = Some(PathBuf::from(value()?)),
+            "--eager-host" => {
+                eager = true;
+                index += 1;
+                continue;
+            }
+            _ => {
+                let extra = cutoff.as_deref_mut().ok_or_else(|| {
+                    crate::error::ProviderError::bad_request(
+                        "provider_arguments_invalid",
+                        "unknown serve argument",
+                    )
+                })?;
+                index += extra.consume(&args[index..])?;
+                continue;
+            }
+        }
+        index += 2;
+    }
+    let mut cfg = ProviderConfig::load_or_default(config_path.as_deref(), home)?;
+    if let Some(bind) = bind {
+        cfg.server.bind = bind;
+    }
+    if let Some(state) = state {
+        cfg.server.state_dir = Some(state);
+    }
+    if let Some(rootfs) = rootfs {
+        cfg.host.rootfs = Some(rootfs);
+    }
+    if eager {
+        cfg.host.eager_start = true;
+    }
+    cfg.validate()?;
+    Ok(cfg)
+}
+
 fn print_help() {
     println!(
         "chatgpt-provider {} — ChatGPT Desktop Provider\n\n\
@@ -48,6 +113,7 @@ fn print_help() {
          \x20 chatgpt-provider serve [--config <path>] [--bind 127.0.0.1:<port>] [--state <dir>] [--rootfs <dir>] [--eager-host]\n\
          \x20 chatgpt-provider status [--config <path>]\n\
          \x20 chatgpt-provider activation-check [same configuration arguments as serve]\n\
+         \x20 chatgpt-provider activation-cutoff --mode prepare|inspect|restore --activation-fd <fd> --activation-id <hex> --producer-route <route> --expected-state-digest <hex> [same configuration arguments as serve]\n\
          \x20 chatgpt-provider provision-producer-cohort --config <path> --producer-route <route> --attest-unused-corpus <id> [--state <dir>]\n\
          \x20 chatgpt-provider adopt-producer-context --config <path> --producer-route <route> --attest-context-only <corpus-id> --thread-id <thread-id> [--ancestor-rollout <path>]... [--state <dir>]\n\
          \x20 chatgpt-provider print-codex-profile --producer-route <route> [--config <path>] [--state <dir>] [--bind 127.0.0.1:4319] [--model chatgpt-follow-latest] [--standalone]\n\
@@ -71,7 +137,11 @@ fn main() {
     };
     if let Err(err) = result {
         eprintln!("chatgpt-provider: {err}");
-        std::process::exit(1);
+        std::process::exit(if err.code == "provider_arguments_invalid" {
+            2
+        } else {
+            1
+        });
     }
 }
 
@@ -306,64 +376,16 @@ async fn run() -> Result<()> {
             );
             Ok(())
         }
-        Some("serve" | "activation-check") => {
+        Some("serve" | "activation-check" | "activation-cutoff") => {
             let home = user_home()?;
-            let mut cfg_path: Option<PathBuf> = None;
-            let mut bind_override: Option<String> = None;
-            let mut state_override: Option<PathBuf> = None;
-            let mut rootfs_override: Option<PathBuf> = None;
-            let mut eager_override = false;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--config" if i + 1 < args.len() => {
-                        cfg_path = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
-                    "--bind" if i + 1 < args.len() => {
-                        bind_override = Some(args[i + 1].clone());
-                        i += 2;
-                    }
-                    "--state" if i + 1 < args.len() => {
-                        state_override = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
-                    "--rootfs" if i + 1 < args.len() => {
-                        rootfs_override = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
-                    "--eager-host" => {
-                        eager_override = true;
-                        i += 1;
-                    }
-                    other => {
-                        eprintln!("chatgpt-provider: unknown serve argument '{other}'");
-                        std::process::exit(2);
-                    }
-                }
+            let mut cutoff = (args[0] == "activation-cutoff").then(activation::Arguments::default);
+            let cfg = load_serve_config(&args[1..], &home, cutoff.as_mut())?;
+            if let Some(arguments) = cutoff {
+                println!("{}", activation::cutoff(&cfg, &home, arguments)?);
+                return Ok(());
             }
-            let mut cfg = ProviderConfig::load_or_default(cfg_path.as_deref(), &home)?;
-            if let Some(b) = bind_override {
-                cfg.server.bind = b;
-            }
-            if let Some(s) = state_override {
-                cfg.server.state_dir = Some(s);
-            }
-            if let Some(r) = rootfs_override {
-                cfg.host.rootfs = Some(r);
-            }
-            if eager_override {
-                cfg.host.eager_start = true;
-            }
-            cfg.validate()?;
             if args[0] == "activation-check" {
-                println!(
-                    "{}",
-                    crate::session::ResponseThreadMap::activation_check(
-                        &cfg.response_state_dir(&home),
-                        &cfg.server.bind
-                    )?
-                );
+                println!("{}", activation::probe(&cfg, &home)?);
                 return Ok(());
             }
 

@@ -238,21 +238,22 @@ a possible effect without positive terminal evidence remains unresolved.
 
 The Responses original, native admission, assigned identities, terminal
 native evidence, input-prefix binding, and public disposition belong to
-one private atomic writer in `response_threads.json`. Schema v6 reads
-v3/v4 and historical v5 records without inventing missing authority or
+one private atomic writer in `response_threads.json`. The version-9 writer reads
+valid v3 through v8 and historical entry-only records without inventing missing authority or
 selection. Unknown or malformed state is not a fresh store. A conflict is
 a view over retained contradictory evidence, not mutation of the original
 historical claim. No incompatible writer or downgrade may discard these
-identities. Schema v6 release/activation compatibility must be independently
+identities. Writer/reader release compatibility must be independently
 qualified before activation, including the actual installed rollback pair.
 The existing component activation lock gates non-health HTTP admission,
 including project preparation and the complete asynchronous Responses
 owner task. Health remains available during fenced startup; pending
 native admissions prevent replacement. An installed persistent owner
-requires a committed protocol-2 activation receipt for the exact current
+requires a committed protocol-3 activation receipt for the exact current
 image and selected rollback pair, whether or not enrollment exists.
 A signed, read-only `activation-check` shares the startup state decoder
-and reports only format, identity, digest and pending count. See the
+and reports format, state identity, digest, pending count and the existing
+profile-lease identity. It never creates that lease as evidence. See the
 [supervisor contract](SUPERVISION.md#3-safe-rebinding-and-automatic-rollback)
 for the signed compatible pair transaction, first-start authority and
 unchanged-state precommit rollback. A writer that cannot preserve the current schema is not a usable rollback.
@@ -729,6 +730,54 @@ permitted. Stored overlap or unknown identity fails closed; physical
 identity is revalidated at use. No historical producer may be relabeled
 as unused.
 
+For an already-used stock Core corpus, signed protocol-3 activation can
+establish a cutoff through the same cohort owner. This is separate from an
+unused-corpus attestation. The supervisor first records the old schema-3
+state digest and existing profile-lock identity, stops the old owner, and
+passes its existing exclusive activation descriptor to the exact installed
+candidate. `activation-cutoff --mode prepare|inspect|restore --activation-fd
+<fd> --activation-id <id> --producer-route <route>
+--expected-state-digest <digest>` uses the normal serve configuration parser.
+The adapter verifies the inherited exclusive lock, pending activation
+receipt, exact signed image, configured state identity/bind, and released
+profile lease before opening the existing response-state owner. It performs
+no Native or AppHost operation.
+
+While holding Core's existing writer-coordination lock exclusively, capture
+collects valid writer lease names first, then canonical active/archive
+source IDs and their first `SessionMeta` IDs. Existing writers may publish
+or move their source, but their prior lease ID is already excluded. Source
+name parsing includes Core's distinct revert rollout ID; bounded zstd header
+reading covers compressed sources. Capture has an eight-second deadline,
+65,536-ID and 131,072-entry bounds, depth 16, a 1 MiB decoded header bound,
+4 MiB compressed-input bound and 8 MiB zstd window bound. Unsafe paths,
+unknown rollout shapes, changed physical scope or unavailable locks refuse
+without publishing a cohort. The coordination lock remains held through the
+ordinary atomic response-state publication and directory fsync.
+
+The one cohort stores the cutoff identity, active/archive/coordination
+physical identities and sorted prior thread IDs. A same-activation retry
+reuses that cohort without another census. A fresh first Original still
+requires the normal positive source proof; its ID must also be absent from
+the cutoff, its source must be inside the canonical active/archive roots,
+and the physical cutoff scope must still match. Exact existing Original
+recovery retains its own lifecycle. An excluded old thread needs explicit
+context admission; neither absence from the current index nor a first task
+turns it into a new authority. Re-provisioning an identical cohort cannot
+remove its cutoff.
+
+There is no parallel migration ledger or saved binding copy. Preparation is
+allowed only when a bounded serialization view of the known schema-3 writer
+reproduces the entire original file digest exactly. Restoration permits
+only the exact one-cohort metadata delta: every old binding must be intact,
+no Original/native/project/title fact or imported context may have appeared,
+and the current bytes must match the known writer representation. Otherwise
+the new state is retained for compatible recovery. The same atomic writer
+restores the exact legacy bytes, including its original field order; the
+supervisor durably closes the transaction as `rolled_back` before restarting
+the old owner. A later attempt gets a new activation ID and census. The
+cutoff never certifies historical Native settlement or authorizes replay.
+
 An existing independently stored thread can instead be admitted explicitly
 as historical context with
 `chatgpt-provider adopt-producer-context --config <path> --producer-route <route> --attest-context-only <corpus-id> --thread-id <thread-id> [--ancestor-rollout <path>]... [--state <dir>]`.
@@ -851,13 +900,14 @@ tail is sent as current input. The existing prefix and original owner
 then governs continuation, exact retry and restart. Unsupported submitted
 content fails without lossy conversion.
 
-Unused cohort grants and fragment-free context imports retain their field
-representation. The writer schema is 8, including before the first lineage
-import, while the same semantic decoder continues to read valid version-6
-and version-7 state without changing it during a probe. An older writer
-cannot be the rollback reader for a version-8 writer, even while the
-current file is empty or contains only older grants: the new writer may
-subsequently populate context fragments. Actual
+Unused cohort grants and existing context imports retain their field
+representation. The writer schema is 9, including before the first cutoff
+or lineage import. The same semantic decoder reads valid version-3 through
+version-8 state without changing it during a probe. Version-8 files may not
+contain a cutoff, just as version-7 files may not contain lineage fragments.
+An older writer cannot be the rollback reader for a version-9 writer, even
+while the current file has only older facts: a future write may populate
+the new fields. Actual
 candidate/rollback `activation-check` probes compare writer capability as
 well as decoding the same state. No new manager, proposed-state subprocess,
 or separate import ledger is involved. An ephemeral title fork without saved

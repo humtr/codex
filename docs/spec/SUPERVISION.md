@@ -138,7 +138,7 @@ in `stopped` with no running service PID.
   restart retains its authority; unresolved native admissions prohibit
   a change of executing image.
 - The existing `active-generation.json` is the Provider's selection
-  transaction record (fence protocol 2). Under the exclusive activation
+  transaction record (fence protocol 3). Under the exclusive activation
   lock, persist a unique pending transaction with exact signed before,
   candidate and rollback identities, original running/stopped disposition,
   and the drained state's identity/digest before changing links. Retain
@@ -155,20 +155,26 @@ in `stopped` with no running service PID.
 - Signed `activation-check` uses the exact serve configuration and the
   same state decoder as startup. It returns only format, state identity,
   digest, unresolved admission count and writer/admission contract.
-  Normal activation/rollback verifies both images against the same state
-  and compatible writer/admission semantics. A legacy format transition
-  must specify `--allow-provider-state-upgrade --provider-rollback-generation R`
-  and a positive, independently established legacy producer-quiescence
-  guard. R and the requested candidate C must have distinct signed source
+  It also reads the existing AppHost profile lease identity without creating
+  or acquiring that lease. Normal activation/rollback verifies both images
+  against the same state and compatible writer/admission semantics. A newly
+  created profile can change this optional identity from absent to present;
+  that does not by itself change the persistent response state.
+  A legacy schema-3 transition must specify
+  `--allow-provider-state-upgrade --provider-rollback-generation R
+  --provider-producer-route ROUTE`. The route is one explicitly enrolled
+  persistent Core corpus in the same serve configuration. R and the requested
+  candidate C must have distinct signed source
   commits, release sequences (R before C) and image digests, and implement
   the complete common persistent owner, not merely be able
   to decode the same schema. Before permitting C, start R fenced,
-  verify its identity/readiness and unchanged drained state, stop R,
+  verify its identity/readiness and unchanged prepared state, stop R,
   then select C with previous=R, start and verify C while still fenced.
   Commit the pair before releasing the lock. There is no authorized
   intermediate forward-only activation, and an older v3 image is not
   the rollback after writes in the current persistent format. Keep the legacy image immutable.
-- A precommit failure drains the attempted owner and restores the exact
+- For a compatible-format transition, a precommit failure drains the
+  attempted owner and restores the exact
   prior links and committed receipt only when the authoritative drained
   state is positively unchanged. Preserve the original running/stopped
   disposition. If state changed, identity is unknown or restoration
@@ -202,3 +208,108 @@ in `stopped` with no running service PID.
   before authorizing live pair activation. A mocked probe or a decoder
   match is not this qualification. Retaining two bytes on disk alone
   does not establish a usable rollback.
+
+## 4. Legacy producer cutoff in the existing activation transaction
+
+The first schema-3 migration supports one enrolled persistent producer route.
+It does not infer an empty history from an absent SQLite row, file, response
+receipt or remote head. The old Native entries, including unknown outcomes,
+remain unchanged. Other historical formats and ambiguous or multiple corpus
+authorities require their own qualified migration before this operation can
+proceed. Ordinary compatible R/C activation does not require a new cutoff.
+
+The supervisor pins the positive `(device, inode)` of the existing profile
+lease in `pending.cutover.profile_lock` before stopping the old service. It
+stops the old admission owner normally and waits for its observed process
+incarnations and descendants. The new signed Provider then acquires the exact
+existing AppHost profile lease; a missing, replaced, unsafe or still-owned
+lease fails the migration. Neither a stopped parent nor an arbitrary busy
+command substitutes for this proof. An optional busy command remains an
+advisory precheck. Forced cleanup cannot qualify this legacy transition.
+Unrelated Core processes and their writer leases are not stopped.
+
+The lock order is the existing component activation lease, the exact
+AppHost profile lease, the Provider response-state owner, then the Core
+coordination lease. The Provider opens the registered SQLite home's existing
+`thread-writer-locks/.coordination.lock` exclusively and captures writer lock
+IDs first. It then enumerates canonical sources below that same home's
+`sessions` and `archived_sessions`. This order covers already-owned writers
+that materialize, move or revert a source while the census runs. New writer
+acquisition and idle compression publication obey Core's coordination
+protocol. The operation never creates, deletes or probes away another
+writer's lock, and it does not rely on directory timestamps.
+
+Both logical and physical UUIDs from a canonical rollout filename, its first
+SessionMeta ID, and every retained per-thread writer lock ID enter the prior
+set. Plain and zstd sources share this contract. The operation has an eight
+second scan/coordination budget, at most 65,536 distinct IDs, 131,072 directory
+entries and depth 16. A first header is bounded to 1 MiB, compressed input to
+4 MiB and the zstd decoder window to 8 MiB. Unsupported names or headers,
+unsafe aliases, unreadable files, exhausted bounds and lock timeouts fail
+before the cohort commit. Directory descriptors pin the inspected namespace;
+home, root, source directories and coordination inode are rechecked before
+commit. The coordination lease remains held through the state owner's atomic
+cohort publication and directory fsync.
+
+The resulting immutable boundary belongs to the existing `ProducerCohort` in
+the existing response-state file. It is not a separate baseline file, journal
+or runtime scanner. The existing cohort owns the root/home identity; the
+cutoff adds source-directory and coordination identities and the sorted prior
+ID set. Every fresh admission revalidates these physical identities and may
+use only canonical sources below the two registered Core areas. Configuring
+their common parent as `sessions_root` grants no fresh authority elsewhere.
+Existing exact Original replay and positively bound continuation remain under
+their existing owners; prior IDs are never silently promoted to clean new
+execution merely because another record is absent.
+
+The supervisor's existing pending receipt contains only the route, pinned
+profile identity, cutoff digest and prepared probe. It never reads or copies
+thread IDs or conversation state. `snapshot` remains the exact drained old3
+probe throughout; `cutover.after` is the prepared current-format probe against
+which both R and C are qualified. The signed offline child uses the same
+configuration parser as `serve`:
+
+```text
+activation-cutoff --mode prepare|inspect|restore --activation-fd N
+  --activation-id HEX --producer-route ROUTE --expected-state-digest HEX
+  [the enrolled serve arguments]
+```
+
+The child requires the inherited, already-held exclusive activation lock,
+the exact pending transaction, allowed phase and stage, signed target or
+rollback image identity and the pinned profile lease. Protocol 2 is not this
+contract. The small result identifies the transaction and route, original
+digest, legacy/prepared disposition, cutoff digest and count, whether only
+the permitted metadata changed, and the ordinary activation probe.
+
+| Durable phase/stage | Recovery authority |
+| --- | --- |
+| `pending / draining` | Original links and owner; no cohort preparation has been authorized |
+| `pending / cohort_preparing` | Inspect the same activation ID; reuse an existing cutoff. Prepare only if the exact canonical old3 bytes remain and no cohort was committed |
+| `pending / prepared` or `rollback_verified` | The same immutable cutoff and `cutover.after`; qualify or resume the exact R/C pair |
+| `pending / restoring` | Finish restoration only; never scan or prepare a replacement boundary |
+| `rolled_back` | The old3 restoration transaction has ended. Complete its old running/stopped disposition if interrupted; a later activation needs a new ID and fresh drain |
+| `committed` | The selected compatible pair may admit requests under the normal Provider fence |
+
+A lost preparation response is resolved by inspecting the same cohort,
+including the gap between its atomic state commit and the pending-receipt
+update. It is not permission to enlarge the prior set. Before first preparation,
+the state owner must prove a canonical legacy serialization is byte-identical
+to the original raw schema-3 file. Metadata rollback is permitted only when
+that same projection still has the original digest, the single cohort remains
+the exact preparation-only shape, and no new context, Original, binding,
+selection, admission, rejection, project or title facts exist. Unknown fields
+or noncanonical old bytes cannot be silently removed by reconstruction.
+
+After this exact metadata-only restoration, the supervisor restores the old
+links and durably writes the terminal `rolled_back` receipt **before** restarting
+the old owner. The terminal retains the pinned profile lease identity; the
+signed inspector must still match it before completing an interrupted restart.
+A changed profile does not inherit the prior transaction's restart authority.
+A crash after writing old3 but before that terminal receipt can
+only finish the same rollback. Once old admission has reopened, its later
+legitimate writes are preserved; the historical restoration digest is never
+used to rewind them or to reuse the old cutoff. If exact restoration is not
+provable, retain the current-format state and pending transaction for a
+compatible owner. Local cleanup and metadata restoration do not settle,
+cancel or reexecute any unknown remote Native operation.

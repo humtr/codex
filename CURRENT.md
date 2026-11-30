@@ -186,6 +186,57 @@ compaction predecessor; independent before/after tests cover the first imported
 compaction and a pending following operation, project-phase failure, explicit
 preparation rejection, restart and exact retry without changing frozen intent.
 
+#### Offline cutoff integration and actual source-index blocker
+
+The integrated candidate moves first legacy-stock admission into the existing
+signed activation transaction and response-state cohort. Protocol 3 verifies
+the inherited exclusive activation descriptor, exact installed image,
+pre-existing profile inode and state identity before any write. The one
+state owner captures the bounded Core writer/source boundary while holding
+Core's existing coordination lease through atomic publication and fsync.
+It reuses that cutoff after interruption. Exact old schema-3 bytes can be
+restored only while the change is metadata alone; new Originals, native or
+title facts, contexts, binding changes or unknown serialized facts refuse
+restoration. The supervisor closes a rollback durably before restarting the
+old owner. No old Native success or remote settlement is manufactured.
+
+Independent review found and closed a synthetic-identity admission gap:
+absence of a `session:memory:` key from a UUID census is not proof of a new
+Core thread. The common cutoff predicate now requires a canonical Core
+UUID, leaving ordinary unused cohorts and exact existing Original recovery
+on their own contracts. Review also binds the recorded cutoff digest under
+the same state lease before restoration and retains profile identity across
+a terminal rollback/restart gap. Serve and offline commands share one
+configuration parser; normal startup and the offline adapter share one
+installed-image verifier; ordinary writes and exact metadata restoration
+share the existing atomic publication helper. Writer schema is 9 and valid
+historical formats remain readable without probe-time rewrite.
+
+The integrated cloud suite passes 165 unit tests and both 17-test
+presentation suites per mask; one existing ignored case and the known
+pathname-UDS `EPERM` remain. Strict pinned Clippy and formatting pass. The
+supervision suite passes 39 tests per mask, plus four tunnel-build tests in
+the root integration run. The actual installed-path CLI fixture passes 34
+calls under each mask, covering inherited descriptor ownership, interruption
+before publication, same-ID replay, changed-cutoff rejection, actual old8
+refusal and exact legacy restoration. A further seven calls per mask prove
+that identical bytes at the same relative argument in a different working
+directory cannot impersonate the original state owner; the common store path
+is resolved to an absolute path before identity or access. These private
+fixture checks are not operational acceptance.
+
+An actual read-only context-capture diagnostic against source `1353d946`
+exposed a distinct pre-existing index-reader defect before any rollout was
+read: all 108 saved session bindings failed at the exact SQLite lookup.
+`mode=ro` plus `readonly_shm=1` still allowed SQLite to create a zero-byte WAL
+when the clean WAL database had no sidecars. The original syscall trace
+confirms successful creation, not merely a rejected open attempt. Main DB
+and Provider-state bytes, inode and modification time remained unchanged.
+The generated WAL and original evidence were preserved; the diagnostic was
+not replayed and no source eligibility conclusion is drawn from these index
+failures. Provider operational cutover remains blocked pending a proven
+no-write index boundary or the qualified existing daemon-owner lookup.
+
 #### CI and actual Termux gates
 
 All eight CI workflows passed at `1353d946`:

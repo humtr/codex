@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub const MAX_RESPONSE_THREADS: usize = 256;
-pub const THREAD_SCHEMA_VERSION: u32 = 8;
+pub const THREAD_SCHEMA_VERSION: u32 = 9;
+pub const ACTIVATION_FENCE_VERSION: u32 = 3;
+mod activation_cutoff;
+pub use activation_cutoff::CutoffAction;
 const MAX_ORIGINAL_OPERATIONS: usize = 4096;
 const MAX_CURRENT_BINDINGS: usize = 4096;
 const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
@@ -1537,7 +1540,7 @@ impl ActivationCommit {
                 && v["component_sha256"] == self.image_digest
                 && v["state_identity"] == self.state_identity
                 && v["writer_schema"] == THREAD_SCHEMA_VERSION
-                && v["activation_fence_version"] == 2
+                && v["activation_fence_version"] == ACTIVATION_FENCE_VERSION
         })
     }
 }
@@ -2332,9 +2335,30 @@ impl ResponseThreadMap {
             } else {
                 let source_admitted = (clean
                     && request.authority.as_ref().is_some_and(|authority| {
-                        next.producer_cohorts
-                            .iter()
-                            .any(|cohort| &cohort.authority == authority && !cohort.context_only)
+                        next.producer_cohorts.iter().any(|cohort| {
+                            &cohort.authority == authority
+                                && !cohort.context_only
+                                && cohort.cutoff.as_ref().is_none_or(|cutoff| {
+                                    let Some(route) = authority.persistent.as_ref() else {
+                                        return false;
+                                    };
+                                    let Some(home) = route.sqlite_home.as_deref() else {
+                                        return false;
+                                    };
+                                    request
+                                        .thread_key
+                                        .strip_prefix("session:")
+                                        .is_some_and(|id| {
+                                            cutoff.allows_first_thread(id)
+                                                && cutoff
+                                                    .validate_scope(home, &route.sessions_root)
+                                                    .is_ok()
+                                                && intent.physical_rollout.as_ref().is_some_and(
+                                                    |pin| cutoff.contains_source(home, &pin.path),
+                                                )
+                                        })
+                                })
+                        })
                     }))
                     || Self::context_import_admitted(next, request, evidence);
                 let binding_admitted = !next
@@ -2924,7 +2948,7 @@ impl ResponseThreadMap {
                 if let Ok(disk) = serde_json::from_slice::<ThreadFile>(&data) {
                     if !matches!(
                         disk.schema_version,
-                        3 | 4 | 5 | 6 | 7 | THREAD_SCHEMA_VERSION
+                        3 | 4 | 5 | 6 | 7 | 8 | THREAD_SCHEMA_VERSION
                     ) || (disk.schema_version < 5
                         && (!disk.originals.is_empty()
                             || !disk.project_creates.is_empty()
@@ -2948,6 +2972,11 @@ impl ResponseThreadMap {
                                     .iter()
                                     .any(|context| !context.fragments.is_empty())
                             }))
+                        || (disk.schema_version < 9
+                            && disk
+                                .producer_cohorts
+                                .iter()
+                                .any(|cohort| cohort.cutoff.is_some()))
                         || (disk.schema_version == 3
                             && (!disk.native_selections.is_empty()
                                 || !disk.native_admissions.is_empty()
@@ -3354,7 +3383,15 @@ impl ResponseThreadMap {
             .collect()
     }
 
+    fn state_path(state_dir: &Path) -> Result<PathBuf> {
+        std::path::absolute(state_dir)
+            .map(|directory| directory.join("response_threads.json"))
+            .map_err(|error| ProviderError::internal("response_thread_map_open", error.to_string()))
+    }
+
     pub fn activation_check(state_dir: &Path, bind: &str) -> Result<Value> {
+        let path = Self::state_path(state_dir)?;
+        let state_dir = path.parent().expect("state path parent");
         // The same private directory boundary as startup, but do not
         // create, chmod or otherwise modify any state during the probe.
         match fs::symlink_metadata(state_dir) {
@@ -3370,11 +3407,10 @@ impl ResponseThreadMap {
                 ))
             }
         }
-        let path = state_dir.join("response_threads.json");
         let (data, disk_schema, digest) = Self::read_disk(&path)
             .map_err(|e| ProviderError::internal("response_thread_map_open", e.to_string()))?;
         Ok(
-            json!({"activation_fence_version":2,"writer_schema":THREAD_SCHEMA_VERSION,
+            json!({"activation_fence_version":ACTIVATION_FENCE_VERSION,"writer_schema":THREAD_SCHEMA_VERSION,
             "disk_schema":disk_schema,
             "state_identity":Self::state_path_identity(&path),
             "state_digest":digest.map(|d|d.iter().map(|b|format!("{b:02x}")).collect::<String>()),
@@ -3417,45 +3453,11 @@ impl ResponseThreadMap {
         if installed {
             // Installed persistent state is fenced even before enrollment.
             // A source-tree executable requires a separate disposable home.
-            let executable = std::env::current_exe()
-                .and_then(|p| p.canonicalize())
-                .map_err(|e| {
-                    ProviderError::internal("provider_activation_fence_unavailable", e.to_string())
-                })?;
-            let generations = root.join("generations").canonicalize().map_err(|e| {
-                ProviderError::internal("provider_activation_fence_unavailable", e.to_string())
-            })?;
-            let relative = executable.strip_prefix(&generations).ok();
-            let version = relative
-                .and_then(|p| {
-                    let mut parts = p.components();
-                    let version = parts.next()?.as_os_str().to_str()?;
-                    (parts.next()?.as_os_str() == "chatgpt-provider" && parts.next().is_none())
-                        .then_some(version)
-                })
-                .ok_or_else(|| {
-                    ProviderError::unavailable(
-                        "provider_activation_fence_unavailable",
-                        "enrolled Provider must use an immutable installed generation",
-                    )
-                })?
-                .to_owned();
-            let mut image = Vec::new();
-            File::open("/proc/self/exe")
-                .and_then(|file| file.take(134_217_729).read_to_end(&mut image))
-                .map_err(|e| {
-                    ProviderError::internal("provider_activation_fence_unavailable", e.to_string())
-                })?;
-            if image.len() > 134_217_728 {
-                return Err(ProviderError::internal(
-                    "provider_activation_fence_unavailable",
-                    "Provider executable exceeds bound",
-                ));
-            }
-            let image_digest = sha256_bytes(&image)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let crate::activation::InstalledImage {
+                executable,
+                version,
+                image_digest,
+            } = crate::activation::installed_image(home)?;
             let state_identity = self
                 .store
                 .as_ref()
@@ -3535,7 +3537,7 @@ impl ResponseThreadMap {
         let fenced = self
             .activation_permit()
             .is_err_and(|e| e.code == "provider_activation_in_progress");
-        json!({"activation_fence_version":self.activation_lock.as_ref().map(|_|2),
+        json!({"activation_fence_version":self.activation_lock.as_ref().map(|_|ACTIVATION_FENCE_VERSION),
             "activation_fenced":fenced,"activation_idle":idle,
             "activation_supervised":self.activation_commit.is_some(),
             "activation_committed":self.activation_commit.as_ref().is_none_or(ActivationCommit::confirmed),
@@ -3543,6 +3545,10 @@ impl ResponseThreadMap {
     }
 
     pub fn open(state_dir: &Path) -> Result<Self> {
+        // Retain the resolved path in the owner as well as in its admission
+        // identity. A relative argument in another working directory cannot
+        // identify a copy of the original state as the same store.
+        let path = Self::state_path(state_dir)?;
         let open = || -> io::Result<Self> {
             let lock = OpenOptions::new()
                 .read(true)
@@ -3551,12 +3557,11 @@ impl ResponseThreadMap {
                 .truncate(false)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(state_dir.join("response_threads.lock"))?;
+                .open(path.with_file_name("response_threads.lock"))?;
             check_private_file(&lock)?;
             if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let path = state_dir.join("response_threads.json");
             let (data, _, _) = Self::read_disk(&path)?;
             Ok(Self {
                 data: Mutex::new(data),
@@ -4891,6 +4896,39 @@ impl ResponseThreadMap {
         Ok(())
     }
 
+    // One atomic publication path for normal facts and a proven metadata-only
+    // activation rollback. The caller updates its in-memory owner after rename,
+    // before directory fsync, so an ambiguous sync never enables replay.
+    fn write_store_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(ProviderError::unavailable(
+                "response_thread_map_full",
+                "response thread map exceeds storage bound",
+            ));
+        }
+        let tmp = path.with_extension(format!("tmp-{}", random_hex(8)?));
+        let write = || -> io::Result<()> {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            let mut writer = io::BufWriter::new(file);
+            writer.write_all(bytes)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            fs::rename(&tmp, path)
+        };
+        if let Err(err) = write() {
+            let _ = fs::remove_file(&tmp);
+            return Err(ProviderError::internal(
+                "response_thread_map_write",
+                err.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn update(&self, change: impl FnOnce(&mut ThreadFile) -> Result<bool>) -> Result<()> {
         let mut guard = self.data.lock().map_err(|_| {
             ProviderError::internal("response_thread_map_write", "thread map lock poisoned")
@@ -4907,43 +4945,15 @@ impl ResponseThreadMap {
             let bytes = serde_json::to_vec(&next).map_err(|err| {
                 ProviderError::internal("response_thread_map_write", err.to_string())
             })?;
-            if bytes.len() > MAX_STATE_BYTES {
-                return Err(ProviderError::unavailable(
-                    "response_thread_map_full",
-                    "response thread map exceeds storage bound",
-                ));
-            }
-            let tmp = path.with_extension(format!("tmp-{}", random_hex(8)?));
-            let write = || -> io::Result<()> {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&tmp)?;
-                let mut writer = io::BufWriter::new(file);
-                writer.write_all(&bytes)?;
-                writer.flush()?;
-                writer.get_ref().sync_all()?;
-                fs::rename(&tmp, path)?;
-                Ok(())
-            };
-            if let Err(err) = write() {
-                let _ = fs::remove_file(&tmp);
+            if let Err(err) = Self::write_store_bytes(path, &bytes) {
                 if next.native_conflicts != guard.native_conflicts {
                     next.conflict_write_pending = true;
                     *guard = next;
                 }
-                return Err(ProviderError::internal(
-                    "response_thread_map_write",
-                    err.to_string(),
-                ));
+                return Err(err);
             }
             *guard = next;
-            File::open(path.parent().expect("state path has a parent"))
-                .and_then(|f| f.sync_all())
-                .map_err(|err| {
-                    ProviderError::internal("response_thread_map_sync", err.to_string())
-                })?;
+            self.sync_store_directory()?;
         } else {
             *guard = next;
         }
@@ -5145,7 +5155,7 @@ pub(crate) mod native_receipt_tests {
         );
         let mut receipt = json!({"component":"providers/chatgpt","component_version":"candidate",
             "component_sha256":image_digest,"state_identity":before["state_identity"],
-            "writer_schema":THREAD_SCHEMA_VERSION,"activation_fence_version":2,"phase":"committed",
+            "writer_schema":THREAD_SCHEMA_VERSION,"activation_fence_version":ACTIVATION_FENCE_VERSION,"phase":"committed",
             "activation_id":"0123456789abcdef0123456789abcdef",
             "rollback_version":null,"rollback_sha256":null});
         let write_marker = |receipt: &Value| {

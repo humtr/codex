@@ -1342,7 +1342,7 @@ activate_component_service() {
     chatgpt-provider)
       # The signed tunnel bundle supplies the supervisor. An older helper
       # cannot safely perform Provider selection/enrollment or rollback.
-      if [ "$("$ac_py" "$ac_script" --provider-activation-protocol 2>/dev/null || :)" != 2 ]; then
+      if [ "$("$ac_py" "$ac_script" --provider-activation-protocol 2>/dev/null || :)" != 3 ]; then
         select_component_without_activation
         note "staged $ac_tag ($ac_gen); compatible Provider activation supervisor required"
         return 0

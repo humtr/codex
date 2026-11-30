@@ -452,6 +452,8 @@ pub struct ProducerCohort {
     pub context_only: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contexts: Vec<ContextFrontier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff: Option<crate::producer_cutoff::ProducerCutoff>,
 }
 impl ProducerCohort {
     pub fn capture(authority: ProducerAuthority) -> Result<Self> {
@@ -499,12 +501,16 @@ impl ProducerCohort {
             physical_sqlite_home,
             context_only: false,
             contexts: Vec::new(),
+            cutoff: None,
         })
     }
     pub fn valid(&self) -> bool {
         self.authority.can_provision()
             && self.physical_root.is_some() == self.authority.persistent.is_some()
             && self.physical_sqlite_home.is_some() == self.authority.persistent.is_some()
+            && self.cutoff.as_ref().is_none_or(|cutoff| {
+                cutoff.valid() && !self.context_only && self.authority.persistent.is_some()
+            })
             && (!self.context_only || !self.contexts.is_empty())
             && self.contexts.len() <= 4096
             && self.contexts.iter().enumerate().all(|(i, context)| {

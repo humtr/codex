@@ -47,7 +47,7 @@ import uuid
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 VER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
-PROVIDER_ACTIVATION_PROTOCOL = 2
+PROVIDER_ACTIVATION_PROTOCOL = 3
 PROVIDER_INITIAL_DOWN = "provider-initial-enrollment-v2\n"
 
 # Match install.sh component_specs: installation directories are not release tags.
@@ -74,6 +74,7 @@ KNOWN_CLI_FLAGS = frozenset(
         "--busy-check-cmd",
         "--allow-provider-state-upgrade",
         "--provider-rollback-generation",
+        "--provider-producer-route",
         "--start-provider",
         "--timeout",
         "--arg",
@@ -881,12 +882,12 @@ class ServiceSupervisor:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as err:
                 raise SupervisionError(f"another activation is running for '{self.component}'") from err
-            yield
+            yield fd
         finally:
             os.close(fd)
 
-    def _provider_probe(self, generation: dict) -> dict | None:
-        """Ask the verified image's own state decoder, never parse its ledger here."""
+    def _provider_command(self, generation: dict, operation: str, extra=()):
+        """Use the enrollment owner's exact serve contract for offline commands."""
         if not generation.get("valid"):
             raise SupervisionError("Provider compatibility check requires a verified generation")
         env = dict(os.environ, HOME=str(self.home), PREFIX=str(self.prefix))
@@ -913,17 +914,11 @@ class ServiceSupervisor:
                 raise SupervisionError("Provider run identity differs from supervisor")
             args = command[3:]
             cwd = self.service_dir
+        return [generation["binary_path"], operation, *extra, *args], env, cwd
+
+    @staticmethod
+    def _provider_validate_probe(data):
         try:
-            result = subprocess.run([generation["binary_path"], "activation-check", *args],
-                                    env=env, cwd=cwd, capture_output=True, text=True, timeout=10)
-        except (OSError, subprocess.TimeoutExpired) as err:
-            raise SupervisionError("Provider compatibility check unavailable") from err
-        if result.returncode == 2 and "unknown subcommand 'activation-check'" in result.stderr:
-            return None
-        if result.returncode != 0 or len(result.stdout) > 8192:
-            raise SupervisionError("Provider rejected current persistent state or compatibility check failed")
-        try:
-            data = json.loads(result.stdout)
             if not isinstance(data, dict):
                 raise ValueError("not an object")
             if (data.get("activation_fence_version") != PROVIDER_ACTIVATION_PROTOCOL
@@ -933,13 +928,90 @@ class ServiceSupervisor:
                     or not re.fullmatch(r"[0-9a-f]{64}", data.get("state_identity") or "")
                     or (data["disk_schema"] == 0) != (data.get("state_digest") is None)
                     or (data["disk_schema"] != 0
-                        and not re.fullmatch(r"[0-9a-f]{64}", data.get("state_digest") or ""))):
+                        and not re.fullmatch(r"[0-9a-f]{64}", data.get("state_digest") or ""))
+                    or "profile_lock" not in data
+                    or (data["profile_lock"] is not None and not (
+                        isinstance(data["profile_lock"], list) and len(data["profile_lock"]) == 2
+                        and all(type(part) is int and part > 0 for part in data["profile_lock"])))):
                 raise ValueError("invalid compatibility receipt")
             host, port = data["bind"].rsplit(":", 1)
             if not ipaddress.ip_address(host.strip("[]")).is_loopback or not 0 < int(port) <= 65535:
                 raise ValueError("invalid Provider bind")
         except (KeyError, TypeError, AttributeError, ValueError) as err:
             raise SupervisionError("invalid Provider compatibility receipt") from err
+        return data
+
+    def _provider_probe(self, generation: dict) -> dict | None:
+        """Ask the verified image's own state decoder, never parse its ledger here."""
+        command, env, cwd = self._provider_command(generation, "activation-check")
+        try:
+            result = subprocess.run(command, env=env, cwd=cwd, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as err:
+            raise SupervisionError("Provider compatibility check unavailable") from err
+        if result.returncode == 2 and "unknown subcommand 'activation-check'" in result.stderr:
+            return None
+        if result.returncode != 0 or len(result.stdout) > 8192:
+            raise SupervisionError("Provider rejected current persistent state or compatibility check failed")
+        try:
+            return self._provider_validate_probe(json.loads(result.stdout))
+        except (ValueError, UnicodeError) as err:
+            raise SupervisionError("invalid Provider compatibility receipt") from err
+
+    def _provider_cutoff(self, generation, tx, mode, activation_fd):
+        """Only the persistent owner may inspect or change a cohort boundary."""
+        if activation_fd is None or tx["snapshot"] is None:
+            raise SupervisionError("Provider cutoff requires the original activation lock and snapshot")
+        cutover = tx["cutover"]
+        expected = tx["snapshot"]["state_digest"]
+        command, env, cwd = self._provider_command(generation, "activation-cutoff", (
+            "--mode", mode, "--activation-fd", str(activation_fd),
+            "--activation-id", tx["activation_id"], "--producer-route", cutover["producer_route"],
+            "--expected-state-digest", expected,
+        ))
+        try:
+            result = subprocess.run(command, env=env, cwd=cwd, capture_output=True, text=True,
+                                    timeout=15, pass_fds=(activation_fd,))
+        except (OSError, subprocess.TimeoutExpired) as err:
+            raise SupervisionError("Provider cutoff outcome unavailable; retain original transaction") from err
+        if result.returncode != 0 or len(result.stdout) > 8192:
+            raise SupervisionError("Provider cutoff owner rejected the transaction or exact metadata delta")
+        try:
+            data = json.loads(result.stdout)
+            if not isinstance(data, dict) or set(data) != {
+                    "activation_fence_version", "activation_id", "producer_route", "expected_state_digest",
+                    "state", "cutoff_digest", "prior_thread_count", "metadata_only", "probe"}:
+                raise ValueError("invalid cutoff receipt shape")
+            probe = self._provider_validate_probe(data["probe"])
+            if (data["activation_fence_version"] != PROVIDER_ACTIVATION_PROTOCOL
+                    or data["activation_id"] != tx["activation_id"]
+                    or data["producer_route"] != cutover["producer_route"]
+                    or data["expected_state_digest"] != expected
+                    or type(data["metadata_only"]) is not bool
+                    or type(data["prior_thread_count"]) is not int
+                    or not 0 <= data["prior_thread_count"] <= 65536
+                    or any(probe[key] != tx["snapshot"][key] for key in (
+                        "activation_fence_version", "writer_schema", "state_identity", "bind"))
+                    or probe["profile_lock"] != cutover["profile_lock"]):
+                raise ValueError("cutoff receipt identity differs")
+            if data["state"] == "legacy":
+                if (not data["metadata_only"] or data["cutoff_digest"] is not None
+                        or data["prior_thread_count"] != 0
+                        or not self._provider_same_state(tx["snapshot"], probe)):
+                    raise ValueError("legacy metadata restoration is unconfirmed")
+            elif data["state"] == "prepared":
+                if (not re.fullmatch(r"[0-9a-f]{64}", data["cutoff_digest"] or "")
+                        or probe["disk_schema"] <= 3
+                        or (data["metadata_only"] and probe["native_pending"] != 0)
+                        or (cutover["cutoff_digest"] is not None
+                            and data["cutoff_digest"] != cutover["cutoff_digest"])):
+                    raise ValueError("cutoff boundary differs")
+            else:
+                raise ValueError("unknown cutoff disposition")
+            if ((mode == "prepare" and (data["state"] != "prepared" or not data["metadata_only"]))
+                    or (mode == "restore" and data["state"] != "legacy")):
+                raise ValueError("cutoff operation was not confirmed")
+        except (KeyError, TypeError, ValueError, AttributeError) as err:
+            raise SupervisionError("invalid Provider cutoff receipt") from err
         return data
 
     @staticmethod
@@ -989,7 +1061,7 @@ class ServiceSupervisor:
             raise SupervisionError("invalid Provider activation receipt")
         if value.get("activation_fence_version") == PROVIDER_ACTIVATION_PROTOCOL:
             if (value.get("component") != self.component
-                    or value.get("phase") not in ("pending", "committed")
+                    or value.get("phase") not in ("pending", "committed", "rolled_back")
                     or not isinstance(value.get("activation_id"), str)
                     or not re.fullmatch(r"[0-9a-f]{32}", value["activation_id"])):
                 raise SupervisionError("invalid Provider activation transaction identity")
@@ -1122,10 +1194,77 @@ class ServiceSupervisor:
                 path.unlink()
                 fsync_dir(self.service_dir)
 
-    def _provider_restore(self, tx, candidate, rollback, prior, previous, readiness, timeout):
+    def _provider_finish_legacy_restore(self, marker, inspector, readiness, timeout):
+        """A terminal rollback never permits reuse of the old census."""
+        try:
+            restored = marker["restored"]
+            if (marker.get("phase") != "rolled_back"
+                    or marker.get("component") != self.component
+                    or marker.get("activation_fence_version") != PROVIDER_ACTIVATION_PROTOCOL
+                    or set(restored) != {"current", "previous", "running"}
+                    or type(restored["running"]) is not bool
+                    or not re.fullmatch(r"[0-9a-f]{64}", marker["state_identity"])
+                    or not re.fullmatch(r"[0-9a-f]{64}", marker["restored_state_digest"])
+                    or not isinstance(marker["profile_lock"], list) or len(marker["profile_lock"]) != 2
+                    or not all(type(part) is int and part > 0 for part in marker["profile_lock"])):
+                raise ValueError("invalid rollback completion")
+            prior = self._provider_image(restored["current"])
+            previous = self._provider_image(restored["previous"])
+            if prior is None:
+                raise ValueError("missing restored owner")
+        except (KeyError, TypeError, ValueError) as err:
+            raise SupervisionError("invalid terminal Provider rollback receipt") from err
+        if self._provider_links() != (prior["version"], previous["version"] if previous else None):
+            raise SupervisionError("terminal Provider rollback selection differs")
+        probe = self._provider_probe(inspector)
+        if probe is None or probe["state_identity"] != marker["state_identity"] or probe["disk_schema"] != 3:
+            raise SupervisionError("terminal Provider rollback state identity or legacy format differs")
+        if probe["profile_lock"] != marker["profile_lock"]:
+            raise SupervisionError("terminal Provider rollback profile lease identity differs")
+        _, running = self._provider_running([prior], timeout)
+        if restored["running"] and running is None:
+            self._restart_and_verify(expected_bin=prior["binary_path"], old_pid=None, old_ticks=None,
+                                     readiness_cmd=readiness, timeout=timeout, sv_action="start")
+            return True
+        if not restored["running"] and running is not None:
+            self._stop_service(timeout=timeout)
+            return True
+        return False
+
+    def _provider_restore(self, tx, candidate, rollback, prior, previous, readiness, timeout,
+                          activation_fd=None):
         before = tx["before"]
         snapshot = tx["snapshot"]
         _, running = self._provider_running([candidate, rollback, prior], timeout)
+        if tx.get("cutover") is not None and snapshot is not None:
+            # Even after a controller crash, an exact existing profile lease
+            # is the cleanup proof. Force is not normal producer quiescence.
+            self._stop_service(timeout=timeout)
+            inspected = self._provider_cutoff(candidate, tx, "inspect", activation_fd)
+            if inspected["state"] == "prepared":
+                if not inspected["metadata_only"]:
+                    raise SupervisionError("Provider execution facts prevent legacy metadata rollback")
+                cutover = tx["cutover"]
+                if cutover["cutoff_digest"] is None:
+                    cutover.update(cutoff_digest=inspected["cutoff_digest"], after=inspected["probe"])
+                    self._provider_write_marker(tx)
+                self._provider_cutoff(candidate, tx, "restore", activation_fd)
+            if not self._provider_same_state(snapshot, self._provider_probe_pair(candidate, rollback)):
+                raise SupervisionError("Provider exact legacy state restoration is unconfirmed")
+            self._select(prior["version"], previous["version"] if previous else None)
+            terminal = {
+                "component": self.component, "activation_fence_version": PROVIDER_ACTIVATION_PROTOCOL,
+                "phase": "rolled_back", "activation_id": tx["activation_id"],
+                "restored": {key: before[key] for key in ("current", "previous", "running")},
+                "state_identity": snapshot["state_identity"],
+                "restored_state_digest": snapshot["state_digest"],
+                "profile_lock": tx["cutover"]["profile_lock"],
+            }
+            # Close the transaction durably BEFORE the old owner can admit
+            # anything after this cutoff. Future attempts must get a new ID.
+            self._provider_write_marker(terminal)
+            self._provider_finish_legacy_restore(terminal, candidate, readiness, timeout)
+            return
         if snapshot is None:
             # No link or new execution can have been admitted before the
             # drained snapshot was recorded. Restore only the original owner.
@@ -1133,6 +1272,13 @@ class ServiceSupervisor:
                 raise SupervisionError("Provider selection changed before drained snapshot")
             if running is not None and running != prior:
                 raise SupervisionError("unexpected Provider owner before drained snapshot")
+            if tx.get("cutover") is not None:
+                if self._provider_probe(candidate)["profile_lock"] != tx["cutover"]["profile_lock"]:
+                    raise SupervisionError("original Provider profile lease identity is unconfirmed")
+                if running is None:
+                    # Retain any observed descendant obligation from a failed
+                    # drain; a stopped parent alone does not permit restart.
+                    self._stop_service(timeout=timeout)
         else:
             if running is not None and (running != prior or not before["running"]):
                 self._stop_service(timeout=timeout, force=True)
@@ -1159,7 +1305,8 @@ class ServiceSupervisor:
                 raise SupervisionError("restored Provider commitment not confirmed by running image")
 
     def _provider_activate(self, version, busy, readiness, timeout, allow_upgrade,
-                           rollback_version=None, start_provider=False):
+                           rollback_version=None, start_provider=False, producer_route=None,
+                           activation_fd=None):
         if self.has_runner or self.companion_services or self.service_name != "chatgpt-provider":
             raise SupervisionError("Provider requires its single canonical service owner")
         candidate = self._component_generation(version)
@@ -1168,7 +1315,7 @@ class ServiceSupervisor:
         marker = self._provider_read_marker()
         pending = marker is not None and marker.get("phase") == "pending"
         if not self.is_enrolled():
-            if pending:
+            if pending or (marker is not None and marker.get("phase") == "rolled_back"):
                 raise SupervisionError("pending Provider transaction requires its original enrollment")
             if start_provider:
                 raise SupervisionError("enroll Provider before authorizing its first start")
@@ -1177,6 +1324,9 @@ class ServiceSupervisor:
                 self._select(version, None)
             # Never replace an existing unenrolled persistent owner.
             return self.status(readiness_cmd=readiness)
+        if marker is not None and marker.get("phase") == "rolled_back":
+            if self._provider_finish_legacy_restore(marker, candidate, readiness, timeout):
+                raise SupervisionError("interrupted Provider activation restored; no candidate committed")
 
         if pending:
             tx = marker
@@ -1187,7 +1337,7 @@ class ServiceSupervisor:
                 prior = self._provider_image(before["current"])
                 previous = self._provider_image(before["previous"])
                 rollback = self._provider_image(tx["rollback"])
-                if (prior is None or tx["stage"] not in ("draining", "prepared", "rollback_verified", "restoring")
+                if (prior is None or tx["stage"] not in ("draining", "cohort_preparing", "prepared", "rollback_verified", "restoring")
                         or type(before["running"]) is not bool or type(tx["legacy"]) is not bool
                         or type(tx["qualify_rollback"]) is not bool
                         or ("receipt" not in before)
@@ -1195,16 +1345,38 @@ class ServiceSupervisor:
                         or (tx["qualify_rollback"] and rollback is None)):
                     raise ValueError("invalid transaction")
                 if tx["snapshot"] is not None:
-                    if not isinstance(tx["snapshot"], dict) or not all(k in tx["snapshot"] for k in (
-                            "activation_fence_version", "writer_schema", "state_identity", "disk_schema",
-                            "state_digest", "native_pending", "bind")):
-                        raise ValueError("invalid drained snapshot")
+                    self._provider_validate_probe(tx["snapshot"])
                 elif tx["stage"] not in ("draining", "restoring"):
                     raise ValueError("missing drained snapshot")
+                cutover = tx.get("cutover")
+                if tx["legacy"]:
+                    if (not isinstance(cutover, dict) or set(cutover) != {
+                            "producer_route", "profile_lock", "cutoff_digest", "after"}
+                            or not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", cutover["producer_route"])
+                            or not isinstance(cutover["profile_lock"], list)
+                            or len(cutover["profile_lock"]) != 2
+                            or not all(type(part) is int and part > 0 for part in cutover["profile_lock"])
+                            or not tx["qualify_rollback"]
+                            or (tx["snapshot"] is not None and tx["snapshot"]["disk_schema"] != 3)):
+                        raise ValueError("invalid legacy cutoff intent")
+                    if (cutover["cutoff_digest"] is None) != (cutover["after"] is None):
+                        raise ValueError("incomplete cutoff receipt")
+                    if cutover["after"] is not None:
+                        after = self._provider_validate_probe(cutover["after"])
+                        if (not re.fullmatch(r"[0-9a-f]{64}", cutover["cutoff_digest"])
+                                or after["state_identity"] != tx["snapshot"]["state_identity"]
+                                or after["profile_lock"] != cutover["profile_lock"]
+                                or after["disk_schema"] <= 3):
+                            raise ValueError("invalid prepared cutoff snapshot")
+                    elif tx["stage"] in ("prepared", "rollback_verified"):
+                        raise ValueError("missing prepared cutoff")
+                elif cutover is not None or tx["stage"] == "cohort_preparing":
+                    raise ValueError("unexpected legacy cutoff")
             except (KeyError, TypeError, ValueError) as err:
                 raise SupervisionError("invalid pending Provider activation transaction") from err
             if (tx.get("target") != self._provider_ref(candidate)
-                    or (tx["legacy"] and (not allow_upgrade or busy is None))
+                    or (tx["legacy"] and (not allow_upgrade or producer_route != cutover["producer_route"]))
+                    or (not tx["legacy"] and producer_route is not None)
                     or (tx["qualify_rollback"] and rollback_version != rollback["version"])
                     or (rollback_version is not None and rollback_version != (rollback or {}).get("version"))):
                 raise SupervisionError("resume the exact pending Provider activation pair")
@@ -1213,7 +1385,7 @@ class ServiceSupervisor:
             if any(link not in allowed for link in self._provider_links()):
                 raise SupervisionError("Provider transaction selection conflict")
             if tx["stage"] == "restoring":
-                self._provider_restore(tx, candidate, rollback, prior, previous, readiness, timeout)
+                self._provider_restore(tx, candidate, rollback, prior, previous, readiness, timeout, activation_fd)
                 raise SupervisionError("interrupted Provider activation restored; no candidate committed")
         else:
             if current_version is None:
@@ -1252,12 +1424,14 @@ class ServiceSupervisor:
             initial = prior_probe is not None and not prior_committed and marker is None and (
                 version == current_version and previous is None and prior_probe["disk_schema"] == 0)
             legacy = prior_probe is None
-            if legacy and (not allow_upgrade or not rollback_version or busy is None):
-                raise SupervisionError("legacy Provider state upgrade requires explicit authorization, a compatible rollback generation and a producer-quiescence guard")
+            if legacy and (not allow_upgrade or not rollback_version or not producer_route):
+                raise SupervisionError("legacy Provider state upgrade requires explicit authorization, a compatible rollback generation and an enrolled producer route")
             if not legacy and not prior_committed and not initial:
                 raise SupervisionError("Provider prior selection commitment is unconfirmed")
             if not legacy and allow_upgrade:
                 raise SupervisionError("legacy upgrade authorization cannot replace a compatible prior commitment")
+            if not legacy and producer_route is not None:
+                raise SupervisionError("a producer cutoff is only available for the legacy state transition")
             rollback = (self._component_generation(rollback_version) if rollback_version else
                         (prior if version != current_version else previous))
             if rollback is not None:
@@ -1266,8 +1440,8 @@ class ServiceSupervisor:
             probe = self._provider_probe_pair(candidate, rollback)
             if legacy and rollback["release_sequence"] >= candidate["release_sequence"]:
                 raise SupervisionError("admit the compatible Provider rollback release before its candidate")
-            if legacy and probe["disk_schema"] not in (0, 1, 3):
-                raise SupervisionError("legacy Provider state upgrade cannot adopt an unconfirmed v4 state")
+            if legacy and (probe["disk_schema"] != 3 or probe["profile_lock"] is None):
+                raise SupervisionError("legacy Provider cutoff requires exact schema 3 and an existing profile lease identity")
             if not legacy and not self._provider_same_state(probe, prior_probe):
                 raise SupervisionError("Provider prior and target state differ")
             if probe["native_pending"]:
@@ -1275,7 +1449,7 @@ class ServiceSupervisor:
                 status.update(activation_state="pending_activation", deferred_reason="Provider native admissions remain")
                 return status
             if running is not None:
-                if busy is None:
+                if busy is None and not legacy:
                     status = self.status(readiness_cmd=readiness)
                     status.update(activation_state="pending_activation", deferred_reason="busy check required for a running Provider")
                     return status
@@ -1295,7 +1469,9 @@ class ServiceSupervisor:
                   "legacy": legacy, "qualify_rollback": rollback_version is not None,
                   "target": self._provider_ref(candidate), "rollback": self._provider_ref(rollback),
                   "before": {"current": self._provider_ref(prior), "previous": self._provider_ref(previous),
-                             "running": running is not None, "receipt": marker}, "snapshot": None}
+                             "running": running is not None, "receipt": marker}, "snapshot": None,
+                  "cutover": ({"producer_route": producer_route, "profile_lock": probe["profile_lock"],
+                               "cutoff_digest": None, "after": None} if legacy else None)}
             self._provider_write_marker(tx)
 
         # Every effect below is under the exclusive lock with a durable
@@ -1306,18 +1482,33 @@ class ServiceSupervisor:
                 if self._provider_links() != (prior["version"], previous["version"] if previous else None):
                     raise SupervisionError("Provider selection changed before drain")
                 _, running = self._provider_running([prior], timeout)
-                if tx["legacy"] or running is not None:
-                    if busy is None or command_failure(busy, "producer quiescence guard", "busy") is not None:
-                        raise SupervisionError("Provider producer quiescence unconfirmed")
-                if running is not None:
+                if busy is not None and command_failure(busy, "busy check", "busy") is not None:
+                    raise SupervisionError("Provider busy guard rejected drain")
+                if running is not None or tx["legacy"]:
                     self._stop_service(timeout=timeout)
                 probe = self._provider_probe_pair(candidate, rollback)
                 if probe["native_pending"]:
                     raise SupervisionError("Provider native admissions remain after drain")
-                tx.update(stage="prepared", snapshot=probe)
+                if tx["legacy"] and (probe["disk_schema"] != 3
+                        or probe["profile_lock"] != tx["cutover"]["profile_lock"]):
+                    raise SupervisionError("Provider legacy state or original profile lease changed before cutoff")
+                tx.update(stage="cohort_preparing" if tx["legacy"] else "prepared", snapshot=probe)
+                self._provider_write_marker(tx)
+            if tx["stage"] == "cohort_preparing":
+                _, running = self._provider_running([prior], timeout)
+                if running is not None:
+                    raise SupervisionError("legacy Provider admission reopened before cutoff completion")
+                result = self._provider_cutoff(candidate, tx, "inspect", activation_fd)
+                if result["state"] == "legacy":
+                    result = self._provider_cutoff(candidate, tx, "prepare", activation_fd)
+                if not result["metadata_only"]:
+                    raise SupervisionError("Provider cutoff contains execution facts before qualification")
+                tx["cutover"].update(cutoff_digest=result["cutoff_digest"], after=result["probe"])
+                tx["stage"] = "prepared"
                 self._provider_write_marker(tx)
             probe = self._provider_probe_pair(candidate, rollback)
-            if not self._provider_same_state(tx["snapshot"], probe):
+            qualified = tx["cutover"]["after"] if tx.get("cutover") else tx["snapshot"]
+            if not self._provider_same_state(qualified, probe):
                 raise SupervisionError("Provider drained state changed during activation")
             if tx["qualify_rollback"] and tx["stage"] == "prepared":
                 self._provider_running([rollback], timeout)
@@ -1366,7 +1557,7 @@ class ServiceSupervisor:
                     raise SupervisionError(f"Provider pair committed; postcommit verification unconfirmed: {err}") from err
                 tx["stage"] = "restoring"
                 self._provider_write_marker(tx)
-                self._provider_restore(tx, candidate, rollback, prior, previous, readiness, timeout)
+                self._provider_restore(tx, candidate, rollback, prior, previous, readiness, timeout, activation_fd)
             except (SupervisionError, OSError) as recovery:
                 raise SupervisionError(f"Provider activation failed: {err}; recovery incomplete: {recovery}") from err
             raise SupervisionError(f"Provider activation failed (rolled back): {err}") from err
@@ -1462,23 +1653,30 @@ class ServiceSupervisor:
         restart_timeout: float = 15.0,
         allow_provider_state_upgrade: bool = False,
         provider_rollback_generation: str | None = None,
+        provider_producer_route: str | None = None,
         start_provider: bool = False,
     ) -> dict:
         provider = self.component == "providers/chatgpt"
-        if (allow_provider_state_upgrade or provider_rollback_generation or start_provider) and not provider:
+        if (allow_provider_state_upgrade or provider_rollback_generation or provider_producer_route or start_provider) and not provider:
             raise SupervisionError("Provider activation options require the Provider component")
-        with self._activation_lock():
+        if provider_producer_route is not None and (not isinstance(provider_producer_route, str)
+                or not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", provider_producer_route)):
+            raise SupervisionError("invalid Provider producer route")
+        with self._activation_lock() as activation_fd:
             return self._activate(version, normalize_command(busy_check_cmd),
                                   normalize_command(readiness_cmd), restart_timeout,
-                                  allow_provider_state_upgrade, provider_rollback_generation, start_provider)
+                                  allow_provider_state_upgrade, provider_rollback_generation, start_provider,
+                                  provider_producer_route, activation_fd)
 
     def _activate(self, version: str, busy: list[str] | None,
                   readiness: list[str] | None, timeout: float,
                   allow_provider_state_upgrade: bool = False,
-                  provider_rollback_generation=None, start_provider=False) -> dict:
+                  provider_rollback_generation=None, start_provider=False,
+                  provider_producer_route=None, activation_fd=None) -> dict:
         if self.component == "providers/chatgpt":
             return self._provider_activate(version, busy, readiness, timeout,
-                                           allow_provider_state_upgrade, provider_rollback_generation, start_provider)
+                                           allow_provider_state_upgrade, provider_rollback_generation, start_provider,
+                                           provider_producer_route, activation_fd)
         candidate = self._component_generation(version)
         if not candidate["valid"]:
             raise SupervisionError(f"generation missing or invalid: {candidate['binary_path']}")
@@ -1654,7 +1852,7 @@ class ServiceSupervisor:
         readiness_cmd: list[str] | str | None = None,
         restart_timeout: float = 15.0,
     ) -> dict:
-        with self._activation_lock():
+        with self._activation_lock() as activation_fd:
             if self.component == "providers/chatgpt":
                 receipt = self._provider_read_marker()
                 if receipt and receipt.get("phase") == "pending":
@@ -1663,7 +1861,7 @@ class ServiceSupervisor:
             if not previous:
                 raise SupervisionError(f"no previous generation recorded at {self.previous_link}")
             return self._activate(previous, normalize_command(busy_check_cmd),
-                                  normalize_command(readiness_cmd), restart_timeout)
+                                  normalize_command(readiness_cmd), restart_timeout, activation_fd=activation_fd)
 
     def _wait_past_finish(self, timeout: float) -> dict:
         deadline = time.monotonic() + timeout
@@ -1840,6 +2038,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="explicitly authorize the first incompatible Provider state-format transition")
     p_act.add_argument("--provider-rollback-generation", default=None,
                        help="distinct signed compatible rollback image to qualify before the candidate")
+    p_act.add_argument("--provider-producer-route", default=None,
+                       help="enrolled persistent Core route for the first schema-3 cutoff")
     p_act.add_argument("--start-provider", action="store_true",
                        help="explicitly authorize first start of an enrolled stopped Provider")
     p_rb = sub.add_parser("rollback", help="roll back to previous generation")
@@ -1875,6 +2075,7 @@ def main(argv: list[str] | None = None) -> int:
             versions = [args.version] if args.cmd == "activate" else []
             kwargs = ({"allow_provider_state_upgrade": args.allow_provider_state_upgrade,
                        "provider_rollback_generation": args.provider_rollback_generation,
+                       "provider_producer_route": args.provider_producer_route,
                        "start_provider": args.start_provider} if args.cmd == "activate" else {})
             res = operation(
                 *versions, busy_check_cmd=args.busy_check_cmd,
