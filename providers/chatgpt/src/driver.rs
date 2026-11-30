@@ -1523,6 +1523,7 @@ process.stdout.write(JSON.stringify({value,calls}));
                 &owner,
                 intent.clone(),
                 false,
+                None,
             )
             .unwrap();
         store.bind_original_project(&op, None).unwrap();
@@ -1632,7 +1633,7 @@ process.stdout.write(JSON.stringify({value,calls}));
             .unwrap();
         assert_eq!(historical["native_disposition_durable"], true);
         assert!(store
-            .reserve_original(&op, "resp", "retry", true, None, &owner, intent, true)
+            .reserve_original(&op, "resp", "retry", true, None, &owner, intent, true, None)
             .is_err());
         close_fixture(driver, peer, &store).await;
         drop(store);
@@ -1655,7 +1656,17 @@ process.stdout.write(JSON.stringify({value,calls}));
         let (driver, mut peer, _wake) = attached_fixture(store.clone(), &dir);
         for (lane, changed) in [("retry-changed", true), ("retry-exact", false)] {
             store
-                .reserve_original(&op, "resp", lane, true, None, &owner, intent.clone(), true)
+                .reserve_original(
+                    &op,
+                    "resp",
+                    lane,
+                    true,
+                    None,
+                    &owner,
+                    intent.clone(),
+                    true,
+                    None,
+                )
                 .unwrap();
             let arg = json!({"lane_id":lane,"strict_project":true,"expected_account_id":owner.account_id,
                 "expected_user_id":owner.user_id,"project_id":"g-p-fixture","response_key":op.thread_key,

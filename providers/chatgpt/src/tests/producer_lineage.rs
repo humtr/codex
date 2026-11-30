@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 mod compaction_resume;
 mod hydration;
 mod mobility;
+mod rejected_context;
 
 const GRAND: &str = "00000000-0000-4000-8000-000000000001";
 const PARENT: &str = "00000000-0000-4000-8000-000000000002";

@@ -22,6 +22,8 @@ pub const THREAD_SCHEMA_VERSION: u32 = 9;
 pub const ACTIVATION_FENCE_VERSION: u32 = 3;
 mod activation_cutoff;
 pub use activation_cutoff::CutoffAction;
+mod rejected_context;
+pub use rejected_context::RejectedContext;
 const MAX_ORIGINAL_OPERATIONS: usize = 4096;
 const MAX_CURRENT_BINDINGS: usize = 4096;
 const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
@@ -2182,6 +2184,7 @@ impl ResponseThreadMap {
         owner: &crate::project::OwnerIdentity,
         intent: OriginalIntent,
         retry: bool,
+        rejected: Option<(&RejectedContext, &[Value])>,
     ) -> Result<()> {
         if !intent.valid() {
             return Err(ProviderError::bad_request(
@@ -2201,6 +2204,22 @@ impl ResponseThreadMap {
                                 .is_some_and(|p| physical.path.starts_with(&p.sessions_root))
                     })
                 }) {
+                    return Err(original_pending());
+                }
+            }
+            if let Some((proof, canonical)) = rejected {
+                let current =
+                    Self::rejected_context_for(next, request, evidence.map(|(e, _)| e), canonical)?;
+                if current.as_ref() != Some(proof)
+                    || evidence.is_none_or(|(_, tail)| tail != proof.end)
+                    || intent.prior.as_ref() != Some(&proof.anchor)
+                    || owner != &proof.owner
+                    || intent.input.as_ref()
+                        != Some(&NativeResponseInput {
+                            len: canonical.len(),
+                            digest: prefix_extend([0; 32], canonical),
+                        })
+                {
                     return Err(original_pending());
                 }
             }
@@ -2318,7 +2337,12 @@ impl ResponseThreadMap {
                 ));
             }
             let mut covered = Vec::new();
-            let latest = history.last().copied();
+            let latest = match rejected {
+                Some((proof, _)) => history.iter().copied().find(|o| {
+                    o.response_id == proof.anchor.response_id && o.lane_id == proof.anchor.lane_id
+                }),
+                None => history.last().copied(),
+            };
             if history.iter().any(|o| {
                 o.request.turn_key == request.turn_key
                     && o.request.purpose != request.purpose
@@ -5438,8 +5462,18 @@ pub(crate) mod native_receipt_tests {
             let op = request(i);
             let response = format!("resp_{i}");
             let lane = format!("lane_{i}");
-            map.reserve_original(&op, &response, &lane, true, None, &owner, intent(), false)
-                .unwrap();
+            map.reserve_original(
+                &op,
+                &response,
+                &lane,
+                true,
+                None,
+                &owner,
+                intent(),
+                false,
+                None,
+            )
+            .unwrap();
             map.bind_original_project(&op, Some("g-p-fixture".into()))
                 .unwrap();
             let mut r = receipt(&lane, &format!("head-{i}"), "max");
@@ -5501,6 +5535,7 @@ pub(crate) mod native_receipt_tests {
                 &owner,
                 intent(),
                 false,
+                None
             )
             .is_err());
     }
@@ -5575,14 +5610,15 @@ pub(crate) mod native_receipt_tests {
                     None,
                     &owner,
                     intent.clone(),
-                    false
+                    false,
+                    None
                 )
                 .is_err());
             assert!(map.original_resume_ids(&op, false).unwrap().is_none());
             fs::remove_dir(&path).unwrap();
             fs::rename(&saved, &path).unwrap();
             assert_eq!(fs::read(&path).unwrap(), before);
-            map.reserve_original(&op, "resp", "lane", true, None, &owner, intent, false)
+            map.reserve_original(&op, "resp", "lane", true, None, &owner, intent, false, None)
                 .unwrap();
             map.bind_original_project(&op, Some("g-p-fixture".into()))
                 .unwrap();
@@ -6023,6 +6059,7 @@ pub(crate) mod native_receipt_tests {
             &owner,
             intent.clone(),
             false,
+            None,
         )
         .unwrap();
         map.bind_original_project(&op, Some("g-p-fixture".into()))
@@ -6084,7 +6121,8 @@ pub(crate) mod native_receipt_tests {
                 None,
                 &owner,
                 intent.clone(),
-                true
+                true,
+                None
             )
             .is_err());
         std::fs::remove_dir(&file).unwrap();
@@ -6101,8 +6139,17 @@ pub(crate) mod native_receipt_tests {
         drop(map);
         let map = ResponseThreadMap::open(&dir).unwrap();
         let inspect = map.inspect_original(&op, true, None);
-        let reserve =
-            map.reserve_original(&op, "resp", "lane-retry", true, None, &owner, intent, true);
+        let reserve = map.reserve_original(
+            &op,
+            "resp",
+            "lane-retry",
+            true,
+            None,
+            &owner,
+            intent,
+            true,
+            None,
+        );
         println!("after restart inspect={:?} reserve={:?}", inspect, reserve);
         assert!(inspect.is_err());
         assert!(
@@ -6120,8 +6167,18 @@ pub(crate) mod native_receipt_tests {
         crate::config::ensure_private_dir(&dir).unwrap();
         let map = ResponseThreadMap::open(&dir).unwrap();
         let (op, owner, intent, a, mut r) = w37_original_fixture(&map);
-        map.reserve_original(&op, "resp", "lane-retry", true, None, &owner, intent, true)
-            .unwrap();
+        map.reserve_original(
+            &op,
+            "resp",
+            "lane-retry",
+            true,
+            None,
+            &owner,
+            intent,
+            true,
+            None,
+        )
+        .unwrap();
         let mut b = admission("lane-retry", Some(&op.thread_key));
         b.chat_id = None;
         b.expected_user_id = Some("user-fixture".into());
@@ -6240,7 +6297,7 @@ pub(crate) mod native_receipt_tests {
         for prepare in [false, true] {
             let map = ResponseThreadMap::default();
             let (op, owner, intent, a, mut r) = w37_original_fixture_mode(&map, prepare, true);
-            map.reserve_original(&op, "resp", "retry", true, None, &owner, intent, true)
+            map.reserve_original(&op, "resp", "retry", true, None, &owner, intent, true, None)
                 .unwrap();
             let mut b = admission("retry", Some(&op.thread_key));
             b.chat_id = None;
@@ -6454,6 +6511,7 @@ pub(crate) mod native_receipt_tests {
             &owner,
             intent.clone(),
             false,
+            None,
         )
         .unwrap();
         map.bind_original_project(&op, None).unwrap();
@@ -6512,7 +6570,17 @@ pub(crate) mod native_receipt_tests {
         );
         assert!(map.inspect_original(&op, true, None).is_err());
         assert!(map
-            .reserve_original(&op, "resp", "lane-retry", true, None, &owner, intent, true)
+            .reserve_original(
+                &op,
+                "resp",
+                "lane-retry",
+                true,
+                None,
+                &owner,
+                intent,
+                true,
+                None
+            )
             .is_err());
         drop(map);
         std::fs::remove_dir_all(dir).unwrap();
@@ -6540,6 +6608,7 @@ pub(crate) mod native_receipt_tests {
             &owner,
             intent.clone(),
             true,
+            None,
         )
         .unwrap();
         let mut a = admission("retry", Some(&op.thread_key));
@@ -6594,6 +6663,7 @@ pub(crate) mod native_receipt_tests {
             &owner,
             ni.clone(),
             false,
+            None,
         )
         .unwrap();
         map.bind_original_project(&successor, Some("g-p-fixture".into()))
@@ -6659,6 +6729,7 @@ pub(crate) mod native_receipt_tests {
             &f.owner,
             f.intent.clone(),
             false,
+            None,
         ));
         w39_assert_fence(map.reserve_native(f.next.clone()));
         let alias = "raw:[\"scope\",\"thread\"]";
@@ -6912,6 +6983,7 @@ pub(crate) mod native_receipt_tests {
             &owner,
             intent.clone(),
             true,
+            None,
         )
         .unwrap();
         let mut a = admission("retry", Some(&op.thread_key));
@@ -6966,6 +7038,7 @@ pub(crate) mod native_receipt_tests {
             &owner,
             ni.clone(),
             false,
+            None,
         )
         .unwrap();
         map.bind_original_project(&successor, Some("g-p-fixture".into()))
@@ -7013,6 +7086,7 @@ pub(crate) mod native_receipt_tests {
             &owner,
             intent.clone(),
             true,
+            None,
         )
         .unwrap();
         let mut a = admission("retry", Some(&op.thread_key));
@@ -7067,6 +7141,7 @@ pub(crate) mod native_receipt_tests {
             &owner,
             ni.clone(),
             false,
+            None,
         )
         .unwrap();
         map.bind_original_project(&successor, Some("g-p-fixture".into()))

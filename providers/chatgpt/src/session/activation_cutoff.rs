@@ -478,7 +478,8 @@ mod tests {
                     None,
                     &owner,
                     intent,
-                    false
+                    false,
+                    None
                 )
                 .unwrap_err()
                 .code,
@@ -500,7 +501,8 @@ mod tests {
                 None,
                 &owner,
                 intent,
-                false
+                false,
+                None
             )
             .is_err());
         assert!(store.data.lock().unwrap().originals.is_empty());
@@ -521,7 +523,8 @@ mod tests {
                 None,
                 &owner,
                 intent,
-                false
+                false,
+                None
             )
             .is_err());
         let fresh = f.source(NEW, "sessions");
@@ -536,6 +539,7 @@ mod tests {
                 &owner,
                 intent.clone(),
                 false,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -559,6 +563,7 @@ mod tests {
                 &owner,
                 intent,
                 false,
+                None,
             )
             .unwrap();
         fs::rename(f.root.join("archived_sessions"), f.root.join("archive-old")).unwrap();
@@ -574,7 +579,8 @@ mod tests {
                 None,
                 &owner,
                 intent,
-                false
+                false,
+                None
             )
             .is_err());
     }
