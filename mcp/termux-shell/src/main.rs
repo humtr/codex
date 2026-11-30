@@ -676,7 +676,10 @@ mod tests {
             let observed = fs::read_to_string(format!("/proc/{pid}/stat"));
             let observed_at = Instant::now();
             match observed {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ESRCH) =>
+                {
                     assert!(
                         observed_at < deadline,
                         "owned descendant {pid} was absent, but not observed within the deadline"
