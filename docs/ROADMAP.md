@@ -33,15 +33,22 @@ publication, common JSON/SSE finalization independent of native cessation,
 exact original-output recovery, local Work scheduling revocation, a
 read-only SQLite route into the same persisted producer lifecycle, shared
 HTTP transport, absolute transport deadlines, non-reused receipt capabilities,
-shell child/group ownership, and shared-HOME signed component admission. They
-require the applicable full CI, Android, authenticated, signed publication
+shell child/group ownership, shared-HOME signed component admission,
+structured JSON/SSE delivery validation, explicit named context frontiers,
+local stock ingress and positive legacy-binding adoption. They require the
+applicable full CI, Android, authenticated, signed publication
 and activation gates; source completion alone closes none of those gates.
 
-The integration work remaining is to finish source-grounded child/utility
-and existing-corpus continuity, enforce structured output at final delivery,
-resolve the Native execution-policy boundary for restricted review and consolidation, reconcile source
-documentation, and independently review the integrated subject. Use meaningful commits and preserve the existing branch
-history. No new manager, model selector, index or effect ledger is justified
+Remaining source work is to complete inherited fork/history ownership and
+moved-source continuity, integrate the immutable existing-corpus cutoff into
+the current activation owner, and resolve restricted Native execution policy
+for Title, Guardian, Review and phase-two consolidation. Structured output is
+implemented at the common final-delivery boundary; it is no longer a missing
+implementation. Preserve the documented distinction between source-qualified
+local stock ingress and authenticated device acceptance. Reconcile source
+documentation and independently review the final integrated subject. Use
+meaningful commits and preserve the existing branch history. No new manager,
+model selector, index or effect ledger is justified
 when the rightful owner can enforce the invariant.
 
 Operational acceptance must establish actual old-owner quiescence, current
@@ -51,7 +58,13 @@ Do not infer picker evidence from requested fields or wire receipts. For
 Provider format migration, use the same state decoder, activation fence and
 compatible-pair transaction described in [SUPERVISION](spec/SUPERVISION.md),
 including real writes and continuation in both directions on disposable
-state before live cutover. Preserve protected upstream generations and
+state before live cutover. The installed legacy schema lacks admission
+records: missing records and a momentary idle status do not prove quiescence.
+The cutoff must stop the old owner, confirm its AppHost profile lease has
+cleared, and capture existing IDs under the already-shared Core coordinator
+before granting new persistent threads. Recover the same fixed boundary after
+interruption; do not rescan and widen authority. No separate source index or
+effect ledger is required. Preserve protected upstream generations and
 profiles. Local source tests, CI, publication and activation remain separate
 outcomes.
 

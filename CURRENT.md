@@ -9,29 +9,32 @@ for active execution; a historical Work is not an implicit execution owner.
 
 ## Current Live Operating Snapshot
 
-**Latest recorded targeted cutover: 2026-11-29, Orch continuity repair, `7342aa9c`.**
-This table consolidates the existing dated receipts, not a fresh device probe.
-A scoped cutover verifies only its targets; an earlier unchanged component
-receipt is not new qualification. Requested model metadata is not physical
-picker or engine evidence.
+**Fresh independent Termux observations: 2026-11-30.** The last activated
+source remains the earlier signed deployment; the direct integration below
+has not replaced the live Provider. Source CI, signed publication, staged
+artifacts and selected/running generations are distinct observations.
 
-| Boundary | Latest recorded observation and its scope |
+| Boundary | Latest observed state and its scope |
 | --- | --- |
-| Wrapper | Signed tag `612d22617576b08d2b479ad80ea62988401cc4c2`, sequence 160 (prerelease), byte-identical authorized reinstall at Cycle 1; SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a`. |
-| Official upstream | Selected `0.172.0-faf17b`, retained `0.171.0-d8c43b-2` rollback (2026-11-28 rollout); activation-state and both executable digests unchanged at Cycle 1. |
-| Provider | `0.1.0-6143ae0e`, sequence 70, PID 22796 at cutover; previous `313a3f74`. Authenticated and completion-ready. |
-| Orch relay and MCP | `0.1.0-7342aa9c`, sequence 48, relay PID 11129 and MCP child 11162 (tunnel 11144); previous compatible `0.1.0-cf02acab`, sequence 47. Both running images match the signed artifact; four target health/readiness checks and original Work automatic continuation passed. |
-| Codex MCP | `0.1.0-313a3f74`, sequence 10, previous `0.1.0-baf81737`; child 18010, tunnel 17981 preserved at Cycle 1. |
-| Shell MCP | Last signed selection recorded `0.1.0-eb19e206`, sequence 16, previous `0.1.0-baf81737` (2026-11-27); child 10771 and tunnel 29378 preserved at Cycle 1. |
-| ChatGPT MCP, tunnel runner, cdx | Prior full-stack signed receipt (2026-11-25) records `0c6de280`, sequences 5, 5 and 11 respectively. Cycle 1 observed the unrelated ChatGPT tunnel 23247 and MCP child 23446 preserved, not a new full-stack requalification. |
-| AppHost | `26.1120.50957` selected in the 2026-11-27 authenticated receipt; existing profile directory identities preserved at Cycle 1. |
-| Readiness and protection | Four MCP tunnels returned `200 ready`; relay healthy, target binary hashes matched signed artifacts; unrelated service process identities and protected directory identities preserved. These are point-in-time observations. |
+| Wrapper | Signed `612d2261`, sequence 160; executable SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a`. |
+| Protected official upstream | Selected `0.172.0-faf17b`, retained `0.171.0-d8c43b-2`; both recorded archive hashes match the corresponding official release assets. The existing activation-state digest is unchanged. |
+| Provider | `0.1.0-6143ae0e`, sequence 70, previous `0.1.0-313a3f74` sequence 68. Running executable SHA-256 `520c8b967d4ed57b5bd960425d1ec57731d4e2b2a096ed3c6b900fd7f213f6d3`; authenticated and completion-ready at observation. |
+| Orch relay and MCP | `0.1.0-7342aa9c`, sequence 48, previous `0.1.0-cf02acab` sequence 47. The earlier automatic-continuation receipt remains historical; the retired development Work is not running again. |
+| Codex MCP | `0.1.0-313a3f74`, sequence 10, previous `0.1.0-baf81737`. |
+| Shell MCP | `0.1.0-eb19e206`, sequence 16, previous `0.1.0-baf81737`. Independent TermuxShell is available. |
+| ChatGPT MCP | `0.1.0-baf81737`, sequence 8, previous `0.1.0-0c6de280`. |
+| Codex-Ext | `0.1.0-72348a3b`, sequence 24, previous `0.1.0-baf81737`. |
+| Tunnel runner | Selected `v0.0.21-612d2261`, sequence 19, previous `v0.0.21-72348a3b`; the separately preserved signed sequence 20 is not the selected generation. Verified S21 is staged and remains unselected, as described below. |
+| AppHost and profiles | `26.1120.50957`, previous `26.1117.41037`; existing authenticated profile retained. The default home and seven managed profiles share the same physical sessions, archive, SQLite and writer-lock domain. |
+| Legacy Provider state | Schema 3, 113 saved bindings; two lack a native head. This format has no Original/native-admission records, so their absence does not establish zero pending or unknown effects. |
 
-The scoped Orch repair and Cycle 1 records below distinguish their exact
-signed images, verification and activation boundaries. Earlier 2026-11-25, 11-27 and 11-28 snapshots
-and all older dated receipts have been relocated to the historical archives;
-no new publication, activation or full-stack test is inferred from this
-documentation change.
+Fourteen current/previous companion manifests passed pinned-key signature
+checks and installed file checks. That inspection does not requalify their
+original downloaded archive bytes or every authenticated execution path.
+The protected profiles still use their existing header-free Provider config;
+no source candidate or generated replacement profile was applied to them.
+The point-in-time zero-active-turn status is not an atomic admission drain
+or proof that every historical remote effect is settled.
 
 ### Unverified / Remaining Boundaries
 
@@ -62,11 +65,14 @@ and [presentation](docs/ROADMAP.md#11-deferred-codex-presentation-improvements).
 The direct branch preserves the earlier checkpoint history and starts from
 `bee983e986aa6195cfbe4c5c1ebf7b4423e01e84`. Remote branch and exact source were
 read back independently; no old orchestration execution is required for this
-checkout. Device directories and the prior Work's current status are not
-freshly verified: the independent TermuxShell inventory request has returned
-network timeouts followed by `Session terminated`. The original read call
-identity is retained. No device mutation, old-effect replay or new live
-settlement is claimed.
+checkout. The independent TermuxShell connection recovered. The original, D7 and
+recovery working trees were compared with their preservation snapshots
+(166, 168 and 168 captured files, no differences); existing local changes and
+checkpoint history remain intact. The prior Work is cancelled with scheduling
+and delivery disarmed, and its administrative retirement records are intact.
+Its unresolved remote outcome remains unknown. It was neither resumed nor
+replayed to continue development. The direct checkout and this branch own the
+new work independently.
 
 - [`1fbd5dd8`](https://github.com/humtr/codex/commit/1fbd5dd823436ff950e0e2ff8392f96e53af4aff):
   whole-profile publication through one no-replace filesystem boundary;
@@ -125,32 +131,112 @@ settlement is claimed.
   both masks. Detached phase-one memory, child continuation and legacy
   utility checks pass. This does not close restricted utility preservation.
 
-All eight CI workflows passed at `a225475b`:
-[Wrapper](https://github.com/humtr/codex/actions/runs/46322342375),
-[Provider](https://github.com/humtr/codex/actions/runs/46322342448),
-[Orch](https://github.com/humtr/codex/actions/runs/46322342384),
-[Shell](https://github.com/humtr/codex/actions/runs/46322342387),
-[Codex MCP](https://github.com/humtr/codex/actions/runs/46322342373),
-[ChatGPT MCP](https://github.com/humtr/codex/actions/runs/46322342381),
-[Codex-Ext](https://github.com/humtr/codex/actions/runs/46322342368), and
-[Tunnel/supervision](https://github.com/humtr/codex/actions/runs/46322342376).
-This includes the repository's Linux/Android build and Bionic gates, not a
-signed publication or authenticated device test. Later commits require
-their own results. Wrapper CI at `d4cb6da3` failed before Rust tests
-on the four ShellCheck diagnostics, repaired in `a225475b`; Android packaging
-passed but that run did not qualify Bionic smoke or the complete integration.
+- [`8f816827`](https://github.com/humtr/codex/commit/8f81682702836a989c32263418b412e42906668b):
+  one structured-output validator at the common JSON/SSE delivery boundary;
+  exact bytes, historical replay, unavailable-output precedence and numeric
+  request-fingerprint compatibility are tested. External schema retrieval is
+  disabled; no new state owner or schema is introduced.
+- [`1edc5022`](https://github.com/humtr/codex/commit/1edc5022b423ef8a2801be76ad33ecddd6f82f60):
+  the shell test observes zombie/absence within its existing deadline;
+  production ownership and timeout policy are unchanged.
+- [`e295be53`](https://github.com/humtr/codex/commit/e295be53bc3cc50ca6e232b18effc1c55f4d321f)
+  and [`0b5c89e0`](https://github.com/humtr/codex/commit/0b5c89e0fe81917f5da7f7bb55f59c26359d1f0b):
+  explicit named historical-context frontiers and first-new-turn compaction
+  use the existing cohort/source verifier. Writer schema 7 is always emitted;
+  real old/new binaries prove the older reader refuses future writes.
+- [`17e4ad93`](https://github.com/humtr/codex/commit/17e4ad93ba79666d336cae999140cdac92d89a7e):
+  the existing service-stop owner retains observed descendant PID/start
+  identities across parent exit, reparenting and timeout recovery, including
+  direct services. Unknown process status cannot establish termination.
+  Actual Termux supervision tests pass 35/35 under both permission masks.
+- [`3ac36048`](https://github.com/humtr/codex/commit/3ac36048bb71fe50274b92953468da33f1e01580):
+  explicitly configured local stock ingress joins the same exact saved-source,
+  Original and cohort authority when both custom credentials are absent.
+  This is a deliberate local-caller trust policy, not process authentication;
+  invalid supplied credentials and detached utilities cannot use the fallback.
+- [`9fb7d46d`](https://github.com/humtr/codex/commit/9fb7d46d8cdf29242cea32013840d153aa6839c7):
+  an explicitly imported legacy binding can authorize only the first new
+  Original after account/project/head/prefix and conflict checks. Its retained
+  pre-effect retry uses its own frozen prior. No historical Native receipt,
+  request success or selection evidence is manufactured. Six focused tests
+  pass under both masks and independent review.
+- [`ea6028ff`](https://github.com/humtr/codex/commit/ea6028ffbe491ea651d79d46e448bcded5317ada):
+  Title joins the existing restricted-utility policy gate after historical
+  Original resolution. Official source requires read-only/Never and disabled
+  tool/environment authority; the installed Native client has not proven
+  equivalent enforcement. Root independently ran five Title checks. This
+  truthful refusal is not completion of restricted utility preservation.
 
-[Draft PR 36](https://github.com/humtr/codex/pull/36) runs the unchanged full
-CI gates. The fallback host rejects pathname AF_UNIX socket binds with
-`EPERM`; socketpair tests work. Affected local fixtures are recorded as
-blocked, not skipped or represented as passing. Source, Linux/Android CI, authenticated behavior,
-signed publication and operational activation are still tracked separately.
-The live snapshot above remains its last recorded evidence, not this task's
-post-deployment proof. The available GitHub connector has no workflow-dispatch
-operation, and the inspected Actions browser is signed out. No signing secret
-was accessed, publication trigger bypassed, or unverified image activated.
-Restricted Native execution policy, exact existing-corpus/lineage continuity,
-and signed compatible-pair/device qualification remain open.
+#### CI and actual Termux gates
+
+All eight CI workflows passed at `9fb7d46d`:
+[Wrapper](https://github.com/humtr/codex/actions/runs/46327824546),
+[Provider](https://github.com/humtr/codex/actions/runs/46327824532),
+[Orch](https://github.com/humtr/codex/actions/runs/46327824535),
+[Shell](https://github.com/humtr/codex/actions/runs/46327824575),
+[Codex MCP](https://github.com/humtr/codex/actions/runs/46327824494),
+[ChatGPT MCP](https://github.com/humtr/codex/actions/runs/46327824504),
+[Codex-Ext](https://github.com/humtr/codex/actions/runs/46327824523), and
+[Tunnel/supervision](https://github.com/humtr/codex/actions/runs/46327824574).
+Earlier CI failures and their repairs remain in Git/run history; later source
+requires its own results. [Draft PR 36](https://github.com/humtr/codex/pull/36)
+uses the repository's unchanged full gates.
+
+The fallback host rejects pathname AF_UNIX binds with `EPERM`; those local
+fixtures are recorded as unavailable, not skipped or called passing. Actual
+Termux runs close that environment gap for their exact source subjects:
+
+| Actual Termux subject | Tests passing under each of umask 0022 and 0077 |
+| --- | --- |
+| `1edc5022` common transport and shell | mcp-kit 19; daemon client 12 including real UDS; Shell 12 unit + 1 compiled stdio |
+| `e295be53` Provider | 120 unit, one existing ignored; presentation 17 + 17 |
+| `e295be53` Orch | 28 unit + 57 integration |
+| `e295be53` Codex MCP / ChatGPT MCP | 3 + 10 / 2 + 5 |
+| `e295be53` Codex-Ext / Wrapper | 10 + 9 / 96 + 20 |
+| `e295be53` Page Driver / AppHost manager | 46 Node / 8 Python; document links also pass |
+| `17e4ad93` supervision | 35 Python, including the newer stop-owner regressions |
+
+These native runs use installed Termux Rust 1.100.0; pinned Rust 1.99.1 is
+separately covered by CI. The earlier native full runner invoked the
+supervision module incorrectly and failed before tests with
+`ModuleNotFoundError: scripts`. That original failure is retained; the corrected
+unittest-discovery invocation at the later `17e4ad93` subject passes above.
+These are synthetic/owned fixtures, not authenticated live inference.
+
+#### Signed S21 and remaining activation boundary
+
+The immutable tag
+[`tunnel-client-pro-20261130-s21`](https://github.com/humtr/codex/releases/tag/tunnel-client-pro-20261130-s21)
+peels to `17e4ad93ba79666d336cae999140cdac92d89a7e`.
+The explicit [signed CI run](https://github.com/humtr/codex/actions/runs/46327784947)
+passed and published a prerelease with sequence 21. Actual Termux download
+verified the pinned Ed25519 key, exact source/sequence, external archive and
+all four internal files. Archive SHA-256 is
+`0350159bb6ffeef213a080f201f273204216fbd23f56327fb5f21d9913583075`;
+helper SHA-256 is
+`f6501be9b1d81b6c927be2ad4be9dee1f1b9a0190ac58d8bbcd8967575f723cc`.
+The signed installer then admitted `v0.0.21-17e4ad93` with `--stage-only`.
+All four installed internal hashes match, the immutable helper reports
+Provider activation protocol 2, and its read-only status resolves the existing
+running `6143ae0e` Provider. Forty-eight captured selector, executable, config,
+service-script and service-process entries remain identical before/after
+staging and status. The selected tunnel and every recorded current/previous
+pair remain unchanged. The initial private observation harness failed before
+invoking the installer on a non-service file and an empty PID file; those
+results are retained, and the corrected collector completed successfully.
+S21 supplies a verified management helper; it does not yet include the new
+legacy-corpus cutoff or establish Provider activation.
+
+Full Provider cutover still requires the existing activation owner to close
+old admission and prove process/profile lease release before freezing the
+existing-corpus boundary. Actual source and Termux fixtures establish a
+bounded lease-first census using Core's existing shared coordination lock;
+a directory-timestamp alternative was disproved by a real move race and
+rejected. The census is an exclusion boundary, not remote-effect settlement.
+Lineage/fork and moved-source qualification, compatible signed Provider R/C,
+actual model/effort consumer evidence and restricted Native policies remain
+open. No live Provider or protected upstream/profile was switched by these
+source and publication steps.
 
 ### 2026-11-29 — Signed Orch continuity repair and live automatic reentry
 

@@ -78,14 +78,27 @@ the matching `chatgpt-provider` build. Use
 `manager.py probe --provider-bin /path/to/chatgpt-provider` to test a local build
 with a temporary profile. See the [AppHost contract](docs/spec/CHATGPT_PROVIDER.md).
 
-The unreleased Provider source candidate requires an explicitly configured and
-admitted producer route for Responses profile generation. A positive unused
-corpus attestation is a separate local owner provisioning command; generating
-a profile does not enroll or migrate an existing corpus. The candidate
-preserves historical original operation identity and exact native receipts.
-Direct SQLite index reading, installer migration and activation are not yet
-qualified. See the [Provider contract](docs/spec/CHATGPT_PROVIDER.md#responses-original-operation-and-producer-authority)
-before using these candidate-only commands.
+The unreleased Provider candidate requires an explicitly configured producer
+route and an admitted cohort. `provision-producer-cohort --attest-unused-corpus`
+is only for a positively unused corpus. For a named existing thread,
+`adopt-producer-context --attest-context-only` captures an exact saved terminal
+frontier in the same state owner; it does not mark historical remote work as
+settled or grant every future thread. These commands require the exact config,
+route and corpus/thread arguments documented in the
+[Provider contract](docs/spec/CHATGPT_PROVIDER.md#responses-original-operation-and-producer-authority).
+Generating a profile is not enrollment or legacy activation.
+
+An explicitly configured `allow_local_stock` route can accept existing local
+persistent clients when both custom producer headers are absent. The same
+saved-source, cohort and Original checks still apply; invalid supplied
+credentials never fall back to local trust. This is an operator choice to
+trust local callers, not proof of their process identity. Detached utilities
+remain credential-required. Direct SQLite reading and context tests have
+actual Termux coverage for their recorded source; signed Provider migration,
+full session continuity and the actual model/effort consumer still require
+qualification. New restricted Title/Guardian/Review/consolidation effects
+are refused until equivalent Native tool and permission enforcement is proven;
+historical Original delivery and reconciliation retain their own lifecycle.
 
 ## Requirements on Termux
 
