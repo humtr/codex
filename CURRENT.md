@@ -188,15 +188,16 @@ preparation rejection, restart and exact retry without changing frozen intent.
 
 #### CI and actual Termux gates
 
-All eight CI workflows passed at `9fb7d46d`:
-[Wrapper](https://github.com/humtr/codex/actions/runs/46327824546),
-[Provider](https://github.com/humtr/codex/actions/runs/46327824532),
-[Orch](https://github.com/humtr/codex/actions/runs/46327824535),
-[Shell](https://github.com/humtr/codex/actions/runs/46327824575),
-[Codex MCP](https://github.com/humtr/codex/actions/runs/46327824494),
-[ChatGPT MCP](https://github.com/humtr/codex/actions/runs/46327824504),
-[Codex-Ext](https://github.com/humtr/codex/actions/runs/46327824523), and
-[Tunnel/supervision](https://github.com/humtr/codex/actions/runs/46327824574).
+All eight CI workflows passed at `1353d946`:
+[Wrapper](https://github.com/humtr/codex/actions/runs/46331395379),
+[Provider](https://github.com/humtr/codex/actions/runs/46331395358),
+[Orch](https://github.com/humtr/codex/actions/runs/46331395370),
+[Shell](https://github.com/humtr/codex/actions/runs/46331395530),
+[Codex MCP](https://github.com/humtr/codex/actions/runs/46331395376),
+[ChatGPT MCP](https://github.com/humtr/codex/actions/runs/46331395360),
+[Codex-Ext](https://github.com/humtr/codex/actions/runs/46331395425), and
+[Tunnel/supervision](https://github.com/humtr/codex/actions/runs/46331395369).
+The earlier `9fb7d46d` companion-release subject passed the same eight workflows.
 Earlier CI failures and their repairs remain in Git/run history; later source
 requires its own results. [Draft PR 36](https://github.com/humtr/codex/pull/36)
 uses the repository's unchanged full gates.
@@ -221,6 +222,44 @@ supervision module incorrectly and failed before tests with
 `ModuleNotFoundError: scripts`. That original failure is retained; the corrected
 unittest-discovery invocation at the later `17e4ad93` subject passes above.
 These are synthetic/owned fixtures, not authenticated live inference.
+
+#### Signed companion pairs and Android compatibility
+
+Nine explicit signed CI publications have been downloaded, verified and
+staged on the actual Termux host. R uses the existing `d4cb6da3` checkpoint;
+C uses `9fb7d46d`. Their common receipt state owner and Orch ledger/request
+owners are unchanged between these subjects. C includes the common HTTP
+transport and deadline consolidation. Shell production behavior is identical
+between the two subjects; its distinct signed binary hashes are not evidence
+of a different effect contract.
+
+| Component | Compatible retained R | Candidate C |
+| --- | --- | --- |
+| Shell MCP | [sequence 17](https://github.com/humtr/codex/releases/tag/termux-shell-mcp-pro-20261130-r17) | [sequence 18](https://github.com/humtr/codex/releases/tag/termux-shell-mcp-pro-20261130-c18) |
+| Codex MCP | [sequence 11](https://github.com/humtr/codex/releases/tag/termux-codex-mcp-pro-20261130-r11) | [sequence 12](https://github.com/humtr/codex/releases/tag/termux-codex-mcp-pro-20261130-c12) |
+| ChatGPT MCP | [sequence 9](https://github.com/humtr/codex/releases/tag/termux-chatgpt-mcp-pro-20261130-r9) | [sequence 10](https://github.com/humtr/codex/releases/tag/termux-chatgpt-mcp-pro-20261130-c10) |
+| Orch | [sequence 49](https://github.com/humtr/codex/releases/tag/termux-orch-pro-20261130-r49) | [sequence 50](https://github.com/humtr/codex/releases/tag/termux-orch-pro-20261130-c50) |
+| Codex-Ext | existing format-compatible selected generation retained | [sequence 25](https://github.com/humtr/codex/releases/tag/codex-ext-pro-20261130-c25) |
+
+All nine staged artifacts passed pinned Ed25519 manifest, external archive,
+embedded binary, installed binary and version checks. The completed installer
+record reports nine staged generations and 48 protected observed entries
+unchanged. The four MCP/Orch component pairs remain unselected. A second
+independent Android execution check verified all nine binaries again and
+exercised Shell and Orch R/C in private fixtures under both `0022` and `0077`.
+Shell R→C→R preserved 516 receipt identities per mask, changed-call refusal,
+the original unknown after observer death, and expired-result identities
+after 512 successful calls. Only four intended fixture marker writes occurred.
+Orch's v1/round-v1/v2 imports, supported detachment, exact replay, mutation
+fencing and unresolved evidence preservation passed through the actual MCP
+binaries. Equivalent Linux source-build fixtures and 24 targeted unit-test
+cases also passed. The selected/previous links and installed binary
+inode/mode/hash observations did not change during the private Android runs.
+
+These are publication, staging and compatibility results. They do not assert
+operational activation or remote settlement. Older selected MCP receipt
+pruning and Orch readers cannot preserve all new retained state, so those
+older images must not be chosen as the compatible rollback after new writes.
 
 #### Signed S21 and remaining activation boundary
 
