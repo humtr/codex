@@ -791,17 +791,41 @@ or unconsumed input after a terminal event cannot create a grant. This
 observed source terminal means cessation only. Import never asserts native
 settlement, successful tools, or permission to repeat historical work.
 
-The first physical `SessionMeta` owns the leaf's execution identity. Copied
+The first physical `SessionMeta` owns the leaf's thread, session and provider
+identity independently of the execution window restored by Core. Copied
 parent metadata, tasks and checkpoints remain inherited context. A copied
 fork must have its declared parent header and a positive child boundary:
 the saved `subagent_history_start_ordinal` or current-thread startup settings.
-An inherited checkpoint can reset the child window without claiming a
-completed child compaction. Fresh children can also retain selected parent
-items without a full fork. Only their bound source envelope's
-`inherited_user_message` and saved parent relationship establish that origin;
-wire flags do not. The same ordered projection quotes these retained items
-and preserves their source metadata, while the current leading developer
-instruction and positively new user input retain their active roles.
+
+An ordinary fork can restore its immediate source's initial window when
+first hydrated, or its own initial window when cold-resumed. The common
+source view derives these bounded alternatives only from the validated leaf
+and exact immediate source headers and their surviving checkpoints. A
+request may identify a derived window; it cannot supply another candidate.
+The request-only `history_initialization` label, a deeper ancestor UUID or a
+wire parent claim is not restoration authority. A surviving inherited
+checkpoint replaces the seed alternatives without claiming a completed child
+compaction. A child compaction still requires the existing exact Original,
+summary and replacement-history proof; obsolete seed windows are no longer
+eligible. Unmodeled rollback or reset evidence cannot establish a hydration
+alternative.
+
+Capture without a current request uses the source-derived cold-resume view.
+A previously admitted frontier keeps its exact stored window, physical pins
+and prefix digest; its first imported request still requires that captured
+window. An already bound ordinary continuation may change between proven
+hydration alternatives of the same physical leaf and producer authority
+without receiving replacement-prefix permission. This never resets the
+completed input prefix, changes a frozen Original, repeats a covered user
+item, creates a fresh context grant or substitutes a Native head. The ordinary
+settlement, exact-prefix, new-input and original-operation checks still apply.
+
+Fresh children can also retain selected parent items without a full fork.
+Only their bound source envelope's `inherited_user_message` and saved parent
+relationship establish that origin; wire flags do not. The same ordered
+projection quotes these retained items and preserves their source metadata,
+while the current leading developer instruction and positively new user input
+retain their active roles.
 
 Referenced forks can append an interruption envelope after the child's
 startup settings to close a mid-turn ancestor snapshot. The shared source
