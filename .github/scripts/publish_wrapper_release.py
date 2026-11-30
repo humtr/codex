@@ -22,8 +22,7 @@ release_sign = importlib.util.module_from_spec(_SIGN_SPEC)
 _SIGN_SPEC.loader.exec_module(release_sign)
 
 ARCHIVE = "codex-wrapper-aarch64-linux-android.tar.gz"
-ASSETS = (ARCHIVE, ARCHIVE + ".sha256", "install.sh", "SHA256SUMS")
-SIGNED_EXTRA_ASSETS = ("SHA256SUMS.sig",)
+ASSETS = (ARCHIVE, ARCHIVE + ".sha256", "install.sh", "SHA256SUMS", "SHA256SUMS.sig")
 ROTATION_ASSETS = ("release-public-key.pem", "release-public-key.pem.sig")
 HEX = re.compile(r"[0-9a-f]{40}\Z")
 HASH = re.compile(r"[0-9a-f]{64}\Z")
@@ -46,80 +45,77 @@ def sha256(path: Path) -> str:
 class Publication:
     def __init__(self, repo, tag, source, dist, dispatch=False, prerelease=False,
                  signing_key=None, sequence=None, rotation_key=None, rotation_sig=None,
-                 openssl="openssl", runner=subprocess.run, public_key=None,
-                 allow_unsigned_migration=False):
+                 openssl="openssl", runner=subprocess.run, public_key=None):
         if not REPO.fullmatch(repo) or not TAG.fullmatch(tag) or not HEX.fullmatch(source):
             raise PublicationError("invalid repository, tag, or exact 40-digit source SHA")
+        if not dispatch:
+            raise PublicationError("publication requires explicit workflow_dispatch (--dispatch)")
+        if signing_key is None:
+            raise PublicationError("publication requires --signing-key")
+        if type(sequence) is not int or sequence < 1:
+            raise PublicationError("publication requires --sequence (>= 1)")
         self.repo, self.tag, self.source = repo, tag, source
         self.dist = Path(dist)
-        self.dispatch, self.prerelease = dispatch, prerelease
+        self.prerelease = prerelease
         self.runner = runner
         self.openssl = openssl
         self.trusted_key = Path(public_key) if public_key is not None else (
             Path(__file__).resolve().parents[2] / "release" / "release-public-key.pem"
         )
-        self.allow_unsigned_migration = allow_unsigned_migration
-        self.signed = signing_key is not None
         self.sequence = sequence
         self.has_rotation = rotation_key is not None
         self.public_key_pem = None
         self.public_key_sha256 = None
         self.assets = list(ASSETS)
 
-        if self.signed:
-            if not isinstance(sequence, int) or sequence < 1:
-                raise PublicationError("--sequence (>= 1) is required with --signing-key")
-            key_path = Path(signing_key)
-            try:
-                self.public_key_pem = release_sign.derive_public_key_pem(self.openssl, key_path)
-                self.public_key_sha256 = hashlib.sha256(self.public_key_pem).hexdigest()
-                if (rotation_key is None) != (rotation_sig is None):
-                    raise PublicationError(
-                        "--rotation-key and --rotation-sig must be provided together"
-                    )
-                trusted = release_sign.require_regular(self.trusted_key, "trusted public key", release_sign.MAX_PUBKEY_BYTES)
-                if rotation_key is None and trusted != self.public_key_pem:
-                    raise PublicationError("signing key does not match trusted public key")
-                if rotation_key is not None:
-                    rot_k = release_sign.require_regular(
-                        Path(rotation_key), "rotation public key", release_sign.MAX_PUBKEY_BYTES
-                    )
-                    if rot_k != self.public_key_pem:
-                        raise PublicationError(
-                            "--rotation-key does not match the public key derived from --signing-key"
-                        )
-                    rot_s = release_sign.require_regular(
-                        Path(rotation_sig), "rotation signature", release_sign.ED25519_SIG_BYTES
-                    )
-                    if len(rot_s) != release_sign.ED25519_SIG_BYTES:
-                        raise PublicationError(
-                            f"--rotation-sig must be {release_sign.ED25519_SIG_BYTES} bytes"
-                        )
-                    if trusted == rot_k:
-                        raise PublicationError("rotation requires the previous trusted public key")
-                    release_sign.verify_ed25519_file(self.openssl, self.trusted_key, Path(rotation_key), Path(rotation_sig))
-                    for name in ROTATION_ASSETS:
-                        release_sign.check_output(self.dist / name)
-                    release_sign.atomic_write(self.dist / ROTATION_ASSETS[0], rot_k)
-                    release_sign.atomic_write(self.dist / ROTATION_ASSETS[1], rot_s)
-                    self.assets.extend(ROTATION_ASSETS)
-                release_sign.sign_release(
-                    component="wrapper",
-                    sequence=sequence,
-                    commit=source,
-                    dist=self.dist,
-                    files=[ARCHIVE, "install.sh"],
-                    private_key=key_path,
-                    openssl=self.openssl,
+        key_path = Path(signing_key)
+        try:
+            self.public_key_pem = release_sign.derive_public_key_pem(self.openssl, key_path)
+            self.public_key_sha256 = hashlib.sha256(self.public_key_pem).hexdigest()
+            if (rotation_key is None) != (rotation_sig is None):
+                raise PublicationError(
+                    "--rotation-key and --rotation-sig must be provided together"
                 )
-                release_sign.verify_release(component="wrapper", dist=self.dist,
-                                            public_key=self.trusted_key, min_sequence=sequence,
-                                            openssl=self.openssl)
-            except release_sign.SigningError as exc:
-                raise PublicationError(f"release signing failed: {exc}") from exc
-            self.assets.extend(SIGNED_EXTRA_ASSETS)
-        elif sequence is not None or rotation_key is not None or rotation_sig is not None:
-            raise PublicationError("--sequence and rotation flags require --signing-key")
+            trusted = release_sign.require_regular(self.trusted_key, "trusted public key", release_sign.MAX_PUBKEY_BYTES)
+            if rotation_key is None and trusted != self.public_key_pem:
+                raise PublicationError("signing key does not match trusted public key")
+            if rotation_key is not None:
+                rot_k = release_sign.require_regular(
+                    Path(rotation_key), "rotation public key", release_sign.MAX_PUBKEY_BYTES
+                )
+                if rot_k != self.public_key_pem:
+                    raise PublicationError(
+                        "--rotation-key does not match the public key derived from --signing-key"
+                    )
+                rot_s = release_sign.require_regular(
+                    Path(rotation_sig), "rotation signature", release_sign.ED25519_SIG_BYTES
+                )
+                if len(rot_s) != release_sign.ED25519_SIG_BYTES:
+                    raise PublicationError(
+                        f"--rotation-sig must be {release_sign.ED25519_SIG_BYTES} bytes"
+                    )
+                if trusted == rot_k:
+                    raise PublicationError("rotation requires the previous trusted public key")
+                release_sign.verify_ed25519_file(self.openssl, self.trusted_key, Path(rotation_key), Path(rotation_sig))
+                for name in ROTATION_ASSETS:
+                    release_sign.check_output(self.dist / name)
+                release_sign.atomic_write(self.dist / ROTATION_ASSETS[0], rot_k)
+                release_sign.atomic_write(self.dist / ROTATION_ASSETS[1], rot_s)
+                self.assets.extend(ROTATION_ASSETS)
+            release_sign.sign_release(
+                component="wrapper",
+                sequence=sequence,
+                commit=source,
+                dist=self.dist,
+                files=[ARCHIVE, "install.sh"],
+                private_key=key_path,
+                openssl=self.openssl,
+            )
+            release_sign.verify_release(component="wrapper", dist=self.dist,
+                                        public_key=self.trusted_key, min_sequence=sequence,
+                                        openssl=self.openssl)
+        except release_sign.SigningError as exc:
+            raise PublicationError(f"release signing failed: {exc}") from exc
 
         self.inputs = {}
         for name in self.assets:
@@ -134,8 +130,6 @@ class Publication:
         sig_note = (
             f"- Signature: Ed25519 (`SHA256SUMS.sig`, sequence {self.sequence}, "
             f"key sha256 `{self.public_key_sha256}`)\n"
-            if self.signed
-            else ""
         )
         self.notes = (
             f"Termux codex wrapper ({self.tag}).\n\n"
@@ -145,7 +139,7 @@ class Publication:
             f"{sig_note}"
             "- Install in Termux:\n"
             f"  curl -fsSL https://github.com/{self.repo}/releases/download/"
-            f"{self.tag}/install.sh | sh\n"
+            f"{self.tag}/install.sh | sh -s -- --release {self.tag} --repo {self.repo}\n"
         )
 
     def command(self, *args, allow_404=False):
@@ -237,19 +231,18 @@ class Publication:
                     raise PublicationError(f"release API asset digest mismatch: {name}")
                 if asset.get("size") != path.stat().st_size:
                     raise PublicationError(f"release API asset size mismatch: {name}")
-            if self.signed:
-                try:
-                    parsed = release_sign.verify_release(
-                        component="wrapper", dist=Path(tmp), public_key=self.trusted_key,
-                        min_sequence=self.sequence, openssl=self.openssl,
-                    )
-                    if parsed["component"] != "wrapper" or parsed["sequence"] != self.sequence or parsed["commit"] != self.source:
-                        raise PublicationError("signed readback metadata mismatch")
-                    for fname, expected in parsed["files"].items():
-                        if sha256(Path(tmp) / fname) != expected:
-                            raise PublicationError(f"signed readback digest mismatch: {fname}")
-                except release_sign.SigningError as exc:
-                    raise PublicationError(f"signed readback verification failed: {exc}") from exc
+            try:
+                parsed = release_sign.verify_release(
+                    component="wrapper", dist=Path(tmp), public_key=self.trusted_key,
+                    min_sequence=self.sequence, openssl=self.openssl,
+                )
+                if parsed["component"] != "wrapper" or parsed["sequence"] != self.sequence or parsed["commit"] != self.source:
+                    raise PublicationError("signed readback metadata mismatch")
+                for fname, expected in parsed["files"].items():
+                    if sha256(Path(tmp) / fname) != expected:
+                        raise PublicationError(f"signed readback digest mismatch: {fname}")
+            except release_sign.SigningError as exc:
+                raise PublicationError(f"signed readback verification failed: {exc}") from exc
         # target_commitish is metadata, not the authoritative peeled tag commit.
         target = release.get("target_commitish")
         if target != self.source:
@@ -263,30 +256,13 @@ class Publication:
         names = [asset.get("name") for asset in existing_release.get("assets", [])]
         if any(names.count(name) > 1 for name in ("SHA256SUMS", "SHA256SUMS.sig", *ROTATION_ASSETS)):
             raise PublicationError("duplicate existing release security assets")
-        signed = "SHA256SUMS.sig" in names
+        if not all(name in names for name in ("SHA256SUMS", "SHA256SUMS.sig")):
+            raise PublicationError("existing release is unsigned or incomplete; preserve it and use a new tag")
         rotated = any(name in names for name in ROTATION_ASSETS)
-        if ((signed and "SHA256SUMS" not in names)
-                or (rotated and (not signed or not all(name in names for name in ROTATION_ASSETS)))):
-            raise PublicationError("incomplete existing signed release")
-        if signed and not self.signed:
-            raise PublicationError("refusing signed release downgrade")
+        if rotated and not all(name in names for name in ROTATION_ASSETS):
+            raise PublicationError("incomplete existing key rotation")
         if rotated and not self.has_rotation:
             raise PublicationError("existing rotation assets require reconciliation")
-        if not signed:
-            if "- Signature: Ed25519" in (existing_release.get("body") or ""):
-                raise PublicationError("existing release advertises a missing signature")
-            if any(name not in ASSETS for name in names):
-                raise PublicationError("unrecognized existing unsigned release assets")
-            if "SHA256SUMS" in names:
-                with tempfile.TemporaryDirectory(prefix="wrapper-legacy-") as tmp:
-                    self.command("release", "download", self.tag, "--repo", self.repo,
-                                 "--pattern", "SHA256SUMS", "--dir", tmp)
-                    raw = release_sign.require_regular(Path(tmp) / "SHA256SUMS", "existing manifest", release_sign.MAX_SUMS_BYTES)
-                    if raw.lstrip().startswith(b"#"):
-                        raise PublicationError("existing signed-format manifest lacks signature")
-            if self.signed and not self.allow_unsigned_migration:
-                raise PublicationError("unsigned migration requires explicit approval")
-            return
         with tempfile.TemporaryDirectory(prefix="wrapper-release-prev-seq-") as tmp:
             for name in ("SHA256SUMS", "SHA256SUMS.sig", *(ROTATION_ASSETS if rotated else ())):
                 self.command("release", "download", self.tag, "--repo", self.repo,
@@ -303,6 +279,8 @@ class Publication:
                 raise PublicationError(f"existing signed manifest verification failed: {exc}") from exc
             if prev["component"] != "wrapper":
                 raise PublicationError("refusing cross-component tag clobber")
+            if prev["commit"] != self.source:
+                raise PublicationError("existing signed release source differs; preserve it and use a new tag")
             if self.sequence <= prev["sequence"]:
                 raise PublicationError(
                     f"signed sequence {self.sequence} must exceed existing published sequence {prev['sequence']}"
@@ -312,24 +290,13 @@ class Publication:
         self.validate_source()
         release = self.api(f"releases/tags/{self.tag}", allow_404=True)
         current = self.commit_for_ref(allow_404=True)
+        if current is not None and current[0] != self.source:
+            raise PublicationError("existing tag targets another source; preserve it and use a new tag")
         self.enforce_monotonic_sequence(release)
 
         if release is not None:
             if current is None:
                 raise PublicationError("existing Release has no Git tag ref")
-            if current[0] != self.source:
-                if not self.dispatch:
-                    raise PublicationError("tag/source mismatch on tag event; refusing upload")
-                if current[1] != "commit":
-                    raise PublicationError(
-                        "annotated tag targets another commit; preserving tag object (manual reconciliation)"
-                    )
-                # Explicit workflow_dispatch publication may move a lightweight
-                # tag; GitHub's ref protection must authorize the mutation.
-                self.command("api", "-X", "PATCH",
-                             f"repos/{self.repo}/git/refs/tags/{self.tag}",
-                             "-f", f"sha={self.source}", "-F", "force=true")
-                self.verify_tag()
             self.verify_tag()
             self.command("release", "upload", self.tag,
                          *(str(self.dist / name) for name in self.assets),
@@ -338,8 +305,6 @@ class Publication:
                          "--target", self.source, "--notes", self.notes,
                          "--prerelease" if self.prerelease else "--prerelease=false")
         else:
-            if current is not None and current[0] != self.source:
-                raise PublicationError("unpublished existing tag differs from source")
             flags = ["--repo", self.repo, "--target", self.source,
                      "--title", f"Termux Codex Wrapper ({self.tag})",
                      "--notes", self.notes]
@@ -353,8 +318,6 @@ class Publication:
         self.verify_tag()  # Detect a tag move between upload and readback.
         extra = (
             f" signed=True sequence={self.sequence} key_sha256={self.public_key_sha256}"
-            if self.signed
-            else ""
         )
         print(f"RELEASE_VERIFIED repo={self.repo} tag={self.tag} "
               f"source={self.source} archive_sha256={self.inputs[ARCHIVE]} "
@@ -367,12 +330,11 @@ def main():
     parser.add_argument("--tag", required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--dist", required=True)
-    parser.add_argument("--dispatch", action="store_true")
+    parser.add_argument("--dispatch", action="store_true", required=True)
     parser.add_argument("--prerelease", action="store_true")
-    parser.add_argument("--signing-key", default=None)
-    parser.add_argument("--sequence", type=int, default=None)
+    parser.add_argument("--signing-key", required=True)
+    parser.add_argument("--sequence", type=int, required=True)
     parser.add_argument("--public-key", type=Path, default=None)
-    parser.add_argument("--allow-unsigned-migration", action="store_true")
     parser.add_argument("--rotation-key", default=None)
     parser.add_argument("--rotation-sig", default=None)
     parser.add_argument("--openssl", default="openssl")
@@ -391,7 +353,6 @@ def main():
             rotation_sig=args.rotation_sig,
             openssl=args.openssl,
             public_key=args.public_key,
-            allow_unsigned_migration=args.allow_unsigned_migration,
         ).publish()
     except (PublicationError, release_sign.SigningError, OSError, UnicodeError) as err:
         parser.exit(1, f"wrapper release: {err}\n")

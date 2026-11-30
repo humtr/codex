@@ -6,7 +6,7 @@ Mirrors the safety invariants of `.github/scripts/publish_wrapper_release.py`:
 - Checks existing GitHub Releases via API (distinguishing 404 from API errors).
 - Fails closed if an existing release belongs to a different component (prevents cross-component tag clobbering).
 - Fails closed if the existing release's `SHA256SUMS` cannot be downloaded/verified or if `sequence <= previous_sequence`.
-- Moves lightweight Git tag refs cleanly on `workflow_dispatch` re-releases (refusing to overwrite annotated tags).
+- Preserves existing Git tag refs; a different source requires a new release tag.
 - Performs mandatory post-upload readback verification against the pinned repository public key.
 """
 from __future__ import annotations
@@ -155,6 +155,8 @@ class Stage2Publisher:
                     f"refusing cross-component tag clobber: tag '{self.tag}' belongs to "
                     f"component '{prev['component']}', expected '{self.component}'"
                 )
+            if prev["commit"] != self.source_sha:
+                raise Stage2PublicationError("existing signed release source differs; preserve it and use a new tag")
             if self.sequence <= prev["sequence"]:
                 raise Stage2PublicationError(
                     f"{self.component} sequence {self.sequence} must exceed published sequence {prev['sequence']}"
@@ -199,26 +201,15 @@ class Stage2Publisher:
         # 2. Check existing release & tag ref fail-closed.
         existing = self._api_json(f"releases/tags/{self.tag}", allow_404=True)
         current_ref = self._resolve_tag_commit(allow_404=True)
+        if current_ref is not None and current_ref[0] != self.source_sha:
+            raise Stage2PublicationError(
+                f"existing tag '{self.tag}' targets another source; preserve it and use a new tag"
+            )
 
         if existing is not None:
             self.enforce_existing_release_guards(existing)
             if current_ref is None:
                 raise Stage2PublicationError(f"existing release '{self.tag}' has no Git tag ref")
-            if current_ref[0] != self.source_sha:
-                if current_ref[1] != "commit":
-                    raise Stage2PublicationError(
-                        f"annotated tag '{self.tag}' targets {current_ref[0]}; refusing overwrite"
-                    )
-                self._run_gh(
-                    "api",
-                    "-X",
-                    "PATCH",
-                    f"repos/{self.repo}/git/refs/tags/{self.tag}",
-                    "-f",
-                    f"sha={self.source_sha}",
-                    "-F",
-                    "force=true",
-                )
             self._run_gh("release", "upload", self.tag, *assets, "--repo", self.repo, "--clobber")
             edit_args = [
                 "release",
@@ -234,10 +225,6 @@ class Stage2Publisher:
             ]
             self._run_gh(*edit_args)
         else:
-            if current_ref is not None and current_ref[0] != self.source_sha:
-                raise Stage2PublicationError(
-                    f"unpublished existing tag '{self.tag}' targets {current_ref[0]} != {self.source_sha}"
-                )
             create_args = [
                 "release",
                 "create",

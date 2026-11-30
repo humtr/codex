@@ -5,29 +5,29 @@
 //! `local_function_names` while ChatGPT executes registered remote MCP
 //! connectors server-side inside that single turn.
 
-#[cfg(test)]
-use crate::catalog::CatalogModel;
-pub use crate::catalog::{
-    build_codex_model_catalog, fallback_catalog_models, new_live_model_set,
-    resolve_dispatch_model_and_effort, set_catalog_parallel_tool_calls, sync_catalog_from_status,
-    sync_model_catalog_file, LiveModelSet,
-};
+use crate::catalog::{build_codex_model_catalog, sync_catalog_from_status, FOLLOW_LATEST};
 pub use crate::session::ResponseThreadMap;
 
 use crate::cdp::lane_channel;
 use crate::config::{random_hex, HistoryConfig, McpConfig, ModelConfig};
 use crate::driver::DriverBackend;
-use crate::error::Result;
-use crate::session::{wire_uuid, ThreadLease};
+use crate::error::{ProviderError, Result};
+use crate::output_format::OutputFormat;
+use crate::producer::{OriginalRequest, ProducerEvidence, ProjectScope, Purpose};
+use crate::project::{self, OwnerIdentity};
+use crate::session::{
+    sha256_bytes, NativeInputIdentity, NativeResponseInput, OriginalHead, OriginalIntent,
+    ThreadLease,
+};
 #[cfg(test)]
 use crate::stream::SSE_IDLE;
 use crate::stream::{
-    estimate_tokens, format_sse_frame, send_chunk, send_frames, CancelTurnGuard, MpscSseStream,
-    ResponsesEncoder, TurnAssembly, RESPONSES_WAIT_MS, SSE_KEEPALIVE_INTERVAL, SSE_LIMIT,
+    estimate_tokens, format_sse_frame, send_chunk, send_frames, CancelTurnGuard, DriverCompletion,
+    MpscSseStream, ResponsesEncoder, TurnAssembly, RESPONSES_WAIT_MS, SSE_KEEPALIVE_INTERVAL,
+    SSE_LIMIT,
 };
 use crate::turn::{
-    build_utility_wire_messages, derive_auto_project_name, extract_workspace_cwd,
-    is_background_utility_request, is_compaction_request, TurnPlan, TurnStrategy,
+    derive_auto_project_name, is_background_utility_request, is_compaction_request, TurnPlan,
 };
 use axum::{
     http::{header, StatusCode},
@@ -42,45 +42,21 @@ use tokio::sync::mpsc;
 
 pub async fn handle_models(
     driver: Arc<dyn DriverBackend>,
-    model_cfg: &ModelConfig,
     catalog_path: Option<&Path>,
-    live_models: Option<&LiveModelSet>,
     parallel_tool_calls: bool,
 ) -> Json<Value> {
-    let mut ids: Vec<String> = model_cfg.available.clone();
-    if let Ok(st) = driver.status().await {
-        if st.get("state").and_then(Value::as_str) == Some("ok") {
-            sync_catalog_from_status(
-                catalog_path,
-                &st,
-                model_cfg,
-                live_models,
-                parallel_tool_calls,
-            );
-            let live = crate::catalog::catalog_models_from_status(&st);
-            if !live.is_empty() {
-                let catalog = build_codex_model_catalog(&live, model_cfg, parallel_tool_calls);
-                let visible: Vec<String> = catalog["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|entry| entry.get("visibility").and_then(Value::as_str) == Some("list"))
-                    .filter_map(|entry| entry.get("slug").and_then(Value::as_str))
-                    .map(ToOwned::to_owned)
-                    .collect();
-                if !visible.is_empty() {
-                    ids = visible;
-                }
-            }
-        }
+    let catalog = match driver.status().await {
+        Ok(st) => sync_catalog_from_status(catalog_path, &st, parallel_tool_calls),
+        Err(_) => None,
     }
-    let data: Vec<Value> = ids
+    .unwrap_or_else(|| build_codex_model_catalog(&[], parallel_tool_calls));
+    let data: Vec<Value> = catalog["models"]
+        .as_array()
         .into_iter()
-        .map(|id| {
+        .flatten()
+        .map(|model| {
             json!({
-                "id": id,
-                "object": "model",
-                "created": 0,
+                "id": model["slug"], "object": "model", "created": 0,
                 "owned_by": "chatgpt-desktop"
             })
         })
@@ -93,156 +69,342 @@ pub async fn handle_models(
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_responses(
     driver: Arc<dyn DriverBackend>,
-    model_cfg: &ModelConfig,
+    _model_cfg: &ModelConfig,
     history_cfg: &HistoryConfig,
     threads: Arc<ResponseThreadMap>,
     session_hint: Option<String>,
-    live_models: Option<&LiveModelSet>,
     body: Value,
 ) -> Result<Response> {
     handle_responses_with_metadata(
         driver,
-        model_cfg,
+        _model_cfg,
         history_cfg,
         &McpConfig::default(),
         threads,
         session_hint,
         None,
-        live_models,
         SSE_IDLE,
         body,
     )
     .await
 }
 
+/// HTTP producer entry point. After the selected source-access boundary,
+/// historical resolution precedes current execution, conversation, project,
+/// account and selection observations.
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_responses_with_metadata(
+pub async fn handle_original_responses(
     driver: Arc<dyn DriverBackend>,
     model_cfg: &ModelConfig,
     history_cfg: &HistoryConfig,
     mcp_cfg: &McpConfig,
     threads: Arc<ResponseThreadMap>,
+    original: OriginalRequest,
+    route: crate::config::ProducerRouteConfig,
+    access: crate::producer::IngressAccess,
+    metadata: Value,
+    sse_idle: Duration,
+    body: Value,
+    retry: bool,
+) -> Result<Response> {
+    let output_format = OutputFormat::parse(&body)?;
+    let local_source = if access == crate::producer::IngressAccess::LocalStock {
+        Some(
+            crate::producer::authorize_local_stock_access(&threads, &original, &route, &metadata)
+                .await?,
+        )
+    } else {
+        None
+    };
+    if let Some(result) = threads.inspect_original(&original, retry, local_source.as_ref())? {
+        // Old successful publication is an immutable historical fact, not
+        // proof that its bytes satisfy a newly enforced output contract.
+        // Reject an invalid delivery without rewriting or redispatching it.
+        output_format.validate_response(&result)?;
+        if body.get("stream").and_then(Value::as_bool).unwrap_or(true) {
+            return Ok((
+                [
+                    (header::CONTENT_TYPE, "text/event-stream"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                crate::stream::replay_public_response(&result)?,
+            )
+                .into_response());
+        }
+        return Ok(Json(result).into_response());
+    }
+    // Producer title/review utilities impose tool/permission and approval limits.
+    // The current native client proves send/cancel, not equivalent enforced
+    // tool authority. Prompt omission or
+    // filtering a later result cannot prevent a disallowed remote effect.
+    // Existing settled originals above remain readable without new effects.
+    // Phase-one detached memory shares this source label but does not carry
+    // phase-two consolidation's enforced policy. Unverified legacy aliases
+    // do not establish that policy either.
+    let restricted_consolidation = original.purpose == Purpose::Memory
+        && !original.detached_utility()
+        && ["thread_source", "subagent_kind", "x-openai-subagent"]
+            .iter()
+            .any(|field| metadata[*field] == "memory_consolidation");
+    if matches!(
+        original.purpose,
+        Purpose::Title | Purpose::Guardian | Purpose::Review
+    ) || restricted_consolidation
+    {
+        return Err(ProviderError::unavailable(
+            "native_execution_policy_unavailable",
+            "native execution cannot enforce this utility's required tool and permission policy",
+        ));
+    }
+    if original.purpose == Purpose::Compaction && route.persistent.is_none() {
+        return Err(ProviderError::unavailable(
+            "producer_compaction_unavailable",
+            "exact compaction settlement/adoption not yet qualified",
+        ));
+    }
+    if metadata.get("parent_thread_id").is_some() && route.persistent.is_none() {
+        return Err(ProviderError::unavailable(
+            "producer_child_context_unavailable",
+            "child requests require their bound producer rollout and parent identity",
+        ));
+    }
+    let evidence = match &route.persistent {
+        Some(persistent) if !original.detached_utility() => {
+            let context = threads.producer_context_frontier(&original)?;
+            Some(persistent.evidence(&metadata, &body, context).await?)
+        }
+        _ => None,
+    };
+    if evidence.is_none() && !route.clean_wire_only && !original.detached_utility() {
+        return Err(ProviderError::unavailable(
+            "producer_context_unavailable",
+            "explicit wire-only authorization or persistent producer evidence is required",
+        ));
+    }
+    let clean = threads.producer_cohort_admitted(&original)?
+        && (route.clean_wire_only
+            || original.detached_utility()
+            || evidence.as_ref().is_some_and(|e| e.first_turn));
+    let session_hint = Some(original.thread_key.clone());
+    handle_responses_inner(
+        driver,
+        model_cfg,
+        history_cfg,
+        mcp_cfg,
+        threads,
+        session_hint,
+        Some(metadata),
+        Some((original, clean, route, evidence)),
+        sse_idle,
+        body,
+        output_format,
+        retry,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_responses_with_metadata(
+    driver: Arc<dyn DriverBackend>,
+    _model_cfg: &ModelConfig,
+    history_cfg: &HistoryConfig,
+    mcp_cfg: &McpConfig,
+    threads: Arc<ResponseThreadMap>,
     session_hint: Option<String>,
     turn_metadata: Option<Value>,
-    live_models: Option<&LiveModelSet>,
     sse_idle: Duration,
     body: Value,
 ) -> Result<Response> {
-    let requested_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&model_cfg.default)
-        .to_owned();
+    let output_format = OutputFormat::parse(&body)?;
+    handle_responses_inner(
+        driver,
+        _model_cfg,
+        history_cfg,
+        mcp_cfg,
+        threads,
+        session_hint,
+        turn_metadata,
+        None,
+        sse_idle,
+        body,
+        output_format,
+        false,
+    )
+    .await
+}
+
+fn configured_project(
+    route: &crate::config::ProducerRouteConfig,
+    history: &HistoryConfig,
+    cwd: Option<&str>,
+    utility: bool,
+) -> Result<ProjectScope> {
+    if utility {
+        if let Some(id) = &history.utility_project_id {
+            return Ok(ProjectScope::Existing {
+                project_id: id.clone(),
+            });
+        }
+        if let Some(name) = &history.utility_project_name {
+            return Ok(ProjectScope::AuthorizedCreate { name: name.clone() });
+        }
+        return Ok(ProjectScope::Unscoped);
+    }
+    if let Some(scope) = &route.project_scope {
+        return Ok(scope.clone());
+    }
+    if let Some(id) = &history.project_id {
+        return Ok(ProjectScope::Existing {
+            project_id: id.clone(),
+        });
+    }
+    if let Some(name) = &history.project_name {
+        return Ok(ProjectScope::AuthorizedCreate { name: name.clone() });
+    }
+    if history.auto_project {
+        let cwd = cwd.ok_or_else(|| {
+            ProviderError::unavailable(
+                "automatic_project_scope_unavailable",
+                "verified workspace or explicit project scope required",
+            )
+        })?;
+        return Ok(ProjectScope::AuthorizedCreate {
+            name: derive_auto_project_name(Some(cwd)),
+        });
+    }
+    Ok(ProjectScope::Unscoped)
+}
+async fn resolve_project(
+    store: &ResponseThreadMap,
+    driver: &Arc<dyn DriverBackend>,
+    owner: &OwnerIdentity,
+    request: &OriginalRequest,
+    scope: ProjectScope,
+    utility: bool,
+) -> Result<Option<String>> {
+    if let Some(bound) = store.original_project(request)? {
+        if let Some(id) = &bound {
+            project::read_existing(driver, owner, id).await?;
+        }
+        return Ok(bound);
+    }
+    match scope {
+        ProjectScope::Unscoped => Ok(None),
+        ProjectScope::Existing { project_id } => {
+            project::read_existing(driver, owner, &project_id).await?;
+            Ok(Some(project_id))
+        }
+        ProjectScope::AuthorizedCreate { name } => {
+            let create = project::CreateRequest {
+                operation_id: project::automatic_operation_id(&request.key),
+                name,
+                instructions: None,
+                memory_scope: utility.then(|| "project_v2".to_owned()),
+                expected_account_id: Some(owner.account_id.clone()),
+                expected_user_id: Some(owner.user_id.clone()),
+            };
+            if store.project_original(&create)?.is_none() {
+                store.check_unresolved_project_scope(owner, &create.name)?;
+                if let Some(id) = project::lookup_name(driver, owner, &create.name).await? {
+                    project::read_existing(driver, owner, &id).await?;
+                    return Ok(Some(id));
+                }
+            }
+            let created = project::create_owned(store, driver, &create).await?;
+            if created["state"] != "ok" || created["project_receipt_durable"] != true {
+                return Err(ProviderError::unavailable(
+                    "project_create_reconciliation_required",
+                    "original project creation not settled",
+                ));
+            }
+            Ok(Some(
+                created["project_id"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        ProviderError::unavailable(
+                            "project_create_reconciliation_required",
+                            "assigned project identity unavailable",
+                        )
+                    })?
+                    .to_owned(),
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_responses_inner(
+    driver: Arc<dyn DriverBackend>,
+    _model_cfg: &ModelConfig,
+    history_cfg: &HistoryConfig,
+    mcp_cfg: &McpConfig,
+    threads: Arc<ResponseThreadMap>,
+    session_hint: Option<String>,
+    turn_metadata: Option<Value>,
+    original: Option<(
+        OriginalRequest,
+        bool,
+        crate::config::ProducerRouteConfig,
+        Option<ProducerEvidence>,
+    )>,
+    sse_idle: Duration,
+    body: Value,
+    output_format: OutputFormat,
+    retry: bool,
+) -> Result<Response> {
+    let planning_body = output_format.planning_body(&body)?;
+    let requested_model = body.get("model").filter(|v| !v.is_null());
     let requested_effort = body
         .get("reasoning")
         .and_then(|r| r.get("effort"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned);
-    let known_slugs = live_models
-        .and_then(|lock| lock.read().ok().map(|guard| guard.clone()))
-        .unwrap_or_else(|| {
-            model_cfg
-                .available
-                .iter()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
-    let utility = is_background_utility_request(turn_metadata.as_ref(), &body);
-    let (mut model, mut effort) = resolve_dispatch_model_and_effort(
-        &requested_model,
-        requested_effort.as_deref(),
-        &known_slugs,
-    );
-    if utility {
-        let preferred_instant = format!("{}-instant", requested_model.trim().to_ascii_lowercase());
-        if known_slugs.contains(&preferred_instant) {
-            model = preferred_instant;
-            effort = None;
-        } else if let Some(instant) = known_slugs.iter().filter(|s| s.ends_with("-instant")).max() {
-            model = instant.clone();
-            effort = None;
-        } else if !known_slugs.is_empty()
-            && !known_slugs.contains(&model)
-            && !matches!(model.as_str(), "auto" | "research")
-        {
-            model = model_cfg.default.clone();
-            effort = None;
+        .filter(|v| !v.is_null());
+    for (name, value) in [
+        ("model", requested_model),
+        ("reasoning.effort", requested_effort),
+    ] {
+        if value.is_some_and(|v| {
+            !v.as_str()
+                .is_some_and(|s| !s.trim().is_empty() && s.len() <= 128)
+        }) {
+            return Err(crate::error::ProviderError::bad_request(
+                "model_selection_invalid",
+                format!("invalid {name}"),
+            ));
         }
     }
+    let model = requested_model.and_then(Value::as_str);
+    let effort = requested_effort.and_then(Value::as_str);
+    let utility = original
+        .as_ref()
+        .map(|(r, _, _, _)| r.purpose.utility())
+        .unwrap_or_else(|| is_background_utility_request(turn_metadata.as_ref(), &body));
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(true);
-    let resp_id = format!("resp_{}", random_hex(8)?);
-    let lane_id = resp_id.clone();
+    let original_lease = original
+        .as_ref()
+        .map(|(r, _, _, _)| threads.lease(&r.thread_key))
+        .transpose()?;
+    let resume = match &original {
+        Some((r, _, _, _)) => threads.original_resume_ids(r, retry)?,
+        None => None,
+    };
+    let (resp_id, lane_id) = match &resume {
+        Some(r) => (r.response_id.clone(), r.lane_id.clone()),
+        None => (
+            format!("resp_{}", random_hex(8)?),
+            format!("lane_{}", random_hex(16)?),
+        ),
+    };
 
     // Local compaction consumes its assistant summary as future context;
     // structured output is parsed by the caller, not displayed as Markdown.
     // Neither condition changes the existing conversation routing.
-    let preserve_text = utility
-        || is_compaction_request(turn_metadata.as_ref())
-        || matches!(
-            body["text"]["format"]["type"].as_str(),
-            Some("json_schema" | "json_object")
-        );
+    let preserve_text =
+        utility || is_compaction_request(turn_metadata.as_ref()) || output_format.structured();
     let assembly = TurnAssembly::new(preserve_text);
-    let mut encoder = ResponsesEncoder::new(resp_id.clone(), requested_model);
+    let mut encoder =
+        ResponsesEncoder::new(resp_id.clone(), model.unwrap_or(FOLLOW_LATEST).to_owned());
     encoder.input_tokens = estimate_tokens(&json!([body["input"], body["instructions"]]));
-
-    if utility {
-        let util_messages = build_utility_wire_messages(&body)?;
-        let (util_project_id, temporary) = if let Some(pid) = history_cfg
-            .utility_project_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            (Some(pid.to_owned()), false)
-        } else if let Some(pname) = history_cfg
-            .utility_project_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let resolved = threads
-                .resolve_project_by_name(&driver, pname, Some("project_v2"))
-                .await;
-            let is_temp = resolved.is_none();
-            (resolved, is_temp)
-        } else {
-            (None, true)
-        };
-        let parent = wire_uuid()?;
-        let send_payload = json!({
-            "lane_id": lane_id,
-            "chat_id": null,
-            "project_id": util_project_id,
-            "temporary": temporary,
-            "prompt": "",
-            "model": model,
-            "reasoning_effort": effort,
-            "native_candidate": {
-                "messages": util_messages,
-                "parent_message_id": parent
-            },
-            "wait_ms": RESPONSES_WAIT_MS
-        });
-        return dispatch_responses_turn(
-            driver,
-            threads,
-            None,
-            None,
-            None,
-            None,
-            send_payload,
-            lane_id,
-            assembly,
-            encoder,
-            stream,
-            sse_idle,
-        )
-        .await;
-    }
 
     let mut session_key = session_hint
         .or_else(|| {
@@ -253,6 +415,9 @@ pub async fn handle_responses_with_metadata(
         })
         .filter(|key| key.len() <= 512)
         .map(|key| format!("session:{key}"));
+    if let Some((request, _, _, _)) = &original {
+        session_key = Some(request.thread_key.clone());
+    }
     if session_key.is_none() {
         if let Some(prev_id) = body.get("previous_response_id").and_then(Value::as_str) {
             session_key = threads
@@ -260,75 +425,207 @@ pub async fn handle_responses_with_metadata(
                 .or_else(|| Some(format!("response:{prev_id}")));
         }
     }
-    let lease = session_key
-        .as_deref()
-        .map(|key| threads.lease(key))
-        .transpose()?;
-
-    let mut prior = session_key.as_deref().and_then(|key| threads.get(key));
-    let expected_account = prior.as_ref().and_then(|e| e.account_id.clone());
-    let cwd = extract_workspace_cwd(&body, turn_metadata.as_ref());
-    let active_connectors = if mcp_cfg.bridge_guidance && mcp_cfg.preferred_connectors.is_empty() {
-        threads.active_mcp_connectors(&driver).await
+    let lease = if original.is_some() {
+        original_lease
     } else {
-        Vec::new()
+        session_key
+            .as_deref()
+            .map(|key| threads.lease(key))
+            .transpose()?
     };
 
-    let plan = TurnPlan::prepare(
-        &body,
-        prior.as_ref(),
-        &resp_id,
-        TurnStrategy::McpSingleTurn,
-        cwd.as_deref(),
-        &active_connectors,
-        mcp_cfg,
-    )?;
-    if plan.fresh_handoff {
-        prior = None;
-    }
-
-    let effective_project_id = if let Some(entry) = &prior {
-        entry.project_id.clone()
-    } else if let Some(explicit) = turn_metadata
+    let prior = session_key.as_deref().and_then(|key| threads.get(key));
+    if original
         .as_ref()
-        .and_then(|m| m.get("project_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            history_cfg
-                .project_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
+        .is_some_and(|(_, _, route, _)| route.clean_wire_only)
+        && prior.is_none()
+        && crate::turn::canonical_input(&body)?
+            .iter()
+            .any(|i| i["type"] != "message" || i["role"] == "assistant")
     {
-        Some(explicit.to_owned())
-    } else if let Some(pname) = history_cfg
-        .project_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        threads.resolve_project_by_name(&driver, pname, None).await
-    } else if history_cfg.auto_project {
-        let auto_name = derive_auto_project_name(cwd.as_deref());
-        threads
-            .resolve_project_by_name(&driver, &auto_name, None)
-            .await
-    } else {
-        None
-    };
+        return Err(ProviderError::unavailable(
+            "producer_context_unavailable",
+            "wire-only first invocation cannot authorize historical effects",
+        ));
+    }
+    let expected_account = prior.as_ref().and_then(|e| e.account_id.clone());
+    let selection_continuation = prior.is_some();
+    // The current continuation retains the actual previous owner and project.
+    let bound_project = prior.as_ref().map(|e| e.project_id.clone());
+    let evidence = original.as_ref().and_then(|(_, _, _, e)| e.as_ref());
+    let cwd = evidence.map(|e| e.cwd.as_str());
+    let active_connectors =
+        if !utility && mcp_cfg.bridge_guidance && mcp_cfg.preferred_connectors.is_empty() {
+            threads.active_mcp_connectors(&driver).await
+        } else {
+            Vec::new()
+        };
 
+    let adoption_prefix = match &original {
+        Some((request, _, _, _)) => threads.compaction_adoption_prefix(request, evidence)?,
+        None => None,
+    };
+    let canonical = crate::turn::canonical_input(&planning_body)?;
+    let rejected_context = match &original {
+        Some((request, _, _, _)) => threads.rejected_context(request, evidence, &canonical)?,
+        None => None,
+    };
+    let mut plan = if utility {
+        TurnPlan::prepare_utility(&planning_body, prior.as_ref(), &resp_id, evidence)?
+    } else if original
+        .as_ref()
+        .is_some_and(|(r, _, _, _)| r.purpose == Purpose::Compaction)
+    {
+        TurnPlan::prepare_compaction(
+            &planning_body,
+            prior.as_ref(),
+            &resp_id,
+            adoption_prefix,
+            evidence,
+        )?
+    } else if original.is_some() {
+        TurnPlan::prepare_bound(
+            &planning_body,
+            prior.as_ref(),
+            &resp_id,
+            evidence,
+            cwd,
+            &active_connectors,
+            mcp_cfg,
+            adoption_prefix,
+            rejected_context.as_ref(),
+        )?
+    } else {
+        TurnPlan::prepare(
+            &planning_body,
+            prior.as_ref(),
+            &resp_id,
+            evidence,
+            cwd,
+            &active_connectors,
+            mcp_cfg,
+        )?
+    };
+    if let Some(r) = &resume {
+        if prior.is_none() {
+            plan.parent = r.parent.clone();
+        }
+        restore_candidate_inputs(&mut plan.messages, &r.inputs)?;
+    }
+    let mut owner = None;
+    let temporary;
+    let effective_project_id = if let Some((request, clean, route, evidence)) = &original {
+        // Request metadata cannot pick a new scope; explicit null is
+        // checked against the admitted unscoped destination, not absence.
+        let identity = OwnerIdentity::current(&driver).await?;
+        let scope = if let Some(bound) = bound_project.clone() {
+            threads.check_original_binding_owner(
+                request,
+                prior.as_ref().expect("bound"),
+                evidence.as_ref().map(|e| (e, plan.tail_start)),
+                &identity,
+            )?;
+            match route.project_scope.as_ref().filter(|_| !utility) {
+                Some(ProjectScope::Unscoped) if bound.is_some() => {
+                    return Err(ProviderError::unavailable(
+                        "project_scope_transition_required",
+                        "bound project cannot be silently changed",
+                    ))
+                }
+                Some(ProjectScope::Existing { project_id })
+                    if bound.as_deref() != Some(project_id) =>
+                {
+                    return Err(ProviderError::unavailable(
+                        "project_scope_transition_required",
+                        "bound project cannot be silently changed",
+                    ))
+                }
+                _ => {}
+            }
+            match bound {
+                Some(project_id) => ProjectScope::Existing { project_id },
+                None => ProjectScope::Unscoped,
+            }
+        } else {
+            configured_project(route, history_cfg, cwd, utility)?
+        };
+        if let Some(value) = turn_metadata.as_ref().and_then(|m| m.get("project_id")) {
+            let matches = match &scope {
+                ProjectScope::Unscoped => value.is_null(),
+                ProjectScope::Existing { project_id } => value.as_str() == Some(project_id),
+                _ => false,
+            };
+            if !matches {
+                return Err(ProviderError::bad_request(
+                    "project_scope_conflict",
+                    "wire project intent differs from authorized scope",
+                ));
+            }
+        }
+        // An exact persistent producer owns a continuable thread. Detached
+        // utility work has an original operation but no persistent binding.
+        temporary = utility && scope == ProjectScope::Unscoped && evidence.is_none();
+        threads.reserve_original(
+            request,
+            &resp_id,
+            &lane_id,
+            *clean,
+            evidence.as_ref().map(|e| (e, plan.tail_start)),
+            &identity,
+            OriginalIntent {
+                project_scope: scope.clone(),
+                prior: prior.as_ref().map(OriginalHead::from_entry).transpose()?,
+                input: (!temporary).then_some(NativeResponseInput {
+                    len: plan.input_len,
+                    digest: plan.input_digest,
+                }),
+                parent: plan.parent.clone(),
+                candidate_digest: candidate_digest(&plan.messages),
+                candidate_inputs: NativeInputIdentity::candidate_inputs(&plan.messages)?,
+                evidence_digest: evidence.as_ref().map(ProducerEvidence::fingerprint),
+                physical_rollout: evidence.as_ref().and_then(|e| e.physical.clone()),
+                cwd: cwd.map(str::to_owned),
+                model: model.map(str::to_owned),
+                effort: effort.map(str::to_owned),
+                temporary,
+            },
+            retry,
+            rejected_context
+                .as_ref()
+                .map(|proof| (proof, canonical.as_slice())),
+        )?;
+        let project =
+            resolve_project(&threads, &driver, &identity, request, scope, utility).await?;
+        threads.bind_original_project(request, project.clone())?;
+        owner = Some(identity);
+        project
+    } else {
+        let project = bound_project.unwrap_or_else(|| {
+            if utility {
+                history_cfg.utility_project_id.clone()
+            } else {
+                history_cfg.project_id.clone()
+            }
+        });
+        temporary = utility && project.is_none();
+        project
+    };
     let send_payload = json!({
         "lane_id": lane_id,
         "chat_id": prior.as_ref().map(|entry| &entry.chat_id),
-        "expected_account_id": expected_account,
+        "expected_account_id": owner.as_ref().map(|o|o.account_id.clone()).or(expected_account),
+        "expected_user_id":owner.as_ref().map(|o|&o.user_id),
+        "strict_project":owner.is_some(),
+            "frozen_original_parent": original.is_some(),
         "project_id": effective_project_id,
+        "temporary": temporary,
         "prompt": "",
         "model": model,
         "reasoning_effort": effort,
         "is_continuation": prior.is_some(),
+        "selection_continuation": selection_continuation,
+        "response_key":(!temporary).then(||session_key.clone().unwrap_or_else(||format!("response:{resp_id}"))),
+        "response_input":(!temporary).then(||json!({"len":plan.input_len,"digest":plan.input_digest})),
         "native_candidate": {
             "messages": plan.messages,
             "parent_message_id": plan.parent
@@ -340,17 +637,107 @@ pub async fn handle_responses_with_metadata(
         driver,
         threads,
         lease,
-        session_key,
-        Some(plan),
+        if temporary { None } else { session_key },
+        (!temporary).then_some(plan),
         effective_project_id,
         send_payload,
         lane_id,
+        original.map(|(request, _, _, _)| request),
         assembly,
         encoder,
+        output_format,
         stream,
         sse_idle,
     )
     .await
+}
+
+fn restore_candidate_inputs(messages: &mut [Value], inputs: &[NativeInputIdentity]) -> Result<()> {
+    if messages.len() != inputs.len()
+        || messages
+            .iter()
+            .zip(inputs)
+            .any(|(m, i)| m["role"].as_str() != Some(&i.role))
+    {
+        return Err(ProviderError::unavailable(
+            "native_reconciliation_required",
+            "frozen candidate identities differ",
+        ));
+    }
+    for (message, input) in messages.iter_mut().zip(inputs) {
+        message["id"] = json!(input.id);
+    }
+    Ok(())
+}
+
+fn candidate_digest(messages: &[Value]) -> [u8; 32] {
+    let mut semantic = messages.to_vec();
+    for message in &mut semantic {
+        if let Some(object) = message.as_object_mut() {
+            object.remove("id");
+        }
+    }
+    sha256_bytes(&serde_json::to_vec(&semantic).expect("JSON candidate"))
+}
+
+// One terminal path for both HTTP delivery modes. This holds existing
+// request context only; durable effects and response bindings stay in the
+// response-state owner. Publication cannot precede that owner's commit.
+struct ResponseCompletion {
+    threads: Arc<ResponseThreadMap>,
+    original: Option<OriginalRequest>,
+    plan: Option<TurnPlan>,
+    session: Option<String>,
+    lane: String,
+    project: Option<String>,
+    output_format: OutputFormat,
+}
+
+impl ResponseCompletion {
+    fn finish(
+        &self,
+        cancel: &mut CancelTurnGuard,
+        assembly: &mut TurnAssembly,
+        encoder: &mut ResponsesEncoder,
+        settled: &Value,
+        projection_error: Option<ProviderError>,
+    ) -> Result<(Vec<Value>, Value)> {
+        match DriverCompletion::from_result(settled) {
+            DriverCompletion::Settled => cancel.disarm(),
+            DriverCompletion::Finished(error) => {
+                cancel.disarm();
+                return Err(error);
+            }
+            DriverCompletion::Unresolved(error) => return Err(error),
+        }
+        let finished = assembly
+            .reconcile_output(settled)
+            .and_then(|()| match projection_error {
+                Some(error) => Err(error),
+                None => encoder.finish(assembly, settled, &self.output_format),
+            });
+        let response = finished.as_ref().ok().map(|(_, response)| response);
+        let entry = self
+            .plan
+            .as_ref()
+            .map(|plan| {
+                plan.response_entry(
+                    self.session.as_deref(),
+                    &self.lane,
+                    settled,
+                    response.map(|r| &r["output"]),
+                    self.project.clone(),
+                )
+            })
+            .transpose()?
+            .flatten();
+        if let Some(request) = &self.original {
+            self.threads.settle_original(request, response, entry)?;
+        } else if let Some(entry) = entry {
+            self.threads.record([entry])?;
+        }
+        finished
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -363,31 +750,35 @@ async fn dispatch_responses_turn(
     effective_project_id: Option<String>,
     send_payload: Value,
     lane_id: String,
+    original: Option<OriginalRequest>,
     mut assembly: TurnAssembly,
     mut encoder: ResponsesEncoder,
+    output_format: OutputFormat,
     stream: bool,
     sse_idle: Duration,
 ) -> Result<Response> {
+    let activation = threads.activation_permit()?;
+    let completion = ResponseCompletion {
+        threads,
+        original,
+        plan,
+        session: session_key,
+        lane: lane_id.clone(),
+        project: effective_project_id,
+        output_format,
+    };
     if !stream {
+        let _activation = activation;
         let _lease = lease;
-        let mut cancel_guard = CancelTurnGuard::new(Arc::clone(&driver), lane_id);
+        let mut cancel_guard = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
         let driver_res = driver.send_message(send_payload).await?;
-        assembly.reconcile_settled(&driver_res)?;
-        cancel_guard.disarm();
-        let finished = encoder.finish(&mut assembly, &driver_res);
-        if let Some(plan) = &plan {
-            plan.commit(
-                &threads,
-                session_key.as_deref(),
-                &driver_res,
-                finished
-                    .as_ref()
-                    .ok()
-                    .map(|(_, response)| &response["output"]),
-                effective_project_id,
-            )?;
-        }
-        let (_, final_resp) = finished?;
+        let (_, final_resp) = completion.finish(
+            &mut cancel_guard,
+            &mut assembly,
+            &mut encoder,
+            &driver_res,
+            None,
+        )?;
         return Ok((StatusCode::OK, Json(final_resp)).into_response());
     }
 
@@ -396,8 +787,9 @@ async fn dispatch_responses_turn(
         let _ = tx.try_send(format_sse_frame(&frame));
     }
     tokio::spawn(async move {
+        let _activation = activation;
         let _lease = lease;
-        let mut cancel = CancelTurnGuard::new(Arc::clone(&driver), lane_id);
+        let mut cancel = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
         let (event_tx, mut event_rx) = lane_channel();
         let mut turn = driver.stream_message(send_payload, event_tx);
         let mut keepalive = tokio::time::interval_at(
@@ -433,7 +825,10 @@ async fn dispatch_responses_turn(
                         Some(event) => {
                             idle.as_mut().reset(tokio::time::Instant::now() + sse_idle);
                             assembly.apply_event(event);
-                            if projection_error.is_none() {
+                            // Machine output is published only after the exact
+                            // completed final answer passes its request-local
+                            // contract. Starts and keepalives still flow.
+                            if projection_error.is_none() && !completion.output_format.structured() {
                                 match encoder.flush_ready(&mut assembly) {
                                     Ok(frames) => {
                                         if !frames.is_empty() && !send_frames(&tx, frames).await {
@@ -462,34 +857,15 @@ async fn dispatch_responses_turn(
             while let Ok(event) = event_rx.try_recv() {
                 assembly.apply_event(event);
             }
-            match assembly.reconcile_settled(&settled) {
-                Ok(()) => {
-                    cancel.disarm();
-                }
-                Err(err) => {
-                    if err.code != "chatgpt_response_in_progress" {
-                        cancel.disarm();
-                    }
-                    return Err(err);
-                }
-            }
-            let finished = match projection_error {
-                Some(err) => Err(err),
-                None => encoder.finish(&mut assembly, &settled),
-            };
-            if let Some(plan) = &plan {
-                plan.commit(
-                    &threads,
-                    session_key.as_deref(),
+            completion
+                .finish(
+                    &mut cancel,
+                    &mut assembly,
+                    &mut encoder,
                     &settled,
-                    finished
-                        .as_ref()
-                        .ok()
-                        .map(|(_, response)| &response["output"]),
-                    effective_project_id,
-                )?;
-            }
-            finished.map(|(frames, _)| frames)
+                    projection_error,
+                )
+                .map(|(frames, _)| frames)
         })();
         let frames = match result {
             Ok(frames) => frames,
@@ -514,62 +890,69 @@ use axum::body::Body;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::CatalogModel;
     use crate::cdp::{StreamEvent, StreamItemKind};
     use crate::stream::ContentState;
-    use crate::turn::{format_mcp_bridge_directive, TurnPlan, TurnStrategy};
-    use std::collections::HashSet;
+    use crate::turn::{format_mcp_bridge_directive, TurnPlan};
 
     #[test]
     fn model_catalog_sets_1m_context_and_800k_auto_compact() {
-        let models = vec![
-            CatalogModel {
-                slug: "gpt-6-2".into(),
-                title: Some("GPT-6.2".into()),
-                description: Some("Flagship".into()),
-                max_tokens: Some(52_815),
-                tags: vec![],
-            },
-            CatalogModel {
-                slug: "gpt-6-2-thinking".into(),
-                title: Some("GPT-6.2".into()),
-                description: None,
-                max_tokens: Some(262_144),
-                tags: vec![],
-            },
-            CatalogModel {
-                slug: "gpt-6.2-sol-wm".into(),
-                title: Some("GPT-6.2 Sol".into()),
-                description: None,
-                max_tokens: Some(262_144),
-                tags: vec![],
-            },
-        ];
-        let catalog = build_codex_model_catalog(&models, &ModelConfig::default(), false);
+        let models = vec![CatalogModel {
+            slug: "future-reasoner".into(),
+            title: "Future Reasoner".into(),
+            description: Some("Flagship".into()),
+            max_tokens: Some(52_815),
+            efforts: vec!["standard".into(), "max".into(), "ultra".into()],
+            allows_no_effort: false,
+            default_effort: Some("standard".into()),
+        }];
+        let catalog = build_codex_model_catalog(&models, false);
         let list = catalog["models"].as_array().unwrap();
-        let entry = list.iter().find(|m| m["slug"] == "gpt-6-2").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["slug"], FOLLOW_LATEST);
+        assert!(list[0]["default_reasoning_level"].is_null());
+        assert_eq!(list[0]["supported_reasoning_levels"], json!([]));
+        let entry = &list[1];
+        assert_eq!(entry["slug"], "future-reasoner");
         assert_eq!(entry["visibility"], "list");
         assert_eq!(entry["context_window"], 1_000_000);
         assert_eq!(entry["effective_context_window_percent"], 95);
         assert_eq!(entry["auto_compact_token_limit"], 800_000);
         assert_eq!(entry["supports_parallel_tool_calls"], false);
         assert_eq!(entry["supports_reasoning_summary_parameter"], true);
-        let wm = list.iter().find(|m| m["slug"] == "gpt-6.2-sol-wm").unwrap();
-        assert_eq!(wm["visibility"], "hide");
+        assert_eq!(entry["default_reasoning_level"], "medium");
+        let efforts: Vec<_> = entry["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["effort"].as_str().unwrap())
+            .collect();
+        assert_eq!(efforts, ["medium", "max", "chatgpt-native:ultra"]);
     }
 
     #[test]
-    fn resolve_dispatch_routes_effort_variants() {
-        let known: HashSet<String> = ["gpt-6-2", "gpt-6-2-instant", "gpt-6-2-thinking"]
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .collect();
+    fn catalog_does_not_invent_family_or_effort_capabilities() {
+        let models = vec![CatalogModel {
+            slug: "nonstandard-fast".into(),
+            title: "Fast".into(),
+            description: None,
+            max_tokens: None,
+            efforts: vec![],
+            allows_no_effort: true,
+            default_effort: None,
+        }];
+        let catalog = build_codex_model_catalog(&models, false);
+        let rows = catalog["models"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["slug"], "nonstandard-fast");
+        assert_eq!(rows[1]["supported_reasoning_levels"], json!([]));
+        assert!(rows[1]["default_reasoning_level"].is_null());
         assert_eq!(
-            resolve_dispatch_model_and_effort("gpt-6-2", Some("high"), &known),
-            ("gpt-6-2-thinking".to_owned(), Some("high".to_owned()))
-        );
-        assert_eq!(
-            resolve_dispatch_model_and_effort("gpt-6-2", Some("none"), &known),
-            ("gpt-6-2-instant".to_owned(), None)
+            build_codex_model_catalog(&[], false)["models"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
     }
 
@@ -585,7 +968,7 @@ mod tests {
             "instructions": "Generate a concise, single-line task title.",
             "input": [{"role": "user", "content": "fix bug"}]
         });
-        assert!(is_background_utility_request(None, &title));
+        assert!(!is_background_utility_request(None, &title));
         assert!(is_background_utility_request(
             Some(&json!({"request_kind":"turn", "thread_source":"thread_title"})),
             &json!({"input":"Structured title fixture"})
@@ -603,7 +986,7 @@ mod tests {
                 {"role": "user", "content": "Generate a concise, single-line task title of at most 36 characters."}
             ]
         });
-        assert!(is_background_utility_request(
+        assert!(!is_background_utility_request(
             Some(&json!({"request_kind": "turn"})),
             &title_with_tools
         ));
@@ -620,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn turn_plan_injects_mcp_bridge_and_hides_codex_preambles() {
+    fn turn_plan_injects_mcp_bridge_without_guessing_literal_preambles() {
         let body = json!({
             "instructions": "You are Codex.",
             "input": [
@@ -628,27 +1011,27 @@ mod tests {
                 {"role": "user", "content": "Run git status"}
             ]
         });
-        let cwd = extract_workspace_cwd(&body, None);
-        assert_eq!(cwd.as_deref(), Some("/home/u/prj/codex"));
+        let cwd: Option<String> = None;
+        assert_eq!(cwd.as_deref(), None);
         let active = vec!["TermuxShell".to_owned(), "TermuxChatGPT".to_owned()];
         let plan = TurnPlan::prepare(
             &body,
             None,
             "resp_1",
-            TurnStrategy::McpSingleTurn,
+            None,
             cwd.as_deref(),
             &active,
             &McpConfig::default(),
         )
         .unwrap();
         assert_eq!(plan.messages.len(), 3);
-        assert_eq!(plan.messages[0]["hidden"], true);
+        assert_ne!(plan.messages[0]["hidden"], true);
         assert!(plan.messages[1].get("hidden").is_none());
         let dev = plan.messages[2]["parts"][0].as_str().unwrap();
         assert!(dev.contains("You are Codex."));
         assert!(dev.contains("[Termux MCP Single-Turn Execution Mode]"));
         assert!(dev.contains("TermuxShell, TermuxChatGPT"));
-        assert!(dev.contains("/home/u/prj/codex"));
+        assert!(!dev.contains("/home/u/prj/codex"));
         assert_eq!(plan.messages[2]["one_turn"], true);
     }
 
@@ -659,7 +1042,7 @@ mod tests {
             &img,
             None,
             "resp_img",
-            TurnStrategy::McpSingleTurn,
+            None,
             None,
             &[],
             &McpConfig::default(),
@@ -674,7 +1057,7 @@ mod tests {
             &tool_out,
             None,
             "resp_tool",
-            TurnStrategy::McpSingleTurn,
+            None,
             None,
             &[],
             &McpConfig::default(),
@@ -743,6 +1126,7 @@ mod tests {
             .finish(
                 &mut assembly,
                 &json!({"usage": {"input_tokens": 100, "output_tokens": 25}}),
+                &OutputFormat::Text,
             )
             .unwrap();
         assert_eq!(final_resp["usage"]["total_tokens"], 125);
@@ -773,7 +1157,9 @@ mod tests {
             frames.extend(enc.flush_ready(&mut assembly).unwrap());
         }
         assembly.reconcile_settled(&settled).unwrap();
-        let (tail, response) = enc.finish(&mut assembly, &settled).unwrap();
+        let (tail, response) = enc
+            .finish(&mut assembly, &settled, &OutputFormat::Text)
+            .unwrap();
         frames.extend(tail);
         let delta: String = frames
             .iter()
@@ -806,7 +1192,7 @@ mod tests {
         nonstream.reconcile_settled(&settled).unwrap();
         let (_, nonstream_response) =
             ResponsesEncoder::new("resp_projection".into(), "gpt-6-2".into())
-                .finish(&mut nonstream, &settled)
+                .finish(&mut nonstream, &settled, &OutputFormat::Text)
                 .unwrap();
         assert_eq!(response, nonstream_response);
     }
@@ -825,7 +1211,9 @@ mod tests {
         assert!(frames.iter().any(|f| f["delta"] == "Start"));
         let settled = json!({"state": "settled", "assistant_text": "Start and finish."});
         assembly.reconcile_settled(&settled).unwrap();
-        let (frames, response) = enc.finish(&mut assembly, &settled).unwrap();
+        let (frames, response) = enc
+            .finish(&mut assembly, &settled, &OutputFormat::Text)
+            .unwrap();
         assert!(frames.iter().any(|f| f["delta"] == " and finish."));
         assert_eq!(
             response["output"][0]["content"][0]["text"],
@@ -867,7 +1255,7 @@ mod tests {
             };
             let settled = json!({"state":"settled","items":items});
             assembly.reconcile_settled(&settled).unwrap();
-            let result = enc.finish(&mut assembly, &settled);
+            let result = enc.finish(&mut assembly, &settled, &OutputFormat::Text);
             if succeeds {
                 let (_, response) = result.unwrap();
                 assert_eq!(
@@ -925,7 +1313,26 @@ mod tests {
     #[test]
     fn default_model_config_avoids_hardcoded_versions_and_bridge_includes_orch() {
         let cfg = ModelConfig::default();
-        assert_eq!(cfg.available, vec!["auto"]);
+        assert!(
+            cfg.available.is_empty(),
+            "configuration is not model capability evidence"
+        );
+        assert_eq!(cfg.default, crate::catalog::FOLLOW_LATEST);
+        assert!(
+            cfg.reasoning_effort.is_empty(),
+            "omission is not a deliberate effort"
+        );
+        let projection = crate::catalog::build_codex_model_catalog(&[], false);
+        assert_eq!(projection["models"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            projection["models"][0]["slug"],
+            crate::catalog::FOLLOW_LATEST
+        );
+        assert_eq!(
+            projection["models"][0]["supported_reasoning_levels"],
+            json!([])
+        );
+        assert!(projection["models"][0]["default_reasoning_level"].is_null());
         let guide = crate::turn::format_mcp_bridge_directive(
             Some("/data/data/com.termux/files/home/prj/codex"),
             &[],

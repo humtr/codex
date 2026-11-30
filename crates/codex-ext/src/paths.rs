@@ -1,6 +1,8 @@
 use std::env;
+use std::ffi::CString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -191,6 +193,7 @@ pub fn atomic_write_private(path: &Path, content: &[u8], mode: u32) -> Result<()
         .open(&tmp)
         .map_err(|e| format!("failed to stage {}: {e}", tmp.display()))?;
     let write_res = (|| -> io::Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.write_all(content)?;
         file.sync_all()?;
         Ok(())
@@ -200,13 +203,43 @@ pub fn atomic_write_private(path: &Path, content: &[u8], mode: u32) -> Result<()
         return Err(format!("failed to write {}: {err}", tmp.display()));
     }
     drop(file);
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("failed to commit {}: {err}", path.display()));
     }
-    if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
+    sync_directory(parent)
+}
+
+pub fn sync_directory(path: &Path) -> Result<(), String> {
+    fs::File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("cannot synchronize directory {}: {e}", path.display()))
+}
+
+/// Publish a complete directory without replacing any existing entry, including
+/// an empty directory or dangling symlink. An absence check followed by rename
+/// cannot provide this boundary when two profile creators race.
+pub fn rename_directory_new(source: &Path, destination: &Path) -> Result<(), String> {
+    let source_c = CString::new(source.as_os_str().as_bytes())
+        .map_err(|_| "source path contains NUL".to_owned())?;
+    let destination_c = CString::new(destination.as_os_str().as_bytes())
+        .map_err(|_| "destination path contains NUL".to_owned())?;
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source_c.as_ptr(),
+            libc::AT_FDCWD,
+            destination_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result != 0 {
+        return Err(format!(
+            "cannot publish {} without replacement: {}",
+            destination.display(),
+            io::Error::last_os_error()
+        ));
     }
     Ok(())
 }
@@ -260,5 +293,32 @@ mod private_dir_tests {
         std::os::unix::fs::symlink(&broad, &link).unwrap();
         assert!(ensure_private_dir(&link).is_err());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn directory_publication_never_replaces_an_existing_destination() {
+        let root = std::env::temp_dir().join(format!(
+            "cdx-directory-publish-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        fs::create_dir(&root).unwrap();
+        let staged = root.join("staged");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("complete"), b"candidate").unwrap();
+        let destination = root.join("destination");
+        fs::create_dir(&destination).unwrap();
+        let existing_inode = fs::metadata(&destination).unwrap().ino();
+        assert!(rename_directory_new(&staged, &destination).is_err());
+        assert_eq!(fs::metadata(&destination).unwrap().ino(), existing_inode);
+        assert_eq!(fs::read(staged.join("complete")).unwrap(), b"candidate");
+        fs::remove_dir(&destination).unwrap();
+        rename_directory_new(&staged, &destination).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(
+            fs::read(destination.join("complete")).unwrap(),
+            b"candidate"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

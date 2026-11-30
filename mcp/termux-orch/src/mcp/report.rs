@@ -1,4 +1,5 @@
 use super::*;
+use LocalDisposition::{NoEffect, Recorded, Unresolved};
 
 impl OrchMcpHandler {
     pub(super) fn handle_report(&self, args: &Value) -> Value {
@@ -37,7 +38,10 @@ impl OrchMcpHandler {
                 .and_then(Value::as_str)
                 .filter(|s| is_safe_work_id(s))
             else {
-                return (fail("invalid_work_id", "valid work_id is required"), false);
+                return (
+                    fail("invalid_work_id", "valid work_id is required"),
+                    NoEffect,
+                );
             };
             let Some(summary) = obj
                 .get("summary")
@@ -47,7 +51,7 @@ impl OrchMcpHandler {
             else {
                 return (
                     fail("invalid_arguments", "non-empty summary is required"),
-                    false,
+                    NoEffect,
                 );
             };
             let call_id = obj.get("call_id").and_then(Value::as_str).unwrap_or("rep");
@@ -70,17 +74,17 @@ impl OrchMcpHandler {
             {
                 let _lock = match self.ledger.lock_work(wid) {
                     Ok(l) => l,
-                    Err(e) => return (fail("ledger_lock_failed", e.to_string()), false),
+                    Err(e) => return (fail("ledger_lock_failed", e.to_string()), NoEffect),
                 };
-                let mut work = match self.ledger.load_work(wid) {
+                let mut work = match self.ledger.load_work_for_update(wid) {
                     Ok(w) => w,
-                    Err(e) => return (fail("work_not_found", e.to_string()), false),
+                    Err(e) => return (fail("work_not_found", e.to_string()), NoEffect),
                 };
                 if let Err(e) = check_lead_fence(&work, obj, true) {
-                    return (e, false);
+                    return (e, NoEffect);
                 }
                 if !work.can_start() {
-                    return (fail("work_already_terminal", &work.state), false);
+                    return (fail("work_already_terminal", &work.state), NoEffect);
                 }
                 if matches!(action, "complete" | "fail")
                     && work
@@ -93,7 +97,7 @@ impl OrchMcpHandler {
                             "continuation_armed",
                             "The fixed continuation owns the final report",
                         ),
-                        false,
+                        NoEffect,
                     );
                 }
                 if action == "fail" && work.participants.iter().any(|p| !p.is_terminal()) {
@@ -102,21 +106,17 @@ impl OrchMcpHandler {
                             "participants_active",
                             "Stop or settle participants before recording failure",
                         ),
-                        false,
+                        NoEffect,
                     );
                 }
                 if action == "complete" {
-                    if work.steps.iter().any(|step| {
-                        !work.participants.iter().any(|p| {
-                            p.step_id.as_deref() == Some(&step.step_id) && p.state == "completed"
-                        })
-                    }) {
+                    if !work.required_steps_completed() {
                         return (
                             fail(
                                 "steps_pending",
                                 "The durable plan has unfinished or failed steps",
                             ),
-                            false,
+                            NoEffect,
                         );
                     }
                     if work.pending_lead.is_some() {
@@ -125,13 +125,13 @@ impl OrchMcpHandler {
                                 "lead_dispatch_pending",
                                 "Lead launch has not been reconciled",
                             ),
-                            false,
+                            NoEffect,
                         );
                     }
                     if work.participants.iter().any(|p| !p.is_terminal()) {
                         return (
                             fail("participants_active", "All participants must settle"),
-                            false,
+                            NoEffect,
                         );
                     }
                     for participant in &work.participants {
@@ -147,15 +147,15 @@ impl OrchMcpHandler {
                             },
                         );
                         if let Err(error) = scoped {
-                            return (fail("worker_workspace_scope_unconfirmed", error), false);
+                            return (fail("worker_workspace_scope_unconfirmed", error), NoEffect);
                         }
                     }
-                    if !work.verification_passed() {
+                    if !self.ledger.verification_passed(&work, false) {
                         if work.verification_policy == VerificationPolicy::IndependentReview
                             && !work
                                 .participants
                                 .iter()
-                                .any(|p| p.role == "verifier" && p.backend != "shell")
+                                .any(|p| p.is_final_verifier() && p.backend != "shell")
                             && work.steps.is_empty()
                         {
                             let requested = obj
@@ -173,25 +173,38 @@ impl OrchMcpHandler {
                                         "verification_required",
                                         "Supply review_cwd for the independent review",
                                     ),
-                                    false,
+                                    NoEffect,
                                 );
                             };
                             let cwd = match crate::workspace::root(cwd) {
                                 Ok(cwd) => cwd,
-                                Err(error) => return (fail("invalid_workspace", error), false),
+                                Err(error) => return (fail("invalid_workspace", error), NoEffect),
                             };
                             work.review_cwd = Some(cwd);
                             work.state = "waiting".to_owned();
                             if let Err(error) = self.ledger.save_work(&work) {
-                                return (fail("ledger_write_failed", error.to_string()), false);
+                                return (
+                                    fail("ledger_write_failed", error.to_string()),
+                                    Unresolved,
+                                );
                             }
+                            // This is not a no-effect completion refusal: the
+                            // independent review request has been persisted.
+                            // Retain that exact pending result under the original
+                            // transport claim instead of releasing its identity.
+                            return (
+                                json!({"state":"pending","error":"verification_required",
+                                    "detail":"A current passing verdict is required",
+                                    "work_id":wid,"work_state":work.state}),
+                                Recorded,
+                            );
                         }
                         return (
                             fail(
                                 "verification_required",
                                 "A current passing verdict is required",
                             ),
-                            false,
+                            NoEffect,
                         );
                     }
                 }
@@ -199,7 +212,7 @@ impl OrchMcpHandler {
                     if let Err(error) = self.ledger.write_checkpoint(wid, cp) {
                         return (
                             fail("ledger_checkpoint_write_failed", error.to_string()),
-                            false,
+                            Unresolved,
                         );
                     }
                 }
@@ -218,6 +231,31 @@ impl OrchMcpHandler {
                         }
                     }
                     _ => {}
+                }
+                if work.is_terminal() {
+                    let owned = work
+                        .lead_round
+                        .as_ref()
+                        .and_then(|round| match &round.purpose {
+                            LeadRoundPurpose::Wake { delivery_id } => Some(delivery_id.clone()),
+                            _ => None,
+                        });
+                    work.pending_deliveries.retain(|d| {
+                        d.target != "lead"
+                            || d.notification_only_reason.is_some()
+                            || d.dispatch.is_some()
+                            || owned.as_deref() == Some(d.delivery_id.as_str())
+                    });
+                    if work.lead_rollover.as_ref().is_some_and(|r| !r.dispatched) {
+                        work.lead_rollover = None;
+                    }
+                    if work
+                        .lead_replay
+                        .as_ref()
+                        .is_some_and(|r| r.dispatched_until.is_none())
+                    {
+                        work.lead_replay = None;
+                    }
                 }
                 let ev_lines = if evidence.is_empty() {
                     String::new()
@@ -246,6 +284,7 @@ impl OrchMcpHandler {
                         title: del_title,
                         payload_text,
                         advance_seq_to: None,
+                        notification_only_reason: None,
                         dispatch: None,
                         receipts_tracked: true,
                         notified: false,
@@ -255,16 +294,26 @@ impl OrchMcpHandler {
                         created_at_unix: now,
                     },
                 );
-                let _ = self.ledger.append_event_if_absent(
+                if let Err(error) = self.ledger.append_event_if_absent(
                     &mut work,
                     &delivery_id,
                     &format!("report.{action}"),
                     "lead",
                     summary,
                     json!({ "evidence": evidence }),
-                );
+                ) {
+                    return (
+                        json!({"state":"rejected","error":"ledger_event_write_failed",
+                        "detail":error.to_string(),"work_id":wid,"delivery_id":delivery_id}),
+                        Unresolved,
+                    );
+                }
                 if let Err(e) = self.ledger.save_work(&work) {
-                    return (fail("ledger_write_failed", e.to_string()), false);
+                    return (
+                        json!({"state":"rejected","error":"ledger_write_failed",
+                        "detail":e.to_string(),"work_id":wid,"delivery_id":delivery_id}),
+                        Unresolved,
+                    );
                 }
             }
 
@@ -294,7 +343,7 @@ impl OrchMcpHandler {
                     "pending_deliveries": pending_left,
                     "work_state": fresh.map(|w| w.state)
                 }),
-                true,
+                Recorded,
             )
         })
     }

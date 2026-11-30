@@ -1,5 +1,5 @@
 //! Local wake and health client for the supervised relay.
-use crate::http_client::{parse_loopback_base_url, request_json};
+use crate::http_client::{parse_loopback_base_url, request_json, ControlSendVersion};
 use crate::ledger::read_private_file;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -39,6 +39,7 @@ pub fn request(wake: bool) -> Option<Value> {
         token.as_deref(),
         None,
         Duration::from_millis(150),
+        ControlSendVersion::V2,
     )
     .ok()?
     .json

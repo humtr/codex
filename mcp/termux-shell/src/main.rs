@@ -5,8 +5,8 @@
 //! transport deduplication receipts and the common MCP annotation contract.
 
 use mcp_kit::{
-    base64_encode, serve_stdio, sha256_hex, validate_call_id, McpHandler, ReceiptClaim,
-    ReceiptStore, ToolDef, MAX_RECEIPT_BYTES,
+    base64_encode, receipt_transition_failure, receipt_uncertain, serve_stdio, sha256_hex,
+    validate_call_id, McpHandler, ReceiptClaim, ReceiptStore, ToolDef, MAX_RECEIPT_BYTES,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -81,17 +81,53 @@ fn default_shell_path() -> Result<PathBuf, &'static str> {
     Err("termux_shell_binary_unavailable")
 }
 
-struct ProcessGroupGuard(Option<i32>);
+struct ProcessGroupGuard(Option<Child>);
+
+impl ProcessGroupGuard {
+    /// Observe without reaping: the owned leader must continue reserving
+    /// its PID/PGID until every possible group signal has been issued.
+    fn exited(&self) -> io::Result<bool> {
+        let child = self
+            .0
+            .as_ref()
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ECHILD))?;
+        loop {
+            let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id(),
+                    &mut status,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            } == 0
+            {
+                return Ok(unsafe { status.si_pid() } != 0);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    /// One cleanup for normal exit, timeout, observation failure and drop.
+    /// An ECHILD refuses signaling a numeric group whose ownership was lost.
+    fn finish(&mut self) -> io::Result<ExitStatus> {
+        self.exited()?;
+        let mut child = self.0.take().expect("verified owned child");
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        // Also cover a leader that moved out of its original group. Its
+        // PID is still reserved; no numeric signal is issued after wait.
+        let _ = child.kill();
+        child.wait()
+    }
+}
 
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            if pid > 0 {
-                // Terminate ONLY the child's private process group.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
+        if self.0.is_some() {
+            let _ = self.finish();
         }
     }
 }
@@ -199,7 +235,7 @@ fn run_shell_command(script: &str, cwd: &Path, timeout_ms: u64, shell: &Path) ->
         .stderr(Stdio::piped())
         .process_group(0);
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => {
             return json!({
@@ -211,15 +247,15 @@ fn run_shell_command(script: &str, cwd: &Path, timeout_ms: u64, shell: &Path) ->
     };
 
     let pid = child.id() as i32;
-    let group = ProcessGroupGuard((pid > 0).then_some(pid));
+    let mut group = ProcessGroupGuard(Some(child));
+    let child = group.0.as_mut().expect("owned child");
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     if StreamCapture::set_nonblocking(&stdout)
         .and_then(|()| StreamCapture::set_nonblocking(&stderr))
         .is_err()
     {
-        drop(group);
-        let _ = child.wait();
+        let _ = group.finish();
         return json!({"state":"delivery_unknown","executed":true,"error":"termux_shell_capture_failed"});
     }
     let stop = Arc::new(OnceLock::new());
@@ -228,37 +264,32 @@ fn run_shell_command(script: &str, cwd: &Path, timeout_ms: u64, shell: &Path) ->
 
     let started = Instant::now();
     let deadline = started + Duration::from_millis(timeout_ms);
-    let (exit_code, signal, timed_out) = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break (status.code(), status.signal(), false),
-            Ok(None) => {
+    let observed = loop {
+        match group.exited() {
+            Ok(true) => break Ok(false),
+            Ok(false) => {
                 if Instant::now() >= deadline {
-                    if pid > 0 {
-                        unsafe {
-                            libc::kill(-pid, libc::SIGKILL);
-                        }
-                    }
-                    let _ = child.wait();
-                    break (None, Some(libc::SIGKILL), true);
+                    break Ok(true);
                 }
                 thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => {
-                drop(group);
-                let _ = child.wait();
-                return json!({
-                    "state": "delivery_unknown",
-                    "executed": true,
-                    "error": "termux_shell_wait_failed"
-                });
-            }
+            Err(error) => break Err(error),
         }
     };
 
-    // Terminate ordinary surviving process-group descendants on command exit,
-    // then signal both readers concurrently before joining so detached writers
-    // share one grace window.
-    drop(group);
+    // Stop remaining group members before reaping their leader, then let
+    // both readers share one bounded drain window. Errors use the same owner.
+    let status = group.finish();
+    let (timed_out, status) = match (observed, status) {
+        (Ok(timed_out), Ok(status)) => (timed_out, status),
+        _ => {
+            return json!({
+                "state": "delivery_unknown",
+                "executed": true,
+                "error": "termux_shell_wait_failed"
+            });
+        }
+    };
     stdout.request_stop();
     let (out, out_truncated) = stdout.collect();
     let (err, err_truncated) = stderr.collect();
@@ -267,8 +298,8 @@ fn run_shell_command(script: &str, cwd: &Path, timeout_ms: u64, shell: &Path) ->
         "state": if timed_out { "timed_out" } else { "exited" },
         "executed": true,
         "pid": pid,
-        "exit_code": exit_code,
-        "signal": signal,
+        "exit_code": status.code(),
+        "signal": status.signal(),
         "timed_out": timed_out,
         "duration_ms": started.elapsed().as_millis() as u64,
         "stdout": String::from_utf8_lossy(&out),
@@ -345,7 +376,7 @@ fn fit_outcome_for_receipt(outcome: &mut Value, raw_out: &[u8], raw_err: &[u8]) 
     }
 }
 
-pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
+fn execute_with(receipt_root: &Path, shell: Option<&Path>, args: &Value) -> Value {
     if !args.as_object().is_some_and(|v| {
         v.keys()
             .all(|k| matches!(k.as_str(), "call_id" | "command" | "cwd" | "timeout_ms"))
@@ -360,19 +391,13 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
         Some(v) if !v.trim().is_empty() && v.len() <= MAX_COMMAND_BYTES && !v.contains('\0') => v,
         _ => return fail("termux_command_invalid"),
     };
-    let cwd = match args.get("cwd") {
-        Some(Value::String(v)) if Path::new(v).is_absolute() && !v.contains('\0') => {
-            PathBuf::from(v)
-        }
-        None => match env::var_os("HOME").filter(|v| !v.is_empty()) {
-            Some(v) => PathBuf::from(v),
-            None => return fail("termux_home_unavailable"),
-        },
+    // Only request shape participates here. Resolve mutable default HOME,
+    // cwd existence and shell availability after the historical claim check.
+    let cwd_arg = match args.get("cwd") {
+        Some(Value::String(v)) if Path::new(v).is_absolute() && !v.contains('\0') => Some(v),
+        None => None,
         _ => return fail("termux_cwd_invalid"),
     };
-    if !cwd.is_dir() {
-        return fail("termux_cwd_not_found");
-    }
     let timeout_ms = match args.get("timeout_ms") {
         None => DEFAULT_TIMEOUT_MS,
         Some(v) => match v.as_u64() {
@@ -387,7 +412,7 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
         "termux_call_id_payload_conflict",
     ) {
         Ok(s) => s,
-        Err(err) => return fail(err),
+        Err(err) => return receipt_uncertain(err),
     };
 
     let primary_fp = sha256_hex(
@@ -401,19 +426,45 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
         .as_bytes(),
     );
 
-    let receipt_path = match store.claim(call_id, &primary_fp, &[&primary_fp]) {
+    let receipt_token = match store.claim(call_id, &primary_fp, &[&primary_fp]) {
         ReceiptClaim::Acquired(p) => p,
         ReceiptClaim::Existing(v) => return v,
         ReceiptClaim::Rejected(err) => return fail(err),
     };
 
-    let mut outcome = run_shell_command(script, &cwd, timeout_ms, shell);
+    let no_effect = |reason| {
+        let observed = fail(reason);
+        match store.release_not_sent(&receipt_token) {
+            Ok(()) => observed,
+            Err(error) => {
+                receipt_transition_failure("termux_receipt_release_failed", error, observed)
+            }
+        }
+    };
+    let cwd = match cwd_arg {
+        Some(v) => PathBuf::from(v),
+        None => match env::var_os("HOME").filter(|v| !v.is_empty()) {
+            Some(v) => PathBuf::from(v),
+            None => return no_effect("termux_home_unavailable"),
+        },
+    };
+    if !cwd.is_dir() {
+        return no_effect("termux_cwd_not_found");
+    }
+    let shell = match shell
+        .map(Path::to_path_buf)
+        .map_or_else(default_shell_path, Ok)
+    {
+        Ok(shell) => shell,
+        Err(error) => return no_effect(error),
+    };
+    let mut outcome = run_shell_command(script, &cwd, timeout_ms, &shell);
     outcome["replay_safe"] = json!(true);
-    if let Err(err) = store.commit(&receipt_path, &primary_fp, &outcome) {
-        outcome["receipt_error"] = json!(err);
-        outcome["replay_safe"] = json!(false);
-    } else {
-        store.prune_settled(512);
+    if let Err(err) = store.commit(&receipt_token, &outcome) {
+        return receipt_transition_failure("termux_receipt_commit_failed", err, outcome);
+    }
+    if let Err(err) = store.compact_settled(512) {
+        outcome["receipt_retention_error"] = json!(err);
     }
     outcome
 }
@@ -444,13 +495,9 @@ impl McpHandler for TermuxShellServer {
                 Some(p) => Ok(p.clone()),
                 None => default_receipt_root(),
             };
-            let shell_res = match &self.shell_path {
-                Some(p) => Ok(p.clone()),
-                None => default_shell_path(),
-            };
-            match (root_res, shell_res) {
-                (Ok(root), Ok(shell)) => execute_with(&root, &shell, arguments),
-                (Err(e), _) | (_, Err(e)) => fail(e),
+            match root_res {
+                Ok(root) => execute_with(&root, self.shell_path.as_deref(), arguments),
+                Err(e) => fail(e),
             }
         };
         let is_error = matches!(
@@ -514,6 +561,7 @@ mod tests {
     use super::*;
     use mcp_kit::{handle_message, serve_io};
     use std::fs::{self, DirBuilder};
+    use std::os::fd::FromRawFd;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -533,12 +581,162 @@ mod tests {
         default_shell_path().unwrap()
     }
 
+    fn capture_pipe() -> (fs::File, fs::File) {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) }
+    }
+
+    fn process_group(script: &str) -> ProcessGroupGuard {
+        ProcessGroupGuard(Some(
+            Command::new(sh())
+                .args(["-c", script])
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ))
+    }
+
+    fn wait_observed(group: &ProcessGroupGuard) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !group.exited().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn group_owner_retains_leader_until_cleanup_and_refuses_lost_ownership() {
+        let mut group = process_group("exit 7");
+        wait_observed(&group);
+        assert!(
+            group.exited().unwrap(),
+            "observation must not reap the leader"
+        );
+        assert_eq!(group.finish().unwrap().code(), Some(7));
+        assert!(
+            group.0.is_none(),
+            "reaping consumes all signaling authority"
+        );
+        assert_eq!(
+            group.finish().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+
+        let mut lost = process_group("exit 9");
+        wait_observed(&lost);
+        // Simulate a competing parent reaper: even the cleanup/error path
+        // must refuse signaling after the kernel says this child is gone.
+        assert_eq!(lost.0.as_mut().unwrap().wait().unwrap().code(), Some(9));
+        assert_eq!(
+            lost.exited().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert_eq!(
+            lost.finish().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        drop(lost);
+    }
+
+    #[test]
+    fn dropping_group_owner_after_parent_error_terminates_and_reaps_only_its_child() {
+        let mut sibling = process_group("sleep 30");
+        let failed = |group: ProcessGroupGuard| -> io::Result<()> {
+            let _owned = group;
+            Err(io::Error::other("fixture parent observation failed"))
+        };
+        let child = process_group("sleep 30");
+        let pid = child.0.as_ref().unwrap().id() as i32;
+        assert!(failed(child).is_err());
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert!(
+            !sibling.exited().unwrap(),
+            "another process group stays alive"
+        );
+        assert_eq!(sibling.finish().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    // A signal and pipe EOF are not a wait receipt for a non-child process.
+    // Observe its terminal state within the caller's existing deadline; never
+    // accept an alive descendant or hide a permission/other procfs error.
+    fn assert_descendant_terminated(pid: u32, deadline: Instant) {
+        loop {
+            let observed = fs::read_to_string(format!("/proc/{pid}/stat"));
+            let observed_at = Instant::now();
+            match observed {
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    assert!(
+                        observed_at < deadline,
+                        "owned descendant {pid} was absent, but not observed within the deadline"
+                    );
+                    return;
+                }
+                Err(error) => panic!("cannot observe owned descendant {pid}: {error}"),
+                Ok(stat) => {
+                    let state = stat.rsplit_once(')').unwrap().1.trim_start();
+                    if state.starts_with('Z') {
+                        assert!(
+                            observed_at < deadline,
+                            "owned descendant {pid} was terminal, but not observed within the deadline"
+                        );
+                        return;
+                    }
+                    let remaining = deadline
+                        .checked_duration_since(observed_at)
+                        .filter(|remaining| !remaining.is_zero())
+                        .unwrap_or_else(|| {
+                            panic!("owned descendant {pid} is still nonterminal: {state}")
+                        });
+                    thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normal_exit_cleans_descendants_without_losing_original_exit_status() {
+        let root = fixture();
+        let child_pid = root.join("child.pid");
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; printf completed; exit 7",
+            child_pid.display()
+        );
+        let started = Instant::now();
+        let result = run_shell_command(&script, &root, 1000, &sh());
+        assert_eq!(result["state"], "exited");
+        assert_eq!(result["exit_code"], 7);
+        assert_eq!(result["signal"], Value::Null);
+        assert_eq!(result["stdout"], "completed");
+        assert!(!result["stdout_truncated"].as_bool().unwrap());
+        let pid: u32 = fs::read_to_string(&child_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_descendant_terminated(pid, started + Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn expired_capture_distinguishes_eof_from_a_detached_writer() {
-        use std::os::unix::net::UnixStream;
-
         for closed in [true, false] {
-            let (reader, writer) = UnixStream::pair().unwrap();
+            let (reader, writer) = capture_pipe();
             let mut writer = Some(writer);
             if closed {
                 drop(writer.take());
@@ -553,9 +751,8 @@ mod tests {
     #[test]
     fn capture_closes_reader_when_a_writer_outlives_the_command() {
         use std::io::Write;
-        use std::os::unix::net::UnixStream;
 
-        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let (reader, mut writer) = capture_pipe();
         StreamCapture::set_nonblocking(&reader).unwrap();
         let mut capture = StreamCapture::spawn(reader, Arc::new(OnceLock::new()));
         writer.write_all(b"captured before exit").unwrap();
@@ -578,12 +775,12 @@ mod tests {
         );
         let args = json!({"call_id": "same-effect", "command": script, "cwd": root});
 
-        let first = execute_with(&root, &sh(), &args);
+        let first = execute_with(&root, Some(&sh()), &args);
         assert_eq!(first["exit_code"], 0);
         assert_eq!(first["stdout"], "HOST_MCP_OK\n");
         assert_eq!(first["replay_safe"], true);
 
-        let replay = execute_with(&root, &sh(), &args);
+        let replay = execute_with(&root, Some(&sh()), &args);
         assert_eq!(replay["replayed_from_receipt"], true);
         assert_eq!(replay["stdout"], "HOST_MCP_OK\n");
         assert_eq!(fs::read(&marker).unwrap(), b"x");
@@ -591,10 +788,128 @@ mod tests {
         let mut changed = args;
         changed["command"] = json!("printf unwanted >> effect");
         assert_eq!(
-            execute_with(&root, &sh(), &changed)["error"],
+            execute_with(&root, Some(&sh()), &changed)["error"],
             "termux_call_id_payload_conflict"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn original_stdio_result_survives_removed_cwd_and_unavailable_shell() {
+        let root = fixture();
+        let cwd = root.join("cwd");
+        fs::create_dir(&cwd).unwrap();
+        let receipts = root.join("receipts");
+        let marker = root.join("effect");
+        let args = json!({"call_id":"historical", "cwd":cwd,
+            "command":format!("printf x >> '{}'; printf original", marker.display())});
+        let mut srv = TermuxShellServer {
+            receipt_root: Some(receipts.clone()),
+            shell_path: Some(sh()),
+        };
+        let rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"termux_shell","arguments":args}});
+        let run = |srv: &mut TermuxShellServer| {
+            let mut out = Vec::new();
+            serve_io(srv, format!("{rpc}\n").as_bytes(), &mut out).unwrap();
+            let response: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(response["result"]["isError"], false);
+            serde_json::from_str::<Value>(
+                response["result"]["content"][0]["text"].as_str().unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(run(&mut srv)["stdout"], "original");
+        fs::remove_dir(&cwd).unwrap();
+        let mut reopened = TermuxShellServer {
+            receipt_root: Some(receipts.clone()),
+            shell_path: Some(root.join("missing-shell")),
+        };
+        let replay = run(&mut reopened);
+        assert_eq!(replay["replayed_from_receipt"], true);
+        assert_eq!(replay["stdout"], "original");
+        let mut conflict = args.clone();
+        conflict["command"] = json!("printf wrong");
+        assert_eq!(
+            execute_with(&receipts, None, &conflict)["error"],
+            "termux_call_id_payload_conflict"
+        );
+        assert_eq!(fs::read(marker).unwrap(), b"x");
+        let retry = json!({"call_id":"not-sent", "cwd":cwd, "command":"printf admitted"});
+        assert_eq!(
+            execute_with(&receipts, Some(&sh()), &retry)["error"],
+            "termux_cwd_not_found"
+        );
+        let mut different = retry.clone();
+        different["command"] = json!("printf wrong");
+        assert_eq!(
+            execute_with(&receipts, Some(&sh()), &different)["error"],
+            "termux_call_id_payload_conflict"
+        );
+        fs::create_dir(&cwd).unwrap();
+        assert_eq!(
+            execute_with(&receipts, Some(&sh()), &retry)["stdout"],
+            "admitted"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn actual_shell_retirement_preserves_original_nonreplay_identity() {
+        let root = fixture();
+        let receipts = root.join("receipts");
+        let marker = root.join("effect");
+        let args = json!({"call_id":"expired-shell","cwd":root,
+            "command":format!("printf x >> '{}'; printf old", marker.display())});
+        let first = execute_with(&receipts, Some(&sh()), &args);
+        assert_eq!(first["stdout"], "old");
+        let store = ReceiptStore::open(
+            receipts.clone(),
+            RECEIPT_SCHEMA,
+            "termux_call_id_payload_conflict",
+        )
+        .unwrap();
+        let old = store.receipt_path("expired-shell");
+        fs::File::open(&old)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1)),
+            )
+            .unwrap();
+        // Seed bounded real receipt transitions, not 512 process launches.
+        for i in 0..512 {
+            let id = format!("retention-{i}");
+            let ReceiptClaim::Acquired(token) = store.claim(&id, &id, &[&id]) else {
+                panic!("claim")
+            };
+            store
+                .commit(&token, &json!({"state":"exited","executed":true}))
+                .unwrap();
+        }
+        let next = execute_with(
+            &receipts,
+            Some(&sh()),
+            &json!({"call_id":"next","cwd":root,"command":"printf next"}),
+        );
+        assert_eq!(next["stdout"], "next");
+        assert!(next.get("receipt_retention_error").is_none());
+        let expired = execute_with(&receipts, Some(&sh()), &args);
+        assert_eq!(expired["error"], "receipt_expired");
+        assert_eq!(expired["executed"], "unknown");
+        let mut conflict = args.clone();
+        conflict["timeout_ms"] = json!(2000);
+        assert_eq!(
+            execute_with(&receipts, Some(&sh()), &conflict)["error"],
+            "termux_call_id_payload_conflict"
+        );
+        let retained: Value = serde_json::from_slice(&fs::read(old).unwrap()).unwrap();
+        assert_eq!(retained["state"], "expired");
+        assert_eq!(
+            retained["outcome_digest"],
+            sha256_hex(first.to_string().as_bytes())
+        );
+        assert_eq!(fs::read(marker).unwrap(), b"x");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -607,7 +922,7 @@ mod tests {
         );
         let res = execute_with(
             &root,
-            &sh(),
+            Some(&sh()),
             &json!({"call_id": "to-1", "command": script, "cwd": root, "timeout_ms": 1000}),
         );
         assert_eq!(res["state"], "timed_out");
@@ -618,18 +933,7 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        thread::sleep(Duration::from_millis(80));
-        let stat = fs::read_to_string(format!("/proc/{bg_pid}/stat"));
-        assert!(
-            stat.is_err()
-                || stat
-                    .unwrap()
-                    .rsplit_once(')')
-                    .unwrap()
-                    .1
-                    .trim_start()
-                    .starts_with('Z')
-        );
+        assert_descendant_terminated(bg_pid as u32, Instant::now() + Duration::from_millis(80));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -638,7 +942,7 @@ mod tests {
         let root = fixture();
         let res = execute_with(
             &root,
-            &sh(),
+            Some(&sh()),
             &json!({"call_id": "bounded", "command": "head -c 70000 /dev/zero", "cwd": root}),
         );
         assert_eq!(res["exit_code"], 0);
@@ -651,7 +955,7 @@ mod tests {
         fs::set_permissions(&bad_path, fs::Permissions::from_mode(0o600)).unwrap();
         let corrupt = execute_with(
             &root,
-            &sh(),
+            Some(&sh()),
             &json!({"call_id": "corrupt", "command": "echo nope", "cwd": root}),
         );
         assert_eq!(corrupt["state"], "delivery_unknown");
@@ -707,7 +1011,7 @@ mod tests {
         // Killed process-group child closing its write FD within the grace window must NOT set truncated=true.
         let pg_res = execute_with(
             &root,
-            &sh(),
+            Some(&sh()),
             &json!({
                 "call_id": "pg-no-false-trunc",
                 "command": "sleep 5 & echo PG_OK",
@@ -725,7 +1029,7 @@ mod tests {
         // Non-UTF-8 binary output MUST still attach lossless stdout_base64 while leaving empty stderr clean.
         let non_utf8 = execute_with(
             &root,
-            &sh(),
+            Some(&sh()),
             &json!({
                 "call_id": "non-utf8-binary",
                 "command": "printf '\\377\\376'",
@@ -743,7 +1047,7 @@ mod tests {
             "command": "head -c 65536 /dev/zero; head -c 65536 /dev/zero >&2",
             "cwd": root
         });
-        let first = execute_with(&root, &sh(), &bin_args);
+        let first = execute_with(&root, Some(&sh()), &bin_args);
         assert_eq!(first["exit_code"], 0);
         assert_eq!(first["replay_safe"], true);
         assert!(first.get("receipt_error").is_none());
@@ -752,7 +1056,7 @@ mod tests {
         assert_eq!(first["stdout_base64"].as_str().unwrap().len(), 87_384);
         assert_eq!(first["stderr_base64"].as_str().unwrap().len(), 87_384);
 
-        let replay = execute_with(&root, &sh(), &bin_args);
+        let replay = execute_with(&root, Some(&sh()), &bin_args);
         assert_eq!(replay["replayed_from_receipt"], true);
         assert_eq!(replay["stdout_base64"], first["stdout_base64"]);
         assert_eq!(replay["stderr_base64"], first["stderr_base64"]);

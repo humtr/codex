@@ -87,16 +87,47 @@ pub struct ModelConfig {
     #[serde(default = "default_reasoning_effort")]
     pub reasoning_effort: String,
     #[serde(default = "default_models")]
+    // Legacy config input only; never model capability or dispatch authority.
     pub available: Vec<String>,
+}
+
+/// Explicitly provisioned local producer credential and corpus scope.
+/// The environment value is never emitted in the generated profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProducerRouteConfig {
+    pub credential_env: Option<String>,
+    pub credential_file: Option<PathBuf>,
+    /// Exact stock producer installation ID, not a route label.
+    pub installation_id: Option<String>,
+    pub scope: String,
+    /// Stable physical/authorized corpus identity; a label alone grants nothing.
+    pub corpus_id: Option<String>,
+    /// Wire-only lifetime, not an admission grant. Persistent producers must not use it.
+    #[serde(default)]
+    pub clean_wire_only: bool,
+    /// Explicit local stock access through the enrolled persistent source.
+    /// This changes caller trust, never corpus admission or operation identity.
+    #[serde(default)]
+    pub allow_local_stock: bool,
+    /// Legacy configuration field, retained for decoding only.
+    /// Admission is the persisted operator-attested cohort, never this flag.
+    #[serde(default)]
+    pub admit_new_sessions: bool,
+    pub persistent: Option<crate::producer::PersistentRoute>,
+    /// Explicit project scope (including unscoped); absence uses history policy.
+    pub project_scope: Option<crate::producer::ProjectScope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryConfig {
+    #[serde(default)]
+    pub producer_routes: std::collections::BTreeMap<String, ProducerRouteConfig>,
     pub project_id: Option<String>,
     pub project_name: Option<String>,
     /// Optional explicit ChatGPT Project ID for background utility requests
     /// (`title_gen`, `memories`, `auto_review`). When unset (and `utility_project_name`
-    /// is unset), background utility calls run in a temporary chat on `-instant`.
+    /// is unset), background utility calls run in a temporary chat without changing selection policy.
     #[serde(default)]
     pub utility_project_id: Option<String>,
     /// Optional auto-created utility project name (created with `memory_scope: "project_v2"`
@@ -120,6 +151,7 @@ fn default_true() -> bool {
 impl Default for HistoryConfig {
     fn default() -> Self {
         Self {
+            producer_routes: Default::default(),
             project_id: None,
             project_name: None,
             utility_project_id: None,
@@ -135,15 +167,15 @@ fn default_bind() -> String {
 }
 
 fn default_model() -> String {
-    "auto".to_owned()
+    crate::catalog::FOLLOW_LATEST.to_owned()
 }
 
 fn default_reasoning_effort() -> String {
-    "medium".to_owned()
+    String::new()
 }
 
 fn default_models() -> Vec<String> {
-    vec!["auto".to_owned()]
+    Vec::new()
 }
 
 fn default_sse_idle_secs() -> u64 {
@@ -231,6 +263,55 @@ impl ProviderConfig {
                     self.server.sse_idle_secs
                 ),
             ));
+        }
+        for (route, cfg) in &self.history.producer_routes {
+            let valid_env = cfg.credential_env.as_ref().is_some_and(|name| {
+                !name.is_empty()
+                    && name.len() <= 128
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
+            let valid_file = cfg
+                .credential_file
+                .as_ref()
+                .is_some_and(|path| path.is_absolute());
+            if !crate::producer::token(route)
+                || !crate::producer::token(&cfg.scope)
+                || cfg.credential_env.is_some() == cfg.credential_file.is_some()
+                || !(valid_env || valid_file)
+                || cfg
+                    .installation_id
+                    .as_deref()
+                    .is_some_and(|v| !crate::producer::token(v))
+                || (cfg.clean_wire_only && cfg.persistent.is_some())
+                || (cfg.allow_local_stock
+                    && (cfg.clean_wire_only
+                        || cfg.persistent.is_none()
+                        || !crate::producer::ProducerAuthority::from_route(route, cfg)
+                            .can_provision()))
+                || cfg
+                    .corpus_id
+                    .as_deref()
+                    .is_some_and(|c| !crate::producer::token(c))
+                || cfg.persistent.as_ref().is_some_and(|p| !p.valid())
+                || cfg.project_scope.as_ref().is_some_and(|p| !p.valid())
+            {
+                return Err(ProviderError::bad_request(
+                    "producer_route_invalid",
+                    "invalid configured producer credential or corpus",
+                ));
+            }
+            // Keep historical serialized authority readable, but never execute
+            // the retired direct SQLite path or silently substitute an owner.
+            if cfg
+                .persistent
+                .as_ref()
+                .is_some_and(|p| p.sqlite_index.is_some())
+            {
+                return Err(ProviderError::bad_request(
+                    "producer_route_unsupported",
+                    "direct SQLite producer lookup is unsupported; configure an explicit official Core owner",
+                ));
+            }
         }
         Ok(())
     }
@@ -417,6 +498,63 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_sqlite_authority_stays_decodable_but_cannot_configure_execution() {
+        let config: ProviderConfig = toml::from_str(
+            r#"
+[history.producer_routes.retired]
+credential_env = "OWNED_FIXTURE_TOKEN"
+installation_id = "fixture-install"
+scope = "fixture-scope"
+corpus_id = "fixture-corpus"
+[history.producer_routes.retired.persistent]
+sqlite_index = "/owned-fixture/state_5.sqlite"
+sqlite_home = "/owned-fixture"
+sessions_root = "/owned-fixture/sessions"
+model_provider = "fixture-provider"
+"#,
+        )
+        .unwrap();
+        let authority = crate::producer::ProducerAuthority::from_route(
+            "retired",
+            &config.history.producer_routes["retired"],
+        );
+        assert!(authority.valid());
+        let bytes = serde_json::to_vec(&authority).unwrap();
+        let decoded: crate::producer::ProducerAuthority = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, authority);
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "producer_route_unsupported"
+        );
+
+        // Configuration records the exact observed source owner. A Core that
+        // cannot make model requests can still own persistent thread metadata.
+        let mut current = config;
+        let persistent = current
+            .history
+            .producer_routes
+            .get_mut("retired")
+            .unwrap()
+            .persistent
+            .as_mut()
+            .unwrap();
+        persistent.sqlite_index = None;
+        persistent.owner = Some(codex_daemon_client::CodexBinding {
+            route: codex_daemon_client::CodexRoute::Socket {
+                path: "/owned-fixture/core.sock".into(),
+            },
+            reported_home: "/owned-fixture".into(),
+            auth: codex_daemon_client::CodexAuthEvidence {
+                requires_openai_auth: true,
+                account_type: None,
+                user_id: None,
+            },
+        });
+        current.validate().unwrap();
+    }
 
     #[test]
     fn server_sse_idle_secs_defaults_to_660_and_validates_bounds() {

@@ -1,19 +1,21 @@
 # Historical Pre-Rewrite Development Evidence (`rewrite/rust-core` / `0.167.x`, Archived)
 
-**Non-normative and not active Wrapper implementation.** This retains earlier
-Rust Core/Manager/TUI/Provider evidence for selective future porting. The
-current standalone binary on `rewrite/wrapper` does not include those optional
-modules or their documented external flows. See the
-[source/owner map](../ARCHITECTURE.md), [CURRENT](../../CURRENT.md)
-and [Stage 2 porting plan](../ROADMAP.md). A historical `PASS` is not
-proof of integration into the current source.
+**Non-normative historical archive (archived 2026-11-16).** Retains the
+pre-rewrite `rewrite/rust-core` (`0.167.x`, Full153/Base152) evidence and
+`PRO_HANDOFF` records migrated from CURRENT. The original source baseline
+was `c200e676`; the operating evidence index baseline was `f9c75f55`.
+All subsequent present-tense statements, status tables, commands, work
+orders and approvals describe that historical context, not the current
+codebase, execution authority, or new permission to mutate any state.
+Neither the old Native/Bridge/controller routes nor their planned porting
+are active requirements. The historical bodies are retained for causal
+research and exact-scope evidence, not an alternative product roadmap.
+A historical PASS cannot qualify the current product.
 
-> **Non-normative historical archive (archived 2026-11-16):** This document preserves the pre-rewrite `rewrite/rust-core` (`0.167.0` `Full153`/`Base152`) evidence and `PRO_HANDOFF` records migrated out of [CURRENT.md](../../CURRENT.md) during the `rewrite/wrapper` clean documentation cutover. It does **not** describe the active `rewrite/wrapper` codebase, active workflows, or current CLI/release targets.
->
-> - Current operational status and evidence: [CURRENT.md](../../CURRENT.md)
-> - Normative product contract: [SPEC.md](../../SPEC.md)
-> - Stage 2 reintegration procedure and plan: [STAGE2_PLAN.md](../ROADMAP.md)
-> - Preserved source baseline referenced below: Git branch `rewrite/rust-core` (`c200e676`) and operating index baseline `origin/main` (`f9c75f55`)
+Use [SPEC](../../SPEC.md) for current requirements,
+[ARCHITECTURE](../ARCHITECTURE.md) for actual owners,
+[CURRENT](../../CURRENT.md) for dated receipts and
+[ROADMAP](../ROADMAP.md) for unresolved work.
 
 ---
 

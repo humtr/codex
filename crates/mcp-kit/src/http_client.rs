@@ -2,7 +2,8 @@
 //!
 //! Zero async runtime or TLS dependency: enforces literal loopback addresses (`127.0.0.0/8`,
 //! `::1`, or `localhost` without external DNS), reads `<state_dir>/control.token` with
-//! `O_NOFOLLOW` + parent symlink/UID check + `0600` mode verification, handles `Content-Length`
+//! `O_NOFOLLOW | O_NONBLOCK` + parent symlink/UID check + private regular-file verification,
+//! applies one absolute request deadline, handles `Content-Length`
 //! and incremental `Transfer-Encoding: chunked` strictly per RFC 9112, retries `EINTR`, and
 //! caps response bodies at 512 KiB.
 
@@ -12,13 +13,31 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_CONTROL_TOKEN_BYTES: u64 = 4096;
 const MIN_CONTROL_TOKEN_LEN: usize = 32;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Caller-owned control admission contract. Managed callers require v2's
+/// expected owner fence; sharing transport must never downgrade it to v1.
+#[derive(Clone, Copy)]
+pub enum ControlSendVersion {
+    V1,
+    V2,
+}
+
+impl ControlSendVersion {
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::V1 => "application/vnd.codex.selection-v1",
+            Self::V2 => "application/vnd.codex.selection-v2",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct LoopbackEndpoint {
@@ -31,7 +50,7 @@ pub struct LoopbackEndpoint {
 pub enum HttpClientError {
     /// Failed before sending an HTTP request (safe to retry without poisoning `call_id`).
     Unavailable(&'static str, String),
-    /// Connected and dispatched bytes, then failed/timed out reading response (delivery unknown).
+    /// Request writes may have begun; delivery is unknown after write/response failure.
     TransportLost(String),
     /// Invalid local configuration or unsafe token file.
     Config(&'static str, String),
@@ -158,7 +177,7 @@ pub fn read_control_token(path: &Path) -> Result<String, HttpClientError> {
 
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| {
             HttpClientError::Unavailable(
@@ -221,14 +240,16 @@ pub fn url_encode(input: &str) -> String {
     out
 }
 
-/// Perform a single bounded HTTP/1.1 request to the local `chatgpt-provider`.
+/// Perform a single HTTP/1.1 request under one absolute budget. Connection,
+/// request writes, informational headers and body progress cannot renew it.
 pub fn request_json(
     endpoint: &LoopbackEndpoint,
     method: &str,
     path_and_query: &str,
     bearer_token: Option<&str>,
     body: Option<&Value>,
-    read_timeout: Duration,
+    timeout: Duration,
+    send_version: ControlSendVersion,
 ) -> Result<HttpResponse, HttpClientError> {
     if method.is_empty() || method.len() > 16 || !method.bytes().all(|b| b.is_ascii_uppercase()) {
         return Err(HttpClientError::Config(
@@ -251,18 +272,40 @@ pub fn request_json(
         }
     }
 
-    let mut stream = TcpStream::connect_timeout(&endpoint.addr, CONNECT_TIMEOUT).map_err(|e| {
-        HttpClientError::Unavailable(
-            "chatgpt_provider_unavailable",
-            format!(
-                "cannot connect to chatgpt-provider at {}: {e}",
-                endpoint.canonical_url
-            ),
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        HttpClientError::Config(
+            "chatgpt_request_timeout_invalid",
+            "request timeout is too large".into(),
         )
     })?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_read_timeout(Some(read_timeout));
+    let remaining = remaining_budget(deadline)
+        .map_err(|e| HttpClientError::Unavailable("chatgpt_request_timeout", e.to_string()))?;
+    let stream = TcpStream::connect_timeout(&endpoint.addr, CONNECT_TIMEOUT.min(remaining))
+        .map_err(|e| {
+            HttpClientError::Unavailable(
+                "chatgpt_provider_unavailable",
+                format!(
+                    "cannot connect to chatgpt-provider at {}: {e}",
+                    endpoint.canonical_url
+                ),
+            )
+        })?;
+    stream
+        .set_write_timeout(Some(remaining.min(WRITE_TIMEOUT)))
+        .map_err(|e| {
+            HttpClientError::Unavailable(
+                "chatgpt_socket_timeout_failed",
+                format!("cannot set write timeout: {e}"),
+            )
+        })?;
+    stream.set_read_timeout(Some(remaining)).map_err(|e| {
+        HttpClientError::Unavailable(
+            "chatgpt_socket_timeout_failed",
+            format!("cannot set read timeout: {e}"),
+        )
+    })?;
 
+    let mut stream = RequestStream { stream, deadline };
     let body_bytes = match body {
         Some(v) => v.to_string().into_bytes(),
         None => Vec::new(),
@@ -277,7 +320,21 @@ pub fn request_json(
         req.push_str("\r\n");
     }
     if body.is_some() {
-        req.push_str("Content-Type: application/json\r\n");
+        let content_type = if method == "POST" && path_and_query == "/control/send" {
+            send_version.content_type()
+        } else if method == "POST" && path_and_query == "/control/projects" {
+            "application/vnd.codex.project-v1"
+        } else if method == "POST" && path_and_query == "/control/observe" {
+            "application/vnd.codex.observation-v1"
+        } else if method == "POST"
+            && path_and_query.starts_with("/control/chats/")
+            && path_and_query.ends_with("/rename")
+        {
+            "application/vnd.codex.title-v2"
+        } else {
+            "application/json"
+        };
+        req.push_str(&format!("Content-Type: {content_type}\r\n"));
         req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
     }
     req.push_str("\r\n");
@@ -299,8 +356,42 @@ pub fn request_json(
     read_http_response(&mut stream)
 }
 
+fn remaining_budget(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "provider request deadline elapsed"))
+}
+
+/// Enforce the same deadline at each actual syscall, including the repeated
+/// reads/writes hidden inside standard `read_exact` / `write_all` loops.
+struct RequestStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for RequestStream {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.stream
+            .set_read_timeout(Some(remaining_budget(self.deadline)?))?;
+        self.stream.read(bytes)
+    }
+}
+
+impl Write for RequestStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream
+            .set_write_timeout(Some(remaining_budget(self.deadline)?.min(WRITE_TIMEOUT)))?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        remaining_budget(self.deadline)?;
+        self.stream.flush()
+    }
+}
+
 /// Lightweight reachability check (`GET /healthz`) safe to run before claiming a new `call_id`.
-#[allow(dead_code)]
 pub fn check_healthz(endpoint: &LoopbackEndpoint) -> Result<Value, HttpClientError> {
     let resp = request_json(
         endpoint,
@@ -309,6 +400,7 @@ pub fn check_healthz(endpoint: &LoopbackEndpoint) -> Result<Value, HttpClientErr
         None,
         None,
         Duration::from_secs(5),
+        ControlSendVersion::V1,
     )?;
     if resp.status == 200 {
         Ok(resp.json.unwrap_or_else(|| json!({"ok": true})))
@@ -628,6 +720,168 @@ fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, HttpClientError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn request_headers(stream: &mut TcpStream) -> String {
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            headers.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .map(|length| length.parse::<usize>().unwrap())
+            .unwrap_or(0);
+        reader.read_exact(&mut vec![0; length]).unwrap();
+        headers
+    }
+
+    #[test]
+    fn http_budget_is_not_renewed_by_header_body_or_chunk_progress() {
+        for mode in ["headers", "body", "chunked"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint =
+                parse_loopback_base_url(&format!("http://{}", listener.local_addr().unwrap()))
+                    .unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let headers = request_headers(&mut stream);
+                assert!(headers.starts_with("GET /fixture HTTP/1.1\r\n"));
+                let progress: &[u8] = match mode {
+                    "headers" => {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nX-Progress: ")
+                            .unwrap();
+                        b"x"
+                    }
+                    "body" => {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                            .unwrap();
+                        b" "
+                    }
+                    "chunked" => {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                            .unwrap();
+                        b"1\r\nx\r\n"
+                    }
+                    _ => unreachable!(),
+                };
+                let until = Instant::now() + Duration::from_millis(750);
+                while Instant::now() < until {
+                    if stream.write_all(progress).is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+            });
+            let started = Instant::now();
+            let result = request_json(
+                &endpoint,
+                "GET",
+                "/fixture",
+                None,
+                None,
+                Duration::from_millis(150),
+                ControlSendVersion::V1,
+            );
+            let elapsed = started.elapsed();
+            assert!(matches!(result, Err(HttpClientError::TransportLost(_))));
+            assert!(elapsed >= Duration::from_millis(100));
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "{mode} renewed the request budget"
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_http_preserves_explicit_send_versions_and_successful_chunked_results() {
+        for (version, expected) in [
+            (ControlSendVersion::V1, "application/vnd.codex.selection-v1"),
+            (ControlSendVersion::V2, "application/vnd.codex.selection-v2"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint =
+                parse_loopback_base_url(&format!("http://{}", listener.local_addr().unwrap()))
+                    .unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(
+                    request_headers(&mut stream).contains(&format!("Content-Type: {expected}\r\n"))
+                );
+                stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+                stream
+                    .write_all(b"5\r\n{\"ok\"\r\n6\r\n:true}\r\n0\r\n\r\n")
+                    .unwrap();
+            });
+            let result = request_json(
+                &endpoint,
+                "POST",
+                "/control/send",
+                None,
+                Some(&json!({})),
+                Duration::from_secs(2),
+                version,
+            )
+            .unwrap();
+            assert_eq!(result.status, 200);
+            assert_eq!(result.json, Some(json!({"ok":true})));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn expired_request_has_no_connection_and_unsafe_token_cannot_block_open() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint =
+            parse_loopback_base_url(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let result = request_json(
+            &endpoint,
+            "POST",
+            "/control/send",
+            None,
+            Some(&json!({})),
+            Duration::ZERO,
+            ControlSendVersion::V2,
+        );
+        assert!(matches!(result, Err(HttpClientError::Unavailable(_, _))));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        use std::os::unix::fs::DirBuilderExt;
+        let root = std::env::temp_dir().join(format!(
+            "mcp-http-token-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let fifo = root.join("control.token");
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            read_control_token(&fifo),
+            Err(HttpClientError::Config("chatgpt_control_token_unsafe", _))
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn loopback_parser_accepts_loopback_and_rejects_remote_hosts_offline() {

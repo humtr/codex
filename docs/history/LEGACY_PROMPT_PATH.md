@@ -4,6 +4,11 @@
 > unified Option B structured adapter (`CompletionClient.startCompletionStream`
 > with `role: "developer"`, `role: "user"`, 1-turn `exclude_after_next_user_message`,
 > and `role: "tool"` JSON envelopes).
+> Option B's client-side tool-return route was itself retired on 2026-11-27
+> by the MCP Single-Turn redesign. This artifact is non-normative; no old
+> route is an active fallback or an authorization to restore it. See the
+> [Provider contract](../spec/CHATGPT_PROVIDER.md) and
+> [local-tools archive](../../providers/chatgpt/archive/local-tools/README.md).
 >
 > **Exact preservation snapshots in Git:**
 > - Pre-structured baseline (pure Option A): `c9d0e245` (`Deduplicate message commentary identity and project ChatGPT DIL to Codex GFM`)

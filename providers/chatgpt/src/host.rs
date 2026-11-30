@@ -308,6 +308,24 @@ pub struct OwnedHost {
 }
 
 impl OwnedHost {
+    // An actual CDP transport fixture without a process, profile, browser
+    // relay, native host, or external socket.
+    #[cfg(test)]
+    pub(crate) fn attached_fixture(client: CdpClient, directory: PathBuf) -> Self {
+        Self {
+            client,
+            display: 0,
+            rootfs: directory.clone(),
+            running: Arc::new(AtomicBool::new(true)),
+            directory,
+            close: None,
+            completion: None,
+            _auth_browser: AuthBrowserRelay {
+                task: tokio::spawn(std::future::pending()),
+            },
+        }
+    }
+
     pub async fn start(rootfs: &Path, profile: &Path) -> Result<Self> {
         fn pipe_error(error: io::Error) -> ProviderError {
             ProviderError::unavailable("host_pipe_unavailable", error.to_string())

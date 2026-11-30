@@ -69,9 +69,8 @@ impl OrchMcpHandler {
         })
     }
 
-    pub(super) fn current_account_id(&self) -> Option<String> {
-        let status = self.owners.chatgpt_status().ok()?;
-        crate::owners::chatgpt_account_identity(&status).map(ToOwned::to_owned)
+    pub(super) fn current_chatgpt_identity(&self) -> Option<(String, String)> {
+        crate::owners::chatgpt_identity(&self.owners.chatgpt_status().ok()?)
     }
 
     pub(super) fn bind_project(
@@ -79,8 +78,15 @@ impl OrchMcpHandler {
         scope: &str,
         label: Option<&str>,
         explicit: Option<&str>,
+        recovery_identity: Option<(&str, &str)>,
     ) -> Result<(String, String, String), String> {
-        let account = self.owners.chatgpt_account_id()?;
+        let (account, user) = self.owners.chatgpt_identity()?;
+        if recovery_identity.is_some_and(|(expected, u)| expected != account || u != user) {
+            return Err("ChatGPT account changed during project recovery".to_owned());
+        }
+        if recovery_identity.is_some() && explicit.is_none() {
+            return Err("project recovery requires existing project ID".to_owned());
+        }
         let key = sha256_hex(json!([account, scope]).to_string().as_bytes());
         let (_lock, path) = self
             .ledger
@@ -111,19 +117,34 @@ impl OrchMcpHandler {
             .or(label)
             .unwrap_or(scope);
         let id = previous_id.or(explicit);
+        // A legacy incomplete binding is not evidence of an absent project.
+        // Never adopt a matching name after an uncertain create.
+        if previous.is_some() && id.is_none() {
+            return Err("project creation is unresolved; supply its exact project_id after checking the account".to_owned());
+        }
         let persist = |binding: &ProjectBinding| {
             let data = serde_json::to_vec(binding).map_err(|e| e.to_string())?;
             write_atomic_private(&path, &data).map_err(|e| e.to_string())
         };
         let require_account = || {
-            if self.owners.chatgpt_account_id()? == account {
+            if self.owners.chatgpt_identity()? == (account.clone(), user.clone()) {
                 Ok(())
             } else {
                 Err("ChatGPT account changed during project binding".to_owned())
             }
         };
         require_account()?;
-        let (id, name) = match self.owners.chatgpt_find_project(name, id)? {
+        let found = if let Some((account, user)) = recovery_identity {
+            Some(self.owners.chatgpt_read_project_pinned(
+                id.ok_or("existing project required")?,
+                account,
+                user,
+            )?)
+        } else {
+            self.owners
+                .chatgpt_find_project(name, id, &account, &user)?
+        };
+        let (id, name) = match found {
             Some((id, actual)) => {
                 if label.is_some_and(|given| given != actual) {
                     return Err(
@@ -145,8 +166,20 @@ impl OrchMcpHandler {
                     name: name.to_owned(),
                     id: None,
                 })?;
-                let created = self.owners.chatgpt_create_project(name, None)?;
-                if crate::owners::is_rate_limited(&created) {
+                let operation_id = format!(
+                    "orch-project-{}",
+                    sha256_hex(json!([account, scope]).to_string().as_bytes())
+                );
+                let created = self.owners.chatgpt_create_project(
+                    &operation_id,
+                    name,
+                    None,
+                    &account,
+                    &user,
+                )?;
+                if crate::owners::is_rate_limited(&created)
+                    && created["project_pre_dispatch"] == true
+                {
                     // The admission gate rejected before project creation. Release only this
                     // known-unsubmitted claim, retaining transport-uncertain claims.
                     std::fs::remove_file(&path).map_err(|error| error.to_string())?;
@@ -157,6 +190,12 @@ impl OrchMcpHandler {
                         .as_str()
                         .unwrap_or("project_rate_limited")
                         .to_owned());
+                }
+                if created["state"] != "ok"
+                    || created["project_effect_settled"] != true
+                    || created["project_receipt_durable"] != true
+                {
+                    return Err("project_create_reconciliation_required".to_owned());
                 }
                 let id = created["project_id"]
                     .as_str()

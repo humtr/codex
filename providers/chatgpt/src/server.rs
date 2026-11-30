@@ -8,15 +8,13 @@ use crate::config::{HistoryConfig, McpConfig, ModelConfig};
 use crate::control::{control_router, ControlState};
 use crate::driver::DriverBackend;
 use crate::error::Result;
-use crate::responses::{
-    handle_models, handle_responses_with_metadata, new_live_model_set, LiveModelSet,
-    ResponseThreadMap,
-};
+use crate::responses::{handle_models, ResponseThreadMap};
 use crate::viewer::{viewer_router, ViewerSlot};
 use axum::{
-    extract::State,
-    http::HeaderMap,
-    response::Response,
+    extract::{Request, State},
+    http::{HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -33,7 +31,6 @@ struct AppState {
     mcp_cfg: Arc<McpConfig>,
     threads: Arc<ResponseThreadMap>,
     catalog_path: Option<PathBuf>,
-    live_models: LiveModelSet,
     sse_idle: Duration,
 }
 
@@ -45,6 +42,12 @@ pub fn build_router(
     control_token: String,
     viewer_slot: ViewerSlot,
 ) -> Router {
+    let threads = Arc::new(ResponseThreadMap::default());
+    for (route, cfg) in &history_cfg.producer_routes {
+        threads
+            .provision_producer_cohort(crate::producer::ProducerAuthority::from_route(route, cfg))
+            .unwrap();
+    }
     build_router_with_threads(
         driver,
         model_cfg,
@@ -52,7 +55,7 @@ pub fn build_router(
         McpConfig::default(),
         control_token,
         viewer_slot,
-        ResponseThreadMap::default(),
+        threads,
         None,
         crate::stream::SSE_IDLE,
     )
@@ -66,12 +69,14 @@ pub fn build_router_with_threads(
     mcp_cfg: McpConfig,
     control_token: String,
     viewer_slot: ViewerSlot,
-    threads: ResponseThreadMap,
+    threads: Arc<ResponseThreadMap>,
     catalog_path: Option<PathBuf>,
     sse_idle: Duration,
 ) -> Router {
-    let live_models =
-        new_live_model_set(model_cfg.available.iter().cloned(), catalog_path.as_deref());
+    #[cfg(test)]
+    if !history_cfg.producer_routes.is_empty() {
+        driver.attach_test_store(Arc::clone(&threads));
+    }
     let model_cfg = Arc::new(model_cfg);
     let parallel_tool_calls = false;
     let app_state = AppState {
@@ -79,9 +84,8 @@ pub fn build_router_with_threads(
         model_cfg: Arc::clone(&model_cfg),
         history_cfg: Arc::new(history_cfg),
         mcp_cfg: Arc::new(mcp_cfg),
-        threads: Arc::new(threads),
+        threads: Arc::clone(&threads),
         catalog_path: catalog_path.clone(),
-        live_models: Arc::clone(&live_models),
         sse_idle,
     };
     let v1_router = Router::new()
@@ -94,75 +98,82 @@ pub fn build_router_with_threads(
         driver,
         token: control_token.into(),
         catalog_path,
-        model_cfg,
-        live_models,
         parallel_tool_calls,
+        threads: Arc::clone(&threads),
     });
 
     v1_router
         .merge(ctrl_router)
         .merge(viewer_router(viewer_slot))
+        .layer(middleware::from_fn_with_state(threads, activation_fence))
+}
+
+async fn activation_fence(
+    State(threads): State<Arc<ResponseThreadMap>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.method() == Method::GET && request.uri().path() == "/healthz" {
+        return next.run(request).await;
+    }
+    // Keep the shared permit through all planning and synchronous
+    // dispatch. The Responses owner task also retains its own permit
+    // when it outlives the HTTP handler.
+    let _permit = match threads.activation_permit() {
+        Ok(permit) => permit,
+        Err(err) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "state":"error","error":err.code,"detail":err.detail,"pre_dispatch":true
+                })),
+            )
+                .into_response()
+        }
+    };
+    next.run(request).await
 }
 
 async fn healthz(State(st): State<AppState>) -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "service": "chatgpt-provider",
-        "version": env!("CARGO_PKG_VERSION"),
-        "host_running": st.driver.host_running().await
-    }))
+    let mut health = st.threads.activation_status();
+    health["ok"] = json!(true);
+    health["service"] = json!("chatgpt-provider");
+    health["version"] = json!(env!("CARGO_PKG_VERSION"));
+    health["host_running"] = json!(st.driver.host_running().await);
+    Json(health)
 }
 
 async fn v1_models(State(st): State<AppState>) -> Json<Value> {
-    handle_models(
-        Arc::clone(&st.driver),
-        &st.model_cfg,
-        st.catalog_path.as_deref(),
-        Some(&st.live_models),
-        false,
-    )
-    .await
+    handle_models(Arc::clone(&st.driver), st.catalog_path.as_deref(), false).await
 }
 
 async fn v1_responses(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    bytes: axum::body::Bytes,
 ) -> Result<Response> {
-    let session_hint = headers
-        .get("thread-id")
-        .or_else(|| headers.get("session-id"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    // Upstream carries the authoritative metadata in the request body; the
-    // bounded HTTP header is a compatibility projection (and can be absent).
-    let parse_metadata = |s: &str| {
-        serde_json::from_str::<Value>(s)
-            .ok()
-            .filter(Value::is_object)
-    };
-    let turn_metadata = body["client_metadata"]["x-codex-turn-metadata"]
-        .as_str()
-        .and_then(parse_metadata)
-        .or_else(|| {
-            headers
-                .get("x-codex-turn-metadata")
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_metadata)
-        });
-    handle_responses_with_metadata(
+    let retry = crate::producer::retry_requested(&headers)?;
+    let body = crate::producer::strict_json(&bytes)?;
+    let metadata = crate::producer::metadata(&headers, &body)?;
+    let (original, route, access) = crate::producer::OriginalRequest::from_ingress(
+        &headers,
+        &body,
+        &metadata,
+        &st.history_cfg,
+    )?;
+    crate::responses::handle_original_responses(
         Arc::clone(&st.driver),
         &st.model_cfg,
         &st.history_cfg,
         &st.mcp_cfg,
         Arc::clone(&st.threads),
-        session_hint,
-        turn_metadata,
-        Some(&st.live_models),
+        original,
+        route,
+        access,
+        Value::Object(metadata),
         st.sse_idle,
         body,
+        retry,
     )
     .await
 }

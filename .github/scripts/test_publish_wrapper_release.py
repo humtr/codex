@@ -5,6 +5,7 @@ import importlib.util
 import hashlib
 from io import StringIO
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -37,6 +38,7 @@ class FakeGh:
         )
         self.assets = {}
         self.calls = []
+        self.uploaded = []
         self.ref_reads = 0
 
     def _api_data(self, path):
@@ -75,12 +77,7 @@ class FakeGh:
         self.calls.append(argv)
         if argv[1] == "api":
             if "-X" in argv:
-                assert argv[2:4] == ["-X", "PATCH"]
-                if self.fault == "patch-error":
-                    return SimpleNamespace(returncode=1, stdout="", stderr="gh: denied (HTTP 422)")
-                if self.fault != "patch-ignored":
-                    self.ref = argv[argv.index("-f") + 1].split("=", 1)[-1]
-                return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+                raise AssertionError(f"publisher must not mutate Git refs: {argv}")
             path = argv[2]
             try:
                 body = self._api_data(path)
@@ -96,6 +93,7 @@ class FakeGh:
                     break
                 file = Path(path)
                 self.assets[file.name] = file.read_bytes()
+                self.uploaded.append(file.name)
                 if self.fault == "partial-upload":
                     return SimpleNamespace(returncode=1, stdout="", stderr="gh: partial upload")
             if self.fault == "concurrent-tag-change":
@@ -154,10 +152,21 @@ class PublicationTests(unittest.TestCase):
             "SHA256SUMS": b"candidate-checksums\n",
         }.items():
             (self.dist / name).write_bytes(data)
+        self.priv = self.dist / "fixture.priv.pem"
+        self.pub = self.dist / "fixture.pub.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(self.priv)],
+                       check=True, capture_output=True)
+        self.pub.write_bytes(publish.release_sign.derive_public_key_pem("openssl", self.priv))
 
-    def make(self, fake, *, source=SOURCE, dispatch=True, prerelease=False):
+    def make(self, fake, *, source=SOURCE, dispatch=True, prerelease=False,
+             seed_existing=True):
+        if seed_existing and fake.release is not None and not fake.assets:
+            publish.release_sign.sign_release(component="wrapper", sequence=1, commit=SOURCE,
+                dist=self.dist, files=[publish.ARCHIVE, "install.sh"], private_key=self.priv)
+            fake.assets = {name: (self.dist / name).read_bytes() for name in publish.ASSETS}
         return publish.Publication(REPO, TAG, source, self.dist,
-                                   dispatch=dispatch, prerelease=prerelease, runner=fake)
+                                   dispatch=dispatch, prerelease=prerelease, runner=fake,
+                                   signing_key=self.priv, public_key=self.pub, sequence=2)
 
     def test_existing_release_readback_succeeds_even_if_target_commitish_is_stale(self):
         fake = FakeGh(fault="stale-target")
@@ -167,7 +176,7 @@ class PublicationTests(unittest.TestCase):
         self.assertIn("WARNING: target_commitish=", warnings.getvalue())
         self.assertEqual(fake.release["target_commitish"], OTHER)
         self.assertTrue(any("download" in argv for argv in fake.calls))
-        self.assertEqual(len(fake.assets), 4)
+        self.assertEqual(len(fake.assets), 5)
 
     def test_existing_prerelease_is_updated_to_stable(self):
         fake = FakeGh(prerelease=True)
@@ -177,7 +186,7 @@ class PublicationTests(unittest.TestCase):
         edit = next(argv for argv in fake.calls if argv[1:3] == ["release", "edit"])
         self.assertIn("--prerelease=false", edit)
         self.assertIs(fake.release["prerelease"], False)
-        self.assertRegex(output.getvalue(), r"^RELEASE_VERIFIED .* prerelease=False\n$")
+        self.assertRegex(output.getvalue(), r"^RELEASE_VERIFIED .* prerelease=False signed=True ")
 
     def test_existing_stable_release_is_updated_to_prerelease(self):
         fake = FakeGh(prerelease=False)
@@ -187,7 +196,7 @@ class PublicationTests(unittest.TestCase):
         edit = next(argv for argv in fake.calls if argv[1:3] == ["release", "edit"])
         self.assertIn("--prerelease", edit)
         self.assertIs(fake.release["prerelease"], True)
-        self.assertRegex(output.getvalue(), r"^RELEASE_VERIFIED .* prerelease=True\n$")
+        self.assertRegex(output.getvalue(), r"^RELEASE_VERIFIED .* prerelease=True signed=True ")
 
     def test_release_prerelease_readback_mismatch_fails_closed(self):
         for expected in (True, False):
@@ -195,7 +204,10 @@ class PublicationTests(unittest.TestCase):
                 fake = FakeGh(prerelease=not expected, fault="prerelease-edit-ignored")
                 with self.assertRaisesRegex(publish.PublicationError, "release prerelease mismatch"):
                     self.make(fake, prerelease=expected).publish()
-                self.assertFalse(any(argv[1:3] == ["release", "download"] for argv in fake.calls))
+                self.assertTrue(fake.uploaded)
+                downloads = [argv for argv in fake.calls if argv[1:3] == ["release", "download"]]
+                self.assertEqual([argv[argv.index("--pattern") + 1] for argv in downloads],
+                                 ["SHA256SUMS", "SHA256SUMS.sig"])
 
     def test_annotated_tag_peels_to_commit(self):
         fake = FakeGh(annotated=True)
@@ -207,22 +219,26 @@ class PublicationTests(unittest.TestCase):
         fake = FakeGh(existing=False)
         self.make(fake).publish()
         self.assertEqual(fake.ref, SOURCE)
-        self.assertEqual(len(fake.assets), 4)
+        self.assertEqual(len(fake.assets), 5)
+        self.assertIn(f"/releases/download/{TAG}/install.sh | sh -s -- --release {TAG} --repo {REPO}",
+                      fake.release["body"])
 
     def test_tag_lookup_http_failure_is_not_absence(self):
         fake = FakeGh(fault="tag-lookup-error")
         with self.assertRaisesRegex(publish.PublicationError, "HTTP 500"):
             self.make(fake).publish()
 
-    def test_tag_update_failure_does_not_succeed(self):
-        fake = FakeGh(source=OTHER, fault="patch-error")
-        with self.assertRaisesRegex(publish.PublicationError, "HTTP 422"):
-            self.make(fake).publish()
-
-    def test_patch_without_matching_readback_fails(self):
-        fake = FakeGh(source=OTHER, fault="patch-ignored")
-        with self.assertRaisesRegex(publish.PublicationError, "tag commit mismatch"):
-            self.make(fake).publish()
+    def test_existing_tag_with_another_source_is_never_moved_or_uploaded(self):
+        for existing in (True, False):
+            for annotated in (True, False):
+                with self.subTest(existing=existing, annotated=annotated):
+                    fake = FakeGh(source=OTHER, existing=existing, annotated=annotated)
+                    fake.ref = OTHER
+                    with self.assertRaisesRegex(publish.PublicationError, "preserve it and use a new tag"):
+                        self.make(fake).publish()
+                    self.assertEqual(fake.ref, OTHER)
+                    self.assertFalse(fake.uploaded)
+                    self.assertFalse(any("-X" in args or "create" in args for args in fake.calls))
 
     def test_wrong_archive_sha_rejected_before_api(self):
         (self.dist / (publish.ARCHIVE + ".sha256")).write_text("0" * 64 + "  " + publish.ARCHIVE + "\n")
@@ -243,7 +259,7 @@ class PublicationTests(unittest.TestCase):
         fake = FakeGh(fault="partial-upload")
         with self.assertRaisesRegex(publish.PublicationError, "partial upload"):
             self.make(fake).publish()
-        self.assertEqual(len(fake.assets), 1)
+        self.assertEqual(fake.uploaded, [publish.ARCHIVE])
 
     def test_uploaded_archive_byte_mismatch_rejected(self):
         with self.assertRaisesRegex(publish.PublicationError, "asset bytes differ"):
@@ -258,22 +274,47 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(publish.PublicationError, "tag commit mismatch"):
             self.make(fake).publish()
 
-    def test_push_tag_event_mismatch_never_moves_tag(self):
-        fake = FakeGh(source=OTHER)
-        with self.assertRaisesRegex(publish.PublicationError, "tag/source mismatch"):
-            self.make(fake, dispatch=False).publish()
-        self.assertFalse(any("-X" in args for args in fake.calls))
+    def test_dispatch_and_signing_are_required_before_local_or_remote_effects(self):
+        for kwargs, message in [
+            ({"dispatch": False, "signing_key": self.priv, "sequence": 1}, "workflow_dispatch"),
+            ({"dispatch": True, "signing_key": None, "sequence": 1}, "signing-key"),
+            ({"dispatch": True, "signing_key": self.priv, "sequence": None}, "sequence"),
+            ({"dispatch": True, "signing_key": self.priv, "sequence": True}, "sequence"),
+        ]:
+            with self.subTest(kwargs=kwargs):
+                fake = FakeGh()
+                before = {p.name: p.read_bytes() for p in self.dist.iterdir()}
+                with self.assertRaisesRegex(publish.PublicationError, message):
+                    publish.Publication(REPO, TAG, SOURCE, self.dist, public_key=self.pub,
+                                        runner=fake, **kwargs)
+                self.assertEqual(fake.calls, [])
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.dist.iterdir()})
 
-    def test_annotated_tag_different_commit_is_preserved(self):
-        fake = FakeGh(source=OTHER, annotated=True)
-        with self.assertRaisesRegex(publish.PublicationError, "annotated tag targets"):
-            self.make(fake).publish()
-        self.assertFalse(any("-X" in args for args in fake.calls))
+    def test_unsigned_existing_release_is_preserved(self):
+        fake = FakeGh()
+        with self.assertRaisesRegex(publish.PublicationError, "unsigned or incomplete"):
+            self.make(fake, seed_existing=False).publish()
+        self.assertFalse(fake.uploaded)
+        self.assertEqual(fake.ref, SOURCE)
+
+    def test_existing_manifest_must_match_the_unchanged_tag_source(self):
+        fake = FakeGh()
+        candidate = self.make(fake)
+        publish.release_sign.sign_release(component="wrapper", sequence=1, commit=OTHER,
+            dist=self.dist, files=[publish.ARCHIVE, "install.sh"], private_key=self.priv)
+        fake.assets = {name: (self.dist / name).read_bytes() for name in publish.ASSETS}
+        with self.assertRaisesRegex(publish.PublicationError, "signed release source differs"):
+            candidate.publish()
+        self.assertFalse(fake.uploaded)
 
     def test_release_job_has_serialized_per_tag_concurrency(self):
         text = (Path(__file__).resolve().parents[1] / "workflows/wrapper.yml").read_text()
         self.assertIn("wrapper-publish-", text)
         self.assertIn("cancel-in-progress: false", text)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true", text)
+        self.assertNotIn("if: github.ref == 'refs/tags/", text)
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.run_id || 'verify'", text)
+        self.assertIn("cancel-in-progress: ${{ github.event_name != 'workflow_dispatch'", text)
 
     def test_signed_publication_and_readback_verify_ed25519_signature(self):
         import subprocess
@@ -358,12 +399,12 @@ class PublicationTests(unittest.TestCase):
         new, replacement = keypair("new")
         fake = FakeGh(existing=False)
         def candidate(seq=1, **kwargs):
-            return publish.Publication(REPO, TAG, SOURCE, self.dist, signing_key=kwargs.pop("signing_key", old),
+            return publish.Publication(REPO, TAG, SOURCE, self.dist, dispatch=True, signing_key=kwargs.pop("signing_key", old),
                                        public_key=trusted, sequence=seq, runner=fake, **kwargs)
         candidate().publish()
         original = dict(fake.assets)
-        with self.assertRaisesRegex(publish.PublicationError, "downgrade"):
-            self.make(fake).publish()
+        with self.assertRaisesRegex(publish.PublicationError, "requires --signing-key"):
+            publish.Publication(REPO, TAG, SOURCE, self.dist, dispatch=True, runner=fake)
         for fault in ("missing", "tampered", "foreign"):
             fake.assets = dict(original)
             if fault == "missing":

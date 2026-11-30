@@ -43,6 +43,12 @@ pub fn run_relay_daemon(
     let _executor = ledger
         .lock_relay()
         .map_err(|e| format!("relay execution unavailable: {e}"))?;
+    // Validate every retained Work with the actual reader under the
+    // executor lock before publishing readiness or processing any effects.
+    // This is also the startup boundary used by a compatible rollback.
+    ledger
+        .list_works()
+        .map_err(|e| format!("relay ledger incompatible or unreadable: {e}"))?;
     unsafe {
         libc::signal(libc::SIGTERM, handle_signal as *const () as usize);
         libc::signal(libc::SIGINT, handle_signal as *const () as usize);
@@ -101,11 +107,19 @@ pub fn run_relay_daemon(
                     let mut route = lines.next().unwrap_or_default().split_ascii_whitespace();
                     let (status, ctype, body) = match (route.next(), route.next()) {
                         (Some("GET"), Some("/readyz")) => {
-                            ("200 OK", "text/plain", "ready\n".to_owned())
+                            if server_health.last_tick_errors.load(Ordering::Acquire) == 0 {
+                                ("200 OK", "text/plain", "ready\n".to_owned())
+                            } else {
+                                (
+                                    "503 Service Unavailable",
+                                    "text/plain",
+                                    "relay processing errors\n".to_owned(),
+                                )
+                            }
                         }
                         (Some("GET"), Some("/healthz" | "/health")) => {
                             let body = json!({
-                                "ok": true,
+                                "ok": server_health.last_tick_errors.load(Ordering::Acquire)==0,
                                 "service": "termux-orch-relay",
                                 "version": env!("CARGO_PKG_VERSION"),
                                 "ticks": server_health.ticks.load(Ordering::Acquire),

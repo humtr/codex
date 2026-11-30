@@ -3,7 +3,7 @@
 - **문서 성격:** 비규범적(Non-normative) 독립 감사·설계 검증 기록 (`docs/history/*`). 규범 계약은 [docs/spec/CHATGPT_PROVIDER.md](../spec/CHATGPT_PROVIDER.md), 현재 구현은 [docs/ARCHITECTURE.md](../ARCHITECTURE.md), 라이브 증빙은 [CURRENT.md](../../CURRENT.md)를 참조.
 - **조사 기준선:** `main` @ `4c6dae31`, Android 14 / Linux `6.1.162` (비루트 Termux UID), `chatgpt-provider 0.1.0+7b`, ChatGPT Desktop `26.1117.41037`, Termux PRoot `5.1.107.102`, `runit 2.3.1`.
 - **최종 판정 (2차 `host-supervisor` 수정안):** **조건부 채택** — 비루트 Android Termux(PID namespace·위임 cgroup 불가, 순정 PRoot `--sysvipc`의 `subreaper` 교착 확인)에서 `Provider SIGKILL`·`PRoot SIGKILL`·동일 프로필 즉시 재시작을 모두 만족하는 최소 경계는 `chatgpt-provider` 내부 단일 스레드 `host-supervisor`(`PR_SET_CHILD_SUBREAPER` + `<profile>.lock` 소유)가 맞다. 다만 현 수정안의 `SIGQUIT` 의존 구간, FD 상속, `SingletonLock` 무조건 삭제, Provider 종료 경로 결함을 반드시 보완한 뒤 Android 수락 실험을 통과해야 운영 적용이 가능하다.
-- **후속 조치** [현재 증빙](../../CURRENT.md#2026-11-23--slice-5-slice-7-and-product-completion-audit)에 구현 후보의 Android 수락 결과를 기록했다. 아래 설계와 검증 경계는 감사 당시 기준이다.
+- **후속 조치** [후속 날짜별 증빙](STAGE2_MILESTONES.md#2026-11-23--slice-5-slice-7-and-product-completion-audit)에 구현 후보의 Android 수락 결과를 기록했다. 아래 설계와 검증 경계는 감사 당시 기준이다.
 
 ---
 
@@ -11,7 +11,7 @@
 
 | 기존 판단 | 판정 | 핵심 근거 |
 | --- | --- | --- |
-| **판단 1.** 기존 종료 코드(`host.rs`, `manager.py`)의 불완전성 | **부분 지지** | [host.rs](../../providers/chatgpt/src/host.rs) `ChildGroup::stop`은 직접 자식 `wait()`만 대기하며 PRoot 선행 사망 시 `SIGTERM` 유예·`SIGKILL` 에스컬레이션 없이 즉시 반환하고, [manager.py](../../host/chatgpt-desktop/manager.py) `finally`는 `p.poll() is not None`이면 `killpg`를 건너뛴다. `PR_SET_PDEATHSIG(SIGKILL)`은 `fork()` 시 초기화되어 PRoot 단일 PID만 사살한다. 단, 정상 종료 시 외부 수동 subreaper 하네스에 관측된 좀비 10~12개는 `ptrace_reparented` 과도기 좀비(운영에서는 PID 1이 즉시 회수)이므로 최초 사고의 생존 고아 zygote 하위 영구 좀비 24개와 동일시할 수 없다. |
+| **판단 1.** 기존 종료 코드(`host.rs`, `manager.py`)의 불완전성 | **부분 지지** | [host.rs (audit baseline)](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/providers/chatgpt/src/host.rs) `ChildGroup::stop`은 직접 자식 `wait()`만 대기하며 PRoot 선행 사망 시 `SIGTERM` 유예·`SIGKILL` 에스컬레이션 없이 즉시 반환하고, [manager.py (audit baseline)](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/host/chatgpt-desktop/manager.py) `finally`는 `p.poll() is not None`이면 `killpg`를 건너뛴다. `PR_SET_PDEATHSIG(SIGKILL)`은 `fork()` 시 초기화되어 PRoot 단일 PID만 사살한다. 단, 정상 종료 시 외부 수동 subreaper 하네스에 관측된 좀비 10~12개는 `ptrace_reparented` 과도기 좀비(운영에서는 PID 1이 즉시 회수)이므로 최초 사고의 생존 고아 zygote 하위 영구 좀비 24개와 동일시할 수 없다. |
 | **판단 2.** PRoot `PTRACE_O_EXITKILL` + `PR_SET_CHILD_SUBREAPER` 결합 | **부분 지지** (`EXITKILL` 유효 / `Subreaper` 결합 **반박**) | `PTRACE_O_EXITKILL`은 PRoot가 종료되면 추적 중인 게스트를 커널에서 종료한다. 기존 PRoot 종료 후 추적이 끊긴 zygote의 CPU 급증을 관측했다. 스핀을 일으킨 구체적 syscall은 확인하지 않았다. 반면 PRoot 자체에 `PR_SET_CHILD_SUBREAPER`를 설정하면 `--sysvipc`의 `proot --shm-helper`(비추적 double-fork, `sysvipc_shm.c:153`)가 PRoot에 재부모화되어 **PRoot(`do_wait`) ↔ `--shm-helper`(`pipe_read`) ABBA 교착**이 발생하고, `event.c:428,505`가 `last_exit_status`를 오염시킨다. |
 | **판단 3.** PRoot 업스트림 선택형 기능 단독 채택 (감독기 불필요) | **반박** | PRoot는 외부 프로세스(`Xvnc`, `openbox`, `wmctrl`)·비추적 `--shm-helper`·`<profile>.lock` `flock` 수명을 제어할 수 없으며, 내부 `Subreaper`는 `--sysvipc`와 교착한다. |
 | **판단 4.** 운영 적용 전 검증 불완전성 | **지지** | `flock` 조기 해제 및 동일 프로필 중복 기동, `--eager-host` 시그널 미등록, `axum` 드레인 지연, 유휴 중 `host_running` 거짓 고정, `wmctrl` `kill_on_drop` 부재 등 다수의 운영 수명주기 결함이 코드에서 직접 확인됐다. |
@@ -41,8 +41,8 @@
 ### [Critical 2] `SingletonLock` 무조건 삭제와 `host-supervisor` `SIGKILL` 시 동일 Chromium 프로필 이중 오픈
 
 - **소스 위치:**
-  - [providers/chatgpt/src/host.rs](../../providers/chatgpt/src/host.rs) (454–485행 `flock` 및 `SingletonLock` 삭제)
-  - [providers/chatgpt/src/driver.rs](../../providers/chatgpt/src/driver.rs) (332–362행 `restart_host`)
+  - [providers/chatgpt/src/host.rs](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/providers/chatgpt/src/host.rs) (454–485행 `flock` 및 `SingletonLock` 삭제)
+  - [providers/chatgpt/src/driver.rs](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/providers/chatgpt/src/driver.rs) (332–362행 `restart_host`)
 - **실제 실패 경로:**
   - 라이브 기기 직접 확인 결과 `SingletonLock`은 `localhost-29176`이며, `29176`은 실제 살아 있는 호스트 PID(`/usr/lib/chatgpt/ChatGPT`)와 일치한다.
   - `host-supervisor` 자체가 `SIGKILL`되면 커널이 `<profile>.lock`을 즉시 해제하지만 Electron(`29176`)은 PID 1 아래 생존한다. 새 `host-supervisor`가 `flock` 획득 직후 `SingletonLock`을 무조건 삭제하면 구세대와 신세대 Electron이 동일 `chromium/` 프로필을 동시에 열어 손상시킨다.
@@ -58,7 +58,7 @@
 ### [High 3] FD 상속 누수 (`ctrl` 채널 · `<profile>.lock` · CDP 소켓 FD 3/4)
 
 - **소스 위치:**
-  - [providers/chatgpt/src/host.rs](../../providers/chatgpt/src/host.rs) (603–695행 `dup2(source_fd, 3/4)`)
+  - [providers/chatgpt/src/host.rs](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/providers/chatgpt/src/host.rs) (603–695행 `dup2(source_fd, 3/4)`)
   - [`src/extension/sysvipc/sysvipc_shm.c:142-156`](https://github.com/termux/proot/blob/v5.1.107.102/src/extension/sysvipc/sysvipc_shm.c) (추가 FD를 닫지 않고 `execl`)
 - **실제 실패 경로:**
   - 라이브 `/proc/29170/fd`(`proot`)와 `/proc/29483/fd`(`proot --shm-helper`) 모두 동일한 CDP 소켓(`socket:[31925892]`)을 FD 3·4로 보유함을 직접 확인했다.
@@ -75,10 +75,10 @@
 ### [High 4] Provider 종료·상태 경로 및 `manager.py` 결함
 
 - **소스 위치:**
-  - [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs) (211–230행 `--eager-host` 시그널 미등록, `axum::serve` 무제한 드레인)
-  - [providers/chatgpt/src/driver.rs](../../providers/chatgpt/src/driver.rs) (50, 128–137, 171–180, 205–243행 유휴 크래시 후 `host_running` 미갱신)
-  - [providers/chatgpt/src/host.rs](../../providers/chatgpt/src/host.rs) (38–42행 `PR_SET_PDEATHSIG`, 749–770행 `wmctrl` `kill_on_drop` 부재)
-  - [host/chatgpt-desktop/manager.py](../../host/chatgpt-desktop/manager.py) (776행 `if p.poll() is None:`)
+  - [providers/chatgpt/src/main.rs](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/providers/chatgpt/src/main.rs) (211–230행 `--eager-host` 시그널 미등록, `axum::serve` 무제한 드레인)
+  - [providers/chatgpt/src/driver.rs](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/providers/chatgpt/src/driver.rs) (50, 128–137, 171–180, 205–243행 유휴 크래시 후 `host_running` 미갱신)
+  - [providers/chatgpt/src/host.rs](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/providers/chatgpt/src/host.rs) (38–42행 `PR_SET_PDEATHSIG`, 749–770행 `wmctrl` `kill_on_drop` 부재)
+  - [host/chatgpt-desktop/manager.py](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/host/chatgpt-desktop/manager.py#L776) (776행 `if p.poll() is None:`)
 - **실제 실패 경로:**
   - 열린 SSE/WebSocket 중 `sv restart`(`runit` 7초 대기) 시 `axum` 드레인에 막혀 `driver.shutdown().await` 전에 `SIGKILL`에 도달할 수 있다.
   - 유휴 중 AppHost가 죽으면 `CdpClient` 종료가 `CdpDriver`에 전파되지 않아 `/healthz`가 `host_running: true`를 계속 반환한다.
@@ -134,7 +134,7 @@
 | 구분 | 내용 |
 | --- | --- |
 | **제공된 실험 기록 의존** | 최초 사고 고아 zygote 8개·D-Bus 4개·좀비 24개, 임시 `PTRACE_O_EXITKILL` 빌드 결과, 최소 SHM 게스트 PRoot `subreaper` 교착(`do_wait`/`pipe_read`) 및 종료 코드 `42`, 순정 PRoot 최소 게스트 `SIGQUIT` 34ms 결과 |
-| **직접 확인한 코드** | [host.rs](../../providers/chatgpt/src/host.rs), [main.rs](../../providers/chatgpt/src/main.rs), [driver.rs](../../providers/chatgpt/src/driver.rs), [cdp.rs](../../providers/chatgpt/src/cdp.rs), [server.rs](../../providers/chatgpt/src/server.rs), [manager.py](../../host/chatgpt-desktop/manager.py) (`4c6dae31`); Termux PRoot `v5.1.107.102` `cli.c`, `event.c`, `tracee.c`, `ptrace.c`, `sysvipc_shm.c`, Termux `packages/proot/build.sh` |
+| **직접 확인한 코드** | [host.rs (audit baseline)](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/providers/chatgpt/src/host.rs), [main.rs](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/providers/chatgpt/src/main.rs), [driver.rs](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/providers/chatgpt/src/driver.rs), [cdp.rs](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/providers/chatgpt/src/cdp.rs), [server.rs](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/providers/chatgpt/src/server.rs), [manager.py (audit baseline)](https://github.com/humtr/codex/blob/4c6dae311c2474c4b5eb8d406a689e997dc9e25e/host/chatgpt-desktop/manager.py) (`4c6dae31`); Termux PRoot `v5.1.107.102` `cli.c`, `event.c`, `tracee.c`, `ptrace.c`, `sysvipc_shm.c`, Termux `packages/proot/build.sh` |
 | **독립 재현 · 읽기 전용 라이브 관측** | Android 14 / Linux `6.1.162`: `CLONE_NEWPID`=`EPERM`, `CLONE_NEWUSER`=`EINVAL`, cgroup 쓰기 불가, `PR_SET_CHILD_SUBREAPER(1)`=`OK`, `/proc/self/task/*/children` 부재, `pidfd_open(434)`/`pidfd_send_signal(424)`=`OK`; 라이브 `chatgpt-provider`(PID `28994`) 트리에서 `browser_crashpad_handler`(별도 SID/PGID, `ppid=1, tracer=29170`), `proot --shm-helper`(`pid=29483, ppid=1, tracer=0`, FD 3/4에 `proot`와 동일 CDP 소켓 `socket:[31925892]` 보유), `SingletonLock -> localhost-29176` 직접 확인 |
 | **추론 및 미검증 경계** | `host-supervisor` 구현체 실기기 수락 실험, 실제 Electron 고부하 중 `SIGQUIT` async-signal-safety 충돌 빈도, `SHMHELPER_DISTRIBUTE` `accept()` 경합 실측, 다기종 Android LMK 동작은 미실험 상태이며 §4 수락 실험 통과 전 운영 배포를 승인하지 않는다 |
 

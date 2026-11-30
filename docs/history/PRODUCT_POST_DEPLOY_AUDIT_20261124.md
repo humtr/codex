@@ -1,5 +1,9 @@
 # Product post-deployment audit, 2026-11-24
 
+**Non-normative dated audit.** Findings, selections, test outcomes and
+permissions refer only to this recorded subject and follow-up. They do
+not qualify later source or authorize another cutover.
+
 The audit began on `main` at `652e0c31`. It compared the product contracts,
 the source on that checkout, pinned-key GitHub release readbacks, and results
 from Termux. Versions and runtime selections are tracked in

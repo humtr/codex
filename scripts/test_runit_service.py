@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
 import hashlib
+import fcntl
+import json
 import io
 import os
 from pathlib import Path
 import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import tarfile
 import tempfile
+import textwrap
+import time
 import unittest
+from contextlib import nullcontext
+import signal
+from types import SimpleNamespace
 
 from unittest import mock
 
@@ -16,6 +26,10 @@ from scripts.runit_service import (
     main as cli_main,
     preprocess_cli_argv,
     proc_child_exes,
+    proc_start_ticks,
+    _observe_owned_processes,
+    atomic_symlink,
+    PROVIDER_ACTIVATION_PROTOCOL,
 )
 
 
@@ -68,7 +82,7 @@ class RunitSupervisionTests(unittest.TestCase):
         self._sign_test_generation(gdir, b)
         return b
 
-    def _sign_test_generation(self, gdir: Path, binary: Path, *, direct=False):
+    def _sign_test_generation(self, gdir: Path, binary: Path, *, direct=False, sequence=13, commit="a" * 40):
         signed = gdir / "signed"
         signed.mkdir(exist_ok=True)
         public = signed / "release-public-key.pem"
@@ -97,8 +111,8 @@ class RunitSupervisionTests(unittest.TestCase):
             sums.write_text(
                 "# format=codex-release-sums-v1\n"
                 f"# component={binary.name}\n"
-                "# sequence=13\n"
-                f"# commit={'a' * 40}\n"
+                f"# sequence={sequence}\n"
+                f"# commit={commit}\n"
                 + archive_entry
             )
         self._sign_manifest(sums)
@@ -121,6 +135,177 @@ class RunitSupervisionTests(unittest.TestCase):
         )
         sup.runner_current_link.symlink_to(f"generations/{version}")
         return sup
+
+    def _live_stop_fixture(self, nested=False, late=False):
+        """An owned service exits before its descendant finishes cleanup."""
+        fixture = self.root / "stop-fixture.py"
+        release = self.root / "release-descendant"
+        fixture.write_text(
+            "import json,os,subprocess,sys,time\n"
+            "from pathlib import Path\n"
+            "role,release=sys.argv[1:]\n"
+            "if role=='late':\n"
+            " print('[]',flush=True);sys.stdin.readline()\n"
+            "if role=='leaf':\n"
+            " print('[]',flush=True)\n"
+            " deadline=time.monotonic()+10\n"
+            " while not Path(release).exists() and time.monotonic()<deadline: time.sleep(.01)\n"
+            "else:\n"
+            " child_role='branch' if role=='nested' else 'leaf'\n"
+            " child=subprocess.Popen([sys.executable,'-u',__file__,child_role,release],"
+            "stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)\n"
+            " descendants=json.loads(child.stdout.readline())\n"
+            " print(json.dumps([child.pid,*descendants]),flush=True)\n"
+            " sys.stdin.readline()\n"
+            " if child_role=='branch':\n"
+            "  child.stdin.write('stop\\n');child.stdin.flush();child.wait(timeout=2)\n"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-u", str(fixture),
+             "late" if late else "nested" if nested else "direct", str(release)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        children = json.loads(process.stdout.readline())
+        identities = [(pid, proc_start_ticks(pid)) for pid in children]
+        root_ticks = proc_start_ticks(process.pid)
+        self.assertIsNotNone(root_ticks)
+        self.assertTrue(all(ticks is not None for _, ticks in identities))
+        spawned = False
+
+        def stop_parent(action, _timeout):
+            nonlocal spawned
+            self.assertEqual(action, "down")
+            if process.poll() is None:
+                if late and not spawned:
+                    process.stdin.write("spawn\n")
+                    process.stdin.flush()
+                    identities.extend((pid, proc_start_ticks(pid))
+                                      for pid in json.loads(process.stdout.readline()))
+                    self.assertTrue(all(ticks is not None for _, ticks in identities))
+                    spawned = True
+                    return
+                process.stdin.write("stop\n")
+                process.stdin.flush()
+                process.wait(timeout=2)
+
+        def inspect():
+            if late and spawned:
+                stop_parent("down", 2)
+            return ({"state": "running", "pid": process.pid, "start_ticks": root_ticks}
+                    if process.poll() is None else {"state": "stopped"})
+
+        def cleanup():
+            release.touch()
+            stop_parent("down", 2)
+            stop_parent("down", 2)
+            deadline = time.monotonic() + 3
+            while any(proc_start_ticks(pid) == ticks for pid, ticks in identities):
+                if time.monotonic() >= deadline:
+                    self.fail("owned stop fixture did not exit after releasing its cleanup gate")
+                time.sleep(.01)
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                pipe.close()
+
+        self.addCleanup(cleanup)
+        return identities, inspect, stop_parent, release
+
+    def test_direct_service_stop_waits_for_observed_descendants(self):
+        identities, inspect, stop_parent, release = self._live_stop_fixture()
+        sup = ServiceSupervisor(component="providers/chatgpt", binary_name="chatgpt-provider",
+                                service_name="chatgpt-provider", home=self.home, prefix=self.prefix)
+        with mock.patch.object(sup, "_inspect_running", side_effect=inspect), mock.patch.object(
+            sup, "_run_sv", side_effect=stop_parent,
+        ):
+            with self.assertRaisesRegex(SupervisionError, "children stopped"):
+                sup._stop_service(timeout=.1)
+            self.assertTrue(any(proc_start_ticks(pid) == ticks for pid, ticks in identities))
+            # A failed stop must not forget the children when its parent is already down.
+            with self.assertRaisesRegex(SupervisionError, "children stopped"):
+                sup._stop_service(timeout=.1)
+            release.touch()
+            sup._stop_service(timeout=2)
+
+    def test_stop_observes_child_spawned_after_initial_snapshot(self):
+        identities, inspect, stop_parent, release = self._live_stop_fixture(late=True)
+        sup = ServiceSupervisor(component="mcp/termux-shell", binary_name="termux-shell-mcp",
+                                runner_component="transport/tunnel-client", runner_binary="tunnel-client",
+                                service_name="fixture", home=self.home, prefix=self.prefix)
+        with mock.patch.object(sup, "_inspect_running", side_effect=inspect), mock.patch.object(
+            sup, "_run_sv", side_effect=stop_parent,
+        ):
+            with self.assertRaisesRegex(SupervisionError, "children stopped"):
+                sup._stop_service(timeout=.1)
+            self.assertEqual(len(identities), 1)
+            self.assertEqual(proc_start_ticks(identities[0][0]), identities[0][1])
+            release.touch()
+            sup._stop_service(timeout=2)
+
+    def test_stop_observation_retains_orphans_but_excludes_reused_parents_and_siblings(self):
+        records = {100: ("S", 1, 99), 200: ("S", 1, 20), 300: ("S", 100, 30),
+                   400: ("S", 200, 40), 500: ("S", 1, 50), 600: ("Z", 200, 60)}
+        with mock.patch("scripts.runit_service._proc_record", side_effect=records.get), mock.patch(
+            "scripts.runit_service.Path.iterdir", return_value=[Path(f"/proc/{pid}") for pid in records],
+        ):
+            observed = _observe_owned_processes({(100, 10), (200, 20)})
+        self.assertEqual(observed, {(200, 20), (400, 40)})
+
+    def test_stop_observation_rejects_unreadable_owned_process(self):
+        ticks = proc_start_ticks(os.getpid())
+        with mock.patch("scripts.runit_service.Path.read_text", side_effect=PermissionError("denied")):
+            with self.assertRaisesRegex(SupervisionError, "cannot inspect process.*denied"):
+                _observe_owned_processes({(os.getpid(), ticks)})
+
+    def test_failed_observation_preserves_newly_proved_child_ownership(self):
+        records = {100: ("S", 1, 10), 200: ("S", 100, 20), 300: ("S", 100, 30)}
+        reads = {}
+
+        def read(pid):
+            reads[pid] = reads.get(pid, 0) + 1
+            if pid == 300 and reads[pid] > 1:
+                raise SupervisionError("injected process observation failure")
+            return records.get(pid)
+
+        known = {(100, 10)}
+        with mock.patch("scripts.runit_service._proc_record", side_effect=read), mock.patch(
+            "scripts.runit_service.Path.iterdir", return_value=[Path(f"/proc/{pid}") for pid in records],
+        ):
+            with self.assertRaisesRegex(SupervisionError, "observation failure"):
+                _observe_owned_processes(known)
+        self.assertIn((200, 20), known)
+
+    def test_forced_stop_does_not_signal_replaced_service_incarnation(self):
+        for replacement in ((200, 20), (100, 11)):
+            with self.subTest(replacement=replacement):
+                sup = ServiceSupervisor(component="transport/tunnel-client", binary_name="tunnel-client",
+                                        service_name="fixture", home=self.home, prefix=self.prefix,
+                                        proc_reader=lambda _: None)
+                current = {"state": "running", "pid": 100, "start_ticks": 10}
+                actions = []
+
+                def operate(action, _timeout):
+                    actions.append(action)
+                    current.update(pid=replacement[0], start_ticks=replacement[1])
+
+                with mock.patch.object(sup, "_inspect_running", side_effect=lambda: dict(current)), mock.patch.object(
+                    sup, "_run_sv", side_effect=operate,
+                ):
+                    with self.assertRaisesRegex(SupervisionError, "incarnation changed"):
+                        sup._stop_service(timeout=0, force=True)
+                self.assertEqual(actions, ["down"])
+
+    def test_service_stop_waits_for_observed_grandchild_after_both_parents_exit(self):
+        identities, inspect, stop_parent, release = self._live_stop_fixture(nested=True)
+        sup = ServiceSupervisor(component="transport/tunnel-client", binary_name="tunnel-client",
+                                service_name="fixture", home=self.home, prefix=self.prefix)
+        with mock.patch.object(sup, "_inspect_running", side_effect=inspect), mock.patch.object(
+            sup, "_run_sv", side_effect=stop_parent,
+        ):
+            with self.assertRaisesRegex(SupervisionError, "children stopped"):
+                sup._stop_service(timeout=.1)
+            self.assertIsNone(proc_start_ticks(identities[0][0]))
+            self.assertEqual(proc_start_ticks(identities[1][0]), identities[1][1])
+            release.touch()
+            sup._stop_service(timeout=2)
 
     def test_runner_generation_accepts_archive_and_direct_binary_signatures(self):
         binary = self._install_gen("v0.0.21-aabbccdd")
@@ -252,16 +437,33 @@ class RunitSupervisionTests(unittest.TestCase):
                 for version in ("0.1.0-aaaaaaaa", "0.1.0-bbbbbbbb"):
                     binary = sup.generation_binary(version)
                     binary.parent.mkdir(parents=True)
-                    binary.write_bytes(version.encode())
+                    if component == "providers/chatgpt":
+                        # The Provider now requires its actual state
+                        # compatibility command even before dormant selection.
+                        data = {"activation_fence_version": PROVIDER_ACTIVATION_PROTOCOL, "writer_schema": 4,
+                                "disk_schema": 0, "state_identity": "a" * 64,
+                                "state_digest": None, "native_pending": 0,
+                                "bind": "127.0.0.1:4319", "profile_lock": None}
+                        binary.write_text(f"#!{sys.executable}\nimport sys\n"
+                                          f"assert sys.argv[1:] == ['activation-check']\n"
+                                          f"print({json.dumps(json.dumps(data))})\n# {version}\n")
+                    else:
+                        binary.write_bytes(version.encode())
                     binary.chmod(0o755)
                     self._sign_test_generation(binary.parent, binary)
                     self.assertTrue(sup.activate(version)["selected_generation"]["valid"])
-                self.assertTrue(sup.rollback()["selected_generation"]["valid"])
-                self.assertEqual(sup.selected_generation()["version"], "0.1.0-aaaaaaaa")
-                self.assertEqual(sup.selected_generation()["previous_version"], "0.1.0-bbbbbbbb")
+                if component == "providers/chatgpt":
+                    self.assertEqual(sup.selected_generation()["version"], "0.1.0-aaaaaaaa")
+                    self.assertIsNone(sup.selected_generation()["previous_version"])
+                    with self.assertRaisesRegex(SupervisionError, "no previous generation"):
+                        sup.rollback()
+                else:
+                    self.assertTrue(sup.rollback()["selected_generation"]["valid"])
+                    self.assertEqual(sup.selected_generation()["version"], "0.1.0-aaaaaaaa")
+                    self.assertEqual(sup.selected_generation()["previous_version"], "0.1.0-bbbbbbbb")
                 if wrapped:
                     self.assertTrue(sup.selected_runner_generation()["valid"])
-                enrollment = sup.enroll(exec_args=["run"])
+                enrollment = sup.enroll(exec_args=["serve" if component == "providers/chatgpt" else "run"])
                 self.assertTrue(enrollment["enrolled"])
                 expected = sup.runner_current_link / "tunnel-client" if wrapped else sup.current_link / name
                 self.assertEqual(enrollment["stable_bin"], str(expected))
@@ -479,6 +681,613 @@ class RunitSupervisionTests(unittest.TestCase):
         self.assertEqual(unknown["activation_state"], "pending_activation")
         self.assertEqual(sup._read_link_version(sup.current_link), "v0.0.20")
 
+    def _provider_fixture_source(self, sup, state, identity, bind, args, version):
+        # This signed executable fixture models only the persistence owner's
+        # response contract. The real Core census is tested in Rust, not here.
+        return (f"#!{sys.executable}\n"
+                "import sys, json, hashlib, os, fcntl, stat\nfrom pathlib import Path\n"
+                f"p=Path({str(state)!r}); root=Path({str(self.root)!r})\n"
+                f"marker_path=Path({str(sup.active_marker_path)!r})\n"
+                f"activation_path=Path({str(sup.comp_root / '.activation.lock')!r})\n"
+                f"serve_args={args!r}; identity={identity!r}; bind={bind!r}\n"
+                f"protocol={PROVIDER_ACTIVATION_PROTOCOL}\n" + textwrap.dedent('''
+            def read():
+                raw=p.read_bytes() if p.exists() else None
+                data=json.loads(raw) if raw is not None else {'schema_version':0}
+                assert data['schema_version'] in (0,3,4)
+                return raw,data
+            def probe():
+                raw,data=read()
+                lock=root/'fixture-profile.lock'
+                meta=lock.stat() if lock.exists() else None
+                return dict(activation_fence_version=protocol,writer_schema=4,
+                    disk_schema=data['schema_version'],state_identity=identity,
+                    state_digest=hashlib.sha256(raw).hexdigest() if raw is not None else None,
+                    native_pending=len(data.get('native_admissions',[])),bind=bind,
+                    profile_lock=[meta.st_dev,meta.st_ino] if meta is not None else None)
+            def write(data):
+                temp=p.with_suffix('.owned-tmp')
+                with temp.open('wb') as out:
+                    out.write(json.dumps(data,separators=(',',':')).encode())
+                    out.flush(); os.fsync(out.fileno())
+                os.replace(temp,p)
+            if sys.argv[1]=='activation-check':
+                assert sys.argv[2:]==serve_args
+                print(json.dumps(probe())); sys.exit(0)
+            assert sys.argv[1]=='activation-cutoff'
+            assert sys.argv[-len(serve_args):]==serve_args
+            options=dict(zip(sys.argv[2:-len(serve_args):2],sys.argv[3:-len(serve_args):2]))
+            assert set(options)=={'--mode','--activation-fd','--activation-id','--producer-route','--expected-state-digest'}
+            fd=int(options['--activation-fd'])
+            inherited=os.fstat(fd); named=activation_path.stat()
+            assert (inherited.st_dev,inherited.st_ino)==(named.st_dev,named.st_ino)
+            assert 'FLOCK  ADVISORY  WRITE' in Path(f'/proc/self/fdinfo/{fd}').read_text()
+            marker=json.loads(marker_path.read_text()); mode=options['--mode']
+            assert marker['phase']=='pending' and marker['activation_fence_version']==protocol
+            assert marker['component']=='providers/chatgpt'
+            assert marker['activation_id']==options['--activation-id']
+            assert marker['cutover']['producer_route']==options['--producer-route']=='stock'
+            assert marker['snapshot']['state_digest']==options['--expected-state-digest']
+            assert (mode=='prepare' and marker['stage']=='cohort_preparing') or (mode=='restore' and marker['stage']=='restoring') or (mode=='inspect' and marker['stage'] in ('cohort_preparing','prepared','rollback_verified','restoring'))
+            refs=[marker['target'],marker['rollback']]
+            image=Path(__file__)
+            assert any(ref and ref['version']==image.parent.name and ref['sha256']==hashlib.sha256(image.read_bytes()).hexdigest() for ref in refs)
+            lease=(root/'fixture-profile.lock').open('rb')
+            stat_lock=os.fstat(lease.fileno())
+            assert stat.S_ISREG(stat_lock.st_mode) and stat_lock.st_mode & 0o077 == 0
+            assert [stat_lock.st_dev,stat_lock.st_ino]==marker['cutover']['profile_lock']
+            fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            raw,data=read()
+            projection=json.dumps(dict(schema_version=3,entries=data['entries']),separators=(',',':')).encode()
+            assert hashlib.sha256(projection).hexdigest()==options['--expected-state-digest']
+            if data['schema_version']==3:
+                assert raw==projection
+                if mode=='prepare':
+                    ids=json.loads((root/'census-input.json').read_text())
+                    data=dict(schema_version=4,entries=data['entries'],producer_cohorts=[dict(activation_id=marker['activation_id'],prior_threads=ids)])
+                    write(data)
+                    with (root/'cutoff-preparations').open('a') as log: log.write(marker['activation_id']+'\\n')
+            else:
+                assert len(data['producer_cohorts'])==1
+                assert data['producer_cohorts'][0]['activation_id']==marker['activation_id']
+            cutoff=data.get('producer_cohorts',[None])[0]
+            metadata_only=set(data) in ({'schema_version','entries'},{'schema_version','entries','producer_cohorts'})
+            cutoff_digest=hashlib.sha256(json.dumps(cutoff,sort_keys=True,separators=(',',':')).encode()).hexdigest() if cutoff is not None else None
+            if cutoff_digest is not None and marker['cutover']['cutoff_digest'] is not None:
+                assert cutoff_digest==marker['cutover']['cutoff_digest']
+            if mode=='restore':
+                assert metadata_only
+                if cutoff is not None:
+                    write(dict(schema_version=3,entries=data['entries']))
+                cutoff=None; cutoff_digest=None
+            print(json.dumps(dict(activation_fence_version=protocol,activation_id=marker['activation_id'],
+                producer_route=options['--producer-route'],expected_state_digest=options['--expected-state-digest'],
+                state='prepared' if cutoff is not None else 'legacy',cutoff_digest=cutoff_digest,
+                prior_thread_count=len(cutoff['prior_threads']) if cutoff is not None else 0,
+                metadata_only=metadata_only,probe=probe())))
+        ''') + f"\n# {version}\n")
+
+    def _provider_rollback_fixture(self, *, fresh=False):
+        sup = ServiceSupervisor(
+            component="providers/chatgpt", binary_name="chatgpt-provider",
+            service_name="chatgpt-provider", home=self.home, prefix=self.prefix,
+            sv_bin=str(self.sv_bin), proc_reader=self._proc_reader,
+        )
+        state = self.root / "disposable-response-state.json"
+        (self.root / "fixture-profile").mkdir(mode=0o700)
+        (self.root / "fixture-profile.lock").touch(mode=0o600)
+        (self.root / "census-input.json").write_text('["old-thread-fixture"]')
+        if not fresh:
+            state.write_text('{"schema_version":3,"entries":[]}')
+        identity = hashlib.sha256(str(state).encode()).hexdigest()
+        fixture = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path != "/healthz":
+                    self.send_error(404)
+                    return
+                exe = fixture.root / "running-exe"
+                if not exe.exists():
+                    self.send_error(503)
+                    return
+                version = Path(exe.read_text()).parent.name
+                data = {"ok": True, "service": "chatgpt-provider"}
+                if version not in ("legacy-v3", "older-v3"):
+                    with (sup.comp_root / ".activation.lock").open("rb") as lock:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                            fenced = False
+                        except BlockingIOError:
+                            fenced = True
+                    marker = json.loads(sup.active_marker_path.read_text()) if sup.active_marker_path.exists() else {}
+                    rollback = sup._read_link_version(sup.previous_link)
+                    committed = (marker.get("phase") == "committed"
+                                 and marker.get("component_version") == version
+                                 and marker.get("component_sha256") == hashlib.sha256(Path(exe.read_text()).read_bytes()).hexdigest()
+                                 and marker.get("state_identity") == identity
+                                 and marker.get("writer_schema") == 4
+                                 and marker.get("rollback_version") == rollback
+                                 and marker.get("rollback_sha256") == (
+                                     hashlib.sha256(sup.generation_binary(rollback).read_bytes()).hexdigest() if rollback else None)
+                                 and marker.get("activation_fence_version") == PROVIDER_ACTIVATION_PROTOCOL)
+                    data.update(activation_fence_version=PROVIDER_ACTIVATION_PROTOCOL, state_identity=identity,
+                                activation_supervised=True, activation_fenced=fenced,
+                                activation_committed=committed,
+                                activation_idle=not state.exists() or not json.loads(state.read_text()).get("native_admissions"))
+                body = json.dumps(data).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        bind = f"127.0.0.1:{server.server_port}"
+        args = ["--state", str(self.root / "configured state"), "--bind", bind]
+        for version in ("legacy-v3", "older-v3", "candidate-v4", "compatible-v4"):
+            binary = sup.generation_binary(version)
+            binary.parent.mkdir(parents=True)
+            if version in ("legacy-v3", "older-v3"):
+                binary.write_text(f"#!{sys.executable}\nimport sys\n"
+                                  "print(\"chatgpt-provider: unknown subcommand 'activation-check'\", file=sys.stderr)\n"
+                                  "sys.exit(2)\n")
+            else:
+                # An executable signed fixture exercises the actual supervisor
+                # subprocess, exact run arguments, and compatibility receipt.
+                binary.write_text(self._provider_fixture_source(sup, state, identity, bind, args, version))
+            binary.chmod(0o755)
+            sequence = {"older-v3":10, "legacy-v3":11, "compatible-v4":12, "candidate-v4":13}[version]
+            self._sign_test_generation(binary.parent, binary, sequence=sequence, commit=f"{sequence:040x}")
+        # Represent the exact already-installed legacy generation, rather
+        # than asking the new supervisor to pretend the v3 image has a probe.
+        if fresh:
+            sup.current_link.symlink_to("generations/candidate-v4")
+            sup.enroll(exec_args=["serve", *args])
+        else:
+            sup.current_link.symlink_to("generations/legacy-v3")
+            sup.previous_link.symlink_to("generations/older-v3")
+            # Actual old-generation enrollment fixture, not a new enrollment.
+            sup._enroll(exec_args=["serve", *args])
+            (self.root / "running-exe").write_text(str(sup.generation_binary("legacy-v3")))
+        (self.root / "pid-seq").write_text("2000")
+        self.sv_bin.write_text(f"#!{sys.executable}\n"
+            "import sys,os,json\nfrom pathlib import Path\n"
+            f"root=Path({str(self.root)!r})\n"
+            f"current=Path({str(sup.current_link / sup.binary_name)!r})\n"
+            f"state=Path({str(state)!r})\n"
+            "with (root/'sv.log').open('a') as f: f.write(sys.argv[1]+'\\n')\n"
+            "if sys.argv[1]=='down': (root/'running-exe').unlink(missing_ok=True)\n"
+            "if sys.argv[1]=='start':\n"
+            "    image=current.resolve()\n"
+            "    with (root/'started-images').open('a') as f: f.write(image.parent.name+'\\n')\n"
+            "    (root/'running-exe').write_text(str(image))\n"
+            "    p=root/'pid-seq';p.write_text(str(int(p.read_text())+1))\n"
+            "    if (root/'fault-state').exists() and image.parent.name=='candidate-v4':\n"
+            "        data=json.loads(state.read_text());data['native_admissions']=[dict(lane_id='original-fixture')]\n"
+            "        state.write_text(json.dumps(data))\n")
+        self.sv_bin.chmod(0o755)
+        readiness = [sys.executable, "-c",
+            f"from pathlib import Path; import sys; r=Path({str(self.root)!r}); "
+            "sys.exit(int((r/'fail-readiness').exists() and 'candidate-v4' in (r/'running-exe').read_text()))"]
+        return sup, state, readiness
+
+    def _pair_activate(self, sup, readiness, **kwargs):
+        return sup.activate("candidate-v4", busy_check_cmd=["true"], readiness_cmd=readiness,
+                            allow_provider_state_upgrade=True,
+                            provider_rollback_generation="compatible-v4", provider_producer_route="stock", **kwargs)
+
+    def _assert_prepared_cutoff(self, state, original, activation_id=None):
+        raw = state.read_bytes()
+        data = json.loads(raw)
+        self.assertEqual(set(data), {"schema_version", "entries", "producer_cohorts"})
+        self.assertEqual(data["schema_version"], 4)
+        self.assertEqual(json.dumps(dict(schema_version=3, entries=data["entries"]),
+                                    separators=(",", ":")).encode(), original)
+        self.assertEqual(len(data["producer_cohorts"]), 1)
+        cutoff = data["producer_cohorts"][0]
+        self.assertEqual(cutoff["prior_threads"], ["old-thread-fixture"])
+        if activation_id is not None:
+            self.assertEqual(cutoff["activation_id"], activation_id)
+        return raw
+
+    def test_provider_legacy_upgrade_requires_authority_and_failed_start_preserves_exact_state(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        before = state.read_bytes()
+        for kwargs in ({}, {"allow_provider_state_upgrade": True},
+                       {"provider_rollback_generation": "compatible-v4"}):
+            with self.assertRaisesRegex(SupervisionError, "explicit authorization"):
+                sup.activate("candidate-v4", busy_check_cmd=["true"], readiness_cmd=readiness, **kwargs)
+        with self.assertRaisesRegex(SupervisionError, "distinct verified image"):
+            sup.activate("candidate-v4", busy_check_cmd=["true"], readiness_cmd=readiness,
+                         allow_provider_state_upgrade=True, provider_rollback_generation="candidate-v4",
+                         provider_producer_route="stock")
+        with self.assertRaisesRegex(SupervisionError, "admit the compatible Provider rollback release before"):
+            sup.activate("compatible-v4", busy_check_cmd=["true"], readiness_cmd=readiness,
+                         allow_provider_state_upgrade=True, provider_rollback_generation="candidate-v4",
+                         provider_producer_route="stock")
+        sums = sup.generation_dir("compatible-v4") / "signed/SHA256SUMS"
+        original_sums = sums.read_text()
+        try:
+            sums.write_text(original_sums.replace(f"# commit={12:040x}", f"# commit={13:040x}"))
+            self._sign_manifest(sums)
+            with self.assertRaisesRegex(SupervisionError, "distinct verified signed release"):
+                self._pair_activate(sup, readiness)
+        finally:
+            sums.write_text(original_sums)
+            self._sign_manifest(sums)
+        rejected = sup.activate("candidate-v4", busy_check_cmd=["false"], readiness_cmd=readiness,
+                                allow_provider_state_upgrade=True, provider_rollback_generation="compatible-v4",
+                                provider_producer_route="stock")
+        self.assertEqual(rejected["activation_state"], "pending_activation")
+        self.assertFalse(self.sv_log.exists())
+        self.assertEqual(sup.current_link.readlink(), Path("generations/legacy-v3"))
+        self.assertEqual(sup.previous_link.readlink(), Path("generations/older-v3"))
+        (self.root / "fail-readiness").touch()
+        with self.assertRaisesRegex(SupervisionError, "rolled back"):
+            self._pair_activate(sup, readiness, restart_timeout=0.8)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(sup.current_link.readlink(), Path("generations/legacy-v3"))
+        self.assertEqual(sup.previous_link.readlink(), Path("generations/older-v3"))
+        self.assertEqual((self.root / "started-images").read_text().splitlines(),
+                         ["compatible-v4", "candidate-v4", "legacy-v3"])
+        terminal = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(terminal["phase"], "rolled_back")
+        self.assertEqual(terminal["restored_state_digest"], hashlib.sha256(before).hexdigest())
+        self.assertEqual(sup.status(readiness_cmd=readiness)["activation_state"], "active")
+
+    def test_provider_changed_state_blocks_automatic_incompatible_rollback(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        (self.root / "fault-state").touch()
+        (self.root / "fail-readiness").touch()
+        with self.assertRaisesRegex(SupervisionError, "recovery incomplete: Provider execution facts"):
+            self._pair_activate(sup, readiness, restart_timeout=0.8)
+        self.assertEqual(sup.current_link.readlink(), Path("generations/candidate-v4"))
+        self.assertEqual(sup.previous_link.readlink(), Path("generations/compatible-v4"))
+        self.assertEqual(json.loads(state.read_text())["native_admissions"], [{"lane_id":"original-fixture"}])
+        self.assertFalse((self.root / "running-exe").exists())
+        pending = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual((pending["phase"], pending["stage"]), ("pending", "restoring"))
+        self.assertEqual(sup.status()["provider_transition"]["activation_id"], pending["activation_id"])
+        before = state.read_bytes()
+        with self.assertRaisesRegex(SupervisionError, "resume the exact pending"):
+            sup.rollback()
+        with self.assertRaisesRegex(SupervisionError, "Provider execution facts"):
+            self._pair_activate(sup, readiness)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(sup.current_link.readlink(), Path("generations/candidate-v4"))
+        self.assertEqual((self.root / "started-images").read_text().splitlines(),
+                         ["compatible-v4", "candidate-v4"])
+
+    def test_provider_committed_and_compatible_rollback_preserves_pending_admission_fences(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        before = state.read_bytes()
+        result = self._pair_activate(sup, readiness)
+        self.assertEqual(result["activation_state"], "active")
+        self._assert_prepared_cutoff(state, before)
+        self.assertEqual((self.root / "started-images").read_text().splitlines(),
+                         ["compatible-v4", "candidate-v4"])
+        marker = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(marker["phase"], "committed")
+        self.assertEqual(marker["component_version"], "candidate-v4")
+        self.assertEqual(marker["rollback_version"], "compatible-v4")
+        self.assertEqual(marker["component_sequence"], 13)
+        self.assertEqual(marker["rollback_sequence"], 12)
+        self.assertNotEqual(marker["component_commit"], marker["rollback_commit"])
+        self.assertEqual(marker["writer_schema"], 4)
+        self.assertEqual(marker["activation_fence_version"], PROVIDER_ACTIVATION_PROTOCOL)
+        data = json.loads(state.read_text())
+        data["native_admissions"] = [dict(lane_id="original-fixture")]
+        state.write_text(json.dumps(data))
+        before = state.read_bytes()
+        log = self.sv_log.read_bytes()
+        self.assertEqual(sup.rollback(busy_check_cmd=["true"], readiness_cmd=readiness)["activation_state"], "pending_activation")
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        self.assertEqual(state.read_bytes(), before)
+        # Only positive disposition of the original admission could clear
+        # the real fence. This is a disposable synthetic state fixture.
+        data["native_admissions"] = []
+        state.write_text(json.dumps(data))
+        before = state.read_bytes()
+        self.assertEqual(sup.rollback(busy_check_cmd=["true"], readiness_cmd=readiness)["activation_state"], "active")
+        self.assertEqual(sup.current_link.readlink(), Path("generations/compatible-v4"))
+        self.assertEqual(sup.rollback(busy_check_cmd=["true"], readiness_cmd=readiness)["activation_state"], "active")
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(sup.current_link.readlink(), Path("generations/candidate-v4"))
+        self.assertEqual(sup.previous_link.readlink(), Path("generations/compatible-v4"))
+        self.assertTrue(sup.generation_binary("legacy-v3").is_file())
+
+    def test_provider_interrupted_link_pair_resumes_original_transaction(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        before = state.read_bytes()
+        original_select = sup._select
+        class PowerLoss(BaseException):
+            pass
+
+        def interrupted_select(current, previous):
+            if current == "candidate-v4":
+                # Crash between the two actual pointer replacements.
+                atomic_symlink(sup.previous_link, f"generations/{previous}")
+                raise PowerLoss()
+            return original_select(current, previous)
+
+        with mock.patch.object(sup, "_select", side_effect=interrupted_select):
+            with self.assertRaises(PowerLoss):
+                self._pair_activate(sup, readiness)
+        pending = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual((pending["phase"], pending["stage"]), ("pending", "rollback_verified"))
+        self.assertEqual(sup.current_link.readlink(), Path("generations/compatible-v4"))
+        self.assertEqual(sup.previous_link.readlink(), Path("generations/compatible-v4"))
+        self.assertFalse((self.root / "running-exe").exists())
+        before = self._assert_prepared_cutoff(state, before, pending["activation_id"])
+        self.assertEqual(sup.status()["activation_state"], "pending_activation")
+        with self.assertRaisesRegex(SupervisionError, "resume the exact pending"):
+            sup.rollback()
+        with self.assertRaisesRegex(SupervisionError, "resume the exact pending"):
+            sup.activate("candidate-v4", busy_check_cmd=["true"], readiness_cmd=readiness)
+        self.assertEqual(self._pair_activate(sup, readiness)["activation_state"], "active")
+        committed = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(committed["activation_id"], pending["activation_id"])
+        self.assertEqual(committed["phase"], "committed")
+        self.assertEqual((self.root / "started-images").read_text().splitlines(),
+                         ["compatible-v4", "candidate-v4"])
+        self.assertEqual(state.read_bytes(), before)
+
+    def test_provider_interrupted_commit_resumes_without_duplicate_restart(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        before = state.read_bytes()
+        original_write = sup._write_activation_marker
+        class PowerLoss(BaseException):
+            pass
+
+        def interrupted_write(marker):
+            if marker is not None and marker["phase"] == "committed":
+                raise PowerLoss()
+            original_write(marker)
+
+        with mock.patch.object(sup, "_write_activation_marker", side_effect=interrupted_write):
+            with self.assertRaises(PowerLoss):
+                self._pair_activate(sup, readiness)
+        pending = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(pending["stage"], "rollback_verified")
+        before = self._assert_prepared_cutoff(state, before, pending["activation_id"])
+        log = self.sv_log.read_bytes()
+        self.assertEqual(sup.status()["activation_state"], "pending_activation")
+        self.assertEqual(self._pair_activate(sup, readiness)["activation_state"], "active")
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        self.assertEqual(state.read_bytes(), before)
+        committed = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(committed["activation_id"], pending["activation_id"])
+        self.assertEqual(committed["rollback_version"], "compatible-v4")
+
+    def test_provider_postcommit_error_does_not_restore_precommit_owner(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        before = state.read_bytes()
+        original_write = sup._write_activation_marker
+
+        def interrupted_fsync(marker):
+            original_write(marker)
+            if marker is not None and marker["phase"] == "committed":
+                raise OSError("injected error after commit publication")
+
+        with mock.patch.object(sup, "_write_activation_marker", side_effect=interrupted_fsync):
+            with self.assertRaisesRegex(SupervisionError, "pair committed; postcommit"):
+                self._pair_activate(sup, readiness)
+        committed = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(committed["phase"], "committed")
+        self.assertEqual(sup.current_link.readlink(), Path("generations/candidate-v4"))
+        self.assertEqual(sup.previous_link.readlink(), Path("generations/compatible-v4"))
+        self._assert_prepared_cutoff(state, before, committed["activation_id"])
+        log = self.sv_log.read_bytes()
+        self.assertEqual(self._pair_activate(sup, readiness)["activation_state"], "active")
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        self.assertEqual(json.loads(sup.active_marker_path.read_text()), committed)
+
+    def test_provider_legacy_cutoff_uses_owned_cleanup_without_an_arbitrary_busy_command(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        original = state.read_bytes()
+        result = sup.activate("candidate-v4", readiness_cmd=readiness,
+            allow_provider_state_upgrade=True, provider_rollback_generation="compatible-v4",
+            provider_producer_route="stock")
+        self.assertEqual(result["activation_state"], "active")
+        self._assert_prepared_cutoff(state, original)
+        self.assertEqual(len((self.root / "cutoff-preparations").read_text().splitlines()), 1)
+
+    def test_provider_existing_profile_lease_contention_cannot_be_replaced_by_true_guard(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        original = state.read_bytes()
+        with (self.root / "fixture-profile.lock").open("rb") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(SupervisionError, "recovery incomplete"):
+                self._pair_activate(sup, readiness)
+            self.assertEqual(state.read_bytes(), original)
+            self.assertFalse((self.root / "cutoff-preparations").exists())
+            pending = json.loads(sup.active_marker_path.read_text())
+            self.assertEqual(pending["stage"], "restoring")
+            self.assertNotIn("kill", self.sv_log.read_text().splitlines())
+        with self.assertRaisesRegex(SupervisionError, "interrupted Provider activation restored"):
+            self._pair_activate(sup, readiness)
+        self.assertEqual(state.read_bytes(), original)
+        self.assertEqual(json.loads(sup.active_marker_path.read_text())["phase"], "rolled_back")
+
+    def test_provider_profile_identity_is_pinned_before_stop(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        original = state.read_bytes()
+        original_stop = sup._stop_service
+
+        def replace_after_stop(**kwargs):
+            original_stop(**kwargs)
+            path = self.root / "fixture-profile.lock"
+            path.rename(path.with_suffix(".retained"))
+            path.touch(mode=0o600)
+
+        with mock.patch.object(sup, "_stop_service", side_effect=replace_after_stop):
+            with self.assertRaisesRegex(SupervisionError, "profile lease identity is unconfirmed"):
+                self._pair_activate(sup, readiness)
+        self.assertEqual(state.read_bytes(), original)
+        self.assertFalse((self.root / "cutoff-preparations").exists())
+        self.assertFalse((self.root / "started-images").exists())
+        self.assertEqual(json.loads(sup.active_marker_path.read_text())["stage"], "restoring")
+
+    def test_provider_missing_profile_lease_is_rejected_before_pending_or_stop(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        original = state.read_bytes()
+        (self.root / "fixture-profile.lock").unlink()
+        with self.assertRaisesRegex(SupervisionError, "existing profile lease identity"):
+            self._pair_activate(sup, readiness)
+        self.assertEqual(state.read_bytes(), original)
+        self.assertFalse(sup.active_marker_path.exists())
+        self.assertFalse(self.sv_log.exists())
+
+    def test_provider_lost_prepare_receipt_reuses_cutoff_without_rescanning(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        original = state.read_bytes()
+        invoke = sup._provider_cutoff
+        class PowerLoss(BaseException):
+            pass
+
+        def lose_result(generation, tx, mode, fd):
+            result = invoke(generation, tx, mode, fd)
+            if mode == "prepare":
+                raise PowerLoss()
+            return result
+
+        with mock.patch.object(sup, "_provider_cutoff", side_effect=lose_result):
+            with self.assertRaises(PowerLoss):
+                self._pair_activate(sup, readiness)
+        pending = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(pending["stage"], "cohort_preparing")
+        self.assertIsNone(pending["cutover"]["after"])
+        prepared = self._assert_prepared_cutoff(state, original, pending["activation_id"])
+        (self.root / "census-input.json").write_text('["old-thread-fixture","later-thread"]')
+        self.assertEqual(self._pair_activate(sup, readiness)["activation_state"], "active")
+        self.assertEqual(state.read_bytes(), prepared)
+        self.assertEqual((self.root / "cutoff-preparations").read_text().splitlines(), [pending["activation_id"]])
+
+    def test_provider_restore_crash_after_old_bytes_finishes_only_original_rollback(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        original = state.read_bytes()
+        (self.root / "fail-readiness").touch()
+        write = sup._write_activation_marker
+        class PowerLoss(BaseException):
+            pass
+
+        def lose_terminal(marker):
+            if marker and marker["phase"] == "rolled_back":
+                raise PowerLoss()
+            write(marker)
+
+        with mock.patch.object(sup, "_write_activation_marker", side_effect=lose_terminal):
+            with self.assertRaises(PowerLoss):
+                self._pair_activate(sup, readiness, restart_timeout=0.4)
+        pending = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(pending["stage"], "restoring")
+        self.assertEqual(state.read_bytes(), original)
+        self.assertFalse((self.root / "running-exe").exists())
+        (self.root / "census-input.json").write_text('["later-thread"]')
+        with self.assertRaisesRegex(SupervisionError, "interrupted Provider activation restored"):
+            self._pair_activate(sup, readiness)
+        terminal = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual((terminal["phase"], terminal["activation_id"]), ("rolled_back", pending["activation_id"]))
+        self.assertEqual((self.root / "cutoff-preparations").read_text().splitlines(), [pending["activation_id"]])
+        self.assertEqual(state.read_bytes(), original)
+
+    def test_provider_terminal_rollback_precedes_old_restart_and_new_cutoff_has_new_identity(self):
+        sup, state, readiness = self._provider_rollback_fixture()
+        original = state.read_bytes()
+        (self.root / "fail-readiness").touch()
+        write = sup._write_activation_marker
+        class PowerLoss(BaseException):
+            pass
+
+        def lose_restart(marker):
+            write(marker)
+            if marker and marker["phase"] == "rolled_back":
+                raise PowerLoss()
+
+        with mock.patch.object(sup, "_write_activation_marker", side_effect=lose_restart):
+            with self.assertRaises(PowerLoss):
+                self._pair_activate(sup, readiness, restart_timeout=0.4)
+        terminal = json.loads(sup.active_marker_path.read_text())
+        self.assertEqual(terminal["phase"], "rolled_back")
+        self.assertEqual(state.read_bytes(), original)
+        self.assertFalse((self.root / "running-exe").exists())
+        profile = self.root / "fixture-profile.lock"
+        pinned = profile.stat()
+        self.assertEqual(terminal["profile_lock"], [pinned.st_dev, pinned.st_ino])
+        retained = profile.with_suffix(".retained")
+        profile.rename(retained)
+        profile.touch(mode=0o600)
+        with self.assertRaisesRegex(SupervisionError, "terminal Provider rollback profile lease identity differs"):
+            self._pair_activate(sup, readiness)
+        self.assertFalse((self.root / "running-exe").exists())
+        self.assertEqual(json.loads(sup.active_marker_path.read_text()), terminal)
+        self.assertEqual(state.read_bytes(), original)
+        profile.unlink()
+        retained.rename(profile)
+        (self.root / "fail-readiness").unlink()
+        with self.assertRaisesRegex(SupervisionError, "interrupted Provider activation restored"):
+            self._pair_activate(sup, readiness)
+        self.assertEqual(json.loads(sup.active_marker_path.read_text()), terminal)
+        # Model a subsequent legitimate old-owner write after reopening. The
+        # terminal digest is historical proof, never a request to rewind it.
+        later = b'{"schema_version":3,"entries":[["retained",{"value":1}]]}'
+        state.write_bytes(later)
+        self.assertEqual(self._pair_activate(sup, readiness)["activation_state"], "active")
+        committed = json.loads(sup.active_marker_path.read_text())
+        self.assertNotEqual(committed["activation_id"], terminal["activation_id"])
+        self._assert_prepared_cutoff(state, later, committed["activation_id"])
+        self.assertEqual((self.root / "cutoff-preparations").read_text().splitlines(),
+                         [terminal["activation_id"], committed["activation_id"]])
+
+    def test_provider_cutoff_requires_protocol_three_and_keeps_profile_identity_out_of_normal_state_digest(self):
+        probe = {"activation_fence_version": PROVIDER_ACTIVATION_PROTOCOL, "writer_schema": 9,
+                 "disk_schema": 0, "state_identity": "a" * 64, "state_digest": None,
+                 "native_pending": 0, "bind": "127.0.0.1:4319", "profile_lock": None}
+        self.assertEqual(ServiceSupervisor._provider_validate_probe(probe), probe)
+        self.assertTrue(ServiceSupervisor._provider_same_state(probe, dict(probe, profile_lock=[1, 2])))
+        with self.assertRaisesRegex(SupervisionError, "invalid Provider compatibility receipt"):
+            ServiceSupervisor._provider_validate_probe(dict(probe, activation_fence_version=2))
+
+    def test_provider_initial_enrollment_and_stopped_selection_require_explicit_start(self):
+        sup, state, readiness = self._provider_rollback_fixture(fresh=True)
+        self.assertTrue((sup.service_dir / "down").is_file())
+        self.assertEqual(sup.status()["activation_state"], "stopped")
+        self.assertEqual(sup.activate("candidate-v4")["activation_state"], "stopped")
+        self.assertFalse(self.sv_log.exists())
+        self.assertEqual(sup.activate("candidate-v4", readiness_cmd=readiness,
+                                      start_provider=True)["activation_state"], "active")
+        self.assertFalse((sup.service_dir / "down").exists())
+        self.assertFalse(state.exists())
+        committed = json.loads(sup.active_marker_path.read_text())
+        self.assertIsNone(committed["rollback_version"])
+        with sup._activation_lock():
+            sup._stop_service(timeout=2)
+        (sup.service_dir / "down").write_text("user stop policy")
+        state.write_text('{"schema_version":4,"entries":[],"native_admissions":[{"lane_id":"retained"}]}')
+        before = state.read_bytes()
+        log = self.sv_log.read_bytes()
+        self.assertEqual(sup.activate("compatible-v4")["activation_state"], "pending_activation")
+        self.assertEqual(sup.current_link.readlink(), Path("generations/candidate-v4"))
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        # Restarting the same committed image must not lose an unresolved
+        # admission. Replacing it is blocked until the actual owner settles.
+        self.assertEqual(sup.activate("candidate-v4", readiness_cmd=readiness,
+                                      start_provider=True)["activation_state"], "active")
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(json.loads(sup.active_marker_path.read_text()), committed)
+        self.assertEqual((sup.service_dir / "down").read_text(), "user stop policy")
+        self.assertEqual(sup.activate("compatible-v4", busy_check_cmd=["true"],
+                                      readiness_cmd=readiness)["activation_state"], "pending_activation")
+        self.assertEqual(state.read_bytes(), before)
+
     def test_failed_readiness_automatically_rolls_back_and_preserves_prior_previous(self):
         self._install_gen("v0.0.19", b"bin-19")
         b20 = self._install_gen("v0.0.20", b"bin-20")
@@ -561,6 +1370,72 @@ class RunitSupervisionTests(unittest.TestCase):
             ]
         )
         self.assertEqual(rc, 0)
+
+    def test_mcp_enrollment_disables_codex_bridge_through_generated_run(self):
+        runner = (
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "print(json.dumps({'args': sys.argv[1:], 'policy': os.environ.get('ADMIN_UI_CODEX_ENABLED')}))\n"
+        ).encode()
+        self._install_gen("mcp-policy-runner", runner)
+        self._sup().activate("mcp-policy-runner")
+        for short, binary in (("shell", "termux-shell-mcp"), ("codex", "termux-codex-mcp"),
+                              ("chatgpt", "termux-chatgpt-mcp"), ("orch", "termux-orch")):
+            with self.subTest(component=short):
+                component = "mcp/termux-" + short
+                gdir = self.home / ".local/lib/codex" / component / "generations/mcp-policy"
+                gdir.mkdir(parents=True)
+                image = gdir / binary
+                image.write_bytes(b"unused MCP fixture")
+                image.chmod(0o700)
+                self._sign_test_generation(gdir, image)
+                sup = ServiceSupervisor(
+                    component=component, binary_name=binary,
+                    runner_component="transport/tunnel-client", runner_binary="tunnel-client",
+                    service_name="termux-" + short + "-tunnel", home=self.home, prefix=self.prefix,
+                    sv_bin=str(self.sv_bin), proc_reader=self._proc_reader,
+                )
+                sup.activate("mcp-policy")
+                profile = str(self.root / "existing-user-config.yaml")
+                args = ["run", "--config", profile, "--admin-ui.codex-enabled=false"]
+                with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "false"}):
+                    sup.enroll(exec_args=args)
+                script = sup.service_dir / "run"
+                result = subprocess.run(["sh", str(script)], text=True, capture_output=True, check=True)
+                self.assertEqual(json.loads(result.stdout)["args"], [
+                    "run", "--admin-ui.codex-enabled=false", "--config", profile])
+                # Refusals preserve the established enrollment and selection.
+                before = script.read_bytes()
+                current = os.readlink(sup.current_link)
+                for bad_args, bad_env in (
+                    (["run", "--admin-ui.codex-enabled=true"], {}),
+                    (["run", "--admin-ui.codex-enabled"], {}),
+                    (["run", "--admin-ui.codex-enabled=maybe"], {}),
+                    (["run", "--", "--admin-ui.codex-enabled=false"], {}),
+                    (["codex", "status"], {}),
+                    (["run"], {"ADMIN_UI_CODEX_ENABLED": "true"}),
+                    (["run"], {"ADMIN_UI_CODEX_ENABLED": "maybe"}),
+                ):
+                    with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "false"}):
+                        with self.assertRaisesRegex(SupervisionError, "MCP tunnel enrollment"):
+                            sup.enroll(exec_args=bad_args, extra_env=bad_env)
+                    self.assertEqual(script.read_bytes(), before)
+                    self.assertEqual(os.readlink(sup.current_link), current)
+                with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "true"}):
+                    with self.assertRaisesRegex(SupervisionError, "ADMIN_UI_CODEX_ENABLED"):
+                        sup.enroll(exec_args=["run"])
+                self.assertEqual(script.read_bytes(), before)
+                self.assertFalse(Path(profile).exists())
+
+    def test_direct_transport_enrollment_preserves_explicit_codex_bridge(self):
+        self._install_gen("explicit-codex")
+        sup = self._sup()
+        sup.activate("explicit-codex")
+        sup.enroll(exec_args=["run", "--admin-ui.codex-enabled=true"],
+                   extra_env={"ADMIN_UI_CODEX_ENABLED": "true"})
+        script = (sup.service_dir / "run").read_text()
+        self.assertIn("--admin-ui.codex-enabled=true", script)
+        self.assertNotIn("--admin-ui.codex-enabled=false", script)
 
     def test_runner_wrapped_mcp_service_activation_pending_and_rollback(self):
         # Install tunnel-client runner + two MCP binary generations
@@ -811,6 +1686,22 @@ class RunitSupervisionTests(unittest.TestCase):
         }
         fail_service = {"name": None}
         events: list[tuple] = []
+        state_root = self.home / ".local/state/codex/orchestration"
+        state_root.mkdir(parents=True, mode=0o700)
+        schema = state_root / "fixture-schema"
+        schema.write_text("v1")
+        reader_checks = []
+        incompatible = {"reader": None}
+        health_root = self.home / ".local/state/codex/services/termux-orch-relay"
+        health_root.mkdir(parents=True)
+        (health_root / "health.url").write_text("http://127.0.0.1:43210")
+        health_body = {"service": "termux-orch-relay", "state_root": str(state_root)}
+        def fake_health(*args, **kwargs):
+            self.assertEqual(args[:2], ("127.0.0.1", 43210))
+            connection = mock.Mock()
+            connection.getresponse.return_value.status = 200
+            connection.getresponse.return_value.read.return_value = json.dumps(health_body).encode()
+            return connection
 
         sv_orch = self.prefix / "bin/sv-orch"
         sv_orch.write_text("#!/bin/sh\nexit 0\n")
@@ -832,6 +1723,14 @@ class RunitSupervisionTests(unittest.TestCase):
         real_run = sp.run
 
         def fake_run(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and len(cmd) == 2 and cmd[1] == "status" and cmd[0] in {
+                    str(o1), str(o2), str(o3)}:
+                self.assertEqual(kwargs["env"]["ORCH_STATE_DIR"], str(state_root))
+                reader_checks.append((cmd[0], schema.read_text()))
+                if cmd[0] == incompatible["reader"] and schema.read_text() != "v1":
+                    return sp.CompletedProcess(cmd, 1, "", "unsupported Work schema")
+                return sp.CompletedProcess(cmd, 0, json.dumps({
+                    "state_root": str(state_root), "total_works": 1, "active_works": 1}), "")
             if isinstance(cmd, list) and len(cmd) >= 3 and cmd[0] == str(sv_orch):
                 act = cmd[1]
                 svc_name = Path(cmd[2]).name
@@ -841,6 +1740,12 @@ class RunitSupervisionTests(unittest.TestCase):
                     live[svc_name]["state"] = "stopped"
                     live[svc_name]["pid"] = None
                 elif not (fail_service["name"] == svc_name and cur_target == str(o3)):
+                    if svc_name == "termux-orch-relay":
+                        if cur_target == str(o3):
+                            schema.write_text("round-v1")
+                        new_health = health_root / "health.next"
+                        new_health.write_text("http://127.0.0.1:43210")
+                        new_health.replace(health_root / "health.url")
                     live[svc_name]["state"] = "running"
                     live[svc_name]["pid"] = (live[svc_name]["pid"] or 7000) + 10
                     live[svc_name]["ticks"] += 100
@@ -872,12 +1777,19 @@ class RunitSupervisionTests(unittest.TestCase):
             sv_bin=str(sv_orch),
             proc_reader=reader,
         )
-        orch_sup.activate("0.1.0")
-        orch_sup.enroll(exec_args=["mcp"])
+        with mock.patch("scripts.runit_service.subprocess.run", side_effect=fake_run):
+            orch_sup.activate("0.1.0")
+        orch_sup.enroll(exec_args=["run"])
         relay_sup.enroll(exec_args=["relay"])
         self.assertEqual(orch_sup.status()["activation_state"], "active")
 
-        with mock.patch("scripts.runit_service.subprocess.run", side_effect=fake_run):
+        with (mock.patch("scripts.runit_service.subprocess.run", side_effect=fake_run),
+              mock.patch("scripts.runit_service.http.client.HTTPConnection", side_effect=fake_health)):
+            health_body["state_root"] = str(state_root / "wrong")
+            with self.assertRaisesRegex(SupervisionError, "state root mismatch"):
+                orch_sup.activate("0.1.0-new", busy_check_cmd=["true"], restart_timeout=1.0)
+            self.assertEqual(events, [])
+            health_body["state_root"] = str(state_root)
             st_ok = orch_sup.activate("0.1.0-new", busy_check_cmd=["true"], restart_timeout=1.0)
             self.assertEqual(st_ok["activation_state"], "active")
             self.assertEqual(st_ok["running_generation"]["version"], "0.1.0-new")
@@ -907,6 +1819,374 @@ class RunitSupervisionTests(unittest.TestCase):
             self.assertEqual(live["termux-orch-tunnel"]["child_exes"], [str(o2)])
             self.assertEqual(live["termux-orch-relay"]["exe"], str(o2))
             self.assertEqual(o3.exists(), True)
+            # A prior reader may work before a candidate writes its new
+            # schema and fail only after partial startup. It must never be
+            # selected or started merely because its old /readyz says ready.
+            schema.write_text("v1")
+            incompatible["reader"] = str(o2)
+            events.clear()
+            reader_checks.clear()
+            with self.assertRaisesRegex(SupervisionError, "recovery incomplete.*compatibility"):
+                orch_sup.activate("0.1.0-bad", busy_check_cmd=["true"], restart_timeout=0.4)
+            self.assertEqual(schema.read_text(), "round-v1")
+            self.assertIn((str(o2), "v1"), reader_checks)
+            self.assertIn((str(o2), "round-v1"), reader_checks)
+            self.assertEqual(os.readlink(orch_sup.current_link), "generations/0.1.0-bad")
+            self.assertEqual(live["termux-orch-tunnel"]["state"], "stopped")
+            self.assertEqual(live["termux-orch-relay"]["state"], "stopped")
+            self.assertFalse(any(act == "start" and ver == "generations/0.1.0-new"
+                                 for _, act, ver in events))
+            events.clear()
+            with self.assertRaisesRegex(SupervisionError, "compatibility"):
+                orch_sup.rollback(busy_check_cmd=["true"], restart_timeout=0.4)
+            self.assertEqual(events, [])
+            self.assertEqual(os.readlink(orch_sup.current_link), "generations/0.1.0-bad")
+
+
+class IdleMcpRetirementTests(unittest.TestCase):
+    """Receipt/authority counterexamples; real kernel/R/C crash proof is separate."""
+    setUp = RunitSupervisionTests.setUp
+    _install_gen = RunitSupervisionTests._install_gen
+    _sign_test_generation = RunitSupervisionTests._sign_test_generation
+    _sign_manifest = RunitSupervisionTests._sign_manifest
+    _runner_selection = RunitSupervisionTests._runner_selection
+
+    def fixture(self, stage="holding", *, want="u", leaf=True):
+        runner = self._install_gen("runner")
+        sup = self._runner_selection("runner")
+        for version in ("R", "C"):
+            binary = sup.generation_binary(version)
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+            binary.chmod(0o700)
+            self._sign_test_generation(binary.parent, binary)
+        sup.current_link.symlink_to("generations/R")
+        sup.previous_link.symlink_to("generations/C")
+        sup.service_dir.mkdir(parents=True)
+        (sup.service_dir / "run").write_text("#!/bin/sh\nexit 0\n")
+        owner = {"pid": 1001, "start_ticks": 500, "exe": str(runner),
+                 "sha256": hashlib.sha256(runner.read_bytes()).hexdigest()}
+        child = {"pid": 1002, "start_ticks": 501, "exe": str(sup.generation_binary("R")),
+                 "sha256": hashlib.sha256(sup.generation_binary("R").read_bytes()).hexdigest(),
+                 "stdin": "pipe:[123]", "syscall": ["0", "0x0", "0x1", "0x2000", "0x0", "0x0", "0x0", "0x2", "0x3"]}
+        tx = {"protocol": 1, "id": "a" * 32, "stage": stage, "boot_id": sup._boot_id(),
+              "service": sup._service_identity(), "target": sup._image_ref(sup._component_generation("C")),
+              "prior": sup._image_ref(sup._component_generation("R")), "previous": "C", "selection": "R",
+              "runner_selection": sup._image_ref(sup.selected_runner_generation()),
+              "running": [{"service": sup.service_name, "pid": 1001, "start_ticks": 500,
+                           "exe": str(runner), "publishes_health_url": False,
+                           "component_children": [str(sup.generation_binary("R"))]}],
+              "owner": owner, "leaf": child if leaf else None, "want": want}
+        sup._write_activation_marker({"component": sup.component, "retirement": tx})
+        self.assertEqual(sup._read_retirement(), tx)
+        return sup, tx
+
+    def test_scope_and_cli_boundary_do_not_broaden_control(self):
+        for component, binary in (("providers/chatgpt", "chatgpt-provider"), ("transport/tunnel-client", "tunnel-client")):
+            sup = ServiceSupervisor(component=component, binary_name=binary, service_name="test",
+                home=self.home, prefix=self.prefix)
+            with self.assertRaisesRegex(SupervisionError, "known runner-backed"):
+                sup.activate("target", retire_idle_mcp=True)
+        self.assertEqual(preprocess_cli_argv(["activate", "C", "--busy-check-cmd", "true", "--retire-idle-mcp"]),
+                         ["activate", "C", "--busy-check-cmd=true", "--retire-idle-mcp"])
+
+    def test_pending_status_survives_active_companion(self):
+        sup, tx = self.fixture()
+        sup.companion_services = ("termux-orch-relay",)
+        before = dict(tx["running"][0], enrolled=True, state="running")
+        companion = SimpleNamespace(_status=lambda *_args: {"activation_state": "active"})
+        with mock.patch.object(sup, "_read_retirement", return_value=tx), \
+                mock.patch.object(sup, "_inspect_running", return_value=before), \
+                mock.patch.object(sup, "_child_exes_for", return_value=before["component_children"]), \
+                mock.patch.object(sup, "_runner_matches_selected_component", return_value=(True, "R")), \
+                mock.patch.object(sup, "_companions", return_value=[companion]):
+            result = sup.status()
+        self.assertEqual(result["activation_state"], "pending_activation")
+        self.assertEqual(result["retirement"]["id"], tx["id"])
+
+    def test_holding_cont_cancels_pending_stop_and_only_initial_hold_clears(self):
+        for stage in ("holding", "holding_attempted"):
+            with self.subTest(stage=stage):
+                if stage == "holding":
+                    sup, tx = self.fixture(stage)
+                else:
+                    tx = dict(tx, stage=stage)
+                    sup._write_activation_marker({"component": sup.component, "retirement": tx})
+                with mock.patch.object(sup, "_retirement_alive", return_value=True), \
+                        mock.patch.object(sup, "_runit_status", return_value={"pid": 1001, "state": 1, "want": "u"}), \
+                        mock.patch("scripts.runit_service._process_handle", side_effect=[nullcontext(41), nullcontext(42)]), \
+                        mock.patch("scripts.runit_service._pidfd_signal") as send, \
+                        mock.patch("scripts.runit_service._all_tasks_stopped", side_effect=AssertionError("no T prerequisite")):
+                    result = sup._restore_holding(tx)
+                self.assertEqual(send.call_args_list, [mock.call(42, signal.SIGCONT), mock.call(41, signal.SIGCONT)])
+                self.assertEqual(os.readlink(sup.current_link), "generations/R")
+                if stage == "holding":
+                    self.assertIsNone(result)
+                    self.assertIsNone(sup._read_retirement())
+                else:
+                    self.assertEqual(result["stage"], "holding_attempted")
+                    self.assertIsNone(result["leaf"])
+                    self.assertEqual(result["target"], tx["target"])
+                    self.assertEqual(result["running"], tx["running"])
+
+    def test_gone_initial_owner_without_leaf_cancels_only_the_precommit(self):
+        sup, initial = self.fixture(leaf=False)
+        for stage, pinned in (("holding", False), ("holding", True), ("holding_attempted", False)):
+            with self.subTest(stage=stage, pinned=pinned):
+                tx = dict(initial, stage=stage)
+                if pinned:
+                    tx["leaf"] = {"pid": 1002, "start_ticks": 501, "exe": str(sup.generation_binary("R")),
+                        "sha256": "b" * 64, "stdin": "pipe:[123]", "syscall": ["0"] * 9}
+                sup._write_activation_marker({"component": sup.component, "retirement": tx})
+                before = sup.active_marker_path.read_bytes()
+                with mock.patch.object(sup, "_retirement_alive", return_value=False), \
+                        mock.patch.object(sup, "_runit_status") as observe, \
+                        mock.patch.object(sup, "_run_sv") as run_sv, \
+                        mock.patch("scripts.runit_service._pidfd_signal") as send:
+                    if stage == "holding" and not pinned:
+                        self.assertIsNone(sup._restore_holding(tx))
+                        self.assertIsNone(sup._read_retirement())
+                    else:
+                        with self.assertRaisesRegex(SupervisionError, "owner exited"):
+                            sup._restore_holding(tx)
+                        self.assertEqual(before, sup.active_marker_path.read_bytes())
+                observe.assert_not_called()
+                run_sv.assert_not_called()
+                send.assert_not_called()
+                self.assertEqual(os.readlink(sup.current_link), "generations/R")
+                self.assertEqual(os.readlink(sup.previous_link), "generations/C")
+
+    def test_arm64_stopped_read_requires_the_exact_saved_restart_frame(self):
+        sup, tx = self.fixture()
+        saved = ["63", "0x0", "0x1000", "0x2000", "0x0", "0x0", "0x0", "0x8000", "0x9004"]
+        pin = dict(tx["leaf"], syscall=saved)
+        cases = [
+            ("read", saved, "do_signal_stop", "aarch64", True),
+            ("restart", ["-1", "0x8000", "0x9000"], "do_signal_stop", "aarch64", True),
+            ("wrong-sp", ["-1", "0x8010", "0x9000"], "do_signal_stop", "aarch64", False),
+            ("wrong-pc", ["-1", "0x8000", "0x9004"], "do_signal_stop", "aarch64", False),
+            ("wrong-width", ["-1", "0x8000", "0x9002"], "do_signal_stop", "aarch64", False),
+            ("wrong-stop", ["-1", "0x8000", "0x9000"], "pipe_read", "aarch64", False),
+            ("unsupported", ["-1", "0x8000", "0x9000"], "do_signal_stop", "riscv64", False),
+            ("generic", ["-1"], "do_signal_stop", "aarch64", False),
+            ("other-fd", ["63", "0x1", *saved[2:]], "do_signal_stop", "aarch64", False),
+        ]
+        for name, frame, wchan, machine, accepted in cases:
+            with self.subTest(name=name):
+                def read(path, *_args, **_kwargs):
+                    if path.name == "status":
+                        return "TracerPid:\t0\nSigBlk:\t0\nSigIgn:\t0\nSigCgt:\t0\n"
+                    return " ".join(frame) if path.name == "syscall" else wchan
+
+                with mock.patch("scripts.runit_service.proc_start_ticks", return_value=pin["start_ticks"]), \
+                        mock.patch("scripts.runit_service.proc_children", return_value=[]), \
+                        mock.patch("pathlib.Path.iterdir", return_value=iter([Path(str(pin["pid"]))])), \
+                        mock.patch("pathlib.Path.read_text", read), \
+                        mock.patch("scripts.runit_service.platform.machine", return_value=machine), \
+                        mock.patch("scripts.runit_service.os.readlink", return_value=pin["stdin"]), \
+                        mock.patch("scripts.runit_service._all_tasks_stopped", return_value=True):
+                    if accepted:
+                        self.assertEqual(sup._idle_boundary(pin, stopped=True),
+                                         {"stdin": pin["stdin"], "syscall": saved})
+                    else:
+                        with self.assertRaises(SupervisionError):
+                            sup._idle_boundary(pin, stopped=True)
+
+    def test_pipe_writer_observation_refuses_a_second_live_writer(self):
+        sup, _tx = self.fixture()
+        read_fd, write_fd = os.pipe()
+        child = None
+        try:
+            pipe = os.readlink(f"/proc/self/fd/{read_fd}")
+            expected = {(os.getpid(), proc_start_ticks(os.getpid()))}
+            actual_entries = Path.iterdir
+
+            def owned_entries(path):
+                # Only the namespace inventory is a fixture. Every task, FD,
+                # flag and incarnation below these owned TGIDs is real.
+                if str(path) == "/proc":
+                    return iter([Path(f"/proc/{os.getpid()}")] +
+                                ([Path(f"/proc/{child.pid}")] if child is not None else []))
+                return actual_entries(path)
+
+            with mock.patch("pathlib.Path.iterdir", owned_entries):
+                self.assertEqual(sup._pipe_writers(pipe), expected)
+                child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],
+                                         stdin=subprocess.PIPE, pass_fds=(write_fd,))
+                with self.assertRaisesRegex(SupervisionError, "sole writer"):
+                    sup._require_pipe_writers(pipe, expected)
+        finally:
+            if child is not None:
+                child.communicate(b"x", timeout=3)
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def test_pipe_writer_exit_is_positive_but_unknown_identity_or_work_bound_is_not_absence(self):
+        pipe = "pipe:[123]"
+        for failure in ("permission", "exited", "leader_exit", "reused_pid", "reused_group",
+                        "reused_exited_pid", "changed_fd", "bound", "final_bound"):
+            with self.subTest(failure=failure):
+                def entries(path):
+                    if str(path) == "/proc":
+                        return iter([Path("/proc/1001")])
+                    if path.name == "task":
+                        return iter(([Path("/proc/1001/task/1001")] if failure == "leader_exit" else []) +
+                                    [Path("/proc/1001/task/1002")])
+                    return iter([Path("/proc/1001/task/1002/fd/8")])
+
+                links = PermissionError(13, "unknown FD") if failure in ("permission", "exited", "reused_exited_pid") else [pipe, "pipe:[999]" if failure == "changed_fd" else pipe]
+                calls = {1001: 0, 1002: 0, "clock": 0}
+
+                def record(pid):
+                    calls[pid] += 1
+                    if pid == 1001:
+                        return ("Z" if failure == "leader_exit" else "S", 1,
+                                501 if failure == "reused_group" and calls[pid] > 1 else 500)
+                    if calls[pid] == 1:
+                        return "S", 1, 501
+                    if failure == "exited":
+                        return None
+                    return ("Z" if failure == "reused_exited_pid" else "S", 1,
+                            502 if failure in ("reused_pid", "reused_exited_pid") else 501)
+
+                def clock():
+                    calls["clock"] += 1
+                    return 3 if ((failure == "bound" and calls["clock"] > 1) or
+                                 (failure == "final_bound" and calls[1001] > 1)) else 0
+
+                with mock.patch("pathlib.Path.iterdir", entries), \
+                        mock.patch("pathlib.Path.read_text", return_value="flags:\t01\n"), \
+                        mock.patch("scripts.runit_service.os.readlink", side_effect=links), \
+                        mock.patch("scripts.runit_service._proc_record", side_effect=record), \
+                        mock.patch("scripts.runit_service.time.monotonic", side_effect=clock):
+                    if failure in ("exited", "leader_exit"):
+                        self.assertEqual(ServiceSupervisor._pipe_writers(pipe),
+                                         set() if failure == "exited" else {(1001, 500)})
+                    else:
+                        with self.assertRaises((OSError, SupervisionError)):
+                            ServiceSupervisor._pipe_writers(pipe)
+
+    def test_retiring_requires_a_successful_durability_barrier(self):
+        sup, tx = self.fixture("retiring")
+        before = sup.active_marker_path.read_bytes()
+        with mock.patch("scripts.runit_service.fsync_dir", side_effect=OSError(5, "persistent fsync failure")), \
+                mock.patch.object(sup, "_run_sv") as run_sv, \
+                mock.patch("scripts.runit_service._pidfd_signal") as send:
+            with self.assertRaises(OSError):
+                sup._complete_retirement(tx, .1)
+            with self.assertRaises(OSError):
+                sup._resume_retirement(True, .1)
+        run_sv.assert_not_called()
+        send.assert_not_called()
+        self.assertEqual(before, sup.active_marker_path.read_bytes())
+
+    def test_rename_acknowledgement_loss_is_read_back_without_old_phase_cleanup(self):
+        sup, tx = self.fixture()
+        replacement = dict(tx, stage="retiring")
+        original = sup._write_activation_marker
+
+        def write_then_fail(value):
+            original(value)
+            raise OSError(5, "lost rename acknowledgement")
+
+        with mock.patch.object(sup, "_write_activation_marker", side_effect=write_then_fail), \
+                mock.patch("scripts.runit_service._pidfd_signal") as send:
+            observed = sup._replace_retirement(tx, replacement)
+        self.assertEqual(observed, replacement)
+        self.assertEqual(sup._read_retirement(), replacement)
+        send.assert_not_called()
+
+    def test_retiring_never_once_starts_a_down_or_replacement_service(self):
+        sup, tx = self.fixture("retiring")
+        with mock.patch.object(sup, "_retirement_alive", return_value=False), \
+                mock.patch.object(sup, "_runit_status", return_value={"pid": 9001, "state": 1, "want": "u"}), \
+                mock.patch.object(sup, "_run_sv") as run_sv, \
+                mock.patch("scripts.runit_service._pidfd_signal") as send:
+            with self.assertRaisesRegex(SupervisionError, "owner or want-down"):
+                sup._complete_retirement(tx, .1)
+        run_sv.assert_not_called()
+        send.assert_not_called()
+        with mock.patch.object(sup, "_retirement_alive", return_value=False), \
+                mock.patch.object(sup, "_runit_status", return_value={"pid": 0, "state": 0, "want": "d"}), \
+                mock.patch.object(sup, "_run_sv") as run_sv:
+            result = sup._complete_retirement(tx, .1)
+        run_sv.assert_not_called()
+        self.assertEqual(result["stage"], "retired")
+
+    def test_original_want_mismatch_refuses_attempted_hold_before_stop(self):
+        sup, tx = self.fixture("retired")
+        before = sup.active_marker_path.read_bytes()
+        with mock.patch.object(sup, "_inspect_running", return_value={"state": "running", "pid": 2002, "start_ticks": 600, "exe": tx["owner"]["exe"]}), \
+                mock.patch.object(sup, "_runit_status", return_value={"pid": 2002, "state": 1, "paused": 0, "want": "d"}), \
+                mock.patch("scripts.runit_service._pidfd_signal") as send:
+            with self.assertRaisesRegex(SupervisionError, "independently running"):
+                sup._retire_idle_mcp(.1)
+        send.assert_not_called()
+        self.assertEqual(before, sup.active_marker_path.read_bytes())
+
+    def test_old_boot_has_no_process_signal_authority(self):
+        sup, tx = self.fixture()
+        with mock.patch.object(sup, "_boot_id", return_value="00000000-0000-0000-0000-000000000000"), \
+                mock.patch("scripts.runit_service._pidfd_signal") as send:
+            result = sup._restore_holding(tx)
+        send.assert_not_called()
+        self.assertEqual(result["stage"], "retired")
+        self.assertEqual(result["running"], tx["running"])
+
+    def test_same_pid_new_incarnation_is_not_an_old_live_obligation(self):
+        sup, tx = self.fixture("retired")
+        with mock.patch("scripts.runit_service._proc_record", return_value=("S", 1, 501)), \
+                mock.patch("scripts.runit_service.proc_exe_path", side_effect=AssertionError("no foreign image read")):
+            self.assertFalse(sup._retirement_alive(tx, tx["owner"]))
+
+    def test_new_prefix_cannot_reuse_another_enrollment_receipt(self):
+        sup, _tx = self.fixture()
+        before = sup.active_marker_path.read_bytes()
+        other = ServiceSupervisor(component=sup.component, binary_name=sup.binary_name, service_name=sup.service_name,
+            runner_component=sup.runner_component, runner_binary=sup.runner_binary, home=self.home, prefix=self.root / "other")
+        other.service_dir.mkdir(parents=True)
+        with self.assertRaisesRegex(SupervisionError, "invalid MCP retirement"):
+            other._read_retirement()
+        self.assertEqual(before, sup.active_marker_path.read_bytes())
+
+    def test_pending_obligation_cannot_be_overwritten_by_active_marker(self):
+        sup, tx = self.fixture("retiring")
+        before = sup.active_marker_path.read_bytes()
+        with self.assertRaisesRegex(SupervisionError, "unresolved"):
+            sup._write_active_marker(running=tx["running"][0], selected=sup.selected_generation(),
+                                     runner_selected=sup.selected_runner_generation())
+        self.assertEqual(before, sup.active_marker_path.read_bytes())
+
+    def test_explicit_retry_required_before_any_control(self):
+        sup, _tx = self.fixture("retiring")
+        with mock.patch.object(sup, "_run_sv") as run_sv, mock.patch("scripts.runit_service._pidfd_signal") as send:
+            with self.assertRaisesRegex(SupervisionError, "retire-idle-mcp"):
+                sup.activate("C", busy_check_cmd=["true"])
+        run_sv.assert_not_called()
+        send.assert_not_called()
+
+    def test_once_disposition_is_preserved_on_new_start(self):
+        sup, tx = self.fixture("retired", want="d")
+        before = dict(tx["running"][0])
+        with mock.patch.object(sup, "_retirement_alive", return_value=False), \
+                mock.patch.object(sup, "_restart_and_verify", return_value={"pid": 2002, "start_ticks": 900}) as start, \
+                mock.patch.object(sup, "_write_active_marker") as commit:
+            sup._start_group([(sup, before)], str(sup.generation_binary("C")), sup.selected_runner_generation(),
+                             None, .1, retirement=True)
+        self.assertEqual(start.call_args.kwargs["sv_action"], "once")
+        self.assertEqual(commit.call_args.kwargs["retirement"], tx)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux named pidfd capability")
+    def test_termux_named_libc_pidfd_binding_without_python_wrappers(self):
+        from scripts import runit_service
+        with mock.patch.dict(os.__dict__), mock.patch.dict(signal.__dict__):
+            os.__dict__.pop("pidfd_open", None)
+            signal.__dict__.pop("pidfd_send_signal", None)
+            fd = runit_service._pidfd_open(os.getpid())
+            try:
+                runit_service._pidfd_signal(fd, 0)
+            finally:
+                os.close(fd)
 
 
 if __name__ == "__main__":

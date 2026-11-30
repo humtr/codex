@@ -17,9 +17,10 @@ independent recovery and automation plane even if every other component is down.
 
 - **Exactly one static tool:** `termux_shell` — no additional receipt, status,
   or extension `catalog`/`call` tools are exposed by `@TermuxShell`.
-- **Uniform immutable annotation policy:** `readOnlyHint: true`,
-  `destructiveHint: false`, `openWorldHint: false`, `idempotentHint: true`
-  (matching the common Stage 2 MCP annotation contract).
+- **Advertised static metadata:** the common [MCP policy](BRIDGE.md#2-common-mcp-policy-across-all-3-connectors)
+  applies with `idempotentHint: true`; a shell command can still mutate files
+  or start processes. Its scope is determined by actual user authority and
+  the host execution boundary, not annotation labels.
 
 ---
 
@@ -31,24 +32,42 @@ independent recovery and automation plane even if every other component is down.
   - `cwd` (optional, absolute path without NUL; defaults to `$HOME`)
   - `timeout_ms` (optional, integer `1000..=600000`, default `60000`)
 - **Private receipt store:** `$PREFIX/var/tmp/termux-mcp-shell-receipts`
-  (`0700` owned directory, `O_NOFOLLOW`, `0600` receipt files, at most
+  (overridable with `TERMUX_SHELL_RECEIPT_DIR`; `0700` owned directory,
+  `O_NOFOLLOW`, `0600` receipt files, at most
   `512 KiB + 8 KiB` including the receipt envelope,
   schema `termux-mcp-shell-receipt`).
-  - Before spawning a shell, the worker atomically commits a `state: "started"`
-    intent (`O_CREAT | O_EXCL | O_NOFOLLOW`, `fsync(file)`, `fsync(dir)`).
-  - Resending the same `call_id` with exact matching arguments returns the
-    original settled outcome (`replayed_from_receipt: true`) without executing
-    a second process; an unsettled or corrupt receipt returns
-    `state: "delivery_unknown"` and never re-executes.
-  - Reusing a `call_id` with different arguments returns
+  - Validate shape and use the historical command, supplied cwd and supplied
+    execution-timeout fingerprint before checking current HOME, cwd or shell
+    availability. Exact historical results remain readable after a cwd
+    disappears. A differing fingerprint is always a conflict.
+  - Before spawning a shell, durably acquire the common version-2
+    [transport claim](BRIDGE.md#2-common-mcp-policy-across-all-3-connectors).
+    An eligible positive pre-spawn validation failure releases only its
+    exact capability; the original fingerprint remains reserved.
+  - Resending an exact settled call returns its original outcome
+    (`replayed_from_receipt: true`) without executing a second process.
+    Unsettled or corrupt records return `state: "delivery_unknown"` without
+    re-executing. A different payload returns
     `termux_call_id_payload_conflict` (`executed: false`).
+  - Retain the newest 512 full terminal receipts; compact older identities
+    in place, preserving pending and unsettled receipts. An exact expired
+    call returns `receipt_expired`, never a new execution. Older identities
+    deleted by earlier releases cannot be reconstructed.
+  - A receipt commit failure reports `delivery_unknown`,
+    `replay_safe=false` and the bounded observed process outcome, not a
+    replay-safe success or permission to repeat execution.
 - **Process group & output bounds:**
-  - Each invocation runs `$PREFIX/bin/sh -c <command>` in a private process
-    group (`process_group(0)`).
+  - Each invocation runs the resolved Termux shell (`$PREFIX/bin/sh`, with
+    qualified host `/bin/sh` fallback) with `-c <command>` in a private
+    process group (`process_group(0)`).
   - Timeout or drop terminates **only** the owned process group (`kill(-pid, SIGKILL)`),
     preserving already-captured stdout/stderr and actual exit/signal metadata.
-    The worker waits for the shell leader, terminates remaining members of its
-    group and gives both capture readers a shared 100 ms window to drain to
+    One child owner observes the leader with `waitid(WNOWAIT)`, terminates
+    remaining group members while the leader still reserves its PID/PGID,
+    and only then reaps it. Normal exit, timeout and parent errors use that
+    same cleanup. Lost child ownership refuses numeric group signals; a
+    reaped child cannot trigger a later signal to a reused process group.
+    Both capture readers then share a 100 ms window to drain to
     EOF. A detached process that keeps a pipe open past the deadline causes
     that stream to be marked truncated. If JSON escaping makes the receipt too
     large, the worker shortens the UTF-8 previews, sets the corresponding

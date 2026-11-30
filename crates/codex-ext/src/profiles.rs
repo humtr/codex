@@ -1,13 +1,33 @@
 use crate::paths::{
-    atomic_write_private, current_uid, ensure_private_dir, require_owned_regular_file, ExtPaths,
+    atomic_write_private, current_uid, ensure_private_dir, rename_directory_new,
+    require_owned_regular_file, sync_directory, ExtPaths,
 };
 use codex_daemon_client::daemon_version_via_cli;
 use serde::Serialize;
 use std::env;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static PROFILE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// An unpublished tree is invisible to profile discovery and only its creator
+/// may remove it. After publication the old staging path no longer exists.
+struct ProfileStage {
+    path: PathBuf,
+    published: bool,
+}
+
+impl Drop for ProfileStage {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileTarget {
@@ -274,14 +294,36 @@ pub fn create_profile(paths: &ExtPaths, name: &str) -> Result<ProfileTarget, Str
     if fs::symlink_metadata(&profile_dir).is_ok() {
         return Err(format!("profile '{name}' already exists"));
     }
-    let profile_home = profile_dir.join("home");
-    ensure_private_dir(&profile_dir)?;
-    ensure_private_dir(&profile_home)?;
-    let meta_path = profile_dir.join("profile.meta");
+    let seq = PROFILE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let stage_path = paths
+        .profiles_dir
+        .join(format!(".{name}.new.{}.{nanos}.{seq}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage_path)
+        .map_err(|e| format!("cannot stage profile '{name}': {e}"))?;
+    let mut stage = ProfileStage {
+        path: stage_path,
+        published: false,
+    };
+    let staged_home = stage.path.join("home");
+    ensure_private_dir(&staged_home)?;
+    let meta_path = stage.path.join("profile.meta");
     atomic_write_private(&meta_path, b"codex-manager-profile\n", 0o600)?;
+    sync_directory(&staged_home)?;
+    sync_directory(&stage.path)?;
+    rename_directory_new(&stage.path, &profile_dir)?;
+    stage.published = true;
+    sync_directory(&paths.profiles_dir).map_err(|e| {
+        format!("profile '{name}' was published but its parent synchronization failed: {e}")
+    })?;
     Ok(ProfileTarget::Named {
         name: name.to_owned(),
-        home: profile_home,
+        home: profile_dir.join("home"),
     })
 }
 
@@ -302,10 +344,13 @@ pub fn rename_profile(paths: &ExtPaths, old_name: &str, new_name: &str) -> Resul
         ));
     }
     let old_dir = paths.profiles_dir.join(old_name);
-    fs::rename(&old_dir, &new_dir)
-        .map_err(|e| format!("failed to rename profile '{old_name}' -> '{new_name}': {e}"))?;
-    let meta_path = new_dir.join("profile.meta");
+    // Normalize legacy name-bearing metadata while its old name is still valid.
+    // The complete tree can then move without a second metadata publication.
+    let meta_path = old_dir.join("profile.meta");
     atomic_write_private(&meta_path, b"codex-manager-profile\n", 0o600)?;
+    rename_directory_new(&old_dir, &new_dir)
+        .map_err(|e| format!("failed to rename profile '{old_name}' -> '{new_name}': {e}"))?;
+    sync_directory(&paths.profiles_dir)?;
     if read_default_profile(paths)?.as_deref() == Some(old_name) {
         write_default_profile(paths, Some(new_name))?;
     }
@@ -499,5 +544,78 @@ mod tests {
         assert_eq!(normalize_provider_name(Some("../evil")), None);
         assert_eq!(normalize_provider_name(Some("")), None);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_creation_publishes_one_complete_private_profile() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let (root, paths) = test_paths("cdx-profile-race");
+        let barrier = Arc::new(Barrier::new(9));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let paths = paths.clone();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    create_profile(&paths, "shared")
+                })
+            })
+            .collect();
+        barrier.wait();
+        while workers.iter().any(|worker| !worker.is_finished()) {
+            if paths.profiles_dir.join("shared").exists() {
+                assert!(resolve_profile(&paths, "shared").is_ok());
+            }
+            thread::yield_now();
+        }
+        let successes = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(Result::is_ok)
+            .count();
+        assert_eq!(successes, 1);
+        let profile = paths.profiles_dir.join("shared");
+        for (path, mode) in [
+            (profile.clone(), 0o700),
+            (profile.join("home"), 0o700),
+            (profile.join("profile.meta"), 0o600),
+        ] {
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, mode);
+        }
+        assert_eq!(fs::read_dir(&paths.profiles_dir).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn existing_entries_and_interrupted_unpublished_trees_are_preserved() {
+        let (root, paths) = test_paths("cdx-profile-no-replace");
+        ensure_private_dir(&paths.manager_dir).unwrap();
+        ensure_private_dir(&paths.profiles_dir).unwrap();
+        fs::create_dir(paths.profiles_dir.join("empty")).unwrap();
+        fs::write(paths.profiles_dir.join("file"), b"owned-user-data").unwrap();
+        std::os::unix::fs::symlink("missing", paths.profiles_dir.join("link")).unwrap();
+        for name in ["empty", "file", "link"] {
+            let path = paths.profiles_dir.join(name);
+            let before = fs::symlink_metadata(&path).unwrap();
+            assert!(create_profile(&paths, name).is_err());
+            assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), before.ino());
+        }
+
+        // An abrupt process exit may leave a hidden unpublished tree. Discovery
+        // ignores it, and a new invocation never adopts or cleans that tree.
+        let abandoned = paths.profiles_dir.join(".new.new.abandoned");
+        fs::create_dir(&abandoned).unwrap();
+        fs::write(abandoned.join("partial"), b"original-evidence").unwrap();
+        assert_eq!(list_profiles(&paths, false).unwrap().len(), 1);
+        create_profile(&paths, "new").unwrap();
+        assert_eq!(
+            fs::read(abandoned.join("partial")).unwrap(),
+            b"original-evidence"
+        );
+        assert!(rename_profile(&paths, "new", "empty").is_err());
+        assert!(resolve_profile(&paths, "new").is_ok());
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -4,6 +4,7 @@
 use crate::cdp::{StreamEvent, StreamItemKind};
 use crate::driver::DriverBackend;
 use crate::error::{ProviderError, Result};
+use crate::output_format::OutputFormat;
 use axum::body::Bytes;
 use futures_util::Stream;
 use serde_json::{json, Value};
@@ -20,6 +21,53 @@ pub const SSE_IDLE_MIN_SECS: u64 = 30;
 pub const SSE_IDLE_MAX_SECS: u64 = 2 * 60 * 60;
 pub const SSE_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
+
+/// The native result controls cancellation independently of public output.
+/// A projection failure cannot turn a completed effect into a running turn,
+/// and an unknown result cannot be promoted to completion by an output field.
+pub enum DriverCompletion {
+    Settled,
+    Finished(ProviderError),
+    Unresolved(ProviderError),
+}
+
+impl DriverCompletion {
+    pub fn from_result(value: &Value) -> Self {
+        match value["state"].as_str() {
+            Some("settled") => Self::Settled,
+            Some("stopped") => Self::Finished(ProviderError::unavailable(
+                "chatgpt_generation_stopped",
+                "ChatGPT generation was stopped before completion",
+            )),
+            Some("error") => {
+                let error = classify_driver_error(
+                    value["error"].as_str().unwrap_or("driver_error"),
+                    value["detail"]
+                        .as_str()
+                        .unwrap_or("ChatGPT page driver failed"),
+                    value["retry_after"].as_str().map(ToOwned::to_owned),
+                );
+                if value["pre_dispatch"] == true
+                    || value["native_pre_dispatch_durable"] == true
+                    || value["native_disposition_durable"] == true
+                    || value["terminal_turn"] == true
+                {
+                    Self::Finished(error)
+                } else {
+                    Self::Unresolved(error)
+                }
+            }
+            Some("in_progress") => Self::Unresolved(ProviderError::unavailable(
+                "chatgpt_response_in_progress",
+                "ChatGPT response did not finish within the wait budget",
+            )),
+            _ => Self::Unresolved(ProviderError::unavailable(
+                "native_reconciliation_required",
+                "page driver returned no recognized native disposition",
+            )),
+        }
+    }
+}
 
 pub struct CancelTurnGuard {
     driver: Arc<dyn DriverBackend>,
@@ -293,42 +341,21 @@ impl TurnAssembly {
         }
     }
 
+    #[cfg(test)]
     pub fn reconcile_settled(&mut self, driver_res: &Value) -> Result<()> {
+        match DriverCompletion::from_result(driver_res) {
+            DriverCompletion::Settled => self.reconcile_output(driver_res),
+            DriverCompletion::Finished(error) | DriverCompletion::Unresolved(error) => Err(error),
+        }
+    }
+
+    pub fn reconcile_output(&mut self, driver_res: &Value) -> Result<()> {
         if self.lane_overflowed {
             return Err(ProviderError::unavailable(
                 "cdp_lane_overflow",
                 "lane event queue exceeded its bounded capacity",
             ));
         }
-        let state = driver_res.get("state").and_then(Value::as_str);
-        if state == Some("error") {
-            let code = driver_res
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("driver_error");
-            let detail = driver_res
-                .get("detail")
-                .and_then(Value::as_str)
-                .unwrap_or("ChatGPT page driver failed");
-            let retry_after = driver_res
-                .get("retry_after")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            return Err(classify_driver_error(code, detail, retry_after));
-        }
-        if state == Some("in_progress") {
-            return Err(ProviderError::unavailable(
-                "chatgpt_response_in_progress",
-                "ChatGPT response did not finish within the wait budget",
-            ));
-        }
-        if state == Some("stopped") {
-            return Err(ProviderError::unavailable(
-                "chatgpt_generation_stopped",
-                "ChatGPT generation was stopped before completion",
-            ));
-        }
-
         self.items
             .retain(|item| item.state != ContentState::Mutable);
         let committed_ids: HashSet<String> = self
@@ -510,6 +537,86 @@ pub fn estimate_tokens(value: &Value) -> u64 {
     (value.to_string().len() as u64).div_ceil(4)
 }
 
+/// Re-encode the committed public response without any driver access.
+pub fn replay_public_response(response: &Value) -> Result<String> {
+    let output = response["output"].as_array().ok_or_else(|| {
+        ProviderError::unavailable(
+            "original_output_unavailable",
+            "original response output is unavailable",
+        )
+    })?;
+    let mut frames = Vec::new();
+    let mut initial = response.clone();
+    initial["status"] = json!("in_progress");
+    initial["output"] = json!([]);
+    initial["usage"] = Value::Null;
+    frames.push(json!({"type":"response.created","response":initial}));
+    frames.push(json!({"type":"response.in_progress","response":initial}));
+    for (index, item) in output.iter().enumerate() {
+        let (key, part_prefix, text_prefix, index_key) = match item["type"].as_str() {
+            Some("message") => ("content", "content_part", "output_text", "content_index"),
+            Some("reasoning") => (
+                "summary",
+                "reasoning_summary_part",
+                "reasoning_summary_text",
+                "summary_index",
+            ),
+            _ => {
+                return Err(ProviderError::unavailable(
+                    "original_output_unavailable",
+                    "unsupported historical output item",
+                ))
+            }
+        };
+        let parts = item[key].as_array().ok_or_else(|| {
+            ProviderError::unavailable(
+                "original_output_unavailable",
+                "historical response part unavailable",
+            )
+        })?;
+        let mut started = item.clone();
+        started["status"] = json!("in_progress");
+        started[key] = json!([]);
+        frames
+            .push(json!({"type":"response.output_item.added","output_index":index,"item":started}));
+        for (part_index, part) in parts.iter().enumerate() {
+            let text = part["text"].as_str().ok_or_else(|| {
+                ProviderError::unavailable(
+                    "original_output_unavailable",
+                    "historical response text unavailable",
+                )
+            })?;
+            let mut empty = part.clone();
+            empty["text"] = json!("");
+            for (kind, field, value) in [
+                (format!("response.{part_prefix}.added"), "part", empty),
+                (
+                    format!("response.{text_prefix}.delta"),
+                    "delta",
+                    json!(text),
+                ),
+                (format!("response.{text_prefix}.done"), "text", json!(text)),
+                (format!("response.{part_prefix}.done"), "part", part.clone()),
+            ] {
+                let mut frame = json!({"type":kind,"item_id":item["id"],"output_index":index});
+                frame[index_key] = json!(part_index);
+                frame[field] = value;
+                frames.push(frame);
+            }
+        }
+        frames.push(json!({"type":"response.output_item.done","output_index":index,"item":item}));
+    }
+    frames.push(json!({"type":"response.completed","response":response}));
+    Ok(frames
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut frame)| {
+            frame["sequence_number"] = json!(i);
+            format_sse_frame(&frame)
+        })
+        .collect())
+}
+
 pub struct ResponsesEncoder {
     id: String,
     model: String,
@@ -684,7 +791,35 @@ impl ResponsesEncoder {
         &mut self,
         assembly: &mut TurnAssembly,
         settled: &Value,
+        output_format: &OutputFormat,
     ) -> Result<(Vec<Value>, Value)> {
+        if settled["selection_durable"] == false {
+            return Err(ProviderError::unavailable(
+                "native_selection_settlement_unconfirmed",
+                settled["selection_persistence_error"]
+                    .as_str()
+                    .unwrap_or("native selection was not durably established"),
+            ));
+        }
+        if settled["output_unavailable"] == true {
+            // The native effect remains settled. Fail only the public projection;
+            // the common caller commits the original with unavailable output.
+            return Err(ProviderError::unavailable(
+                "original_output_unavailable",
+                "the native result cannot be safely published",
+            ));
+        }
+        // Reconciliation commits all streamable items. Structured assembly
+        // preserves their bytes, and Answer is precisely the final_answer
+        // projection below. Validate that projection after native availability
+        // gates, before encoding can publish output or consume event sequences.
+        output_format.validate_answer(assembly.items.iter().filter_map(|item| {
+            if let AssembledContent::Answer(text) = &item.content {
+                Some(text.as_str())
+            } else {
+                None
+            }
+        }))?;
         let mut frames = self.flush_ready(assembly)?;
         let mut closing = vec![];
         self.close_open(&mut closing);
@@ -716,7 +851,22 @@ impl ResponsesEncoder {
                 })
             }
         };
-        let response = self.response("completed", &self.completed_output);
+        // Before native dispatch, the created frame describes the request
+        // intent. Completed output exposes the actual owner-reported wire
+        // selection separately from engine or picker claims.
+        let selection = &settled["selection"];
+        if selection["scope"] == "wire_only" && selection["picker_verified"] == false {
+            if let Some(model) = selection["model"].as_str().filter(|s| !s.is_empty()) {
+                self.model = model.to_owned();
+            }
+        }
+        let mut response = self.response("completed", &self.completed_output);
+        if selection["scope"] == "wire_only" && selection["picker_verified"] == false {
+            response["selection"] = selection.clone();
+            if settled["selection_durable"] == true {
+                response["selection_durable"] = json!(true);
+            }
+        }
         closing.push(json!({"type": "response.completed", "response": response}));
         frames.extend(closing.into_iter().map(|v| self.stamp(v)));
         Ok((frames, response))
@@ -738,6 +888,15 @@ pub fn classify_driver_error(
     detail: &str,
     retry_after: Option<String>,
 ) -> ProviderError {
+    // This exact owner refusal is a continuation fence, not a transient
+    // backend failure. Free-form detail and retry hints cannot change it.
+    if code == "original_continuation_unavailable" {
+        let detail: String = detail.chars().take(512).collect();
+        return ProviderError::unavailable(
+            "original_continuation_unavailable",
+            format!("{code}: {detail}"),
+        );
+    }
     let code_lc = code.to_ascii_lowercase();
     let detail_lc = detail.to_ascii_lowercase();
     let message = format!("{code}: {detail}");
