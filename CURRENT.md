@@ -322,6 +322,35 @@ consumer fixture are recorded independently and are not inferred from these
 unit counts. Protected selectors/processes, static profile/configuration and
 the retired Work evidence stayed unchanged.
 
+#### Actual Android Codex and Orch integration qualification
+
+The corrected exact `2d58ecf0` Codex source passed all 11 integration tests
+under each of `0022` and `0077`. The production-identical `a1667514` Orch
+source passed all 59 integration tests under each mask; their 3 and 28 unit
+tests also passed separately. The controller checked source manifests and
+exact child executable hashes before and after every suite. Protected
+selectors/processes, static profile configuration and retired Work records
+stayed unchanged. The original `a1667514` Codex fixture failure remains in
+its original log; it is not relabelled as a success. These native and eight
+successful exact-source CI gates authorize new signed C13/C51 builds; they
+are not evidence of publication, staging or service activation.
+
+#### Actual official Core consumer qualification
+
+The corrected installed-Core fixture uses a private official Codex 0.172.0
+home and its normal `app-server` source owner. Its configured credentialed
+persistent route passes the same ingress, cohort, source and Original checks
+as production; it is not labelled wire-only and no route check is bypassed.
+The actual CLI receives and stores both the reasoning summary and sanitized
+answer. Each permission mask (`0022`, `0077`) passed with exactly one mock
+Native send. The exact native test binary SHA-256 is
+`2e7059cf870f19890bb6a0389caed9502844f19d3df468842b376b0e2e01ecaf`.
+Pinned Rust formatting and strict Clippy passed. Protected selectors,
+process identities, static profile configuration and retirement records
+stayed unchanged. This closes the actual CLI consumer fixture; the Native
+response backend is still mocked, so it does not qualify authenticated model
+execution or operational activation.
+
 #### Signed Provider R71 staging
 
 [R71](https://github.com/humtr/codex/releases/tag/chatgpt-provider-pro-20261130-r71)
@@ -508,6 +537,16 @@ rollback images, not proof of full custom-provider availability. Recovery
 to the corrected signed C must preserve and resume those same originals.
 The staged Codex C12 and Orch C50 share this old gate and are withheld from
 final activation; a newer signed correction is required.
+
+The first integrated idle-retirement CI at `3a4dd43d` correctly refused an
+unreadable live `/proc/1/task/1/fd` on the shared Linux runner. The positive
+second-writer fixture now bounds only its top-level inventory to its owned
+processes while retaining real task/FD/flag/incarnation reads. Production
+continues to refuse incomplete observations; the other permission, task
+reuse, zombie-leader and work-bound cases retain that requirement. No runtime
+check or CI rule is disabled. The original failed run
+[46340025017](https://github.com/humtr/codex/actions/runs/46340025017) remains
+failed and is preserved separately from the corrected qualification.
 
 #### Signed S21 and remaining activation boundary
 

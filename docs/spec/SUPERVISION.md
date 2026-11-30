@@ -251,7 +251,11 @@ other stopped identity and pipe checks, is normalized to the saved read proof.
 This follows the arm64 signal path's syscall reset and PC rewind before group
 stop; arbitrary `-1` frames and unsupported architectures are refused. See the
 [Android 14 kernel family signal implementation](https://android.googlesource.com/kernel/common/+/dd2874e8da554a477f07d28d622ef621f6a3dc6c/arch/arm64/kernel/signal.c).
-Busy work or unavailable `/proc` evidence cannot qualify. Known
+Busy work or unavailable `/proc` evidence cannot qualify. A platform that
+restricts inspection of visible live tasks refuses this activation until a
+complete bounded observation is available, preserving the current selection
+and any durable cleanup obligation. Qualification on an isolated fixture does
+not establish availability on every Linux host. Known
 service control/finish hooks that could change this process tree are not
 authorized by the option.
 

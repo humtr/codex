@@ -2457,36 +2457,36 @@ db.close()
     #[tokio::test]
     #[ignore = "requires an installed official Termux Codex CLI"]
     async fn native_codex_reads_provider_summary_and_answer_items() {
-        use std::time::Duration;
+        use crate::producer::{PersistentRoute, ProducerAuthority, ProjectScope};
+        use codex_daemon_client::CodexRoute;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::process::Stdio;
+        use std::sync::atomic::Ordering;
         let root = std::env::temp_dir().join(format!(
             "provider-native-{}",
             config::random_hex(8).unwrap()
         ));
+        config::ensure_private_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
         let home = root.join("codex");
         let cwd = root.join("work");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&cwd).unwrap();
+        config::ensure_private_dir(&home).unwrap();
+        config::ensure_private_dir(&cwd).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let raw = "VISIBLE_FIXTURE_ANSWER <badge color=\"success\">Ready</badge> `Vec<T>`";
-        let router = build_router(
-            MockDriver::new(json!({
-                "state":"settled", "reasoning_summary":"VISIBLE_FIXTURE_SUMMARY",
-                "assistant_text":raw, "test_delay_ms":450,
-                "test_snapshots":[{"kind":"reasoning","text":"VISIBLE_FIXTURE_SUMMARY"},
-                                  {"kind":"answer","text":raw}]
-            })),
-            Default::default(),
-            Default::default(),
-            "fixture-control-token".to_owned(),
-            Arc::new(RwLock::new(None)),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        // This is a persistent official producer, so use its real isolated
+        // source owner and an explicitly unused corpus. Do not make the CLI
+        // wire-only or bypass the production ingress/Original checks.
+        let installation = "f8802084-9268-41f0-ab07-a191db75f1c1";
+        std::fs::write(home.join("installation_id"), installation).unwrap();
         std::fs::write(
             home.join("config.toml"),
             format!(
                 r#"
-model = "fixture-model"
+model = "gpt-6-2"
+model_reasoning_effort = "high"
+model_reasoning_summary = "auto"
 model_provider = "chatgpt_desktop"
 approval_policy = "never"
 sandbox_mode = "danger-full-access"
@@ -2503,13 +2503,117 @@ name = "Isolated Provider fixture"
 base_url = "http://{addr}/v1"
 requires_openai_auth = false
 wire_api = "responses"
+supports_websockets = false
+request_max_retries = 0
+stream_max_retries = 0
+http_headers = {{ x-codex-producer-route = "fixture" }}
+env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }}
 "#
             ),
         )
         .unwrap();
+        let core_command = || {
+            let mut command = tokio::process::Command::new("codex");
+            command
+                .current_dir(&cwd)
+                .env("CODEX_HOME", &home)
+                .env("CODEX_DISABLE_UPDATE_PROMPT", "1")
+                .env("PROVIDER_NATIVE_FIXTURE_TOKEN", FIXTURE_TOKEN)
+                .env_remove("CODEX_SHARED_HOME")
+                .env_remove("CODEX_SQLITE_HOME")
+                .env_remove("CODEX_THREAD_ID")
+                .env_remove("CODEX_SHARED_EXTRA_FILES")
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("OPENAI_ACCESS_TOKEN")
+                .env_remove("CODEX_API_KEY")
+                .env_remove("CODEX_AUTH_TOKEN")
+                .kill_on_drop(true);
+            command
+        };
+        let owner_log = root.join("core-owner.log");
+        let mut owner = core_command()
+            .args(["--no-daemon", "app-server", "--listen", "unix://"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&owner_log).unwrap())
+            .spawn()
+            .unwrap();
+        // The official Termux transport uses an FD-35 short-socket alias.
+        // Reuse normal home-route discovery rather than interpreting it here.
+        let route = CodexRoute::home(&home, &std::env::temp_dir()).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let binding = loop {
+            assert!(
+                owner.try_wait().unwrap().is_none(),
+                "{}",
+                std::fs::read_to_string(&owner_log).unwrap()
+            );
+            match route.source_binding(Duration::from_secs(1), "provider_native_fixture", "1") {
+                Ok(binding) => break binding,
+                Err(error) if tokio::time::Instant::now() >= deadline => {
+                    panic!("{error}: {}", std::fs::read_to_string(&owner_log).unwrap());
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+            }
+        };
+        assert_eq!(binding.reported_home, home);
+        assert!(!binding.auth.requires_openai_auth);
+        assert!(binding.auth.account_type.is_none());
+        let credential = root.join("producer.token");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&credential)
+            .unwrap()
+            .write_all(FIXTURE_TOKEN.as_bytes())
+            .unwrap();
+        let mut history = config::HistoryConfig {
+            auto_project: false,
+            ..Default::default()
+        };
+        history.producer_routes.insert(
+            "fixture".into(),
+            config::ProducerRouteConfig {
+                credential_env: None,
+                credential_file: Some(credential),
+                installation_id: Some(installation.into()),
+                scope: "installed-core-fixture".into(),
+                corpus_id: Some("installed-core-owned-unused-corpus".into()),
+                clean_wire_only: false,
+                allow_local_stock: false,
+                admit_new_sessions: false,
+                persistent: Some(PersistentRoute {
+                    owner: Some(binding),
+                    sqlite_index: None,
+                    sqlite_home: Some(home.clone()),
+                    sessions_root: home.clone(),
+                    model_provider: "chatgpt_desktop".into(),
+                }),
+                project_scope: Some(ProjectScope::Unscoped),
+            },
+        );
+        let state = root.join("provider-state");
+        config::ensure_private_dir(&state).unwrap();
+        let store = Arc::new(crate::session::ResponseThreadMap::open(&state).unwrap());
+        store
+            .provision_producer_cohort(ProducerAuthority::from_route(
+                "fixture",
+                &history.producer_routes["fixture"],
+            ))
+            .unwrap();
+        let raw = "VISIBLE_FIXTURE_ANSWER <badge color=\"success\">Ready</badge> `Vec<T>`";
+        let driver = MockDriver::new(json!({
+            "state":"settled", "reasoning_summary":"VISIBLE_FIXTURE_SUMMARY",
+            "assistant_text":raw, "test_delay_ms":450,
+            "test_snapshots":[{"kind":"reasoning","text":"VISIBLE_FIXTURE_SUMMARY"},
+                              {"kind":"answer","text":raw}]
+        }));
+        let router = original_fixture_router(store.clone(), driver.clone(), history);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let output = tokio::time::timeout(
             Duration::from_secs(24),
-            tokio::process::Command::new("codex")
+            core_command()
                 .args([
                     "--no-daemon",
                     "exec",
@@ -2519,23 +2623,19 @@ wire_api = "responses"
                     "danger-full-access",
                     "Run the streaming fixture",
                 ])
-                .current_dir(&cwd)
-                .env("CODEX_HOME", &home)
-                .env("CODEX_DISABLE_UPDATE_PROMPT", "1")
-                .env_remove("CODEX_SHARED_HOME")
-                .env_remove("CODEX_SQLITE_HOME")
-                .env_remove("CODEX_THREAD_ID")
-                .env_remove("CODEX_SHARED_EXTRA_FILES")
-                .kill_on_drop(true)
                 .output(),
         )
         .await
         .unwrap()
         .unwrap();
         server.abort();
+        let _ = server.await;
+        owner.kill().await.unwrap();
+        owner.wait().await.unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{stderr}\n{stdout}");
+        assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 1);
         let items: Vec<Value> = stdout
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
@@ -2568,6 +2668,8 @@ wire_api = "responses"
             .any(|path| std::fs::read_to_string(path).is_ok_and(|log| {
                 log.contains("VISIBLE_FIXTURE_ANSWER") && log.contains("VISIBLE_FIXTURE_SUMMARY")
             })));
+        drop(driver);
+        drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 

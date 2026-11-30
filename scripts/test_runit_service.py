@@ -1933,11 +1933,22 @@ class IdleMcpRetirementTests(unittest.TestCase):
         try:
             pipe = os.readlink(f"/proc/self/fd/{read_fd}")
             expected = {(os.getpid(), proc_start_ticks(os.getpid()))}
-            self.assertEqual(sup._pipe_writers(pipe), expected)
-            child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],
-                                     stdin=subprocess.PIPE, pass_fds=(write_fd,))
-            with self.assertRaisesRegex(SupervisionError, "sole writer"):
-                sup._require_pipe_writers(pipe, expected)
+            actual_entries = Path.iterdir
+
+            def owned_entries(path):
+                # Only the namespace inventory is a fixture. Every task, FD,
+                # flag and incarnation below these owned TGIDs is real.
+                if str(path) == "/proc":
+                    return iter([Path(f"/proc/{os.getpid()}")] +
+                                ([Path(f"/proc/{child.pid}")] if child is not None else []))
+                return actual_entries(path)
+
+            with mock.patch("pathlib.Path.iterdir", owned_entries):
+                self.assertEqual(sup._pipe_writers(pipe), expected)
+                child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],
+                                         stdin=subprocess.PIPE, pass_fds=(write_fd,))
+                with self.assertRaisesRegex(SupervisionError, "sole writer"):
+                    sup._require_pipe_writers(pipe, expected)
         finally:
             if child is not None:
                 child.communicate(b"x", timeout=3)
