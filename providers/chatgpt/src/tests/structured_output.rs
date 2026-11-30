@@ -354,7 +354,7 @@ async fn structured_output_stream_keeps_start_and_keepalive_but_buffers_invalid_
         .body(Body::empty())
         .unwrap();
     let metadata = crate::producer::metadata(request.headers(), &body).unwrap();
-    let (original, route) = crate::producer::OriginalRequest::from_ingress(
+    let (original, route, access) = crate::producer::OriginalRequest::from_ingress(
         request.headers(),
         &body,
         &metadata,
@@ -374,6 +374,7 @@ async fn structured_output_stream_keeps_start_and_keepalive_but_buffers_invalid_
         store.clone(),
         original,
         route,
+        access,
         Value::Object(metadata),
         crate::stream::SSE_IDLE,
         body,
@@ -502,7 +503,7 @@ async fn structured_output_legacy_replay_validates_without_rewriting_or_redispat
         .body(Body::empty())
         .unwrap();
     let meta = crate::producer::metadata(request.headers(), &body).unwrap();
-    let (original, _) =
+    let (original, _, _) =
         crate::producer::OriginalRequest::from_ingress(request.headers(), &body, &meta, &history)
             .unwrap();
     let path = root.join("response_threads.json");
@@ -593,7 +594,7 @@ fn structured_output_dependency_preserves_original_numeric_fingerprint() {
         .body(Body::empty())
         .unwrap();
     let metadata = crate::producer::metadata(request.headers(), &body).unwrap();
-    let (original, _) = crate::producer::OriginalRequest::from_ingress(
+    let (original, _, _) = crate::producer::OriginalRequest::from_ingress(
         request.headers(),
         &body,
         &metadata,

@@ -155,7 +155,7 @@ async fn v1_responses(
     let retry = crate::producer::retry_requested(&headers)?;
     let body = crate::producer::strict_json(&bytes)?;
     let metadata = crate::producer::metadata(&headers, &body)?;
-    let (original, route) = crate::producer::OriginalRequest::from_ingress(
+    let (original, route, access) = crate::producer::OriginalRequest::from_ingress(
         &headers,
         &body,
         &metadata,
@@ -169,6 +169,7 @@ async fn v1_responses(
         Arc::clone(&st.threads),
         original,
         route,
+        access,
         Value::Object(metadata),
         st.sse_idle,
         body,

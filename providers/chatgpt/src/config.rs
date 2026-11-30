@@ -106,6 +106,10 @@ pub struct ProducerRouteConfig {
     /// Wire-only lifetime, not an admission grant. Persistent producers must not use it.
     #[serde(default)]
     pub clean_wire_only: bool,
+    /// Explicit local stock access through the enrolled persistent source.
+    /// This changes caller trust, never corpus admission or operation identity.
+    #[serde(default)]
+    pub allow_local_stock: bool,
     /// Legacy configuration field, retained for decoding only.
     /// Admission is the persisted operator-attested cohort, never this flag.
     #[serde(default)]
@@ -279,6 +283,11 @@ impl ProviderConfig {
                     .as_deref()
                     .is_some_and(|v| !crate::producer::token(v))
                 || (cfg.clean_wire_only && cfg.persistent.is_some())
+                || (cfg.allow_local_stock
+                    && (cfg.clean_wire_only
+                        || cfg.persistent.is_none()
+                        || !crate::producer::ProducerAuthority::from_route(route, cfg)
+                            .can_provision()))
                 || cfg
                     .corpus_id
                     .as_deref()

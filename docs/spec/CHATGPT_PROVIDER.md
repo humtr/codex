@@ -557,8 +557,10 @@ product's final normal-delivery path.
     consolidation also constrains MCP/apps/collaboration and approval, with
     the producer's managed sandbox restrictions when applicable. The current
     native CompletionClient surface proves no equivalent enforcement. New
-    Guardian, Review and non-detached `memory_consolidation` effects therefore fail before producer reads, original reservation, project
+    Guardian, Review and non-detached `memory_consolidation` effects therefore fail before execution proof, original reservation, project
     assignment or native dispatch with `native_execution_policy_unavailable`.
+    Credentialed requests reject before producer reads; explicitly enabled
+    local stock access first verifies its named source for historical access.
     Existing settled originals remain readable. Omitted bridge guidance,
     prompt instructions and output filtering are not permission enforcement;
     a synthetic projector/owner test does not qualify restricted utility
@@ -595,8 +597,50 @@ product's final normal-delivery path.
 
 ### Responses original operation and producer authority
 
-Every HTTP Responses admission uses a configured, scoped credential. Stock
-logical identity is thread, turn, purpose and positive suboperation (including
+HTTP Responses admission uses a configured, scoped credential by default.
+An operator may explicitly set `allow_local_stock = true` on an existing
+persistent producer route to retain the stock loopback caller trust contract
+without changing its protected profile, injecting headers, or introducing
+another executor. This option is valid only for a non-wire-only route with
+an explicit corpus, installation and persistent source. It grants no cohort
+or effect authority: the existing durable cohort must admit the corpus, or
+an existing context-only grant must name this exact thread. A context-only
+grant never expands to other threads through this option. The route still
+requires exactly one credential locator for credentialed consumers.
+
+Both custom headers, `x-codex-producer-route` and `x-codex-producer-token`,
+must be absent to select local stock access. The stock installation identity
+must resolve to exactly one configured eligible route. Ambiguous routes,
+unknown purposes, raw requests, detached utilities, and sources without the
+required persistent authority are not admitted locally. Any explicit custom
+header selects credentialed admission exclusively; incomplete, malformed or
+invalid credentials never fall back to local stock access. Raw Responses
+and `/control/*` retain their existing authentication requirements.
+
+Local stock access deliberately trusts the local HTTP caller. It is not
+per-process authentication and does not prove the human's intent or all
+submitted instructions. Developer items, current instructions and requested
+model/effort remain trusted producer claims handled by their existing
+owners; the saved-source join proves the admitted source batch. A local
+caller that supplies the exact operation metadata can access its retained
+result while the named source remains authorized and available. This option
+does not confer that trust on an unauthenticated external proxy.
+
+Before historical recovery or delivery for a local stock request, the
+Provider reads the exact contained named source, checks its canonical leaf
+identity and any admitted context frontier's original byte prefix and digest.
+The same original owner compares the observed physical source with the
+original's saved pin under its lock, including an original created after
+the source read. A missing/replaced source,
+changed captured prefix, or historical original lacking a source pin cannot
+return retained output or trigger recovery through local stock access. The
+original remains unchanged. Normal append-only source activity does not
+change historical delivery. Credentialed history-first resolution remains
+independent of current source availability. Both access modes then use the
+same original, planning, policy, admission, native execution and settlement
+owners; access mode is request-local and never part of a durable key.
+
+Stock logical identity is thread, turn, purpose and positive suboperation (including
 the source window for compaction); route labels, account, credential rotation
 and installation are not fresh logical namespaces. Raw requests require an
 explicit stable operation ID, adjudicated globally across routes. The previous

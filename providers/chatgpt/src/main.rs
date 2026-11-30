@@ -631,6 +631,7 @@ mod tests {
                 scope: "fixture-scope".into(),
                 corpus_id: Some("fixture-corpus".into()),
                 clean_wire_only: true,
+                allow_local_stock: false,
                 admit_new_sessions: true,
                 persistent: None,
                 project_scope: None,
@@ -655,6 +656,7 @@ mod tests {
     use std::time::Duration;
     use tower_like::oneshot;
 
+    mod local_stock;
     mod structured_output;
 
     struct MockDriver {

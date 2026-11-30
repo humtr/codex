@@ -89,8 +89,9 @@ pub async fn handle_responses(
     .await
 }
 
-/// HTTP producer entry point. Historical resolution precedes all current
-/// conversation, project, account and selection observations.
+/// HTTP producer entry point. After the selected source-access boundary,
+/// historical resolution precedes current execution, conversation, project,
+/// account and selection observations.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_original_responses(
     driver: Arc<dyn DriverBackend>,
@@ -100,13 +101,22 @@ pub async fn handle_original_responses(
     threads: Arc<ResponseThreadMap>,
     original: OriginalRequest,
     route: crate::config::ProducerRouteConfig,
+    access: crate::producer::IngressAccess,
     metadata: Value,
     sse_idle: Duration,
     body: Value,
     retry: bool,
 ) -> Result<Response> {
     let output_format = OutputFormat::parse(&body)?;
-    if let Some(result) = threads.inspect_original(&original, retry)? {
+    let local_source = if access == crate::producer::IngressAccess::LocalStock {
+        Some(
+            crate::producer::authorize_local_stock_access(&threads, &original, &route, &metadata)
+                .await?,
+        )
+    } else {
+        None
+    };
+    if let Some(result) = threads.inspect_original(&original, retry, local_source.as_ref())? {
         // Old successful publication is an immutable historical fact, not
         // proof that its bytes satisfy a newly enforced output contract.
         // Reject an invalid delivery without rewriting or redispatching it.

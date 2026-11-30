@@ -1554,7 +1554,7 @@ mod original_owner_tests {
             .unwrap()
             .temporary_completed
             .is_some());
-        assert!(store.inspect_original(&op, true).is_err());
+        assert!(store.inspect_original(&op, true, None).is_err());
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1691,7 +1691,7 @@ mod original_owner_tests {
                 .unwrap()
                 .conflicted
         );
-        assert!(store.inspect_original(&op, true).is_err());
+        assert!(store.inspect_original(&op, true, None).is_err());
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1827,7 +1827,7 @@ mod original_owner_tests {
                     .original_lane(),
                 "retry"
             );
-            assert!(store.inspect_original(&f.successor, false).is_err());
+            assert!(store.inspect_original(&f.successor, false, None).is_err());
 
             // Exercise the real HTTP control handler with the actual
             // attached CdpDriver, not a mock selection resolver.

@@ -1,6 +1,6 @@
 //! Responses ingress: preserve producer identities before canonical input projection.
-//! A route label is not authentication. Only explicitly configured credentials
-//! authorize use of producer metadata; no prompt content confers authority.
+//! A route label is not authentication. Explicit credentials or configured
+//! local stock trust govern access; no prompt content confers effect authority.
 use crate::error::{ProviderError, Result};
 use crate::session::sha256_bytes;
 use axum::http::HeaderMap;
@@ -355,6 +355,44 @@ pub struct OriginalRequest {
     pub authority: Option<ProducerAuthority>,
 }
 
+/// Request-local access, deliberately absent from durable operation identity.
+/// Source proof bounds the effect; it does not authenticate a local caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngressAccess {
+    Credentialed,
+    LocalStock,
+}
+
+/// Local trust permits access only to the explicitly enrolled named source.
+/// This read-only check precedes history resolution, which may itself recover
+/// an original. It neither grants a new batch nor asserts an absent effect.
+pub async fn authorize_local_stock_access(
+    threads: &crate::session::ResponseThreadMap,
+    request: &OriginalRequest,
+    configured: &crate::config::ProducerRouteConfig,
+    metadata: &Value,
+) -> Result<PhysicalRollout> {
+    let context = threads.producer_context_frontier(request)?;
+    if !threads.producer_cohort_admitted(request)? && context.is_none() {
+        return Err(ProviderError::unavailable(
+            "producer_local_stock_source_unavailable",
+            "local stock access requires the explicitly admitted named source",
+        ));
+    }
+    let route = configured
+        .persistent
+        .as_ref()
+        .filter(|_| configured.allow_local_stock && !request.detached_utility())
+        .ok_or_else(provenance_unavailable)?
+        .clone();
+    let metadata = metadata.clone();
+    tokio::task::spawn_blocking(move || {
+        route.read_source_access(&metadata, context.as_ref().map(|(frontier, _)| frontier))
+    })
+    .await
+    .map_err(|_| provenance_unavailable())?
+}
+
 // The credential proves access to this configured route, not a new
 // operation namespace. No credential bytes or credential locator are
 // stored in the response map. A changed route needs explicit continuity
@@ -607,32 +645,84 @@ impl OriginalRequest {
         body: &Value,
         m: &Map<String, Value>,
         config: &crate::config::HistoryConfig,
-    ) -> Result<(Self, crate::config::ProducerRouteConfig)> {
-        let route = header(headers, "x-codex-producer-route")?.ok_or_else(|| {
+    ) -> Result<(Self, crate::config::ProducerRouteConfig, IngressAccess)> {
+        let route_required = || {
             ProviderError::unauthorized(
                 "producer_route_required",
                 "configured producer route required",
             )
-        })?;
-        let cfg = config.producer_routes.get(&route).ok_or_else(|| {
-            ProviderError::unauthorized(
-                "producer_route_unavailable",
-                "configured producer route required",
-            )
-        })?;
-        let supplied = header(headers, "x-codex-producer-token")?.unwrap_or_default();
-        let secret = match (&cfg.credential_env, &cfg.credential_file) {
-            (Some(env), None) => std::env::var(env).ok(),
-            (None, Some(path)) => read_credential(path),
-            _ => None,
-        }
-        .unwrap_or_default();
-        if secret.len() < 32 || !constant_time_equal(secret.as_bytes(), supplied.as_bytes()) {
-            return Err(ProviderError::unauthorized(
-                "producer_route_unauthorized",
-                "producer credential unavailable or invalid",
-            ));
-        }
+        };
+        // Any explicit credential selects only credentialed admission. Missing,
+        // malformed, duplicated or wrong values must never fall back to local trust.
+        let route_header = header(headers, "x-codex-producer-route")?;
+        let supplied = header(headers, "x-codex-producer-token")?;
+        let (route, cfg, access) = match (route_header, supplied) {
+            (Some(route), supplied) => {
+                let cfg = config.producer_routes.get(&route).ok_or_else(|| {
+                    ProviderError::unauthorized(
+                        "producer_route_unavailable",
+                        "configured producer route required",
+                    )
+                })?;
+                let secret = match (&cfg.credential_env, &cfg.credential_file) {
+                    (Some(env), None) => std::env::var(env).ok(),
+                    (None, Some(path)) => read_credential(path),
+                    _ => None,
+                }
+                .unwrap_or_default();
+                if secret.len() < 32
+                    || !constant_time_equal(
+                        secret.as_bytes(),
+                        supplied.unwrap_or_default().as_bytes(),
+                    )
+                {
+                    return Err(ProviderError::unauthorized(
+                        "producer_route_unauthorized",
+                        "producer credential unavailable or invalid",
+                    ));
+                }
+                (route, cfg, IngressAccess::Credentialed)
+            }
+            (None, Some(_)) => return Err(route_required()),
+            (None, None) => {
+                // Only a named, persistent stock request may use this explicit
+                // operator opt-in. Detached utility and unknown/raw requests
+                // still require credentials even when they carry source IDs.
+                if ![
+                    "thread_id",
+                    "turn_id",
+                    "session_id",
+                    "installation_id",
+                    "context_window_id",
+                ]
+                .iter()
+                .all(|name| m.get(*name).and_then(Value::as_str).is_some_and(token))
+                    || !matches!(
+                        m.get("request_kind").and_then(Value::as_str),
+                        Some("turn" | "compaction")
+                    )
+                    || Purpose::from_metadata(m).is_err()
+                {
+                    return Err(route_required());
+                }
+                let mut candidates = config.producer_routes.iter().filter(|(name, cfg)| {
+                    cfg.allow_local_stock
+                        && !cfg.clean_wire_only
+                        && cfg.persistent.is_some()
+                        && ProducerAuthority::from_route(name, cfg).can_provision()
+                        && cfg.installation_id.as_deref()
+                            == m.get("installation_id").and_then(Value::as_str)
+                });
+                let (route, cfg) = candidates.next().ok_or_else(route_required)?;
+                if candidates.next().is_some() {
+                    return Err(ProviderError::unavailable(
+                        "producer_route_ambiguous",
+                        "local stock source must resolve to one configured corpus",
+                    ));
+                }
+                (route.clone(), cfg, IngressAccess::LocalStock)
+            }
+        };
         if !token(&cfg.scope) || !token(&route) {
             return Err(invalid());
         }
@@ -781,6 +871,7 @@ impl OriginalRequest {
                 authority: Some(ProducerAuthority::from_route(&route, cfg)),
             },
             cfg.clone(),
+            access,
         ))
     }
 }
@@ -1042,6 +1133,23 @@ struct RolloutSource {
     bytes: Vec<u8>,
 }
 
+fn validate_context_frontier(
+    source: &RolloutSource,
+    thread: &str,
+    frontier: &ContextFrontier,
+) -> Result<()> {
+    let end = usize::try_from(frontier.end_byte).map_err(|_| contradiction())?;
+    if frontier.thread_id != thread
+        || frontier.physical != source.physical
+        || !source.bytes.get(..end).is_some_and(|prefix| {
+            prefix.ends_with(b"\n") && sha256_bytes(prefix) == frontier.prefix_digest
+        })
+    {
+        return Err(contradiction());
+    }
+    Ok(())
+}
+
 impl PersistentRoute {
     pub async fn evidence(
         &self,
@@ -1253,40 +1361,17 @@ impl PersistentRoute {
         })
     }
 
-    fn read_evidence(
+    /// Shared bounded observation of a producer that may still be flushing.
+    /// Both access and execution use the same exact index and physical reader.
+    fn read_verified<T>(
         &self,
-        metadata: &Value,
-        body: &Value,
-        context: Option<(&ContextFrontier, bool)>,
-    ) -> Result<ProducerEvidence> {
+        thread: &str,
+        verify: impl Fn(RolloutSource) -> Result<T>,
+    ) -> Result<T> {
         use std::time::{Duration, Instant};
-        let thread = metadata["thread_id"]
-            .as_str()
-            .filter(|s| token(s))
-            .ok_or_else(provenance_unavailable)?;
         let deadline = Instant::now() + Duration::from_millis(750);
         loop {
-            let read = (|| {
-                let source = self.read_rollout(thread)?;
-                if let Some((frontier, initial)) = context {
-                    let end = usize::try_from(frontier.end_byte).map_err(|_| contradiction())?;
-                    if frontier.thread_id != thread
-                        || (initial && frontier.window != metadata["context_window_id"])
-                        || frontier.physical != source.physical
-                        || !source.bytes.get(..end).is_some_and(|prefix| {
-                            prefix.ends_with(b"\n")
-                                && sha256_bytes(prefix) == frontier.prefix_digest
-                        })
-                    {
-                        return Err(contradiction());
-                    }
-                }
-                let mut evidence =
-                    join_rollout(&source.bytes, metadata, body, &self.model_provider, context)?;
-                evidence.physical = Some(source.physical);
-                Ok(evidence)
-            })();
-            match read {
+            match self.read_rollout(thread).and_then(&verify) {
                 Err(error)
                     if error.code == "producer_provenance_unavailable"
                         && Instant::now() < deadline =>
@@ -1296,6 +1381,59 @@ impl PersistentRoute {
                 result => return result,
             }
         }
+    }
+
+    fn read_source_access(
+        &self,
+        metadata: &Value,
+        frontier: Option<&ContextFrontier>,
+    ) -> Result<PhysicalRollout> {
+        let thread = metadata["thread_id"]
+            .as_str()
+            .filter(|s| token(s))
+            .ok_or_else(provenance_unavailable)?;
+        self.read_verified(thread, |source| {
+            if let Some(frontier) = frontier {
+                validate_context_frontier(&source, thread, frontier)?;
+            }
+            let first = source
+                .bytes
+                .split(|byte| *byte == b'\n')
+                .find(|line| !line.iter().all(u8::is_ascii_whitespace))
+                .ok_or_else(provenance_unavailable)?;
+            let row = strict_json(first).map_err(|_| contradiction())?;
+            if row["type"] != "session_meta" {
+                return Err(contradiction());
+            }
+            // The first canonical leaf header owns this named source. Copied
+            // ancestor headers are historical data, not replacement identity.
+            validate_session_meta(&row["payload"], metadata, &self.model_provider)?;
+            Ok(source.physical)
+        })
+    }
+
+    fn read_evidence(
+        &self,
+        metadata: &Value,
+        body: &Value,
+        context: Option<(&ContextFrontier, bool)>,
+    ) -> Result<ProducerEvidence> {
+        let thread = metadata["thread_id"]
+            .as_str()
+            .filter(|s| token(s))
+            .ok_or_else(provenance_unavailable)?;
+        self.read_verified(thread, |source| {
+            if let Some((frontier, initial)) = context {
+                if initial && frontier.window != metadata["context_window_id"] {
+                    return Err(contradiction());
+                }
+                validate_context_frontier(&source, thread, frontier)?;
+            }
+            let mut evidence =
+                join_rollout(&source.bytes, metadata, body, &self.model_provider, context)?;
+            evidence.physical = Some(source.physical);
+            Ok(evidence)
+        })
     }
 }
 
@@ -1634,6 +1772,47 @@ impl ImportedContext {
     }
 }
 
+/// Canonical leaf execution identity, shared by source access and batch proof.
+/// The caller decides which first header owns the leaf; ancestors never do.
+fn validate_session_meta(payload: &Value, metadata: &Value, provider: &str) -> Result<()> {
+    if payload["id"] != metadata["thread_id"]
+        || payload["session_id"] != metadata["session_id"]
+        || payload["model_provider"] != provider
+        || payload["parent_thread_id"] != metadata["parent_thread_id"]
+        || (payload["forked_from_id"] != metadata["forked_from_thread_id"]
+            && (metadata["parent_thread_id"].is_null()
+                || !metadata["forked_from_thread_id"].is_null()))
+    {
+        return Err(contradiction());
+    }
+    if !metadata["parent_thread_id"].is_null() {
+        if payload["thread_source"] != metadata["thread_source"] {
+            return Err(contradiction());
+        }
+        let declared = metadata.as_object().ok_or_else(provenance_unavailable)?;
+        let source_matches = match declared_subagent(declared)? {
+            Some("thread_spawn") => {
+                payload["source"]["subagent"]["thread_spawn"]["parent_thread_id"]
+                    == metadata["parent_thread_id"]
+            }
+            Some("review") => payload["source"]["subagent"] == "review",
+            Some("guardian") => {
+                payload["source"]["internal"] == "guardian"
+                    || payload["source"]["subagent"]["other"] == "guardian"
+            }
+            _ => false,
+        };
+        if !source_matches {
+            return Err(contradiction());
+        }
+    } else if payload.get("thread_source").is_some()
+        && payload["thread_source"] != metadata["thread_source"]
+    {
+        return Err(contradiction());
+    }
+    Ok(())
+}
+
 fn join_rollout(
     bytes: &[u8],
     meta: &Value,
@@ -1775,41 +1954,10 @@ fn join_rollout(
         let p = &row["payload"];
         match row["type"].as_str() {
             Some("session_meta") => {
-                if identity
-                    || p["id"] != thread
-                    || p["session_id"] != meta["session_id"]
-                    || p["model_provider"] != provider
-                    || p["parent_thread_id"] != meta["parent_thread_id"]
-                    || (p["forked_from_id"] != meta["forked_from_thread_id"]
-                        && (meta["parent_thread_id"].is_null()
-                            || !meta["forked_from_thread_id"].is_null()))
-                {
+                if identity {
                     return Err(contradiction());
                 }
-                if !meta["parent_thread_id"].is_null() {
-                    if p["thread_source"] != meta["thread_source"] {
-                        return Err(contradiction());
-                    }
-                    let source_matches = match declared_subagent(declared)? {
-                        Some("thread_spawn") => {
-                            p["source"]["subagent"]["thread_spawn"]["parent_thread_id"]
-                                == meta["parent_thread_id"]
-                        }
-                        Some("review") => p["source"]["subagent"] == "review",
-                        Some("guardian") => {
-                            p["source"]["internal"] == "guardian"
-                                || p["source"]["subagent"]["other"] == "guardian"
-                        }
-                        _ => false,
-                    };
-                    if !source_matches {
-                        return Err(contradiction());
-                    }
-                } else if p.get("thread_source").is_some()
-                    && p["thread_source"] != meta["thread_source"]
-                {
-                    return Err(contradiction());
-                }
+                validate_session_meta(p, meta, provider)?;
                 identity = true;
                 // A newly allocated child can carry inherited history. Its
                 // origin must be adopted from positive lineage, never from

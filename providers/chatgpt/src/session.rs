@@ -1710,12 +1710,13 @@ impl ResponseThreadMap {
         &self,
         request: &crate::producer::OriginalRequest,
     ) -> Result<Option<Value>> {
-        self.inspect_original(request, false)
+        self.inspect_original(request, false, None)
     }
     pub fn inspect_original(
         &self,
         request: &crate::producer::OriginalRequest,
         retry: bool,
+        local_source: Option<&crate::producer::PhysicalRollout>,
     ) -> Result<Option<Value>> {
         // The same lease lock serializes recovery with the live Responses
         // projection. Never retire the live owner's still-pending result.
@@ -1777,6 +1778,22 @@ impl ResponseThreadMap {
                 return Ok(false);
             };
             let original = &data.originals[pos];
+            // Compare against the current original under the same owner lock.
+            // Another request may have created it after source access was read.
+            // Never recover or publish a local result from a different or
+            // unknown physical source, including an older logical alias.
+            if local_source.is_some_and(|source| {
+                original
+                    .intent
+                    .as_ref()
+                    .and_then(|intent| intent.physical_rollout.as_ref())
+                    != Some(source)
+            }) {
+                return Err(ProviderError::unavailable(
+                    "producer_local_stock_source_unavailable",
+                    "original source identity is unavailable for local stock access",
+                ));
+            }
             if !original.request.matches_history(request) {
                 return Err(ProviderError::bad_request(
                     "original_operation_conflict",
@@ -5859,7 +5876,7 @@ pub(crate) mod native_receipt_tests {
         let mut wrong = r.clone();
         wrong.selection.user_id = Some("wrong-user".into());
         assert!(map.record_native(wrong, Some(&a.nonce)).is_err());
-        assert!(map.inspect_original(&op, true).is_ok());
+        assert!(map.inspect_original(&op, true, None).is_ok());
         let file = dir.join("response_threads.json");
         let backup = dir.join("backup");
         std::fs::rename(&file, &backup).unwrap();
@@ -5871,7 +5888,7 @@ pub(crate) mod native_receipt_tests {
             "response_thread_map_write"
         );
         // Even before persistence is restored, the owner cannot grant a retry.
-        assert!(map.inspect_original(&op, true).is_err());
+        assert!(map.inspect_original(&op, true, None).is_err());
         assert!(map
             .reserve_original(
                 &op,
@@ -5897,7 +5914,7 @@ pub(crate) mod native_receipt_tests {
         println!("late exact accepted receipt returned {}", err.code);
         drop(map);
         let map = ResponseThreadMap::open(&dir).unwrap();
-        let inspect = map.inspect_original(&op, true);
+        let inspect = map.inspect_original(&op, true, None);
         let reserve =
             map.reserve_original(&op, "resp", "lane-retry", true, None, &owner, intent, true);
         println!("after restart inspect={:?} reserve={:?}", inspect, reserve);
@@ -5948,7 +5965,7 @@ pub(crate) mod native_receipt_tests {
             .prepare_native("lane-retry", &b.nonce, prepared(&r))
             .is_err());
         assert!(map.native_lane_evidence("lane-retry").unwrap().conflicted);
-        assert!(map.inspect_original(&op, true).is_err());
+        assert!(map.inspect_original(&op, true, None).is_err());
         // A real possible effect on the newer lane is not stopped or made
         // public by the conflict. Retain the fact without releasing it.
         let mut accepted = old;
@@ -6006,7 +6023,10 @@ pub(crate) mod native_receipt_tests {
         assert!(map
             .reject_native(NativeRejection::from_value(&wrong, &raw).unwrap())
             .is_err());
-        assert_eq!(map.inspect_original(&op, false).unwrap(), Some(response));
+        assert_eq!(
+            map.inspect_original(&op, false, None).unwrap(),
+            Some(response)
+        );
         let rejected = NativeRejection::from_value(&a, &raw).unwrap();
         for _ in 0..2 {
             assert_eq!(
@@ -6020,11 +6040,11 @@ pub(crate) mod native_receipt_tests {
         assert_eq!(after["native_selections"], before["native_selections"]);
         assert_eq!(after["native_conflicts"].as_array().unwrap().len(), 1);
         assert!(map.native_bindings(&r.chat_id).unwrap().is_empty());
-        assert!(map.inspect_original(&op, false).is_err());
+        assert!(map.inspect_original(&op, false, None).is_err());
         drop(map);
         let map = ResponseThreadMap::open(&dir).unwrap();
         assert!(map.native_lane_evidence("lane").unwrap().conflicted);
-        assert!(map.inspect_original(&op, true).is_err());
+        assert!(map.inspect_original(&op, true, None).is_err());
         drop(map);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -6304,7 +6324,7 @@ pub(crate) mod native_receipt_tests {
                 .as_deref(),
             Some("temporary-assigned")
         );
-        assert!(map.inspect_original(&op, true).is_err());
+        assert!(map.inspect_original(&op, true, None).is_err());
         assert!(map
             .reserve_original(&op, "resp", "lane-retry", true, None, &owner, intent, true)
             .is_err());
@@ -6440,7 +6460,7 @@ pub(crate) mod native_receipt_tests {
                 .code,
             "native_selection_receipt_conflict"
         );
-        w39_assert_fence(map.inspect_original(&f.successor, false));
+        w39_assert_fence(map.inspect_original(&f.successor, false, None));
         w39_assert_fence(map.original_resume_ids(&f.successor, false));
         w39_assert_fence(map.original_project(&f.successor));
         w39_assert_fence(map.bind_original_project(&f.successor, Some("g-p-fixture".into())));
@@ -6617,7 +6637,9 @@ pub(crate) mod native_receipt_tests {
         ));
         w39_assert_fence(map.reconcile_native(f.positive.clone(), None));
         assert_eq!(
-            map.inspect_original(&f.successor, false).unwrap_err().code,
+            map.inspect_original(&f.successor, false, None)
+                .unwrap_err()
+                .code,
             "original_output_unavailable"
         );
         let after = w39_disk(&dir);
@@ -6677,10 +6699,10 @@ pub(crate) mod native_receipt_tests {
         assert!(!e.conflicted && e.continuation_unavailable && !e.continuation_blocks_projection);
         assert_eq!(e.receipt, Some(f.positive));
         assert_eq!(
-            map.inspect_original(&f.successor, false).unwrap(),
+            map.inspect_original(&f.successor, false, None).unwrap(),
             Some(response)
         );
-        assert!(map.inspect_original(&f.predecessor, false).is_err());
+        assert!(map.inspect_original(&f.predecessor, false, None).is_err());
         let after = w39_disk(&dir);
         assert_eq!(after["originals"], before["originals"]);
         assert_eq!(after["native_selections"], before["native_selections"]);
