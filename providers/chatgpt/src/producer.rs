@@ -512,7 +512,9 @@ impl ProducerCohort {
                     && Some(context.physical.root) == self.physical_root
                     && Some(context.physical.sqlite_home) == self.physical_sqlite_home
                     && self.authority.persistent.as_ref().is_some_and(|route| {
-                        context.physical.path.starts_with(&route.sessions_root)
+                        context
+                            .physical_sources()
+                            .all(|source| source.path.starts_with(&route.sessions_root))
                     })
                     && !self.contexts[i + 1..]
                         .iter()
@@ -943,6 +945,23 @@ mod tests {
             sha256_bytes(br#"[null,"/fixture","window",[],"turn",null,null,[]]"#)
         );
     }
+
+    #[test]
+    fn non_inherited_context_keeps_the_version_seven_source_frame() {
+        let record = HistoryRecord {
+            row: Value::Null,
+            leaf_end: Some(10),
+            inherited: false,
+            owner: "saved-thread".into(),
+            rollout_id: Some("physical-file".into()),
+        };
+        // Version seven did not project envelope defaults into an admitted
+        // root context. Keep that evidence identity across the new writer.
+        assert_eq!(
+            record.quoted_source("window", &json!({"inherited_user_message":false})),
+            json!({"thread_id":"saved-thread","context_window_id":"window"})
+        );
+    }
 }
 
 /// A configured physical corpus and exact owner, not a path from the request.
@@ -1027,6 +1046,8 @@ pub struct ContextFrontier {
     pub physical: PhysicalRollout,
     pub end_byte: u64,
     pub prefix_digest: [u8; 32],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fragments: Vec<ContextFragment>,
 }
 impl ContextFrontier {
     pub fn valid(&self) -> bool {
@@ -1035,7 +1056,102 @@ impl ContextFrontier {
             && self.physical.path.is_absolute()
             && self.end_byte > 0
             && self.end_byte <= MAX_ROLLOUT
+            && self.fragments.len() <= 64
+            && self.fragments.iter().enumerate().all(|(index, fragment)| {
+                fragment.valid()
+                    && fragment.physical.path != self.physical.path
+                    && fragment.physical.root == self.physical.root
+                    && fragment.physical.sqlite_home == self.physical.sqlite_home
+                    && !self.fragments[index + 1..].iter().any(|other| {
+                        other.position.rollout_id == fragment.position.rollout_id
+                            || other.physical.path == fragment.physical.path
+                    })
+            })
+            && self
+                .fragments
+                .iter()
+                .try_fold(self.end_byte, |size, fragment| {
+                    size.checked_add(fragment.position.end_byte_offset)
+                })
+                .is_some_and(|size| size <= MAX_ROLLOUT)
     }
+
+    fn physical_sources(&self) -> impl Iterator<Item = &PhysicalRollout> {
+        std::iter::once(&self.physical)
+            .chain(self.fragments.iter().map(|fragment| &fragment.physical))
+    }
+}
+
+/// The upstream bookmark names an immutable rollout, including after revert.
+/// Its JSON field predates the distinction between thread and rollout IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryPosition {
+    #[serde(rename = "thread_id")]
+    pub rollout_id: String,
+    pub end_ordinal_exclusive: u64,
+    pub end_byte_offset: u64,
+}
+impl HistoryPosition {
+    fn valid(&self) -> bool {
+        uuid_id(&self.rollout_id)
+            && self.end_ordinal_exclusive > 0
+            && self.end_byte_offset > 0
+            && self.end_byte_offset <= MAX_ROLLOUT
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextFragment {
+    pub position: HistoryPosition,
+    pub physical: PhysicalRollout,
+    pub prefix_digest: [u8; 32],
+}
+impl ContextFragment {
+    fn valid(&self) -> bool {
+        self.position.valid()
+            && self.physical.path.is_absolute()
+            && rollout_ids(&self.physical.path)
+                .is_some_and(|(_, rollout)| rollout == self.position.rollout_id)
+    }
+}
+
+fn uuid_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if [8, 13, 18, 23].contains(&index) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// Read the upstream filename's two explicit identity slots. The timestamp
+/// is never used to choose or infer a source file.
+fn rollout_ids(path: &std::path::Path) -> Option<(&str, &str)> {
+    let name = path
+        .file_name()?
+        .to_str()?
+        .strip_prefix("rollout-")?
+        .strip_suffix(".jsonl")?;
+    let timestamp = name.get(..19)?;
+    if !timestamp
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| match index {
+            4 | 7 | 13 | 16 => byte == b'-',
+            10 => byte == b'T',
+            _ => byte.is_ascii_digit(),
+        })
+        || name.get(19..20)? != "-"
+    {
+        return None;
+    }
+    let names = name.get(20..)?;
+    let (thread, rollout) = names.split_once('_').unwrap_or((names, names));
+    (uuid_id(thread) && uuid_id(rollout)).then_some((thread, rollout))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1150,6 +1266,390 @@ fn validate_context_frontier(
     Ok(())
 }
 
+struct ParsedRollout {
+    physical: PhysicalRollout,
+    rows: Vec<(Value, u64)>,
+    owner: String,
+    base: Option<HistoryPosition>,
+    paginated: bool,
+}
+impl ParsedRollout {
+    fn parse(source: &RolloutSource) -> Result<Self> {
+        let mut rows = Vec::new();
+        let mut end = 0;
+        for line in source.bytes.split_inclusive(|byte| *byte == b'\n') {
+            end += line.len() as u64;
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                rows.push((strict_json(line).map_err(|_| contradiction())?, end));
+            }
+        }
+        let first = &rows.first().ok_or_else(provenance_unavailable)?.0;
+        if first["type"] != "session_meta" {
+            return Err(contradiction());
+        }
+        let meta = &first["payload"];
+        let owner = meta["id"]
+            .as_str()
+            .filter(|id| token(id))
+            .ok_or_else(provenance_unavailable)?
+            .to_owned();
+        let paginated = match meta.get("history_mode") {
+            None => false,
+            Some(Value::String(mode)) if mode == "legacy" => false,
+            Some(Value::String(mode)) if mode == "paginated" => true,
+            _ => return Err(provenance_unavailable()),
+        };
+        let base = meta
+            .get("history_base")
+            .filter(|base| !base.is_null())
+            .map(|base| {
+                serde_json::from_value::<HistoryPosition>(base.clone()).map_err(|_| contradiction())
+            })
+            .transpose()?;
+        if base
+            .as_ref()
+            .is_some_and(|base| !paginated || !base.valid())
+        {
+            return Err(contradiction());
+        }
+        if paginated {
+            let (named_owner, _) =
+                rollout_ids(&source.physical.path).ok_or_else(provenance_unavailable)?;
+            if named_owner != owner {
+                return Err(contradiction());
+            }
+            let mut previous = None;
+            for (index, (row, _)) in rows.iter().enumerate() {
+                let ordinal = row["ordinal"].as_u64().ok_or_else(provenance_unavailable)?;
+                if (index == 0
+                    && ordinal != base.as_ref().map_or(0, |base| base.end_ordinal_exclusive))
+                    || previous.is_some_and(|old| ordinal <= old)
+                {
+                    return Err(contradiction());
+                }
+                previous = Some(ordinal);
+            }
+        }
+        Ok(Self {
+            physical: source.physical.clone(),
+            rows,
+            owner,
+            base,
+            paginated,
+        })
+    }
+
+    fn bound(&self, position: &HistoryPosition) -> Result<()> {
+        let last = self.rows.last().ok_or_else(provenance_unavailable)?;
+        if !self.paginated
+            || rollout_ids(&self.physical.path).is_none_or(|(_, id)| id != position.rollout_id)
+            || last.1 != position.end_byte_offset
+            || last.0["ordinal"]
+                .as_u64()
+                .and_then(|ordinal| ordinal.checked_add(1))
+                != Some(position.end_ordinal_exclusive)
+        {
+            return Err(contradiction());
+        }
+        Ok(())
+    }
+
+    /// Core persists the interrupted fork snapshot after the referenced
+    /// child's startup settings. These records close the inherited snapshot,
+    /// not a task started by the new child.
+    fn inherited_startup(&self, parents: &[Self]) -> Option<std::ops::Range<usize>> {
+        if self.base.is_none()
+            || self.rows[0].0["payload"]["forked_from_id"]
+                .as_str()
+                .is_none_or(|id| !token(id))
+        {
+            return None;
+        }
+        let settings = &self.rows.get(1)?.0;
+        if settings["type"] != "event_msg"
+            || settings["payload"]["type"] != "thread_settings_applied"
+            || settings["payload"]["thread_id"] != self.owner
+        {
+            return None;
+        }
+        let mut end = 2;
+        let row = &self.rows.get(end)?.0;
+        if row["type"] == "response_item" {
+            let item = &row["payload"];
+            let metadata = &item["internal_chat_message_metadata_passthrough"];
+            if !matches!(item["role"].as_str(), Some("user" | "developer"))
+                || metadata["content_item_kinds"] != serde_json::json!(["generic.turn_aborted"])
+                || metadata["content_item_metadata"][0]["provenance"]["type"] != "harness"
+                || metadata["content_item_metadata"].as_array()?.len() != 1
+            {
+                return None;
+            }
+            end += 1;
+        }
+        let row = &self.rows.get(end)?.0;
+        let abort = &row["payload"];
+        if row["type"] != "event_msg"
+            || abort["type"] != "turn_aborted"
+            || abort["reason"] != "interrupted"
+            || ["error", "completed_at", "duration_ms"]
+                .iter()
+                .any(|field| !abort[*field].is_null())
+        {
+            return None;
+        }
+
+        let mut active = None;
+        let mut unclosed_user = false;
+        let mut uncertain = false;
+        for (row, _) in parents.iter().rev().flat_map(|parent| &parent.rows) {
+            let payload = &row["payload"];
+            match source_event(row) {
+                Some("started") => {
+                    active = Some(payload);
+                    uncertain = false;
+                }
+                Some("terminal") => {
+                    if active.is_some_and(|start: &Value| {
+                        !payload["turn_id"].is_null() && payload["turn_id"] != start["turn_id"]
+                    }) {
+                        // An interleaved terminal needs a richer upstream
+                        // projection; it cannot prove this startup envelope.
+                        uncertain = true;
+                    } else {
+                        active = None;
+                    }
+                    unclosed_user = false;
+                }
+                _ => {}
+            }
+            if row["type"] == "event_msg"
+                && matches!(
+                    payload["type"].as_str(),
+                    Some("thread_rolled_back" | "error")
+                )
+            {
+                uncertain = true;
+            }
+            if row["type"] == "response_item"
+                && payload["role"] == "user"
+                && (payload["internal_chat_message_metadata_passthrough"].is_null()
+                    || payload["internal_chat_message_metadata_passthrough"]
+                        ["content_item_metadata"]
+                        .as_array()
+                        .is_some_and(|parts| {
+                            !parts.is_empty()
+                                && parts
+                                    .iter()
+                                    .all(|part| part["provenance"]["type"] == "user")
+                        }))
+            {
+                unclosed_user = true;
+            }
+        }
+        if uncertain
+            || match active {
+                Some(start) => ["turn_id", "root_turn_id", "started_at"]
+                    .iter()
+                    .any(|field| abort[*field] != start[*field]),
+                None => {
+                    !unclosed_user
+                        || ["turn_id", "root_turn_id", "started_at"]
+                            .iter()
+                            .any(|field| !abort[*field].is_null())
+                }
+            }
+        {
+            return None;
+        }
+        Some(2..end + 1)
+    }
+}
+
+/// Physical source and causal ownership travel together. Inherited records
+/// may reconstruct model context but never advance the leaf's lifecycle.
+struct HistoryRecord {
+    row: Value,
+    leaf_end: Option<u64>,
+    inherited: bool,
+    owner: String,
+    rollout_id: Option<String>,
+}
+impl HistoryRecord {
+    fn captured(&self, frontier: &ContextFrontier) -> bool {
+        self.inherited || self.leaf_end.is_some_and(|end| end <= frontier.end_byte)
+    }
+
+    fn quoted_source(&self, window: &str, metadata: &Value) -> Value {
+        let mut source = serde_json::json!({"thread_id":self.owner,"context_window_id":window});
+        if self.inherited {
+            source["inherited"] = Value::Bool(true);
+            if let Some(id) = &self.rollout_id {
+                source["rollout_id"] = Value::String(id.clone());
+            }
+            if let Some(inherited) = metadata
+                .get("inherited_user_message")
+                .and_then(Value::as_bool)
+            {
+                source["inherited_user_message"] = Value::Bool(inherited);
+            }
+        }
+        source
+    }
+}
+
+struct SourceHistory<'a> {
+    leaf: &'a RolloutSource,
+    rows: Vec<HistoryRecord>,
+    fragments: Vec<ContextFragment>,
+    inherited_end: Option<u64>,
+}
+
+enum ContextSource<'a> {
+    Captured(&'a ContextFrontier, bool),
+    Inherited(&'a ContextFrontier),
+}
+impl ContextSource<'_> {
+    fn frontier(&self) -> &ContextFrontier {
+        match self {
+            Self::Captured(frontier, _) | Self::Inherited(frontier) => frontier,
+        }
+    }
+}
+impl<'a> SourceHistory<'a> {
+    fn assemble(
+        source: &'a RolloutSource,
+        leaf: ParsedRollout,
+        parents: Vec<ParsedRollout>,
+        fragments: Vec<ContextFragment>,
+    ) -> Result<Self> {
+        let header = &leaf.rows[0].0["payload"];
+        let fork = header["forked_from_id"].as_str().filter(|id| token(id));
+        let owned_ordinal = header["subagent_history_start_ordinal"].as_u64();
+        let copied = fork.is_some() && leaf.base.is_none();
+        let boundary = if let Some(ordinal) = owned_ordinal {
+            if !leaf.paginated {
+                return Err(contradiction());
+            }
+            leaf.rows
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(index, (row, _))| {
+                    row["ordinal"]
+                        .as_u64()
+                        .is_some_and(|at| at >= ordinal)
+                        .then_some(index)
+                })
+                .ok_or_else(provenance_unavailable)?
+        } else if copied {
+            leaf.rows
+                .iter()
+                .position(|(row, _)| {
+                    row["type"] == "event_msg"
+                        && row["payload"]["type"] == "thread_settings_applied"
+                        && row["payload"]["thread_id"] == leaf.owner
+                })
+                .ok_or_else(provenance_unavailable)?
+        } else {
+            1
+        };
+        if boundary == 0 {
+            return Err(contradiction());
+        }
+        if copied {
+            let inherited_header = leaf.rows[1..boundary]
+                .iter()
+                .find(|(row, _)| row["type"] == "session_meta")
+                .ok_or_else(provenance_unavailable)?;
+            if inherited_header.0["payload"]["id"].as_str() != fork {
+                return Err(contradiction());
+            }
+        }
+        let inherited_startup = leaf.inherited_startup(&parents);
+        let mut inherited_end =
+            (boundary > 1 || !parents.is_empty()).then_some(leaf.rows[boundary - 1].1);
+        if let Some(startup) = &inherited_startup {
+            inherited_end = Some(leaf.rows[startup.end - 1].1);
+        }
+        let has_parent = header["parent_thread_id"].as_str().is_some_and(token)
+            || fork.is_some()
+            || leaf.base.is_some();
+        let header_end = leaf.rows[0].1;
+        let leaf_id = rollout_ids(&leaf.physical.path).map(|(_, id)| id.to_owned());
+        let mut rows = Vec::new();
+        rows.push(HistoryRecord {
+            row: leaf.rows[0].0.clone(),
+            leaf_end: Some(leaf.rows[0].1),
+            inherited: false,
+            owner: leaf.owner.clone(),
+            rollout_id: leaf_id.clone(),
+        });
+        for parent in parents.into_iter().rev() {
+            let id = rollout_ids(&parent.physical.path).map(|(_, id)| id.to_owned());
+            rows.extend(parent.rows.into_iter().map(|(row, _)| HistoryRecord {
+                row,
+                leaf_end: None,
+                inherited: true,
+                owner: parent.owner.clone(),
+                rollout_id: id.clone(),
+            }));
+        }
+        for (index, (row, end)) in leaf.rows.into_iter().enumerate().skip(1) {
+            // Fresh children can inherit retained items without a full fork.
+            // Only the bound source envelope supplies this classification;
+            // the Responses wire and old item text never confer it.
+            let retained = if row["type"] == "response_item" {
+                match row["metadata"].get("inherited_user_message") {
+                    None | Some(Value::Bool(false)) => false,
+                    Some(Value::Bool(true)) if has_parent => true,
+                    _ => return Err(contradiction()),
+                }
+            } else {
+                false
+            };
+            if retained {
+                inherited_end.get_or_insert(header_end);
+            }
+            rows.push(HistoryRecord {
+                row,
+                leaf_end: Some(end),
+                inherited: index < boundary
+                    || retained
+                    || inherited_startup
+                        .as_ref()
+                        .is_some_and(|range| range.contains(&index)),
+                owner: leaf.owner.clone(),
+                rollout_id: leaf_id.clone(),
+            });
+        }
+        Ok(Self {
+            leaf: source,
+            rows,
+            fragments,
+            inherited_end,
+        })
+    }
+
+    fn inherited_frontier(&self, thread: &str) -> Result<Option<ContextFrontier>> {
+        self.inherited_end
+            .map(|end| {
+                let window = self.rows[0].row["payload"]["context_window"]["window_id"]
+                    .as_str()
+                    .filter(|id| token(id))
+                    .ok_or_else(provenance_unavailable)?;
+                Ok(ContextFrontier {
+                    thread_id: thread.to_owned(),
+                    window: window.to_owned(),
+                    physical: self.leaf.physical.clone(),
+                    end_byte: end,
+                    prefix_digest: sha256_bytes(&self.leaf.bytes[..end as usize]),
+                    fragments: self.fragments.clone(),
+                })
+            })
+            .transpose()
+    }
+}
+
 impl PersistentRoute {
     pub async fn evidence(
         &self,
@@ -1175,19 +1675,23 @@ impl PersistentRoute {
 
     /// Capture before future work. An operator imports this exact prefix,
     /// without manufacturing an original execution or a native receipt.
-    pub fn capture_context(&self, thread: &str) -> Result<ContextFrontier> {
+    pub fn capture_context(
+        &self,
+        thread: &str,
+        ancestor_paths: &[std::path::PathBuf],
+    ) -> Result<ContextFrontier> {
         let source = self.read_rollout(thread)?;
+        let history = self.source_history(&source, None, ancestor_paths)?;
         let mut identity = false;
         let mut window = None;
         let mut active_turn: Option<String> = None;
         let mut terminal = false;
         let mut idle_tail_input = false;
-        for line in source
-            .bytes
-            .split(|b| *b == b'\n')
-            .filter(|line| !line.is_empty())
-        {
-            let row = strict_json(line).map_err(|_| contradiction())?;
+        for record in &history.rows {
+            if record.inherited {
+                continue;
+            }
+            let row = &record.row;
             let payload = &row["payload"];
             match row["type"].as_str() {
                 Some("session_meta") => {
@@ -1196,12 +1700,6 @@ impl PersistentRoute {
                         || payload["model_provider"] != self.model_provider
                     {
                         return Err(contradiction());
-                    }
-                    if !payload["forked_from_id"].is_null() || !payload["history_base"].is_null() {
-                        return Err(ProviderError::unavailable(
-                            "producer_context_lineage_unavailable",
-                            "context capture requires the exact inherited source frontier",
-                        ));
                     }
                     identity = true;
                     window = payload["context_window"]["window_id"]
@@ -1215,7 +1713,7 @@ impl PersistentRoute {
                     window = payload["window_id"].as_str().map(str::to_owned);
                     idle_tail_input |= terminal && active_turn.is_none();
                 }
-                Some("event_msg") if source_event(&row) == Some("started") => {
+                Some("event_msg") if source_event(row) == Some("started") => {
                     let turn = payload["turn_id"]
                         .as_str()
                         .filter(|value| token(value))
@@ -1226,7 +1724,7 @@ impl PersistentRoute {
                     active_turn = Some(turn.to_owned());
                     idle_tail_input = false;
                 }
-                Some("event_msg") if source_event(&row) == Some("terminal") => {
+                Some("event_msg") if source_event(row) == Some("terminal") => {
                     let turn = payload["turn_id"]
                         .as_str()
                         .filter(|value| token(value))
@@ -1249,9 +1747,10 @@ impl PersistentRoute {
             window: window
                 .filter(|value| token(value))
                 .ok_or_else(provenance_unavailable)?,
-            physical: source.physical,
-            end_byte: source.bytes.len() as u64,
-            prefix_digest: sha256_bytes(&source.bytes),
+            physical: history.leaf.physical.clone(),
+            end_byte: history.leaf.bytes.len() as u64,
+            prefix_digest: sha256_bytes(&history.leaf.bytes),
+            fragments: history.fragments,
         };
         if !identity || !frontier.valid() || active_turn.is_some() || !terminal || idle_tail_input {
             return Err(provenance_unavailable());
@@ -1259,7 +1758,7 @@ impl PersistentRoute {
         Ok(frontier)
     }
 
-    fn rollout_path(&self, thread: &str) -> Result<std::path::PathBuf> {
+    fn indexed_thread(&self, thread: &str) -> Result<crate::producer_index::IndexedThread> {
         use std::time::Duration;
         if !token(thread) {
             return Err(provenance_unavailable());
@@ -1278,14 +1777,17 @@ impl PersistentRoute {
             client.close();
             let snapshot = codex_daemon_client::exact_thread(&raw, thread)
                 .map_err(|_| provenance_unavailable())?;
-            if snapshot["modelProvider"] != self.model_provider {
-                return Err(contradiction());
-            }
-            Ok(std::path::PathBuf::from(
-                snapshot["path"]
+            Ok(crate::producer_index::IndexedThread {
+                path: std::path::PathBuf::from(
+                    snapshot["path"]
+                        .as_str()
+                        .ok_or_else(provenance_unavailable)?,
+                ),
+                model_provider: snapshot["modelProvider"]
                     .as_str()
-                    .ok_or_else(provenance_unavailable)?,
-            ))
+                    .ok_or_else(provenance_unavailable)?
+                    .to_owned(),
+            })
         } else {
             crate::producer_index::lookup_thread(
                 self.sqlite_index
@@ -1295,18 +1797,55 @@ impl PersistentRoute {
                     .as_deref()
                     .ok_or_else(provenance_unavailable)?,
                 thread,
-                &self.model_provider,
             )
         }
+    }
+
+    fn rollout_path(&self, thread: &str) -> Result<std::path::PathBuf> {
+        let row = self.indexed_thread(thread)?;
+        if row.model_provider != self.model_provider {
+            return Err(contradiction());
+        }
+        Ok(row.path)
+    }
+
+    fn ancestor_path(
+        &self,
+        position: &HistoryPosition,
+        logical_parent: Option<&str>,
+    ) -> Result<std::path::PathBuf> {
+        let mut failure = None;
+        for candidate in std::iter::once(position.rollout_id.as_str())
+            .chain(logical_parent.filter(|parent| token(parent) && *parent != position.rollout_id))
+        {
+            match self.indexed_thread(candidate) {
+                Ok(row)
+                    if rollout_ids(&row.path).is_some_and(|(owner, rollout)| {
+                        rollout == position.rollout_id
+                            && (candidate == position.rollout_id || owner == candidate)
+                    }) =>
+                {
+                    return Ok(row.path);
+                }
+                Ok(_) => {}
+                Err(error) => failure = Some(error),
+            }
+        }
+        Err(failure.unwrap_or_else(provenance_unavailable))
     }
 
     /// All consumers use the same exact-index and physically contained
     /// file read. No missing owner result selects another corpus or route.
     fn read_rollout(&self, thread: &str) -> Result<RolloutSource> {
+        self.read_physical(&self.rollout_path(thread)?, None)
+    }
+
+    /// An immutable ancestor bookmark grants only its named complete prefix.
+    /// The same contained reader pins both leaf snapshots and parent ranges.
+    fn read_physical(&self, path: &std::path::Path, end: Option<u64>) -> Result<RolloutSource> {
         use std::fs;
         use std::io::Read;
         use std::os::unix::fs::MetadataExt;
-        let path = self.rollout_path(thread)?;
         let root = fs::canonicalize(&self.sessions_root).map_err(|_| provenance_unavailable())?;
         let root_stat = fs::symlink_metadata(&root).map_err(|_| provenance_unavailable())?;
         let sqlite_home = self
@@ -1324,7 +1863,7 @@ impl PersistentRoute {
         {
             return Err(provenance_unavailable());
         }
-        let actual = fs::canonicalize(&path).map_err(|_| provenance_unavailable())?;
+        let actual = fs::canonicalize(path).map_err(|_| provenance_unavailable())?;
         if !actual.starts_with(&root)
             || actual == root
             || actual.extension().and_then(|s| s.to_str()) != Some("jsonl")
@@ -1334,7 +1873,10 @@ impl PersistentRoute {
         let file = open_under_root(&root, &actual).map_err(|_| provenance_unavailable())?;
         let before = file.metadata().map_err(|_| provenance_unavailable())?;
         let mut bytes = Vec::new();
-        file.take(MAX_ROLLOUT + 1)
+        if end.is_some_and(|end| end == 0 || end > MAX_ROLLOUT) {
+            return Err(provenance_unavailable());
+        }
+        file.take(end.unwrap_or(MAX_ROLLOUT + 1))
             .read_to_end(&mut bytes)
             .map_err(|_| provenance_unavailable())?;
         let after = fs::symlink_metadata(&actual).map_err(|_| provenance_unavailable())?;
@@ -1342,8 +1884,10 @@ impl PersistentRoute {
             || before.uid() != unsafe { libc::geteuid() }
             || before.dev() != after.dev()
             || before.ino() != after.ino()
-            || before.len() != after.len()
-            || before.len() != bytes.len() as u64
+            || match end {
+                Some(end) => before.len() < end || after.len() < end || bytes.len() as u64 != end,
+                None => before.len() != after.len() || before.len() != bytes.len() as u64,
+            }
             || bytes.len() as u64 > MAX_ROLLOUT
             || !bytes.ends_with(b"\n")
         {
@@ -1359,6 +1903,93 @@ impl PersistentRoute {
             },
             bytes,
         })
+    }
+
+    fn source_history<'a>(
+        &self,
+        source: &'a RolloutSource,
+        captured: Option<&ContextFrontier>,
+        ancestor_paths: &[std::path::PathBuf],
+    ) -> Result<SourceHistory<'a>> {
+        use std::collections::{HashMap, HashSet};
+        if ancestor_paths.len() > 64 {
+            return Err(provenance_unavailable());
+        }
+        let mut locators = HashMap::new();
+        for path in ancestor_paths {
+            let (_, id) = rollout_ids(path)
+                .filter(|_| path.is_absolute())
+                .ok_or_else(provenance_unavailable)?;
+            if locators.insert(id.to_owned(), path).is_some() {
+                return Err(contradiction());
+            }
+        }
+        let leaf = ParsedRollout::parse(source)?;
+        let mut seen = HashSet::new();
+        if let Some((_, id)) = rollout_ids(&leaf.physical.path) {
+            seen.insert(id.to_owned());
+        }
+        let mut next = leaf.base.clone();
+        let mut size = source.bytes.len() as u64;
+        let mut parents = Vec::new();
+        let mut fragments = Vec::new();
+        while let Some(position) = next {
+            if fragments.len() >= 64 || !seen.insert(position.rollout_id.clone()) {
+                return Err(contradiction());
+            }
+            size = size
+                .checked_add(position.end_byte_offset)
+                .filter(|size| *size <= MAX_ROLLOUT)
+                .ok_or_else(provenance_unavailable)?;
+            let pinned = captured.and_then(|frontier| {
+                frontier
+                    .fragments
+                    .iter()
+                    .find(|fragment| fragment.position.rollout_id == position.rollout_id)
+            });
+            let path = if let Some(pinned) = pinned {
+                if pinned.position != position {
+                    return Err(contradiction());
+                }
+                pinned.physical.path.clone()
+            } else if captured.is_some() {
+                return Err(contradiction());
+            } else if let Some(path) = locators.remove(&position.rollout_id) {
+                path.clone()
+            } else {
+                // The thread index is a locator only when its selected file
+                // is the exact immutable rollout named by the bookmark. A
+                // reverted parent's logical ID comes from the saved source,
+                // never from the wire or a search for a similarly named file.
+                let current = parents.last().unwrap_or(&leaf);
+                self.ancestor_path(
+                    &position,
+                    current.rows[0].0["payload"]["forked_from_id"].as_str(),
+                )?
+            };
+            if rollout_ids(&path).is_none_or(|(_, id)| id != position.rollout_id) {
+                return Err(provenance_unavailable());
+            }
+            let source = self.read_physical(&path, Some(position.end_byte_offset))?;
+            let fragment = ContextFragment {
+                position: position.clone(),
+                physical: source.physical.clone(),
+                prefix_digest: sha256_bytes(&source.bytes),
+            };
+            if pinned.is_some_and(|pinned| pinned != &fragment) {
+                return Err(contradiction());
+            }
+            let parent = ParsedRollout::parse(&source)?;
+            parent.bound(&position)?;
+            next = parent.base.clone();
+            parents.push(parent);
+            fragments.push(fragment);
+        }
+        if !locators.is_empty() || captured.is_some_and(|frontier| frontier.fragments != fragments)
+        {
+            return Err(contradiction());
+        }
+        SourceHistory::assemble(source, leaf, parents, fragments)
     }
 
     /// Shared bounded observation of a producer that may still be flushing.
@@ -1396,18 +2027,14 @@ impl PersistentRoute {
             if let Some(frontier) = frontier {
                 validate_context_frontier(&source, thread, frontier)?;
             }
-            let first = source
-                .bytes
-                .split(|byte| *byte == b'\n')
-                .find(|line| !line.iter().all(u8::is_ascii_whitespace))
-                .ok_or_else(provenance_unavailable)?;
-            let row = strict_json(first).map_err(|_| contradiction())?;
-            if row["type"] != "session_meta" {
-                return Err(contradiction());
-            }
+            let history = self.source_history(&source, frontier, &[])?;
             // The first canonical leaf header owns this named source. Copied
             // ancestor headers are historical data, not replacement identity.
-            validate_session_meta(&row["payload"], metadata, &self.model_provider)?;
+            validate_session_meta(
+                &history.rows[0].row["payload"],
+                metadata,
+                &self.model_provider,
+            )?;
             Ok(source.physical)
         })
     }
@@ -1429,8 +2056,23 @@ impl PersistentRoute {
                 }
                 validate_context_frontier(&source, thread, frontier)?;
             }
-            let mut evidence =
-                join_rollout(&source.bytes, metadata, body, &self.model_provider, context)?;
+            let history =
+                self.source_history(&source, context.map(|(frontier, _)| frontier), &[])?;
+            let inherited = if context.is_none() {
+                history.inherited_frontier(thread)?
+            } else {
+                None
+            };
+            let source_context = context
+                .map(|(frontier, initial)| ContextSource::Captured(frontier, initial))
+                .or_else(|| inherited.as_ref().map(ContextSource::Inherited));
+            let mut evidence = join_rollout(
+                &history,
+                metadata,
+                body,
+                &self.model_provider,
+                source_context,
+            )?;
             evidence.physical = Some(source.physical);
             Ok(evidence)
         })
@@ -1500,31 +2142,32 @@ fn source_event(row: &Value) -> Option<&'static str> {
 /// Older records omitted by Codex are not reconstructed or executed here.
 struct ImportedContext {
     captured: Vec<(Value, Value)>,
-    active: Vec<(Value, Value, bool)>,
+    active: Vec<(Value, Value, bool, Value)>,
+    inherited_sources: bool,
 }
 struct ContextAlignment {
     historical_users: std::collections::HashSet<usize>,
     proof: Option<ContextImportProof>,
 }
 impl ImportedContext {
-    fn read(bytes: &[u8], meta: &Value, frontier: &ContextFrontier, initial: bool) -> Result<Self> {
+    fn read(
+        history: &SourceHistory<'_>,
+        meta: &Value,
+        frontier: &ContextFrontier,
+        initial: bool,
+    ) -> Result<Self> {
         let mut captured: Vec<(Value, Value)> = Vec::new();
         let mut active = Vec::new();
-        let mut offset = 0;
         let mut started = false;
         let mut turn_context = false;
         let checkpoint = meta["request_kind"] == "compaction";
-        for line in bytes.split_inclusive(|b| *b == b'\n') {
-            offset += line.len() as u64;
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            let row = strict_json(line).map_err(|_| contradiction())?;
+        for record in &history.rows {
+            let row = &record.row;
             let p = &row["payload"];
-            let old = offset <= frontier.end_byte;
-            if initial {
+            let old = record.captured(frontier);
+            if initial && !record.inherited {
                 match row["type"].as_str() {
-                    Some("event_msg") if source_event(&row) == Some("started") => {
+                    Some("event_msg") if source_event(row) == Some("started") => {
                         if old && p["turn_id"] == meta["turn_id"] {
                             return Err(contradiction());
                         }
@@ -1541,7 +2184,7 @@ impl ImportedContext {
                         }
                         turn_context = true;
                     }
-                    Some("event_msg") if !old && source_event(&row) == Some("terminal") => {
+                    Some("event_msg") if !old && source_event(row) == Some("terminal") => {
                         return Err(provenance_unavailable());
                     }
                     Some("compacted") if !old => return Err(provenance_unavailable()),
@@ -1549,20 +2192,37 @@ impl ImportedContext {
                 }
             }
             let source = if row["type"] == "response_item" {
-                vec![p.clone()]
+                vec![(p.clone(), row["metadata"].clone())]
             } else if row["type"] == "compacted" {
                 active.clear();
                 if old {
                     captured.clear();
                 }
-                p["replacement_history"]
+                let items = p["replacement_history"]
                     .as_array()
                     .cloned()
-                    .ok_or_else(provenance_unavailable)?
+                    .ok_or_else(provenance_unavailable)?;
+                let metadata = p["replacement_history_metadata"].as_array();
+                if metadata.is_some_and(|metadata| metadata.len() != items.len()) {
+                    return Err(contradiction());
+                }
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, raw)| {
+                        (
+                            raw,
+                            metadata
+                                .and_then(|metadata| metadata.get(index))
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        )
+                    })
+                    .collect()
             } else {
                 continue;
             };
-            for raw in source {
+            for (raw, metadata) in source {
                 if initial
                     && !old
                     && (checkpoint
@@ -1591,13 +2251,22 @@ impl ImportedContext {
                 if old {
                     captured.push((raw.clone(), canonical.clone()));
                 }
-                active.push((raw, canonical, retained));
+                active.push((
+                    raw,
+                    canonical,
+                    retained,
+                    record.quoted_source(&frontier.window, &metadata),
+                ));
             }
         }
         if initial && (!started || (!checkpoint && !turn_context)) {
             return Err(provenance_unavailable());
         }
-        Ok(Self { captured, active })
+        Ok(Self {
+            captured,
+            active,
+            inherited_sources: history.rows.iter().any(|record| record.inherited),
+        })
     }
 
     /// Internal replacement records retain their actual source IDs. This
@@ -1649,7 +2318,7 @@ impl ImportedContext {
         let mut anonymous: HashMap<Vec<u8>, Matches> = HashMap::new();
         let mut named: HashMap<(&str, Vec<u8>), Matches> = HashMap::new();
         let mut ids = HashSet::new();
-        for (index, (raw, value, old)) in self.active.iter().enumerate() {
+        for (index, (raw, value, old, _)) in self.active.iter().enumerate() {
             let key = serde_json::to_vec(value).expect("canonical source item");
             all.entry(key.clone()).or_default().push(index, *old);
             if let Some(id) = raw["id"].as_str() {
@@ -1720,7 +2389,15 @@ impl ImportedContext {
             // Every eligible position between the extreme alignments can
             // occur in an ordered match. Require their origins to agree.
             let old = group.origin(first, last)?;
-            let (saved, value, _) = &self.active[group.positions[first]];
+            let (saved, value, _, provenance) = &self.active[group.positions[first]];
+            if initial && start == 0 && offset == 0 && !old && canonical["role"] == "developer" {
+                // A saved current base instruction can precede inherited
+                // child context. It participates in the same ordered match,
+                // but remains the one active leading developer item.
+                leading_developer = true;
+                prefix_len += 1;
+                continue;
+            }
             if old {
                 if initial && current {
                     return Err(contradiction());
@@ -1736,7 +2413,16 @@ impl ImportedContext {
                     {
                         quoted["id"] = id.clone();
                     }
-                    quoted["source"] = serde_json::json!({"thread_id": frontier.thread_id, "context_window_id": frontier.window});
+                    quoted["source"] = if first == last {
+                        provenance.clone()
+                    } else if self.inherited_sources {
+                        // The ordered origin is historical, but an anonymous
+                        // item can match several copied source records.
+                        // Do not invent one ancestor or source turn identity.
+                        serde_json::json!({"capture_thread_id":frontier.thread_id,"context_window_id":frontier.window})
+                    } else {
+                        serde_json::json!({"thread_id":frontier.thread_id,"context_window_id":frontier.window})
+                    };
                     if first == last {
                         if let Some(turn) =
                             saved["internal_chat_message_metadata_passthrough"].get("turn_id")
@@ -1814,11 +2500,11 @@ fn validate_session_meta(payload: &Value, metadata: &Value, provider: &str) -> R
 }
 
 fn join_rollout(
-    bytes: &[u8],
+    history: &SourceHistory<'_>,
     meta: &Value,
     body: &Value,
     provider: &str,
-    context: Option<(&ContextFrontier, bool)>,
+    context: Option<ContextSource<'_>>,
 ) -> Result<ProducerEvidence> {
     use std::collections::{HashMap, HashSet};
     type UserFact = (Value, CoveredItem, bool, usize);
@@ -1917,22 +2603,16 @@ fn join_rollout(
     let declared = meta.as_object().ok_or_else(provenance_unavailable)?;
     let utility = Purpose::from_metadata(declared)?.utility();
     let imported = context
-        .map(|(frontier, initial)| ImportedContext::read(bytes, meta, frontier, initial))
-        .transpose()?;
-    let alignment = context
-        .map(|(frontier, initial)| {
-            imported
-                .as_ref()
-                .expect("context source")
-                .align(source, frontier, initial, compacting)
+        .as_ref()
+        .map(|context| {
+            ImportedContext::read(
+                history,
+                meta,
+                context.frontier(),
+                matches!(context, ContextSource::Captured(_, true)),
+            )
         })
         .transpose()?;
-    let context_indices = alignment
-        .as_ref()
-        .map(|a| a.historical_users.clone())
-        .unwrap_or_default();
-    let context_import = alignment.and_then(|a| a.proof);
-    let mut offset = 0;
     let mut identity = false;
     let mut cwd: Option<String> = None;
     let mut current_window = None;
@@ -1944,13 +2624,14 @@ fn join_rollout(
     let mut active_ids: Option<HashSet<String>> = None;
     let mut seq = 0usize;
     let mut replacement: Option<(Vec<Value>, AdoptionProof)> = None;
-    for line in bytes.split_inclusive(|b| *b == b'\n') {
-        offset += line.len() as u64;
-        let old_context = context.is_some_and(|(frontier, _)| offset <= frontier.end_byte);
-        if line.iter().all(u8::is_ascii_whitespace) {
+    for record in &history.rows {
+        if record.inherited {
             continue;
         }
-        let row = strict_json(line).map_err(|_| contradiction())?;
+        let old_context = context
+            .as_ref()
+            .is_some_and(|context| record.captured(context.frontier()));
+        let row = &record.row;
         let p = &row["payload"];
         match row["type"].as_str() {
             Some("session_meta") => {
@@ -1959,12 +2640,6 @@ fn join_rollout(
                 }
                 validate_session_meta(p, meta, provider)?;
                 identity = true;
-                // A newly allocated child can carry inherited history. Its
-                // origin must be adopted from positive lineage, never from
-                // a fresh UUID or a first local task event. Core omits the
-                // wire fork projection for children; the saved fork remains
-                // authoritative even when the request does not repeat it.
-                prior_turns |= !p["forked_from_id"].is_null() || !p["history_base"].is_null();
                 current_window = p["context_window"]["window_id"]
                     .as_str()
                     .filter(|s| token(s))
@@ -1985,7 +2660,7 @@ fn join_rollout(
             {
                 settings_cwd = Some(source_cwd(&p["thread_settings"]["cwd"])?);
             }
-            Some("event_msg") if source_event(&row) == Some("started") => {
+            Some("event_msg") if source_event(row) == Some("started") => {
                 if p["turn_id"] == turn {
                     started = true;
                     started_cwd = settings_cwd.clone();
@@ -1995,7 +2670,7 @@ fn join_rollout(
             }
             // A first task_started is not proof of unused history. The
             // first turn may itself already have completed or sent output.
-            Some("event_msg") if source_event(&row) == Some("terminal") => prior_turns = true,
+            Some("event_msg") if source_event(row) == Some("terminal") => prior_turns = true,
             Some("response_item") => {
                 if p["role"] == "assistant" {
                     prior_turns = true;
@@ -2117,6 +2792,26 @@ fn join_rollout(
     if !identity || !started || current_window.as_deref() != Some(window) {
         return Err(provenance_unavailable());
     }
+    let alignment = context
+        .as_ref()
+        .map(|context| {
+            let initial = match context {
+                ContextSource::Captured(_, initial) => *initial,
+                ContextSource::Inherited(_) => !prior_turns,
+            };
+            imported.as_ref().expect("context source").align(
+                source,
+                context.frontier(),
+                initial,
+                compacting,
+            )
+        })
+        .transpose()?;
+    let context_indices = alignment
+        .as_ref()
+        .map(|alignment| alignment.historical_users.clone())
+        .unwrap_or_default();
+    let context_import = alignment.and_then(|alignment| alignment.proof);
     // Only a producer base developer item outside rollout history may
     // precede exact replacement history. Its immutable fingerprint is
     // compared with the admitted source window in the store.

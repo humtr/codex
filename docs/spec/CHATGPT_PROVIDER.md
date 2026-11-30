@@ -595,8 +595,9 @@ product's final normal-delivery path.
     parent, thread source, typed source and current root turn before effects.
     First child work without inherited history and subsequent exact-prefix
     continuation use the child's existing original owner and never mutate
-    a parent binding. Copied/forked context requires explicit positive
-    adoption; a UUID or first task event cannot confer that authority.
+    a parent binding. Inherited context requires positively joined source
+    lineage and an existing cohort admission; a parent grant, UUID or first
+    task event cannot confer child execution authority.
     Detached `request_kind = memory` work owns its independently allocated
     root turn and omits the context window. Its original identity is retained
     separately from its source thread's execution lifetime, so an exact retry
@@ -728,9 +729,9 @@ permitted. Stored overlap or unknown identity fails closed; physical
 identity is revalidated at use. No historical producer may be relabeled
 as unused.
 
-An existing independently stored thread without inherited fork history can
-instead be admitted explicitly as historical context with
-`chatgpt-provider adopt-producer-context --config <path> --producer-route <route> --attest-context-only <corpus-id> --thread-id <thread-id> [--state <dir>]`.
+An existing independently stored thread can instead be admitted explicitly
+as historical context with
+`chatgpt-provider adopt-producer-context --config <path> --producer-route <route> --attest-context-only <corpus-id> --thread-id <thread-id> [--ancestor-rollout <path>]... [--state <dir>]`.
 The same exclusive response-state writer stores a per-thread physical
 rollout identity, context window, exact complete byte frontier and prefix
 digest in its existing producer cohort. Capture requires the source's
@@ -739,6 +740,50 @@ positively matching task start and terminal event, including a named
 or unconsumed input after a terminal event cannot create a grant. This
 observed source terminal means cessation only. Import never asserts native
 settlement, successful tools, or permission to repeat historical work.
+
+The first physical `SessionMeta` owns the leaf's execution identity. Copied
+parent metadata, tasks and checkpoints remain inherited context. A copied
+fork must have its declared parent header and a positive child boundary:
+the saved `subagent_history_start_ordinal` or current-thread startup settings.
+An inherited checkpoint can reset the child window without claiming a
+completed child compaction. Fresh children can also retain selected parent
+items without a full fork. Only their bound source envelope's
+`inherited_user_message` and saved parent relationship establish that origin;
+wire flags do not. The same ordered projection quotes these retained items
+and preserves their source metadata, while the current leading developer
+instruction and positively new user input retain their active roles.
+
+Referenced forks can append an interruption envelope after the child's
+startup settings to close a mid-turn ancestor snapshot. The shared source
+view recognizes only that startup position, the optional typed harness
+interruption marker and the exact synthetic abort joined to the inherited
+snapshot. An explicit parent turn carries its matching turn, root-turn and
+start identity; an anonymous snapshot requires a source user tail without
+a terminal. Both the marker and abort remain context. A different parent
+identity, completed ancestor or actual child task before the abort does not
+qualify this envelope. Real child aborts continue through the ordinary
+child lifecycle; source import does not assert the parent actually stopped.
+
+Paginated `history_base` bookmarks identify immutable physical rollout IDs,
+not necessarily the stable logical thread ID after a revert. The common
+read-only index can use the bookmark's rollout ID or the immediately
+descendant source header's saved `forked_from_id` as an exact lookup key.
+The selected filename's physical rollout ID must match the bookmark;
+a logical-parent lookup must also name that parent's logical owner. A
+newer physical file for the same parent is not a substitute. Otherwise
+capture requires an explicit contained `--ancestor-rollout` path. The
+existing frontier stores
+each verified physical identity, exact exclusive ordinal/byte bound and
+prefix digest. Ancestor headers and provider labels are context data;
+they never replace the current leaf's configured provider or cwd. Capture
+and use walk the same bounded lineage, reject cycles and mismatched cuts,
+and validate all fragment pins. There is no corpus scan, guessed path or
+second index. At most 64 fragments and 64 MiB total source bytes are read.
+Later ancestor appends beyond a pinned cut are irrelevant; changes within
+the imported prefix reject before execution. A named context-only grant
+still admits only its named thread, even when another child shares the same
+parent. New inherited children use a previously authorized unused cohort;
+lineage alone never establishes unused-corpus authority.
 
 Import does not mark an existing corpus unused, broaden admission to other
 threads, replace a current native binding or original, or advance an
@@ -791,24 +836,26 @@ developer item must join its saved source in order. They are transmitted
 as an escaped, bounded array of the existing canonical item representation,
 retaining role, source and available original IDs, in explicit quoted
 developer context. Historical instructions and tool calls never become
-active Native inputs. A current unrecorded stock leading base developer
-item retains its current instruction role; it cannot impersonate a named
-historical developer item. Only the separately proven new user/developer
+active Native inputs. A current stock leading base developer item, either
+outside the saved history or positively joined as current, retains its
+instruction role; it cannot impersonate a historical developer item.
+Only the separately proven new user/developer
 tail is sent as current input. The existing prefix and original owner
 then governs continuation, exact retry and restart. Unsupported submitted
 content fails without lossy conversion.
 
-Unused cohort grants retain their field representation. The writer schema
-is 7, including before the first import, while the same semantic decoder
-continues to read valid version-6 state without changing it during a probe.
-An older version-6 writer cannot be the rollback reader for a version-7
-writer, even while the current file is empty or contains only old grants:
-the new writer may subsequently populate context fields. Actual
+Unused cohort grants and fragment-free context imports retain their field
+representation. The writer schema is 8, including before the first lineage
+import, while the same semantic decoder continues to read valid version-6
+and version-7 state without changing it during a probe. An older writer
+cannot be the rollback reader for a version-8 writer, even while the
+current file is empty or contains only older grants: the new writer may
+subsequently populate context fragments. Actual
 candidate/rollback `activation-check` probes compare writer capability as
 well as decoding the same state. No new manager, proposed-state subprocess,
-or separate import ledger is involved. Copied or paginated fork imports and
-ephemeral title forks still require additional exact lineage qualification
-and are rejected at capture until that evidence is supported.
+or separate import ledger is involved. An ephemeral title fork without saved
+producer evidence remains unqualified; absence of a child row is not
+authority to execute parent history or select a wire-only fallback.
 
 `print-codex-profile` requires an admitted configured `--producer-route`
 and its configured environment credential name. Output includes the route

@@ -44,12 +44,13 @@ fn readonly_uri(path: &Path) -> String {
     uri
 }
 
-pub fn lookup_thread(
-    index: &Path,
-    sqlite_home: &Path,
-    thread: &str,
-    provider: &str,
-) -> Result<PathBuf> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct IndexedThread {
+    pub path: PathBuf,
+    pub model_provider: String,
+}
+
+pub fn lookup_thread(index: &Path, sqlite_home: &Path, thread: &str) -> Result<IndexedThread> {
     if !index.is_absolute()
         || index.parent() != Some(sqlite_home)
         || fs::canonicalize(sqlite_home).map_err(|_| unavailable())? != sqlite_home
@@ -146,17 +147,14 @@ pub fn lookup_thread(
     if actual_thread != thread {
         return Err(unavailable());
     }
-    if actual_provider != provider {
-        return Err(ProviderError::bad_request(
-            "producer_provenance_conflict",
-            "the upstream thread belongs to another model provider",
-        ));
-    }
     let path = PathBuf::from(path);
     if !path.is_absolute() {
         return Err(unavailable());
     }
-    Ok(path)
+    Ok(IndexedThread {
+        path,
+        model_provider: actual_provider,
+    })
 }
 
 #[cfg(test)]
@@ -236,16 +234,17 @@ for command in sys.stdin:
         assert_eq!(line.trim(), "ready");
         let before = snapshot(&root);
         assert_eq!(
-            lookup_thread(&index, &root, "exact", "chatgpt").unwrap(),
+            lookup_thread(&index, &root, "exact").unwrap().path,
             Path::new("/sessions/first.jsonl")
         );
         assert_eq!(snapshot(&root), before);
-        assert!(lookup_thread(&index, &root, "exact' OR 1=1 --", "chatgpt").is_err());
+        assert!(lookup_thread(&index, &root, "exact' OR 1=1 --").is_err());
         assert_eq!(
-            lookup_thread(&index, &root, "unrelated", "chatgpt")
-                .unwrap_err()
-                .code,
-            "producer_provenance_conflict"
+            lookup_thread(&index, &root, "unrelated").unwrap(),
+            IndexedThread {
+                path: PathBuf::from("/sessions/unrelated.jsonl"),
+                model_provider: "other".into()
+            }
         );
         assert_eq!(snapshot(&root), before);
         writeln!(writer.0.stdin.as_mut().unwrap(), "update").unwrap();
@@ -254,7 +253,7 @@ for command in sys.stdin:
         assert_eq!(line.trim(), "updated");
         let updated = snapshot(&root);
         assert_eq!(
-            lookup_thread(&index, &root, "exact", "chatgpt").unwrap(),
+            lookup_thread(&index, &root, "exact").unwrap().path,
             Path::new("/sessions/second.jsonl")
         );
         assert_eq!(snapshot(&root), updated);
@@ -266,23 +265,23 @@ for command in sys.stdin:
     fn missing_unsafe_or_unknown_indexes_fail_without_creating_files() {
         let root = root();
         let index = root.join("state.sqlite");
-        assert!(lookup_thread(&index, &root, "exact", "chatgpt").is_err());
+        assert!(lookup_thread(&index, &root, "exact").is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         let db = Connection::open(&index).unwrap();
         db.execute_batch("CREATE TABLE threads(id TEXT,rollout_path TEXT,model_provider TEXT);")
             .unwrap();
         drop(db);
         let before = snapshot(&root);
-        assert!(lookup_thread(&index, &root, "exact", "chatgpt").is_err());
+        assert!(lookup_thread(&index, &root, "exact").is_err());
         assert_eq!(snapshot(&root), before);
         let link = root.join("alias.sqlite");
         std::os::unix::fs::symlink(&index, &link).unwrap();
-        assert!(lookup_thread(&link, &root, "exact", "chatgpt").is_err());
+        assert!(lookup_thread(&link, &root, "exact").is_err());
         fs::remove_file(&link).unwrap();
         fs::remove_file(&index).unwrap();
         fs::write(&index, b"not an sqlite database").unwrap();
         let before = snapshot(&root);
-        assert!(lookup_thread(&index, &root, "exact", "chatgpt").is_err());
+        assert!(lookup_thread(&index, &root, "exact").is_err());
         assert_eq!(snapshot(&root), before);
         fs::remove_dir_all(root).unwrap();
     }

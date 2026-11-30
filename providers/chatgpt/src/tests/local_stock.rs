@@ -368,7 +368,7 @@ async fn local_stock_context_only_access_rechecks_the_exact_frontier_without_wid
         .persistent
         .as_ref()
         .unwrap()
-        .capture_context("local-thread")
+        .capture_context("local-thread", &[])
         .unwrap();
     f.store
         .adopt_producer_context(ProducerAuthority::from_route("fixture", route), frontier)

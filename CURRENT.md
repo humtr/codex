@@ -167,6 +167,21 @@ new work independently.
   equivalent enforcement. Root independently ran five Title checks. This
   truthful refusal is not completion of restricted utility preservation.
 
+The following integrated source checkpoint adds one `SourceHistory` view
+for copied/referenced fork inheritance, exact ancestor bookmarks and
+leaf-owned lifecycle. Independent production-CLI replay reproduced and then
+closed the referenced-parent interruption defect under both masks without
+changing the source corpus. Named and anonymous startup envelopes, fresh
+fork execution, cached retry, subsequent child turns and negative ownership
+cases pass. The saved logical parent can locate only the bookmark's exact
+physical rollout; a different current parent and a wire-only hint fail.
+Integrated Title/local-stock/legacy/lineage suites pass 143 tests plus both
+17-test presentation suites under each mask, with one existing ignored test
+and the same isolated-host UDS limitation. Strict Clippy, formatting and
+Markdown links pass. Writer schema 8 refuses future fields in older states;
+actual old7/new8 binary probes verify the future-write fence. This does not
+complete the later mobility, legacy-cutoff or pending-compaction retry work.
+
 #### CI and actual Termux gates
 
 All eight CI workflows passed at `9fb7d46d`:

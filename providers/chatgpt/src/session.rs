@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub const MAX_RESPONSE_THREADS: usize = 256;
-pub const THREAD_SCHEMA_VERSION: u32 = 7;
+pub const THREAD_SCHEMA_VERSION: u32 = 8;
 const MAX_ORIGINAL_OPERATIONS: usize = 4096;
 const MAX_CURRENT_BINDINGS: usize = 4096;
 const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
@@ -2922,11 +2922,13 @@ impl ResponseThreadMap {
                     ));
                 }
                 if let Ok(disk) = serde_json::from_slice::<ThreadFile>(&data) {
-                    if !matches!(disk.schema_version, 3 | 4 | 5 | 6 | THREAD_SCHEMA_VERSION)
-                        || (disk.schema_version < 5
-                            && (!disk.originals.is_empty()
-                                || !disk.project_creates.is_empty()
-                                || !disk.native_conflicts.is_empty()))
+                    if !matches!(
+                        disk.schema_version,
+                        3 | 4 | 5 | 6 | 7 | THREAD_SCHEMA_VERSION
+                    ) || (disk.schema_version < 5
+                        && (!disk.originals.is_empty()
+                            || !disk.project_creates.is_empty()
+                            || !disk.native_conflicts.is_empty()))
                         || (disk.schema_version < 6
                             && (!disk.producer_cohorts.is_empty()
                                 || disk.originals.iter().any(|o| {
@@ -2939,6 +2941,13 @@ impl ResponseThreadMap {
                                 .producer_cohorts
                                 .iter()
                                 .any(|c| c.context_only || !c.contexts.is_empty()))
+                        || (disk.schema_version < 8
+                            && disk.producer_cohorts.iter().any(|cohort| {
+                                cohort
+                                    .contexts
+                                    .iter()
+                                    .any(|context| !context.fragments.is_empty())
+                            }))
                         || (disk.schema_version == 3
                             && (!disk.native_selections.is_empty()
                                 || !disk.native_admissions.is_empty()

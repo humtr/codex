@@ -86,7 +86,12 @@ frontier in the same state owner; it does not mark historical remote work as
 settled or grant every future thread. These commands require the exact config,
 route and corpus/thread arguments documented in the
 [Provider contract](docs/spec/CHATGPT_PROVIDER.md#responses-original-operation-and-producer-authority).
-Generating a profile is not enrollment or legacy activation.
+Generating a profile is not enrollment or legacy activation. Copied and
+referenced fork history retain their own source ownership and remain quoted
+context. A referenced ancestor must resolve to its exact physical rollout;
+when the exact index cannot locate it, repeat `--ancestor-rollout <path>` on
+context adoption with explicit contained source paths. This supplies locators,
+not permission to substitute a newer parent or execute inherited messages.
 
 An explicitly configured `allow_local_stock` route can accept existing local
 persistent clients when both custom producer headers are absent. The same

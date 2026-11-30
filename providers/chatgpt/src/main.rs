@@ -49,7 +49,7 @@ fn print_help() {
          \x20 chatgpt-provider status [--config <path>]\n\
          \x20 chatgpt-provider activation-check [same configuration arguments as serve]\n\
          \x20 chatgpt-provider provision-producer-cohort --config <path> --producer-route <route> --attest-unused-corpus <id> [--state <dir>]\n\
-         \x20 chatgpt-provider adopt-producer-context --config <path> --producer-route <route> --attest-context-only <corpus-id> --thread-id <thread-id> [--state <dir>]\n\
+         \x20 chatgpt-provider adopt-producer-context --config <path> --producer-route <route> --attest-context-only <corpus-id> --thread-id <thread-id> [--ancestor-rollout <path>]... [--state <dir>]\n\
          \x20 chatgpt-provider print-codex-profile --producer-route <route> [--config <path>] [--state <dir>] [--bind 127.0.0.1:4319] [--model chatgpt-follow-latest] [--standalone]\n\
          \x20 chatgpt-provider --version | --help",
         env!("CARGO_PKG_VERSION")
@@ -94,6 +94,7 @@ async fn run() -> Result<()> {
             let mut unused_corpus = None;
             let mut context_corpus = None;
             let mut context_thread = None;
+            let mut ancestor_paths = Vec::new();
             let (pairs, remainder) = args[1..].as_chunks::<2>();
             for pair in pairs {
                 match pair[0].as_str() {
@@ -110,6 +111,9 @@ async fn run() -> Result<()> {
                     }
                     "--thread-id" if context_thread.is_none() => {
                         context_thread = Some(pair[1].clone())
+                    }
+                    "--ancestor-rollout" if ancestor_paths.len() < 64 => {
+                        ancestor_paths.push(PathBuf::from(&pair[1]));
                     }
                     _ => {
                         return Err(crate::error::ProviderError::bad_request(
@@ -154,6 +158,7 @@ async fn run() -> Result<()> {
             } else {
                 context_corpus.is_some()
                     || context_thread.is_some()
+                    || !ancestor_paths.is_empty()
                     || unused_corpus.is_none()
                     || unused_corpus != r.corpus_id
             } {
@@ -177,7 +182,10 @@ async fn run() -> Result<()> {
                     .persistent
                     .as_ref()
                     .expect("validated persistent route")
-                    .capture_context(context_thread.as_deref().expect("validated thread"))?;
+                    .capture_context(
+                        context_thread.as_deref().expect("validated thread"),
+                        &ancestor_paths,
+                    )?;
                 store.adopt_producer_context(authority, frontier)?;
                 println!(
                     "{}",
@@ -658,6 +666,7 @@ mod tests {
 
     mod legacy_context;
     mod local_stock;
+    mod producer_lineage;
     mod structured_output;
     mod title_policy;
 
@@ -3992,7 +4001,7 @@ wire_api = "responses"
                 let inherited = metadata("child-turn-1");
                 let (status, error) = send(inherited, first.clone()).await;
                 assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
-                assert_eq!(error["error"], "producer_context_unavailable");
+                assert_eq!(error["error"], "producer_provenance_unavailable");
                 assert_eq!(driver.fixture_calls.load(Ordering::SeqCst), 0);
                 write(&rows);
             }
@@ -4258,7 +4267,10 @@ wire_api = "responses"
                     )
                     .unwrap();
                     assert_eq!(probe["disk_schema"], 6);
-                    assert_eq!(probe["writer_schema"], 7);
+                    assert_eq!(
+                        probe["writer_schema"],
+                        crate::session::THREAD_SCHEMA_VERSION
+                    );
                     assert_eq!(std::fs::read(&old_file).unwrap(), bytes);
                     let compatible = crate::session::ResponseThreadMap::open(&old_state).unwrap();
                     let mut next = crate::producer::ProducerAuthority::from_route(
@@ -4272,7 +4284,10 @@ wire_api = "responses"
                     compatible.provision_producer_cohort(next).unwrap();
                     let written: Value =
                         serde_json::from_slice(&std::fs::read(&old_file).unwrap()).unwrap();
-                    assert_eq!(written["schema_version"], 7);
+                    assert_eq!(
+                        written["schema_version"],
+                        crate::session::THREAD_SCHEMA_VERSION
+                    );
                     assert_eq!(written["originals"], version_six["originals"]);
                     assert_eq!(
                         written["native_admissions"],
@@ -4382,7 +4397,7 @@ wire_api = "responses"
         };
         let before_capture = std::fs::read(state.join("response_threads.json")).ok();
         write(&rows[..rows.len() - 1]);
-        assert!(persistent.capture_context("historical").is_err());
+        assert!(persistent.capture_context("historical", &[]).is_err());
         assert_eq!(
             std::fs::read(state.join("response_threads.json")).ok(),
             before_capture
@@ -4391,12 +4406,12 @@ wire_api = "responses"
         *aborted.last_mut().unwrap() = json!({"type":"event_msg","payload":{
             "type":"turn_aborted","reason":"interrupted"}});
         write(&aborted);
-        assert!(persistent.capture_context("historical").is_err());
+        assert!(persistent.capture_context("historical", &[]).is_err());
         aborted.last_mut().unwrap()["payload"]["turn_id"] = json!("old-turn");
         write(&aborted);
-        assert!(persistent.capture_context("historical").is_ok());
+        assert!(persistent.capture_context("historical", &[]).is_ok());
         write(&rows);
-        let frontier = persistent.capture_context("historical").unwrap();
+        let frontier = persistent.capture_context("historical", &[]).unwrap();
         store
             .adopt_producer_context(authority.clone(), frontier.clone())
             .unwrap();
@@ -4647,7 +4662,7 @@ wire_api = "responses"
                 .unwrap()
             };
             write(&rows);
-            let frontier = persistent.capture_context("import-compact").unwrap();
+            let frontier = persistent.capture_context("import-compact", &[]).unwrap();
             store
                 .adopt_producer_context(authority, frontier.clone())
                 .unwrap();

@@ -39,8 +39,9 @@ local stock ingress and positive legacy-binding adoption. They require the
 applicable full CI, Android, authenticated, signed publication
 and activation gates; source completion alone closes none of those gates.
 
-Remaining source work is to complete inherited fork/history ownership and
-moved-source continuity, integrate the immutable existing-corpus cutoff into
+Copied and referenced fork/history ownership now use the common source view.
+Remaining source work is to complete moved-source continuity, integrate the
+immutable existing-corpus cutoff into
 the current activation owner, and resolve restricted Native execution policy
 for Title, Guardian, Review and phase-two consolidation. Structured output is
 implemented at the common final-delivery boundary; it is no longer a missing

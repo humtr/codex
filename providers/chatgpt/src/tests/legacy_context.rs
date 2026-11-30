@@ -133,7 +133,7 @@ impl LegacySource {
     }
 
     fn import(&self, store: &crate::session::ResponseThreadMap) -> Result<()> {
-        let frontier = self.persistent.capture_context("legacy")?;
+        let frontier = self.persistent.capture_context("legacy", &[])?;
         store.adopt_producer_context(self.authority.clone(), frontier)
     }
 
