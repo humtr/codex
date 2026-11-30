@@ -1915,6 +1915,26 @@
         ...(branch.output_unavailable?{output_unavailable:true,output_error:"native_public_output_unavailable"}:{})}:{})};
   }
 
+  function hasPublicNonAnswer(turn) {
+    // A public recap/progress-only completion is not a missing known answer.
+    // It retains its live items; historical answer recovery still needs an ID.
+    return !turn.messageId && !turn.settlement?.message_id && [...turn.items.values()].some((item) =>
+      item.committed && ["reasoning_summary", "commentary"].includes(item.kind) &&
+      typeof item.text === "string" && item.text.trim());
+  }
+
+  function settledPublicOutput(turn) {
+    const text = turn.assistantText;
+    if (!turn.publicOutputUnavailable &&
+        ((typeof text === "string" && text.trim()) || hasPublicNonAnswer(turn))) {
+      return {assistant_text:typeof text === "string" ? text : "",output_unavailable:false};
+    }
+    return {assistant_text:"",output_unavailable:true,
+      output_error:turn.publicOutputError || (turn.publicOutputUnavailable
+        ? "native_public_visibility_conflict" : "native_public_output_unavailable"),
+      ...(turn.publicOutputRetryAfter ? {output_retry_after:turn.publicOutputRetryAfter} : {})};
+  }
+
   async function observeHistoricalNative(durable,matchedTurn,lane,chat,localOnly) {
     const reject=()=>({state:"error",error:"durable_lane_identity_unconfirmed",
       generating:false,lane_id:lane,chat_id:chat});
@@ -1929,11 +1949,12 @@
     const saved=matchedTurn?.settlement;
     const sameSelection=saved && ["account_id","user_id","project_id","catalog_scope","model","thinking_effort","scope","picker_verified"]
       .every(k=>(saved.selection?.[k]??null)===(durable.selection?.[k]??null));
-    if (durable.message_id && matchedTurn && !matchedTurn.generating && !matchedTurn.publicOutputUnavailable && sameSelection &&
+    if (durable.message_id && matchedTurn && !matchedTurn.generating && !matchedTurn.publicOutputUnavailable &&
+        typeof matchedTurn.assistantText === "string" && matchedTurn.assistantText.trim() && sameSelection &&
         saved.lane_id===lane && saved.chat_id===durable.chat_id &&
         saved.remote_head===durable.remote_head && saved.message_id===durable.message_id &&
         matchedTurn.messageId===durable.message_id && matchedTurn.lastNodeId===durable.remote_head) {
-      return {...historical,output_unavailable:false,assistant_text:matchedTurn.assistantText};
+      return {...historical,...settledPublicOutput(matchedTurn)};
     }
     if (localOnly || !modelToken(durable.message_id)) return historical;
     const unavailable=(error,retry)=>({...historical,output_error:error,
@@ -1965,9 +1986,12 @@
         (msg.end_turn!==true && msg.channel!=="final") || publicMessageKind(msg)?.kind !== "answer") {
       return unavailable("durable_lane_output_unavailable");
     }
-    const result=extractTextFromMessage(msg);
-    if (!result || result.id!==durable.message_id) return unavailable("durable_lane_output_unavailable");
-    return {...historical,output_unavailable:false,assistant_text:result.text};
+    // Recovery is the same public output authority as live completion, not a
+    // display-history excerpt. Preserve exact bytes and the live item bound.
+    const text=extractRawPartsText(msg);
+    if (typeof text!=="string" || !text.trim()) return unavailable("durable_lane_output_unavailable");
+    if (text.length>MAX_TEXT_CHARS) return unavailable("native_content_bound");
+    return {...historical,output_unavailable:false,assistant_text:text};
   }
 
   function samePreparation(a,b) {
@@ -2049,8 +2073,7 @@
       if (exact && pending.prepared && matchedTurn.settlement) {
         return {...matchedTurn.settlement,native_settlement:matchedTurn.settlement,
           native_receipt_nonce:pending.nonce,native_recovered:!opts.local_only,
-          native_disposition_durable:false,assistant_text:matchedTurn.assistantText,
-          ...(matchedTurn.publicOutputUnavailable ? {output_unavailable:true,output_error:"native_public_visibility_conflict"} : {})};
+          native_disposition_durable:false,...settledPublicOutput(matchedTurn)};
       }
       const target=pending?.chat_id||matchedTurn?.chatId||requestedChatId;
       if (opts.local_only || opts.retained_only) {
@@ -2100,8 +2123,7 @@
     if (opts.local_only || requestedLaneId) {
       return { state: matchedTurn.stopped ? "stopped" : "settled", lane_id: matchedTurn.laneId,
         chat_id: matchedTurn.chatId, generating: false, message_id: matchedTurn.messageId,
-        assistant_text: matchedTurn.assistantText,
-        ...(matchedTurn.publicOutputUnavailable ? {output_unavailable:true,output_error:"native_public_visibility_conflict"} : {}),
+        ...settledPublicOutput(matchedTurn),
         ...(matchedTurn.dispatched ? { selection: matchedTurn.selection,
           remote_head: matchedTurn.lastNodeId || matchedTurn.messageId || null } : {}),
         ...(matchedTurn.settlement ? {native_settlement:matchedTurn.settlement,
@@ -3333,13 +3355,22 @@
     // Missing live output can only be recovered from the exact settled head.
     // Looking for the latest assistant after our input can cross a later user
     // turn and create a second output authority. Reuse historical recovery.
-    const hasAnswerItem = [...turn.items.values()].some((item) => item.kind === "answer" && item.text);
-    if (!turn.publicOutputUnavailable && !candidate && !hasAnswerItem && turn.settlement?.message_id) {
-      const rd = await observeHistoricalNative(turn.settlement,null,laneId,turn.chatId,false);
-      if (rd.output_unavailable === false && rd.assistant_text) {
+    const hasAnswerItem = [...turn.items.values()].some((item) =>
+      item.kind === "answer" && typeof item.text === "string" && item.text.trim());
+    if (turn.completed && !turn.stopped && !turn.publicOutputUnavailable &&
+        !hasAnswerItem && !hasPublicNonAnswer(turn)) {
+      const rd = turn.settlement?.message_id
+        ? await observeHistoricalNative(turn.settlement,null,laneId,turn.chatId,false) : null;
+      if (rd?.output_unavailable === false && typeof rd.assistant_text === "string" && rd.assistant_text.trim()) {
         const fid = `answer:${turn.settlement.message_id}`;
         turn.items.set(fid, {id:fid,kind:"answer",text:rd.assistant_text,committed:true});
         syncDerivedAssistantText();
+      } else {
+        // A native receipt proves cessation, not a successful blank reply.
+        // The exact head read is shared by ordinary and prepared candidates.
+        turn.publicOutputUnavailable = true;
+        turn.publicOutputError = rd?.output_error || "native_public_output_unavailable";
+        turn.publicOutputRetryAfter = rd?.output_retry_after || null;
       }
     }
 
@@ -3372,12 +3403,11 @@
       ...(remoteHead ? { remote_head: remoteHead } : {}),
       ...(turn.settlement ? { native_settlement: turn.settlement } : {}),
       native_completed:turn.completed,
-      ...(turn.publicOutputUnavailable ? {output_unavailable:true,output_error:"native_public_visibility_conflict"} : {}),
+      ...settledPublicOutput(turn),
       ...(temporaryCompletion(turn) ? {native_temporary_completion:temporaryCompletion(turn)} : {}),
       ...(turn.usage ? { usage: turn.usage } : {}),
       items: normalizedItems,
       reasoning_summary: finalReasoningSummary,
-      assistant_text: finalAssistantText,
       tool_calls: [],
       generating: false,
       ...(turn.dispatched ? selectionReceipt : {}),
@@ -3914,7 +3944,7 @@
   }
 
   globalThis.__termuxChatGptDriver = {
-    selectionAuthorityVersion: 8,
+    selectionAuthorityVersion: 9,
     titleAuthorityVersion: 2,
     ackNativePreparation,
     fenceNativeAttempts,

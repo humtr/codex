@@ -1789,6 +1789,78 @@ test("visibility contradiction keeps native completion and makes public output u
   }
 });
 
+test("prepared and ordinary completions recover only their exact public head with original bytes", async () => {
+  const answer = " \n{\"answer\":\"original\"}\n ";
+  for (const candidate of [false, true]) for (const scenario of [
+    "exact", "later_head", "missing_head", "wrong_message", "hidden", "wrong_project",
+    "wrong_account", "empty", "whitespace", "oversized", "private_terminal",
+  ]) {
+    let callbacks, ready, readingFinal = false, reads = 0;
+    const started = new Promise(resolve => { ready = resolve; });
+    const final = {id:"original-head",author:{role:"assistant"},recipient:"all",channel:"final",
+      status:"finished_successfully",end_turn:true,content:{content_type:"text",parts:[answer]}};
+    let saved = JSON.parse(JSON.stringify(final));
+    if (scenario === "wrong_message") saved.id = "different-message";
+    if (scenario === "hidden") saved.metadata = {is_visually_hidden_from_conversation:true};
+    if (scenario === "empty") saved.content.parts = [""];
+    if (scenario === "whitespace") saved.content.parts = [" \n\t "];
+    if (scenario === "oversized") saved.content.parts = ["x".repeat(65537)];
+    const env = createMockEnv({apiMap:{
+      "GET /backend-api/me":{status:200,body:() => ({id:"owner-user",
+        account_id:readingFinal && scenario === "wrong_account" ? "other-account" : "owner-account"})},
+      "GET /backend-api/conversation/original-chat":{status:200,body:() => {
+        reads++;
+        return {conversation_id:"original-chat",current_node:scenario === "later_head" ? "later-head" : "original-head",
+          gizmo_id:scenario === "wrong_project" ? "g-p-other" : null,
+          mapping:{...(scenario === "missing_head" ? {} : {"original-head":{parent:null,message:saved}}),
+            "later-head":{parent:"original-head",message:{...final,id:"later-head",
+              content:{content_type:"text",parts:["UNRELATED_LATER_RESULT"]}}}}};
+      }},
+    },completionBehavior(args){callbacks=args;ready();return {streamRequestId:"owned-recovery-fixture"};}});
+    const pending = env.driver.sendMessage({lane_id:"original-lane",owner_receipt_nonce:"original-nonce",
+      model:"gpt-6-2-thinking",reasoning_effort:"max",push_events:true,
+      ...(candidate ? {native_candidate:{parent_message_id:"original-parent",
+        messages:[{id:"original-input",role:"user",parts:["Owned mock input"]}]}} : {prompt:"Owned mock input"})});
+    await started;
+    // An earlier unprojectable snapshot does not make its private bytes public.
+    // The conservative live classifier keeps them out; recovery must consult
+    // the exact authenticated saved head rather than relaxing that classifier.
+    callbacks.onDecodedEvent({update:{type:"message",conversationId:"original-chat",
+      message:{...final,channel:"analysis",status:"in_progress",end_turn:false,
+        content:{content_type:"text",parts:["PRIVATE_MUST_NOT_LEAK"]}}}});
+    callbacks.onDecodedEvent({update:{type:"message",conversationId:"original-chat",
+      message:{...final,...(scenario === "private_terminal" ? {metadata:{is_visually_hidden_from_conversation:true}} : {})}}});
+    readingFinal = true;
+    callbacks.onComplete({reason:"done"});
+    const result = await pending;
+    const available = ["exact", "later_head"].includes(scenario);
+    assert.equal(result.state,"settled",scenario);
+    assert.equal(result.native_completed,true,scenario);
+    assert.equal(result.native_settlement.remote_head,"original-head",scenario);
+    assert.equal(result.native_settlement.message_id,scenario === "private_terminal" ? null : "original-head",scenario);
+    assert.equal(result.output_unavailable,!available,scenario);
+    assert.equal(result.assistant_text,available ? answer : "",scenario);
+    assert.deepEqual(Array.from(result.items, item => item.text),available ? [answer] : [],scenario);
+    if (scenario === "oversized") assert.equal(result.output_error,"native_content_bound");
+    assert.equal(reads,["wrong_account", "private_terminal"].includes(scenario) ? 0 : 1,scenario);
+    const finished = env.streamUpdates.filter(e => e.kind === "native_finished");
+    assert.equal(finished.length,1,scenario);
+    assert.equal(finished[0].nonce,"original-nonce",scenario);
+    assert.deepEqual(JSON.parse(JSON.stringify(finished[0].receipt)),JSON.parse(JSON.stringify(result.native_settlement)));
+    const cached = await env.driver.observeChat({lane_id:"original-lane",chat_id:"original-chat",local_only:true,
+      durable_lane:result.native_settlement});
+    assert.equal(cached.output_unavailable,!available,scenario);
+    if (available) assert.equal(cached.assistant_text,answer,scenario);
+    assert.equal(env.startCalls.length,1,scenario);
+    assert.equal(env.stopCalls.length,0,scenario);
+    assert.equal(env.cancelCalls.length,0,scenario);
+    for (const marker of ["PRIVATE_MUST_NOT_LEAK", "UNRELATED_LATER_RESULT"]) {
+      assert.ok(!JSON.stringify(result).includes(marker),scenario);
+      assert.ok(!JSON.stringify(env.streamUpdates).includes(marker),scenario);
+    }
+  }
+});
+
 test("live and recovered native completion preserve the same receipt independently of public output", async () => {
   for (const final of [
     {metadata:{is_visually_hidden_from_conversation:true},content:{content_type:"text",parts:["PRIVATE_FINAL"]}},
@@ -1822,7 +1894,7 @@ test("live and recovered native completion preserve the same receipt independent
     args.onComplete({reason:"done"});
     const result=await pending;
     assert.equal(result.state,"settled");
-    assert.equal(Boolean(result.output_unavailable),suppressed);
+    assert.equal(result.output_unavailable,suppressed || emptyAnswer);
     assert.equal(result.items.some(i=>i.text.includes("without final answer")),!suppressed&&!emptyAnswer);
     const finished=live.streamUpdates.filter(e=>e.kind==="native_finished");
     assert.equal(finished.length,1);
@@ -1832,8 +1904,8 @@ test("live and recovered native completion preserve the same receipt independent
     assert.equal(receipt.remote_head,"native-head");
     const retained=await live.driver.observeChat({lane_id:"original-lane",chat_id:"original-chat",local_only:true});
     assert.equal(retained.state,"settled");
-    assert.equal(Boolean(retained.output_unavailable),suppressed);
-    assert.equal(retained.assistant_text,publicText);
+    assert.equal(retained.output_unavailable,suppressed || emptyAnswer);
+    assert.equal(retained.assistant_text,"");
     assert.equal(live.streamUpdates.some(e=>e.kind==="item_upsert"),earlierPublic||(!suppressed&&(!emptyAnswer||Boolean(publicText))));
 
     const prepared=live.streamUpdates.find(e=>e.kind==="native_prepared").prepared;
