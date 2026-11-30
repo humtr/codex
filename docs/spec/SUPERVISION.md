@@ -209,6 +209,91 @@ in `stopped` with no running service PID.
   match is not this qualification. Retaining two bytes on disk alone
   does not establish a usable rollback.
 
+### 3.1 Closing an idle tunnel-backed MCP before replacement
+
+`activate` and `rollback` accept `--retire-idle-mcp` for the four known
+`mcp/termux-{shell,codex,chatgpt,orch}` components with the verified
+`transport/tunnel-client` runner. The existing domain busy guard remains
+required. For Orch, it must establish no active Work or in-flight owner before
+the relay/tunnel pair is stopped. A successful guard alone does not close the
+runner's admission queue and does not settle a remote operation.
+
+This option uses the existing component activation lock, service stop owner,
+generation checks and `active-generation.json`. It adds no independent journal
+or daemon. Only the enrolled known runner and its positively identified MCP
+leaf are signaled. An already-stopped service is never started by an idle
+retirement's `once` command. Unrelated detached commands, Core processes,
+accounts and native sessions are outside this authority.
+
+The owner binds the canonical service directory and its device/inode, kernel
+boot ID, signed image hashes, exact PIDs and start ticks. It opens Linux pidfds
+and rechecks the executable and hash through the pinned process before sending
+signals. Termux may expose `pidfd_open` and `pidfd_send_signal` through named
+libc interfaces without Python wrappers; that binding is supported. Missing
+pidfd support is a refusal before STOP, without a PID-number signal fallback.
+
+The runner is stopped and every task must be positively stopped. Its sole MCP
+child must have one thread, no children, default unblocked TERM handling, and
+be sleeping in a `read` on fd 0 connected to the runner's write pipe. Bounded
+read-only observations before and after leaf STOP must identify the frozen
+runner as the only process holding write access to that exact pipe. The
+observation covers each visible live task's FD table, including workers whose
+leader has exited and tasks with unshared FD tables. It has a two-second and
+262,144-entry bound, checked again after the final read. This inventory combines
+with the verified runner's private stdin pipe creation without FD export. A changed
+matching FD or process identity, an unreadable live process, or an exceeded
+observation bound is unknown, not proof that no writer exists. The owner
+records that leaf before stopping it, then revalidates the same stopped read
+boundary. On Linux arm64, a restarted read may be reported as `-1` with the
+saved stack pointer and a program counter exactly four bytes before the saved
+read return address. Only that exact frame at `do_signal_stop`, with all the
+other stopped identity and pipe checks, is normalized to the saved read proof.
+This follows the arm64 signal path's syscall reset and PC rewind before group
+stop; arbitrary `-1` frames and unsupported architectures are refused. See the
+[Android 14 kernel family signal implementation](https://android.googlesource.com/kernel/common/+/dd2874e8da554a477f07d28d622ef621f6a3dc6c/arch/arm64/kernel/signal.c).
+Busy work or unavailable `/proc` evidence cannot qualify. Known
+service control/finish hooks that could change this process tree are not
+authorized by the option.
+
+The existing activation marker retains the target and prior signed generations,
+original selection and restart disposition, and all originally-running group
+members until the whole stop/select/start operation is complete:
+
+| Retirement phase | Owned action and recovery |
+| --- | --- |
+| `holding` | Before the first irreversible change, record each process before STOP. Cancellation sends CONT to each exact live pin, including a still-pending STOP, then removes this precommit. If the exact runner is positively gone before any leaf was pinned, remove only this precommit without signals or runit commands; a replacement needs a fresh proof. Runit's original want state is unchanged. |
+| `holding_attempted` | A previous retirement or selection already occurred. A newly observed attempted generation receives a fresh image/identity/idle proof. Cancellation releases its exact hold while retaining the original activation and rollback obligation. A live attempted owner is never described as retired. |
+| `retiring` | After both idle processes are stopped, publish and sync this decision before changing runit want. Confirm `once` acknowledged the same running PID and want-down, then send KILL through that runner's pidfd without CONT. Confirm its exit and runit's down state, then normally TERM/CONT the exact stopped leaf and confirm its exit. |
+| `retired` | The recorded old processes are positively gone. Preserve the pending activation and originally-running dispositions through selection and all group starts/readiness checks. Only the completed active marker replaces this obligation. |
+
+The `once` acknowledgement is observed in the actual runit status, not inferred
+from successful command delivery. `once` is never reissued when the pinned
+runner is already gone because it would start a down service. A replacement
+runner encountered while the old retirement is unresolved cannot inherit its
+signal authority. A newly running attempted generation after a completed
+retirement requires the full fresh ownership and idle proof before another
+stop. The original running `want=d` (run once) disposition is preserved on
+candidate start and rollback.
+
+Recovering helpers reacquire the same activation lock and read the actual marker
+before choosing a phase. A rename followed by an fsync error is not assumed to
+have failed before publication. Re-observe the exact receipt and successfully
+sync its directory before an irreversible retirement or selection/start.
+Uncertain receipt reads or persistent sync errors retain the obligation and
+prohibit CONT of a retiring runner. Across a new boot, old process pins grant
+no signal authority. A reused PID is never the old process. An orphaned stopped
+leaf is recovered from its already-recorded exact pin, never a guessed path or
+new parent scan.
+
+Both ordinary exceptions and normal helper interruption use this same stop
+owner. An externally SIGKILLed helper leaves the obligation for a fresh helper;
+neither an unconditional `sv up` nor an ordinary status read can erase it.
+`status` reports pending while retirement exists, even if companions are healthy.
+The same readiness checks and reader compatibility gates still govern activation
+and rollback. A canceled initial hold can release an original queued request
+back to the original service; it is not a completed queue retirement. A completed
+retirement never resumes the old runner to drain its queued requests.
+
 ## 4. Legacy producer cutoff in the existing activation transaction
 
 The first schema-3 migration supports one enrolled persistent producer route.

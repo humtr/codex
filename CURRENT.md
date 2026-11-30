@@ -60,7 +60,7 @@ and [presentation](docs/ROADMAP.md#11-deferred-codex-presentation-improvements).
 
 ## Recent Verified Evidence (Newest-First)
 
-### 2026-11-30 — Independent source integration; operational application pending
+### 2026-11-30 — Independent source integration and staged operational application
 
 The direct branch preserves the earlier checkpoint history and starts from
 `bee983e986aa6195cfbe4c5c1ebf7b4423e01e84`. Remote branch and exact source were
@@ -310,8 +310,39 @@ physical verifier and Original owner. Device/inode, registered roots, full
 immutable basename and captured bytes must still match; frozen intent and
 fingerprints are not rewritten. No new state schema or authority is added.
 Cloud pure tests and compilation passed in the independent prototype; the
-final HTTP/native and signed R/C qualification remain pending. R preserves
+final signed R/C qualification remains pending. R preserves
 these states but conservatively refuses the C-only relocated-source behavior.
+
+The integrated `a1667514` source subsequently passed actual Android Provider
+173 tests, both 17-test presentation suites, the common daemon client's 14
+tests and Node 46 tests under both masks. All seven added mobility tests
+passed in that execution. MCP 3 and Orch 28 unit tests also passed; their
+full integration execution and the separately corrected installed-Core
+consumer fixture are recorded independently and are not inferred from these
+unit counts. Protected selectors/processes, static profile/configuration and
+the retired Work evidence stayed unchanged.
+
+#### Signed Provider R71 staging
+
+[R71](https://github.com/humtr/codex/releases/tag/chatgpt-provider-pro-20261130-r71)
+was published from exact `3381caab` by
+[run 46337737577](https://github.com/humtr/codex/actions/runs/46337737577).
+All three jobs passed. Actual Termux verification checked the pinned Ed25519
+key, the four published assets, source and sequence, every internal hash,
+AArch64 Android executable format and actual version execution. Archive
+SHA-256 is `283c16c8ef4853ced293c27183d1cd81bd045f0108cca67792bcc023b5864d55`;
+the installed executable is `e4bac1082019291c6ff1ed069e3b1dc99e11388036d8b303a30050878d3717d4`.
+One stage-only installation admitted sequence 71 and left 81 protected
+metadata entries unchanged. Provider current/previous remain
+`6143ae0e`/`313a3f74`; this is not operational activation.
+
+An unapplied configuration candidate preserves the existing server/history
+settings and adds one explicit shared-Core route, its scoped credential,
+the true signed-out owner observation, the common active/archive parent and
+local stock access. Installed R71 parsed and probed this candidate as protocol
+3, writer 9, existing disk schema 3 without changing live configuration or
+state. No old corpus is attested unused, and the legacy format's absent
+admission records are not treated as zero unknown remote effects.
 
 #### Wrapper and Codex-Ext operational application
 
@@ -368,7 +399,20 @@ an explicit provider correctly uses Core `thread/resume` even for a loaded
 thread, while the test expected a read-only loaded path. The fixture now
 separately covers preserved bound provider and explicit provider selection,
 retaining exact owner, original, dispatch-count and replay assertions. This
-does not change production routing; its corrected execution gates are pending.
+does not change production routing. All eight CI workflows passed at the
+corrected `2d58ecf0` checkpoint, including
+[Codex MCP](https://github.com/humtr/codex/actions/runs/46338805196) and
+[Orch](https://github.com/humtr/codex/actions/runs/46338805164).
+Actual full MCP/Orch integration gates remain separately in progress.
+
+A separate actual `janmori101` read through the source-built `a1667514`
+Codex MCP returned `state=ok`, a running daemon and zero loaded threads.
+Its executable SHA-256 is
+`a7f7990eab0f30076fd43065f920a7b3cdfda1d36790cbe2ce129251c1e90824`.
+Default and named-profile auth/config bytes, inode, mode and mtime were
+unchanged; no model turn or account switch occurred. This closes the C12
+regression for the actual corrected source, with signed-artifact verification
+and activation still separate.
 
 #### Earlier integration gates
 
@@ -455,6 +499,16 @@ operational activation or remote settlement. Older selected MCP receipt
 pruning and Orch readers cannot preserve all new retained state, so those
 older images must not be chosen as the compatible rollback after new writes.
 
+Codex R11 and Orch R49 retain one further availability limit: their former
+default-provider login gate refuses the actual true/null owner observation.
+Their serialized binding shape remains compatible, settled receipts retain
+local replay, and pending originals stay fenced with their original IDs;
+Orch may record an accurate route-unverified notice. They are containment
+rollback images, not proof of full custom-provider availability. Recovery
+to the corrected signed C must preserve and resume those same originals.
+The staged Codex C12 and Orch C50 share this old gate and are withheld from
+final activation; a newer signed correction is required.
+
 #### Signed S21 and remaining activation boundary
 
 The immutable tag
@@ -478,6 +532,30 @@ invoking the installer on a non-service file and an empty PID file; those
 results are retained, and the corrected collector completed successfully.
 S21 supplies a verified management helper; it does not yet include the new
 legacy-corpus cutoff or establish Provider activation.
+
+The later supervision candidate adds one scoped idle-MCP retirement path
+inside the existing activation owner and `active-generation.json`. The same
+pending intent owns stop, failed-start cleanup, rollback and interrupted
+recovery; it is not a second manager or journal. The owner pins verified
+runner/leaf images through pidfds, proves the sole idle stdin boundary,
+durably records each stop obligation, obtains runit's same-PID want-down
+acknowledgement and retires the runner without resuming queued requests.
+Originally-running companions remain obligations until the whole group
+restarts. A fresh attempted process requires fresh proof, and an initial
+uncommitted hold can be cancelled without claiming a completed retirement.
+
+Actual Android fixtures exposed a legitimate ARM64 syscall restart frame
+after STOP and transient process-observation failures; these original
+refusals are preserved. The candidate recognizes only the exact saved
+restart frame. Independent review also reproduced a zombie process leader
+whose live worker still held a pipe writer. One bounded common reader now
+examines each live task's FD table and exact incarnation, instead of assuming
+the leader's state describes every task. Unsupported or unavailable proof
+still refuses. Earlier frozen helper versions passed 80 host crash cases
+and later targeted host regressions; final candidate
+`afe183edde26f0c7b9121b4f6240181ea614f7604647c7a6a44d2b1fc4191d29`
+requires its own final Android matrix and independent acceptance. No live
+service has been signalled through this new path, and S22 is not yet published.
 
 Full Provider cutover still requires the existing activation owner to close
 old admission and prove process/profile lease release before freezing the

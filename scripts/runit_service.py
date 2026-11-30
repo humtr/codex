@@ -29,7 +29,8 @@ Invariants:
   restores the old generation after stopping the attempted services.
 """
 import argparse
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
+import ctypes
 import fcntl
 import hashlib
 import http.client
@@ -37,8 +38,10 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -48,6 +51,7 @@ import uuid
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 VER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 PROVIDER_ACTIVATION_PROTOCOL = 3
+MCP_RETIREMENT_PROTOCOL = 1
 PROVIDER_INITIAL_DOWN = "provider-initial-enrollment-v2\n"
 
 # Match install.sh component_specs: installation directories are not release tags.
@@ -76,6 +80,7 @@ KNOWN_CLI_FLAGS = frozenset(
         "--provider-rollback-generation",
         "--provider-producer-route",
         "--start-provider",
+        "--retire-idle-mcp",
         "--timeout",
         "--arg",
         "--env",
@@ -213,11 +218,13 @@ def proc_exe_path(pid: int) -> str | None:
         return None
 
 
-def proc_children(pid: int, start_ticks: int) -> list[tuple[int, int, str]] | None:
+def proc_children(pid: int, start_ticks: int, *, strict: bool = False) -> list[tuple[int, int, str]] | None:
     children: list[tuple[int, int, str]] = []
     try:
         entries = list(Path("/proc").iterdir())
-    except OSError:
+    except OSError as error:
+        if strict:
+            raise SupervisionError(f"cannot inspect process children: {error}") from error
         return None
     for entry in entries:
         if not entry.name.isdigit():
@@ -233,13 +240,98 @@ def proc_children(pid: int, start_ticks: int) -> list[tuple[int, int, str]] | No
                 child_ticks = record[2]
                 if proc_start_ticks(child_pid) == child_ticks:
                     children.append((child_pid, child_ticks, exe))
-        except (SupervisionError, ValueError):
+        except (SupervisionError, ValueError) as error:
+            if strict:
+                raise SupervisionError(f"cannot inspect process children: {error}") from error
             continue
     return children if proc_start_ticks(pid) == start_ticks else None
 
 
 def proc_child_exes(pid: int, start_ticks: int) -> list[str]:
     return [exe for _, _, exe in proc_children(pid, start_ticks) or ()]
+
+
+def _pidfd_open(pid: int) -> int:
+    """Use the named Linux interface, including Termux's libc-only binding."""
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid, 0)
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        operation = libc.pidfd_open
+    except AttributeError as error:
+        raise SupervisionError("idle MCP retirement requires pidfd_open") from error
+    operation.argtypes = (ctypes.c_int, ctypes.c_uint)
+    operation.restype = ctypes.c_int
+    fd = operation(pid, 0)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
+def _pidfd_signal(fd: int, number: int) -> None:
+    if hasattr(signal, "pidfd_send_signal"):
+        signal.pidfd_send_signal(fd, number, None, 0)
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        operation = libc.pidfd_send_signal
+    except AttributeError as error:
+        raise SupervisionError("idle MCP retirement requires pidfd_send_signal") from error
+    operation.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint)
+    operation.restype = ctypes.c_int
+    if operation(fd, number, None, 0) < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+@contextmanager
+def _process_handle(pid: int, ticks: int, exe: str, digest: str):
+    fd = _pidfd_open(pid)
+    try:
+        if (proc_start_ticks(pid) != ticks or proc_exe_path(pid) != exe
+                or sha256_file(Path(f"/proc/{pid}/exe")) != digest):
+            raise SupervisionError(f"process {pid} changed before idle retirement")
+        _pidfd_signal(fd, 0)  # Prove the signal capability before any STOP.
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _all_tasks_stopped(pid: int, ticks: int) -> bool:
+    if proc_start_ticks(pid) != ticks:
+        raise SupervisionError(f"process {pid} changed while stopping")
+    directory = Path(f"/proc/{pid}/task")
+    tasks = sorted(item.name for item in directory.iterdir())
+    for tid in tasks:
+        record = _proc_record(int(tid))
+        if record is None or record[0] != "T":
+            return False
+    return bool(tasks) and tasks == sorted(item.name for item in directory.iterdir())
+
+
+@contextmanager
+def _retirement_interrupts(enabled: bool):
+    """Let the same activation owner finish cleanup after a normal interrupt."""
+    if not enabled:
+        yield
+        return
+    interrupted = False
+    previous = {}
+
+    def interrupt(number, _frame):
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise SupervisionError(f"activation interrupted by signal {number}")
+
+    try:
+        for number in (signal.SIGTERM, signal.SIGINT):
+            previous[number] = signal.signal(number, interrupt)
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def _observe_owned_processes(known: set[tuple[int, int]]) -> set[tuple[int, int]]:
@@ -582,7 +674,18 @@ class ServiceSupervisor:
         running: dict,
         selected: dict,
         runner_selected: dict | None,
+        retirement: dict | None = None,
     ) -> None:
+        pending = self._read_retirement()
+        if pending is not None:
+            if pending != retirement or pending["stage"] != "retired":
+                raise SupervisionError("cannot replace an unresolved MCP retirement")
+            if (self._image_ref(selected) != pending["target"]
+                    or self._image_ref(runner_selected) != pending["runner_selection"]):
+                raise SupervisionError("cannot commit a different activation image")
+            if (self._retirement_alive(pending, pending["owner"])
+                    or self._retirement_alive(pending, pending["leaf"])):
+                raise SupervisionError("cannot commit while old owned processes remain")
         payload = {
             "component": self.component,
             "component_version": selected.get("version"),
@@ -594,11 +697,12 @@ class ServiceSupervisor:
             "start_ticks": running.get("start_ticks"),
             "recorded_at_ns": time.time_ns(),
         }
-        atomic_write_private(
-            self.active_marker_path,
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            mode=0o600,
-        )
+        try:
+            self._write_activation_marker(payload)
+        except OSError:
+            if self._read_activation_marker() != payload:
+                raise
+            fsync_dir(self.state_dir)
 
     def is_enrolled(self) -> bool:
         return regular_file(self.service_dir / "run")
@@ -788,6 +892,14 @@ class ServiceSupervisor:
         if provider_transition is not None:
             out["provider_transition"] = provider_transition
         if self.has_runner:
+            try:
+                retirement = self._read_retirement()
+                if retirement is not None:
+                    out["activation_state"] = "pending_activation"
+                    out["retirement"] = {key: retirement[key] for key in ("id", "stage", "target", "prior")}
+            except (OSError, ValueError, SupervisionError) as error:
+                out["activation_state"] = "error"
+                out["running_generation"]["readiness_error"] = str(error)
             out["runner_component"] = self.runner_component
             out["selected_runner_generation"] = runner_selected
             out["running_generation"]["runner_version"] = running_runner_ver
@@ -795,7 +907,7 @@ class ServiceSupervisor:
             # All companions share this component selection, not its process state.
             comp_statuses = [c._status(selected.copy(), None) for c in self._companions()]
             out["companions"] = comp_statuses
-            if activation_state == "active":
+            if out["activation_state"] == "active":
                 out["activation_state"] = next(
                     (c["activation_state"] for c in comp_statuses
                      if c["activation_state"] in ("pending_activation", "stopped", "error")),
@@ -1043,7 +1155,7 @@ class ServiceSupervisor:
         finally:
             conn.close()
 
-    def _provider_read_marker(self) -> dict | None:
+    def _read_activation_marker(self) -> dict | None:
         try:
             fd = os.open(self.active_marker_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
@@ -1051,14 +1163,20 @@ class ServiceSupervisor:
         with os.fdopen(fd, "rb") as file:
             meta = os.fstat(file.fileno())
             if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
-                raise SupervisionError("unsafe Provider activation receipt")
+                raise SupervisionError("unsafe service activation receipt")
             raw = file.read(8193)
         try:
             value = json.loads(raw)
         except (ValueError, UnicodeError) as err:
-            raise SupervisionError("invalid Provider activation receipt") from err
+            raise SupervisionError("invalid service activation receipt") from err
         if len(raw) > 8192 or not isinstance(value, dict):
-            raise SupervisionError("invalid Provider activation receipt")
+            raise SupervisionError("invalid service activation receipt")
+        return value
+
+    def _provider_read_marker(self) -> dict | None:
+        value = self._read_activation_marker()
+        if value is None:
+            return None
         if value.get("activation_fence_version") == PROVIDER_ACTIVATION_PROTOCOL:
             if (value.get("component") != self.component
                     or value.get("phase") not in ("pending", "committed", "rolled_back")
@@ -1067,9 +1185,9 @@ class ServiceSupervisor:
                 raise SupervisionError("invalid Provider activation transaction identity")
         return value
 
-    def _provider_write_marker(self, value: dict | None) -> None:
+    def _write_activation_marker(self, value: dict | None) -> None:
         if self.active_marker_path.is_symlink():
-            raise SupervisionError("unsafe Provider activation receipt")
+            raise SupervisionError("unsafe service activation receipt")
         if value is None:
             if self.active_marker_path.exists():
                 self.active_marker_path.unlink()
@@ -1077,7 +1195,7 @@ class ServiceSupervisor:
             return
         raw = json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n"
         if len(raw.encode()) > 8192:
-            raise SupervisionError("Provider activation receipt exceeds bound")
+            raise SupervisionError("service activation receipt exceeds bound")
         atomic_write_private(self.active_marker_path, raw)
 
     @staticmethod
@@ -1247,7 +1365,7 @@ class ServiceSupervisor:
                 cutover = tx["cutover"]
                 if cutover["cutoff_digest"] is None:
                     cutover.update(cutoff_digest=inspected["cutoff_digest"], after=inspected["probe"])
-                    self._provider_write_marker(tx)
+                    self._write_activation_marker(tx)
                 self._provider_cutoff(candidate, tx, "restore", activation_fd)
             if not self._provider_same_state(snapshot, self._provider_probe_pair(candidate, rollback)):
                 raise SupervisionError("Provider exact legacy state restoration is unconfirmed")
@@ -1262,7 +1380,7 @@ class ServiceSupervisor:
             }
             # Close the transaction durably BEFORE the old owner can admit
             # anything after this cutoff. Future attempts must get a new ID.
-            self._provider_write_marker(terminal)
+            self._write_activation_marker(terminal)
             self._provider_finish_legacy_restore(terminal, candidate, readiness, timeout)
             return
         if snapshot is None:
@@ -1299,7 +1417,7 @@ class ServiceSupervisor:
             self._stop_service(timeout=timeout)
         # This is the final restoration commit. Do not remove the pending
         # receipt while the links or original running disposition are uncertain.
-        self._provider_write_marker(before["receipt"])
+        self._write_activation_marker(before["receipt"])
         if before["running"] and original_probe is not None:
             if self._provider_health(original_probe).get("activation_committed") is not True:
                 raise SupervisionError("restored Provider commitment not confirmed by running image")
@@ -1472,7 +1590,7 @@ class ServiceSupervisor:
                              "running": running is not None, "receipt": marker}, "snapshot": None,
                   "cutover": ({"producer_route": producer_route, "profile_lock": probe["profile_lock"],
                                "cutoff_digest": None, "after": None} if legacy else None)}
-            self._provider_write_marker(tx)
+            self._write_activation_marker(tx)
 
         # Every effect below is under the exclusive lock with a durable
         # pending receipt. No new Provider model operation can be admitted.
@@ -1493,7 +1611,7 @@ class ServiceSupervisor:
                         or probe["profile_lock"] != tx["cutover"]["profile_lock"]):
                     raise SupervisionError("Provider legacy state or original profile lease changed before cutoff")
                 tx.update(stage="cohort_preparing" if tx["legacy"] else "prepared", snapshot=probe)
-                self._provider_write_marker(tx)
+                self._write_activation_marker(tx)
             if tx["stage"] == "cohort_preparing":
                 _, running = self._provider_running([prior], timeout)
                 if running is not None:
@@ -1505,7 +1623,7 @@ class ServiceSupervisor:
                     raise SupervisionError("Provider cutoff contains execution facts before qualification")
                 tx["cutover"].update(cutoff_digest=result["cutoff_digest"], after=result["probe"])
                 tx["stage"] = "prepared"
-                self._provider_write_marker(tx)
+                self._write_activation_marker(tx)
             probe = self._provider_probe_pair(candidate, rollback)
             qualified = tx["cutover"]["after"] if tx.get("cutover") else tx["snapshot"]
             if not self._provider_same_state(qualified, probe):
@@ -1519,7 +1637,7 @@ class ServiceSupervisor:
                 if not self._provider_same_state(probe, self._provider_probe_pair(candidate, rollback)):
                     raise SupervisionError("Provider rollback image changed drained state")
                 tx["stage"] = "rollback_verified"
-                self._provider_write_marker(tx)
+                self._write_activation_marker(tx)
             _, running = self._provider_running([candidate, rollback], timeout)
             if running is not None and running != candidate:
                 self._stop_service(timeout=timeout)
@@ -1540,7 +1658,7 @@ class ServiceSupervisor:
                        "pid": info["pid"], "start_ticks": info["start_ticks"], "recorded_at_ns": time.time_ns()}
             # Atomic publication is the commit. If fsync reports an error
             # after rename, observe the receipt before choosing recovery.
-            self._provider_write_marker(receipt)
+            self._write_activation_marker(receipt)
             committed = True
             if self._provider_health(probe).get("activation_committed") is not True:
                 raise SupervisionError("Provider committed receipt not confirmed by running image")
@@ -1556,7 +1674,7 @@ class ServiceSupervisor:
                                  and observed.get("activation_id") == tx["activation_id"]):
                     raise SupervisionError(f"Provider pair committed; postcommit verification unconfirmed: {err}") from err
                 tx["stage"] = "restoring"
-                self._provider_write_marker(tx)
+                self._write_activation_marker(tx)
                 self._provider_restore(tx, candidate, rollback, prior, previous, readiness, timeout, activation_fd)
             except (SupervisionError, OSError) as recovery:
                 raise SupervisionError(f"Provider activation failed: {err}; recovery incomplete: {recovery}") from err
@@ -1644,6 +1762,470 @@ class ServiceSupervisor:
         except (OSError, ValueError, subprocess.TimeoutExpired) as err:
             raise SupervisionError(f"Orch ledger compatibility check failed for {binary}: {err}") from err
 
+    def _require_idle_retirement_scope(self) -> None:
+        if (self.component not in {"mcp/termux-shell", "mcp/termux-codex", "mcp/termux-chatgpt", "mcp/termux-orch"}
+                or self.binary_name != RELEASE_COMPONENTS[self.component]
+                or self.runner_component != "transport/tunnel-client" or self.runner_binary != "tunnel-client"
+                or self._proc_reader is not None
+                or (self.companion_services and not (self.component == "mcp/termux-orch"
+                    and self.companion_services == ("termux-orch-relay",)))):
+            raise SupervisionError("idle retirement requires a known runner-backed MCP and its enrolled companions")
+
+    @staticmethod
+    def _boot_id() -> str:
+        value = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        if str(uuid.UUID(value)) != value:
+            raise SupervisionError("invalid kernel boot identity")
+        return value
+
+    def _service_identity(self) -> dict:
+        path = self.service_dir.resolve(strict=True)
+        metadata = path.stat()
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid():
+            raise SupervisionError("invalid enrolled service identity")
+        return {"path": str(path), "device": metadata.st_dev, "inode": metadata.st_ino}
+
+    def _runit_status(self) -> dict:
+        fd = os.open(self.service_dir / "supervise/status", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid():
+                raise SupervisionError("invalid runit status owner")
+            data = stream.read(21)
+        if len(data) != 20 or data[17] not in (ord("u"), ord("d")) or data[19] not in (0, 1, 2):
+            raise SupervisionError("unsupported runit status")
+        return {"pid": int.from_bytes(data[12:16], "little"), "state": data[19],
+                "want": chr(data[17]), "paused": data[16], "term": data[18]}
+
+    @staticmethod
+    def _wait_observed(predicate, timeout, message):
+        deadline = time.monotonic() + timeout
+        while True:
+            value = predicate()
+            if value:
+                return value
+            if time.monotonic() >= deadline:
+                raise SupervisionError(message)
+            time.sleep(0.01)
+
+    @staticmethod
+    def _image_ref(image):
+        if image is None or not image.get("valid"):
+            raise SupervisionError("idle retirement requires verified images")
+        return {"version": image["version"], "sha256": image["binary_sha256"]}
+
+    def _process_pin(self, pid, ticks, exe, *, runner=False):
+        version = self._version_from_exe(exe, self.runner_generations_dir if runner else None,
+                                         self.runner_binary if runner else None)
+        image = (self._generation_info(version=version, previous=None,
+                 generations_dir=self.runner_generations_dir, binary_name=self.runner_binary,
+                 component=self.runner_component) if runner else self._component_generation(version)) if version else None
+        if (image is None or not image["valid"] or exe != image["binary_path"]
+                or proc_start_ticks(pid) != ticks or proc_exe_path(pid) != exe
+                or sha256_file(Path(f"/proc/{pid}/exe")) != image["binary_sha256"]):
+            raise SupervisionError("cannot bind the exact verified running image")
+        return {"pid": pid, "start_ticks": ticks, "exe": exe, "sha256": image["binary_sha256"]}
+
+    def _read_retirement(self):
+        marker = self._read_activation_marker()
+        if marker is None or "retirement" not in marker:
+            return None
+        self._require_idle_retirement_scope()
+        tx = marker["retirement"]
+        try:
+            if (marker.get("component") != self.component or not isinstance(tx, dict)
+                    or set(tx) != {"protocol", "id", "stage", "boot_id", "service", "target", "prior", "previous",
+                                  "selection", "runner_selection", "running", "owner", "leaf", "want"}
+                    or type(tx["protocol"]) is not int or tx["protocol"] != MCP_RETIREMENT_PROTOCOL
+                    or not re.fullmatch(r"[0-9a-f]{32}", tx["id"])
+                    or tx["stage"] not in ("holding", "holding_attempted", "retiring", "retired")
+                    or str(uuid.UUID(tx["boot_id"])) != tx["boot_id"]
+                    or tx["service"] != self._service_identity() or tx["want"] not in ("u", "d")):
+                raise ValueError("identity")
+            for name in ("target", "prior", "runner_selection"):
+                ref = tx[name]
+                if set(ref) != {"version", "sha256"} or not VER_RE.fullmatch(ref["version"]) or not re.fullmatch(r"[0-9a-f]{64}", ref["sha256"]):
+                    raise ValueError("image")
+            for name in ("selection", "previous"):
+                if tx[name] is not None and not VER_RE.fullmatch(tx[name]):
+                    raise ValueError("selection")
+            allowed = {self.service_name, *self.companion_services}
+            names = [item["service"] for item in tx["running"]]
+            if (not names or len(names) != len(set(names)) or self.service_name not in names
+                    or not set(names) <= allowed):
+                raise ValueError("service disposition")
+            for item in tx["running"]:
+                if (set(item) != {"service", "pid", "start_ticks", "exe", "publishes_health_url", "component_children"}
+                        or type(item["pid"]) is not int or item["pid"] <= 0
+                        or type(item["start_ticks"]) is not int or item["start_ticks"] <= 0
+                        or not isinstance(item["exe"], str) or not Path(item["exe"]).is_absolute()
+                        or type(item["publishes_health_url"]) is not bool
+                        or not isinstance(item["component_children"], list)
+                        or any(not isinstance(value, str) for value in item["component_children"])):
+                    raise ValueError("original running identity")
+            for name in ("owner", "leaf"):
+                pin = tx[name]
+                if pin is None:
+                    if name == "owner" or tx["stage"] == "retiring":
+                        raise ValueError("missing process pin")
+                    continue
+                fields = {"pid", "start_ticks", "exe", "sha256"}
+                if name == "leaf":
+                    fields |= {"stdin", "syscall"}
+                if (set(pin) != fields or type(pin["pid"]) is not int or pin["pid"] <= 0
+                        or type(pin["start_ticks"]) is not int or pin["start_ticks"] <= 0
+                        or not isinstance(pin["exe"], str) or not Path(pin["exe"]).is_absolute()
+                        or not re.fullmatch(r"[0-9a-f]{64}", pin["sha256"])):
+                    raise ValueError("process pin")
+                if name == "leaf" and (not re.fullmatch(r"pipe:\[[0-9]+\]", pin["stdin"])
+                        or not isinstance(pin["syscall"], list) or len(pin["syscall"]) != 9
+                        or any(not isinstance(value, str) for value in pin["syscall"])):
+                    raise ValueError("idle boundary")
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise SupervisionError("invalid MCP retirement receipt") from error
+        return tx
+
+    def _replace_retirement(self, expected, replacement):
+        """One existing receipt owns both the stop obligation and activation intent."""
+        marker = self._read_activation_marker() or {"component": self.component}
+        if marker.get("retirement") != expected:
+            raise SupervisionError("MCP retirement changed before update")
+        next_marker = dict(marker)
+        if replacement is None:
+            next_marker.pop("retirement", None)
+        else:
+            next_marker["retirement"] = replacement
+        try:
+            self._write_activation_marker(next_marker)
+        except OSError:
+            # Rename may already have happened. Never recover from an assumed
+            # earlier phase; confirm and persist the observed exact receipt.
+            if self._read_activation_marker() != next_marker:
+                raise
+            fsync_dir(self.state_dir)
+        if self._read_activation_marker() != next_marker:
+            raise SupervisionError("MCP retirement update was not observed")
+        return replacement
+
+    def _retirement_alive(self, tx, pin):
+        if pin is None or tx["boot_id"] != self._boot_id():
+            return False
+        record = _proc_record(pin["pid"])
+        if record is None or record[0] in ("Z", "X") or record[2] != pin["start_ticks"]:
+            return False
+        # This is only an outstanding-obligation observation. Image authority
+        # belongs to the opened pidfd, immediately before a signal. During
+        # normal exit /proc/PID/exe can disappear before stat reaches Z.
+        return True
+
+    def _idle_boundary(self, pin, *, stopped=False):
+        pid, ticks = pin["pid"], pin["start_ticks"]
+        if proc_start_ticks(pid) != ticks or proc_children(pid, ticks, strict=True) != []:
+            raise SupervisionError("MCP has active or unknown children")
+        if sorted(item.name for item in Path(f"/proc/{pid}/task").iterdir()) != [str(pid)]:
+            raise SupervisionError("MCP is not at its single-threaded idle boundary")
+        fields = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
+        if int(fields["TracerPid"].strip()) != 0:
+            raise SupervisionError("MCP has a debugger changing its execution boundary")
+        term = 1 << (signal.SIGTERM - 1)
+        if any(int(fields[name].strip(), 16) & term for name in ("SigBlk", "SigIgn", "SigCgt")):
+            raise SupervisionError("MCP TERM disposition is not default and unblocked")
+        syscall = Path(f"/proc/{pid}/syscall").read_text().split()
+        machine = platform.machine()
+        read_number = {"x86_64": "0", "aarch64": "63"}.get(machine)
+        pipe = os.readlink(f"/proc/{pid}/fd/0")
+        wchan = Path(f"/proc/{pid}/wchan").read_text().strip()
+        if read_number is None or not re.fullmatch(r"pipe:\[[0-9]+\]", pipe):
+            raise SupervisionError("MCP is not blocked in read on its stdin pipe")
+        if stopped:
+            if not _all_tasks_stopped(pid, ticks):
+                raise SupervisionError("MCP did not remain stopped")
+            saved = pin["syscall"]
+            if (machine == "aarch64" and len(saved) == 9 and saved[0] == read_number
+                    and int(saved[1], 0) == 0 and len(syscall) == 3 and syscall[0] == "-1"
+                    and wchan == "do_signal_stop" and int(syscall[1], 0) == int(saved[7], 0)
+                    and int(syscall[2], 0) + 4 == int(saved[8], 0)):
+                # arm64 do_signal forgets the syscall and rewinds the SVC PC
+                # before get_signal enters the group stop. This is the exact
+                # saved empty-read restart frame, not a generic no-syscall state.
+                syscall = saved
+        elif (wchan not in ("pipe_read", "anon_pipe_read")
+                or _proc_record(pid)[0] != "S"):
+            raise SupervisionError("MCP is not waiting for new pipe input")
+        if len(syscall) != 9 or syscall[0] != read_number or int(syscall[1], 0) != 0:
+            raise SupervisionError("MCP is not blocked in read on its stdin pipe")
+        return {"stdin": pipe, "syscall": syscall}
+
+    @staticmethod
+    def _pipe_writers(pipe):
+        """Observe each visible live task's FD table, including an exited leader."""
+        deadline = time.monotonic() + 2.0
+        remaining = 262144
+        writers = set()
+
+        def bounded():
+            nonlocal remaining
+            remaining -= 1
+            if remaining < 0 or time.monotonic() > deadline:
+                raise SupervisionError("pipe writer observation exceeded its bound")
+
+        for process in Path("/proc").iterdir():
+            if not process.name.isdecimal():
+                continue
+            bounded()
+            pid = int(process.name)
+            before = _proc_record(pid)
+            if before is None:
+                continue
+            matched = False
+            try:
+                # A Z leader can have live workers. Threads may also unshare
+                # their FD tables, so /proc/TGID/fd alone is not an inventory.
+                for task in (process / "task").iterdir():
+                    bounded()
+                    tid = int(task.name)
+                    task_before = _proc_record(tid)
+                    if task_before is None or task_before[0] in ("Z", "X"):
+                        continue
+                    task_matched = False
+                    try:
+                        for entry in (task / "fd").iterdir():
+                            bounded()
+                            try:
+                                link = os.readlink(entry)
+                            except FileNotFoundError:
+                                continue  # This descriptor is already closed.
+                            if link != pipe:
+                                continue
+                            matched = task_matched = True
+                            info = (task / "fdinfo" / entry.name).read_text()
+                            flags = int(next(line.split()[1] for line in info.splitlines() if line.startswith("flags:")), 8)
+                            if os.readlink(entry) != pipe:
+                                raise SupervisionError("pipe descriptor changed during observation")
+                            if flags & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR):
+                                writers.add((pid, before[2]))
+                    except OSError as error:
+                        task_after = _proc_record(tid)
+                        if task_matched or (task_after is not None and
+                                (task_after[2] != task_before[2] or task_after[0] not in ("Z", "X"))):
+                            raise SupervisionError(f"pipe task {tid} changed or became unreadable during observation") from error
+                        continue
+                    task_after = _proc_record(tid)
+                    if task_after is not None and task_after[2] != task_before[2]:
+                        raise SupervisionError("pipe task identity changed during observation")
+                    if task_after is None or task_after[0] in ("Z", "X"):
+                        if task_matched:
+                            raise SupervisionError("pipe task exited during observation")
+            except OSError as error:
+                after = _proc_record(pid)
+                if matched or after is not None:
+                    raise SupervisionError(f"pipe process {pid} changed or became unreadable during observation") from error
+                continue
+            after = _proc_record(pid)
+            if after is None:
+                if matched:
+                    raise SupervisionError("pipe process exited during observation")
+            elif after[2] != before[2]:
+                raise SupervisionError("pipe process identity changed during observation")
+        if time.monotonic() > deadline:
+            raise SupervisionError("pipe writer observation exceeded its bound")
+        return writers
+
+    def _require_pipe_writers(self, pipe, expected):
+        if self._pipe_writers(pipe) != expected:
+            raise SupervisionError("MCP stdin does not have the exact frozen runner as its sole writer")
+
+    def _restore_holding(self, tx):
+        if self._read_retirement() != tx or tx["stage"] not in ("holding", "holding_attempted"):
+            raise SupervisionError("holding cleanup requires the exact current receipt")
+        owner, leaf = tx["owner"], tx["leaf"]
+        if tx["boot_id"] != self._boot_id():
+            return self._replace_retirement(tx, dict(tx, stage="retired"))
+        if not self._retirement_alive(tx, owner):
+            if tx["stage"] == "holding" and leaf is None:
+                # No leaf STOP was authorized and no activation change began.
+                # Abandon only this precommit; a replacement gets no signal or
+                # quiescence authority and must pass a fresh activation proof.
+                return self._replace_retirement(tx, None)
+            raise SupervisionError("holding owner exited before its cleanup was established")
+        observed = self._runit_status()
+        if observed["pid"] != owner["pid"] or observed["state"] != 1 or observed["want"] != tx["want"]:
+            raise SupervisionError("holding service disposition changed")
+        with ExitStack() as handles:
+            owner_fd = handles.enter_context(_process_handle(owner["pid"], owner["start_ticks"], owner["exe"], owner["sha256"]))
+            if self._retirement_alive(tx, leaf):
+                leaf_fd = handles.enter_context(_process_handle(leaf["pid"], leaf["start_ticks"], leaf["exe"], leaf["sha256"]))
+                # CONT also cancels a STOP still pending when the previous
+                # helper died; checking only the current T state is insufficient.
+                _pidfd_signal(leaf_fd, signal.SIGCONT)
+            _pidfd_signal(owner_fd, signal.SIGCONT)
+        # The initial hold precedes every irreversible change. A hold of an
+        # attempted generation follows an earlier retirement/selection; its
+        # cancellation releases only this hold and retains the group intent.
+        return self._replace_retirement(tx, None if tx["stage"] == "holding" else dict(tx, leaf=None))
+
+    def _complete_retirement(self, tx, timeout):
+        if self._read_retirement() != tx or tx["stage"] != "retiring":
+            raise SupervisionError("retirement requires the exact durable phase")
+        # Readback chooses the authoritative phase; it does not itself prove
+        # that a preceding rename survived an fsync error or helper crash.
+        fsync_dir(self.state_dir)
+        if tx["boot_id"] != self._boot_id():
+            return self._replace_retirement(tx, dict(tx, stage="retired"))
+        owner, leaf = tx["owner"], tx["leaf"]
+        with ExitStack() as handles:
+            owner_alive = self._retirement_alive(tx, owner)
+            leaf_alive = self._retirement_alive(tx, leaf)
+            owner_fd = handles.enter_context(_process_handle(owner["pid"], owner["start_ticks"], owner["exe"], owner["sha256"])) if owner_alive else None
+            leaf_fd = handles.enter_context(_process_handle(leaf["pid"], leaf["start_ticks"], leaf["exe"], leaf["sha256"])) if leaf_alive else None
+            if leaf_alive and self._idle_boundary(leaf, stopped=True) != {key: leaf[key] for key in ("stdin", "syscall")}:
+                raise SupervisionError("retired MCP crossed its saved idle boundary")
+            if leaf_alive:
+                self._require_pipe_writers(leaf["stdin"], {(owner["pid"], owner["start_ticks"])} if owner_alive else set())
+            observed = self._runit_status()
+            if owner_alive:
+                if (observed["pid"] != owner["pid"] or observed["state"] != 1
+                        or not _all_tasks_stopped(owner["pid"], owner["start_ticks"])):
+                    raise SupervisionError("retirement runner is no longer the frozen runit owner")
+                actual_children = proc_children(owner["pid"], owner["start_ticks"], strict=True)
+                expected_children = [(leaf["pid"], leaf["start_ticks"], leaf["exe"])] if leaf_alive else []
+                if actual_children != expected_children:
+                    raise SupervisionError("retirement runner child ownership changed")
+                self._run_sv("once", timeout)
+
+                def acknowledged():
+                    state = self._runit_status()
+                    if state["pid"] != owner["pid"] or state["state"] != 1:
+                        raise SupervisionError("runit owner changed before once acknowledgement")
+                    return state["want"] == "d"
+
+                self._wait_observed(acknowledged, timeout, "runit once was not acknowledged")
+                if not _all_tasks_stopped(owner["pid"], owner["start_ticks"]):
+                    raise SupervisionError("runner resumed before retirement")
+                _pidfd_signal(owner_fd, signal.SIGKILL)
+                self._wait_observed(lambda: not self._retirement_alive(tx, owner), timeout,
+                                    "cannot confirm exact runner retirement")
+            elif observed["pid"] or observed["want"] != "d":
+                # once on an already-down service would start a new process.
+                raise SupervisionError("retired runit owner or want-down acknowledgement is missing")
+            self._wait_observed(lambda: (state := self._runit_status())["pid"] == 0 and state["state"] == 0 and state["want"] == "d",
+                                timeout, "runit did not retain the retired service down")
+            if leaf_alive:
+                _pidfd_signal(leaf_fd, signal.SIGTERM)
+                _pidfd_signal(leaf_fd, signal.SIGCONT)
+                self._wait_observed(lambda: not self._retirement_alive(tx, leaf), timeout,
+                                    "cannot confirm exact MCP termination")
+        return self._replace_retirement(tx, dict(tx, stage="retired"))
+
+    def _hold_idle_mcp(self, tx, timeout):
+        owner = tx["owner"]
+        if self._read_retirement() != tx or tx["stage"] not in ("holding", "holding_attempted"):
+            raise SupervisionError("MCP hold requires its durable ownership receipt")
+        for path in (self.service_dir / "finish", *(self.service_dir / "control" / name for name in ("k", "o", "u"))):
+            if path.exists() or path.is_symlink():
+                raise SupervisionError("idle retirement does not authorize service control hooks")
+        with _process_handle(owner["pid"], owner["start_ticks"], owner["exe"], owner["sha256"]) as owner_fd:
+            _pidfd_signal(owner_fd, signal.SIGSTOP)
+            self._wait_observed(lambda: _all_tasks_stopped(owner["pid"], owner["start_ticks"]), timeout,
+                                "runner did not reach a complete group stop")
+            children = proc_children(owner["pid"], owner["start_ticks"], strict=True)
+            if children is None or len(children) != 1:
+                raise SupervisionError("runner does not own exactly one MCP")
+            leaf = self._process_pin(*children[0])
+            with _process_handle(leaf["pid"], leaf["start_ticks"], leaf["exe"], leaf["sha256"]) as leaf_fd:
+                pipe = os.readlink(f'/proc/{leaf["pid"]}/fd/0')
+                self._require_pipe_writers(pipe, {(owner["pid"], owner["start_ticks"])})
+                boundary = self._idle_boundary(leaf)
+                if boundary["stdin"] != pipe:
+                    raise SupervisionError("MCP stdin changed before its idle observation")
+                leaf.update(boundary)
+                tx = self._replace_retirement(tx, dict(tx, leaf=leaf))
+                _pidfd_signal(leaf_fd, signal.SIGSTOP)
+                self._wait_observed(lambda: _all_tasks_stopped(leaf["pid"], leaf["start_ticks"]), timeout,
+                                    "MCP did not stop at its idle boundary")
+                if self._idle_boundary(leaf, stopped=True) != boundary:
+                    raise SupervisionError("MCP crossed the idle boundary before its stop")
+                self._require_pipe_writers(pipe, {(owner["pid"], owner["start_ticks"])})
+                tx = self._replace_retirement(tx, dict(tx, stage="retiring"))
+        return self._complete_retirement(tx, timeout)
+
+    def _begin_retirement(self, candidate, prior, previous, selection, runner, running):
+        self._require_idle_retirement_scope()
+        original = next((info for service, info in running if service is self), None)
+        if original is None:
+            raise SupervisionError("idle retirement cannot start an originally stopped service")
+        observed = self._runit_status()
+        if (observed["state"] != 1 or observed["pid"] != original["pid"] or observed["paused"]
+                or _proc_record(original["pid"])[0] == "T"):
+            raise SupervisionError("idle retirement requires the exact unpaused running service")
+        owner = self._process_pin(original["pid"], original["start_ticks"], original["exe"], runner=True)
+        tx = {"protocol": MCP_RETIREMENT_PROTOCOL, "id": uuid.uuid4().hex, "stage": "holding", "boot_id": self._boot_id(),
+              "service": self._service_identity(), "target": self._image_ref(candidate),
+              "prior": self._image_ref(prior), "previous": previous, "selection": selection,
+              "runner_selection": self._image_ref(runner), "running": [],
+              "owner": owner, "leaf": None, "want": observed["want"]}
+        for service, info in running:
+            tx["running"].append({"service": service.service_name,
+                "pid": info["pid"], "start_ticks": info["start_ticks"], "exe": info["exe"],
+                "publishes_health_url": bool(info.get("publishes_health_url")),
+                "component_children": info.get("component_children", [])})
+        return self._replace_retirement(None, tx)
+
+    def _resume_retirement(self, enabled, timeout):
+        tx = self._read_retirement()
+        if tx is None:
+            return None
+        if not enabled:
+            raise SupervisionError("resume the pending activation with --retire-idle-mcp")
+        if tx["stage"] in ("holding", "holding_attempted"):
+            return self._restore_holding(tx)
+        if tx["stage"] == "retiring":
+            return self._complete_retirement(tx, timeout)
+        fsync_dir(self.state_dir)
+        return tx
+
+    def _retire_idle_mcp(self, timeout):
+        try:
+            tx = self._read_retirement()
+            if tx is None:
+                raise SupervisionError("idle retirement has no activation intent")
+            current = self._inspect_running()
+            if tx["stage"] == "retired" and current.get("state") == "running":
+                # A helper can die after the attempted generation started but
+                # before the group commit. The previous obligation is complete;
+                # establish fresh ownership instead of reusing its old PID proof.
+                if (current.get("pid") == tx["owner"]["pid"]
+                        and current.get("start_ticks") == tx["owner"]["start_ticks"]
+                        and tx["boot_id"] == self._boot_id()):
+                    raise SupervisionError("retired runner is still alive")
+                observed = self._runit_status()
+                if (observed["state"] != 1 or observed["paused"] or observed["want"] != tx["want"]
+                        or _proc_record(current["pid"])[0] == "T"):
+                    raise SupervisionError("attempted generation is not independently running")
+                owner = self._process_pin(current["pid"], current["start_ticks"], current["exe"], runner=True)
+                tx = self._replace_retirement(tx, dict(tx, stage="holding_attempted", boot_id=self._boot_id(), owner=owner, leaf=None))
+            if tx["stage"] in ("holding", "holding_attempted"):
+                return self._hold_idle_mcp(tx, timeout)
+            if tx["stage"] == "retiring":
+                return self._complete_retirement(tx, timeout)
+            if current.get("state") != "stopped":
+                raise SupervisionError("retired service has an unknown running disposition")
+            return tx
+        except BaseException as error:
+            # This stop owner also owns exceptional release. In particular,
+            # rollback may call it after the first activation try has failed.
+            # Re-read the phase after every uncertain write before any signal.
+            try:
+                observed = self._read_retirement()
+                if observed is not None:
+                    if observed["stage"] in ("holding", "holding_attempted"):
+                        self._restore_holding(observed)
+                    elif observed["stage"] == "retiring":
+                        self._complete_retirement(observed, timeout)
+            except BaseException as cleanup:
+                raise SupervisionError(f"idle retirement failed: {error}; cleanup pending: {cleanup}") from error
+            raise
+
     def activate(
         self,
         version: str,
@@ -1655,28 +2237,34 @@ class ServiceSupervisor:
         provider_rollback_generation: str | None = None,
         provider_producer_route: str | None = None,
         start_provider: bool = False,
+        retire_idle_mcp: bool = False,
     ) -> dict:
         provider = self.component == "providers/chatgpt"
+        if retire_idle_mcp:
+            self._require_idle_retirement_scope()
         if (allow_provider_state_upgrade or provider_rollback_generation or provider_producer_route or start_provider) and not provider:
             raise SupervisionError("Provider activation options require the Provider component")
         if provider_producer_route is not None and (not isinstance(provider_producer_route, str)
                 or not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", provider_producer_route)):
             raise SupervisionError("invalid Provider producer route")
-        with self._activation_lock() as activation_fd:
+        with self._activation_lock() as activation_fd, _retirement_interrupts(retire_idle_mcp):
             return self._activate(version, normalize_command(busy_check_cmd),
                                   normalize_command(readiness_cmd), restart_timeout,
                                   allow_provider_state_upgrade, provider_rollback_generation, start_provider,
-                                  provider_producer_route, activation_fd)
+                                  provider_producer_route, activation_fd, retire_idle_mcp)
 
     def _activate(self, version: str, busy: list[str] | None,
                   readiness: list[str] | None, timeout: float,
                   allow_provider_state_upgrade: bool = False,
                   provider_rollback_generation=None, start_provider=False,
-                  provider_producer_route=None, activation_fd=None) -> dict:
+                  provider_producer_route=None, activation_fd=None, retire_idle_mcp=False) -> dict:
         if self.component == "providers/chatgpt":
             return self._provider_activate(version, busy, readiness, timeout,
                                            allow_provider_state_upgrade, provider_rollback_generation, start_provider,
                                            provider_producer_route, activation_fd)
+        # Cleanup authority survives damage to a target generation. Resolve
+        # an existing stop obligation before validating any new selection.
+        tx = self._resume_retirement(retire_idle_mcp, timeout) if self.has_runner else None
         candidate = self._component_generation(version)
         if not candidate["valid"]:
             raise SupervisionError(f"generation missing or invalid: {candidate['binary_path']}")
@@ -1684,6 +2272,13 @@ class ServiceSupervisor:
         runner = self.selected_runner_generation()
         if self.has_runner and (runner is None or not runner["valid"]):
             raise SupervisionError(f"runner generation missing or invalid under {self.runner_current_link}")
+        if tx is not None:
+            if self._image_ref(runner) != tx["runner_selection"]:
+                raise SupervisionError("pending activation runner selection changed")
+            if self._image_ref(candidate) != tx["target"]:
+                if self._image_ref(candidate) != tx["prior"]:
+                    raise SupervisionError("resume the pending target or its exact prior generation")
+                tx = self._replace_retirement(tx, dict(tx, target=tx["prior"]))
 
         if self.component == "mcp/termux-orch":
             orch_relay = self.prefix / "var/service/termux-orch-relay/run"
@@ -1717,7 +2312,7 @@ class ServiceSupervisor:
         previous = self._read_link_version(self.previous_link)
         selection_changed = current != version
         expected_primary = runner["binary_path"] if runner else target_exe
-        if not selection_changed and all(
+        if tx is None and not selection_changed and all(
             info["exe"] == (expected_primary if svc is self else target_exe)
             and (not svc.has_runner or svc._runner_matches_selected_component(
                 running=info, selected=candidate, child_exes=info.get("component_children"),
@@ -1733,10 +2328,10 @@ class ServiceSupervisor:
             for service, info in running
         )
         reason = None
-        if running:
+        if running or tx is not None:
             if busy is not None:
                 reason = command_failure(busy, "busy check", "busy")
-            elif selection_changed or runner_changed:
+            elif selection_changed or runner_changed or retire_idle_mcp:
                 reason = "busy check required for a running service"
         if reason is not None:
             # A rejected/unknown busy check never publishes the candidate.
@@ -1746,6 +2341,11 @@ class ServiceSupervisor:
 
         orch_root = self._orch_state_root(enrolled, running, timeout)
         self._require_compatible_reader(target_exe, orch_root, timeout)
+        if tx is not None:
+            by_name = {service.service_name: service for service in enrolled}
+            if any(item["service"] not in by_name for item in tx["running"]):
+                raise SupervisionError("pending activation service enrollment changed")
+            running = [(by_name[item["service"]], dict(item)) for item in tx["running"]]
         if not running:
             if selection_changed:
                 self._select(version, current)
@@ -1766,37 +2366,50 @@ class ServiceSupervisor:
                 observed_versions.add(observed)
         if len(observed_versions) > 1:
             raise SupervisionError("cannot restart with mixed running component generations")
-        prior = current if selection_changed else next(iter(observed_versions), current)
-        prior_previous = previous if prior == current and previous != prior else None
+        prior = tx["prior"]["version"] if tx is not None else (current if selection_changed else next(iter(observed_versions), current))
+        prior_previous = tx["previous"] if tx is not None else (previous if prior == current and previous != prior else None)
         if prior is None or not self._component_generation(prior)["valid"]:
             raise SupervisionError("cannot restart without a verified rollback generation")
         self._require_compatible_reader(self._component_generation(prior)["binary_path"],
                                         orch_root, timeout)
+        if tx is not None and self._image_ref(self._component_generation(prior)) != tx["prior"]:
+            raise SupervisionError("pending rollback image changed")
 
         # Stop before publishing. A stop failure must not change either link.
         stopping = []
         quiesced = False
         try:
+            if retire_idle_mcp and tx is None:
+                tx = self._begin_retirement(candidate, self._component_generation(prior), prior_previous,
+                                            current, runner, running)
             for service, _ in running:
                 stopping.append(service)
-                service._stop_service(timeout=timeout)
+                service._stop_service(timeout=timeout, retire_idle_mcp=retire_idle_mcp and service is self)
             quiesced = True
             self._require_compatible_reader(target_exe, orch_root, timeout)
             if selection_changed:
-                self._select(version, current)
-            self._start_group(running, target_exe, runner, readiness, timeout)
-        except (SupervisionError, OSError) as err:
+                self._select(version, (tx["previous"] if version == tx["prior"]["version"] else tx["selection"])
+                             if tx is not None else current)
+            self._start_group(running, target_exe, runner, readiness, timeout, retirement=retire_idle_mcp)
+        except BaseException as err:
             try:
-                if quiesced:
+                pending = self._read_retirement() if retire_idle_mcp else None
+                if quiesced or (pending is not None and pending["stage"] == "retired"):
                     self._restore_group(running, prior, prior_previous, runner, readiness, timeout,
-                                        orch_root)
+                                        orch_root, retirement=retire_idle_mcp)
                     if runner_changed:
                         raise SupervisionError("shared runner selection changed; original runner not restored")
-                else:
+                elif not retire_idle_mcp:
                     for service in reversed(stopping):
+                        if service._inspect_running().get("state") == "stopped":
+                            service._stopping_processes = _observe_owned_processes(service._stopping_processes)
+                            if service._stopping_processes:
+                                raise SupervisionError("owned children remain after failed stop")
                         service._run_sv("up", timeout)
-            except (SupervisionError, OSError) as recovery:
+            except BaseException as recovery:
                 raise SupervisionError(f"activation failed: {err}; recovery incomplete: {recovery}") from err
+            if pending is not None:
+                raise SupervisionError(f"activation remains pending: {err}") from err
             if not quiesced:
                 raise SupervisionError(f"activation stopped before changing selection: {err}") from err
             outcome = "rolled back" if prior != version else "original component restored"
@@ -1805,11 +2418,22 @@ class ServiceSupervisor:
         return self.status(readiness_cmd=readiness)
 
     def _restore_group(self, running, prior, previous, runner, readiness, timeout,
-                       orch_root) -> None:
+                       orch_root, retirement=False) -> None:
+        tx = self._read_retirement() if retirement else None
+        if tx is not None:
+            if (tx["stage"] != "retired" or self._retirement_alive(tx, tx["owner"])
+                    or self._retirement_alive(tx, tx["leaf"])):
+                raise SupervisionError("cannot start while retirement remains incomplete")
+            fsync_dir(self.state_dir)
+        if retirement and tx is None:
+            raise SupervisionError("failed activation lost its retirement obligation")
+        if tx is not None:
+            tx = self._replace_retirement(tx, dict(tx, target=tx["prior"]))
         failures = []
         for service, _ in running:
             try:
-                service._stop_service(timeout=timeout, force=True)
+                service._stop_service(timeout=timeout, force=not retirement,
+                                      retire_idle_mcp=retirement and service is self)
             except (SupervisionError, OSError) as err:
                 failures.append(f"{service.service_name}: {err}")
         if failures:
@@ -1822,7 +2446,7 @@ class ServiceSupervisor:
         # only after draining the attempted group, before moving either link.
         self._require_compatible_reader(restored["binary_path"], orch_root, timeout)
         self._select(prior, previous)
-        self._start_group(running, restored["binary_path"], runner, readiness, timeout)
+        self._start_group(running, restored["binary_path"], runner, readiness, timeout, retirement=retirement)
 
     def _select(self, current: str, previous: str | None) -> None:
         if previous is not None and previous != current:
@@ -1832,18 +2456,30 @@ class ServiceSupervisor:
             fsync_dir(self.comp_root)
         atomic_symlink(self.current_link, f"generations/{current}")
 
-    def _start_group(self, running, component_exe, runner, readiness, timeout) -> None:
+    def _start_group(self, running, component_exe, runner, readiness, timeout, retirement=False) -> None:
         # Start the relay before reopening the tunnel to incoming work.
+        started = []
+        tx = self._read_retirement() if retirement else None
+        if tx is not None:
+            if (tx["stage"] != "retired" or self._retirement_alive(tx, tx["owner"])
+                    or self._retirement_alive(tx, tx["leaf"])):
+                raise SupervisionError("cannot start while retirement remains incomplete")
+            fsync_dir(self.state_dir)
         for service, before in reversed(running):
             expected = runner["binary_path"] if service.has_runner else component_exe
             info = service._restart_and_verify(
                 expected_bin=expected, old_pid=before.get("pid"), old_ticks=before.get("start_ticks"),
-                readiness_cmd=readiness if service is self else None, timeout=timeout, sv_action="start",
+                readiness_cmd=readiness if service is self else None, timeout=timeout,
+                sv_action="once" if tx is not None and service is self and tx["want"] == "d" else "start",
                 require_health_url=before.get("publishes_health_url", False),
             )
+            started.append((service, info))
+        # A companion failing to start must not erase the group's pending
+        # retirement intent. Commit only after every originally-running member.
+        for service, info in started:
             if service.has_runner:
                 service._write_active_marker(running=info, selected=self.selected_generation(),
-                                             runner_selected=runner)
+                                             runner_selected=runner, retirement=tx if service is self else None)
 
     def rollback(
         self,
@@ -1851,17 +2487,22 @@ class ServiceSupervisor:
         busy_check_cmd: list[str] | str | None = None,
         readiness_cmd: list[str] | str | None = None,
         restart_timeout: float = 15.0,
+        retire_idle_mcp: bool = False,
     ) -> dict:
-        with self._activation_lock() as activation_fd:
+        if retire_idle_mcp:
+            self._require_idle_retirement_scope()
+        with self._activation_lock() as activation_fd, _retirement_interrupts(retire_idle_mcp):
             if self.component == "providers/chatgpt":
                 receipt = self._provider_read_marker()
                 if receipt and receipt.get("phase") == "pending":
                     raise SupervisionError("resume the exact pending Provider activation pair before rollback")
-            previous = self._read_link_version(self.previous_link)
+            pending = self._read_retirement() if self.has_runner else None
+            previous = pending["prior"]["version"] if pending is not None else self._read_link_version(self.previous_link)
             if not previous:
                 raise SupervisionError(f"no previous generation recorded at {self.previous_link}")
             return self._activate(previous, normalize_command(busy_check_cmd),
-                                  normalize_command(readiness_cmd), restart_timeout, activation_fd=activation_fd)
+                                  normalize_command(readiness_cmd), restart_timeout, activation_fd=activation_fd,
+                                  retire_idle_mcp=retire_idle_mcp)
 
     def _wait_past_finish(self, timeout: float) -> dict:
         deadline = time.monotonic() + timeout
@@ -1871,7 +2512,7 @@ class ServiceSupervisor:
                 return observation
             time.sleep(0.05)
 
-    def _stop_service(self, *, timeout: float, force: bool = False) -> None:
+    def _stop_service(self, *, timeout: float, force: bool = False, retire_idle_mcp: bool = False) -> None:
         before = self._inspect_running()
         if self._proc_reader is None and before.get("state") == "running":
             pid, ticks = before.get("pid"), before.get("start_ticks")
@@ -1891,6 +2532,8 @@ class ServiceSupervisor:
                     return False
                 time.sleep(0.05)
 
+        if retire_idle_mcp:
+            self._retire_idle_mcp(timeout)
         self._run_sv("down", timeout)
         if wait_stopped():
             return
@@ -2047,6 +2690,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--busy-check-cmd", default=None)
         command.add_argument("--readiness-cmd", default=None)
         command.add_argument("--timeout", type=float, default=15.0)
+        command.add_argument("--retire-idle-mcp", action="store_true",
+                             help="close an exact idle MCP runner before generation replacement")
 
     args = parser.parse_args(norm_argv)
     try:
@@ -2079,7 +2724,8 @@ def main(argv: list[str] | None = None) -> int:
                        "start_provider": args.start_provider} if args.cmd == "activate" else {})
             res = operation(
                 *versions, busy_check_cmd=args.busy_check_cmd,
-                readiness_cmd=args.readiness_cmd, restart_timeout=args.timeout, **kwargs,
+                readiness_cmd=args.readiness_cmd, restart_timeout=args.timeout,
+                retire_idle_mcp=args.retire_idle_mcp, **kwargs,
             )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
