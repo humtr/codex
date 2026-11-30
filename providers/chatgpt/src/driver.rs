@@ -643,9 +643,9 @@ impl CdpDriver {
         // One current embedded owner generation fences both native
         // execution and metadata effects before invoking stale code.
         let method_guard = if method == "renameChat" {
-            "if (globalThis.__termuxChatGptDriver.selectionAuthorityVersion !== 8) return {state:'error',error:'model_authority_generation_mismatch',pre_dispatch:true}; if (globalThis.__termuxChatGptDriver.titleAuthorityVersion !== 2) return {state:'error',error:'title_authority_generation_mismatch',pre_dispatch:true};"
+            "if (globalThis.__termuxChatGptDriver.selectionAuthorityVersion !== 9) return {state:'error',error:'model_authority_generation_mismatch',pre_dispatch:true}; if (globalThis.__termuxChatGptDriver.titleAuthorityVersion !== 2) return {state:'error',error:'title_authority_generation_mismatch',pre_dispatch:true};"
         } else if matches!(method, "sendMessage" | "observeChat") {
-            "if (globalThis.__termuxChatGptDriver.selectionAuthorityVersion !== 8) return {state:'error',error:'model_authority_generation_mismatch',pre_dispatch:true};"
+            "if (globalThis.__termuxChatGptDriver.selectionAuthorityVersion !== 9) return {state:'error',error:'model_authority_generation_mismatch',pre_dispatch:true};"
         } else {
             ""
         };
@@ -1377,6 +1377,94 @@ mod original_owner_tests {
         .await
         .expect("fixture CDP owner released");
     }
+    #[tokio::test]
+    async fn actual_driver_generation_fence_refuses_stale_page_before_dispatch() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        for version in [8, 9] {
+            let dir = fixture_dir("page-generation");
+            let store = Arc::new(ResponseThreadMap::open(&dir).unwrap());
+            let (driver, mut peer, _) = attached_fixture(store.clone(), &dir);
+            let d = driver.clone();
+            let sending = tokio::spawn(async move {
+                d.send_message(json!({"lane_id":"generation-lane","prompt":"owned fixture",
+                    "expected_account_id":"account-fixture","expected_user_id":"user-fixture",
+                    "strict_project":true,"wait_ms":0}))
+                    .await
+                    .unwrap()
+            });
+            let request = read_eval(&mut peer).await;
+            // Execute the real generated CDP expression in a JS VM. An old
+            // global remains installed; the fixture counts any method call.
+            // Neither generation can reach an actual CompletionClient.
+            let mut node = Command::new("node")
+                .args([
+                    "--input-type=module",
+                    "-e",
+                    r#"
+import fs from 'node:fs';
+import vm from 'node:vm';
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+let calls = 0;
+const sandbox = {__termuxChatGptDriver: {
+  selectionAuthorityVersion: input.version,
+  async sendMessage(arg) {
+    calls++;
+    return {state:'error',error:'owned_fixture_rejection',pre_dispatch:true,lane_id:arg.lane_id};
+  }
+}};
+sandbox.globalThis = sandbox;
+const value = await vm.runInNewContext(input.expression, sandbox, {timeout:1000});
+process.stdout.write(JSON.stringify({value,calls}));
+"#,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("Node is required by the page-driver test suite");
+            node.stdin
+                .take()
+                .unwrap()
+                .write_all(
+                    serde_json::to_vec(&json!({"version":version,
+                        "expression":request["params"]["expression"]}))
+                    .unwrap()
+                    .as_slice(),
+                )
+                .unwrap();
+            let output = node.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let evaluated: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(evaluated["calls"], if version == 8 { 0 } else { 1 });
+            reply(&mut peer, &request, evaluated["value"].clone()).await;
+            let result = sending.await.unwrap();
+            assert_eq!(result["state"], "error");
+            assert_eq!(result["pre_dispatch"], true);
+            assert_eq!(
+                result["error"],
+                if version == 8 {
+                    "model_authority_generation_mismatch"
+                } else {
+                    "owned_fixture_rejection"
+                }
+            );
+            assert!(store
+                .native_lane_evidence("generation-lane")
+                .unwrap()
+                .admission
+                .is_none());
+            close_fixture(driver, peer, &store).await;
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn w37_actual_driver_cdp_temporary_lost_callback_write_and_readonly_recovery() {
         use crate::{
