@@ -262,6 +262,29 @@ common-fixture migration require their own final gates and signed activation.
 
 #### CI and actual Termux gates
 
+All eight CI workflows passed at the Core-owner checkpoint `c17af68e`:
+[Wrapper](https://github.com/humtr/codex/actions/runs/46335015102),
+[Provider](https://github.com/humtr/codex/actions/runs/46335015138),
+[Orch](https://github.com/humtr/codex/actions/runs/46335015147),
+[Shell](https://github.com/humtr/codex/actions/runs/46335015109),
+[Codex MCP](https://github.com/humtr/codex/actions/runs/46335015146),
+[ChatGPT MCP](https://github.com/humtr/codex/actions/runs/46335015153),
+[Codex-Ext](https://github.com/humtr/codex/actions/runs/46335015118), and
+[Tunnel/supervision](https://github.com/humtr/codex/actions/runs/46335015137).
+
+The first actual Android run at that exact source exposed a shared permission
+defect: fourteen cutoff/profile tests failed because the path walker opened
+`/` with `O_RDONLY`, which this app UID cannot do. The preserved syscall trace
+locates `EACCES` before any state commit. The common walker now uses `O_PATH`
+for ancestors, retaining `O_NOFOLLOW | O_DIRECTORY`, and opens the actual
+directory or lock target for reading as before. It does not chmod platform
+paths or relax the physical-identity checks. A disposable search-only ancestor
+regression covers census, profile locking and intermediate-symlink rejection.
+Independent syscall review, formatting, strict Clippy and all twenty-two
+focused cutoff/activation tests pass under each cloud permission mask.
+The corrected Android gates and operational cutover remain pending at this
+source checkpoint; the original failure is not a successful native gate.
+
 All eight CI workflows also passed at the later cutoff checkpoint `035129ed`:
 [Wrapper](https://github.com/humtr/codex/actions/runs/46333800195),
 [Provider](https://github.com/humtr/codex/actions/runs/46333800199),

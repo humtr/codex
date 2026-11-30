@@ -137,7 +137,7 @@ fn capture<T>(
             .strip_suffix(".lock")
             .filter(|id| thread_id(id))
             .ok_or_else(|| invalid("unsupported writer name"))?;
-        let file = open_at(&scope.writers, &name, false)?;
+        let file = open_at(&scope.writers, &name, 0)?;
         check_file(&file.metadata()?, false)?;
         census.insert(id)?;
     }
@@ -238,13 +238,13 @@ impl Scope {
                 "producer source roots are outside the enrolled scope",
             ));
         }
-        let sessions = open_at(&home, "sessions".as_ref(), true)?;
-        let archived = open_at(&home, "archived_sessions".as_ref(), true)?;
-        let writers = open_at(&home, "thread-writer-locks".as_ref(), true)?;
+        let sessions = open_at(&home, "sessions".as_ref(), libc::O_DIRECTORY)?;
+        let archived = open_at(&home, "archived_sessions".as_ref(), libc::O_DIRECTORY)?;
+        let writers = open_at(&home, "thread-writer-locks".as_ref(), libc::O_DIRECTORY)?;
         for dir in [&sessions, &archived, &writers] {
             check_directory(&dir.metadata()?)?;
         }
-        let coordination = open_at(&writers, ".coordination.lock".as_ref(), false)?;
+        let coordination = open_at(&writers, ".coordination.lock".as_ref(), 0)?;
         check_file(&coordination.metadata()?, false)?;
         Ok(Self {
             home,
@@ -311,7 +311,7 @@ impl Census {
         }
         for name in names(dir, self.deadline)? {
             self.step()?;
-            let entry = open_at(dir, &name, false)?;
+            let entry = open_at(dir, &name, 0)?;
             let meta = entry.metadata()?;
             if meta.is_dir() {
                 check_directory(&meta)?;
@@ -423,10 +423,6 @@ fn open_path(path: &Path, directory: bool) -> io::Result<File> {
     if !canonical_absolute(path) {
         return Err(invalid("noncanonical producer path"));
     }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open("/")?;
     let parts: Vec<_> = path
         .components()
         .filter_map(|part| match part {
@@ -434,19 +430,36 @@ fn open_path(path: &Path, directory: bool) -> io::Result<File> {
             _ => None,
         })
         .collect();
+    // Ancestors need search permission, not directory enumeration. Android
+    // deliberately denies reading `/` even when our private descendant is
+    // readable. O_PATH retains the no-symlink walk without requiring that
+    // extra permission; the actual target still opens for reading/locking.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            libc::O_DIRECTORY
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC
+                | if parts.is_empty() { 0 } else { libc::O_PATH },
+        )
+        .open("/")?;
     for (index, name) in parts.iter().enumerate() {
-        file = open_at(&file, name, directory || index + 1 < parts.len())?;
+        let flags = if index + 1 < parts.len() {
+            libc::O_PATH | libc::O_DIRECTORY
+        } else if directory {
+            libc::O_DIRECTORY
+        } else {
+            0
+        };
+        file = open_at(&file, name, flags)?;
     }
     Ok(file)
 }
 
-fn open_at(dir: &File, name: &std::ffi::OsStr, directory: bool) -> io::Result<File> {
+fn open_at(dir: &File, name: &std::ffi::OsStr, access_flags: libc::c_int) -> io::Result<File> {
     let name = CString::new(name.as_bytes()).map_err(|_| invalid("invalid source name"))?;
-    let flags = libc::O_RDONLY
-        | libc::O_NOFOLLOW
-        | libc::O_CLOEXEC
-        | libc::O_NONBLOCK
-        | if directory { libc::O_DIRECTORY } else { 0 };
+    let flags =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | access_flags;
     let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -656,6 +669,34 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn search_only_ancestors_allow_census_and_profile_but_never_symlink_traversal() {
+        let parent = Fixture::new();
+        let mut f = Fixture::new();
+        let nested = parent.0.join("core");
+        fs::rename(&f.0, &nested).unwrap();
+        f.0 = nested;
+        f.rollout("sessions", FIRST, None, FIRST, false);
+        let alias = parent.0.join("alias");
+        symlink(&f.0, &alias).unwrap();
+        fs::set_permissions(&parent.0, fs::Permissions::from_mode(0o100)).unwrap();
+        let parent_read = fs::read_dir(&parent.0);
+        let cutoff = with_capture(&f.0, &f.0, ACTIVATION, Ok);
+        let profile = lock_profile(&f.0.join("profile"));
+        let alias_read = open_dir(&alias.join("sessions"));
+        // Restore the disposable ancestor before assertions or fixture Drop.
+        fs::set_permissions(&parent.0, fs::Permissions::from_mode(0o700)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(
+                parent_read.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        assert_eq!(cutoff.unwrap().prior_threads, [FIRST]);
+        assert!(profile.is_ok());
+        assert!(alias_read.is_err());
     }
 
     #[test]
