@@ -537,7 +537,9 @@
     };
   }
 
-  const readBudget = requestBudget(5, 2000, 25);
+  // Cold account/project and final readiness checks can consume the read burst.
+  // Allow one full refill, without borrowing tokens or changing the minute cap.
+  const readBudget = requestBudget(5, 2000, 25, 2000);
   const sendBudget = requestBudget(3, 5000, 10);
   const conversationReads = new Map();
   const accountCheckPath = "/accounts/check/v4-2023-04-27";
@@ -3944,7 +3946,7 @@
   }
 
   globalThis.__termuxChatGptDriver = {
-    selectionAuthorityVersion: 9,
+    selectionAuthorityVersion: 10,
     titleAuthorityVersion: 2,
     ackNativePreparation,
     fenceNativeAttempts,

@@ -472,9 +472,12 @@ product's final normal-delivery path.
     `retry_after` until expiry without automatic replay. The Provider owns
     local budgets: reads (five burst, 0.5/s refill, 25 per rolling minute)
     and sends/writes (three burst, 0.2/s refill, ten per rolling minute).
-    Account `/me` and stop are exempt. For a brief token shortage (<=1500 ms)
-    below the rolling-minute cap and with fewer than four concurrent
-    waiters, pace once and recheck; otherwise reject before request with
+    Account `/me` and stop are exempt. Reads may pace once for at most one
+    complete refill interval (2000 ms), allowing cold scoped account/project
+    and final readiness checks to finish without borrowing tokens. Sends/writes
+    retain the <=1500 ms pacing limit. Both require room below the rolling-minute
+    cap and fewer than four concurrent waiters, then recheck the same budget;
+    otherwise reject before request with
     `local_rate_limit` and `retry_after`. Equivalent unscoped conversation
     reads share an in-progress request; successful unscoped account-check
     responses are cached for 30 seconds. Verified identity and catalog
