@@ -968,6 +968,177 @@ mod tests {
             json!({"thread_id":"saved-thread","context_window_id":"window"})
         );
     }
+
+    #[test]
+    fn moved_frontier_keeps_object_prefix_and_containment_without_rewriting_its_pin() {
+        use std::fs;
+        let id = "00000000-0000-4000-8000-000000000001";
+        let other = "00000000-0000-4000-8000-000000000002";
+        let root = std::env::temp_dir().join(format!(
+            "mobility-proof-{}",
+            crate::config::random_hex(6).unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let active = root.join("sessions");
+        let archive = root.join("archived_sessions");
+        fs::create_dir(&active).unwrap();
+        fs::create_dir(&archive).unwrap();
+        let route = PersistentRoute {
+            owner: Some(codex_daemon_client::CodexBinding {
+                route: codex_daemon_client::CodexRoute::Socket {
+                    path: root.join("unused.sock"),
+                },
+                reported_home: root.clone(),
+                auth: codex_daemon_client::CodexAuthEvidence {
+                    requires_openai_auth: true,
+                    account_type: None,
+                    user_id: None,
+                },
+            }),
+            sqlite_index: None,
+            sqlite_home: Some(root.clone()),
+            sessions_root: root.clone(),
+            model_provider: "fixture-provider".into(),
+        };
+        let name = format!("rollout-2026-11-30T00-00-00-{id}.jsonl");
+        let path = active.join(&name);
+        let bytes =
+            format!("{}\n", json!({"type":"session_meta","payload":{"id":id}})).into_bytes();
+        fs::write(&path, &bytes).unwrap();
+        let source = route.read_physical(&path, None).unwrap();
+        let frontier = ContextFrontier {
+            thread_id: id.into(),
+            window: "window".into(),
+            physical: source.physical,
+            end_byte: bytes.len() as u64,
+            prefix_digest: sha256_bytes(&bytes),
+            fragments: Vec::new(),
+        };
+        let frozen = serde_json::to_vec(&frontier).unwrap();
+        let moved = archive.join(&name);
+        fs::rename(&path, &moved).unwrap();
+        let source = route.read_physical(&moved, None).unwrap();
+        assert_ne!(frontier.physical.path, source.physical.path);
+        assert_eq!(frontier.physical.inode, source.physical.inode);
+        validate_context_frontier(&source, id, &frontier).unwrap();
+
+        fs::copy(&moved, &path).unwrap();
+        let replacement = route.read_physical(&path, None).unwrap();
+        assert_ne!(replacement.physical.inode, frontier.physical.inode);
+        assert!(validate_context_frontier(&replacement, id, &frontier).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::write(&moved, b"changed history\n").unwrap();
+        assert!(validate_context_frontier(
+            &route.read_physical(&moved, None).unwrap(),
+            id,
+            &frontier
+        )
+        .is_err());
+        fs::write(&moved, &bytes).unwrap();
+        let compressed = archive.join(format!("{name}.zst"));
+        fs::rename(&moved, &compressed).unwrap();
+        assert!(route.read_physical(&compressed, None).is_err());
+        fs::rename(&compressed, &moved).unwrap();
+        let reverted = archive.join(format!("rollout-2026-11-30T00-00-00-{id}_{other}.jsonl"));
+        fs::rename(&moved, &reverted).unwrap();
+        assert!(validate_context_frontier(
+            &route.read_physical(&reverted, None).unwrap(),
+            id,
+            &frontier
+        )
+        .is_err());
+        fs::rename(&reverted, &moved).unwrap();
+
+        let outside =
+            root.with_file_name(format!("outside-{}", crate::config::random_hex(6).unwrap()));
+        fs::create_dir(&outside).unwrap();
+        let outside_path = outside.join(&name);
+        fs::rename(&moved, &outside_path).unwrap();
+        assert!(route.read_physical(&outside_path, None).is_err());
+        fs::rename(&outside_path, &path).unwrap();
+        fs::remove_dir(outside).unwrap();
+        validate_context_frontier(&route.read_physical(&path, None).unwrap(), id, &frontier)
+            .unwrap();
+        assert_eq!(serde_json::to_vec(&frontier).unwrap(), frozen);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn relocated_evidence_comparison_keeps_frozen_fingerprint_and_current_bytes() {
+        let name = "rollout-2026-11-30T00-00-00-00000000-0000-4000-8000-000000000001.jsonl";
+        let physical = PhysicalRollout {
+            path: std::path::Path::new("/owner/sessions").join(name),
+            device: 1,
+            inode: 2,
+            root: (1, 3),
+            sqlite_home: (1, 4),
+        };
+        for captured in [false, true] {
+            let mut frontier_physical = physical.clone();
+            if captured {
+                frontier_physical.path = std::path::Path::new("/owner/earlier").join(name);
+            }
+            let original = ProducerEvidence {
+                physical: Some(physical.clone()),
+                cwd: "/project".into(),
+                window: "window".into(),
+                first_turn: false,
+                users: Vec::new(),
+                turn_id: "turn".into(),
+                base: None,
+                adoption: None,
+                hidden_indices: Default::default(),
+                context_indices: Default::default(),
+                context_import: Some(ContextImportProof {
+                    frontier: ContextFrontier {
+                        thread_id: "thread".into(),
+                        window: "window".into(),
+                        physical: frontier_physical,
+                        end_byte: 10,
+                        prefix_digest: [7; 32],
+                        fragments: Vec::new(),
+                    },
+                    prefix_len: 1,
+                    leading_developer: false,
+                    history: vec![json!({"role":"user","content":"old"})],
+                }),
+            };
+            let frozen_digest = original.fingerprint();
+            let mut current = original.clone();
+            current.physical.as_mut().unwrap().path =
+                std::path::Path::new("/owner/archived_sessions").join(name);
+            if !captured {
+                current.context_import.as_mut().unwrap().frontier.physical =
+                    current.physical.clone().unwrap();
+            }
+            let observed_digest = current.fingerprint();
+            assert_ne!(observed_digest, frozen_digest);
+            assert_eq!(
+                current.fingerprint_at_frozen_source(&physical, captured),
+                Some(frozen_digest)
+            );
+            assert_eq!(current.fingerprint(), observed_digest);
+            current.cwd = "/changed-project".into();
+            assert_ne!(
+                current.fingerprint_at_frozen_source(&physical, captured),
+                Some(frozen_digest)
+            );
+            for field in ["inode", "device", "root", "home"] {
+                let mut changed = physical.clone();
+                match field {
+                    "inode" => changed.inode += 1,
+                    "device" => changed.device += 1,
+                    "root" => changed.root.1 += 1,
+                    "home" => changed.sqlite_home.1 += 1,
+                    _ => unreachable!(),
+                }
+                assert!(current
+                    .fingerprint_at_frozen_source(&changed, captured)
+                    .is_none());
+            }
+        }
+    }
 }
 
 /// A configured physical corpus and exact owner, not a path from the request.
@@ -1040,6 +1211,19 @@ pub struct PhysicalRollout {
     pub inode: u64,
     pub root: (u64, u64),
     pub sqlite_home: (u64, u64),
+}
+impl PhysicalRollout {
+    /// A path locates an owned file; moving that same rollout object
+    /// within the configured corpus does not create a different source.
+    pub fn same_object(&self, other: &Self) -> bool {
+        self.device == other.device
+            && self.inode == other.inode
+            && self.root == other.root
+            && self.sqlite_home == other.sqlite_home
+            && (self.path == other.path
+                || (self.path.file_name() == other.path.file_name()
+                    && rollout_ids(&self.path).is_some()))
+    }
 }
 
 /// The exact source prefix explicitly admitted as historical context.
@@ -1173,7 +1357,7 @@ pub struct ContextImportProof {
     pub history: Vec<Value>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ProducerEvidence {
     pub physical: Option<PhysicalRollout>,
     pub cwd: String,
@@ -1199,6 +1383,31 @@ pub struct AdoptionProof {
     pub prefix_len: usize,
 }
 impl ProducerEvidence {
+    /// Compare a relocated source in the existing Original's frozen
+    /// representation. This never changes the durable intent or frontier.
+    pub fn fingerprint_at_frozen_source(
+        &self,
+        physical: &PhysicalRollout,
+        captured_context: bool,
+    ) -> Option<[u8; 32]> {
+        if !self.physical.as_ref()?.same_object(physical) {
+            return None;
+        }
+        let mut evidence = self.clone();
+        evidence.physical = Some(physical.clone());
+        if !captured_context {
+            if let Some(context) = &mut evidence.context_import {
+                if !context.frontier.physical.same_object(physical) {
+                    return None;
+                }
+                // Only the inherited frontier is request-local. An explicit
+                // captured frontier retains its own independent frozen path.
+                context.frontier.physical = physical.clone();
+            }
+        }
+        Some(evidence.fingerprint())
+    }
+
     pub fn fingerprint(&self) -> [u8; 32] {
         let mut hidden: Vec<_> = self.hidden_indices.iter().copied().collect();
         hidden.sort_unstable();
@@ -1262,7 +1471,7 @@ fn validate_context_frontier(
 ) -> Result<()> {
     let end = usize::try_from(frontier.end_byte).map_err(|_| contradiction())?;
     if frontier.thread_id != thread
-        || frontier.physical != source.physical
+        || !frontier.physical.same_object(&source.physical)
         || !source.bytes.get(..end).is_some_and(|prefix| {
             prefix.ends_with(b"\n") && sha256_bytes(prefix) == frontier.prefix_digest
         })
@@ -1933,6 +2142,8 @@ impl PersistentRoute {
                     .iter()
                     .find(|fragment| fragment.position.rollout_id == position.rollout_id)
             });
+            let current = parents.last().unwrap_or(&leaf);
+            let logical_parent = current.rows[0].0["payload"]["forked_from_id"].as_str();
             let path = if let Some(pinned) = pinned {
                 if pinned.position != position {
                     return Err(contradiction());
@@ -1947,24 +2158,44 @@ impl PersistentRoute {
                 // is the exact immutable rollout named by the bookmark. A
                 // reverted parent's logical ID comes from the saved source,
                 // never from the wire or a search for a similarly named file.
-                let current = parents.last().unwrap_or(&leaf);
-                self.ancestor_path(
-                    &position,
-                    current.rows[0].0["payload"]["forked_from_id"].as_str(),
-                )?
+                self.ancestor_path(&position, logical_parent)?
             };
             if rollout_ids(&path).is_none_or(|(_, id)| id != position.rollout_id) {
                 return Err(provenance_unavailable());
             }
-            let source = self.read_physical(&path, Some(position.end_byte_offset))?;
+            let source = self.read_physical(&path, Some(position.end_byte_offset));
+            let source = if let Some(pinned) = pinned.filter(|pinned| {
+                !source
+                    .as_ref()
+                    .is_ok_and(|source| pinned.physical.same_object(&source.physical))
+            }) {
+                // A removed or replaced locator can only be recovered through
+                // the same exact source-derived Core metadata candidate. It
+                // must still name the frozen object and immutable prefix.
+                let relocated = self.read_physical(
+                    &self.ancestor_path(&position, logical_parent)?,
+                    Some(position.end_byte_offset),
+                )?;
+                if !pinned.physical.same_object(&relocated.physical) {
+                    return Err(contradiction());
+                }
+                relocated
+            } else {
+                source?
+            };
             let fragment = ContextFragment {
                 position: position.clone(),
                 physical: source.physical.clone(),
                 prefix_digest: sha256_bytes(&source.bytes),
             };
-            if pinned.is_some_and(|pinned| pinned != &fragment) {
+            if pinned.is_some_and(|pinned| {
+                pinned.position != fragment.position
+                    || !pinned.physical.same_object(&fragment.physical)
+                    || pinned.prefix_digest != fragment.prefix_digest
+            }) {
                 return Err(contradiction());
             }
+            let fragment = pinned.cloned().unwrap_or(fragment);
             let parent = ParsedRollout::parse(&source)?;
             parent.bound(&position)?;
             next = parent.base.clone();

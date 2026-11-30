@@ -1790,7 +1790,7 @@ impl ResponseThreadMap {
                     .intent
                     .as_ref()
                     .and_then(|intent| intent.physical_rollout.as_ref())
-                    != Some(source)
+                    .is_none_or(|frozen| !frozen.same_object(source))
             }) {
                 return Err(ProviderError::unavailable(
                     "producer_local_stock_source_unavailable",
@@ -2194,11 +2194,33 @@ impl ResponseThreadMap {
                 if next.original_continuation_fenced(o) {
                     return Err(continuation_unavailable());
                 }
+                // The existing Original owns the frozen locator and evidence.
+                // Compare a verified same-object relocation in that original
+                // representation; never rewrite its persisted authority.
+                let mut comparison = intent.clone();
+                if let (Some(frozen), Some((observed, _))) = (o.intent.as_ref(), evidence) {
+                    if let Some(physical) = frozen
+                        .physical_rollout
+                        .as_ref()
+                        .filter(|physical| Some(*physical) != intent.physical_rollout.as_ref())
+                    {
+                        let captured = Self::context_import_admitted(next, request, evidence);
+                        if observed.physical == intent.physical_rollout
+                            && intent.evidence_digest == Some(observed.fingerprint())
+                            && observed
+                                .fingerprint_at_frozen_source(physical, captured)
+                                .is_some_and(|digest| frozen.evidence_digest == Some(digest))
+                        {
+                            comparison.physical_rollout = Some(physical.clone());
+                            comparison.evidence_digest = frozen.evidence_digest;
+                        }
+                    }
+                }
                 if retry
                     && o.retryable_rejection(next)
                     && &o.request == request
                     && o.owner == *owner
-                    && o.intent.as_ref() == Some(&intent)
+                    && o.intent.as_ref() == Some(&comparison)
                     && o.response_id == response_id
                     && o.lane_id != lane_id
                     && !next.originals.iter().any(|x| {
@@ -2217,7 +2239,7 @@ impl ResponseThreadMap {
                 if &o.request == request
                     && o.result.is_none()
                     && o.owner == *owner
-                    && o.intent.as_ref() == Some(&intent)
+                    && o.intent.as_ref() == Some(&comparison)
                     && o.lane_id == lane_id
                     && o.response_id == response_id
                     && !next.native_admissions.iter().any(|a| a.lane_id == lane_id)

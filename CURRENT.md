@@ -16,14 +16,14 @@ artifacts and selected/running generations are distinct observations.
 
 | Boundary | Latest observed state and its scope |
 | --- | --- |
-| Wrapper | Signed `612d2261`, sequence 160; executable SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a`. |
+| Wrapper | Signed C161 installer from `035129ed`, sequence 161, operationally applied. The Wrapper executable is byte-identical to the prior signed image: SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a`. |
 | Protected official upstream | Selected `0.172.0-faf17b`, retained `0.171.0-d8c43b-2`; both recorded archive hashes match the corresponding official release assets. The existing activation-state digest is unchanged. |
 | Provider | `0.1.0-6143ae0e`, sequence 70, previous `0.1.0-313a3f74` sequence 68. Running executable SHA-256 `520c8b967d4ed57b5bd960425d1ec57731d4e2b2a096ed3c6b900fd7f213f6d3`; authenticated and completion-ready at observation. |
 | Orch relay and MCP | `0.1.0-7342aa9c`, sequence 48, previous `0.1.0-cf02acab` sequence 47. The earlier automatic-continuation receipt remains historical; the retired development Work is not running again. |
 | Codex MCP | `0.1.0-313a3f74`, sequence 10, previous `0.1.0-baf81737`. |
 | Shell MCP | `0.1.0-eb19e206`, sequence 16, previous `0.1.0-baf81737`. Independent TermuxShell is available. |
 | ChatGPT MCP | `0.1.0-baf81737`, sequence 8, previous `0.1.0-0c6de280`. |
-| Codex-Ext | `0.1.0-72348a3b`, sequence 24, previous `0.1.0-baf81737`. |
+| Codex-Ext | C25 `0.1.0-9fb7d46d`, sequence 25, operationally applied; previous `0.1.0-72348a3b` retained and executable. |
 | Tunnel runner | Selected `v0.0.21-612d2261`, sequence 19, previous `v0.0.21-72348a3b`; the separately preserved signed sequence 20 is not the selected generation. Verified S21 is staged and remains unselected, as described below. |
 | AppHost and profiles | `26.1120.50957`, previous `26.1117.41037`; existing authenticated profile retained. The default home and seven managed profiles share the same physical sessions, archive, SQLite and writer-lock domain. |
 | Legacy Provider state | Schema 3, 113 saved bindings; two lack a native head. This format has no Original/native-admission records, so their absence does not establish zero pending or unknown effects. |
@@ -282,8 +282,63 @@ paths or relax the physical-identity checks. A disposable search-only ancestor
 regression covers census, profile locking and intermediate-symlink rejection.
 Independent syscall review, formatting, strict Clippy and all twenty-two
 focused cutoff/activation tests pass under each cloud permission mask.
-The corrected Android gates and operational cutover remain pending at this
-source checkpoint; the original failure is not a successful native gate.
+The original native failures remain preserved; the corrected gates below
+are separate observations and do not relabel those failures as passes.
+
+The corrected `3381caab` subsequently passed all eight CI workflows and the
+actual Android suites under both masks: Provider 166 passing with one existing
+installed-CLI test still ignored, both presentation suites 17/17, common daemon
+client 14/14 and Node 46/46. The corrected production binary is
+`7ca4ab23fb00bec87de1e9ddbd5481547746bb5e9bf48a6e0f490e491ad79772`.
+The exact published source was archived separately and compared against every
+compiled source/lock/fixture byte. All 48 protected snapshot entries, static
+profile/config files and administrative-retirement records were unchanged.
+
+The exact-source read-only diagnostic queried all 108 legacy session keys:
+13 official metadata reads and production frontier captures succeeded, 83
+exact reads returned the owner's `thread not loaded` error, and 12 keys were
+rejected by its UUID parser. Four of the 13 successful raw locators were path
+aliases with identical device/inode, frontier and prefix proof; all 13 remain
+eligible captures. None was registered or replayed. The 113 saved Native
+bindings and their state bytes remain intact. Trace evidence records zero
+Wrapper write-capable opens of live source files. Core itself created empty
+WAL/32-KiB SHM sidecars during its metadata maintenance; this is separately
+observed and does not establish historical execution settlement.
+
+The next C source adds same-object rollout relocation through the existing
+physical verifier and Original owner. Device/inode, registered roots, full
+immutable basename and captured bytes must still match; frozen intent and
+fingerprints are not rewritten. No new state schema or authority is added.
+Cloud pure tests and compilation passed in the independent prototype; the
+final HTTP/native and signed R/C qualification remain pending. R preserves
+these states but conservatively refuses the C-only relocated-source behavior.
+
+#### Wrapper and Codex-Ext operational application
+
+[Wrapper C161](https://github.com/humtr/codex/releases/tag/wrapper-pro-20261130-c161)
+was built and signed by [workflow 46334839499](https://github.com/humtr/codex/actions/runs/46334839499)
+at `035129ed`. Device verification checked the pinned key, external and internal
+hashes, archive contents and actual Bionic execution. Archive SHA-256 is
+`4942f9a4ab80320b40c5f8b17a044c566ce7ce867e198e0adf50dc81caafa945`;
+the applied signed installer is `6d38d8fddd86194ac739c3213ddd53d51229c4a31763023006921c0dd05e1c86`.
+Its explicit skip-upstream/no-setup installation applied only Wrapper C161 and
+[Codex-Ext C25](https://github.com/humtr/codex/releases/tag/codex-ext-pro-20261130-c25).
+The latter's selected/prefix binary SHA-256 is
+`6a3f4a805e478b14c69ecf3c0cd301e26fa641f86571a67a688eefbbaa287962`.
+All 73 protected comparison entries, including service process incarnations,
+official activation state and static profile/auth files, stayed unchanged.
+Only the two requested prefix files and Codex-Ext current/previous links
+changed. The installer completed with no pending journal. Installed Wrapper
+help, official Codex 0.172.0, the new `cdx` alias and the retained prior
+Codex-Ext binary executed successfully. This is not Provider/MCP activation.
+
+A subsequent actual signed Codex C12 read-only `codex_status` preflight against
+the existing `janmori101` daemon failed with `codex_authentication_required`,
+while the old live MCP's same read succeeded. The candidate incorrectly
+equates default-provider login with local daemon ownership. Its activation
+is withheld pending a common-client correction; no profile/auth file changed.
+
+#### Earlier integration gates
 
 All eight CI workflows also passed at the later cutoff checkpoint `035129ed`:
 [Wrapper](https://github.com/humtr/codex/actions/runs/46333800195),

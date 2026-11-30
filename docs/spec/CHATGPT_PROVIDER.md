@@ -835,6 +835,27 @@ still admits only its named thread, even when another child shares the same
 parent. New inherited children use a previously authorized unused cohort;
 lineage alone never establishes unused-corpus authority.
 
+Archive and unarchive can relocate the same canonical rollout basename
+within an already configured corpus root. The shared reader still requires
+the same device, inode, physical root and SQLite home, plus each captured
+prefix digest. A moved ancestor is located only through the exact saved
+logical-parent or physical-rollout Core metadata candidate above. Stored frontier
+paths and fragment digests remain unchanged. Local-stock cached delivery
+compares the verified object under the Original owner's lock. An existing
+pre-effect Original compares current typed evidence using its own frozen
+leaf locator; its captured frontier, candidate, prior head, model, effort
+and evidence digest must still match exactly. This comparison never
+rewrites persisted authority or grants another native attempt.
+
+A fresh inherited child's request-local ancestor frontier has no separate
+durable locator pin. If that ancestor also moves before the first Original
+can finish its pre-effect phase, its old locator cannot be recovered from
+the evidence digest and resumption remains unavailable. Named captured
+fragments retain that locator and can be revalidated after relocation.
+Compression/decompression, a replacement inode, changed immutable rollout
+name, physical revert and expansion beyond the admitted corpus root are
+not same-object relocation and receive no new authority from this path.
+
 Import does not mark an existing corpus unused, broaden admission to other
 threads, replace a current native binding or original, or advance an
 already recorded frontier. The configured exact-index lookup and contained
