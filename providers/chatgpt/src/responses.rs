@@ -16,7 +16,7 @@ pub use crate::session::ResponseThreadMap;
 
 use crate::cdp::lane_channel;
 use crate::config::{random_hex, HistoryConfig, McpConfig, ModelConfig};
-use crate::driver::DriverBackend;
+use crate::driver::{DriverBackend, TurnOutcome};
 use crate::error::Result;
 use crate::session::{wire_uuid, PendingSend, ThreadBinding, ThreadEntry, ThreadLease};
 #[cfg(test)]
@@ -436,7 +436,7 @@ async fn reconcile_pending_send(
     if let Ok(obs) = driver.observe_chat(query).await {
         let same_lane =
             obs.get("lane_id").and_then(Value::as_str) == Some(pending.lane_id.as_str());
-        let settled = obs.get("state").and_then(Value::as_str) == Some("settled");
+        let settled = TurnOutcome::parse(&obs).is_ok_and(|state| state == TurnOutcome::Settled);
         let obs_chat = obs
             .get("chat_id")
             .and_then(Value::as_str)
@@ -446,7 +446,6 @@ async fn reconcile_pending_send(
             if let Some(chat_id) = obs_chat {
                 let remote_head = obs
                     .get("remote_head")
-                    .or_else(|| obs.get("message_id"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty() && s.len() <= 256)
                     .map(str::to_owned);
@@ -499,30 +498,45 @@ fn settle_and_commit(
     is_compaction: bool,
     cancel_guard: &mut CancelTurnGuard,
 ) -> Result<(Vec<Value>, Value)> {
-    let remote_settled = driver_res.get("state").and_then(Value::as_str) == Some("settled")
-        || driver_res.get("remote_settled").and_then(Value::as_bool) == Some(true);
-    let pre_dispatch_rejected = driver_res.get("executed").and_then(Value::as_bool) == Some(false);
-    let reconciled = assembly.reconcile_settled(driver_res);
-    if remote_settled
-        || pre_dispatch_rejected
-        || reconciled
-            .as_ref()
-            .err()
-            .is_some_and(|e| e.code != "chatgpt_response_in_progress")
-    {
-        cancel_guard.disarm();
-    }
-    if pre_dispatch_rejected {
+    // Only the owner's typed outcome can settle or clear the pending effect.
+    // Neither output projection nor an error code determines execution.
+    cancel_guard.disarm();
+    let outcome = TurnOutcome::parse(driver_res)?;
+    if outcome == TurnOutcome::Rejected {
         if let Some(key) = session_key {
-            let _ = threads.clear_sending(key, lane_id);
+            threads.clear_sending(key, lane_id)?;
         }
     }
+    let owner_error = || {
+        crate::stream::classify_driver_error(
+            driver_res["error"]
+                .as_str()
+                .unwrap_or("completion_outcome_unknown"),
+            driver_res["detail"]
+                .as_str()
+                .unwrap_or("native turn result is unavailable"),
+            driver_res["retry_after"].as_str().map(ToOwned::to_owned),
+        )
+    };
+    let reconciled = match outcome {
+        TurnOutcome::Settled if driver_res["error"].is_string() => Err(owner_error()),
+        TurnOutcome::Settled => assembly.reconcile_settled(driver_res),
+        TurnOutcome::InProgress => Err(crate::error::ProviderError::unavailable(
+            "chatgpt_response_in_progress",
+            "ChatGPT response is still in progress",
+        )),
+        TurnOutcome::Stopped => Err(crate::error::ProviderError::unavailable(
+            "chatgpt_generation_stopped",
+            "ChatGPT generation was stopped",
+        )),
+        TurnOutcome::Rejected | TurnOutcome::Failed | TurnOutcome::Unknown => Err(owner_error()),
+    };
     let finished = match (reconciled, projection_error) {
         (Err(err), _) => Err(err),
         (Ok(()), Some(err)) => Err(err),
         (Ok(()), None) => encoder.finish(assembly, driver_res),
     };
-    if remote_settled {
+    if outcome == TurnOutcome::Settled {
         if let Some(plan) = plan {
             let compact_digest = is_compaction
                 .then(|| {
@@ -1161,6 +1175,8 @@ mod tests {
                 "items": [{"id": "c1", "kind": "commentary", "text": "Only commentary"}]
             }),
             json!({"state": "settled", "items": []}),
+            json!({"state":"settled","reasoning_summary":"PUBLIC_SUMMARY_ONLY","assistant_text":""}),
+            json!({"state":"settled","items":[{"id":"r","kind":"reasoning_summary","text":"PUBLIC_SUMMARY_ONLY"}]}),
         ] {
             let mut assembly = TurnAssembly::default();
             let err = assembly.reconcile_settled(&settled).unwrap_err();

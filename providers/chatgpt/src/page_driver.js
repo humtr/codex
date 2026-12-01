@@ -232,7 +232,7 @@
   function generatingTurns() {
     const out = [];
     for (const t of activeTurns.values()) {
-      if (t && t.generating) out.push(t);
+      if (t.state === "in_progress") out.push(t);
     }
     return out;
   }
@@ -241,21 +241,22 @@
     if (activeTurns.size <= MAX_TRACKED_TURNS) return;
     for (const [key, turn] of activeTurns.entries()) {
       if (activeTurns.size <= MAX_TRACKED_TURNS) break;
-      if (!turn.generating && turn !== lastTurn) {
+      if (isTerminalTurn(turn) && turn !== lastTurn) {
         activeTurns.delete(key);
       }
     }
   }
 
   function findTrackedTurn({ laneId, chatId, preferGenerating = true } = {}) {
-    if (laneId && activeTurns.has(laneId)) {
-      return activeTurns.get(laneId);
+    if (laneId) {
+      const turn = activeTurns.get(laneId);
+      return turn && (!chatId || turn.chatId === chatId) ? turn : null;
     }
     if (chatId) {
       let latestMatch = null;
       for (const t of activeTurns.values()) {
         if (t.chatId === chatId) {
-          if (preferGenerating && t.generating) return t;
+          if (preferGenerating && t.state === "in_progress") return t;
           latestMatch = t;
         }
       }
@@ -997,7 +998,7 @@
             ? "onboarding"
             : "loading";
 
-    const liveTurns = generatingTurns();
+    const liveTurns = [...activeTurns.values()].filter(t => !isTerminalTurn(t));
     const primaryTurn = liveTurns.length > 0 ? liveTurns[liveTurns.length - 1] : lastTurn;
 
     const activeRetryAfter = retryAfter || (remainingRetryAfterSecs() > 0 ? String(remainingRetryAfterSecs()) : null);
@@ -1017,9 +1018,10 @@
       onboarding_visible: onboarding,
       account,
       active_chat_id: (primaryTurn && primaryTurn.chatId) || currentChatIdFromUrl(),
-      generating: liveTurns.length > 0,
+      generating: liveTurns.some(t => t.state === "in_progress"),
       active_turn_count: liveTurns.length,
       active_turns: liveTurns.map((t) => ({
+        state: t.state,
         lane_id: t.laneId,
         chat_id: t.chatId,
         project_id: t.projectId,
@@ -1221,241 +1223,131 @@
     };
   }
 
-  async function observeChat(opts = {}) {
-    const requestedLaneId =
-      typeof opts.lane_id === "string" && opts.lane_id.trim() ? opts.lane_id.trim() : null;
-    const requestedChatId =
-      typeof opts.chat_id === "string" && opts.chat_id.trim() ? opts.chat_id.trim() : null;
-    const turn = findTrackedTurn({
-      laneId: requestedLaneId,
-      chatId: requestedChatId,
-      preferGenerating: true,
-    });
-    const matchedTurn =
-      turn &&
-      (!requestedLaneId || turn.laneId === requestedLaneId) &&
-      (!requestedChatId || turn.chatId === requestedChatId)
-        ? turn
-        : null;
+  function isTerminalTurn(turn) {
+    return ["rejected", "settled", "stopped", "failed"].includes(turn.state);
+  }
 
-    if (opts.local_only && !matchedTurn) {
-      return { state: "not_found", generating: false };
-    }
-    if (requestedLaneId && !matchedTurn) {
-      return {
-        state: "not_found",
-        lane_id: requestedLaneId,
-        ...(requestedChatId ? { chat_id: requestedChatId } : {}),
-        generating: false,
-      };
-    }
-    if (matchedTurn && matchedTurn.generating) {
-      return {
-        state: "in_progress",
-        lane_id: matchedTurn.laneId,
-        chat_id: matchedTurn.chatId || requestedChatId,
-        generating: true,
-        message_id: matchedTurn.messageId,
-        assistant_text: "",
-      };
-    }
-
-    if (matchedTurn && (opts.local_only || requestedLaneId || !requestedChatId) && matchedTurn.error) {
-      return {
-        state: "error",
-        terminal_turn: true,
-        lane_id: matchedTurn.laneId,
-        error: matchedTurn.error.code,
-        detail: matchedTurn.error.detail,
-        ...(matchedTurn.error.retry_after ? { retry_after: matchedTurn.error.retry_after } : {}),
-        chat_id: matchedTurn.chatId || requestedChatId,
-        generating: false,
-      };
-    }
-
-    if (opts.local_only) {
-      return { state: matchedTurn.stopped ? "stopped" : "settled", lane_id: matchedTurn.laneId,
-        chat_id: matchedTurn.chatId, generating: false, message_id: matchedTurn.messageId,
-        assistant_text: matchedTurn.assistantText };
-    }
-
-    const chatId = requestedChatId || (matchedTurn && matchedTurn.chatId) || currentChatIdFromUrl();
-    if (!chatId) {
-      return {
-        state: "unknown",
-        ...(matchedTurn ? { lane_id: matchedTurn.laneId } : {}),
-        chat_id: null,
-        generating: false,
-      };
-    }
-
-    // Check server-side stream_status so remote mobile/web turns on this chat_id
-    // are observed as in_progress before any automated wake-up or report injection.
-    const ssRes = await apiFetch(
-      `/conversation/${encodeURIComponent(chatId)}/stream_status`,
-      { method: "GET" },
-      8000
-    );
-    if (ssRes.status === 429 || ssRes.error === "local_rate_limit") {
-      return {
-        state: "error",
-        ...(matchedTurn ? { lane_id: matchedTurn.laneId } : {}),
-        error: ssRes.error || "backend_http_429",
-        detail: ssRes.text || "Too many requests",
-        ...(ssRes.retry_after ? { retry_after: ssRes.retry_after } : {}),
-        chat_id: chatId,
-        generating: false,
-      };
-    }
-    if (!ssRes.ok || !ssRes.json || typeof ssRes.json.status !== "string") {
-      return { ...backendFailure(ssRes), error: ssRes.error || "stream_status_unconfirmed",
-        chat_id: chatId, generating: false };
-    }
-    const remoteStreamStatus = ssRes.json.status;
-    if (remoteStreamStatus === "IS_STREAMING") {
-      return {
-        state: "in_progress",
-        ...(matchedTurn ? { lane_id: matchedTurn.laneId } : {}),
-        chat_id: chatId,
-        generating: true,
-        remote_stream_status: remoteStreamStatus,
-        message_id: (matchedTurn && matchedTurn.messageId) || null,
-        assistant_text: (matchedTurn && matchedTurn.assistantText) || "",
-      };
-    }
-    const SETTLED_STREAM_STATUSES = new Set(["COMPLETE", "IDLE", "NOT_STREAMING", "NONE"]);
-    if (!SETTLED_STREAM_STATUSES.has(remoteStreamStatus)) {
-      return {
-        state: "unknown",
-        ...(matchedTurn ? { lane_id: matchedTurn.laneId } : {}),
-        error: "stream_status_unknown",
-        detail: `unrecognized remote stream_status '${remoteStreamStatus}'`,
-        remote_stream_status: remoteStreamStatus,
-        chat_id: chatId,
-        generating: false,
-      };
-    }
-
-    const rd = await readChat({ chat_id: chatId, limit: 10 });
-    if (rd.state !== "ok") {
-      return {
-        state: "error",
-        ...(matchedTurn ? { lane_id: matchedTurn.laneId } : {}),
-        error: rd.error || "chat_read_failed",
-        detail: rd.detail || "failed to read conversation",
-        ...(rd.retry_after ? { retry_after: rd.retry_after } : {}),
-        chat_id: chatId,
-        generating: false,
-      };
-    }
-    const lastA = Array.isArray(rd.messages)
-      ? [...rd.messages].reverse().find((m) => m.role === "assistant")
-      : null;
+  function turnSnapshot(turn) {
+    const items = turn.state === "settled" ? Array.from(turn.items.values())
+      .filter(item => item.committed && item.text)
+      .map(({ id, kind, text }) => ({ id, kind, text })) : [];
     return {
-      state: "settled",
-      ...(matchedTurn ? { lane_id: matchedTurn.laneId } : {}),
-      chat_id: chatId,
-      generating: false,
-      ...(remoteStreamStatus ? { remote_stream_status: remoteStreamStatus } : {}),
-      message_id: (lastA && lastA.id) || (matchedTurn && matchedTurn.messageId) || null,
-      assistant_text: (lastA && lastA.text) || (matchedTurn && matchedTurn.assistantText) || "",
+      state: turn.state,
+      lane_id: turn.laneId,
+      chat_id: turn.chatId,
+      account_id: turn.accountId,
+      project_id: turn.projectId,
+      user_message_id: turn.userMessageId,
+      parent_message_id: turn.parentMessageId,
+      message_id: turn.messageId,
+      generating: turn.state === "in_progress",
+      ...(turn.state === "rejected" ? { executed: false } : {}),
+      ...(turn.error ? { error: turn.error.code, detail: turn.error.detail,
+        ...(turn.error.retry_after ? { retry_after: turn.error.retry_after } : {}) } : {}),
+      ...(turn.usage ? { usage: turn.usage } : {}),
+      ...(turn.state === "settled" && !items.some(item => item.kind === "answer")
+        ? { output_unavailable: true } : {}),
+      items,
+      assistant_text: items.filter(item => item.kind === "answer").map(item => item.text).join("\n\n"),
+      reasoning_summary: truncate(items.filter(item => item.kind === "reasoning_summary").map(item => item.text).join("\n\n")),
     };
+  }
+
+  async function observeChat(opts = {}) {
+    const laneId = typeof opts.lane_id === "string" && opts.lane_id.trim() || null;
+    const chatId = typeof opts.chat_id === "string" && opts.chat_id.trim() || null;
+    if (laneId) {
+      const turn = findTrackedTurn({ laneId, chatId });
+      return turn ? turnSnapshot(turn) : { state: "not_found", lane_id: laneId, chat_id: chatId };
+    }
+    if (!chatId) return { state: "unknown", error: "chat_id_required" };
+    const local = [...activeTurns.values()].filter(t => t.chatId === chatId && !isTerminalTurn(t));
+    if (local.some(t => t.state === "in_progress")) {
+      return { state: "busy", chat_id: chatId, generating: true };
+    }
+    if (local.length) return { state: "unknown", chat_id: chatId, error: "response_pending_unknown" };
+    if (opts.local_only) return { state: "not_found", chat_id: chatId };
+
+    // Readiness is not an original operation result. Never return a last answer.
+    const ss = await apiFetch(
+      `/conversation/${encodeURIComponent(chatId)}/stream_status`, { method: "GET" }, 8000
+    );
+    if (!ss.ok || !ss.json || typeof ss.json.status !== "string") {
+      return { ...backendFailure(ss), state: "unknown", chat_id: chatId };
+    }
+    const remote_stream_status = ss.json.status;
+    if (remote_stream_status === "IS_STREAMING") {
+      return { state: "busy", chat_id: chatId, generating: true, remote_stream_status };
+    }
+    if (!["COMPLETE", "IDLE", "NOT_STREAMING", "NONE"].includes(remote_stream_status)) {
+      return { state: "unknown", error: "stream_status_unknown", chat_id: chatId, remote_stream_status };
+    }
+    const conv = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`);
+    if (!conv.ok || !conv.json) return { ...backendFailure(conv), state: "unknown", chat_id: chatId };
+    const head = conv.json.mapping?.[conv.json.current_node];
+    if (!head || ["in_progress", "finished_partial_completion"].includes(head.message?.status)) {
+      return { state: "unknown", chat_id: chatId, error: "remote_head_unavailable" };
+    }
+    // A local operation could have started while the reads were in flight.
+    if ([...activeTurns.values()].some(t => t.chatId === chatId && !isTerminalTurn(t))) {
+      return { state: "unknown", chat_id: chatId, error: "response_pending_unknown" };
+    }
+    return { state: "ready", chat_id: chatId, generating: false, remote_stream_status };
   }
 
   async function stopSingleTurn(turn, client) {
-    turn.stopped = true;
-    if (!turn.generating) return true;
-    if (turn.dispatched) {
-      // A stop requested while startCompletionStream is awaiting its handle
-      // is not evidence of a terminal turn. Retry against that same handle.
-      if (!client || !turn.requestId || !turn.chatId) return false;
-      try {
-        await client.stopCompletion(
-          { conversation_id: turn.chatId },
-          { conduitToken: turn.conduitToken || undefined }
-        );
-      } catch (_) {
-        return !turn.generating;
-      }
-      try {
-        client.cancelStream(turn.requestId);
-      } catch (_) {}
+    if (turn.state !== "in_progress") return;
+    if (!turn.dispatched) {
+      turn.stopRequest = "requested";
+      turn.finish("rejected", { code: "chatgpt_generation_stopped", detail: "stopped before dispatch" });
+      return;
     }
-    turn.resolveDone();
-    return true;
+    if (turn.stopRequest === "in_flight" || turn.stopRequest === "accepted") return;
+    turn.stopRequest = "requested";
+    if (!client || !turn.requestId || !turn.chatId) return;
+    turn.stopRequest = "in_flight";
+    try {
+      await client.stopCompletion(
+        { conversation_id: turn.chatId },
+        { conduitToken: turn.conduitToken || undefined }
+      );
+      turn.stopRequest = "accepted";
+    } catch (_) {
+      turn.stopRequest = null;
+    }
+    // The HTTP stop ACK is not a remote terminal event. Do not cancel the
+    // native observation stream or suppress a racing normal completion.
   }
 
   async function stopGeneration(opts = {}) {
-    const requestedLaneId =
-      typeof opts.lane_id === "string" && opts.lane_id.trim() ? opts.lane_id.trim() : null;
-    const requestedChatId =
-      typeof opts.chat_id === "string" && opts.chat_id.trim() ? opts.chat_id.trim() : null;
-    const stopAll = opts.all === true;
-    if (requestedLaneId && !requestedChatId && !activeTurns.has(requestedLaneId)) {
-      cancelledLanes.set(requestedLaneId, Date.now() + 300000);
-      while (cancelledLanes.size > MAX_TRACKED_TURNS * 2) {
-        cancelledLanes.delete(cancelledLanes.keys().next().value);
-      }
-    }
-
-    const client = await ensureCompletionClient();
-
-    if (stopAll && !requestedLaneId && !requestedChatId) {
+    const laneId = typeof opts.lane_id === "string" && opts.lane_id.trim() || null;
+    const chatId = typeof opts.chat_id === "string" && opts.chat_id.trim() || null;
+    if (opts.all === true && !laneId && !chatId) {
       const targets = generatingTurns();
-      if (targets.length === 0) {
-        return {
-          state: "idle",
-          stopped: false,
-          stopped_count: 0,
-          stopped_chat_ids: [],
-          chat_id: (lastTurn && lastTurn.chatId) || currentChatIdFromUrl(),
-        };
-      }
-      const stoppedChatIds = [];
-      let stoppedCount = 0;
-      for (const t of targets) {
-        if (await stopSingleTurn(t, client)) {
-          stoppedCount++;
-          if (t.chatId) stoppedChatIds.push(t.chatId);
+      const client = await ensureCompletionClient();
+      for (const turn of targets) await stopSingleTurn(turn, client);
+      return { state: "ok", results: targets.map(turnSnapshot),
+        remaining_active_count: generatingTurns().length };
+    }
+    if (!laneId && !chatId || opts.all === true) {
+      return { state: "rejected", executed: false, error: "stop_target_required" };
+    }
+    const turn = laneId ? findTrackedTurn({ laneId, chatId })
+      : generatingTurns().filter(t => t.chatId === chatId).length === 1
+        ? generatingTurns().find(t => t.chatId === chatId) : null;
+    if (!turn) {
+      // The existing pre-invocation fence is removed when stage 1B reserves
+      // the lane before async preparation. Never select a different lane.
+      if (laneId && !chatId && !activeTurns.has(laneId)) {
+        cancelledLanes.set(laneId, Date.now() + 300000);
+        while (cancelledLanes.size > MAX_TRACKED_TURNS * 2) {
+          cancelledLanes.delete(cancelledLanes.keys().next().value);
         }
       }
-      return {
-        state: stoppedCount === targets.length ? "stopped" : "in_progress",
-        stopped: stoppedCount === targets.length,
-        stopped_count: stoppedCount,
-        stopped_chat_ids: stoppedChatIds,
-        remaining_active_count: generatingTurns().length,
-      };
+      return { state: "not_found", lane_id: laneId, chat_id: chatId };
     }
-
-    const turn = findTrackedTurn({
-      laneId: requestedLaneId,
-      chatId: requestedChatId,
-      preferGenerating: true,
-    });
-    if (
-      !turn ||
-      !turn.generating ||
-      (requestedLaneId && turn.laneId !== requestedLaneId) ||
-      (requestedChatId && turn.chatId !== requestedChatId)
-    ) {
-      return {
-        state: "idle",
-        stopped: false,
-        chat_id: requestedChatId || (turn && turn.chatId) || currentChatIdFromUrl(),
-        ...(requestedLaneId ? { lane_id: requestedLaneId } : {}),
-        remaining_active_count: generatingTurns().length,
-      };
-    }
-
-    const stopped = await stopSingleTurn(turn, client);
-    return {
-      state: stopped ? "stopped" : "in_progress",
-      stopped,
-      lane_id: turn.laneId,
-      chat_id: turn.chatId,
-      remaining_active_count: generatingTurns().length,
-    };
+    await stopSingleTurn(turn, await ensureCompletionClient());
+    return { ...turnSnapshot(turn), remaining_active_count: generatingTurns().length };
   }
 
   // Thin Option B structured message builder: maps typed Codex inputs
@@ -1495,7 +1387,7 @@
   }
 
   async function sendMessage(opts = {}) {
-    const preErr = (obj) => ({ executed: false, ...obj });
+    const preErr = (obj) => ({ ...obj, state: "rejected", executed: false });
     const candidate = opts.native_candidate || null;
     if (isLoginRequired()) {
       return preErr({ state: "error", error: "login_required", detail: "ChatGPT account login required" });
@@ -1513,17 +1405,17 @@
       const cancelledUntil = cancelledLanes.get(laneId);
       if (cancelledUntil > Date.now()) return preErr({ state: "stopped", lane_id: laneId });
       const liveTurns = generatingTurns();
-      if (activeTurns.has(laneId) && activeTurns.get(laneId).generating) {
+      if (activeTurns.has(laneId) && activeTurns.get(laneId).state !== "rejected") {
         return preErr({
           state: "error",
           error: "generation_already_active",
-          detail: "lane already has an active response",
+          detail: "lane already has a possibly submitted response",
           lane_id: laneId,
           chat_id: activeTurns.get(laneId).chatId || chatId,
         });
       }
       if (chatId) {
-        const sameChat = liveTurns.find((t) => t.chatId === chatId);
+        const sameChat = [...activeTurns.values()].find(t => t.chatId === chatId && !isTerminalTurn(t));
         if (sameChat) {
           return preErr({
             state: "error",
@@ -1534,7 +1426,8 @@
           });
         }
       }
-      if (liveTurns.length >= MAX_CONCURRENT_GENERATING) {
+      if (liveTurns.length >= MAX_CONCURRENT_GENERATING ||
+          [...activeTurns.values()].filter(t => !isTerminalTurn(t)).length >= MAX_TRACKED_TURNS) {
         return preErr({
           state: "error",
           error: "too_many_active_generations",
@@ -1771,7 +1664,6 @@
       resolveDone = resolve;
     });
 
-    let done = false;
     const turn = {
       dispatched: false,
       laneId,
@@ -1781,20 +1673,23 @@
       chatId,
       projectId,
       model: modelSlug,
-      generating: true,
-      stopped: false,
+      accountId: dispatchAccountId,
+      userMessageId: candidate ? [...wireMessages].reverse().find(m => m.author?.role === "user")?.id : userMsgId,
+      parentMessageId,
+      state: "in_progress",
+      stopRequest: null,
       error: null,
       messageId: null,
-      lastNodeId: null,
-      assistantText: "",
+      lastAssistantStatus: null,
       items: new Map(),
       donePromise,
-      resolveDone: () => {
-        if (done) return;
-        done = true;
-        turn.generating = false;
+      finish: (state, error = null) => {
+        if (isTerminalTurn(turn)) return;
+        turn.state = state;
+        turn.error = error;
         resolveDone();
-        if (turn.dispatched && opts.orch_wake === true && typeof globalThis.__termuxOrchWake === "function") {
+        if (turn.dispatched && isTerminalTurn(turn) && opts.orch_wake === true &&
+            typeof globalThis.__termuxOrchWake === "function") {
           globalThis.__termuxOrchWake("settled");
         }
       },
@@ -1872,7 +1767,6 @@
     const removeAnswer = (key) => {
       if (latestAnswers.delete(key) && lastLiveAnswer) publishAnswerSnapshot();
     };
-    const publicSummaryParts = new Map(); // itemId -> text (genuine reasoning summaries, excl. MCP/recap)
     const releasedCommentary = new Set();
 
     const publishProgress = (item) =>
@@ -1893,12 +1787,11 @@
         publishProgress(item);
       } else {
         turn.items.delete(item.id);
-        publicSummaryParts.delete(item.id);
         emitStream({ kind: "item_remove", item_id: item.id });
       }
     };
 
-    const upsertProgressItem = (itemId, itemKind, rawText, committed, eligible = false, isPublicSummary = false) => {
+    const upsertProgressItem = (itemId, itemKind, rawText, committed, eligible = false) => {
       const text = truncate(rawText);
       const existing = turn.items.get(itemId);
       if (existing?.committed) return;
@@ -1929,7 +1822,6 @@
       }
       const item = { id: itemId, kind: itemKind, text, committed: Boolean(committed), streamable };
       turn.items.set(itemId, item);
-      if (isPublicSummary) publicSummaryParts.set(itemId, text);
       if (committed && itemKind === "reasoning_summary") noteCommittedReasoning(text);
       publishProgress(item);
     };
@@ -1938,10 +1830,9 @@
       Boolean((typeof msg.status === "string" && msg.status !== "in_progress") || msg.end_turn === true);
 
     const recordMessage = (msg) => {
-      if (!msg || typeof msg !== "object" || turn.stopped || turn.settled) return;
-      turn.hadStreamMessages = true;
-      if (msg.id && msg.author?.role === "assistant") {
-        turn.lastNodeId = msg.id;
+      if (!msg || typeof msg !== "object" || isTerminalTurn(turn)) return;
+      if (msg.author?.role === "assistant") {
+        turn.lastAssistantStatus = msg.status ?? null;
       }
       const content = msg.content;
       const contentType = content?.content_type;
@@ -1952,7 +1843,7 @@
       if (mcpProgress) {
         removeAnswer(msgKey);
         if (msg.author?.role === "assistant" || msgCommitted) {
-          upsertProgressItem(`mcp:${msgKey}`, "reasoning_summary", mcpProgress, msgCommitted, true, false);
+          upsertProgressItem(`mcp:${msgKey}`, "reasoning_summary", mcpProgress, msgCommitted, true);
         }
         return;
       }
@@ -1977,20 +1868,20 @@
             }
             emittedThought = true;
             const thoughtCommitted = Boolean(i + 1 < len || entry?.finished === true || msgCommitted);
-            upsertProgressItem(`thought:${msgKey}:${i + 1}`, "reasoning_summary", formatted, thoughtCommitted, true, true);
+            upsertProgressItem(`thought:${msgKey}:${i + 1}`, "reasoning_summary", formatted, thoughtCommitted, true);
           }
         } else {
           const direct = formatThoughtEntry({ summary: content.summary, content: content.content, chunks: content.chunks });
           const fallback = direct || (extractRawPartsText(msg) || "").trim();
           if (fallback) {
             emittedThought = true;
-            upsertProgressItem(`thought:${msgKey}`, "reasoning_summary", fallback, msgCommitted, true, true);
+            upsertProgressItem(`thought:${msgKey}`, "reasoning_summary", fallback, msgCommitted, true);
           }
         }
         if (!emittedThought) {
           const titles = extractVisibleReasoningTitles(msg);
           for (let i = 0; i < titles.length; i++) {
-            upsertProgressItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], Boolean(i + 1 < titles.length || msgCommitted), true, true);
+            upsertProgressItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], Boolean(i + 1 < titles.length || msgCommitted), true);
           }
         }
         return;
@@ -2001,7 +1892,7 @@
         if (!canExposeReasoning(msg)) return;
         const recap = typeof content.content === "string" ? content.content : extractRawPartsText(msg);
         if (typeof recap === "string" && recap.trim()) {
-          upsertProgressItem(`recap:${msgKey}`, "reasoning_summary", recap.trim(), msgCommitted, true, false);
+          upsertProgressItem(`recap:${msgKey}`, "reasoning_summary", recap.trim(), msgCommitted, true);
         }
         return;
       }
@@ -2011,7 +1902,7 @@
         if (!canExposeReasoning(msg) || msg.author?.role !== "assistant") return;
         const analysisText = extractRawPartsText(msg);
         if (analysisText && analysisText.trim()) {
-          upsertProgressItem(`analysis:${msgKey}`, "reasoning_summary", analysisText.trim(), msgCommitted, true, true);
+          upsertProgressItem(`analysis:${msgKey}`, "reasoning_summary", analysisText.trim(), msgCommitted, true);
         }
         return;
       }
@@ -2019,7 +1910,7 @@
       if (canExposeReasoning(msg)) {
         const titles = extractVisibleReasoningTitles(msg);
         for (let i = 0; i < titles.length; i++) {
-          upsertProgressItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], Boolean(i + 1 < titles.length || msgCommitted), true, true);
+          upsertProgressItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], Boolean(i + 1 < titles.length || msgCommitted), true);
         }
       }
 
@@ -2039,23 +1930,24 @@
         (msg.status === "finished_successfully" && msg.end_turn === false);
       if (isCommentary) {
         removeAnswer(msgKey);
-        upsertProgressItem(`commentary:${msgKey}`, "commentary", raw, msgCommitted, false, false);
+        upsertProgressItem(`commentary:${msgKey}`, "commentary", raw, msgCommitted, false);
         return;
       }
       // Publish revisable visible snapshots; remote settlement remains authoritative.
       latestAnswers.set(msgKey, {
         id: `answer:${msgKey}`, msgKey, text: raw,
         visibleFinal: msg.channel === "final" || msgCommitted,
+        status: msg.status,
       });
       if (!msgCommitted || lastLiveAnswer) publishAnswerSnapshot();
     };
 
     let sawDecodedEvent = false;
     const handleStreamPayload = (cid, msg, isInput) => {
-      if (turn.settled || turn.stopped) return;
+      if (isTerminalTurn(turn) || turn.error?.code === "native_chat_changed") return;
       if (typeof cid === "string" && cid) {
-        if (candidate && turn.chatId && turn.chatId !== cid) {
-          turn.error = { code: "native_chat_changed", detail: "stream changed its original conversation identity" };
+        if (turn.chatId && turn.chatId !== cid) {
+          turn.finish("unknown", { code: "native_chat_changed", detail: "stream changed its original conversation identity" });
           return;
         }
         turn.chatId = cid;
@@ -2083,7 +1975,7 @@
     };
     const observeCompletion = {
       onDecodedEvent: (ev) => {
-        if (turn.settled || turn.stopped) return;
+        if (isTerminalTurn(turn)) return;
         sawDecodedEvent = true;
         if (!ev || typeof ev !== "object") return;
         activity();
@@ -2093,7 +1985,7 @@
         handleStreamPayload(cid, msg, ev?.isInputMessage === true);
       },
       onUpdate: (update) => {
-        if (turn.settled || turn.stopped || sawDecodedEvent || !update || typeof update !== "object") return;
+        if (isTerminalTurn(turn) || sawDecodedEvent || !update || typeof update !== "object") return;
         activity();
         observeUsage(update.usage);
         if (update.type === "message" && update.message) {
@@ -2105,8 +1997,6 @@
     };
 
     const settleItems = () => {
-      if (turn.settled || turn.stopped) return;
-      turn.settled = true;
       for (const item of Array.from(turn.items.values())) {
         if (!item.committed && item.kind !== "answer") {
           item.committed = true;
@@ -2135,15 +2025,6 @@
             turn.messageId = lastKey;
           }
         }
-      } else if (publicSummaryParts.size > 0) {
-        const pubSummary = Array.from(publicSummaryParts.values()).join("\n\n").trim();
-        if (pubSummary) {
-          finalAnswerItems = [{ id: "answer:public_summary", kind: "answer", text: pubSummary, committed: true }];
-        }
-      }
-
-      if (finalAnswerItems.length === 0 && !turn.error) {
-        turn.outputUnavailable = true;
       }
       for (const ans of finalAnswerItems) {
         turn.items.set(ans.id, ans);
@@ -2156,7 +2037,6 @@
           streamable: false,
         });
       }
-      turn.assistantText = finalAnswerItems.map((a) => a.text).join("\n\n");
       emitStream({
         kind: "turn_completed",
         chat_id: turn.chatId,
@@ -2164,48 +2044,32 @@
       });
     };
 
+    const rejectTurn = (error) => {
+      turn.finish("rejected", error);
+      return turnSnapshot(turn);
+    };
+    const stopBeforeDispatch = () => turn.state === "rejected";
+    const transportFailure = (err) => {
+      if (isTerminalTurn(turn) || turn.error?.code === "native_chat_changed") return;
+      const code = err?.errorCode || (err?.responseStatus ? `backend_http_${err.responseStatus}` : "completion_stream_error");
+      const retry_after = noteRetryAfter(err, err?.responseStatus === 429 || code === "backend_http_429");
+      if (turn.state === "unknown" && turn.error && !err?.errorCode && !err?.responseStatus) return;
+      if (turn.state === "unknown" && turn.error && ["completion_transport_closed", "completion_premature_termination"].includes(code)) return;
+      turn.finish("unknown", { code: String(code),
+        detail: truncate(String(err?.error || err?.message || "completion transport outcome unknown"), 512),
+        ...(retry_after ? { retry_after } : {}) });
+    };
     try {
-      if (turn.stopped) {
-        turn.generating = false;
-        turn.resolveDone();
-        return preErr({ state: "stopped", lane_id: laneId });
-      }
-      if (Date.now() < retryAfterUntil) {
-        turn.generating = false;
-        turn.resolveDone();
-        return preErr({
-          state: "error",
-          error: "backend_http_429",
-          detail: "Retry-After cooldown",
-          retry_after: String(Math.ceil((retryAfterUntil - Date.now()) / 1000)),
-        });
-      }
+      if (stopBeforeDispatch()) return turnSnapshot(turn);
       if (missedRemoteSyncText && syncedRemoteNode) {
-        upsertProgressItem(`sync:${chatId}:${syncedRemoteNode}`, "commentary", missedRemoteSyncText, true, false, false);
+        upsertProgressItem(`sync:${chatId}:${syncedRemoteNode}`, "commentary", missedRemoteSyncText, true);
       }
-      const limited = await sendBudget.acquire(() => turn.stopped);
-      if (turn.stopped || (limited && limited.cancelled)) {
-        turn.generating = false;
-        turn.resolveDone();
-        return preErr({ state: "stopped", lane_id: laneId });
-      }
-      if (limited) {
-        turn.error = { code: limited.error, detail: limited.text, retry_after: limited.retry_after };
-        turn.generating = false;
-        turn.resolveDone();
-        return preErr(backendFailure(limited));
-      }
+      const limited = await sendBudget.acquire(stopBeforeDispatch);
+      if (stopBeforeDispatch()) return turnSnapshot(turn);
+      if (limited) return rejectTurn({ code: limited.error, detail: limited.text, retry_after: limited.retry_after });
       if (Date.now() < retryAfterUntil) {
-        const ra = String(remainingRetryAfterSecs());
-        turn.error = { code: "backend_http_429", detail: "Retry-After cooldown", retry_after: ra };
-        turn.generating = false;
-        turn.resolveDone();
-        return preErr({ state: "error", error: "backend_http_429", detail: "Retry-After cooldown", retry_after: ra });
-      }
-      if (turn.stopped) {
-        turn.generating = false;
-        turn.resolveDone();
-        return preErr({ state: "stopped", lane_id: laneId });
+        return rejectTurn({ code: "backend_http_429", detail: "Retry-After cooldown",
+          retry_after: String(remainingRetryAfterSecs()) });
       }
       turn.dispatched = true;
       const handle = await client.startCompletionStream({
@@ -2213,50 +2077,39 @@
         expectedAccountId: dispatchAccountId || undefined,
         turnTraceId: newUuid(),
         ...observeCompletion,
+        onEarlyStreamHandoff: cid => handleStreamPayload(cid, null, false),
         onComplete: (result) => {
-          if (turn.settled || turn.stopped) return;
-          turn.completedRemote = true;
+          if (isTerminalTurn(turn) || turn.error?.code === "native_chat_changed") return;
+          if (result?.reason !== "done" || !turn.chatId ||
+              [...latestAnswers.values()].some(a => a.status !== "finished_successfully") ||
+              (turn.lastAssistantStatus != null && turn.lastAssistantStatus !== "finished_successfully") ||
+              (turn.stopRequest && !latestAnswers.size)) {
+            turn.finish("unknown", turn.error || { code: "completion_outcome_unknown", detail: "native completion lacks consistent terminal evidence" });
+            return;
+          }
+          turn.error = null;
           observeUsage(result?.usage);
           settleItems();
-          turn.resolveDone();
+          turn.finish("settled", turn.error);
         },
-        onError: (err) => {
-          if (turn.settled || turn.stopped) return;
-          turn.settled = true;
-          const code = err?.errorCode || (err?.responseStatus ? `backend_http_${err.responseStatus}` : "completion_stream_error");
-          const detail = err?.error || err?.message || String(err || "completion stream failed");
-          const is429 = err?.responseStatus === 429 || String(code) === "backend_http_429";
-          const retry_after = noteRetryAfter(err, is429);
-          turn.error = {
-            code: String(code),
-            detail: truncate(String(detail), 512),
-            ...(retry_after ? { retry_after } : {}),
-          };
-          turn.resolveDone();
-        },
+        onError: transportFailure,
+        onRecoverableError: transportFailure,
+        onPrematureTermination: () => transportFailure({ errorCode: "completion_premature_termination" }),
+        onTransportClose: () => transportFailure({ errorCode: "completion_transport_closed" }),
       });
       if (handle && typeof handle === "object") {
         turn.requestId = handle.streamRequestId || null;
         turn.conduitToken = handle.prepareResponse?.conduit_token || null;
-        if (turn.stopped) await stopSingleTurn(turn, client);
+        if (turn.stopRequest === "requested") await stopSingleTurn(turn, client);
       }
     } catch (err) {
-      turn.generating = false;
-      const code = err?.errorCode || (err?.responseStatus ? `backend_http_${err.responseStatus}` : "completion_dispatch_failed");
-      const is429 = err?.responseStatus === 429 || String(code) === "backend_http_429";
-      const retry_after = noteRetryAfter(err, is429);
-      turn.error = {
-        code: String(code),
-        detail: truncate(String(err && err.message ? err.message : err), 512),
-        ...(retry_after ? { retry_after } : {}),
-      };
-      turn.resolveDone();
+      transportFailure(err);
     }
 
     const waitMs = Math.max(0, Math.min(300000, Number(opts.wait_ms ?? 30000)));
     if (opts.push_events) {
       await turn.donePromise;
-    } else if (waitMs > 0 && turn.generating) {
+    } else if (waitMs > 0 && turn.state === "in_progress") {
       let timer;
       try {
         await Promise.race([
@@ -2270,86 +2123,7 @@
       }
     }
 
-    if (turn.error) {
-      const remoteHead = turn.lastNodeId || turn.messageId || null;
-      return {
-        state: "error",
-        lane_id: turn.laneId,
-        error: turn.error.code,
-        detail: turn.error.detail,
-        chat_id: turn.chatId,
-        ...(turn.completedRemote ? { remote_settled: true } : {}),
-        ...(turn.completedRemote && remoteHead ? { remote_head: remoteHead } : {}),
-        ...(turn.error.retry_after ? { retry_after: turn.error.retry_after } : {}),
-        ...(observedIdentity ? { account_id: observedIdentity } : {}),
-      };
-    }
-
-    if (turn.generating) {
-      return {
-        state: "in_progress",
-        lane_id: turn.laneId,
-        chat_id: turn.chatId,
-        message_id: turn.messageId,
-        assistant_text: "",
-        tool_calls: [],
-        generating: true,
-      };
-    }
-
-    const hasAnswerItem = [...turn.items.values()].some((item) => item.kind === "answer" && item.text);
-    if (!candidate && !hasAnswerItem && !turn.hadStreamMessages && turn.chatId) {
-      const rd = await readChat({ chat_id: turn.chatId, limit: 10 });
-      if (rd.state === "ok" && Array.isArray(rd.messages)) {
-        const userIdx = rd.messages.findIndex((m) => m.id === userMsgId);
-        if (userIdx >= 0) {
-          const lastA = [...rd.messages.slice(userIdx + 1)].reverse().find((m) => m.role === "assistant");
-          if (lastA && lastA.text) {
-            const fid = `answer:${lastA.id || "fallback"}`;
-            turn.items.set(fid, { id: fid, kind: "answer", text: lastA.text, committed: true });
-            turn.messageId = lastA.id;
-            turn.assistantText = lastA.text;
-            turn.outputUnavailable = false;
-          }
-        }
-      }
-    }
-
-    const normalizedItems = [];
-    const summaryParts = [];
-    const answerParts = [];
-    for (const item of turn.items.values()) {
-      if (!item.text) continue;
-      if (item.kind === "reasoning_summary") {
-        summaryParts.push(item.text);
-        normalizedItems.push({ id: item.id, kind: "reasoning_summary", text: item.text });
-      } else if (item.kind === "commentary") {
-        normalizedItems.push({ id: item.id, kind: "commentary", text: item.text });
-      } else if (item.kind === "answer") {
-        answerParts.push(item.text);
-        normalizedItems.push({ id: item.id, kind: "answer", text: item.text });
-      }
-    }
-
-    const remoteHead = turn.lastNodeId || turn.messageId || null;
-    const finalReasoningSummary = truncate(summaryParts.join("\n\n"));
-    const finalAssistantText = answerParts.join("\n\n");
-    turn.assistantText = finalAssistantText;
-    return {
-      state: turn.stopped ? "stopped" : "settled",
-      lane_id: turn.laneId,
-      chat_id: turn.chatId,
-      message_id: turn.messageId,
-      ...(observedIdentity ? { account_id: observedIdentity } : {}),
-      ...(candidate && remoteHead ? { remote_head: remoteHead } : {}),
-      ...(turn.usage ? { usage: turn.usage } : {}),
-      ...(turn.outputUnavailable ? { output_unavailable: true } : {}),
-      items: normalizedItems,
-      reasoning_summary: finalReasoningSummary,
-      assistant_text: finalAssistantText,
-      tool_calls: [],
-      generating: false,
-    };
+    return turnSnapshot(turn);
   }
 
   function canonicalJsonValue(val) {

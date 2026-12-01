@@ -783,7 +783,6 @@ impl TurnPlan {
             .map(str::to_owned);
         let remote_head = settled["remote_head"]
             .as_str()
-            .or_else(|| settled["message_id"].as_str())
             .filter(|s| !s.is_empty() && s.len() <= 256)
             .map(str::to_owned);
         let canonical_output = output

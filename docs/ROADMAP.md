@@ -64,9 +64,36 @@ production metrics service, ledger or enforcement framework is required.
 ### 1. Remote turn lifecycle and original-effect recovery (highest; design fixed)
 
 Implementation subject is the maintained stage-0 lineage, not the retired
-refactor. The following is the implementation work order. No production
-changes or deployment have been made. The design evidence is in CURRENT.
-Do not expand this closure into stages 2–5 or another architecture project.
+refactor. The following is the implementation work order. The design
+evidence is in CURRENT. Do not expand this closure into stages 2–5 or
+another architecture project.
+
+**Development checkpoint — 1A, 2026-12-02 (not a deployment candidate).**
+Work branch `work/provider-lifecycle-20261202`, based on `172b5890`;
+local worktree `~/prj/codex-provider-lifecycle-20261202`. Resume the actual
+branch, not the original base. The Page Driver now uses one owner outcome
+and one send/exact-observation result builder; readiness cannot substitute
+a previous answer. Stop intent/ACK no longer suppresses callbacks or proves
+a terminal stop. Rust checks the outcome before projection/commit, and
+summary-as-answer and visible-message-as-remote-head fallbacks are removed.
+Affected production source decreased by 238 lines (test source +118);
+no new production module, store, service or remote request path.
+Source-level checks: Node 30/30, Rust 109 pass per umask 022 and 077
+(official CLI fixture separately pass), fmt and clippy pass. Evidence:
+`~/.local/state/codex/verification/provider-structure-stage1-implementation-20261202/`
+with exact source diff and manifest. Self-verified, not independently
+accepted or authenticated AppHost qualification.
+
+Next implement 1B/1C together, then 1D/1E. This intermediate source
+deliberately refuses to invent a remote head; genuine next-turn continuation
+needs the remaining durable anchor and graph recovery path. Existing
+PendingSend write/commit and CDP dispatch are not yet unified, implicit
+Rust cancellation and pre-reservation tombstones remain, and direct MCP/Orch
+consumers still require the new readiness/outcome contract. Do not merge,
+activate, publish a signed release, or treat tests using explicit fixture
+heads as proof of live continuation. The current operating main and Provider
+remain unchanged. Preserve the worktree, continue the contracted closures,
+and complete independent and integrated acceptance before publication.
 
 **1A — One owner outcome (Page Driver → typed driver result).**
 The existing `activeTurns` entry owns the original native execution and its

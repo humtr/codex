@@ -15,6 +15,14 @@ implementation; the current map below describes existing code, not the new
 lifecycle/progress behavior. See [ROADMAP](ROADMAP.md#1-current-development-priority)
 for the next implementation closure.
 
+On development branch `work/provider-lifecycle-20261202`, the 1A source
+checkpoint replaces Page Driver's independent execution flags with a single
+owner outcome, derives activity for display, and separates chat readiness
+from exact-lane observation. Rust consumes the typed outcome before output
+projection and no longer substitutes a visible message as a remote head.
+This is not the live implementation: the required dispatch/graph,
+delivery and direct-consumer closures remain unfinished (ROADMAP).
+
 **Four independent facts must not be conflated:**
 (1) source compiled, (2) behavior qualified, (3) artifact publicly published,
 and (4) installed runtime or service selected. A working upstream Codex,

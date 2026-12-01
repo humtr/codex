@@ -316,35 +316,6 @@ impl TurnAssembly {
                 "lane event queue exceeded its bounded capacity",
             ));
         }
-        let state = driver_res.get("state").and_then(Value::as_str);
-        if state == Some("error") {
-            let code = driver_res
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("driver_error");
-            let detail = driver_res
-                .get("detail")
-                .and_then(Value::as_str)
-                .unwrap_or("ChatGPT page driver failed");
-            let retry_after = driver_res
-                .get("retry_after")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            return Err(classify_driver_error(code, detail, retry_after));
-        }
-        if state == Some("in_progress") {
-            return Err(ProviderError::unavailable(
-                "chatgpt_response_in_progress",
-                "ChatGPT response did not finish within the wait budget",
-            ));
-        }
-        if state == Some("stopped") {
-            return Err(ProviderError::unavailable(
-                "chatgpt_generation_stopped",
-                "ChatGPT generation was stopped before completion",
-            ));
-        }
-
         // Drop all uncommitted drafts; only settled authoritative items enter final output.
         self.items.retain(|item| {
             item.state != ContentState::Mutable
@@ -459,40 +430,11 @@ impl TurnAssembly {
             item.state == ContentState::Committed
                 && matches!(&item.content, AssembledContent::Answer(t) if !t.is_empty())
         });
-        if !has_answer {
-            if driver_res
-                .get("output_unavailable")
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                return Err(ProviderError::unavailable(
-                    "chatgpt_output_unavailable",
-                    "ChatGPT turn completed without a publishable final answer",
-                ));
-            }
-            // Legacy fixture compatibility: when `items` had no explicit output_unavailable flag
-            // and a genuine reasoning summary exists, expose it; otherwise fail closed.
-            let summary_text: String = self
-                .items
-                .iter()
-                .filter_map(|item| match &item.content {
-                    AssembledContent::ReasoningSummary(t) if !t.is_empty() => Some(t.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if summary_text.is_empty() {
-                return Err(ProviderError::unavailable(
-                    "chatgpt_output_unavailable",
-                    "ChatGPT turn completed without a publishable final answer",
-                ));
-            }
-            self.upsert_text(
-                live_id.unwrap_or_else(|| "settled_answer_fallback".to_owned()),
-                StreamItemKind::Answer,
-                summary_text,
-                ContentState::Committed,
-            );
+        if !has_answer || driver_res["output_unavailable"] == true {
+            return Err(ProviderError::unavailable(
+                "chatgpt_output_unavailable",
+                "ChatGPT turn completed without a publishable final answer",
+            ));
         }
 
         Ok(())

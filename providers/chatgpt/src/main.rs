@@ -1139,14 +1139,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_restart_reuses_pinned_chat_and_summary_only_survives() {
+    async fn responses_restart_reuses_pinned_chat_and_preserves_summary_and_answer() {
         use axum::body::to_bytes;
         let state =
             std::env::temp_dir().join(format!("provider-map-{}", config::random_hex(8).unwrap()));
         std::fs::create_dir(&state).unwrap();
         let driver = MockDriver::new(json!({
             "state":"settled","chat_id":"conv-one","account_id":"acct-one","remote_head":"head-one",
-            "reasoning_summary":"Only summary", "assistant_text":""
+            "reasoning_summary":"Only summary", "assistant_text":"Final answer"
         }));
         let first = json!({"input":[{"role":"user","content":"First"}],"stream":true});
         let mut second = first.clone();
@@ -2925,7 +2925,7 @@ wire_api = "responses"
 
         // Proven pre-dispatch error (`executed: false`) clears pending marker so a retry works.
         let pre_err_driver = MockDriver::new(json!({
-            "state": "error",
+            "state": "rejected",
             "executed": false,
             "error": "local_rate_limit",
             "detail": "cooldown"
@@ -2945,7 +2945,9 @@ wire_api = "responses"
 
         // Uncertain error (without `executed: false`) preserves pending marker and blocks replay.
         let uncertain_driver = MockDriver::new(json!({
-            "state": "error",
+            "state": "unknown",
+            "remote_settled": true,
+            "assistant_text": "A draft cannot prove settlement.",
             "error": "backend_http_502",
             "detail": "gateway reset after send"
         }));
@@ -3429,6 +3431,7 @@ wire_api = "responses"
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["state"], "rejected");
         assert_eq!(body["executed"], json!(false));
         assert_eq!(body["error"], json!("prompt_invalid"));
     }

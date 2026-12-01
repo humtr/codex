@@ -385,7 +385,7 @@ fn pre_dispatch_bad_request(code: &str, detail: &str) -> (StatusCode, Json<Value
     (
         StatusCode::BAD_REQUEST,
         Json(json!({
-            "state": "error",
+            "state": "rejected",
             "executed": false,
             "error": code,
             "detail": detail,
@@ -495,6 +495,7 @@ async fn send_message(
         payload["expected_head"] = json!(eh);
     }
     let res = st.driver.send_message(payload).await?;
+    crate::driver::TurnOutcome::parse(&res)?;
     Ok((StatusCode::OK, Json(res)))
 }
 

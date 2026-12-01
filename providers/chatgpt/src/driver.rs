@@ -19,6 +19,37 @@ pub const PAGE_DRIVER_JS: &str = include_str!("page_driver.js");
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// The native owner outcome, not a presentation or transport status.
+/// A malformed or contradictory result is never affirmative effect evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Rejected,
+    InProgress,
+    Settled,
+    Stopped,
+    Failed,
+    Unknown,
+}
+
+impl TurnOutcome {
+    pub fn parse(value: &Value) -> Result<Self> {
+        let state: Self = serde_json::from_value(value["state"].clone()).map_err(|_| {
+            ProviderError::unavailable(
+                "completion_outcome_unknown",
+                "missing or unrecognized native turn outcome",
+            )
+        })?;
+        if (state == Self::Rejected) != (value["executed"] == false) {
+            return Err(ProviderError::unavailable(
+                "completion_outcome_unknown",
+                "contradictory native pre-dispatch evidence",
+            ));
+        }
+        Ok(state)
+    }
+}
+
 pub trait DriverBackend: Send + Sync {
     fn host_running(&self) -> BoxFuture<'_, bool>;
     fn status(&self) -> BoxFuture<'_, Result<Value>>;
@@ -477,5 +508,31 @@ impl DriverBackend for CdpDriver {
             self.ensure_ready_and_call("refreshConnector", params, Duration::from_secs(90))
                 .await
         })
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+
+    #[test]
+    fn typed_outcome_requires_consistent_pre_dispatch_evidence() {
+        for state in ["settled", "stopped", "failed", "unknown", "in_progress"] {
+            assert!(TurnOutcome::parse(&json!({"state":state})).is_ok());
+            assert!(TurnOutcome::parse(&json!({"state":state,"executed":false})).is_err());
+        }
+        assert_eq!(
+            TurnOutcome::parse(&json!({"state":"rejected","executed":false})).unwrap(),
+            TurnOutcome::Rejected
+        );
+        for value in [
+            json!({"state":"rejected"}),
+            json!({"state":"error","executed":false}),
+            json!({"state":"ready"}),
+            json!({"state":"future"}),
+            json!({}),
+        ] {
+            assert!(TurnOutcome::parse(&value).is_err());
+        }
     }
 }

@@ -207,7 +207,7 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
   assert.equal(sent.state, "settled");
   assert.equal(sent.chat_id, "conv-12345678");
   assert.equal(sent.assistant_text, "Sure!");
-  assert.deepEqual(Array.from(sent.tool_calls), []);
+  assert.equal(sent.tool_calls, undefined);
 
   const wire = startCalls[0].request;
   assert.equal(wire.conversation_id, "conv-12345678");
@@ -229,7 +229,7 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
     is_continuation: true,
     wait_ms: 1000,
   });
-  assert.equal(badInstant.state, "error");
+  assert.equal(badInstant.state, "rejected");
   assert.equal(badInstant.executed, false);
   assert.equal(badInstant.error, "invalid_reasoning_effort");
   assert.equal(startCalls.length, 1);
@@ -293,7 +293,7 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
     prompt: "Duplicate write to same chat",
     wait_ms: 30,
   });
-  assert.equal(sameChatBusy.state, "error");
+  assert.equal(sameChatBusy.state, "rejected");
   assert.equal(sameChatBusy.error, "generation_already_active");
 
   // Concurrent send to a NEW independent chat MUST run in parallel as Lane 2!
@@ -310,36 +310,26 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
   assert.equal(st.active_turn_count, 2);
   assert.equal(st.active_turns.length, 2);
 
-  // observeChat isolates each lane's partial stream cleanly
-  const obs1 = await driver.observeChat({ chat_id: "conv-live-9" });
-  const obs2 = await driver.observeChat({ chat_id: "conv-live-10" });
+  const obs1 = await driver.observeChat({ lane_id: first.lane_id, chat_id: first.chat_id });
+  const obs2 = await driver.observeChat({ lane_id: second.lane_id, chat_id: second.chat_id });
   assert.equal(obs1.state, "in_progress");
-  assert.equal(obs1.assistant_text, "");
   assert.equal(obs2.state, "in_progress");
-  assert.equal(obs2.assistant_text, "");
+  assert.equal((await driver.stopGeneration({})).state, "rejected");
+  assert.equal((await driver.stopGeneration({ lane_id: first.lane_id, chat_id: second.chat_id })).state, "not_found");
+  assert.equal(stopCalls.length, 0);
 
-  // Targeted stopGeneration({ chat_id: "conv-live-9" }) stops ONLY Lane 1, keeping Lane 2 alive!
-  const stopped1 = await driver.stopGeneration({ chat_id: "conv-live-9" });
-  assert.equal(stopped1.state, "stopped");
-  assert.equal(stopped1.stopped, true);
-  assert.equal(stopped1.chat_id, "conv-live-9");
-  assert.equal(stopped1.remaining_active_count, 1);
-  assert.deepEqual(cancelCalls, ["stream-live-1"]);
+  const stop1 = await driver.stopGeneration({ chat_id: first.chat_id });
+  assert.equal(stop1.state, "in_progress");
+  assert.equal(stop1.remaining_active_count, 2);
   assert.equal(stopCalls.length, 1);
-  assert.equal(stopCalls[0].body.conversation_id, "conv-live-9");
+  assert.equal(stopCalls[0].body.conversation_id, first.chat_id);
+  assert.deepEqual(cancelCalls, []);
+  assert.equal((await driver.observeChat({ lane_id: second.lane_id })).state, "in_progress");
+  const stop2 = await driver.stopGeneration({ lane_id: second.lane_id });
+  assert.equal(stop2.state, "in_progress");
+  assert.equal(stopCalls[1].body.conversation_id, second.chat_id);
+  assert.deepEqual(cancelCalls, []);
 
-  // Lane 2 is STILL generating undisturbed
-  const obs2After = await driver.observeChat({ chat_id: "conv-live-10" });
-  assert.equal(obs2After.state, "in_progress");
-  assert.equal(obs2After.assistant_text, "");
-
-  // Stop remaining lane via lane_id
-  const stopped2 = await driver.stopGeneration({ lane_id: second.lane_id });
-  assert.equal(stopped2.state, "stopped");
-  assert.equal(stopped2.stopped, true);
-  assert.equal(stopped2.remaining_active_count, 0);
-  assert.deepEqual(cancelCalls, ["stream-live-1", "stream-live-2"]);
-  assert.equal(stopCalls[1].body.conversation_id, "conv-live-10");
 });
 
 test("page_driver on app://- Electron origin uses appServices.httpFetch with per-request isolation", async () => {
@@ -611,8 +601,8 @@ test("page_driver does not leak stale text, surfaces MCP progress, observeChat r
   const pending = await driver.sendMessage({ prompt: "Will fail async", wait_ms: 20 });
   assert.equal(pending.state, "in_progress");
   streamErrCb({ responseStatus: 429, message: "rate limited" });
-  const obsErr = await driver.observeChat({});
-  assert.equal(obsErr.state, "error");
+  const obsErr = await driver.observeChat({ lane_id: pending.lane_id });
+  assert.equal(obsErr.state, "unknown");
   assert.equal(obsErr.error, "backend_http_429");
 });
 
@@ -793,17 +783,17 @@ test("page_driver observeChat inspects server stream_status for remote mobile/we
 
   // While remote mobile turn is streaming, observeChat MUST report in_progress (no collision!)
   const busy = await driver.observeChat({ chat_id: "conv-mobile-1" });
-  assert.equal(busy.state, "in_progress");
+  assert.equal(busy.state, "busy");
   assert.equal(busy.generating, true);
   assert.equal(busy.remote_stream_status, "IS_STREAMING");
 
-  // Once server reports COMPLETE, observeChat returns settled with final assistant text
+  // Inactive stream and valid graph imply chat readiness, not a turn result.
   remoteStatus = "COMPLETE";
   const settled = await driver.observeChat({ chat_id: "conv-mobile-1" });
-  assert.equal(settled.state, "settled");
+  assert.equal(settled.state, "ready");
   assert.equal(settled.generating, false);
   assert.equal(settled.remote_stream_status, "COMPLETE");
-  assert.equal(settled.assistant_text, "Done!");
+  assert.equal(settled.assistant_text, undefined);
 });
 
 test("pinned send verifies the live account and the continued chat's project before dispatch", async () => {
@@ -958,7 +948,7 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
     ["lane", "answer:live", "answer", "  Final 한국어 🚀 answer\nLine 2", false],
   ]);
 
-  callbacks.onComplete();
+  callbacks.onComplete({ reason: "done" });
   const settled = await result;
   assert.equal(settled.state, "settled");
   assert.equal(settled.account_id, "acc-1");
@@ -1018,7 +1008,7 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   nonStreamCallbacks.onDecodedEvent({
     update: { type: "message", conversationId: "conv-ns", message: message("a1", { content_type: "text", parts: ["Final NS"] }, undefined, { status: "finished_successfully" }) },
   });
-  nonStreamCallbacks.onComplete();
+  nonStreamCallbacks.onComplete({ reason: "done" });
   const nsSettled = await nsPromise;
   assert.deepEqual(JSON.parse(JSON.stringify(nsSettled.items)), [
     { id: "thought:t1:1", kind: "reasoning_summary", text: "**Thinking step**\nPRIVATE_THOUGHT_BODY" },
@@ -1052,7 +1042,7 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
             },
           },
         });
-        args.onComplete();
+        args.onComplete({ reason: "done" });
       });
       return { streamRequestId: "stream-mcp-1" };
     },
@@ -1074,7 +1064,8 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
   });
   assert.equal(first.state, "settled");
   assert.equal(first.chat_id, "conv-mcp-1");
-  assert.equal(first.remote_head, "ans-mcp-1");
+  assert.equal(first.message_id, "ans-mcp-1");
+  assert.equal(first.remote_head, undefined);
   assert.equal(first.assistant_text, "Single turn complete");
 
   const req = env.startCalls[0].request;
@@ -1098,7 +1089,7 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
     model: "gpt-6-2-thinking",
     wait_ms: 1000,
     native_candidate: {
-      parent_message_id: first.remote_head,
+      parent_message_id: "ans-mcp-1", // supplied by the authoritative graph fixture
       messages: [{ id: "usr-2", role: "user", parts: ["Follow up"] }],
     },
   });
@@ -1115,7 +1106,7 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
       messages: [{ id: "t-1", role: "tool", parts: ["out"], binding: { message_id: "m1", recipient: "local.exec" } }],
     },
   });
-  assert.equal(bad.state, "error");
+  assert.equal(bad.state, "rejected");
   assert.equal(bad.error, "native_input_unsupported");
 });
 
@@ -1160,7 +1151,7 @@ test("MCP single-turn resolves native account pin and rejects chat identity swit
               },
             },
           });
-          args.onComplete();
+          args.onComplete({ reason: "done" });
         });
         return { streamRequestId: "stream-pin" };
       },
@@ -1192,7 +1183,7 @@ test("MCP single-turn resolves native account pin and rejects chat identity swit
     completionBehavior(args) {
       queueMicrotask(() => {
         args.onDecodedEvent({ update: { type: "message", conversationId: "wrong-chat" } });
-        args.onComplete();
+        args.onComplete({ reason: "done" });
       });
       return { streamRequestId: "stream-switch" };
     },
@@ -1240,7 +1231,7 @@ test("temporary chats and project-only memory_scope work on createProject", asyn
             },
           },
         });
-        args.onComplete();
+        args.onComplete({ reason: "done" });
       });
       return { streamRequestId: "stream-temp" };
     },
@@ -1297,8 +1288,8 @@ test("live eligible snapshots grow before completion and retain revised settled 
   const live = streamUpdates.filter((e) => e.streamable && !e.committed);
   assert.deepEqual(live.filter((e) => e.item_kind === "reasoning_summary").map((e) => e.text), ["Looking", "Looking now"]);
   assert.deepEqual(live.filter((e) => e.item_kind === "answer").map((e) => e.text), ["한", "한국어", "한국어 🚀"]);
-  update("a", "final", "rewritten");
-  callbacks.onComplete({ usage: { input_tokens: 12, output_tokens: 3 } });
+  update("a", "final", "rewritten", "finished_successfully");
+  callbacks.onComplete({ reason: "done", usage: { input_tokens: 12, output_tokens: 3 } });
   const settled = await pending;
   assert.equal(settled.assistant_text, "rewritten");
   assert.equal(settled.items.find((item) => item.kind === "answer").text, "rewritten");
@@ -1315,17 +1306,17 @@ test("Retry-After propagates and rejects subsequent dispatches without replay un
       if (count === 1) {
         args.onError({ responseStatus: 429, error: "Too Many Requests", responseHeaders: { "Retry-After": "30" } });
       } else {
-        args.onComplete();
+        args.onComplete({ reason: "done" });
       }
       return { streamRequestId: `rl-${count}` };
     },
   });
   const failed = await driver.sendMessage({ prompt: "test", lane_id: "p1", push_events: true });
-  assert.equal(failed.state, "error");
+  assert.equal(failed.state, "unknown");
   assert.equal(failed.error, "backend_http_429");
   assert.equal(failed.retry_after, "30");
   const blocked = await driver.sendMessage({ prompt: "test", lane_id: "p2", push_events: true });
-  assert.equal(blocked.state, "error");
+  assert.equal(blocked.state, "rejected");
   assert.equal(blocked.error, "backend_http_429");
   assert.ok(Number(blocked.retry_after) > 0);
   assert.equal(startCalls.length, 1);
@@ -1366,7 +1357,7 @@ test("HTTP 429 without Retry-After header enforces default cooldown across readC
   assert.ok(Number(second.retry_after) > 0);
 
   const obs = await driver.observeChat({ chat_id: "c-rl" });
-  assert.equal(obs.state, "error");
+  assert.equal(obs.state, "unknown");
   assert.equal(obs.error, "backend_http_429");
   assert.ok(Number(obs.retry_after) > 0);
   assert.equal(readCalls, 1, "cooldown must block subsequent backend-api reads");
@@ -1377,7 +1368,7 @@ test("HTTP 429 without Retry-After header enforces default cooldown across readC
     lane_id: "send-rl-1",
     push_events: true,
   });
-  assert.equal(sendDuringCooldown.state, "error");
+  assert.equal(sendDuringCooldown.state, "rejected");
   assert.equal(sendDuringCooldown.error, "backend_http_429");
   assert.ok(Number(sendDuringCooldown.retry_after) > 0);
 });
@@ -1423,7 +1414,7 @@ test("resumed extension after early commit reuses one ext item instead of duplic
         end_turn: true,
         content: { content_type: "text", parts: ["Part 1.\nPart 2 grows completely."] },
       });
-      onComplete({});
+      onComplete({ reason: "done" });
       return { streamRequestId: "ext-1" };
     },
   });
@@ -1481,7 +1472,7 @@ test("continuation syncs advanced ChatGPT App current_node and surfaces missed t
           },
         },
       });
-      onComplete({});
+      onComplete({ reason: "done" });
       return { streamRequestId: "sync-4" };
     },
   });
@@ -1498,7 +1489,8 @@ test("continuation syncs advanced ChatGPT App current_node and surfaces missed t
   assert.equal(res.state, "settled");
   // Must attach Turn 4 onto app-asst-3 (NOT fork off codex-asst-2!)
   assert.equal(env.startCalls[0].request.parent_message_id, "app-asst-3");
-  assert.equal(res.remote_head, "codex-asst-4");
+  assert.equal(res.message_id, "codex-asst-4");
+  assert.equal(res.remote_head, undefined);
   const syncItem = res.items.find((i) => i.kind === "commentary" && i.id.startsWith("sync:"));
   assert.ok(syncItem, "expected commentary sync item for missed ChatGPT App turn");
   assert.match(syncItem.text, /Continued from phone/);
@@ -1713,7 +1705,8 @@ test("stopGeneration during send pacing cancels before stream dispatch and consu
     time += 120;
   }, 15);
   const res = await sendPromise;
-  assert.equal(res.state, "stopped", JSON.stringify(res));
+  assert.equal(res.state, "rejected", JSON.stringify(res));
+  assert.equal(res.executed, false);
   assert.equal(startCalls.length, 3, "cancelled paced send must not start completion stream");
 
   // Token was NOT consumed by the cancelled send, so a fresh send now succeeds immediately!
@@ -1749,7 +1742,10 @@ test("historical send admission and async 429 are lane outcomes, not chat readin
     },
     completionBehavior(args) {
       callback = args;
-      if (!hold) args.onComplete();
+      if (!hold) {
+        args.onUpdate({ conversationId: args.request.conversation_id || `fresh-${startCalls.length}` });
+        args.onComplete({ reason: "done" });
+      }
       return { streamRequestId: "stream-history" };
     },
   });
@@ -1761,12 +1757,13 @@ test("historical send admission and async 429 are lane outcomes, not chat readin
   assert.equal(startCalls.length, 3);
   const history = await driver.observeChat({ chat_id: chat, lane_id: "rejected", local_only: true });
   assert.equal(history.error, "local_rate_limit");
-  assert.equal(history.terminal_turn, true);
+  assert.equal(history.state, "rejected");
+  assert.equal(history.executed, false);
   time += 6000;
   remoteStatus = "IS_STREAMING";
-  assert.equal((await driver.observeChat({ chat_id: chat })).state, "in_progress");
+  assert.equal((await driver.observeChat({ chat_id: chat })).state, "busy");
   remoteStatus = "COMPLETE";
-  assert.equal((await driver.observeChat({ chat_id: chat })).state, "settled");
+  assert.equal((await driver.observeChat({ chat_id: chat })).state, "ready");
   assert.equal(streamReads, 2, "must consult the current stream rather than the terminal error");
   time += 6000;
   hold = true;
@@ -1777,21 +1774,22 @@ test("historical send admission and async 429 are lane outcomes, not chat readin
   for (let i = 0; i < 3; i++) {
     const terminal = await driver.observeChat({ lane_id: "accepted", chat_id: chat, local_only: true });
     assert.equal(terminal.error, "backend_http_429");
-    assert.equal(terminal.terminal_turn, true);
+    assert.equal(terminal.state, "unknown");
+    assert.notEqual(terminal.executed, false);
   }
   time += 6000;
   const attached = await driver.observeChat({ chat_id: chat, local_only: true });
-  assert.equal(attached.error, "backend_http_429");
-  assert.equal(attached.terminal_turn, true);
-  assert.equal(attached.lane_id, "accepted");
+  assert.equal(attached.state, "unknown");
+  assert.equal(attached.error, "response_pending_unknown");
+  assert.equal(attached.lane_id, undefined);
   assert.equal(attached.chat_id, chat);
   assert.equal((await driver.observeChat({ chat_id: chat, lane_id: "missing", local_only: true })).state, "not_found");
   assert.equal((await driver.observeChat({ chat_id: "untracked-chat", local_only: true })).state, "not_found");
-  assert.equal((await driver.observeChat({ chat_id: chat })).state, "settled");
+  assert.equal((await driver.observeChat({ chat_id: chat })).state, "unknown");
   hold = false;
   time += 6000;
-  assert.equal((await driver.sendMessage({ chat_id: chat, lane_id: "recovered", prompt: "resume", wait_ms: 10 })).state, "settled");
-  assert.equal(startCalls.length, 5);
+  assert.equal((await driver.sendMessage({ chat_id: chat, lane_id: "successor", prompt: "resume", wait_ms: 10 })).state, "rejected");
+  assert.equal(startCalls.length, 4, "unknown original effect must fence its successor");
 });
 
 test("stop remains in progress for pending handle and rejected owner stop", async () => {
@@ -1800,9 +1798,11 @@ test("stop remains in progress for pending handle and rejected owner stop", asyn
   const enteredStream = new Promise(resolve => { entered = resolve; });
   const handle = new Promise(resolve => { releaseHandle = resolve; });
   let allowStop = false;
+  let callbacks;
   const { driver, stopCalls, cancelCalls } = createMockEnv({
     apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "fixture" } } },
     completionBehavior(args) {
+      callbacks = args;
       args.onUpdate({ conversationId: "conv-stop-confirm" });
       entered();
       return handle;
@@ -1825,16 +1825,22 @@ test("stop remains in progress for pending handle and rejected owner stop", asyn
   assert.equal((await observe()).state, "in_progress");
   assert.equal((await stop()).state, "in_progress");
   allowStop = true;
-  assert.equal((await stop()).state, "stopped");
+  assert.equal((await stop()).state, "in_progress");
+  assert.equal((await observe()).state, "in_progress");
+  assert.deepEqual(cancelCalls, []);
+  callbacks.onUpdate({ type: "message", conversationId: "conv-stop-confirm", message: {
+    id: "final", author: { role: "assistant" }, channel: "final",
+    status: "finished_successfully", end_turn: true,
+    content: { content_type: "text", parts: ["completed despite stop request"] }
+  } });
+  callbacks.onComplete({ reason: "done" });
   const confirmed = await observe();
-  assert.equal(confirmed.state, "stopped");
+  assert.equal(confirmed.state, "settled");
+  assert.equal(confirmed.assistant_text, "completed despite stop request");
   assert.equal(confirmed.lane_id, "lane-stop-confirm");
   assert.equal(confirmed.chat_id, "conv-stop-confirm");
-  const attached = await driver.observeChat({ chat_id: "conv-stop-confirm", local_only: true });
-  assert.equal(attached.state, "stopped");
-  assert.equal(attached.lane_id, "lane-stop-confirm");
-  assert.equal(attached.chat_id, "conv-stop-confirm");
-  assert.deepEqual(cancelCalls, ["stream-stop-confirm"]);
+  assert.equal((await driver.observeChat({ chat_id: "conv-stop-confirm", local_only: true })).state, "not_found");
+  assert.deepEqual(cancelCalls, []);
 });
 
 
@@ -1879,12 +1885,12 @@ test("Phase 2: reclassification to commentary/hidden/empty clears prior answer a
       false,
     ],
     [
-      "public-summary-only-fallback",
+      "public-summary-is-not-answer",
       [
         { id: "t1", author: { role: "assistant" }, status: "finished_successfully", content: { content_type: "thoughts", thoughts: [{ summary: "Plan", content: "Only summary", finished: true }] } },
       ],
-      "**Plan**\nOnly summary",
-      false,
+      "",
+      true,
     ],
     [
       "mcp-and-recap-only-no-synthetic-answer",
@@ -1902,7 +1908,7 @@ test("Phase 2: reclassification to commentary/hidden/empty clears prior answer a
           onDecodedEvent({ update: { type: "message", conversationId: `c-${label}`, message: msg } });
         }
         // Late callback after onComplete must be ignored
-        onComplete({});
+        onComplete({ reason: "done" });
         onDecodedEvent({
           update: {
             type: "message",
@@ -1963,7 +1969,7 @@ test("Phase 4: continuation fails closed on GET 503, stale branch, expected_head
     expected_account_id: "acc-1",
     native_candidate: { parent_message_id: "old-parent", messages: [{ id: "u1", role: "user", parts: ["hi"] }] },
   });
-  assert.equal(res503.state, "error");
+  assert.equal(res503.state, "rejected");
   assert.equal(res503.executed, false);
   assert.equal(res503.error, "backend_http_503");
 
@@ -1974,7 +1980,7 @@ test("Phase 4: continuation fails closed on GET 503, stale branch, expected_head
     project_id: "proj-1",
     native_candidate: { parent_message_id: "missing-ancestor", messages: [{ id: "u2", role: "user", parts: ["hi"] }] },
   });
-  assert.equal(resFork.state, "error");
+  assert.equal(resFork.state, "rejected");
   assert.equal(resFork.executed, false);
   assert.equal(resFork.error, "stale_conversation_branch");
 
@@ -1984,7 +1990,7 @@ test("Phase 4: continuation fails closed on GET 503, stale branch, expected_head
     expected_head: "stale-head",
     prompt: "hello",
   });
-  assert.equal(resHead.state, "error");
+  assert.equal(resHead.state, "rejected");
   assert.equal(resHead.executed, false);
   assert.equal(resHead.error, "expected_head_mismatch");
 
@@ -1994,7 +2000,7 @@ test("Phase 4: continuation fails closed on GET 503, stale branch, expected_head
     model: "gpt-6-2",
     reasoning_effort: "not_a_real_effort",
   });
-  assert.equal(resEffort.state, "error");
+  assert.equal(resEffort.state, "rejected");
   assert.equal(resEffort.executed, false);
   assert.equal(resEffort.error, "invalid_reasoning_effort");
 
@@ -2061,7 +2067,7 @@ test("Audit fixes: 70k final & revised draft, observeChat strictness, pre-dispat
           },
         });
       }
-      onComplete();
+      onComplete({ reason: "done" });
       return { streamRequestId: `req-${mode}` };
     },
   });
@@ -2089,10 +2095,10 @@ test("Audit fixes: 70k final & revised draft, observeChat strictness, pre-dispat
     native_candidate: { parent_message_id: "p0", messages: [{ id: "u3", role: "user", parts: ["go"] }] },
     wait_ms: 1000,
   });
-  assert.equal(resBig.state, "error");
+  assert.equal(resBig.state, "settled");
   assert.equal(resBig.error, "native_content_bound");
-  assert.equal(resBig.remote_settled, true);
-  assert.equal(resBig.remote_head, "m-big");
+  assert.equal(resBig.output_unavailable, true);
+  assert.equal(resBig.remote_head, undefined);
 
   // 2. observeChat strictness (B) & continuation remote_head / in_progress pre-dispatch guards (D)
   let remoteStatus = "COMPLETE";
@@ -2130,7 +2136,7 @@ test("Audit fixes: 70k final & revised draft, observeChat strictness, pre-dispat
     },
     completionBehavior({ onComplete }) {
       started++;
-      onComplete();
+      onComplete({ reason: "done" });
       return { streamRequestId: "r-obs" };
     },
   });
@@ -2154,17 +2160,17 @@ test("Audit fixes: 70k final & revised draft, observeChat strictness, pre-dispat
   remoteStatus = "COMPLETE";
   chatReadStatus = 500;
   const readFail = await obsDrv.observeChat({ chat_id: "c-obs" });
-  assert.equal(readFail.state, "error");
+  assert.equal(readFail.state, "unknown");
 
   // Missing current_node on continuation must fail closed pre-dispatch
   const noHead = await obsDrv.sendMessage({ chat_id: "c-nohead", prompt: "hi" });
-  assert.equal(noHead.state, "error");
+  assert.equal(noHead.state, "rejected");
   assert.equal(noHead.executed, false);
   assert.equal(noHead.error, "remote_head_unavailable");
 
   // Remote in_progress head must block continuation send pre-dispatch
   const busyHead = await obsDrv.sendMessage({ chat_id: "c-busy", prompt: "hi" });
-  assert.equal(busyHead.state, "error");
+  assert.equal(busyHead.state, "rejected");
   assert.equal(busyHead.executed, false);
   assert.equal(busyHead.error, "generation_already_active");
   assert.equal(started, 0);
@@ -2243,4 +2249,86 @@ test("Audit fixes: 70k final & revised draft, observeChat strictness, pre-dispat
   const coldProj = await coldSandbox.__termuxChatGptDriver.listProjects({ limit: 10 });
   assert.equal(coldProj.state, "ok");
   assert.equal(coldProj.projects[0].id, "g-p-cold");
+});
+
+test("native owner outcome distinguishes terminal done from EOF, abort, missing and future reasons", async () => {
+  const nativeMessage = (text, status) => ({
+    id: "final-fixture", author: { role: "assistant" }, channel: "final",
+    status, end_turn: status === "finished_successfully",
+    content: { content_type: "text", parts: [text] }
+  });
+  for (const [reason, status, expected] of [
+    ["done", "finished_successfully", "settled"],
+    ["done", "in_progress", "unknown"],
+    ["done", "finished_partial_completion", "unknown"],
+    ["done", "future_status", "unknown"],
+    ["done", undefined, "unknown"],
+    ["eof", "finished_successfully", "unknown"],
+    ["aborted", "finished_successfully", "unknown"],
+    ["future_reason", "finished_successfully", "unknown"],
+    [undefined, "finished_successfully", "unknown"],
+  ]) {
+    let callbacks;
+    const wakes = [];
+    const {driver,startCalls,streamUpdates} = createMockEnv({
+      apiMap: {"GET /backend-api/me": {status:200,body:{account_id:"fixture-account"}}},
+      orchWake: value => wakes.push(value),
+      completionBehavior(args) {
+        callbacks = args;
+        args.onUpdate({type:"message",conversationId:"fixture-chat",message:nativeMessage("ANSWER",status)});
+        args.onComplete({reason});
+        return {streamRequestId:"fixture-stream"};
+      }
+    });
+    const result = await driver.sendMessage({
+      lane_id:"fixture-lane",prompt:"fixture",orch_wake:true,push_events:true
+    });
+    assert.equal(result.state,expected,JSON.stringify({reason,status,result}));
+    const observed = await driver.observeChat({lane_id:"fixture-lane",chat_id:"fixture-chat",local_only:true});
+    assert.deepEqual(JSON.parse(JSON.stringify(observed)),JSON.parse(JSON.stringify(result)));
+    assert.equal(observed.account_id,"fixture-account");
+    assert.equal(observed.user_message_id,startCalls[0].request.messages[0].id);
+    assert.equal(observed.parent_message_id,startCalls[0].request.parent_message_id);
+    assert.equal(observed.remote_head,undefined);
+    assert.equal(result.assistant_text,expected === "settled" ? "ANSWER" : "");
+    assert.equal(wakes.length,expected === "settled" ? 1 : 0);
+    assert.equal(streamUpdates.filter(e=>e.kind === "turn_completed").length,expected === "settled" ? 1 : 0);
+    if (expected === "unknown") {
+      assert.equal((await driver.observeChat({chat_id:"fixture-chat"})).state,"unknown");
+      assert.equal((await driver.sendMessage({lane_id:"successor",chat_id:"fixture-chat",prompt:"no replay"})).state,"rejected");
+      // Later authoritative observations of the original lane still count.
+      callbacks.onUpdate({type:"message",conversationId:"fixture-chat",message:nativeMessage("LATE_COMPLETE","finished_successfully")});
+      callbacks.onComplete({reason:"done"});
+      const recovered = await driver.observeChat({lane_id:"fixture-lane",chat_id:"fixture-chat"});
+      assert.equal(recovered.state,"settled");
+      assert.equal(recovered.assistant_text,"LATE_COMPLETE");
+      assert.equal(wakes.length,1);
+    }
+    assert.equal(startCalls.length,1);
+  }
+});
+
+test("inactive conversation cannot settle an exact missing lane or advertise unfinished head as ready", async () => {
+  let reads = 0;
+  const {driver} = createMockEnv({
+    apiMap:{
+      "GET /backend-api/me": {status:200,body:{account_id:"fixture"}},
+      "GET /backend-api/conversation/fixture-chat/stream_status": {status:200,body:{status:"IDLE"}},
+      "GET /backend-api/conversation/fixture-chat": {status:200,body:()=> {
+        reads++;
+        return {current_node:"u-new",mapping:{
+          "a-old":{parent:null,message:{id:"a-old",author:{role:"assistant"},status:"finished_successfully",content:{content_type:"text",parts:["OLD_ANSWER"]}}},
+          "u-new":{parent:"a-old",message:{id:"u-new",author:{role:"assistant"},status:"in_progress",content:{content_type:"text",parts:["INTERIM"]}}}
+        }};
+      }}
+    }
+  });
+  const exact=await driver.observeChat({chat_id:"fixture-chat",lane_id:"missing"});
+  assert.equal(exact.state,"not_found");
+  assert.equal(exact.assistant_text,undefined);
+  assert.equal(reads,0);
+  const ready=await driver.observeChat({chat_id:"fixture-chat"});
+  assert.equal(ready.state,"unknown");
+  assert.equal(ready.assistant_text,undefined);
+  assert.equal(reads,1);
 });
