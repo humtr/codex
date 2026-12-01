@@ -221,11 +221,24 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
   assert.equal(wire.messages[0].content.parts[0], "List directory");
 
   time += 5000;
-  // Instant model must omit thinking_effort (ChatGPT returns 422 if sent on instant models).
-  await driver.sendMessage({
+  // Instant model rejects explicit thinking effort instead of silently dropping it.
+  const badInstant = await driver.sendMessage({
     prompt: "Quick reply",
     model: "gpt-5-6-instant",
     reasoning_effort: "medium",
+    is_continuation: true,
+    wait_ms: 1000,
+  });
+  assert.equal(badInstant.state, "error");
+  assert.equal(badInstant.executed, false);
+  assert.equal(badInstant.error, "invalid_reasoning_effort");
+  assert.equal(startCalls.length, 1);
+
+  // Instant model with explicit "none" effort succeeds and omits thinking_effort (ChatGPT 422 avoidance).
+  await driver.sendMessage({
+    prompt: "Quick reply",
+    model: "gpt-5-6-instant",
+    reasoning_effort: "none",
     is_continuation: true,
     wait_ms: 1000,
   });
@@ -1949,4 +1962,248 @@ test("Phase 4: continuation fails closed on GET 503, stale branch, expected_head
   assert.equal(resEffort.error, "invalid_reasoning_effort");
 
   assert.equal(completionsStarted, 0);
+});
+
+test("Audit fixes: 70k final & revised draft, observeChat strictness, pre-dispatch guards, and cold-boot httpFetch hydration", async () => {
+  // 1. Output handling (A): 70,000-char answer succeeds; 70,000-char draft revised to 5 chars succeeds; >1MiB sets remote_settled
+  let mode = "long70k";
+  const { driver: outDrv } = createMockEnv({
+    apiMap: {
+      "GET /backend-api/me": { status: 200, body: { id: "u-1", account_id: "acc-1" } },
+    },
+    completionBehavior({ onDecodedEvent, onComplete }) {
+      const cid = `c-${mode}`;
+      if (mode === "long70k") {
+        onDecodedEvent({
+          payload: {
+            conversation_id: cid,
+            message: {
+              id: "m-70k",
+              author: { role: "assistant" },
+              status: "finished_successfully",
+              end_turn: true,
+              content: { content_type: "text", parts: ["A".repeat(70000)] },
+            },
+          },
+        });
+      } else if (mode === "draftThenShort") {
+        onDecodedEvent({
+          payload: {
+            conversation_id: cid,
+            message: {
+              id: "m-rev",
+              author: { role: "assistant" },
+              status: "in_progress",
+              content: { content_type: "text", parts: ["X".repeat(1_200_000)] },
+            },
+          },
+        });
+        onDecodedEvent({
+          payload: {
+            conversation_id: cid,
+            message: {
+              id: "m-rev",
+              author: { role: "assistant" },
+              status: "finished_successfully",
+              end_turn: true,
+              content: { content_type: "text", parts: ["FINAL"] },
+            },
+          },
+        });
+      } else if (mode === "over1mib") {
+        onDecodedEvent({
+          payload: {
+            conversation_id: cid,
+            message: {
+              id: "m-big",
+              author: { role: "assistant" },
+              status: "finished_successfully",
+              end_turn: true,
+              content: { content_type: "text", parts: ["B".repeat(1_100_000)] },
+            },
+          },
+        });
+      }
+      onComplete();
+      return { streamRequestId: `req-${mode}` };
+    },
+  });
+
+  const res70k = await outDrv.sendMessage({
+    lane_id: "l-70k",
+    native_candidate: { parent_message_id: "p0", messages: [{ id: "u1", role: "user", parts: ["go"] }] },
+    wait_ms: 1000,
+  });
+  assert.equal(res70k.state, "settled");
+  assert.equal(res70k.assistant_text.length, 70000);
+
+  mode = "draftThenShort";
+  const resRev = await outDrv.sendMessage({
+    lane_id: "l-rev",
+    native_candidate: { parent_message_id: "p0", messages: [{ id: "u2", role: "user", parts: ["go"] }] },
+    wait_ms: 1000,
+  });
+  assert.equal(resRev.state, "settled");
+  assert.equal(resRev.assistant_text, "FINAL");
+
+  mode = "over1mib";
+  const resBig = await outDrv.sendMessage({
+    lane_id: "l-big",
+    native_candidate: { parent_message_id: "p0", messages: [{ id: "u3", role: "user", parts: ["go"] }] },
+    wait_ms: 1000,
+  });
+  assert.equal(resBig.state, "error");
+  assert.equal(resBig.error, "native_content_bound");
+  assert.equal(resBig.remote_settled, true);
+  assert.equal(resBig.remote_head, "m-big");
+
+  // 2. observeChat strictness (B) & continuation remote_head / in_progress pre-dispatch guards (D)
+  let remoteStatus = "COMPLETE";
+  let chatReadStatus = 200;
+  let chatBody = {
+    title: "T",
+    current_node: "a1",
+    mapping: {
+      a1: {
+        parent: null,
+        message: { id: "a1", author: { role: "assistant" }, status: "finished_successfully", content: { content_type: "text", parts: ["old answer"] } },
+      },
+    },
+  };
+  let started = 0;
+  const { driver: obsDrv } = createMockEnv({
+    apiMap: {
+      "GET /backend-api/me": { status: 200, body: { id: "u-1", account_id: "acc-1" } },
+      "GET /backend-api/conversation/c-obs/stream_status": { status: 200, body: () => ({ status: remoteStatus }) },
+      "GET /backend-api/conversation/c-obs": { status: () => chatReadStatus, body: () => chatBody },
+      "GET /backend-api/conversation/c-nohead": { status: 200, body: { title: "NoHead", mapping: {} } },
+      "GET /backend-api/conversation/c-busy": {
+        status: 200,
+        body: {
+          title: "Busy",
+          current_node: "a-live",
+          mapping: {
+            "a-live": {
+              parent: null,
+              message: { id: "a-live", author: { role: "assistant" }, status: "in_progress", content: { content_type: "text", parts: ["..."] } },
+            },
+          },
+        },
+      },
+    },
+    completionBehavior({ onComplete }) {
+      started++;
+      onComplete();
+      return { streamRequestId: "r-obs" };
+    },
+  });
+
+  // Unknown lane_id must return not_found, NEVER past assistant answer
+  const badLane = await obsDrv.observeChat({ chat_id: "c-obs", lane_id: "never-existed" });
+  assert.equal(badLane.state, "not_found");
+  assert.equal(badLane.assistant_text, undefined);
+
+  // Empty chat_id without URL/turn must return unknown, NEVER settled
+  const emptyObs = await obsDrv.observeChat({});
+  assert.equal(emptyObs.state, "unknown");
+
+  // Unrecognized stream_status must return unknown, NEVER settled
+  remoteStatus = "STARTING_UNKNOWN";
+  const weirdStatus = await obsDrv.observeChat({ chat_id: "c-obs" });
+  assert.equal(weirdStatus.state, "unknown");
+  assert.equal(weirdStatus.error, "stream_status_unknown");
+
+  // readChat failure after COMPLETE stream_status must return error, NEVER settled
+  remoteStatus = "COMPLETE";
+  chatReadStatus = 500;
+  const readFail = await obsDrv.observeChat({ chat_id: "c-obs" });
+  assert.equal(readFail.state, "error");
+
+  // Missing current_node on continuation must fail closed pre-dispatch
+  const noHead = await obsDrv.sendMessage({ chat_id: "c-nohead", prompt: "hi" });
+  assert.equal(noHead.state, "error");
+  assert.equal(noHead.executed, false);
+  assert.equal(noHead.error, "remote_head_unavailable");
+
+  // Remote in_progress head must block continuation send pre-dispatch
+  const busyHead = await obsDrv.sendMessage({ chat_id: "c-busy", prompt: "hi" });
+  assert.equal(busyHead.state, "error");
+  assert.equal(busyHead.executed, false);
+  assert.equal(busyHead.error, "generation_already_active");
+  assert.equal(started, 0);
+
+  // 3. Cold-boot hydration (E1): appServices.httpFetch populated ~120ms after page commit
+  const owner = {
+    appHost: {},
+    appServices: null,
+    setAppHost(h) { this.appHost = h; },
+    setAppServices(s) { this.appServices = s; },
+  };
+  setTimeout(() => {
+    owner.setAppServices({
+      httpFetch: {
+        async fetch() {
+          return {
+            response: {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: {
+                getReader() {
+                  let sent = false;
+                  return {
+                    async read() {
+                      if (sent) return { done: true, value: undefined };
+                      sent = true;
+                      return { done: false, value: new TextEncoder().encode(JSON.stringify({ items: [{ gizmo: { id: "g-p-cold", display: { name: "ColdProj" } } }] })) };
+                    },
+                    async cancel() {},
+                  };
+                },
+              },
+            },
+          };
+        },
+        cancel() {},
+      },
+    });
+  }, 120);
+
+  const wpReq = (id) => (id === "owner" ? owner : {});
+  wpReq.m = {
+    owner: function () { return { appHost: 1, appServices: 1, setAppHost: 1, setAppServices: 1 }; },
+  };
+  const coldSandbox = {
+    console,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    Promise,
+    Uint8Array,
+    TextEncoder,
+    TextDecoder,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    location: { origin: "app://-", protocol: "app:", href: "app://-/index.html", pathname: "/" },
+    document: { readyState: "complete", body: { innerText: "" }, querySelectorAll: () => [] },
+    crypto: { randomUUID: () => "uuid-cold-1" },
+    __termuxWebpackRequire: wpReq,
+  };
+  coldSandbox.window = coldSandbox;
+  coldSandbox.globalThis = coldSandbox;
+  vm.createContext(coldSandbox);
+  vm.runInContext(DRIVER_SRC, coldSandbox);
+  const coldProj = await coldSandbox.__termuxChatGptDriver.listProjects({ limit: 10 });
+  assert.equal(coldProj.state, "ok");
+  assert.equal(coldProj.projects[0].id, "g-p-cold");
 });

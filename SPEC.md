@@ -166,7 +166,13 @@ second executor, conversation database, credential store, or update controller.
   from `codex` Wrapper. Self-built distributed artifacts share a lightweight
   `SHA256SUMS.sig` Ed25519 signing contract ([DELIVERY.md](docs/spec/DELIVERY.md))
   without becoming a build or runtime prerequisite for standalone `codex` or
-  official OpenAI upstream updates.
+  official OpenAI upstream updates. Stage 2 components follow the same
+  single-owner discipline: official Codex Core and ChatGPT remain the sole
+  authorities for conversation content and remote heads; companion adapters
+  persist only minimal per-session binding rows or caller receipts rather than
+  shadow ledgers or duplicated execution controllers, fail closed on uncertain
+  post-dispatch outcomes instead of replaying effects, and share common
+  loopback/daemon transport boundaries.
 
 ---
 

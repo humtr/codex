@@ -4,7 +4,7 @@
 use crate::config::McpConfig;
 use crate::error::{ProviderError, Result};
 use crate::session::{
-    prefix_extend, sha256_bytes, wire_uuid, Choice, ResponseThreadMap, ThreadBinding, ThreadEntry,
+    prefix_extend, sha256_bytes, wire_uuid, ResponseThreadMap, ThreadBinding, ThreadEntry,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -762,7 +762,6 @@ impl TurnPlan {
         settled: &Value,
         output: Option<&Value>,
         effective_project_id: Option<String>,
-        choice: Option<Choice>,
         core_thread_id: Option<String>,
         compact_summary_sha256: Option<[u8; 32]>,
     ) -> Result<()> {
@@ -807,8 +806,6 @@ impl TurnPlan {
             project_id: effective_project_id,
             core_thread_id: core_thread_id
                 .or_else(|| prev.as_ref().and_then(|p| p.core_thread_id.clone())),
-            choice: choice.or_else(|| prev.as_ref().and_then(|p| p.choice.clone())),
-            remote_observed_head: remote_head.clone(),
             input_len: self.input_len + canonical_output.len(),
             prefix_sha256: prefix_extend(self.input_digest, &canonical_output),
             native: Some(ThreadBinding {

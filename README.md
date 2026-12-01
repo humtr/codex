@@ -304,6 +304,7 @@ cdx                                      # launch Codex in default profile (non-
 cdx use szob                             # launch Codex in named OpenAI OAuth profile
 cdx profile list                         # list profiles, auth presence, and daemon status
 cdx profile create work                  # create a new isolated OpenAI OAuth profile
+cdx chat <CHAT_ID> --prompt "..."        # attach/resume a ChatGPT chat in Codex TUI (-p chatgpt)
 cdx notify set --enable --events Stop    # configure Termux:API notifications (config.toml Stop / hooks.json extras)
 # Inside Codex TUI (`!` shell):
 !cdx switch szob                         # from a cdx-launched TUI, waits for its own shell turn and resumes the same thread

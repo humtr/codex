@@ -24,16 +24,6 @@ const MAX_TOTAL_BYTES: usize = 1_048_576;
 const CONNECTOR_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Choice {
-    pub requested_model: String,
-    #[serde(default)]
-    pub requested_effort: Option<String>,
-    pub wire_model: String,
-    #[serde(default)]
-    pub wire_effort: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSend {
     pub lane_id: String,
     #[serde(default)]
@@ -46,8 +36,6 @@ pub struct PendingSend {
     pub input_len: usize,
     #[serde(default)]
     pub input_sha256: [u8; 32],
-    #[serde(default)]
-    pub choice: Option<Choice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,10 +63,6 @@ pub struct ThreadEntry {
     #[serde(default)]
     pub core_thread_id: Option<String>,
     #[serde(default)]
-    pub choice: Option<Choice>,
-    #[serde(default)]
-    pub remote_observed_head: Option<String>,
-    #[serde(default)]
     pub input_len: usize,
     #[serde(default)]
     pub prefix_sha256: [u8; 32],
@@ -93,11 +77,6 @@ struct RowFile {
     schema_version: u32,
     key: String,
     entry: ThreadEntry,
-}
-
-#[derive(Default)]
-struct ProjectCache {
-    by_account_lower_name: HashMap<(String, String), String>,
 }
 
 #[derive(Default)]
@@ -116,7 +95,6 @@ pub struct ResponseThreadMap {
     entries: Mutex<VecDeque<(String, ThreadEntry)>>,
     corrupt_hashes: Mutex<HashSet<String>>,
     active: Mutex<HashSet<String>>,
-    projects: Mutex<ProjectCache>,
     project_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     connectors: Mutex<ConnectorCache>,
     connector_lock: AsyncMutex<()>,
@@ -412,17 +390,9 @@ impl ResponseThreadMap {
             .cloned()
     }
 
-    pub fn find_by_core_thread(&self, core_thread_id: &str) -> Option<(String, ThreadEntry)> {
-        let guard = self.entries.lock().ok()?;
-        guard
-            .iter()
-            .rev()
-            .find(|(_, e)| e.core_thread_id.as_deref() == Some(core_thread_id))
-            .cloned()
-    }
-
-    /// Conditionally bind or update `(chat_id, core_thread_id, choice)` in one atomic check.
-    /// Idempotent when target state already matches; returns 409 on conflict, pending send, or stale expected state.
+    /// Atomically bind `(chat_id, core_thread_id)` under a single lock hold.
+    /// Write-once for `core_thread_id` (idempotent when already bound to the exact same UUID);
+    /// returns 409 on conflict, pending send, or stale preconditions.
     #[allow(clippy::too_many_arguments)]
     pub fn bind_chat_conditional(
         &self,
@@ -434,14 +404,26 @@ impl ResponseThreadMap {
         expected_project: Option<&str>,
         expected_head: Option<&str>,
         expected_core: Option<&str>,
-        expected_choice: Option<&Choice>,
-        new_core: Option<String>,
-        new_choice: Option<Choice>,
+        new_core: &str,
     ) -> Result<ThreadEntry> {
-        let existing_chat = self.find_by_chat(live_account, chat_id);
-        let existing_core = new_core
-            .as_deref()
-            .and_then(|cid| self.find_by_core_thread(cid));
+        let mut guard = self.entries.lock().map_err(|_| {
+            ProviderError::internal("response_thread_map_write", "thread map lock poisoned")
+        })?;
+        let existing_chat = guard
+            .iter()
+            .rev()
+            .find(|(_, e)| {
+                e.chat_id == chat_id
+                    && (live_account.is_none()
+                        || e.account_id.is_none()
+                        || e.account_id.as_deref() == live_account)
+            })
+            .cloned();
+        let existing_core = guard
+            .iter()
+            .rev()
+            .find(|(_, e)| e.core_thread_id.as_deref() == Some(new_core))
+            .cloned();
         if existing_chat.is_none() && self.corrupt_row_count() > 0 {
             return Err(conflict(
                 "response_thread_corrupt",
@@ -470,24 +452,30 @@ impl ResponseThreadMap {
                 "chat has an unresolved pending transmission; observe before rebinding",
             ));
         }
-
-        // Idempotent no-op if already bound to the exact requested pair & choice.
-        if let Some(cur) = current_entry {
-            if cur.chat_id == chat_id
-                && cur.core_thread_id == new_core
-                && (new_choice.is_none() || cur.choice == new_choice)
-                && (expected_head.is_none() || expected_head == live_head)
-            {
-                return Ok(cur.clone());
+        if let Some(existing_tid) = current_entry.and_then(|e| e.core_thread_id.as_deref()) {
+            if existing_tid != new_core {
+                return Err(conflict(
+                    "binding_conflict",
+                    "chat is already bound to a different Core thread",
+                ));
             }
+            if expected_account != live_account
+                || expected_project != live_project
+                || (expected_head.is_some() && expected_head != live_head)
+            {
+                return Err(conflict(
+                    "binding_precondition_failed",
+                    "binding state or conversation head changed since last read",
+                ));
+            }
+            return Ok(current_entry.unwrap().clone());
         }
 
         // Precondition verification (returns 409 on stale client view or conflicting Core UUID).
         if expected_account != live_account
             || expected_project != live_project
             || expected_head != live_head
-            || expected_core != current_entry.and_then(|e| e.core_thread_id.as_deref())
-            || expected_choice != current_entry.and_then(|e| e.choice.as_ref())
+            || expected_core.is_some()
         {
             return Err(conflict(
                 "binding_precondition_failed",
@@ -496,23 +484,16 @@ impl ResponseThreadMap {
         }
 
         let mut next = current_entry.cloned().unwrap_or_default();
-        let key = if let Some((k, _)) = existing_chat {
-            k
-        } else if let Some(ref cid) = new_core {
-            format!("session:{cid}")
-        } else {
-            format!("chat:{}:{chat_id}", live_account.unwrap_or(""))
-        };
+        let key = existing_chat
+            .map(|(k, _)| k)
+            .unwrap_or_else(|| format!("session:{new_core}"));
+        self.check_key_health(&key)?;
         next.chat_id = chat_id.to_owned();
         next.account_id = live_account
             .map(str::to_owned)
             .or_else(|| next.account_id.clone());
         next.project_id = live_project.map(str::to_owned);
-        next.core_thread_id = new_core;
-        if let Some(ch) = new_choice {
-            next.choice = Some(ch);
-        }
-        next.remote_observed_head = live_head.map(str::to_owned);
+        next.core_thread_id = Some(new_core.to_owned());
         if next.native.is_none() {
             next.native = Some(ThreadBinding {
                 response_id: String::new(),
@@ -523,38 +504,10 @@ impl ResponseThreadMap {
                 compact_summary_sha256: None,
             });
         }
-        self.record([(key, next.clone())])?;
+        self.persist_locked(&mut guard, &key, Some(next.clone()), |path| {
+            File::open(path)?.sync_all()
+        })?;
         Ok(next)
-    }
-
-    /// Advance remote observed head & choice after a settled `/control/send` without
-    /// clobbering Core's `native.remote_head` (`seen_head`) or `input_len`/`prefix_sha256`.
-    pub fn advance_control_send(
-        &self,
-        account_id: Option<&str>,
-        chat_id: &str,
-        remote_head: Option<&str>,
-        choice: Option<Choice>,
-    ) {
-        let Some((key, _)) = self.find_by_chat(account_id, chat_id) else {
-            return;
-        };
-        let _ = self.update_key(
-            &key,
-            |existing| {
-                let Some(mut entry) = existing.cloned() else {
-                    return Ok(None);
-                };
-                if let Some(h) = remote_head.filter(|s| !s.is_empty() && s.len() <= 256) {
-                    entry.remote_observed_head = Some(h.to_owned());
-                }
-                if let Some(ch) = choice {
-                    entry.choice = Some(ch);
-                }
-                Ok(Some(entry))
-            },
-            |path| File::open(path)?.sync_all(),
-        );
     }
 
     pub fn open(state_dir: &Path) -> Result<Self> {
@@ -693,24 +646,11 @@ impl ResponseThreadMap {
         )
     }
 
-    /// Resolve a ChatGPT Project ID by name (account-scoped positive cache; returns Result so
-    /// backend/list errors are never mistaken for "project does not exist").
+    /// Resolve a ChatGPT Project ID by name live from the active account (no stale in-memory
+    /// positive cache, eliminating cross-account leakage and rename/delete drift).
     pub async fn resolve_project_by_name(
         &self,
         driver: &Arc<dyn DriverBackend>,
-        name: &str,
-        memory_scope: Option<&str>,
-    ) -> Option<String> {
-        self.resolve_project_by_name_scoped(driver, "", name, memory_scope)
-            .await
-            .ok()
-            .flatten()
-    }
-
-    pub async fn resolve_project_by_name_scoped(
-        &self,
-        driver: &Arc<dyn DriverBackend>,
-        account_scope: &str,
         name: &str,
         memory_scope: Option<&str>,
     ) -> Result<Option<String>> {
@@ -719,11 +659,10 @@ impl ResponseThreadMap {
             return Ok(None);
         }
         let lower = trimmed.to_ascii_lowercase();
-        let lock_key = format!("{account_scope}\0{lower}");
         let name_lock = {
             let mut locks = self.project_locks.lock().await;
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-            if !locks.contains_key(&lock_key) && locks.len() >= 256 {
+            if !locks.contains_key(&lower) && locks.len() >= 256 {
                 return Err(ProviderError::unavailable(
                     "project_lock_table_full",
                     "too many concurrent project lookups",
@@ -731,19 +670,11 @@ impl ResponseThreadMap {
             }
             Arc::clone(
                 locks
-                    .entry(lock_key)
+                    .entry(lower.clone())
                     .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
             )
         };
         let _name_guard = name_lock.lock().await;
-        if let Ok(guard) = self.projects.lock() {
-            if let Some(id) = guard
-                .by_account_lower_name
-                .get(&(account_scope.to_owned(), trimmed.to_owned()))
-            {
-                return Ok(Some(id.clone()));
-            }
-        }
         let mut cursor: Option<String> = None;
         let mut exact_matched: Vec<String> = Vec::new();
         let mut ci_matched: Vec<String> = Vec::new();
@@ -795,13 +726,7 @@ impl ResponseThreadMap {
             }
         }
         if exact_matched.len() == 1 {
-            let pid = exact_matched.remove(0);
-            if let Ok(mut guard) = self.projects.lock() {
-                guard
-                    .by_account_lower_name
-                    .insert((account_scope.to_owned(), trimmed.to_owned()), pid.clone());
-            }
-            return Ok(Some(pid));
+            return Ok(Some(exact_matched.remove(0)));
         }
         if exact_matched.len() > 1 || (exact_matched.is_empty() && ci_matched.len() > 1) {
             return Err(conflict(
@@ -810,13 +735,7 @@ impl ResponseThreadMap {
             ));
         }
         if exact_matched.is_empty() && ci_matched.len() == 1 {
-            let pid = ci_matched.remove(0);
-            if let Ok(mut guard) = self.projects.lock() {
-                guard
-                    .by_account_lower_name
-                    .insert((account_scope.to_owned(), trimmed.to_owned()), pid.clone());
-            }
-            return Ok(Some(pid));
+            return Ok(Some(ci_matched.remove(0)));
         }
         if cursor.is_some() {
             return Err(ProviderError::unavailable(
@@ -840,11 +759,6 @@ impl ResponseThreadMap {
                 )
             })?
             .to_owned();
-        if let Ok(mut guard) = self.projects.lock() {
-            guard
-                .by_account_lower_name
-                .insert((account_scope.to_owned(), trimmed.to_owned()), pid.clone());
-        }
         Ok(Some(pid))
     }
 
@@ -924,7 +838,17 @@ impl ResponseThreadMap {
         })?;
         let existing_pos = guard.iter().position(|(k, _)| k == key);
         let next_entry = change(existing_pos.map(|i| &guard[i].1))?;
+        self.persist_locked(&mut guard, key, next_entry, sync_directory)
+    }
 
+    fn persist_locked(
+        &self,
+        guard: &mut VecDeque<(String, ThreadEntry)>,
+        key: &str,
+        next_entry: Option<ThreadEntry>,
+        sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<()> {
+        let existing_pos = guard.iter().position(|(k, _)| k == key);
         // Evict oldest settled non-pending, non-active one-shot (`response:`) entry if at capacity.
         let mut evict_pos: Option<usize> = None;
         if existing_pos.is_none() && next_entry.is_some() && guard.len() >= MAX_RESPONSE_THREADS {

@@ -27,6 +27,43 @@ qualification receipts have not been independently refreshed in this preflight.
 | **Milestone records** | Stage 1 WP0–WP6 and Stage 2 Slices 1–7 are archived | [Stage 1 milestones](docs/history/STAGE1_MILESTONES.md), [Stage 2 milestones](docs/history/STAGE2_MILESTONES.md) |
 
 
+**Lightweight Wrapper refactoring & synchronized cutover (2026-12-01):**
+All six Stage 2 Rust companions (`chatgpt-provider`, `codex-ext`/`cdx`,
+`termux-chatgpt-mcp`, `termux-codex-mcp`, `termux-orch`, `termux-shell-mcp`)
+were refactored directly from baseline `97831be2` onto a single synchronized
+`main` commit (preserving zero diff on `crates/wrapper`,
+`crates/release-builder`, `crates/mcp-kit`, `presentation.rs`, `render.rs`, and
+`error.rs`; `tunnel-client` remains on upstream `v0.0.21-f0d0776d` with 0 diff).
+Key runtime & contract upgrades:
+- `chatgpt-provider`: native `appServices.httpFetch` with 8s cold-boot
+  hydration wait in `appHostFetch`; final-snapshot `Answer` emitted once last
+  (1 MiB UTF-8 enforced once at settlement, `remote_settled: true` preserves
+  remote head + `output_unavailable: true` on local output failure); per-row
+  atomic `bindings/<sha256(key)>.json` (schema v4, corrupt-row isolation,
+  pre-send `PendingSend`, write-once `PUT /control/chats/{id}/binding`); live
+  `listProjects()` lookup (no stale `ProjectCache`, unique exact-case match
+  preferred before case-insensitive ambiguity); strict `observeChat`
+  (`not_found` for untracked `lane_id`, `unknown` for missing chat/unrecognized
+  `stream_status`, error on read failure); pre-dispatch `executed: false` on
+  all `/control/send` validation/cooldown/stop rejections; continuation
+  `remote_head_unavailable` and remote `in_progress` guards; explicit `-instant`
+  + thinking effort rejection.
+- `codex-ext` (`cdx`), MCP servers, `termux-orch`, and supervision: shared
+  `crates/loopback_http.rs` and `DaemonClient::dispatch_turn`; verified
+  `cdx chat <chat_id>` dual-entry ChatGPT ↔ Codex continuity via
+  `ThreadStartParams.config` (retired unverified `cdx bind-chat`);
+  `termux-shell-mcp` `waitid(WNOWAIT)` single-reap; `termux-orch`
+  `list_works_partial`, per-row pending isolation, and bound project reuse;
+  MCP tunnel `--admin-ui.codex-enabled=false` guard; `install.sh` staged link
+  preservation.
+- Live bidirectional E2E passed on real authenticated ChatGPT Desktop AppHost +
+  official `codex-cli 0.172.0` (Path A `codex exec` -> `/control/send` ->
+  `codex exec resume`, Path B `/control/send` -> `cdx chat --no-launch` ->
+  same-UUID re-entry + 409 guard); full JS (`27/27`), Rust (`chatgpt-provider`
+  `64+1+17+17`, `codex-ext` `10+9`, `termux-chatgpt` `4+3`, `termux-codex`,
+  `termux-orch` `15+18`, `termux-shell` `7+1`), and doc-link (`24/24`) suites
+  passed prior to the synchronized `main` signed cutover.
+
 **Targeted refresh (2026-11-27):** the table above retains the earlier
 2026-11-25 snapshot for components not refreshed here. The selected upstream
 is now `releases/0.172.0-faf17b` (`codex-cli 0.172.0`). Signed live generations

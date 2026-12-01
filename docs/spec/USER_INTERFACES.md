@@ -75,16 +75,14 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
   always launch on canonical `~/.codex` with `codex -p <name>` (or bare `codex`
   for `openai`) as a **new thread**, matching upstream `0.171.0`
   `threads.model_provider` immutability.
-- **Dual-entry ChatGPT ↔ Codex continuity (`cdx chat <chat_id>`, `!cdx bind-chat <chat_id>`):**
+- **Dual-entry ChatGPT ↔ Codex continuity (`cdx chat <chat_id>`):**
   `cdx chat <chat_id>` queries `GET /control/chats/{id}` to either resume the
   already-bound `chatgpt_desktop` Core thread UUID (`codex -p chatgpt resume <UUID>`)
   or, under a per-(account, chat) flock, start one Core thread (passing
   `model_providers.chatgpt_desktop` and `model_catalog_json` from
   `$CODEX_HOME/chatgpt.config.toml` via `ThreadStartParams.config` if absent
-  from the daemon's `modelProvider/list`), conditionally bind it via
+  from the daemon's `modelProvider/list`), write-once bind it via
   `PUT /control/chats/{id}/binding` before `turn/start`, and resume the TUI.
-  `!cdx bind-chat <chat_id>` binds an already-open empty `-p chatgpt` thread
-  (`CODEX_THREAD_ID`) to an existing ChatGPT conversation.
 
 ### 2.2 Non-PTY launcher & in-TUI `!cdx switch` / `!cdx provider`
 

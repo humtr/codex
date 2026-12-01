@@ -18,7 +18,7 @@ use crate::cdp::lane_channel;
 use crate::config::{random_hex, HistoryConfig, McpConfig, ModelConfig};
 use crate::driver::DriverBackend;
 use crate::error::Result;
-use crate::session::{wire_uuid, Choice, PendingSend, ThreadBinding, ThreadEntry, ThreadLease};
+use crate::session::{wire_uuid, PendingSend, ThreadBinding, ThreadEntry, ThreadLease};
 #[cfg(test)]
 use crate::stream::SSE_IDLE;
 use crate::stream::{
@@ -208,7 +208,9 @@ pub async fn handle_responses_with_metadata(
         {
             let resolved = threads
                 .resolve_project_by_name(&driver, pname, Some("project_v2"))
-                .await;
+                .await
+                .ok()
+                .flatten();
             let is_temp = resolved.is_none();
             (resolved, is_temp)
         } else {
@@ -233,7 +235,6 @@ pub async fn handle_responses_with_metadata(
         return dispatch_responses_turn(
             driver,
             threads,
-            None,
             None,
             None,
             None,
@@ -351,33 +352,16 @@ pub async fn handle_responses_with_metadata(
         .filter(|s| !s.is_empty())
     {
         threads
-            .resolve_project_by_name_scoped(
-                &driver,
-                expected_account.as_deref().unwrap_or(""),
-                pname,
-                None,
-            )
+            .resolve_project_by_name(&driver, pname, None)
             .await?
     } else if history_cfg.auto_project {
         let auto_name = derive_auto_project_name(cwd.as_deref());
         threads
-            .resolve_project_by_name_scoped(
-                &driver,
-                expected_account.as_deref().unwrap_or(""),
-                &auto_name,
-                None,
-            )
+            .resolve_project_by_name(&driver, &auto_name, None)
             .await?
     } else {
         None
     };
-
-    let choice = Some(Choice {
-        requested_model,
-        requested_effort,
-        wire_model: model.clone(),
-        wire_effort: effort.clone(),
-    });
 
     if let Some(key) = session_key.as_deref() {
         threads.mark_sending(
@@ -392,7 +376,6 @@ pub async fn handle_responses_with_metadata(
                     .filter(|s| !s.is_empty()),
                 input_len: plan.input_len,
                 input_sha256: plan.input_digest,
-                choice: choice.clone(),
             },
         )?;
     }
@@ -422,7 +405,6 @@ pub async fn handle_responses_with_metadata(
         session_key,
         Some(plan),
         effective_project_id,
-        choice,
         core_thread_id,
         is_compaction,
         send_payload,
@@ -473,8 +455,6 @@ async fn reconcile_pending_send(
                     account_id: prior.account_id.clone(),
                     project_id: prior.project_id.clone(),
                     core_thread_id: prior.core_thread_id.clone(),
-                    choice: pending.choice.clone().or_else(|| prior.choice.clone()),
-                    remote_observed_head: remote_head.clone(),
                     input_len: pending.input_len,
                     prefix_sha256: pending.input_sha256,
                     native: Some(ThreadBinding {
@@ -515,14 +495,13 @@ fn settle_and_commit(
     session_key: Option<&str>,
     lane_id: &str,
     effective_project_id: Option<String>,
-    choice: Option<Choice>,
     core_thread_id: Option<String>,
     is_compaction: bool,
     cancel_guard: &mut CancelTurnGuard,
 ) -> Result<(Vec<Value>, Value)> {
-    let remote_settled = driver_res.get("state").and_then(Value::as_str) == Some("settled");
-    let pre_dispatch_rejected = driver_res.get("state").and_then(Value::as_str) == Some("error")
-        && driver_res.get("executed").and_then(Value::as_bool) == Some(false);
+    let remote_settled = driver_res.get("state").and_then(Value::as_str) == Some("settled")
+        || driver_res.get("remote_settled").and_then(Value::as_bool) == Some(true);
+    let pre_dispatch_rejected = driver_res.get("executed").and_then(Value::as_bool) == Some(false);
     let reconciled = assembly.reconcile_settled(driver_res);
     if remote_settled
         || pre_dispatch_rejected
@@ -564,7 +543,6 @@ fn settle_and_commit(
                     .ok()
                     .map(|(_, response)| &response["output"]),
                 effective_project_id,
-                choice,
                 core_thread_id,
                 compact_digest,
             )?;
@@ -582,7 +560,6 @@ async fn dispatch_responses_turn(
     session_key: Option<String>,
     plan: Option<TurnPlan>,
     effective_project_id: Option<String>,
-    choice: Option<Choice>,
     core_thread_id: Option<String>,
     is_compaction: bool,
     send_payload: Value,
@@ -606,7 +583,6 @@ async fn dispatch_responses_turn(
             session_key.as_deref(),
             &lane_id,
             effective_project_id,
-            choice,
             core_thread_id,
             is_compaction,
             &mut cancel_guard,
@@ -696,7 +672,6 @@ async fn dispatch_responses_turn(
                 session_key.as_deref(),
                 &lane_id,
                 effective_project_id,
-                choice,
                 core_thread_id,
                 is_compaction,
                 &mut cancel,
@@ -1121,7 +1096,6 @@ mod tests {
                     chat_id: Some("chat-p".into()),
                     input_len: 1,
                     input_sha256: [2u8; 32],
-                    choice: None,
                 },
             )
             .unwrap();

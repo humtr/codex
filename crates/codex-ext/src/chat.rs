@@ -93,21 +93,16 @@ fn put_chat_binding(
     chat_id: &str,
     expected: &Value,
     core_thread_id: &str,
-    choice: Option<&Value>,
 ) -> Result<Value, String> {
-    let mut body = json!({
+    let body = json!({
         "expected": {
             "account": expected["account"],
             "project": expected["project"],
             "head": expected["current_node"],
             "core": expected["core"],
-            "choice": expected["choice"],
         },
         "core": core_thread_id,
     });
-    if let Some(ch) = choice {
-        body["choice"] = ch.clone();
-    }
     let resp = request_json(
         endpoint,
         "PUT",
@@ -336,6 +331,39 @@ fn verify_core_thread(
     Ok(())
 }
 
+fn resume_bound_chat(
+    paths: &ExtPaths,
+    target: crate::profiles::ProfileTarget,
+    chat_id: &str,
+    core_thread_id: &str,
+    binding: &Value,
+    no_launch: bool,
+) -> Result<i32, String> {
+    if no_launch {
+        println!(
+            "{}",
+            json!({
+                "state": "bound",
+                "chat_id": chat_id,
+                "core_thread_id": core_thread_id,
+                "binding": binding
+            })
+        );
+        return Ok(0);
+    }
+    run_launcher(
+        paths,
+        target,
+        Some("chatgpt".to_owned()),
+        vec![
+            OsString::from("-p"),
+            OsString::from("chatgpt"),
+            OsString::from("resume"),
+            OsString::from(core_thread_id),
+        ],
+    )
+}
+
 pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     let Some(chat_id) = args.first().map(String::as_str) else {
         return Err(
@@ -398,29 +426,7 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     if let Some(existing_core) = binding["core"].as_str().filter(|s| !s.is_empty()) {
         verify_core_thread(&mut client, existing_core, &codex_home)?;
         client.close();
-        if no_launch {
-            println!(
-                "{}",
-                json!({
-                    "state": "bound",
-                    "chat_id": chat_id,
-                    "core_thread_id": existing_core,
-                    "binding": binding
-                })
-            );
-            return Ok(0);
-        }
-        return run_launcher(
-            paths,
-            target,
-            Some("chatgpt".to_owned()),
-            vec![
-                OsString::from("-p"),
-                OsString::from("chatgpt"),
-                OsString::from("resume"),
-                OsString::from(existing_core),
-            ],
-        );
+        return resume_bound_chat(paths, target, chat_id, existing_core, binding, no_launch);
     }
 
     let account = binding["account"].as_str().unwrap_or("default");
@@ -432,29 +438,7 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     if let Some(existing_core) = binding["core"].as_str().filter(|s| !s.is_empty()) {
         verify_core_thread(&mut client, existing_core, &codex_home)?;
         client.close();
-        if no_launch {
-            println!(
-                "{}",
-                json!({
-                    "state": "bound",
-                    "chat_id": chat_id,
-                    "core_thread_id": existing_core,
-                    "binding": binding
-                })
-            );
-            return Ok(0);
-        }
-        return run_launcher(
-            paths,
-            target,
-            Some("chatgpt".to_owned()),
-            vec![
-                OsString::from("-p"),
-                OsString::from("chatgpt"),
-                OsString::from("resume"),
-                OsString::from(existing_core),
-            ],
-        );
+        return resume_bound_chat(paths, target, chat_id, existing_core, binding, no_launch);
     }
 
     let first_prompt = prompt
@@ -486,7 +470,7 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
         config: extra_config.as_ref(),
     };
     let outcome = match client.dispatch_turn(&req, |new_tid| {
-        put_chat_binding(&endpoint, &token, chat_id, binding, new_tid, None).map(|_| ())
+        put_chat_binding(&endpoint, &token, chat_id, binding, new_tid).map(|_| ())
     }) {
         Ok(out) => out,
         Err(DispatchTurnError::BeforeTurnFailed { thread_id, detail }) => {
@@ -525,33 +509,6 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
             OsString::from(&outcome.thread_id),
         ],
     )
-}
-
-pub fn run_bind_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
-    let Some(chat_id) = args.first().map(String::as_str) else {
-        return Err("usage: cdx bind-chat <CHAT_ID>".to_owned());
-    };
-    if args.len() > 1 || !is_safe_id(chat_id) {
-        return Err(format!("usage: cdx bind-chat <CHAT_ID> (got '{chat_id}')"));
-    }
-    let tid = env::var("CODEX_THREAD_ID")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "CODEX_THREAD_ID is unset; run `!cdx bind-chat <CHAT_ID>` inside an active Codex chatgpt session"
-                .to_owned()
-        })?;
-    let codex_home = paths.shared_home.clone();
-    let mut client = connect_daemon(&codex_home, &paths.tmpdir)?;
-    verify_core_thread(&mut client, &tid, &codex_home)?;
-    client.close();
-
-    let (endpoint, token) = resolve_provider(paths)?;
-    let doc = fetch_chat_binding(&endpoint, &token, chat_id, 1)?;
-    let saved = put_chat_binding(&endpoint, &token, chat_id, &doc["binding"], &tid, None)?;
-    println!("{}", saved);
-    Ok(0)
 }
 
 #[cfg(test)]

@@ -613,7 +613,7 @@ qualified remote operation; do not silently retain stale incompatible context.
 
 ### 10.4 P5 — durability, migration, recovery and parallelism
 
-Extend the existing `ResponseThreadMap` / `response_threads.json` owner rather
+Extend the existing `ResponseThreadMap` / per-session `bindings/<sha256(key)>.json` owner rather
 than create a parallel store. Retain the minimal versioned durable binding:
 Codex thread/response ID, ChatGPT chat and confirmed remote node, account/project,
 canonical committed input/output boundary, instruction/context generation,

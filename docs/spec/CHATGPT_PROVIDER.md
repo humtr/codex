@@ -56,9 +56,11 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
 - **Clean-room `page_driver.js` (zero DOM clicking / zero computer-use):**
   Minimal greenfield page driver injected via CDP `Runtime.evaluate`, using
   Electron's native `connect-app-host` Cap'n Web `services.httpFetch` service
-  (`X-OpenAI-Attach-Auth: 1`) on `app://-` (and same-origin
-  `fetch("/backend-api/...")` on `https://`) for chat/project/status reads, and
-  dynamically discovering the app's own internal `CompletionClient`
+  (`X-OpenAI-Attach-Auth: 1`) on `app://-` — waiting within the single call
+  deadline (up to 8s) for cold-boot `appServices.httpFetch` hydration at the
+  shared `appHostFetch` boundary with zero caller-side retry loops — (and
+  same-origin `fetch("/backend-api/...")` on `https://`) for chat/project/status
+  reads, and dynamically discovering the app's own internal `CompletionClient`
   (`startCompletionStream`, `cancelStream`, `stopCompletion`) via React Fiber
   `scope` and Rspack's standard `__webpack_require__` export for turn
   execution, streaming observation, and cancellation — completely independent of
@@ -145,7 +147,7 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   - Background utility isolation: Codex background utility calls (identified by
     the canonical `client_metadata["x-codex-turn-metadata"]`, its compatibility
     HTTP header, or title/memory prompt signatures) bypass session leasing, project pinning,
-    and `response_threads.json` persistence, and map unknown non-ChatGPT utility
+    and per-session `bindings/` persistence, and map unknown non-ChatGPT utility
     model slugs (such as Codex-only utility slugs) to an available ChatGPT slug so they
     never trigger `503 response_thread_busy` against the active user turn.
   - `cdp.rs` delivers structured `StreamEvent` items through a per-lane
@@ -158,13 +160,16 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     generation while holding the final `Answer` until remote settlement so
     mid-stream reclassifications, rewrites, or multiple answer messages never
     publish stale or duplicate final text. At settlement, the encoder emits the
-    complete final answer once as the last output item (bounded at 1 MiB UTF-8
-    per turn); commentary-only or empty turns without a user-visible summary
-    fail explicitly with `chatgpt_output_unavailable` rather than publishing
-    progress as final text. If a remote turn settles
-    but publication fails, the existing thread binding persists its account,
-    project, remote head and submitted input digest with `output_unavailable`,
-    not a fabricated successful output. The same submitted input is not
+    complete final answer once as the last output item; the 1 MiB UTF-8 size
+    bound is checked once on the final assembled answer (never poisoning
+    revisable drafts or capping answers at 64 KiB). Commentary-only or empty
+    turns without a user-visible summary fail explicitly with
+    `chatgpt_output_unavailable` rather than publishing progress as final text.
+    If a remote turn completes (`remote_settled: true`) but local output
+    validation or publication fails, the existing thread binding still persists
+    its account, project, remote head, and submitted input digest with
+    `output_unavailable` and clears `PendingSend`, rather than fabricating
+    output or stranding the session. The same submitted input is not
     redispatched. Failed response IDs, mismatched history or missing remote
     heads require reconciliation; a verified submitted prefix with new input
     can continue on the recorded remote head. Background utility text
@@ -208,16 +213,20 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     response_pending_unknown`) without re-sending. Remote settlement disarms
     cancellation, reconciles the final assembly, and commits the updated row
     **before** final SSE/JSON delivery.
-  - Account, project, and conversation-graph ancestry (`current_node -> parent`
+  - Account, project, remote head presence (`remote_head_unavailable`), remote
+    generation activity (`generation_already_active` when `current_node` is
+    `in_progress`), and conversation-graph ancestry (`current_node -> parent`
     reaching the recorded head) are verified before continuing a stored
-    conversation; unreachable branches or conversation GET failures fail closed.
+    conversation; unreachable branches or conversation GET failures fail closed
+    with `executed: false`.
     An incompatible Codex input prefix without `previous_response_id` fails
     closed (`409 native_context_mismatch`) unless authorized by a verified
     compaction summary digest (`compact_summary_sha256`) or explicit
     `turn_metadata.fresh_chat_after_response_id` matching the current response
     ID, in which case a fresh ChatGPT chat inherits the bound account and
-    project. Unknown `reasoning.effort` values are rejected with HTTP 400
-    `invalid_reasoning_effort`.
+    project. Unknown `reasoning.effort` values — and contradictory thinking
+    efforts supplied with an explicit `-instant` model — are rejected before
+    dispatch (`400 invalid_reasoning_effort`, `executed: false`).
 - **Single-Turn MCP Execution & Context Bridge (`turn.rs` + `session.rs`):**
   All `/v1/responses` user turns dispatch as a single native ChatGPT
   `CompletionClient.startCompletionStream` request (identical to typing in the
@@ -263,34 +272,38 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     Codex developer/AGENTS.md boilerplate, omit MCP bridge guidance, route to
     `-instant` with no reasoning effort, and default to ChatGPT temporary chats
     (`history_and_training_disabled: true`, `is_do_not_remember: true`) so zero
-    permanent sidebar chats or `response_threads.json` entries are created.
+    permanent sidebar chats or per-session `bindings/` rows are created.
     Operators may optionally configure `history.utility_project_id` or
     `history.utility_project_name` (auto-created with
     `memory_scope: "project_v2"` for project-only memory isolation).
   - **3-tier automatic project routing:** Continuing chats keep their bound
     `project_id`. Fresh chats resolve in priority order: (1) explicit
     `turn_metadata.project_id` / `history.project_id` / `history.project_name`,
-    (2) cached `listProjects()` match derived from Codex `<cwd>` (collapsing
-    `/tmp`, `$PREFIX/tmp`, `$HOME`, `/` to shared project `"Codex"`), or
-    (3) `createProject` for the derived name when `history.auto_project = true`
-    (default).
+    (2) live `listProjects()` match derived from Codex `<cwd>` (preferring a
+    unique exact-case match before case-insensitive matching, failing closed on
+    ambiguity, truncation, or backend error, with no stale in-memory positive
+    cache across account switches; collapsing `/tmp`, `$PREFIX/tmp`, `$HOME`,
+    `/` to shared project `"Codex"`), or (3) `createProject` for the derived
+    name when `history.auto_project = true` (default).
 - **Local authenticated `/control/*` plane (for Slice 6 `@TermuxChatGPT`):**
   Every `/control/*` endpoint requires constant-time `Authorization: Bearer`
   authentication against `<state_dir>/control.token` (`0600`):
   - `GET /control/status`, `GET /control/viewer`, `POST /control/viewer/open`,
     `POST /control/host/restart`
-  - `GET /control/chats`, `GET /control/chats/{id}` (includes `binding` summary),
-    `PUT /control/chats/{id}/binding` (conditional Core thread / choice binding,
-    idempotent or HTTP 409 on conflict/precondition mismatch),
-    `POST /control/chats/{id}/rename`
+  - `GET /control/chats`, `GET /control/chats/{id}` (includes live `binding`
+    summary: `account`, `project`, `current_node`, `core`, `pending_lane`),
+    `PUT /control/chats/{id}/binding` (atomic write-once Core thread UUID
+    binding under a single lock hold; idempotent for the same UUID or HTTP 409
+    on conflict/precondition mismatch), `POST /control/chats/{id}/rename`
   - `GET /control/projects`, `GET /control/projects/{id}`, `POST /control/projects`
     (optional `memory_scope`: `"unset"` or `"project_v2"` for project-only memory)
   - `POST /control/send`, `POST /control/observe`, `POST /control/stop`
-    (multi-lane parallel execution keyed by `lane_id` / `chat_id`, up to 8
-    concurrent lanes; concurrent writes to the *same* `chat_id` still fail
-    closed with `generation_already_active`, while independent chats and
-    `/v1/responses` streams run and cancel in isolation without disturbing
-    sibling lanes)
+    (all pre-dispatch validation, rate-limit, and stop rejections report
+    `executed: false`; `POST /control/observe` distinguishes execution-level
+    `lane_id` lookup (`not_found` when untracked) from conversation-level
+    readiness and never classifies read failures, missing chat IDs, or
+    unrecognized `stream_status` values as `settled`; multi-lane parallel
+    execution up to 8 concurrent lanes with per-`chat_id` collision guard)
   - `GET /control/connectors`, `POST /control/connectors`,
     `POST /control/connectors/{id}/refresh` (programmatic zero-DOM custom MCP
     tunnel connector discovery, creation, noauth linking, action refresh,

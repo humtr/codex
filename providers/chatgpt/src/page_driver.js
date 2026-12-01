@@ -76,13 +76,23 @@
       ) {
         return null;
       }
+      cachedAppServicesOwner = owner;
     }
     const service = owner.appServices?.httpFetch;
     if (typeof service?.fetch !== "function" || typeof service?.cancel !== "function") {
       return null;
     }
-    cachedAppServicesOwner = owner;
     return service;
+  }
+
+  async function waitForAppHttpService(untilMs) {
+    for (;;) {
+      const service = await findAppHttpService();
+      if (service) return service;
+      const remaining = untilMs - Date.now();
+      if (remaining <= 0) return null;
+      await new Promise((r) => setTimeout(r, Math.min(150, remaining)));
+    }
   }
 
   async function appHostFetch(path, options = {}, timeoutMs = 15000) {
@@ -100,7 +110,10 @@
       ]);
     };
     try {
-      service = await withDeadline(findAppHttpService(), "app_host_fetch_timeout");
+      service = await withDeadline(
+        waitForAppHttpService(Math.min(endAt, Date.now() + 8000)),
+        "app_host_fetch_timeout"
+      );
       if (!service) throw new Error("app_host_http_service_unavailable");
       const init = {
         url: path,
@@ -661,9 +674,8 @@
   }
 
   function normalizeThinkingEffort(modelSlug, rawEffort) {
-    if (!rawEffort || typeof rawEffort !== "string") return undefined;
+    if (!rawEffort || typeof rawEffort !== "string") return { ok: true, wire: undefined };
     const slug = String(modelSlug || "").toLowerCase();
-    if (slug.includes("instant")) return undefined;
     const key = rawEffort.trim().toLowerCase();
     const map = {
       none: "zero",
@@ -679,7 +691,20 @@
       max: "max",
       ultra: "ultra",
     };
-    return map[key];
+    const mapped = map[key];
+    if (!mapped) {
+      return { ok: false, detail: `unsupported reasoning_effort '${rawEffort}'` };
+    }
+    if (slug.includes("instant")) {
+      if (mapped !== "zero") {
+        return {
+          ok: false,
+          detail: `instant model '${modelSlug}' does not support reasoning_effort '${rawEffort}'`,
+        };
+      }
+      return { ok: true, wire: undefined };
+    }
+    return { ok: true, wire: mapped };
   }
 
   function currentChatIdFromUrl() {
@@ -1211,6 +1236,14 @@
     if (opts.local_only && !matchedTurn) {
       return { state: "not_found", generating: false };
     }
+    if (requestedLaneId && !matchedTurn) {
+      return {
+        state: "not_found",
+        lane_id: requestedLaneId,
+        ...(requestedChatId ? { chat_id: requestedChatId } : {}),
+        generating: false,
+      };
+    }
     if (matchedTurn && matchedTurn.generating) {
       return {
         state: "in_progress",
@@ -1244,12 +1277,10 @@
     const chatId = requestedChatId || (matchedTurn && matchedTurn.chatId) || currentChatIdFromUrl();
     if (!chatId) {
       return {
-        state: "settled",
+        state: "unknown",
         ...(matchedTurn ? { lane_id: matchedTurn.laneId } : {}),
         chat_id: null,
         generating: false,
-        message_id: (matchedTurn && matchedTurn.messageId) || null,
-        assistant_text: (matchedTurn && matchedTurn.assistantText) || "",
       };
     }
 
@@ -1287,20 +1318,32 @@
         assistant_text: (matchedTurn && matchedTurn.assistantText) || "",
       };
     }
+    const SETTLED_STREAM_STATUSES = new Set(["COMPLETE", "IDLE", "NOT_STREAMING", "NONE"]);
+    if (!SETTLED_STREAM_STATUSES.has(remoteStreamStatus)) {
+      return {
+        state: "unknown",
+        ...(matchedTurn ? { lane_id: matchedTurn.laneId } : {}),
+        error: "stream_status_unknown",
+        detail: `unrecognized remote stream_status '${remoteStreamStatus}'`,
+        remote_stream_status: remoteStreamStatus,
+        chat_id: chatId,
+        generating: false,
+      };
+    }
 
     const rd = await readChat({ chat_id: chatId, limit: 10 });
-    if (rd.state === "error" && ["backend_http_429", "local_rate_limit"].includes(rd.error)) {
+    if (rd.state !== "ok") {
       return {
         state: "error",
         ...(matchedTurn ? { lane_id: matchedTurn.laneId } : {}),
-        error: rd.error,
-        detail: rd.detail || "Too many requests",
+        error: rd.error || "chat_read_failed",
+        detail: rd.detail || "failed to read conversation",
         ...(rd.retry_after ? { retry_after: rd.retry_after } : {}),
         chat_id: chatId,
         generating: false,
       };
     }
-    const lastA = rd.state === "ok" && Array.isArray(rd.messages)
+    const lastA = Array.isArray(rd.messages)
       ? [...rd.messages].reverse().find((m) => m.role === "assistant")
       : null;
     return {
@@ -1613,6 +1656,22 @@
         typeof convRes.json.current_node === "string" && convRes.json.current_node
           ? convRes.json.current_node
           : null;
+      if (!remoteNode) {
+        return preErr({
+          state: "error",
+          error: "remote_head_unavailable",
+          detail: "target conversation current_node is missing",
+          chat_id: chatId,
+        });
+      }
+      if (convRes.json.mapping?.[remoteNode]?.message?.status === "in_progress") {
+        return preErr({
+          state: "error",
+          error: "generation_already_active",
+          detail: "target conversation currently has an active remote generation",
+          chat_id: chatId,
+        });
+      }
       if (expectedHead && remoteNode !== expectedHead) {
         return preErr({
           state: "error",
@@ -1626,13 +1685,11 @@
         return preErr({ state: "error", error: "pinned_project_mismatch", detail: "target conversation belongs to a different project" });
       }
       if (!candidate) {
-        if (remoteNode) {
-          parentMessageId = remoteNode;
-        }
+        parentMessageId = remoteNode;
         if (!projectId && typeof convRes.json.gizmo_id === "string" && convRes.json.gizmo_id) {
           projectId = convRes.json.gizmo_id;
         }
-      } else if (remoteNode && remoteNode !== parentMessageId) {
+      } else if (remoteNode !== parentMessageId) {
         const missed = extractMissedRemoteTurns(convRes.json, parentMessageId);
         if (!missed.reached) {
           return preErr({
@@ -1656,14 +1713,15 @@
       typeof opts.reasoning_effort === "string" && opts.reasoning_effort.trim()
         ? opts.reasoning_effort.trim()
         : null;
-    const thinkingEffort = normalizeThinkingEffort(modelSlug, rawEffort);
-    if (rawEffort && !thinkingEffort && !modelSlug.toLowerCase().includes("instant")) {
+    const normalizedEffort = normalizeThinkingEffort(modelSlug, rawEffort);
+    if (!normalizedEffort.ok) {
       return preErr({
         state: "error",
         error: "invalid_reasoning_effort",
-        detail: `unsupported reasoning_effort '${rawEffort}'`,
+        detail: normalizedEffort.detail,
       });
     }
+    const thinkingEffort = normalizedEffort.wire;
     const isTemporary = opts.temporary === true;
 
     const userMsgId = newUuid();
@@ -1818,10 +1876,6 @@
     };
 
     const upsertProgressItem = (itemId, itemKind, rawText, committed, eligible = false, isPublicSummary = false) => {
-      if (candidate && typeof rawText === "string" && rawText.length > MAX_TEXT_CHARS) {
-        turn.error = { code: "native_content_bound", detail: "candidate output exceeds supported item length" };
-        return;
-      }
       const text = truncate(rawText);
       const existing = turn.items.get(itemId);
       if (existing?.committed) return;
@@ -1955,14 +2009,6 @@
         latestAnswers.delete(msgKey);
         return;
       }
-      if (candidate && raw.length > MAX_TEXT_CHARS) {
-        turn.error = { code: "native_content_bound", detail: "candidate answer exceeds supported item length" };
-        return;
-      }
-      if (utf8Bytes(raw) > MAX_FINAL_BYTES) {
-        turn.error = { code: "native_content_bound", detail: "answer exceeds 1 MiB UTF-8 limit" };
-        return;
-      }
       const isCommentary =
         msg.channel === "commentary" ||
         msg.metadata?.is_thinking_preamble_message === true ||
@@ -2045,8 +2091,13 @@
       let finalAnswerItems = [];
       if (rawAnswers.length > 0) {
         if (preserveText) {
-          finalAnswerItems = rawAnswers.map((a) => ({ id: a.id, kind: "answer", text: a.text, committed: true }));
-          turn.messageId = rawAnswers[rawAnswers.length - 1].msgKey;
+          const totalBytes = rawAnswers.reduce((sum, a) => sum + utf8Bytes(a.text), 0);
+          if (totalBytes > MAX_FINAL_BYTES) {
+            turn.error = { code: "native_content_bound", detail: "final answer exceeds 1 MiB UTF-8 limit" };
+          } else {
+            finalAnswerItems = rawAnswers.map((a) => ({ id: a.id, kind: "answer", text: a.text, committed: true }));
+            turn.messageId = rawAnswers[rawAnswers.length - 1].msgKey;
+          }
         } else {
           const uniqueTexts = [];
           const seen = new Set();
@@ -2096,15 +2147,20 @@
     };
 
     try {
-      if (turn.stopped) return { state: "stopped", lane_id: laneId };
-      if (Date.now() < retryAfterUntil) {
+      if (turn.stopped) {
+        turn.generating = false;
         turn.resolveDone();
-        return {
+        return preErr({ state: "stopped", lane_id: laneId });
+      }
+      if (Date.now() < retryAfterUntil) {
+        turn.generating = false;
+        turn.resolveDone();
+        return preErr({
           state: "error",
           error: "backend_http_429",
           detail: "Retry-After cooldown",
           retry_after: String(Math.ceil((retryAfterUntil - Date.now()) / 1000)),
-        };
+        });
       }
       if (missedRemoteSyncText && syncedRemoteNode) {
         upsertProgressItem(`sync:${chatId}:${syncedRemoteNode}`, "commentary", missedRemoteSyncText, true, false, false);
@@ -2113,23 +2169,25 @@
       if (turn.stopped || (limited && limited.cancelled)) {
         turn.generating = false;
         turn.resolveDone();
-        return { state: "stopped", lane_id: laneId };
+        return preErr({ state: "stopped", lane_id: laneId });
       }
       if (limited) {
         turn.error = { code: limited.error, detail: limited.text, retry_after: limited.retry_after };
+        turn.generating = false;
         turn.resolveDone();
-        return backendFailure(limited);
+        return preErr(backendFailure(limited));
       }
       if (Date.now() < retryAfterUntil) {
         const ra = String(remainingRetryAfterSecs());
         turn.error = { code: "backend_http_429", detail: "Retry-After cooldown", retry_after: ra };
+        turn.generating = false;
         turn.resolveDone();
-        return { state: "error", error: "backend_http_429", detail: "Retry-After cooldown", retry_after: ra };
+        return preErr({ state: "error", error: "backend_http_429", detail: "Retry-After cooldown", retry_after: ra });
       }
       if (turn.stopped) {
         turn.generating = false;
         turn.resolveDone();
-        return { state: "stopped", lane_id: laneId };
+        return preErr({ state: "stopped", lane_id: laneId });
       }
       turn.dispatched = true;
       const handle = await client.startCompletionStream({
@@ -2139,6 +2197,7 @@
         ...observeCompletion,
         onComplete: (result) => {
           if (turn.settled || turn.stopped) return;
+          turn.completedRemote = true;
           observeUsage(result?.usage);
           settleItems();
           turn.resolveDone();
@@ -2194,12 +2253,15 @@
     }
 
     if (turn.error) {
+      const remoteHead = turn.lastNodeId || turn.messageId || null;
       return {
         state: "error",
         lane_id: turn.laneId,
         error: turn.error.code,
         detail: turn.error.detail,
         chat_id: turn.chatId,
+        ...(turn.completedRemote ? { remote_settled: true } : {}),
+        ...(turn.completedRemote && remoteHead ? { remote_head: remoteHead } : {}),
         ...(turn.error.retry_after ? { retry_after: turn.error.retry_after } : {}),
         ...(observedIdentity ? { account_id: observedIdentity } : {}),
       };

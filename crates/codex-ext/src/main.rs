@@ -36,7 +36,6 @@ fn print_usage() {
          \x20                                           Switch provider on ~/.codex (new thread; works via !cdx provider)\n\
          \x20 cdx chat <CHAT_ID> [--prompt TEXT] [--model M] [--effort E] [--no-launch]\n\
          \x20                                           Attach/resume a ChatGPT chat in Codex TUI\n\
-         \x20 cdx bind-chat <CHAT_ID>                   Bind active CODEX_THREAD_ID to an existing ChatGPT chat\n\
          \x20 cdx profile <list|current|create|rename|delete|default> [...]\n\
          \x20                                           Manage OpenAI OAuth account profiles\n\
          \x20 cdx notify <show|set|test|emit> [...]     Configure/emit Termux:API notifications\n\
@@ -547,7 +546,6 @@ fn run_main(raw_args: Vec<OsString>) -> Result<i32, String> {
         Some("switch") => parse_switch_and_run(&paths, &str_args),
         Some("provider") => parse_provider_and_run(&paths, &str_args),
         Some("chat") => chat::run_chat_cli(&paths, &str_args),
-        Some("bind-chat") => chat::run_bind_chat_cli(&paths, &str_args),
         Some("profile") => run_profile_cli(&paths, &str_args),
         Some("notify") => run_notify_cli(&paths, &str_args),
         Some("status") => run_status_cli(&paths, &str_args),

@@ -3227,32 +3227,116 @@ wire_api = "responses"
         let map = crate::responses::ResponseThreadMap::default();
         let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver);
         assert_eq!(
-            map.resolve_project_by_name_scoped(&drv, "acct", "Codex", None)
+            map.resolve_project_by_name(&drv, "Codex", None)
                 .await
                 .unwrap()
                 .as_deref(),
             Some("p-cap")
         );
         assert_eq!(
-            map.resolve_project_by_name_scoped(&drv, "acct", "codex", None)
+            map.resolve_project_by_name(&drv, "codex", None)
                 .await
                 .unwrap()
                 .as_deref(),
             Some("p-low")
         );
         assert_eq!(
-            map.resolve_project_by_name_scoped(&drv, "acct", "CODEX", None)
+            map.resolve_project_by_name(&drv, "CODEX", None)
                 .await
                 .unwrap_err()
                 .code,
             "project_name_ambiguous"
         );
         assert_eq!(
-            map.resolve_project_by_name_scoped(&drv, "acct", "Dup", None)
+            map.resolve_project_by_name(&drv, "Dup", None)
                 .await
                 .unwrap_err()
                 .code,
             "project_name_ambiguous"
         );
+    }
+
+    #[test]
+    fn bind_chat_conditional_is_write_once_and_idempotent() {
+        let map = crate::responses::ResponseThreadMap::default();
+        let bound = map
+            .bind_chat_conditional(
+                "chat-1",
+                Some("acc-1"),
+                Some("proj-1"),
+                Some("head-1"),
+                Some("acc-1"),
+                Some("proj-1"),
+                Some("head-1"),
+                None,
+                "core-uuid-1",
+            )
+            .unwrap();
+        assert_eq!(bound.core_thread_id.as_deref(), Some("core-uuid-1"));
+
+        // Idempotent reuse of same UUID succeeds.
+        let again = map
+            .bind_chat_conditional(
+                "chat-1",
+                Some("acc-1"),
+                Some("proj-1"),
+                Some("head-1"),
+                Some("acc-1"),
+                Some("proj-1"),
+                Some("head-1"),
+                Some("core-uuid-1"),
+                "core-uuid-1",
+            )
+            .unwrap();
+        assert_eq!(again.core_thread_id.as_deref(), Some("core-uuid-1"));
+
+        // Rebinding an already-bound chat to a different Core UUID is rejected with 409.
+        let err = map
+            .bind_chat_conditional(
+                "chat-1",
+                Some("acc-1"),
+                Some("proj-1"),
+                Some("head-1"),
+                Some("acc-1"),
+                Some("proj-1"),
+                Some("head-1"),
+                Some("core-uuid-1"),
+                "core-uuid-2",
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "binding_conflict");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn control_send_validation_errors_report_executed_false() {
+        let state = crate::control::ControlState {
+            driver: MockDriver::new(json!({"state": "ok"})),
+            token: Arc::from("tok-123"),
+            threads: Arc::new(crate::responses::ResponseThreadMap::default()),
+            catalog_path: None,
+            model_cfg: Arc::new(crate::config::ModelConfig::default()),
+            live_models: crate::responses::new_live_model_set(Vec::<String>::new(), None),
+            parallel_tool_calls: false,
+        };
+        let app = crate::control::control_router(state);
+        let resp = oneshot(
+            app,
+            Request::builder()
+                .method("POST")
+                .uri("/control/send")
+                .header("authorization", "Bearer tok-123")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "prompt": "   " })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["executed"], json!(false));
+        assert_eq!(body["error"], json!("prompt_invalid"));
     }
 }

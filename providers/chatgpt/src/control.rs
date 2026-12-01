@@ -10,10 +10,10 @@ use crate::responses::{
     resolve_dispatch_model_and_effort, sync_catalog_from_status, validate_reasoning_effort,
     LiveModelSet, ResponseThreadMap,
 };
-use crate::session::{Choice, ThreadEntry};
+use crate::session::ThreadEntry;
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderMap},
+    http::{header, HeaderMap, StatusCode},
     routing::{get, post, put},
     Json, Router,
 };
@@ -176,10 +176,8 @@ fn binding_summary(
         "account": account.or_else(|| entry.and_then(|e| e.account_id.as_deref())),
         "project": project.or_else(|| entry.and_then(|e| e.project_id.as_deref())),
         "current_node": current_node
-            .or_else(|| entry.and_then(|e| e.remote_observed_head.as_deref()))
             .or_else(|| entry.and_then(|e| e.native.as_ref()?.remote_head.as_deref())),
         "core": entry.and_then(|e| e.core_thread_id.as_deref()),
-        "choice": entry.and_then(|e| e.choice.as_ref()),
         "pending_lane": entry.and_then(|e| e.sending.as_ref().map(|p| p.lane_id.as_str())),
     })
 }
@@ -239,17 +237,12 @@ struct ExpectedBinding {
     head: Option<String>,
     #[serde(default)]
     core: Option<String>,
-    #[serde(default)]
-    choice: Option<Choice>,
 }
 
 #[derive(Deserialize)]
 struct PutBindingBody {
     expected: ExpectedBinding,
-    #[serde(default)]
-    core: Option<String>,
-    #[serde(default)]
-    choice: Option<Choice>,
+    core: String,
 }
 
 async fn put_chat_binding(
@@ -265,17 +258,11 @@ async fn put_chat_binding(
             "invalid chat id",
         ));
     }
-    if let Some(ref cid) = body.core {
-        if !is_safe_control_id(cid) {
-            return Err(ProviderError::bad_request(
-                "invalid_core_thread_id",
-                "invalid core thread id",
-            ));
-        }
-    }
-    if let Some(ref ch) = body.choice {
-        validate_reasoning_effort(ch.requested_effort.as_deref())?;
-        validate_reasoning_effort(ch.wire_effort.as_deref())?;
+    if !is_safe_control_id(&body.core) {
+        return Err(ProviderError::bad_request(
+            "invalid_core_thread_id",
+            "invalid core thread id",
+        ));
     }
     let live = st
         .driver
@@ -301,9 +288,7 @@ async fn put_chat_binding(
         body.expected.project.as_deref(),
         body.expected.head.as_deref(),
         body.expected.core.as_deref(),
-        body.expected.choice.as_ref(),
-        body.core,
-        body.choice,
+        &body.core,
     )?;
     Ok(Json(json!({
         "state": "ok",
@@ -396,15 +381,27 @@ async fn create_project(
     Ok(Json(st.driver.create_project(params).await?))
 }
 
+fn pre_dispatch_bad_request(code: &str, detail: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "state": "error",
+            "executed": false,
+            "error": code,
+            "detail": detail,
+        })),
+    )
+}
+
 async fn send_message(
     State(st): State<ControlState>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<Json<Value>> {
+) -> Result<(StatusCode, Json<Value>)> {
     require_bearer(&headers, &st.token)?;
     if let Some(cid) = body.get("chat_id").and_then(Value::as_str) {
         if !is_safe_control_id(cid) {
-            return Err(ProviderError::bad_request(
+            return Ok(pre_dispatch_bad_request(
                 "invalid_chat_id",
                 "invalid chat_id",
             ));
@@ -412,7 +409,7 @@ async fn send_message(
     }
     if let Some(pid) = body.get("project_id").and_then(Value::as_str) {
         if !is_safe_control_id(pid) {
-            return Err(ProviderError::bad_request(
+            return Ok(pre_dispatch_bad_request(
                 "invalid_project_id",
                 "invalid project_id",
             ));
@@ -420,7 +417,7 @@ async fn send_message(
     }
     if let Some(lid) = body.get("lane_id").and_then(Value::as_str) {
         if !is_safe_control_id(lid) {
-            return Err(ProviderError::bad_request(
+            return Ok(pre_dispatch_bad_request(
                 "invalid_lane_id",
                 "invalid lane_id",
             ));
@@ -431,7 +428,7 @@ async fn send_message(
         .filter(|value| !value.is_null())
     {
         if !account.as_str().is_some_and(is_safe_control_id) {
-            return Err(ProviderError::bad_request(
+            return Ok(pre_dispatch_bad_request(
                 "invalid_expected_account_id",
                 "expected_account_id must be a valid account id",
             ));
@@ -439,21 +436,27 @@ async fn send_message(
     }
     if let Some(eh) = body.get("expected_head").and_then(Value::as_str) {
         if !is_safe_control_id(eh) {
-            return Err(ProviderError::bad_request(
+            return Ok(pre_dispatch_bad_request(
                 "invalid_expected_head",
                 "invalid expected_head",
             ));
         }
     }
     let requested_effort =
-        validate_reasoning_effort(body.get("reasoning_effort").and_then(Value::as_str))?;
-    let prompt = body
+        match validate_reasoning_effort(body.get("reasoning_effort").and_then(Value::as_str)) {
+            Ok(eff) => eff,
+            Err(err) => return Ok(pre_dispatch_bad_request(err.code, &err.detail)),
+        };
+    let Some(prompt) = body
         .get("prompt")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty() && s.len() <= 64 * 1024)
-        .ok_or_else(|| {
-            ProviderError::bad_request("prompt_invalid", "prompt must be non-empty <= 64 KiB")
-        })?;
+    else {
+        return Ok(pre_dispatch_bad_request(
+            "prompt_invalid",
+            "prompt must be non-empty <= 64 KiB",
+        ));
+    };
     let wait_ms = body
         .get("wait_ms")
         .and_then(Value::as_u64)
@@ -464,7 +467,7 @@ async fn send_message(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let (wire_model, wire_effort, choice) = if let Some(req_model) = requested_model {
+    let (wire_model, wire_effort) = if let Some(req_model) = requested_model {
         let known = st
             .live_models
             .read()
@@ -473,15 +476,9 @@ async fn send_message(
             .unwrap_or_default();
         let (wm, we) =
             resolve_dispatch_model_and_effort(req_model, requested_effort.as_deref(), &known);
-        let ch = Choice {
-            requested_model: req_model.to_owned(),
-            requested_effort: requested_effort.clone(),
-            wire_model: wm.clone(),
-            wire_effort: we.clone(),
-        };
-        (Some(wm), we, Some(ch))
+        (Some(wm), we)
     } else {
-        (None, requested_effort.clone(), None)
+        (None, requested_effort)
     };
     let mut payload = json!({
         "lane_id": body.get("lane_id"),
@@ -498,21 +495,7 @@ async fn send_message(
         payload["expected_head"] = json!(eh);
     }
     let res = st.driver.send_message(payload).await?;
-    if res.get("state").and_then(Value::as_str) == Some("settled") {
-        if let Some(cid) = res
-            .get("chat_id")
-            .and_then(Value::as_str)
-            .or_else(|| body.get("chat_id").and_then(Value::as_str))
-        {
-            let acct = res.get("account_id").and_then(Value::as_str);
-            let head = res
-                .get("remote_head")
-                .or_else(|| res.get("message_id"))
-                .and_then(Value::as_str);
-            st.threads.advance_control_send(acct, cid, head, choice);
-        }
-    }
-    Ok(Json(res))
+    Ok((StatusCode::OK, Json(res)))
 }
 
 async fn observe_chat(
