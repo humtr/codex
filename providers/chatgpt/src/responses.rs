@@ -221,6 +221,7 @@ pub async fn handle_responses_with_metadata(
             "prompt": "",
             "model": model,
             "reasoning_effort": effort,
+            "preserve_text": preserve_text,
             "native_candidate": {
                 "messages": util_messages,
                 "parent_message_id": parent
@@ -328,6 +329,7 @@ pub async fn handle_responses_with_metadata(
         "prompt": "",
         "model": model,
         "reasoning_effort": effort,
+        "preserve_text": preserve_text,
         "is_continuation": prior.is_some(),
         "native_candidate": {
             "messages": plan.messages,
@@ -354,6 +356,50 @@ pub async fn handle_responses_with_metadata(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn settle_and_commit(
+    driver_res: &Value,
+    assembly: &mut TurnAssembly,
+    encoder: &mut ResponsesEncoder,
+    projection_error: Option<crate::error::ProviderError>,
+    plan: Option<&TurnPlan>,
+    threads: &ResponseThreadMap,
+    session_key: Option<&str>,
+    effective_project_id: Option<String>,
+    cancel_guard: &mut CancelTurnGuard,
+) -> Result<(Vec<Value>, Value)> {
+    let remote_settled = driver_res.get("state").and_then(Value::as_str) == Some("settled");
+    let reconciled = assembly.reconcile_settled(driver_res);
+    if remote_settled
+        || reconciled
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.code != "chatgpt_response_in_progress")
+    {
+        cancel_guard.disarm();
+    }
+    let finished = match (reconciled, projection_error) {
+        (Err(err), _) => Err(err),
+        (Ok(()), Some(err)) => Err(err),
+        (Ok(()), None) => encoder.finish(assembly, driver_res),
+    };
+    if remote_settled {
+        if let Some(plan) = plan {
+            plan.commit(
+                threads,
+                session_key,
+                driver_res,
+                finished
+                    .as_ref()
+                    .ok()
+                    .map(|(_, response)| &response["output"]),
+                effective_project_id,
+            )?;
+        }
+    }
+    finished
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_responses_turn(
     driver: Arc<dyn DriverBackend>,
     threads: Arc<ResponseThreadMap>,
@@ -372,22 +418,17 @@ async fn dispatch_responses_turn(
         let _lease = lease;
         let mut cancel_guard = CancelTurnGuard::new(Arc::clone(&driver), lane_id);
         let driver_res = driver.send_message(send_payload).await?;
-        assembly.reconcile_settled(&driver_res)?;
-        cancel_guard.disarm();
-        let finished = encoder.finish(&mut assembly, &driver_res);
-        if let Some(plan) = &plan {
-            plan.commit(
-                &threads,
-                session_key.as_deref(),
-                &driver_res,
-                finished
-                    .as_ref()
-                    .ok()
-                    .map(|(_, response)| &response["output"]),
-                effective_project_id,
-            )?;
-        }
-        let (_, final_resp) = finished?;
+        let (_, final_resp) = settle_and_commit(
+            &driver_res,
+            &mut assembly,
+            &mut encoder,
+            None,
+            plan.as_ref(),
+            &threads,
+            session_key.as_deref(),
+            effective_project_id,
+            &mut cancel_guard,
+        )?;
         return Ok((StatusCode::OK, Json(final_resp)).into_response());
     }
 
@@ -462,34 +503,18 @@ async fn dispatch_responses_turn(
             while let Ok(event) = event_rx.try_recv() {
                 assembly.apply_event(event);
             }
-            match assembly.reconcile_settled(&settled) {
-                Ok(()) => {
-                    cancel.disarm();
-                }
-                Err(err) => {
-                    if err.code != "chatgpt_response_in_progress" {
-                        cancel.disarm();
-                    }
-                    return Err(err);
-                }
-            }
-            let finished = match projection_error {
-                Some(err) => Err(err),
-                None => encoder.finish(&mut assembly, &settled),
-            };
-            if let Some(plan) = &plan {
-                plan.commit(
-                    &threads,
-                    session_key.as_deref(),
-                    &settled,
-                    finished
-                        .as_ref()
-                        .ok()
-                        .map(|(_, response)| &response["output"]),
-                    effective_project_id,
-                )?;
-            }
-            finished.map(|(frames, _)| frames)
+            settle_and_commit(
+                &settled,
+                &mut assembly,
+                &mut encoder,
+                projection_error,
+                plan.as_ref(),
+                &threads,
+                session_key.as_deref(),
+                effective_project_id,
+                &mut cancel,
+            )
+            .map(|(frames, _)| frames)
         })();
         let frames = match result {
             Ok(frames) => frames,
@@ -812,74 +837,54 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settlement_keeps_unpublished_strict_answer_suffix() {
-        let mut enc = ResponsesEncoder::new("resp_legacy".into(), "gpt-6-2".into());
+    fn answer_drafts_are_held_until_settlement_and_emitted_last() {
+        let mut enc = ResponsesEncoder::new("resp_held".into(), "gpt-6-2".into());
         let mut assembly = TurnAssembly::default();
         assembly.upsert_text(
             "a".into(),
             StreamItemKind::Answer,
-            "Start".into(),
+            "Draft".into(),
             ContentState::Streaming,
         );
-        let frames = enc.flush_ready(&mut assembly).unwrap();
-        assert!(frames.iter().any(|f| f["delta"] == "Start"));
-        let settled = json!({"state": "settled", "assistant_text": "Start and finish."});
+        let live_frames = enc.flush_ready(&mut assembly).unwrap();
+        assert!(live_frames.is_empty());
+
+        let settled = json!({
+            "state": "settled",
+            "items": [
+                {"id": "c1", "kind": "commentary", "text": "Checking..."},
+                {"id": "a", "kind": "answer", "text": "Start <bold>Done</bold>"}
+            ]
+        });
         assembly.reconcile_settled(&settled).unwrap();
         let (frames, response) = enc.finish(&mut assembly, &settled).unwrap();
-        assert!(frames.iter().any(|f| f["delta"] == " and finish."));
-        assert_eq!(
-            response["output"][0]["content"][0]["text"],
-            "Start and finish."
-        );
+        assert!(frames
+            .iter()
+            .any(|f| f["type"] == "response.output_text.delta" && f["delta"] == "Start **Done**"));
+        let out = response["output"].as_array().unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["phase"], "commentary");
+        assert_eq!(out[1]["phase"], "final_answer");
+        assert_eq!(out[1]["content"][0]["text"], "Start **Done**");
     }
 
     #[test]
-    fn settled_answer_revision_checks_the_published_projection() {
-        for (raw, settled_text, succeeds) in [
-            ("Start <badge", "Start <bold>Done</bold>", true),
-            ("Original", "Revised", false),
-            ("Original", "", false),
+    fn commentary_only_and_output_unavailable_do_not_publish_final_answer() {
+        for settled in [
+            json!({
+                "state": "settled",
+                "output_unavailable": true,
+                "items": [{"id": "c1", "kind": "commentary", "text": "Only progress"}]
+            }),
+            json!({
+                "state": "settled",
+                "items": [{"id": "c1", "kind": "commentary", "text": "Only commentary"}]
+            }),
+            json!({"state": "settled", "items": []}),
         ] {
-            let mut enc = ResponsesEncoder::new("resp_revised".into(), "gpt-6-2".into());
             let mut assembly = TurnAssembly::default();
-            assembly.upsert_text(
-                "a".into(),
-                StreamItemKind::Answer,
-                raw.into(),
-                ContentState::Streaming,
-            );
-            let frames = enc.flush_ready(&mut assembly).unwrap();
-            assert!(frames
-                .iter()
-                .any(|f| f["type"] == "response.output_text.delta"));
-            // Mutable rewrite must not commit the old raw draft.
-            assembly.upsert_text(
-                "a".into(),
-                StreamItemKind::Answer,
-                settled_text.into(),
-                ContentState::Mutable,
-            );
-            assert!(enc.flush_ready(&mut assembly).unwrap().is_empty());
-            let items = if settled_text.is_empty() {
-                json!([])
-            } else {
-                json!([{"id":"a","kind":"answer","text":settled_text}])
-            };
-            let settled = json!({"state":"settled","items":items});
-            assembly.reconcile_settled(&settled).unwrap();
-            let result = enc.finish(&mut assembly, &settled);
-            if succeeds {
-                let (_, response) = result.unwrap();
-                assert_eq!(
-                    response["output"][0]["content"][0]["text"],
-                    "Start **Done**"
-                );
-            } else {
-                assert_eq!(
-                    result.unwrap_err().code,
-                    "chatgpt_output_prefix_inconsistent"
-                );
-            }
+            let err = assembly.reconcile_settled(&settled).unwrap_err();
+            assert_eq!(err.code, "chatgpt_output_unavailable");
         }
     }
 

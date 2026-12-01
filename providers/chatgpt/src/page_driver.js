@@ -24,6 +24,7 @@
 
   const DEFAULT_LIMIT = 20;
   const MAX_TEXT_CHARS = 65536;
+  const MAX_FINAL_BYTES = 1024 * 1024;
   const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
   function truncate(str, limit = MAX_TEXT_CHARS) {
@@ -707,11 +708,16 @@
   }
 
   function canExposeReasoning(msg) {
-    const role = msg && msg.author && msg.author.role;
+    const role = msg?.author?.role;
+    const meta = msg?.metadata;
     return Boolean(
       msg &&
       (role === "assistant" || role === "tool") &&
-      (!msg.recipient || msg.recipient === "all")
+      (!msg.recipient || msg.recipient === "all") &&
+      !meta?.is_visually_hidden_from_conversation &&
+      !meta?.is_visually_hidden_reasoning_group &&
+      meta?.summary_type !== "raw_cot" &&
+      meta?.reasoning_recap_type !== "hide_all"
     );
   }
 
@@ -786,6 +792,7 @@
       text: truncate(text),
       create_time: msg.create_time || null,
       model: (msg.metadata && msg.metadata.model_slug) || null,
+      effort: (msg.metadata && (msg.metadata.reasoning_effort || msg.metadata.thinking_effort)) || null,
     };
   }
 
@@ -1193,7 +1200,7 @@
         chat_id: matchedTurn.chatId || requestedChatId,
         generating: true,
         message_id: matchedTurn.messageId,
-        assistant_text: matchedTurn.assistantText,
+        assistant_text: "",
       };
     }
 
@@ -1734,78 +1741,36 @@
       return false;
     };
 
-    const msgTextItemId = new Map();
-    const committedMsgText = new Map();
-    const activeExtItemId = new Map();
-    const activeExtFullText = new Map();
-    const committedCommentaryTexts = new Set();
-    let lastCommittedCommentary = "";
-    let suffixSeq = 0;
+    const preserveText = opts.preserve_text === true;
+    const utf8Bytes = (str) => new TextEncoder().encode(str).byteLength;
+    const latestAnswers = new Map(); // msgKey -> { id, msgKey, text }
+    const publicSummaryParts = new Map(); // itemId -> text (genuine reasoning summaries, excl. MCP/recap)
+    const releasedCommentary = new Set();
 
-    const noteCommittedCommentary = (text) => {
-      const norm = typeof text === "string" ? text.trim() : "";
-      if (norm) {
-        committedCommentaryTexts.add(norm);
-        lastCommittedCommentary = norm;
-      }
-    };
+    const publishProgress = (item) =>
+      emitStream({
+        kind: "item_upsert",
+        item_id: item.id,
+        item_kind: item.kind,
+        text: item.text,
+        committed: item.committed,
+        streamable: Boolean(item.streamable),
+      });
 
-    const publishText = (item) => emitStream({
-      kind: "item_upsert", item_id: item.id, item_kind: item.kind,
-      text: item.text, committed: item.committed, streamable: Boolean(item.streamable),
-    });
-    const commitText = (item) => {
-      item.committed = true;
-      if (item.kind === "reasoning_summary") noteCommittedReasoning(item.text);
-      else {
-        if (item.msgKey) {
-          if (activeExtItemId.get(item.msgKey) === item.id) {
-            const full = activeExtFullText.get(item.msgKey);
-            if (typeof full === "string" && full) {
-              committedMsgText.set(item.msgKey, full);
-            }
-            activeExtItemId.delete(item.msgKey);
-            activeExtFullText.delete(item.msgKey);
-          } else if (!committedMsgText.has(item.msgKey)) {
-            committedMsgText.set(item.msgKey, item.text);
-          }
-        }
-        if (item.kind === "commentary") noteCommittedCommentary(item.text);
-      }
-      publishText(item);
-    };
     const removeDraft = (item) => {
       if (!item || item.committed) return;
-      if (item.streamable && item.kind !== "answer") {
-        // Preserve the existing reasoning-summary contract.
-        console.warn("provider: append-only item revised or removed");
-        commitText(item);
+      if (item.streamable) {
+        item.committed = true;
+        if (item.kind === "reasoning_summary") noteCommittedReasoning(item.text);
+        publishProgress(item);
       } else {
         turn.items.delete(item.id);
+        publicSummaryParts.delete(item.id);
         emitStream({ kind: "item_remove", item_id: item.id });
       }
     };
-    const commitPriorItemsForNewMessage = (currentMsgKey, promoteInterimAnswer = false) => {
-      let changedAnswer = false;
-      for (const item of turn.items.values()) {
-        if (item.committed || item.msgKey === currentMsgKey || item.kind === "tool_call") continue;
-        if (item.kind === "answer") {
-          if (!promoteInterimAnswer) continue;
-          // A draft may be a pre-tool report, despite channel=final. Once
-          // promoted to append-only, its published phase cannot change.
-          if (!item.streamable) {
-            item.kind = "commentary";
-            changedAnswer = true;
-          }
-        }
-        if (item.kind === "commentary" && committedCommentaryTexts.has(item.text.trim())) removeDraft(item);
-        else commitText(item);
-      }
-      if (changedAnswer) syncDerivedAssistantText();
-    };
 
-    const upsertTextItem = (itemId, itemKind, rawText, committed, msgKey = null,
-      promoteInterimAnswer = false, eligible = false) => {
+    const upsertProgressItem = (itemId, itemKind, rawText, committed, eligible = false, isPublicSummary = false) => {
       if (candidate && typeof rawText === "string" && rawText.length > MAX_TEXT_CHARS) {
         turn.error = { code: "native_content_bound", detail: "candidate output exceeds supported item length" };
         return;
@@ -1813,44 +1778,44 @@
       const text = truncate(rawText);
       const existing = turn.items.get(itemId);
       if (existing?.committed) return;
-      if (!text) { removeDraft(existing); return; }
-      if (msgKey !== null) commitPriorItemsForNewMessage(msgKey, promoteInterimAnswer);
-      if (itemKind === "reasoning_summary" && !existing && isDuplicateReasoning(text)) return;
-      if (itemKind === "commentary" && committed && committedCommentaryTexts.has(text.trim())) {
+      if (!text) {
         removeDraft(existing);
         return;
+      }
+      if (itemKind === "reasoning_summary" && !existing && isDuplicateReasoning(text)) return;
+      if (itemKind === "commentary" && committed) {
+        const norm = text.trim();
+        if (!norm || releasedCommentary.has(norm)) {
+          removeDraft(existing);
+          return;
+        }
+        releasedCommentary.add(norm);
       }
       const extendsPrior = existing?.kind === itemKind && text.startsWith(existing.text);
-      const revised = existing?.streamable && (!extendsPrior || (!eligible && !committed));
-      if (revised && itemKind !== "answer") {
+      if (existing?.streamable && (!extendsPrior || (!eligible && !committed))) {
         removeDraft(existing);
         return;
       }
-      // Retain the latest raw answer and its already-published phase. Rust
-      // holds non-append revisions until settlement and checks the projection.
-      const streamable = Boolean(existing?.streamable || (!committed && eligible && extendsPrior && text.length > existing.text.length));
-      if (existing && existing.kind === itemKind && existing.text === text && !committed && existing.streamable === streamable) return;
-      const item = { id: itemId, kind: itemKind, text, committed: Boolean(committed), msgKey, streamable };
-      turn.items.set(itemId, item);
-      if (committed) commitText(item);
-      else publishText(item);
-    };
-
-    const syncDerivedAssistantText = () => {
-      const answers = [];
-      for (const item of turn.items.values()) {
-        if (item.kind === "answer" && item.text) answers.push(item.text);
+      const streamable = Boolean(
+        itemKind === "reasoning_summary" &&
+          (existing?.streamable || (!committed && eligible && extendsPrior && text.length > existing.text.length))
+      );
+      if (existing && existing.kind === itemKind && existing.text === text && !committed && existing.streamable === streamable) {
+        return;
       }
-      turn.assistantText = truncate(answers.join("\n\n"));
+      const item = { id: itemId, kind: itemKind, text, committed: Boolean(committed), streamable };
+      turn.items.set(itemId, item);
+      if (isPublicSummary) publicSummaryParts.set(itemId, text);
+      if (committed && itemKind === "reasoning_summary") noteCommittedReasoning(text);
+      publishProgress(item);
     };
 
-    const isMessageCommitted = (msg) => Boolean(
-      (typeof msg.status === "string" && msg.status !== "in_progress") ||
-      msg.end_turn === true
-    );
+    const isMessageCommitted = (msg) =>
+      Boolean((typeof msg.status === "string" && msg.status !== "in_progress") || msg.end_turn === true);
 
     const recordMessage = (msg) => {
-      if (!msg || typeof msg !== "object" || turn.stopped) return;
+      if (!msg || typeof msg !== "object" || turn.stopped || turn.settled) return;
+      turn.hadStreamMessages = true;
       if (msg.id && msg.author?.role === "assistant") {
         turn.lastNodeId = msg.id;
       }
@@ -1858,84 +1823,71 @@
       const contentType = content?.content_type;
       const msgKey = String(msg.id || turn.messageId || `anon_${turn.items.size}`);
       const msgCommitted = isMessageCommitted(msg);
-      const publicReasoning = msg.metadata?.summary_type !== "raw_cot" &&
-        !msg.metadata?.is_visually_hidden_reasoning_group &&
-        !msg.metadata?.is_visually_hidden_from_conversation &&
-        msg.metadata?.reasoning_recap_type !== "hide_all";
 
       const mcpProgress = extractMcpProgressLabel(msg);
       if (mcpProgress) {
+        latestAnswers.delete(msgKey);
         if (msg.author?.role === "assistant" || msgCommitted) {
-          upsertTextItem(`mcp:${msgKey}`, "reasoning_summary", mcpProgress, msgCommitted, msgKey, false, true);
+          upsertProgressItem(`mcp:${msgKey}`, "reasoning_summary", mcpProgress, msgCommitted, true, false);
         }
         return;
       }
 
       if (contentType === "thoughts") {
+        latestAnswers.delete(msgKey);
         if (!canExposeReasoning(msg)) return;
         let emittedThought = false;
         if (Array.isArray(content.thoughts)) {
           const len = content.thoughts.length;
           for (const item of turn.items.values()) {
-            if (item.msgKey === msgKey && item.id.startsWith(`thought:${msgKey}:`) &&
-                Number(item.id.split(":").pop()) > len) removeDraft(item);
+            if (item.id.startsWith(`thought:${msgKey}:`) && Number(item.id.split(":").pop()) > len) {
+              removeDraft(item);
+            }
           }
           for (let i = 0; i < len; i++) {
             const entry = content.thoughts[i];
             const formatted = formatThoughtEntry(entry);
-            if (!formatted) { removeDraft(turn.items.get(`thought:${msgKey}:${i + 1}`)); continue; }
+            if (!formatted) {
+              removeDraft(turn.items.get(`thought:${msgKey}:${i + 1}`));
+              continue;
+            }
             emittedThought = true;
-            const thoughtCommitted = Boolean(
-              i + 1 < len || entry?.finished === true || msgCommitted
-            );
-            upsertTextItem(`thought:${msgKey}:${i + 1}`, "reasoning_summary", formatted, thoughtCommitted, msgKey, false, publicReasoning);
+            const thoughtCommitted = Boolean(i + 1 < len || entry?.finished === true || msgCommitted);
+            upsertProgressItem(`thought:${msgKey}:${i + 1}`, "reasoning_summary", formatted, thoughtCommitted, true, true);
           }
         } else {
-          const direct = formatThoughtEntry({
-            summary: content.summary,
-            content: content.content,
-            chunks: content.chunks,
-          });
-          if (direct) {
+          const direct = formatThoughtEntry({ summary: content.summary, content: content.content, chunks: content.chunks });
+          const fallback = direct || (extractRawPartsText(msg) || "").trim();
+          if (fallback) {
             emittedThought = true;
-            upsertTextItem(`thought:${msgKey}`, "reasoning_summary", direct, msgCommitted, msgKey, false, publicReasoning);
-          } else {
-            const rawParts = extractRawPartsText(msg);
-            if (rawParts && rawParts.trim()) {
-              emittedThought = true;
-              upsertTextItem(`thought:${msgKey}`, "reasoning_summary", rawParts.trim(), msgCommitted, msgKey, false, publicReasoning);
-            }
+            upsertProgressItem(`thought:${msgKey}`, "reasoning_summary", fallback, msgCommitted, true, true);
           }
         }
         if (!emittedThought) {
           const titles = extractVisibleReasoningTitles(msg);
           for (let i = 0; i < titles.length; i++) {
-            const titleCommitted = Boolean(i + 1 < titles.length || msgCommitted);
-            upsertTextItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], titleCommitted, msgKey, false, publicReasoning);
+            upsertProgressItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], Boolean(i + 1 < titles.length || msgCommitted), true, true);
           }
         }
         return;
       }
 
       if (contentType === "reasoning_recap") {
+        latestAnswers.delete(msgKey);
         if (!canExposeReasoning(msg)) return;
-        const recap = typeof content.content === "string"
-          ? content.content
-          : extractRawPartsText(msg);
+        const recap = typeof content.content === "string" ? content.content : extractRawPartsText(msg);
         if (typeof recap === "string" && recap.trim()) {
-          upsertTextItem(`recap:${msgKey}`, "reasoning_summary", recap.trim(), msgCommitted, msgKey, false, publicReasoning);
+          upsertProgressItem(`recap:${msgKey}`, "reasoning_summary", recap.trim(), msgCommitted, true, false);
         }
         return;
       }
 
       if (msg.channel === "analysis") {
-        if (!canExposeReasoning(msg) || msg.author?.role !== "assistant" ||
-            msg.metadata?.summary_type === "raw_cot" ||
-            msg.metadata?.is_visually_hidden_reasoning_group ||
-            msg.metadata?.is_visually_hidden_from_conversation) return;
+        latestAnswers.delete(msgKey);
+        if (!canExposeReasoning(msg) || msg.author?.role !== "assistant") return;
         const analysisText = extractRawPartsText(msg);
         if (analysisText && analysisText.trim()) {
-          upsertTextItem(`analysis:${msgKey}`, "reasoning_summary", analysisText.trim(), msgCommitted, msgKey, false, publicReasoning);
+          upsertProgressItem(`analysis:${msgKey}`, "reasoning_summary", analysisText.trim(), msgCommitted, true, true);
         }
         return;
       }
@@ -1943,86 +1895,44 @@
       if (canExposeReasoning(msg)) {
         const titles = extractVisibleReasoningTitles(msg);
         for (let i = 0; i < titles.length; i++) {
-          const titleCommitted = Boolean(i + 1 < titles.length || msgCommitted);
-          upsertTextItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], titleCommitted, msgKey, false, publicReasoning);
+          upsertProgressItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], Boolean(i + 1 < titles.length || msgCommitted), true, true);
         }
       }
 
-      if (!isVisibleAssistantMessage(msg)) return;
+      if (!isVisibleAssistantMessage(msg)) {
+        latestAnswers.delete(msgKey);
+        return;
+      }
       const raw = extractRawPartsText(msg);
-      if (raw === null) return;
+      if (raw === null || !raw.trim()) {
+        latestAnswers.delete(msgKey);
+        return;
+      }
       if (candidate && raw.length > MAX_TEXT_CHARS) {
         turn.error = { code: "native_content_bound", detail: "candidate answer exceeds supported item length" };
         return;
       }
-      if (msg.id) turn.messageId = msg.id;
+      if (utf8Bytes(raw) > MAX_FINAL_BYTES) {
+        turn.error = { code: "native_content_bound", detail: "answer exceeds 1 MiB UTF-8 limit" };
+        return;
+      }
       const isCommentary =
         msg.channel === "commentary" ||
         msg.metadata?.is_thinking_preamble_message === true ||
         msg.status === "finished_partial_completion" ||
         (msg.status === "finished_successfully" && msg.end_turn === false);
-      const targetKind = isCommentary ? "commentary" : "answer";
-      const targetCommitted = msgCommitted;
-
-      // Enforce one canonical item per ChatGPT message key: once a message has
-      // already been committed (e.g. promoted to commentary before a tool call),
-      // late status/closing snapshots of the same message never duplicate it;
-      // only genuine strict-suffix extensions emit an incremental follow-up item.
-      const priorCommitted = committedMsgText.get(msgKey);
-      if (priorCommitted !== undefined) {
-        const trimmedRaw = truncate(raw);
-        if (
-          !trimmedRaw ||
-          trimmedRaw === priorCommitted ||
-          trimmedRaw.trim() === priorCommitted.trim() ||
-          priorCommitted.startsWith(trimmedRaw)
-        ) {
-          return;
-        }
-        if (trimmedRaw.startsWith(priorCommitted)) {
-          const suffix = trimmedRaw.slice(priorCommitted.length).replace(/^\r?\n+/, "");
-          if (suffix.trim()) {
-            let extId = activeExtItemId.get(msgKey);
-            if (!extId) {
-              suffixSeq += 1;
-              extId = `${msgTextItemId.get(msgKey) || `answer:${msgKey}`}:ext:${suffixSeq}`;
-              activeExtItemId.set(msgKey, extId);
-            }
-            activeExtFullText.set(msgKey, trimmedRaw);
-            upsertTextItem(
-              extId,
-              targetKind,
-              suffix,
-              targetCommitted,
-              msgKey,
-              true,
-              !isCommentary && msg.channel === "final",
-            );
-            syncDerivedAssistantText();
-          }
-        }
+      if (isCommentary) {
+        latestAnswers.delete(msgKey);
+        upsertProgressItem(`commentary:${msgKey}`, "commentary", raw, msgCommitted, false, false);
         return;
       }
-
-      let canonicalId = msgTextItemId.get(msgKey);
-      if (!canonicalId) {
-        canonicalId = isCommentary ? `commentary:${msgKey}` : `answer:${msgKey}`;
-        msgTextItemId.set(msgKey, canonicalId);
-      } else if (isCommentary && canonicalId === `answer:${msgKey}`) {
-        const prev = turn.items.get(canonicalId);
-        if (prev && !prev.committed) {
-          removeDraft(prev);
-          canonicalId = `commentary:${msgKey}`;
-          msgTextItemId.set(msgKey, canonicalId);
-        }
-      }
-      upsertTextItem(canonicalId, targetKind, raw, targetCommitted, msgKey, true,
-        !isCommentary && msg.channel === "final");
-      syncDerivedAssistantText();
+      // Replace entire answer snapshot for this message ID; hold publication until onComplete.
+      latestAnswers.set(msgKey, { id: `answer:${msgKey}`, msgKey, text: raw });
     };
 
     let sawDecodedEvent = false;
     const handleStreamPayload = (cid, msg, isInput) => {
+      if (turn.settled || turn.stopped) return;
       if (typeof cid === "string" && cid) {
         if (candidate && turn.chatId && turn.chatId !== cid) {
           turn.error = { code: "native_chat_changed", detail: "stream changed its original conversation identity" };
@@ -2035,14 +1945,25 @@
       }
     };
     const observeUsage = (usage) => {
-      if (!usage || !Number.isSafeInteger(usage.input_tokens) || usage.input_tokens < 0 ||
-          !Number.isSafeInteger(usage.output_tokens) || usage.output_tokens < 0 ||
-          !Number.isSafeInteger(usage.input_tokens + usage.output_tokens)) return;
-      turn.usage = { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens,
-        total_tokens: usage.input_tokens + usage.output_tokens };
+      if (
+        !usage ||
+        !Number.isSafeInteger(usage.input_tokens) ||
+        usage.input_tokens < 0 ||
+        !Number.isSafeInteger(usage.output_tokens) ||
+        usage.output_tokens < 0 ||
+        !Number.isSafeInteger(usage.input_tokens + usage.output_tokens)
+      ) {
+        return;
+      }
+      turn.usage = {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        total_tokens: usage.input_tokens + usage.output_tokens,
+      };
     };
     const observeCompletion = {
       onDecodedEvent: (ev) => {
+        if (turn.settled || turn.stopped) return;
         sawDecodedEvent = true;
         if (!ev || typeof ev !== "object") return;
         activity();
@@ -2052,7 +1973,7 @@
         handleStreamPayload(cid, msg, ev?.isInputMessage === true);
       },
       onUpdate: (update) => {
-        if (sawDecodedEvent || !update || typeof update !== "object") return;
+        if (turn.settled || turn.stopped || sawDecodedEvent || !update || typeof update !== "object") return;
         activity();
         observeUsage(update.usage);
         if (update.type === "message" && update.message) {
@@ -2064,12 +1985,62 @@
     };
 
     const settleItems = () => {
-      const pending = Array.from(turn.items.values());
-      for (const item of pending) {
-        if (!item.committed) {
-          commitText(item);
+      if (turn.settled || turn.stopped) return;
+      turn.settled = true;
+      for (const item of Array.from(turn.items.values())) {
+        if (!item.committed && item.kind !== "answer") {
+          item.committed = true;
+          if (item.kind === "reasoning_summary") noteCommittedReasoning(item.text);
+          publishProgress(item);
         }
       }
+      const rawAnswers = Array.from(latestAnswers.values()).filter((a) => a.text && a.text.trim());
+      let finalAnswerItems = [];
+      if (rawAnswers.length > 0) {
+        if (preserveText) {
+          finalAnswerItems = rawAnswers.map((a) => ({ id: a.id, kind: "answer", text: a.text, committed: true }));
+          turn.messageId = rawAnswers[rawAnswers.length - 1].msgKey;
+        } else {
+          const uniqueTexts = [];
+          const seen = new Set();
+          let lastKey = null;
+          for (const a of rawAnswers) {
+            if (!seen.has(a.text)) {
+              seen.add(a.text);
+              uniqueTexts.push(a.text);
+            }
+            lastKey = a.msgKey;
+          }
+          const joined = uniqueTexts.join("\n\n");
+          if (utf8Bytes(joined) > MAX_FINAL_BYTES) {
+            turn.error = { code: "native_content_bound", detail: "final answer exceeds 1 MiB UTF-8 limit" };
+          } else {
+            finalAnswerItems = [{ id: rawAnswers[0].id, kind: "answer", text: joined, committed: true }];
+            turn.messageId = lastKey;
+          }
+        }
+      } else if (publicSummaryParts.size > 0) {
+        const pubSummary = Array.from(publicSummaryParts.values()).join("\n\n").trim();
+        if (pubSummary) {
+          finalAnswerItems = [{ id: "answer:public_summary", kind: "answer", text: pubSummary, committed: true }];
+        }
+      }
+
+      if (finalAnswerItems.length === 0 && !turn.error) {
+        turn.outputUnavailable = true;
+      }
+      for (const ans of finalAnswerItems) {
+        turn.items.set(ans.id, ans);
+        emitStream({
+          kind: "item_upsert",
+          item_id: ans.id,
+          item_kind: "answer",
+          text: ans.text,
+          committed: true,
+          streamable: false,
+        });
+      }
+      turn.assistantText = finalAnswerItems.map((a) => a.text).join("\n\n");
       emitStream({
         kind: "turn_completed",
         chat_id: turn.chatId,
@@ -2081,19 +2052,15 @@
       if (turn.stopped) return { state: "stopped", lane_id: laneId };
       if (Date.now() < retryAfterUntil) {
         turn.resolveDone();
-        return { state: "error", error: "backend_http_429", detail: "Retry-After cooldown",
-          retry_after: String(Math.ceil((retryAfterUntil - Date.now()) / 1000)) };
+        return {
+          state: "error",
+          error: "backend_http_429",
+          detail: "Retry-After cooldown",
+          retry_after: String(Math.ceil((retryAfterUntil - Date.now()) / 1000)),
+        };
       }
       if (missedRemoteSyncText && syncedRemoteNode) {
-        upsertTextItem(
-          `sync:${chatId}:${syncedRemoteNode}`,
-          "commentary",
-          missedRemoteSyncText,
-          true,
-          null,
-          false,
-          false,
-        );
+        upsertProgressItem(`sync:${chatId}:${syncedRemoteNode}`, "commentary", missedRemoteSyncText, true, false, false);
       }
       const limited = await sendBudget.acquire(() => turn.stopped);
       if (turn.stopped || (limited && limited.cancelled)) {
@@ -2124,22 +2091,23 @@
         turnTraceId: newUuid(),
         ...observeCompletion,
         onComplete: (result) => {
+          if (turn.settled || turn.stopped) return;
           observeUsage(result?.usage);
-          if (!turn.stopped) settleItems();
+          settleItems();
           turn.resolveDone();
         },
         onError: (err) => {
-          if (!turn.stopped) {
-            const code = err?.errorCode || (err?.responseStatus ? `backend_http_${err.responseStatus}` : "completion_stream_error");
-            const detail = err?.error || err?.message || String(err || "completion stream failed");
-            const is429 = err?.responseStatus === 429 || String(code) === "backend_http_429";
-            const retry_after = noteRetryAfter(err, is429);
-            turn.error = {
-              code: String(code),
-              detail: truncate(String(detail), 512),
-              ...(retry_after ? { retry_after } : {}),
-            };
-          }
+          if (turn.settled || turn.stopped) return;
+          turn.settled = true;
+          const code = err?.errorCode || (err?.responseStatus ? `backend_http_${err.responseStatus}` : "completion_stream_error");
+          const detail = err?.error || err?.message || String(err || "completion stream failed");
+          const is429 = err?.responseStatus === 429 || String(code) === "backend_http_429";
+          const retry_after = noteRetryAfter(err, is429);
+          turn.error = {
+            code: String(code),
+            detail: truncate(String(detail), 512),
+            ...(retry_after ? { retry_after } : {}),
+          };
           turn.resolveDone();
         },
       });
@@ -2169,7 +2137,9 @@
       try {
         await Promise.race([
           turn.donePromise,
-          new Promise((resolve) => { timer = setTimeout(resolve, waitMs); }),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, waitMs);
+          }),
         ]);
       } finally {
         clearTimeout(timer);
@@ -2194,29 +2164,25 @@
         lane_id: turn.laneId,
         chat_id: turn.chatId,
         message_id: turn.messageId,
-        assistant_text: turn.assistantText,
+        assistant_text: "",
         tool_calls: [],
         generating: true,
       };
     }
 
-    // If settled with a server conversation_id, zero native tool calls, and empty stream answers,
-    // fetch only an assistant message strictly AFTER this turn's userMsgId so previous-turn text
-    // can never leak into a tool-only or empty turn.
     const hasAnswerItem = [...turn.items.values()].some((item) => item.kind === "answer" && item.text);
-    if (!candidate && !hasAnswerItem && turn.chatId) {
+    if (!candidate && !hasAnswerItem && !turn.hadStreamMessages && turn.chatId) {
       const rd = await readChat({ chat_id: turn.chatId, limit: 10 });
       if (rd.state === "ok" && Array.isArray(rd.messages)) {
         const userIdx = rd.messages.findIndex((m) => m.id === userMsgId);
         if (userIdx >= 0) {
-          const lastA = [...rd.messages.slice(userIdx + 1)]
-            .reverse()
-            .find((m) => m.role === "assistant");
+          const lastA = [...rd.messages.slice(userIdx + 1)].reverse().find((m) => m.role === "assistant");
           if (lastA && lastA.text) {
             const fid = `answer:${lastA.id || "fallback"}`;
-            turn.items.set(fid, { id: fid, kind: "answer", text: truncate(lastA.text), committed: true });
+            turn.items.set(fid, { id: fid, kind: "answer", text: lastA.text, committed: true });
             turn.messageId = lastA.id;
-            syncDerivedAssistantText();
+            turn.assistantText = lastA.text;
+            turn.outputUnavailable = false;
           }
         }
       }
@@ -2240,7 +2206,7 @@
 
     const remoteHead = turn.lastNodeId || turn.messageId || null;
     const finalReasoningSummary = truncate(summaryParts.join("\n\n"));
-    const finalAssistantText = truncate(answerParts.join("\n\n"));
+    const finalAssistantText = answerParts.join("\n\n");
     turn.assistantText = finalAssistantText;
     return {
       state: turn.stopped ? "stopped" : "settled",
@@ -2250,6 +2216,7 @@
       ...(observedIdentity ? { account_id: observedIdentity } : {}),
       ...(candidate && remoteHead ? { remote_head: remoteHead } : {}),
       ...(turn.usage ? { usage: turn.usage } : {}),
+      ...(turn.outputUnavailable ? { output_unavailable: true } : {}),
       items: normalizedItems,
       reasoning_summary: finalReasoningSummary,
       assistant_text: finalAssistantText,

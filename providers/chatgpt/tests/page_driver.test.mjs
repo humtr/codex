@@ -271,7 +271,7 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
   assert.equal(first.state, "in_progress");
   assert.equal(first.generating, true);
   assert.equal(first.chat_id, "conv-live-9");
-  assert.equal(first.assistant_text, "Streaming chunk lane 1...");
+  assert.equal(first.assistant_text, "");
   assert.ok(first.lane_id);
 
   // Concurrent send to the SAME chat_id MUST fail closed with generation_already_active
@@ -288,7 +288,7 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
   assert.equal(second.state, "in_progress");
   assert.equal(second.generating, true);
   assert.equal(second.chat_id, "conv-live-10");
-  assert.equal(second.assistant_text, "Streaming chunk lane 2...");
+  assert.equal(second.assistant_text, "");
   assert.notEqual(second.lane_id, first.lane_id);
 
   // status() reports both active parallel lanes
@@ -301,9 +301,9 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
   const obs1 = await driver.observeChat({ chat_id: "conv-live-9" });
   const obs2 = await driver.observeChat({ chat_id: "conv-live-10" });
   assert.equal(obs1.state, "in_progress");
-  assert.equal(obs1.assistant_text, "Streaming chunk lane 1...");
+  assert.equal(obs1.assistant_text, "");
   assert.equal(obs2.state, "in_progress");
-  assert.equal(obs2.assistant_text, "Streaming chunk lane 2...");
+  assert.equal(obs2.assistant_text, "");
 
   // Targeted stopGeneration({ chat_id: "conv-live-9" }) stops ONLY Lane 1, keeping Lane 2 alive!
   const stopped1 = await driver.stopGeneration({ chat_id: "conv-live-9" });
@@ -318,7 +318,7 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
   // Lane 2 is STILL generating undisturbed
   const obs2After = await driver.observeChat({ chat_id: "conv-live-10" });
   assert.equal(obs2After.state, "in_progress");
-  assert.equal(obs2After.assistant_text, "Streaming chunk lane 2...");
+  assert.equal(obs2After.assistant_text, "");
 
   // Stop remaining lane via lane_id
   const stopped2 = await driver.stopGeneration({ lane_id: second.lane_id });
@@ -930,22 +930,16 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   const itemEvents = streamUpdates
     .filter((x) => x.kind === "item_upsert")
     .map((x) => [x.lane_id, x.item_id, x.item_kind, x.text, x.committed]);
+  // Before onComplete: zero private thoughts and zero premature answer items.
   assert.deepEqual(itemEvents, [
     ["lane", "thought:direct-parts", "reasoning_summary", "Direct thought line", true],
-    ["lane", "thought:raw:1", "reasoning_summary", "**RAW_COT_HEADING**\nPRIVATE_THOUGHT_BODY", true],
-    ["lane", "thought:hidden:1", "reasoning_summary", "**HIDDEN_HEADING**\nPRIVATE_THOUGHT_BODY", true],
-    ["lane", "recap:recap-hide", "reasoning_summary", "Thought for 3 seconds", true],
     ["lane", "analysis:analysis", "reasoning_summary", "Full analysis reasoning", true],
     ["lane", "thought:think:1", "reasoning_summary", "**Step 1 heading**\nPRIVATE_THOUGHT_BODY", true],
-    ["lane", "thought:think:2", "reasoning_summary", "**Checking**\nPRIVATE_THOUGHT_BODY", false],
     ["lane", "thought:think:2", "reasoning_summary", "**Checking files**\nPRIVATE_THOUGHT_BODY", true],
     ["lane", "thought:think:3", "reasoning_summary", "**Reviewing changes**\nLine A\nLine B", true],
     ["lane", "title:titled:0", "reasoning_summary", "Reading metadata title", true],
     ["lane", "recap:recap", "reasoning_summary", "Visible recap", true],
     ["lane", "commentary:pre-1", "commentary", "Step 1 preamble", true],
-    ["lane", "answer:ans-1", "answer", "Draft A", false],
-    ["lane", "answer:ans-1", "answer", "Replaced 한국어  text", false],
-    ["lane", "answer:ans-1", "answer", "  Final 한국어 🚀 answer\nLine 2", true],
   ]);
 
   callbacks.onComplete();
@@ -959,9 +953,6 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
     JSON.parse(JSON.stringify(settled.items)).map((x) => [x.kind, x.text]),
     [
       ["reasoning_summary", "Direct thought line"],
-      ["reasoning_summary", "**RAW_COT_HEADING**\nPRIVATE_THOUGHT_BODY"],
-      ["reasoning_summary", "**HIDDEN_HEADING**\nPRIVATE_THOUGHT_BODY"],
-      ["reasoning_summary", "Thought for 3 seconds"],
       ["reasoning_summary", "Full analysis reasoning"],
       ["reasoning_summary", "**Step 1 heading**\nPRIVATE_THOUGHT_BODY"],
       ["reasoning_summary", "**Checking files**\nPRIVATE_THOUGHT_BODY"],
@@ -1284,7 +1275,7 @@ test("live eligible snapshots grow before completion and retain revised settled 
   update("r", "analysis", "Looking now", "finished_successfully");
   for (const text of ["한", "한국어", "한국어 🚀"]) update("a", "final", text);
   const live = streamUpdates.filter((e) => e.streamable && !e.committed);
-  assert.deepEqual(live.map((e) => e.text), ["Looking", "Looking now", "한국어", "한국어 🚀"]);
+  assert.deepEqual(live.map((e) => e.text), ["Looking", "Looking now"]);
   update("a", "final", "rewritten");
   callbacks.onComplete({ usage: { input_tokens: 12, output_tokens: 3 } });
   const settled = await pending;
@@ -1418,10 +1409,11 @@ test("resumed extension after early commit reuses one ext item instead of duplic
   const settled = await driver.sendMessage({ lane_id: "ext-lane", prompt: "go", push_events: true });
   assert.equal(settled.state, "settled");
   const visible = settled.items.filter((i) => i.kind === "answer" || i.kind === "commentary");
-  assert.equal(visible.length, 3, `expected 3 items (initial + commentary + single resumed ext), got ${visible.length}`);
-  assert.equal(visible[0].text, "Part 1.");
-  assert.equal(visible[1].text, "Checking details...");
-  assert.equal(visible[2].text, "Part 2 grows completely.");
+  assert.equal(visible.length, 2, `expected 2 items (commentary + single complete final answer), got ${visible.length}`);
+  assert.equal(visible[0].kind, "commentary");
+  assert.equal(visible[0].text, "Checking details...");
+  assert.equal(visible[1].kind, "answer");
+  assert.equal(visible[1].text, "Part 1.\nPart 2 grows completely.");
 });
 
 test("continuation syncs advanced ChatGPT App current_node and surfaces missed turns as commentary", async () => {
@@ -1789,4 +1781,96 @@ test("stop remains in progress for pending handle and rejected owner stop", asyn
   assert.equal(attached.lane_id, "lane-stop-confirm");
   assert.equal(attached.chat_id, "conv-stop-confirm");
   assert.deepEqual(cancelCalls, ["stream-stop-confirm"]);
+});
+
+
+test("Phase 2: reclassification to commentary/hidden/empty clears prior answer and sets output_unavailable", async () => {
+  for (const [label, sequence, expectText, expectUnavailable] of [
+    [
+      "final->commentary",
+      [
+        { id: "m1", author: { role: "assistant" }, channel: "final", status: "finished_successfully", content: { content_type: "text", parts: ["DRAFT"] } },
+        { id: "m1", author: { role: "assistant" }, channel: "commentary", status: "finished_successfully", content: { content_type: "text", parts: ["PROGRESS"] } },
+      ],
+      "",
+      true,
+    ],
+    [
+      "final->empty",
+      [
+        { id: "m1", author: { role: "assistant" }, channel: "final", status: "finished_successfully", content: { content_type: "text", parts: ["DRAFT"] } },
+        { id: "m1", author: { role: "assistant" }, channel: "final", status: "finished_successfully", content: { content_type: "text", parts: [""] } },
+      ],
+      "",
+      true,
+    ],
+    [
+      "grow-then-shrink",
+      [
+        { id: "m1", author: { role: "assistant" }, channel: "final", status: "in_progress", content: { content_type: "text", parts: ["Short"] } },
+        { id: "m1", author: { role: "assistant" }, channel: "final", status: "in_progress", content: { content_type: "text", parts: ["Short and much longer"] } },
+        { id: "m1", author: { role: "assistant" }, channel: "final", status: "finished_successfully", content: { content_type: "text", parts: ["Shrunk final"] } },
+      ],
+      "Shrunk final",
+      false,
+    ],
+    [
+      "two-distinct-plus-duplicate-answers",
+      [
+        { id: "m1", author: { role: "assistant" }, channel: "final", status: "finished_successfully", content: { content_type: "text", parts: ["First answer"] } },
+        { id: "m2", author: { role: "assistant" }, channel: "final", status: "finished_successfully", content: { content_type: "text", parts: ["First answer"] } },
+        { id: "m3", author: { role: "assistant" }, channel: "final", status: "finished_successfully", content: { content_type: "text", parts: ["Second answer"] } },
+      ],
+      "First answer\n\nSecond answer",
+      false,
+    ],
+    [
+      "public-summary-only-fallback",
+      [
+        { id: "t1", author: { role: "assistant" }, status: "finished_successfully", content: { content_type: "thoughts", thoughts: [{ summary: "Plan", content: "Only summary", finished: true }] } },
+      ],
+      "**Plan**\nOnly summary",
+      false,
+    ],
+    [
+      "mcp-and-recap-only-no-synthetic-answer",
+      [
+        { id: "r1", author: { role: "assistant" }, status: "finished_successfully", content: { content_type: "reasoning_recap", content: "Worked for 4 seconds" } },
+      ],
+      "",
+      true,
+    ],
+  ]) {
+    const { driver, streamUpdates } = createMockEnv({
+      apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "acc-1" } } },
+      completionBehavior({ onDecodedEvent, onComplete }) {
+        for (const msg of sequence) {
+          onDecodedEvent({ update: { type: "message", conversationId: `c-${label}`, message: msg } });
+        }
+        // Late callback after onComplete must be ignored
+        onComplete({});
+        onDecodedEvent({
+          update: {
+            type: "message",
+            conversationId: `c-${label}`,
+            message: { id: "late", author: { role: "assistant" }, channel: "final", status: "finished_successfully", content: { content_type: "text", parts: ["LATE_LEAK"] } },
+          },
+        });
+        return { streamRequestId: `req-${label}` };
+      },
+    });
+    const res = await driver.sendMessage({ lane_id: `lane-${label}`, prompt: "go", push_events: true });
+    assert.equal(res.state, "settled", label);
+    assert.equal(res.assistant_text, expectText, label);
+    assert.equal(Boolean(res.output_unavailable), expectUnavailable, label);
+    assert.ok(!JSON.stringify(res).includes("LATE_LEAK"), label);
+    const answerUpserts = streamUpdates.filter((e) => e.kind === "item_upsert" && e.item_kind === "answer");
+    if (expectText) {
+      assert.equal(answerUpserts.length, 1, label);
+      assert.equal(answerUpserts[0].text, expectText, label);
+      assert.equal(answerUpserts[0].committed, true, label);
+    } else {
+      assert.equal(answerUpserts.length, 0, label);
+    }
+  }
 });

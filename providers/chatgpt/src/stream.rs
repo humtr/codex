@@ -118,6 +118,8 @@ pub struct AssembledItem {
     pub emitted: bool,
 }
 
+const MAX_FINAL_ANSWER_BYTES: usize = 1024 * 1024;
+
 #[derive(Default)]
 pub struct TurnAssembly {
     pub items: Vec<AssembledItem>,
@@ -140,17 +142,12 @@ impl TurnAssembly {
         if prev.is_empty() {
             return None;
         }
-        let trimmed = text.trim_start();
-        let rest = trimmed.strip_prefix(prev)?;
+        let rest = text.trim_start().strip_prefix(prev)?;
         if !rest.is_empty() && !rest.starts_with('\n') {
             return None;
         }
         let remainder = rest.trim_start_matches(['\r', '\n']);
-        if remainder.is_empty() {
-            None
-        } else {
-            Some(remainder.to_owned())
-        }
+        (!remainder.is_empty()).then(|| remainder.to_owned())
     }
 
     pub fn upsert_text(
@@ -158,8 +155,12 @@ impl TurnAssembly {
         id: String,
         kind: StreamItemKind,
         mut text: String,
-        state: ContentState,
+        mut state: ContentState,
     ) {
+        // Hold mutable/streaming answers until settlement so final_answer is published once at finish.
+        if kind == StreamItemKind::Answer && state != ContentState::Committed {
+            state = ContentState::Mutable;
+        }
         let committed = state == ContentState::Committed;
         if text.is_empty() && !committed {
             self.remove_mutable(&id);
@@ -172,9 +173,9 @@ impl TurnAssembly {
         {
             return;
         }
-        if !self.preserve_text && state != ContentState::Mutable {
+        if !self.preserve_text && committed {
             match kind {
-                StreamItemKind::Commentary if committed => {
+                StreamItemKind::Commentary => {
                     let norm = text.trim().to_owned();
                     if norm.is_empty() || !self.committed_commentaries.insert(norm.clone()) {
                         self.remove_mutable(&id);
@@ -183,15 +184,8 @@ impl TurnAssembly {
                     self.last_committed_commentary = Some(norm);
                 }
                 StreamItemKind::Answer => {
-                    if !committed
-                        && self.last_committed_commentary.as_ref().is_some_and(|prev| {
-                            prev.starts_with(text.trim_start()) || text.trim_start() == prev
-                        })
-                    {
-                        return;
-                    }
-                    if let Some(trimmed_answer) = self.strip_duplicate_commentary_prefix(&text) {
-                        text = trimmed_answer;
+                    if let Some(trimmed) = self.strip_duplicate_commentary_prefix(&text) {
+                        text = trimmed;
                     }
                 }
                 _ => {}
@@ -219,20 +213,10 @@ impl TurnAssembly {
                     (
                         AssembledContent::ReasoningSummary(old),
                         AssembledContent::ReasoningSummary(new),
-                    )
-                    | (AssembledContent::Answer(old), AssembledContent::Answer(new)) => {
-                        new.starts_with(old)
-                    }
+                    ) => new.starts_with(old),
                     _ => false,
                 };
-                if matches!(&existing.content, AssembledContent::Answer(_)) {
-                    // Ignore mutable revisions until settlement. A raw rewrite
-                    // can still extend the projected prefix; only the encoder
-                    // knows which bytes actually reached the consumer.
-                    if !committed && (!extends || state == ContentState::Mutable) {
-                        return;
-                    }
-                } else if !extends || state == ContentState::Mutable {
+                if !extends || state == ContentState::Mutable {
                     eprintln!("provider: append-only item revised; preserving published prefix");
                     existing.state = ContentState::Committed;
                     return;
@@ -252,10 +236,7 @@ impl TurnAssembly {
 
     pub fn remove_mutable(&mut self, id: &str) {
         for item in &mut self.items {
-            if item.id == id
-                && item.state == ContentState::Streaming
-                && !matches!(&item.content, AssembledContent::Answer(_))
-            {
+            if item.id == id && item.state == ContentState::Streaming {
                 eprintln!("provider: append-only item removed; preserving published prefix");
                 item.state = ContentState::Committed;
             }
@@ -276,18 +257,19 @@ impl TurnAssembly {
                 text,
                 committed,
                 streamable,
-            } => self.upsert_text(
-                item_id,
-                item_kind,
-                text,
-                if committed {
+            } => {
+                // Only reasoning summaries stream live; answers are held until reconcile_settled/finish.
+                let state = if item_kind == StreamItemKind::Answer {
+                    ContentState::Mutable
+                } else if committed {
                     ContentState::Committed
-                } else if streamable && item_kind != StreamItemKind::Commentary {
+                } else if streamable && item_kind == StreamItemKind::ReasoningSummary {
                     ContentState::Streaming
                 } else {
                     ContentState::Mutable
-                },
-            ),
+                };
+                self.upsert_text(item_id, item_kind, text, state);
+            }
             StreamEvent::ItemRemove { item_id } => self.remove_mutable(&item_id),
             StreamEvent::ToolCall { .. } => {}
         }
@@ -329,20 +311,24 @@ impl TurnAssembly {
             ));
         }
 
+        // Drop all uncommitted drafts; only settled authoritative items enter final output.
         self.items
             .retain(|item| item.state != ContentState::Mutable);
-        let committed_ids: HashSet<String> = self
-            .items
-            .iter()
-            .filter(|item| item.state == ContentState::Committed)
-            .map(|item| item.id.clone())
-            .collect();
+        for item in &mut self.items {
+            if item.state == ContentState::Streaming {
+                item.state = ContentState::Committed;
+            }
+        }
+        let committed_ids: HashSet<String> = self.items.iter().map(|item| item.id.clone()).collect();
 
+        let mut settled_answers: Vec<(String, String)> = Vec::new();
         if let Some(items) = driver_res.get("items").and_then(Value::as_array) {
-            let mut settled_answer_ids = HashSet::new();
             for entry in items {
                 let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
                 let text = entry.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
                 let item_id = entry
                     .get("id")
                     .and_then(Value::as_str)
@@ -350,33 +336,18 @@ impl TurnAssembly {
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("{kind}_{}", self.items.len()));
                 if kind == "answer" {
-                    settled_answer_ids.insert(item_id.clone());
+                    settled_answers.push((item_id, text.to_owned()));
+                    continue;
                 }
-                if committed_ids.contains(&item_id) || (text.is_empty() && kind != "answer") {
+                if committed_ids.contains(&item_id) {
                     continue;
                 }
                 let stream_kind = match kind {
                     "reasoning_summary" => StreamItemKind::ReasoningSummary,
                     "commentary" => StreamItemKind::Commentary,
-                    "answer" => StreamItemKind::Answer,
                     _ => continue,
                 };
-                self.upsert_text(
-                    item_id,
-                    stream_kind,
-                    text.to_owned(),
-                    ContentState::Committed,
-                );
-            }
-            // The authoritative items array may omit a removed answer. Do
-            // not promote its previously published raw draft into success.
-            for item in &mut self.items {
-                if item.state == ContentState::Streaming
-                    && matches!(&item.content, AssembledContent::Answer(_))
-                    && !settled_answer_ids.contains(&item.id)
-                {
-                    item.content = AssembledContent::Answer(String::new());
-                }
+                self.upsert_text(item_id, stream_kind, text.to_owned(), ContentState::Committed);
             }
         } else {
             let summary = driver_res
@@ -401,40 +372,36 @@ impl TurnAssembly {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if !assistant_text.is_empty() {
-                let mut answers = self
-                    .items
-                    .iter()
-                    .filter(|item| matches!(item.content, AssembledContent::Answer(_)));
-                let id = match (answers.next(), answers.next()) {
-                    (None, _) => Some("settled_answer".to_owned()),
-                    (Some(item), None) if item.state == ContentState::Streaming => {
-                        Some(item.id.clone())
-                    }
-                    _ => None,
-                };
-                if let Some(id) = id {
-                    self.upsert_text(
-                        id,
-                        StreamItemKind::Answer,
-                        assistant_text.to_owned(),
-                        ContentState::Committed,
-                    );
-                }
+                settled_answers.push(("settled_answer".to_owned(), assistant_text.to_owned()));
             }
         }
 
-        for item in &mut self.items {
-            if item.state == ContentState::Streaming {
-                item.state = ContentState::Committed;
+        // Emit settled answers LAST so final_answer always closes after all progress items.
+        for (item_id, text) in settled_answers {
+            if text.len() > MAX_FINAL_ANSWER_BYTES {
+                return Err(ProviderError::bad_request(
+                    "native_content_bound",
+                    "final answer exceeds 1 MiB UTF-8 limit",
+                ));
+            }
+            if !committed_ids.contains(&item_id) {
+                self.upsert_text(item_id, StreamItemKind::Answer, text, ContentState::Committed);
             }
         }
-        let has_reply = self.items.iter().any(|item| {
-            matches!(
-                item.content,
-                AssembledContent::Answer(_) | AssembledContent::Commentary(_)
-            )
-        });
-        if !has_reply {
+
+        let has_answer = self
+            .items
+            .iter()
+            .any(|item| matches!(&item.content, AssembledContent::Answer(t) if !t.is_empty()));
+        if !has_answer {
+            if driver_res.get("output_unavailable").and_then(Value::as_bool) == Some(true) {
+                return Err(ProviderError::unavailable(
+                    "chatgpt_output_unavailable",
+                    "ChatGPT turn completed without a publishable final answer",
+                ));
+            }
+            // Legacy fixture compatibility: when `items` had no explicit output_unavailable flag
+            // and a genuine reasoning summary exists, expose it; otherwise fail closed.
             let summary_text: String = self
                 .items
                 .iter()
@@ -444,6 +411,12 @@ impl TurnAssembly {
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n");
+            if summary_text.is_empty() {
+                return Err(ProviderError::unavailable(
+                    "chatgpt_output_unavailable",
+                    "ChatGPT turn completed without a publishable final answer",
+                ));
+            }
             self.upsert_text(
                 "settled_answer_fallback".to_owned(),
                 StreamItemKind::Answer,

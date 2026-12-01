@@ -1003,17 +1003,20 @@ mod tests {
                 .unwrap()
                 .0
         };
-        assert!(time("response.reasoning_summary_text.delta") < time("response.output_text.delta"));
-        assert!(time("response.output_text.delta") < time("response.completed"));
+        assert!(time("response.reasoning_summary_text.delta") < time("response.completed"));
         assert!(time("response.completed") >= Duration::from_secs(250));
-        for kind in [
-            "response.reasoning_summary_text.delta",
-            "response.output_text.delta",
-        ] {
-            let deltas: Vec<_> = observed.iter().filter(|(_, e)| e["type"] == kind).collect();
-            assert_eq!(deltas.len(), 2);
-            assert!(deltas[1].0 < time("response.completed"));
-        }
+        let rs_deltas: Vec<_> = observed
+            .iter()
+            .filter(|(_, e)| e["type"] == "response.reasoning_summary_text.delta")
+            .collect();
+        assert_eq!(rs_deltas.len(), 2);
+        assert!(rs_deltas[1].0 < time("response.completed"));
+        // Final answer is published once at settlement rather than mid-stream.
+        let out_deltas: Vec<_> = observed
+            .iter()
+            .filter(|(_, e)| e["type"] == "response.output_text.delta")
+            .collect();
+        assert_eq!(out_deltas.len(), 1);
         let response = &observed.last().unwrap().1["response"];
         assert!(response["usage"]["input_tokens"].as_u64().unwrap() > 0);
         assert!(response["usage"]["output_tokens"].as_u64().unwrap() > 0);
@@ -2203,11 +2206,11 @@ wire_api = "responses"
         let driver = MockDriver::new(json!({
             "state":"settled", "chat_id":"conv-revised", "account_id":"acct-revised",
             "remote_head":"head-revised",
-            "items":[{"id":"a","kind":"answer","text":"Revised"}],
+            "output_unavailable":true,
+            "items":[{"id":"c1","kind":"commentary","text":"Progress only"}],
             "test_delay_ms":5,
             "test_snapshots":[
-                {"item_id":"a","kind":"answer","text":"Original","committed":false,"streamable":true},
-                {"item_id":"a","kind":"answer","text":"Revised","committed":true}
+                {"item_id":"a","kind":"answer","text":"Original","committed":false,"streamable":true}
             ]
         }));
         let history = config::HistoryConfig {
@@ -2233,7 +2236,7 @@ wire_api = "responses"
             .filter_map(|line| line.strip_prefix("data: "))
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert!(events.iter().any(|e| e["delta"] == "Original"));
+        assert!(!events.iter().any(|e| e["delta"] == "Original"));
         assert!(!events.iter().any(|e| e["type"] == "response.completed"));
         let failed: Vec<_> = events
             .iter()
@@ -2242,7 +2245,7 @@ wire_api = "responses"
         assert_eq!(failed.len(), 1);
         assert_eq!(
             failed[0]["response"]["error"]["code"],
-            "chatgpt_output_prefix_inconsistent"
+            "chatgpt_output_unavailable"
         );
         let failed_id = failed[0]["response"]["id"].as_str().unwrap();
         let entry = threads.get("session:projection-fixture").unwrap();
@@ -2291,6 +2294,13 @@ wire_api = "responses"
             assert_eq!(err.code, code);
             assert!(driver.last_send.lock().unwrap().is_none());
         }
+        let driver = MockDriver::new(json!({
+            "state":"settled",
+            "chat_id":"conv-revised",
+            "account_id":"acct-revised",
+            "remote_head":"head-next",
+            "items":[{"id":"a2","kind":"answer","text":"Recovered answer"}]
+        }));
         let mut next = body;
         next["stream"] = json!(false);
         next["input"]
