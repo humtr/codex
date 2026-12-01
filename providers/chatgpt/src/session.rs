@@ -22,8 +22,8 @@ pub const THREAD_SCHEMA_VERSION: u32 = 9;
 pub const ACTIVATION_FENCE_VERSION: u32 = 3;
 mod activation_cutoff;
 pub use activation_cutoff::CutoffAction;
-mod rejected_context;
-pub use rejected_context::RejectedContext;
+mod undispatched_context;
+pub use undispatched_context::UndispatchedContext;
 const MAX_ORIGINAL_OPERATIONS: usize = 4096;
 const MAX_CURRENT_BINDINGS: usize = 4096;
 const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
@@ -894,6 +894,31 @@ impl OriginalResult {
     }
 }
 impl OriginalOperation {
+    // The frozen current lane has not crossed Native admission. Archived
+    // rejected attempts do not change the phase of a newly reserved retry.
+    fn is_pre_native(&self, data: &ThreadFile) -> bool {
+        self.intent.is_some()
+            && self.result.is_none()
+            && self.temporary_completed.is_none()
+            && !self.attempts.iter().any(|a| a.lane_id == self.lane_id)
+            && !data
+                .native_admissions
+                .iter()
+                .any(|a| a.lane_id == self.lane_id)
+            && !data
+                .native_selections
+                .iter()
+                .any(|r| r.lane_id == self.lane_id)
+            && !data
+                .native_rejections
+                .iter()
+                .any(|r| r.lane_id == self.lane_id)
+            && !data
+                .native_conflicts
+                .iter()
+                .any(|r| r.lane() == self.lane_id)
+    }
+
     fn owns_lane(&self, lane: &str) -> bool {
         self.lane_id == lane || self.attempts.iter().any(|a| a.lane_id == lane)
     }
@@ -1207,6 +1232,23 @@ impl<'a> ContinuationFence<'a> {
     }
 }
 impl ThreadFile {
+    // Shared live/cold activation view. An inactive frozen pre-Native
+    // reservation survives replacement without pretending it has a result.
+    fn pending_effects(&self) -> usize {
+        self.native_admissions.len()
+            + self
+                .originals
+                .iter()
+                .filter(|o| o.result.is_none() && !o.is_pre_native(self))
+                .count()
+            + self.project_creates.iter().filter(|r| !r.verified).count()
+            + self
+                .title_attempts
+                .iter()
+                .filter(|t| t.started && t.result.is_none())
+                .count()
+    }
+
     fn lane_fact_conflicted(&self, lane: &str) -> bool {
         self.native_conflicts.iter().any(|c| c.lane() == lane)
             || self.native_selections.iter().any(|r| {
@@ -1751,7 +1793,9 @@ impl ResponseThreadMap {
                 if data.thread_continuation_fenced(&request.thread_key)
                     || data.originals.iter().any(|o| {
                         o.request.same_thread(request)
-                            && (!o.request.same_authority(request) || o.result.is_none())
+                            && (!o.request.same_authority(request)
+                                || (o.result.is_none()
+                                    && o.undispatched_rejections(data).is_none()))
                     })
                 {
                     return Err(original_pending());
@@ -1836,25 +1880,7 @@ impl ResponseThreadMap {
             // An exact retry can resume the pre-native phase ONLY when
             // the durable original was frozen by this writer. No admission
             // means the native boundary was never granted (or legacy/unknown).
-            if original.intent.is_some()
-                && !data
-                    .native_admissions
-                    .iter()
-                    .any(|a| a.lane_id == original.lane_id)
-                && !data
-                    .native_selections
-                    .iter()
-                    .any(|r| r.lane_id == original.lane_id)
-                && !data
-                    .native_rejections
-                    .iter()
-                    .any(|r| r.lane_id == original.lane_id)
-                && !data
-                    .native_conflicts
-                    .iter()
-                    .any(|r| r.lane() == original.lane_id)
-                && original.temporary_completed.is_none()
-            {
+            if original.is_pre_native(data) {
                 if data.original_continuation_fenced(original) {
                     return Err(continuation_unavailable());
                 }
@@ -1981,11 +2007,7 @@ impl ResponseThreadMap {
             return Err(continuation_unavailable());
         }
         if &o.request != request
-            || (o.result.is_some() && !(retry && o.retryable_rejection(&data)))
-            || data
-                .native_admissions
-                .iter()
-                .any(|a| a.lane_id == o.lane_id)
+            || !(o.is_pre_native(&data) || (retry && o.retryable_rejection(&data)))
         {
             return Err(original_pending());
         }
@@ -2184,7 +2206,7 @@ impl ResponseThreadMap {
         owner: &crate::project::OwnerIdentity,
         intent: OriginalIntent,
         retry: bool,
-        rejected: Option<(&RejectedContext, &[Value])>,
+        undispatched: Option<(&UndispatchedContext, &[Value])>,
     ) -> Result<()> {
         if !intent.valid() {
             return Err(ProviderError::bad_request(
@@ -2207,9 +2229,13 @@ impl ResponseThreadMap {
                     return Err(original_pending());
                 }
             }
-            if let Some((proof, canonical)) = rejected {
-                let current =
-                    Self::rejected_context_for(next, request, evidence.map(|(e, _)| e), canonical)?;
+            if let Some((proof, canonical)) = undispatched {
+                let current = Self::undispatched_context_for(
+                    next,
+                    request,
+                    evidence.map(|(e, _)| e),
+                    canonical,
+                )?;
                 if current.as_ref() != Some(proof)
                     || evidence.is_none_or(|(_, tail)| tail != proof.end)
                     || intent.prior.as_ref() != Some(&proof.anchor)
@@ -2278,16 +2304,11 @@ impl ResponseThreadMap {
                     return Ok(true);
                 }
                 if &o.request == request
-                    && o.result.is_none()
+                    && o.is_pre_native(next)
                     && o.owner == *owner
                     && o.intent.as_ref() == Some(&comparison)
                     && o.lane_id == lane_id
                     && o.response_id == response_id
-                    && !next.native_admissions.iter().any(|a| a.lane_id == lane_id)
-                    && !next.native_selections.iter().any(|r| r.lane_id == lane_id)
-                    && !next.native_rejections.iter().any(|r| r.lane_id == lane_id)
-                    && !next.native_conflicts.iter().any(|r| r.lane() == lane_id)
-                    && o.temporary_completed.is_none()
                 {
                     return Ok(false);
                 }
@@ -2317,7 +2338,9 @@ impl ResponseThreadMap {
                 return Err(continuation_unavailable());
             }
             if history.iter().any(|o| {
-                !o.request.same_authority(request) || o.owner != *owner || o.result.is_none()
+                !o.request.same_authority(request)
+                    || o.owner != *owner
+                    || (o.result.is_none() && o.undispatched_rejections(next).is_none())
             }) {
                 return Err(ProviderError::unavailable(
                     "native_reconciliation_required",
@@ -2337,7 +2360,7 @@ impl ResponseThreadMap {
                 ));
             }
             let mut covered = Vec::new();
-            let latest = match rejected {
+            let latest = match undispatched {
                 Some((proof, _)) => history.iter().copied().find(|o| {
                     o.response_id == proof.anchor.response_id && o.lane_id == proof.anchor.lane_id
                 }),
@@ -3482,7 +3505,7 @@ impl ResponseThreadMap {
             "disk_schema":disk_schema,
             "state_identity":Self::state_path_identity(&path),
             "state_digest":digest.map(|d|d.iter().map(|b|format!("{b:02x}")).collect::<String>()),
-            "native_pending":data.native_admissions.len()+data.originals.iter().filter(|o|o.result.is_none()).count()+data.project_creates.iter().filter(|r|!r.verified).count()+data.title_attempts.iter().filter(|t|t.started&&t.result.is_none()).count(),"bind":bind}),
+            "native_pending":data.pending_effects(),"bind":bind}),
         )
     }
 
@@ -3592,15 +3615,11 @@ impl ResponseThreadMap {
     pub fn activation_status(&self) -> Value {
         let idle = self.active.lock().ok().is_some_and(|active| {
             active.is_empty()
-                && self.data.lock().ok().is_some_and(|data| {
-                    data.native_admissions.is_empty()
-                        && data.originals.iter().all(|o| o.result.is_some())
-                        && data.project_creates.iter().all(|r| r.verified)
-                        && data
-                            .title_attempts
-                            .iter()
-                            .all(|t| !t.started || t.result.is_some())
-                })
+                && self
+                    .data
+                    .lock()
+                    .ok()
+                    .is_some_and(|data| data.pending_effects() == 0)
         });
         let fenced = self
             .activation_permit()
@@ -6297,8 +6316,28 @@ pub(crate) mod native_receipt_tests {
         for prepare in [false, true] {
             let map = ResponseThreadMap::default();
             let (op, owner, intent, a, mut r) = w37_original_fixture_mode(&map, prepare, true);
-            map.reserve_original(&op, "resp", "retry", true, None, &owner, intent, true, None)
-                .unwrap();
+            map.reserve_original(
+                &op,
+                "resp",
+                "retry",
+                true,
+                None,
+                &owner,
+                intent.clone(),
+                true,
+                None,
+            )
+            .unwrap();
+            // The archived rejection belongs to the prior lane. The reserved
+            // retry has not been admitted and can exactly reenter without
+            // creating a third lane or forgetting that archived attempt.
+            assert!(map.original_result(&op).unwrap().is_none());
+            let resumed = map.original_resume_ids(&op, false).unwrap().unwrap();
+            assert_eq!(resumed.lane_id, "retry");
+            map.reserve_original(
+                &op, "resp", "retry", true, None, &owner, intent, false, None,
+            )
+            .unwrap();
             let mut b = admission("retry", Some(&op.thread_key));
             b.chat_id = None;
             b.expected_user_id = Some("user-fixture".into());

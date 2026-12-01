@@ -700,7 +700,11 @@ head is a rejection, not an automatic replacement parent.
 
 Known pre-native reservation/read/planning refusal can resume the identical
 original, with the same reserved response/lane/parent/input IDs, provided
-the recorded phase and frozen intent still match. Partial project creation
+the recorded phase and frozen intent still match. The current lane is
+pre-Native only when its frozen intent exists and it has no Native admission,
+selection, rejection, conflict or temporary completion. Archived positively
+rejected attempts do not change an explicitly reserved retry lane's phase.
+Partial project creation
 is not whole-operation no-effect. A nonce-correlated positive rejection
 with no stop or cooldown and the exact pre-effect class
 `native_selection_owner` or `native_preparation_unconfirmed` permits a
@@ -718,31 +722,49 @@ Other rejection classes, deadlines not yet qualified, accepted failure,
 stop, stream loss or unknown outcome do not authorize another native send.
 
 A later ordinary source-owned turn may continue an already bound conversation
-past a contiguous suffix of positively rejected Native operations. The common
+past a contiguous suffix of undispatched Originals: frozen pre-Native
+reservations or positively rejected Native operations. The common
 state owner derives this permission from the exact last settled Native receipt,
 account/user/project/head and completed canonical input prefix, plus every
 intervening ordinary Original's unchanged prior anchor, physical source,
 monotonically extending input digest and positively sourced genuine user IDs.
-Every retained attempt must have an exact nonce- and scope-correlated,
+Each reservation must retain existing-ID or unscoped intent; unresolved
+authorized project creation cannot establish this permission. Every retained attempt must have an exact nonce- and scope-correlated,
 non-stopped pre-dispatch rejection, with no accepted, pending, unknown or
 contradictory Native fact. Raw wire-only callers, utility or compaction history,
 missing source proof, changed bytes or scope, and unsupported intervening
 assistant, tool, developer or anonymous items do not establish this permission.
 
-The rejected source interval is rendered through the shared bounded historical
+The undispatched source interval is rendered through the shared bounded historical
 context projection, with its exact text, roles and source IDs explicitly quoted
 as nonacting data. Only positively new genuine users from the new current turn
 are active input. The ordinary completed-prefix and Native-head checks remain
 unchanged; this is not replacement-history or compaction adoption. Recompute the
 derived interval under the same reservation lock before admitting the new
 Original. Exact pre-native reentry excludes its own reservation and preserves
-its frozen candidate identities and digest. Retain all prior rejected Originals,
+its frozen candidate identities and digest. Retain all prior Originals,
 attempts, reasons, relative Retry-After values and coverage verbatim. A historical
 rejection does not assert whole-operation no-effect, expire a cooldown, retry an
 old operation or establish a new model choice: existing project facts remain,
 and the ordinary current selection, readiness, Native budget, preparation/ACK
 and contradiction fences still govern the new input. This creates no new ledger
 or stored schema field.
+
+The pre-Native phase fact remains attached to the historical Original after
+the current binding advances. It cannot authorize an exact old request from
+a stale parent: current canonical-prefix and full frozen-intent checks still
+apply. This continuation derivation requires a positively settled anchor;
+a first-turn reservation without such an anchor remains unavailable to a
+different subsequent turn. Decoding and preserving the unchanged schema
+does not imply that older writers implement this continuation behavior.
+
+The same phase classification governs live and cold activation quiescence.
+An inactive frozen pre-Native reservation does not require a fabricated
+terminal result before replacement. An active Responses lease, any current
+Native grant (including a retained current-lane admission in its attempt
+history), unresolved project creation or started unsettled title still blocks
+replacement. The read-only activation probe preserves all Original bytes;
+absence of an active admission projection cannot erase a retained grant.
 
 Persist the native terminal fact and canonical public response/input-prefix
 disposition in the same owner before terminal delivery. An exact retry after

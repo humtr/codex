@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 mod compaction_resume;
 mod hydration;
 mod mobility;
-mod rejected_context;
+mod undispatched_context;
 
 const GRAND: &str = "00000000-0000-4000-8000-000000000001";
 const PARENT: &str = "00000000-0000-4000-8000-000000000002";
@@ -78,6 +78,7 @@ fn write_copied(path: &Path, rows: &mut [Value], ordinal_boundary: bool) {
 
 struct Fixture {
     root: PathBuf,
+    cleanup: bool,
     state: PathBuf,
     rollout: PathBuf,
     owner: CoreOwnerFixture,
@@ -91,6 +92,9 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("lineage-{}", config::random_hex(6).unwrap()));
+        Self::at(root, true)
+    }
+    fn at(root: PathBuf, cleanup: bool) -> Self {
         config::ensure_private_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         let state = root.join("state");
@@ -116,6 +120,7 @@ impl Fixture {
         let router = original_fixture_router(store.clone(), driver.clone(), history.clone());
         Self {
             root,
+            cleanup,
             state,
             rollout,
             owner,
@@ -178,7 +183,9 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        if self.cleanup {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
     }
 }
 

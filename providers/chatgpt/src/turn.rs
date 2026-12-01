@@ -326,7 +326,7 @@ impl TurnPlan {
         active_connectors: &[String],
         mcp_cfg: &McpConfig,
         adoption_prefix: Option<usize>,
-        rejected: Option<&crate::session::RejectedContext>,
+        undispatched: Option<&crate::session::UndispatchedContext>,
     ) -> Result<Self> {
         Self::prepare_input(
             body,
@@ -338,7 +338,7 @@ impl TurnPlan {
             mcp_cfg,
             adoption_prefix,
             false,
-            rejected,
+            undispatched,
         )
     }
 
@@ -376,7 +376,7 @@ impl TurnPlan {
         mcp_cfg: &McpConfig,
         adoption_prefix: Option<usize>,
         utility: bool,
-        rejected: Option<&crate::session::RejectedContext>,
+        undispatched: Option<&crate::session::UndispatchedContext>,
     ) -> Result<Self> {
         let instructions = match body.get("instructions") {
             None | Some(Value::Null) => None,
@@ -526,14 +526,14 @@ impl TurnPlan {
                 Self::append_context(&mut messages, &canonical, import)?;
             }
         }
-        let active_start = if let Some(context) = rejected {
+        let active_start = if let Some(context) = undispatched {
             if utility
                 || adoption_prefix.is_some()
                 || previous.is_none_or(|entry| !context.matches_projection(entry, &canonical))
             {
                 return Err(ProviderError::unavailable(
                     "native_reconciliation_required",
-                    "rejected context does not preserve the committed prefix",
+                    "undispatched context does not preserve the committed prefix",
                 ));
             }
             Self::append_quoted_context(&mut messages, context.history())?;

@@ -466,8 +466,8 @@ async fn handle_responses_inner(
         None => None,
     };
     let canonical = crate::turn::canonical_input(&planning_body)?;
-    let rejected_context = match &original {
-        Some((request, _, _, _)) => threads.rejected_context(request, evidence, &canonical)?,
+    let undispatched_context = match &original {
+        Some((request, _, _, _)) => threads.undispatched_context(request, evidence, &canonical)?,
         None => None,
     };
     let mut plan = if utility {
@@ -493,7 +493,7 @@ async fn handle_responses_inner(
             &active_connectors,
             mcp_cfg,
             adoption_prefix,
-            rejected_context.as_ref(),
+            undispatched_context.as_ref(),
         )?
     } else {
         TurnPlan::prepare(
@@ -590,7 +590,7 @@ async fn handle_responses_inner(
                 temporary,
             },
             retry,
-            rejected_context
+            undispatched_context
                 .as_ref()
                 .map(|proof| (proof, canonical.as_slice())),
         )?;

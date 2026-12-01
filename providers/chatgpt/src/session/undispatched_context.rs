@@ -1,9 +1,9 @@
-//! Derived ordinary continuation across positively rejected Native attempts.
+//! Derived ordinary continuation across Originals with no Native dispatch.
 //! The existing state owner retains every Original; this view stores no new fact.
 use super::*;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct RejectedContext {
+pub struct UndispatchedContext {
     pub(super) anchor: OriginalHead,
     pub(super) owner: crate::project::OwnerIdentity,
     pub(super) start: usize,
@@ -14,7 +14,7 @@ pub struct RejectedContext {
     rejections: Vec<NativeRejection>,
     history: Vec<Value>,
 }
-impl RejectedContext {
+impl UndispatchedContext {
     pub fn end(&self) -> usize {
         self.end
     }
@@ -32,26 +32,80 @@ impl RejectedContext {
 fn unavailable() -> ProviderError {
     ProviderError::unavailable(
         "native_reconciliation_required",
-        "rejected original history lacks exact non-dispatch and source continuity",
+        "undispatched original history lacks exact non-dispatch and source continuity",
     )
 }
+
+impl OriginalOperation {
+    // This is an immutable fact about this Original and all its attempts,
+    // independent of the conversation's later current head. The full context
+    // proof below additionally joins its frozen anchor and source interval.
+    pub(super) fn undispatched_rejections<'a>(
+        &self,
+        data: &'a ThreadFile,
+    ) -> Option<Vec<&'a NativeRejection>> {
+        let intent = self.intent.as_ref()?;
+        let rejected = self.result.as_ref().is_some_and(|result| {
+            result.disposition == OriginalDisposition::NativeRejected
+                && self.attempts.iter().any(|a| a.lane_id == self.lane_id)
+        });
+        if self.request.purpose != crate::producer::Purpose::Ordinary
+            || intent.temporary
+            || self.temporary_completed.is_some()
+            || intent.prior.is_none()
+            || matches!(
+                intent.project_scope,
+                crate::producer::ProjectScope::AuthorizedCreate { .. }
+            )
+            || !(self.is_pre_native(data) || rejected)
+            || data.original_conflicted(self)
+            || data
+                .native_admissions
+                .iter()
+                .any(|a| self.owns_lane(&a.lane_id))
+            || data
+                .native_selections
+                .iter()
+                .any(|r| self.owns_lane(&r.lane_id))
+        {
+            return None;
+        }
+        self.attempts
+            .iter()
+            .map(|attempt| {
+                let mut found = data
+                    .native_rejections
+                    .iter()
+                    .filter(|r| r.lane_id == attempt.lane_id);
+                let rejection = found.next()?;
+                (found.next().is_none()
+                    && !rejection.stopped
+                    && !attempt.stop_confirmed
+                    && self.matches_attempt(attempt)
+                    && rejection.matches_admission(attempt))
+                .then_some(rejection)
+            })
+            .collect()
+    }
+}
+
 impl ResponseThreadMap {
-    pub fn rejected_context(
+    pub fn undispatched_context(
         &self,
         request: &crate::producer::OriginalRequest,
         evidence: Option<&crate::producer::ProducerEvidence>,
         canonical: &[Value],
-    ) -> Result<Option<RejectedContext>> {
+    ) -> Result<Option<UndispatchedContext>> {
         let data = self.data.lock().map_err(|_| original_pending())?;
-        Self::rejected_context_for(&data, request, evidence, canonical)
+        Self::undispatched_context_for(&data, request, evidence, canonical)
     }
 
-    pub(super) fn rejected_context_for(
+    pub(super) fn undispatched_context_for(
         data: &ThreadFile,
         request: &crate::producer::OriginalRequest,
         evidence: Option<&crate::producer::ProducerEvidence>,
         canonical: &[Value],
-    ) -> Result<Option<RejectedContext>> {
+    ) -> Result<Option<UndispatchedContext>> {
         use crate::producer::Purpose;
         // An exact pre-native reentry must not count its own reservation as
         // a predecessor, just as compaction adoption excludes that operation.
@@ -61,9 +115,10 @@ impl ResponseThreadMap {
             .filter(|o| o.request.same_thread(request) && !o.request.same_operation(request))
             .collect();
         if !history.last().is_some_and(|o| {
-            o.result
-                .as_ref()
-                .is_some_and(|r| r.disposition == OriginalDisposition::NativeRejected)
+            o.is_pre_native(data)
+                || o.result
+                    .as_ref()
+                    .is_some_and(|r| r.disposition == OriginalDisposition::NativeRejected)
         }) {
             return Ok(None);
         }
@@ -139,7 +194,7 @@ impl ResponseThreadMap {
         {
             return Err(unavailable());
         }
-        let mut proof = RejectedContext {
+        let mut proof = UndispatchedContext {
             anchor,
             owner: settled.owner.clone(),
             start: entry.input_len,
@@ -156,6 +211,7 @@ impl ResponseThreadMap {
         let mut seen = HashSet::new();
         for o in &history[pos + 1..] {
             let intent = o.intent.as_ref().ok_or_else(unavailable)?;
+            let rejections = o.undispatched_rejections(data).ok_or_else(unavailable)?;
             let input = intent.input.as_ref().ok_or_else(unavailable)?;
             let frozen = intent.physical_rollout.as_ref().ok_or_else(unavailable)?;
             let scope_matches = match &intent.project_scope {
@@ -169,18 +225,12 @@ impl ResponseThreadMap {
                 || !o.request.same_authority(request)
                 || o.request.turn_key == request.turn_key
                 || o.owner != proof.owner
-                || !o
-                    .result
-                    .as_ref()
-                    .is_some_and(|r| r.disposition == OriginalDisposition::NativeRejected)
-                || o.temporary_completed.is_some()
-                || intent.temporary
                 || intent.prior.as_ref() != Some(&proof.anchor)
                 || intent.parent != proof.anchor.head
                 || !scope_matches
                 || o.project
                     .as_ref()
-                    .is_none_or(|p| p.project_id != entry.project_id)
+                    .is_some_and(|p| p.project_id != entry.project_id)
                 || !physical.same_object(frozen)
                 || (o.request.window != request.window
                     && !o
@@ -188,35 +238,13 @@ impl ResponseThreadMap {
                         .window
                         .as_deref()
                         .is_some_and(|w| e.permits_hydration(w, frozen)))
-                || data.original_conflicted(o)
-                || o.attempts.is_empty()
-                || !o.attempts.iter().any(|a| a.lane_id == o.lane_id)
-                || data
-                    .native_selections
-                    .iter()
-                    .any(|r| o.owns_lane(&r.lane_id))
                 || input.len <= proof.end
                 || input.len > canonical.len()
                 || prefix_extend([0; 32], &canonical[..input.len]) != input.digest
             {
                 return Err(unavailable());
             }
-            for attempt in &o.attempts {
-                let mut found = data
-                    .native_rejections
-                    .iter()
-                    .filter(|r| r.lane_id == attempt.lane_id);
-                let rejection = found.next().ok_or_else(unavailable)?;
-                if found.next().is_some()
-                    || rejection.stopped
-                    || attempt.stop_confirmed
-                    || !o.matches_attempt(attempt)
-                    || !rejection.matches_admission(attempt)
-                {
-                    return Err(unavailable());
-                }
-                proof.rejections.push(rejection.clone());
-            }
+            proof.rejections.extend(rejections.into_iter().cloned());
             // Only exact, positively sourced genuine users can become this
             // historical range. Advancing the active tail never launders an
             // unsupported assistant, tool, developer or anonymous wire item.
