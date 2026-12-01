@@ -344,12 +344,23 @@ async fn legacy_first_new_original_resumes_its_own_pre_effect_failure() {
             Some(stock_meta("legacy", "new-turn", "user")),
         )
         .await;
-        assert_ne!(first.0, StatusCode::OK, "{failure}: {}", first.1);
-        assert_eq!(source.saved()["originals"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            source.saved()["entries"][0][1]["native"]["remote_head"],
-            "legacy-head"
-        );
+        let rejected = failure == "test_reject_first";
+        if rejected {
+            assert_ne!(first.0, StatusCode::OK, "{failure}: {}", first.1);
+            assert_eq!(
+                source.saved()["entries"][0][1]["native"]["remote_head"],
+                "legacy-head"
+            );
+            assert_eq!(driver.fixture_effects.load(Ordering::SeqCst), 0);
+        } else {
+            // The imported binding owns its project. A failed metadata read
+            // cannot block this first bound effect or create another Original.
+            assert_eq!(first.0, StatusCode::OK, "{failure}: {}", first.1);
+            assert_eq!(driver.fixture_project_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(driver.fixture_effects.load(Ordering::SeqCst), 1);
+        }
+        let frozen = source.saved();
+        assert_eq!(frozen["originals"].as_array().unwrap().len(), 1);
         let second = original_fixture_call(
             router,
             "fixture",
@@ -361,12 +372,21 @@ async fn legacy_first_new_original_resumes_its_own_pre_effect_failure() {
         .await;
         assert_eq!(second.0, StatusCode::OK, "{failure}: {}", second.1);
         let saved = source.saved();
+        if !rejected {
+            assert_eq!(second, first);
+            assert_eq!(saved, frozen);
+        }
         assert_eq!(saved["originals"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            saved["originals"][0]["response_id"],
+            frozen["originals"][0]["response_id"]
+        );
         assert_eq!(saved["native_selections"].as_array().unwrap().len(), 1);
         assert_eq!(driver.fixture_project_posts.load(Ordering::SeqCst), 0);
+        assert_eq!(driver.fixture_effects.load(Ordering::SeqCst), 1);
         assert_eq!(
             driver.fixture_calls.load(Ordering::SeqCst),
-            if failure == "test_reject_first" { 2 } else { 1 }
+            if rejected { 2 } else { 1 }
         );
     }
 }

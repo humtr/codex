@@ -594,8 +594,13 @@ async fn handle_responses_inner(
                 .as_ref()
                 .map(|proof| (proof, canonical.as_slice())),
         )?;
-        let project =
-            resolve_project(&threads, &driver, &identity, request, scope, utility).await?;
+        // A verified bound conversation already owns its project, including
+        // explicit unscoped. Native preparation rechecks that exact chat and
+        // project at dispatch; project-name metadata is not continuation authority.
+        let project = match bound_project {
+            Some(project) => project,
+            None => resolve_project(&threads, &driver, &identity, request, scope, utility).await?,
+        };
         threads.bind_original_project(request, project.clone())?;
         owner = Some(identity);
         project

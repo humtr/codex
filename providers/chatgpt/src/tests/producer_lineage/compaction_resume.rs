@@ -110,35 +110,64 @@ async fn exact_retry_uses_predecessor_not_the_pending_compaction_or_following_op
         reply[failure] = json!(true);
         set_driver(&mut fixture, reply);
         let first = send(&fixture, metadata.clone(), body.clone(), false).await;
-        assert_ne!(
-            first.0,
-            StatusCode::OK,
-            "after adoption/{failure}: {}",
-            first.1
-        );
+        let rejected = failure == "test_reject_first";
+        if rejected {
+            assert_ne!(
+                first.0,
+                StatusCode::OK,
+                "after adoption/{failure}: {}",
+                first.1
+            );
+            assert_eq!(fixture.driver.fixture_effects.load(Ordering::SeqCst), 0);
+        } else {
+            // After the checkpoint binds the destination, its project metadata
+            // is no longer an admission prerequisite. Exact restart replay must
+            // return this one completed effect without another Native send.
+            assert_eq!(
+                first.0,
+                StatusCode::OK,
+                "after adoption/{failure}: {}",
+                first.1
+            );
+            assert_eq!(
+                fixture.driver.fixture_project_reads.load(Ordering::SeqCst),
+                0
+            );
+            assert_eq!(fixture.driver.fixture_effects.load(Ordering::SeqCst), 1);
+            assert_eq!(fixture.messages().len(), 1);
+            assert_eq!(
+                fixture.messages()[0]["parts"],
+                json!(["Only this new task"])
+            );
+        }
         let frozen = saved(&fixture);
         assert_eq!(frozen["originals"].as_array().unwrap().len(), 2);
-        assert_eq!(fixture.calls(), usize::from(failure == "test_reject_first"));
+        assert_eq!(fixture.calls(), 1);
         fixture.restart().await;
         set_driver(
             &mut fixture,
             json!({"state":"settled","assistant_text":"new answer","remote_head":"after-adoption-restart"}),
         );
-        let (status, result) = send(
-            &fixture,
-            metadata.clone(),
-            body.clone(),
-            failure == "test_reject_first",
-        )
-        .await;
+        let (status, result) = send(&fixture, metadata.clone(), body.clone(), rejected).await;
         assert_eq!(status, StatusCode::OK, "after adoption/{failure}: {result}");
-        assert_eq!(fixture.calls(), 1);
-        assert_eq!(fixture.messages().len(), 1);
+        assert_eq!(fixture.calls(), usize::from(rejected));
         assert_eq!(
-            fixture.messages()[0]["parts"],
-            json!(["Only this new task"])
+            fixture.driver.fixture_effects.load(Ordering::SeqCst),
+            usize::from(rejected)
         );
+        if rejected {
+            assert_eq!(fixture.messages().len(), 1);
+            assert_eq!(
+                fixture.messages()[0]["parts"],
+                json!(["Only this new task"])
+            );
+        } else {
+            assert_eq!(result, first.1);
+        }
         let after = saved(&fixture);
+        if !rejected {
+            assert_eq!(after, frozen);
+        }
         assert_eq!(after["originals"].as_array().unwrap().len(), 2);
         assert_eq!(after["originals"][0], frozen["originals"][0]);
         assert_eq!(
@@ -154,6 +183,6 @@ async fn exact_retry_uses_predecessor_not_the_pending_compaction_or_following_op
             send(&fixture, metadata, body, false).await,
             (StatusCode::OK, result)
         );
-        assert_eq!(fixture.calls(), 1);
+        assert_eq!(fixture.calls(), usize::from(rejected));
     }
 }

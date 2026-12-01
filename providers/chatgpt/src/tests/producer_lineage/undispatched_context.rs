@@ -412,7 +412,7 @@ async fn pre_native_history_stays_context_after_two_new_turns_and_blocks_stale_r
             ),
         ] {
             s.start(turn, text);
-            s.driver(json!({"state":"settled","assistant_text":format!("{turn} result"),"remote_head":head}));
+            s.driver(json!({"state":"settled","assistant_text":format!("{turn} result"),"remote_head":head,"test_fail_project_read":true}));
             let (status, response) = s.send(turn).await;
             assert_eq!(
                 status,
@@ -421,6 +421,7 @@ async fn pre_native_history_stays_context_after_two_new_turns_and_blocks_stale_r
             );
             assert_eq!(s.f.calls(), 1);
             assert_eq!(s.f.driver.fixture_effects.load(Ordering::SeqCst), 1);
+            assert_eq!(s.f.driver.fixture_project_reads.load(Ordering::SeqCst), 0);
             let messages = s.f.messages();
             let active: Vec<_> = messages.iter().filter(|m| m["role"] == "user").collect();
             assert_eq!(active.len(), 1);
@@ -457,6 +458,53 @@ async fn pre_native_history_stays_context_after_two_new_turns_and_blocks_stale_r
         assert_eq!(s.f.driver.fixture_effects.load(Ordering::SeqCst), 0);
         assert_eq!(s.state(), settled);
     }
+}
+
+#[tokio::test]
+async fn bound_project_uses_binding_while_first_project_resolution_and_missing_anchor_stay_exact() {
+    let mut s = Sequence::new();
+    s.start("first", "First user needs configured project verification");
+    s.driver(
+        json!({"state":"settled","assistant_text":"first result","test_fail_project_read":true}),
+    );
+    let (status, _) = s.send("first").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(s.f.driver.fixture_project_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(s.f.calls(), 0);
+    assert_eq!(s.f.driver.fixture_effects.load(Ordering::SeqCst), 0);
+    let reserved = s.state();
+    // An exact pre-Native reentry still verifies the new configured project.
+    let (status, response) = s.send("first").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(s.f.driver.fixture_project_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(response["id"], reserved["originals"][0]["response_id"]);
+    s.finish("first", Some(&response));
+    s.start("next", "New user in the same bound conversation");
+    s.driver(json!({"state":"settled","assistant_text":"next result","remote_head":"next-head","test_fail_project_read":true}));
+    let (status, response) = s.send("next").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(s.f.driver.fixture_project_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(s.f.driver.fixture_effects.load(Ordering::SeqCst), 1);
+    let payload = s.f.driver.last_send.lock().unwrap().clone().unwrap();
+    assert_eq!(payload["project_id"], "p1");
+    assert_eq!(payload["strict_project"], true);
+    assert_eq!(payload["expected_account_id"], "acct-1");
+    assert_eq!(payload["expected_user_id"], "user-1");
+
+    let mut no_anchor = Sequence::new();
+    no_anchor.start("first", "Unestablished conversation");
+    no_anchor.driver(json!({"state":"settled","test_fail_project_read":true}));
+    assert_eq!(
+        no_anchor.send("first").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    no_anchor.finish("first", None);
+    let before = no_anchor.state();
+    no_anchor.start("later", "No settled anchor cannot be manufactured");
+    no_anchor.driver(json!({"state":"settled","assistant_text":"must not happen"}));
+    assert!(!no_anchor.send("later").await.0.is_success());
+    assert_eq!(no_anchor.f.calls(), 0);
+    assert_eq!(no_anchor.state(), before);
 }
 
 #[tokio::test]
@@ -845,7 +893,7 @@ async fn captured_pre_native_state_continues_after_explicit_fixture_rebase() {
             ["native_pending"]
             == 0
     );
-    s.driver(json!({"state":"settled","assistant_text":"captured fixture result","remote_head":format!("{fresh_turn}-head")}));
+    s.driver(json!({"state":"settled","assistant_text":"captured fixture result","remote_head":format!("{fresh_turn}-head"),"test_fail_project_read":true}));
     let (status, response) = s.f.send_metadata(metadata, s.input.clone()).await;
     assert!(
         status == StatusCode::OK,
@@ -853,6 +901,7 @@ async fn captured_pre_native_state_continues_after_explicit_fixture_rebase() {
     );
     assert_eq!(s.f.calls(), 1);
     assert_eq!(s.f.driver.fixture_effects.load(Ordering::SeqCst), 1);
+    assert_eq!(s.f.driver.fixture_project_reads.load(Ordering::SeqCst), 0);
     let messages = s.f.messages();
     let active: Vec<_> = messages.iter().filter(|m| m["role"] == "user").collect();
     assert_eq!(active.len(), 1);

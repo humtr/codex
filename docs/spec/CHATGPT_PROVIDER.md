@@ -634,7 +634,13 @@ product's final normal-delivery path.
     verified producer cwd may derive the target; wire metadata cannot silently
     change scope. An original assigned project receipt survives readback
     failure and exact continuation uses that ID, not a second POST or name
-    adoption. A missing assigned ID is uncertainty. Full project owner
+    adoption. A verified existing conversation binding owns its project,
+    including explicit unscoped; continuation does not repeat project-name
+    discovery or metadata reads. The Native preparation owner still freshly
+    verifies the exact account, conversation, project and frozen head before
+    dispatch and again after pacing. New configured or authorized-create
+    scope keeps its existing project resolution and reservation requirements.
+    A missing assigned ID is uncertainty. Full project owner
     arbitration/direct caller recovery remains a separate required closure.
 
 ### Responses original operation and producer authority
