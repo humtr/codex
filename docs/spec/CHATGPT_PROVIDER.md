@@ -350,8 +350,16 @@ product's final normal-delivery path.
     `Streaming` prefix. Commentary commits per message (finished status,
     `end_turn`, or turn settlement). An answer's Native snapshots remain
     revisable until the whole Native turn completes; a finished message is not
-    a second turn boundary. The Responses assembly buffers every answer,
-    including an early committed snapshot, until final Native availability and
+    a second turn boundary. One producer release rule applies to events, bounded
+    sends, and active-lane observations: committed items and append-only public
+    reasoning prefixes are released; mutable snapshots remain internal. A
+    source snapshot's progress can retain its Answer classification without
+    granting publication. Every same-identity non-Answer projection retires the
+    mutable Answer before kind-specific processing. Answer text and public
+    identity derive from the released item only after Native completion;
+    stopping an unfinished turn cannot release its drafts. This release is the
+    frozen public projection boundary, not proof of socket delivery. The
+    Responses assembly buffers every answer until final Native availability and
     output-format validation. Later snapshots replace the same unpublished
     answer with exact bytes, including across intervening commentary or private
     messages. A prior pre-tool draft may become commentary while unpublished;
@@ -396,8 +404,16 @@ product's final normal-delivery path.
       (`thoughts[*].summary`, explicitly visible direct summaries, visible
       reasoning titles and recaps), public commentary, answers and metadata-only
       tool progress are projected. Raw thought bodies, chunks and analysis
-      text are never projected. Withhold mutable text whose public status is
-      unconfirmed. A later visibility contradiction removes unpublished drafts;
+      text are never projected. CompletionClient reconstructs a complete message
+      before observation: a content-only delta retains its prior visibility
+      metadata, while an explicit replacement/removal changes that snapshot.
+      Classify the current snapshot once; no separate denied-identity history
+      may override it. The same classifier withholds mutable text whose public
+      status is unconfirmed in live and stored observations. The live caller
+      supplies its known mutability; saved legacy messages that omit status
+      retain their existing classification. An empty current text snapshot
+      replaces its old draft body instead of retaining stale
+      bytes. A later visibility contradiction removes unpublished drafts;
       a contradiction of already published output makes the public result
       unavailable, without invalidating an independently established native
       settlement or allowing the original effect to repeat.

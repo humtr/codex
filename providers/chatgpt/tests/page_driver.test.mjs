@@ -405,7 +405,8 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
   assert.equal(first.state, "in_progress");
   assert.equal(first.generating, true);
   assert.equal(first.chat_id, "conv-live-9");
-  assert.equal(first.assistant_text, "Streaming chunk lane 1...");
+  assert.equal(first.assistant_text, "");
+  assert.equal(first.message_id, null);
   assert.ok(first.lane_id);
 
   // Concurrent send to the SAME chat_id MUST fail closed with generation_already_active
@@ -422,7 +423,8 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
   assert.equal(second.state, "in_progress");
   assert.equal(second.generating, true);
   assert.equal(second.chat_id, "conv-live-10");
-  assert.equal(second.assistant_text, "Streaming chunk lane 2...");
+  assert.equal(second.assistant_text, "");
+  assert.equal(second.message_id, null);
   assert.notEqual(second.lane_id, first.lane_id);
 
   // status() reports both active parallel lanes
@@ -431,13 +433,13 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
   assert.equal(st.active_turn_count, 2);
   assert.equal(st.active_turns.length, 2);
 
-  // observeChat isolates each lane's partial stream cleanly
+  // Both observations retain lane identity and withhold mutable Answer bytes.
   const obs1 = await driver.observeChat({ chat_id: "conv-live-9" });
   const obs2 = await driver.observeChat({ chat_id: "conv-live-10" });
   assert.equal(obs1.state, "in_progress");
-  assert.equal(obs1.assistant_text, "Streaming chunk lane 1...");
+  assert.equal(obs1.assistant_text, "");
   assert.equal(obs2.state, "in_progress");
-  assert.equal(obs2.assistant_text, "Streaming chunk lane 2...");
+  assert.equal(obs2.assistant_text, "");
 
   // Targeted stopGeneration({ chat_id: "conv-live-9" }) stops ONLY Lane 1, keeping Lane 2 alive!
   const stopped1 = await driver.stopGeneration({ chat_id: "conv-live-9" });
@@ -452,7 +454,7 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
   // Lane 2 is STILL generating undisturbed
   const obs2After = await driver.observeChat({ chat_id: "conv-live-10" });
   assert.equal(obs2After.state, "in_progress");
-  assert.equal(obs2After.assistant_text, "Streaming chunk lane 2...");
+  assert.equal(obs2After.assistant_text, "");
 
   // Stop remaining lane via lane_id
   const stopped2 = await driver.stopGeneration({ lane_id: second.lane_id });
@@ -1850,15 +1852,17 @@ test("streaming projects only public summaries, titles, recaps, commentary and a
   decoded({ ...message("analysis", { content_type: "text", parts: ["Full analysis reasoning"] },
     undefined, { status: "finished_successfully" }), channel: "analysis" });
 
-  // 2. A hidden identity cannot become visible through omitted metadata.
+  // 2. Content-only deltas preserve visibility in the complete snapshots.
   decoded(message("hidden-revision", {content_type:"thoughts", thoughts:[thought("HIDDEN_REVISION", true)]},
     {is_visually_hidden_from_conversation:true}));
-  decoded(message("hidden-revision", {content_type:"thoughts", thoughts:[thought("HIDDEN_REVISION", true)]}));
+  decoded(message("hidden-revision", {content_type:"thoughts", thoughts:[thought("HIDDEN_REVISION", true)]},
+    {is_visually_hidden_from_conversation:true}));
   decoded(message("late-hidden", {content_type:"text",parts:["UNKNOWN_MUTABLE"]}, undefined,
     {status:"in_progress"}));
   decoded(message("late-hidden", {content_type:"text",parts:["HIDDEN_MUTABLE"]},
     {is_visually_hidden_from_conversation:true},{status:"finished_successfully"}));
-  decoded(message("late-hidden", {content_type:"text",parts:["HIDDEN_MUTABLE"]}, undefined,
+  decoded(message("late-hidden", {content_type:"text",parts:["HIDDEN_MUTABLE"]},
+    {is_visually_hidden_from_conversation:true},
     {channel:"final",status:"finished_successfully"}));
   decoded({...message("user-role", {content_type:"text",parts:["USER_ECHO"]}),author:{role:"user"}});
   decoded({...message("tool-role", {content_type:"text",parts:["TOOL_ECHO"]}),author:{role:"tool"}});
@@ -1904,15 +1908,11 @@ test("streaming projects only public summaries, titles, recaps, commentary and a
     .map((x) => [x.lane_id, x.item_id, x.item_kind, x.text, x.committed]);
   assert.deepEqual(itemEvents, [
     ["lane", "thought:think:1", "reasoning_summary", "Step 1 heading", true],
-    ["lane", "thought:think:2", "reasoning_summary", "Checking", false],
     ["lane", "thought:think:2", "reasoning_summary", "Checking files", true],
     ["lane", "thought:think:3", "reasoning_summary", "Reviewing changes", true],
     ["lane", "title:titled:0", "reasoning_summary", "Reading metadata title", true],
     ["lane", "recap:recap", "reasoning_summary", "Visible recap", true],
     ["lane", "commentary:pre-1", "commentary", "Step 1 preamble", true],
-    ["lane", "answer:ans-1", "answer", "Draft A", false],
-    ["lane", "answer:ans-1", "answer", "Replaced 한국어  text", false],
-    ["lane", "answer:ans-1", "answer", "  Final 한국어 🚀 answer\nLine 2", false],
   ]);
 
   callbacks.onComplete({reason:"done"});
@@ -1986,6 +1986,157 @@ test("streaming projects only public summaries, titles, recaps, commentary and a
     { id: "answer:a1", kind: "answer", text: "Final NS" },
   ]);
   assert.equal(nonStreamEnv.streamUpdates.length, 0);
+});
+
+test("one public release boundary retires replaced Answers across send, observe and stream", async () => {
+  for (const push_events of [false,true]) for (const lifetime of ["draft","growing","finished"])
+      for (const replacement of ["hidden","commentary","thoughts","reasoning_recap","progress"]) {
+    const label = `${push_events}/${lifetime}/${replacement}`;
+    let callbacks, ready;
+    const started = new Promise(resolve => { ready = resolve; });
+    const original = {id:"same",author:{role:"assistant"},recipient:"all",channel:"final",
+      status:"in_progress",end_turn:false,content:{content_type:"text",parts:["UNRELEASED"]}};
+    const env = createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"owner"}}},
+      completionBehavior(args) {
+        callbacks=args;
+        const emit=message=>args.onDecodedEvent({update:{type:"message",conversationId:"release-chat",message}});
+        emit(original);
+        if (lifetime === "growing") emit({...original,content:{content_type:"text",parts:["UNRELEASED growth"]}});
+        if (lifetime === "finished") emit({...original,status:"finished_successfully",end_turn:true});
+        ready();
+        return {streamRequestId:"release-fixture"};
+      }});
+    const pending=env.driver.sendMessage({prompt:"Task",lane_id:"release-lane",push_events,wait_ms:0});
+    await started;
+    if (!push_events) {
+      const active=await pending;
+      assert.equal(active.state,"in_progress",label);
+      assert.equal(active.assistant_text,"",label);
+      assert.equal(active.message_id,null,label);
+    }
+    for (const query of [{lane_id:"release-lane",local_only:true},{chat_id:"release-chat"}]) {
+      const active=await env.driver.observeChat(query);
+      assert.equal(active.state,"in_progress",label);
+      assert.equal(active.assistant_text,"",label);
+      assert.equal(active.message_id,null,label);
+    }
+    assert.ok(!JSON.stringify(env.streamUpdates).includes("UNRELEASED"),label);
+    const emit=message=>callbacks.onDecodedEvent({update:{type:"message",conversationId:"release-chat",message}});
+    const replacements={
+      hidden:{channel:"analysis",metadata:{is_user_visible:false},content:{content_type:"text",parts:["PRIVATE_BODY"]}},
+      commentary:{channel:"commentary",content:{content_type:"text",parts:["Public progress"]}},
+      thoughts:{content:{content_type:"thoughts",thoughts:[{summary:"Public progress",content:"PRIVATE_BODY",finished:true}]}},
+      reasoning_recap:{content:{content_type:"reasoning_recap",content:"Public progress"}},
+      progress:{recipient:"TermuxShell.termux_shell",content:{content_type:"code",text:'{"command":"PRIVATE_ARGUMENT"}'}},
+    };
+    emit({...original,status:"finished_successfully",end_turn:false,...replacements[replacement]});
+    emit({...original,id:"answer",status:"finished_successfully",end_turn:true,
+      content:{content_type:"text",parts:["Exact final 한국어 answer\n "]}});
+    assert.ok(!env.streamUpdates.some(e=>e.item_kind==="answer"),label);
+    callbacks.onComplete({reason:"done"});
+    const result=push_events ? await pending : await env.driver.observeChat({lane_id:"release-lane",local_only:true});
+    assert.equal(result.output_unavailable,false,label);
+    assert.equal(result.assistant_text,"Exact final 한국어 answer\n ",label);
+    assert.equal(result.message_id,"answer",label);
+    assert.equal(result.native_settlement.message_id,"answer",label);
+    if (push_events) {
+      assert.deepEqual(Array.from(result.items.filter(i=>i.kind==="answer"),i=>[i.id,i.text]),
+        [["answer:answer","Exact final 한국어 answer\n "]],label);
+      const answers=env.streamUpdates.filter(e=>e.item_kind==="answer");
+      assert.equal(answers.length,1,label);
+      assert.equal(answers[0].committed,true,label);
+      assert.equal(answers[0].streamable,false,label);
+    }
+    for (const marker of ["UNRELEASED","PRIVATE_BODY","PRIVATE_ARGUMENT"]) {
+      assert.ok(!JSON.stringify(result).includes(marker),`${label}/${marker}`);
+      assert.ok(!JSON.stringify(env.streamUpdates).includes(marker),`${label}/${marker}`);
+    }
+    assert.equal(env.startCalls.length,1,label);
+  }
+});
+
+test("empty or unconfirmed current snapshots cannot publish an obsolete Answer",async()=>{
+  for (const push_events of [false,true]) for (const replacement of ["empty_parts","empty_string","missing_text","unconfirmed"])
+      for (const successor of [false,true]) {
+    const initial={id:"same",author:{role:"assistant"},recipient:"all",channel:"final",status:"in_progress",
+      content:{content_type:"text",parts:["OBSOLETE_DRAFT_MUST_NOT_SURVIVE"]}};
+    const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"owner"}}},
+      completionBehavior(args){
+        queueMicrotask(()=>{
+          const emit=message=>args.onDecodedEvent({update:{type:"message",conversationId:"empty-chat",message}});
+          emit(initial);
+          const current={...initial,content:replacement==="missing_text" ? {content_type:"text"} :
+            {content_type:"text",parts:replacement==="empty_parts" ? [] : [""]}};
+          if (replacement==="unconfirmed") {
+            delete current.channel;
+            current.content.parts=["UNCONFIRMED_MUST_NOT_SURVIVE"];
+          }
+          emit(current);
+          if (successor) emit({...initial,id:"new-final",status:"finished_successfully",end_turn:true,
+            content:{content_type:"text",parts:["Actual later final"]}});
+          args.onComplete({reason:"done"});
+        });
+        return {streamRequestId:"empty-fixture"};
+      }});
+    const result=await env.driver.sendMessage({prompt:"Task",lane_id:"empty-lane",push_events,wait_ms:1000});
+    assert.equal(result.native_completed,true,replacement);
+    assert.equal(result.output_unavailable,!successor,replacement);
+    assert.equal(result.assistant_text,successor?"Actual later final":"",replacement);
+    assert.equal(result.message_id,successor?"new-final":replacement==="unconfirmed"?null:"same",replacement);
+    for (const marker of ["OBSOLETE_DRAFT_MUST_NOT_SURVIVE","UNCONFIRMED_MUST_NOT_SURVIVE"]) {
+      assert.ok(!JSON.stringify(result).includes(marker),replacement);
+      assert.ok(!JSON.stringify(env.streamUpdates).includes(marker),replacement);
+    }
+    assert.equal(env.startCalls.length,1,replacement);
+  }
+});
+
+test("stopping an unfinished turn cannot release its mutable Answer through the direct result",async()=>{
+  let callbacks, ready;
+  const started=new Promise(resolve=>{ready=resolve;});
+  const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"owner"}}},
+    completionBehavior(args){callbacks=args;setImmediate(ready);return {streamRequestId:"stop-draft"};}});
+  const pending=env.driver.sendMessage({prompt:"Task",lane_id:"stop-draft-lane",push_events:true});
+  await started;
+  for (const text of ["UNRELEASED","UNRELEASED growth"]) callbacks.onDecodedEvent({update:{type:"message",
+    conversationId:"stop-draft-chat",message:{id:"draft",author:{role:"assistant"},channel:"final",
+      status:"in_progress",content:{content_type:"text",parts:[text]}}}});
+  const stopped=await env.driver.stopGeneration({lane_id:"stop-draft-lane"});
+  assert.equal(stopped.state,"stopped");
+  const result=await pending;
+  assert.equal(result.state,"stopped");
+  assert.equal(result.native_completed,false);
+  assert.equal(result.assistant_text,"");
+  assert.equal(result.message_id,null);
+  assert.deepEqual(Array.from(result.items),[]);
+  assert.ok(!JSON.stringify(env.streamUpdates).includes("UNRELEASED"));
+  assert.equal(env.startCalls.length,1);
+  assert.equal(env.stopCalls.length,1);
+});
+
+test("a released reasoning prefix keeps the same visibility-conflict contract as committed progress",async()=>{
+  let callbacks, ready;
+  const started=new Promise(resolve=>{ready=resolve;});
+  const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"owner"}}},
+    completionBehavior(args){callbacks=args;ready();return {streamRequestId:"prefix"};}});
+  const pending=env.driver.sendMessage({prompt:"Task",lane_id:"prefix-lane",push_events:true});
+  await started;
+  const emit=message=>callbacks.onDecodedEvent({update:{type:"message",conversationId:"prefix-chat",message}});
+  for (const text of ["Checking","Checking files"]) emit({id:"progress",author:{role:"assistant"},
+    status:"in_progress",content:{content_type:"thoughts",thoughts:[{summary:text}]}});
+  assert.ok(env.streamUpdates.some(e=>e.streamable && !e.committed && e.text==="Checking files"));
+  emit({id:"progress",author:{role:"assistant"},channel:"analysis",status:"in_progress",
+    content:{content_type:"text",parts:["PRIVATE_AFTER_RELEASE"]}});
+  emit({id:"terminal",author:{role:"assistant"},channel:"final",status:"finished_successfully",end_turn:true,
+    content:{content_type:"text",parts:["Must not hide the contradiction"]}});
+  callbacks.onComplete({reason:"done"});
+  const result=await pending;
+  assert.equal(result.native_completed,true);
+  assert.equal(result.native_settlement.remote_head,"terminal");
+  assert.equal(result.output_unavailable,true);
+  assert.equal(result.assistant_text,"");
+  assert.deepEqual(Array.from(result.items),[]);
+  assert.ok(!JSON.stringify(env.streamUpdates).includes("PRIVATE_AFTER_RELEASE"));
 });
 
 test("visibility contradiction keeps native completion and makes public output unavailable",async()=>{
@@ -2102,29 +2253,33 @@ test("prepared and ordinary completions recover only their exact public head wit
   }
 });
 
-test("a denied public identity cannot authorize live or historical fallback when metadata disappears",async()=>{
+test("complete native snapshots share one visibility rule in live and historical output",async()=>{
   for (const candidate of [false,true]) for (const metadata of [
     {is_visually_hidden_from_conversation:true},
     {is_user_visible:false},
     {summary_type:"raw_cot"},
-  ]) for (const successor of [false,true]) {
+  ]) for (const replacement of [false,true]) {
     let reads=0;
-    const hidden={id:"denied-answer",author:{role:"assistant"},recipient:"all",channel:"final",
+    const message={id:"same-answer",author:{role:"assistant"},recipient:"all",channel:"final",
       status:"finished_successfully",end_turn:true,
-      content:{content_type:"text",parts:["SYNTHETIC_PRIVATE_MUST_STAY_PRIVATE"]}};
-    const visible={...hidden,id:"public-successor",content:{content_type:"text",parts:["Independent public answer"]}};
+      content:{content_type:"text",parts:["Exact public replacement"]}};
+    const current=replacement ? message : {...message,metadata,
+      content:{content_type:"text",parts:["CURRENT_PRIVATE_MUST_STAY_PRIVATE"]}};
     const apiMap={"GET /backend-api/me":{status:200,body:{id:"owner-user",account_id:"owner-account"}},
       "GET /backend-api/conversation/privacy-chat":{status:200,body:()=>{
         reads++;
-        return {conversation_id:"privacy-chat",current_node:successor?visible.id:hidden.id,gizmo_id:null,
-          mapping:{[hidden.id]:{parent:null,message:hidden},[visible.id]:{parent:hidden.id,message:visible}}};
+        return {conversation_id:"privacy-chat",current_node:current.id,gizmo_id:null,
+          mapping:{[current.id]:{parent:null,message:current}}};
       }}};
     const env=createMockEnv({apiMap,completionBehavior(args){
       queueMicrotask(()=>{
         const emit=message=>args.onDecodedEvent({update:{type:"message",conversationId:"privacy-chat",message}});
-        emit({...hidden,status:"in_progress",end_turn:false,metadata});
-        emit(hidden); // Omitted metadata is not a new public declaration.
-        if(successor)emit(visible);
+        emit({...message,status:"in_progress",end_turn:false,metadata,
+          content:{content_type:"text",parts:["EARLIER_PRIVATE_MUST_STAY_PRIVATE"]}});
+        // Native delta decoding preserves metadata on a content-only patch.
+        // Only an explicit removal/replacement produces a full snapshot
+        // without those flags. No sticky Provider ledger can override it.
+        emit(current);
         args.onComplete({reason:"done"});
       });
       return {streamRequestId:"privacy-fixture"};
@@ -2132,17 +2287,19 @@ test("a denied public identity cannot authorize live or historical fallback when
     const live=await env.driver.sendMessage({lane_id:"privacy-lane",owner_receipt_nonce:"privacy-nonce",push_events:true,
       ...(candidate ? {native_candidate:{parent_message_id:"privacy-parent",messages:[{id:"privacy-input",role:"user",parts:["Task"]}]}} : {prompt:"Task"})});
     assert.equal(live.native_completed,true);
-    assert.equal(live.native_settlement.message_id,successor?visible.id:null);
-    assert.equal(live.output_unavailable,!successor);
-    assert.equal(live.assistant_text,successor?"Independent public answer":"");
-    assert.equal(reads,0,"a denied identity cannot trigger readback to promote itself");
-    assert.ok(!JSON.stringify(live).includes("SYNTHETIC_PRIVATE_MUST_STAY_PRIVATE"));
-    assert.ok(!JSON.stringify(env.streamUpdates).includes("SYNTHETIC_PRIVATE_MUST_STAY_PRIVATE"));
+    assert.equal(live.native_settlement.message_id,replacement?current.id:null);
+    assert.equal(live.output_unavailable,!replacement);
+    assert.equal(live.assistant_text,replacement?"Exact public replacement":"");
+    assert.equal(reads,0,"a current private snapshot cannot trigger readback to promote itself");
+    for (const marker of ["EARLIER_PRIVATE_MUST_STAY_PRIVATE","CURRENT_PRIVATE_MUST_STAY_PRIVATE"]) {
+      assert.ok(!JSON.stringify(live).includes(marker));
+      assert.ok(!JSON.stringify(env.streamUpdates).includes(marker));
+    }
     const restored=createMockEnv({apiMap});
     const cold=await restored.driver.observeChat({lane_id:"privacy-lane",chat_id:"privacy-chat",durable_lane:live.native_settlement});
-    assert.equal(cold.output_unavailable,!successor);
-    assert.equal(cold.assistant_text,successor?"Independent public answer":undefined);
-    assert.equal(reads,successor?1:0);
+    assert.equal(cold.output_unavailable,!replacement);
+    assert.equal(cold.assistant_text,replacement?"Exact public replacement":undefined);
+    assert.equal(reads,replacement?1:0);
     assert.equal(env.startCalls.length,1);
     assert.equal(restored.startCalls.length,0);
   }
@@ -2666,7 +2823,7 @@ test("temporary chats and project-only memory_scope work on createProject", asyn
   assert.equal(createdBody.memory_scope, "project_v2");
 });
 
-test("live eligible snapshots grow before completion and retain revised settled answers", async () => {
+test("public summaries grow live while revised Answers remain private until completion", async () => {
   let callbacks, ready;
   const started = new Promise((resolve) => { ready = resolve; });
   const { driver, streamUpdates } = createMockEnv({
@@ -2696,7 +2853,8 @@ test("live eligible snapshots grow before completion and retain revised settled 
   update("private-analysis", "analysis", "PRIVATE_ANALYSIS", "finished_successfully");
   for (const text of ["한", "한국어", "한국어 🚀"]) update("a", "final", text);
   const live = streamUpdates.filter((e) => e.streamable && !e.committed);
-  assert.deepEqual(live.map((e) => e.text), ["Looking", "Looking now", "한국어", "한국어 🚀"]);
+  assert.deepEqual(live.map((e) => e.text), ["Looking", "Looking now"]);
+  assert.ok(!streamUpdates.some(e => e.item_kind === "answer"));
   update("a", "final", "rewritten");
   callbacks.onComplete({ reason:"done", usage: { input_tokens: 12, output_tokens: 3 } });
   const settled = await pending;

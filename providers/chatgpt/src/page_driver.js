@@ -1001,7 +1001,12 @@
   // consumers use this classification; role, recipient and visibility apply
   // equally to stored messages and live events. Typed public summary fields
   // are not permission to expose raw reasoning or connector payloads.
-  function publicMessageKind(msg) {
+  function isMessageCommitted(msg) {
+    return (typeof msg.status === "string" && msg.status !== "in_progress") ||
+      msg.end_turn === true;
+  }
+
+  function publicMessageKind(msg, mutable = msg?.status === "in_progress" && msg?.end_turn !== true) {
     if (!msg || typeof msg !== "object") return null;
     const meta = msg.metadata;
     if (meta?.is_visually_hidden_from_conversation ||
@@ -1024,6 +1029,10 @@
     // interchangeable with user-visible text.
     if (type != null && type !== "text" && type !== "multimodal_text") return null;
     if (role === "user") return {kind:"user"};
+    // Live callbacks identify all uncommitted snapshots as mutable. Saved
+    // legacy messages may omit status; an explicit in-progress status still
+    // withholds unconfirmed text in either path.
+    if (mutable && msg.channel == null && meta?.is_user_visible !== true) return null;
     const commentary = msg.channel === "commentary" ||
       meta?.is_thinking_preamble_message === true ||
       msg.status === "finished_partial_completion" ||
@@ -2620,8 +2629,11 @@
     const activeExtFullText = new Map();
     let suffixSeq = 0;
 
+    // One release boundary serves the event stream and direct observations.
+    // Source progression can retain an Answer without releasing its bytes.
+    const isReleased = (item) => Boolean(item && (item.committed || item.streamable));
     const publishText = (item) => {
-      if (!item.text) return;
+      if (!item.text || !isReleased(item)) return;
       emitStream({
         kind: "item_upsert", item_id: item.id, item_kind: item.kind,
         text: item.text, committed: item.committed, streamable: Boolean(item.streamable),
@@ -2648,13 +2660,12 @@
     };
     const removeDraft = (item) => {
       if (!item || item.committed) return;
-      if (item.streamable && item.kind !== "answer") {
+      if (isReleased(item)) {
         // Preserve the existing reasoning-summary contract.
         console.warn("provider: append-only item revised or removed");
         commitText(item);
       } else {
         turn.items.delete(item.id);
-        emitStream({ kind: "item_remove", item_id: item.id });
       }
     };
     const commitPriorItemsForNewMessage = (currentMsgKey, promoteInterimAnswer = false) => {
@@ -2662,11 +2673,10 @@
       for (const item of turn.items.values()) {
         if (item.committed || item.msgKey === currentMsgKey || item.kind === "tool_call") continue;
         if (item.kind === "answer") {
-          if (!promoteInterimAnswer || item.streamable) continue;
+          if (!promoteInterimAnswer || item.retainAsAnswer) continue;
           // A draft may be a pre-tool report, despite channel=final. Once
           // promoted to append-only, its published phase cannot change.
           turn.items.delete(item.id);
-          emitStream({kind:"item_remove",item_id:item.id});
           item.kind = "commentary";
           item.id = `commentary:${item.msgKey}`;
           changedAnswer = true;
@@ -2692,20 +2702,25 @@
       if (itemKind === "reasoning_summary" && !existing && isDuplicateReasoning(text)) return;
       const extendsPrior = existing?.kind === itemKind && text.startsWith(existing.text);
       const revised = existing?.streamable && (!extendsPrior || (!eligible && !committed));
-      if (revised && itemKind !== "answer") {
+      if (revised) {
         removeDraft(existing);
         return;
       }
       // Answers retain their latest raw snapshot until onComplete. A finished
-      // native message is not turn completion; Responses buffers these answer
-      // snapshots until final publication. Commentary and summaries keep their
+      // native message is not turn completion. Neither direct observers nor
+      // Responses receive draft answers. Commentary and summaries keep their
       // existing per-message completion contract.
       const finalCommit = committed && itemKind !== "answer";
-      const streamable = Boolean(existing?.streamable || (text && !finalCommit && eligible &&
-        (committed || (extendsPrior && text.length > existing.text.length))));
-      if (existing && existing.kind === itemKind && existing.text === text && !committed && existing.streamable === streamable) return;
+      const progressed = Boolean(text && eligible &&
+        (committed || (extendsPrior && text.length > existing.text.length)));
+      const streamable = itemKind === "reasoning_summary" &&
+        Boolean(existing?.streamable || (!finalCommit && progressed));
+      const retainAsAnswer = itemKind === "answer" && Boolean(existing?.retainAsAnswer || progressed);
+      if (existing && existing.kind === itemKind && existing.text === text && !committed &&
+          existing.streamable === streamable && Boolean(existing.retainAsAnswer) === retainAsAnswer) return;
       const item = { id: itemId, kind: itemKind, text, committed: Boolean(finalCommit), msgKey, streamable,
-        ...(itemKind === "answer" ? {messageId:modelToken(messageId) || existing?.messageId || null} : {}) };
+        ...(itemKind === "answer" ? {retainAsAnswer,
+          messageId:modelToken(messageId) || existing?.messageId || null} : {}) };
       turn.items.set(itemId, item);
       if (finalCommit) commitText(item);
       else publishText(item);
@@ -2715,7 +2730,7 @@
       const answers = [];
       let messageId = null;
       for (const item of turn.items.values()) {
-        if (item.kind !== "answer") continue;
+        if (item.kind !== "answer" || !isReleased(item)) continue;
         if (item.text) answers.push(item.text);
         if (item.messageId) messageId = item.messageId;
       }
@@ -2726,14 +2741,9 @@
       turn.assistantText = truncate(answers.join("\n\n"));
     };
 
-    const isMessageCommitted = (msg) => Boolean(
-      (typeof msg.status === "string" && msg.status !== "in_progress") ||
-      msg.end_turn === true
-    );
-
-    // Native updates can omit earlier visibility metadata. A previously
-    // disqualified identity requires a new explicit visible declaration.
-    const nonPublicMessageKeys = new Set();
+    // CompletionClient supplies the complete reconstructed message snapshot.
+    // Its current visibility is authoritative; a separate history of denied
+    // identities would override explicit native replacement/removal updates.
     const recordMessage = (msg) => {
       if (!msg || typeof msg !== "object" || turn.stopped || done) return;
       if (msg.id && msg.author?.role === "assistant") {
@@ -2742,19 +2752,16 @@
       const content = msg.content;
       const msgKey = String(msg.id || turn.messageId || `anon_${turn.items.size}`);
       const msgCommitted = isMessageCommitted(msg);
-      const projection = publicMessageKind(msg);
+      const projection = publicMessageKind(msg, !msgCommitted);
       if (!projection || projection.kind === "user") {
         // A later hidden or internal snapshot must not be promoted by the
         // generic draft/settlement path. Published visibility contradictions
         // fail closed rather than commit or repeat the underlying effect.
         if (msg.id) {
-          nonPublicMessageKeys.add(msgKey);
           for (const item of turn.items.values()) {
             if (item.msgKey !== msgKey) continue;
-            if (item.committed || item.streamable) {
+            if (isReleased(item)) {
               turn.publicOutputUnavailable = true;
-            } else {
-              emitStream({kind:"item_remove",item_id:item.id});
             }
             turn.items.delete(item.id);
           }
@@ -2764,11 +2771,13 @@
         return;
       }
       if (turn.error || turn.publicOutputUnavailable) return;
-      if (nonPublicMessageKeys.has(msgKey)) {
-        if (msg.metadata?.is_user_visible !== true) return;
-        nonPublicMessageKeys.delete(msgKey);
-      }
       const kind = projection.kind;
+      // One native identity has one current Answer projection. Every accepted
+      // non-Answer kind retires that mutable candidate before typed dispatch.
+      if (kind !== "answer") {
+        removeDraft(turn.items.get(`answer:${msgKey}`));
+        syncDerivedAssistantText();
+      }
       if (kind === "progress") {
         if (msg.author?.role === "assistant" || msgCommitted) {
           upsertTextItem(`mcp:${msgKey}`, "reasoning_summary", projection.text, msgCommitted, msgKey, false, true);
@@ -2817,10 +2826,6 @@
         return;
       }
 
-      // No raw analysis or thought bodies enter the public item pipeline.
-      // Without a public channel or explicit visibility a mutable text
-      // snapshot cannot authorize publication; wait for a qualified snapshot.
-      if (!msgCommitted && msg.channel == null && msg.metadata?.is_user_visible !== true) return;
       if (projection.reasoning) {
         const titles = extractVisibleReasoningTitles(msg);
         for (let i = 0; i < titles.length; i++) {
@@ -2828,9 +2833,9 @@
           upsertTextItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], titleCommitted, msgKey, false, true);
         }
       }
-      const raw = extractRawPartsText(msg) ??
-        (kind === "answer" && completedPublicAnswer(msg) ? "" : null);
-      if (raw === null) return;
+      // This is the current complete text snapshot, including an empty body.
+      // Returning early here would keep obsolete bytes from a prior draft.
+      const raw = extractRawPartsText(msg) ?? "";
       if (candidate && raw.length > MAX_TEXT_CHARS) {
         turn.error = { code: "native_content_bound", detail: "candidate answer exceeds supported item length" };
         return;
@@ -2846,8 +2851,6 @@
 
       // Commentary already delivered before more work is append-only. Its
       // incremental extensions do not own or truncate a later final answer.
-      removeDraft(turn.items.get(`answer:${msgKey}`));
-      syncDerivedAssistantText();
       const priorCommitted = committedMsgText.get(msgKey);
       if (priorCommitted !== undefined) {
         const trimmedRaw = truncate(raw);
@@ -2943,6 +2946,7 @@
                           ...pending.filter(i => i.kind === "answer")]) {
         if (!item.committed) commitText(item);
       }
+      syncDerivedAssistantText();
       emitStream({
         kind: "turn_completed",
         chat_id: turn.chatId,
@@ -3161,7 +3165,7 @@
     // Looking for the latest assistant after our input can cross a later user
     // turn and create a second output authority. Reuse historical recovery.
     const hasAnswerItem = [...turn.items.values()].some((item) =>
-      item.kind === "answer" && typeof item.text === "string" && item.text.trim());
+      isReleased(item) && item.kind === "answer" && typeof item.text === "string" && item.text.trim());
     if (turn.completed && !turn.stopped && !turn.publicOutputUnavailable &&
         !hasAnswerItem && !hasPublicNonAnswer(turn)) {
       const rd = turn.settlement?.message_id
@@ -3184,7 +3188,7 @@
     const summaryParts = [];
     const answerParts = [];
     for (const item of turn.items.values()) {
-      if (!item.text) continue;
+      if (!item.text || !isReleased(item)) continue;
       if (item.kind === "reasoning_summary") {
         summaryParts.push(item.text);
         normalizedItems.push({ id: item.id, kind: "reasoning_summary", text: item.text });
