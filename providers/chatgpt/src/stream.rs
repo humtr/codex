@@ -111,7 +111,10 @@ pub async fn send_chunk_until(
     chunk: String,
     deadline: tokio::time::Instant,
 ) -> bool {
-    matches!(tokio::time::timeout_at(deadline, tx.send(chunk)).await, Ok(Ok(())))
+    matches!(
+        tokio::time::timeout_at(deadline, tx.send(chunk)).await,
+        Ok(Ok(()))
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,7 +340,8 @@ impl TurnAssembly {
                 item.state = ContentState::Committed;
             }
         }
-        let committed_ids: HashSet<String> = self.items.iter().map(|item| item.id.clone()).collect();
+        let committed_ids: HashSet<String> =
+            self.items.iter().map(|item| item.id.clone()).collect();
 
         let mut settled_answers: Vec<(String, String)> = Vec::new();
         if let Some(items) = driver_res.get("items").and_then(Value::as_array) {
@@ -365,7 +369,12 @@ impl TurnAssembly {
                     "commentary" => StreamItemKind::Commentary,
                     _ => continue,
                 };
-                self.upsert_text(item_id, stream_kind, text.to_owned(), ContentState::Committed);
+                self.upsert_text(
+                    item_id,
+                    stream_kind,
+                    text.to_owned(),
+                    ContentState::Committed,
+                );
             }
         } else {
             let summary = driver_res
@@ -403,7 +412,12 @@ impl TurnAssembly {
                 ));
             }
             if !committed_ids.contains(&item_id) {
-                self.upsert_text(item_id, StreamItemKind::Answer, text, ContentState::Committed);
+                self.upsert_text(
+                    item_id,
+                    StreamItemKind::Answer,
+                    text,
+                    ContentState::Committed,
+                );
             }
         }
 
@@ -412,7 +426,11 @@ impl TurnAssembly {
             .iter()
             .any(|item| matches!(&item.content, AssembledContent::Answer(t) if !t.is_empty()));
         if !has_answer {
-            if driver_res.get("output_unavailable").and_then(Value::as_bool) == Some(true) {
+            if driver_res
+                .get("output_unavailable")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
                 return Err(ProviderError::unavailable(
                     "chatgpt_output_unavailable",
                     "ChatGPT turn completed without a publishable final answer",

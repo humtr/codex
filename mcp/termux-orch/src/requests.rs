@@ -270,15 +270,14 @@ impl Requests {
                         record.started = true;
                         write_record(&path, &record)?;
                     }
-                    let result = execute(&tool, &arguments, interrupted)
-                        .unwrap_or_else(|| {
-                            let mut outcome = json!({"state":"delivery_unknown","executed":"unknown",
+                    let result = execute(&tool, &arguments, interrupted).unwrap_or_else(|| {
+                        let mut outcome = json!({"state":"delivery_unknown","executed":"unknown",
                             "error":"original_effect_unsettled_check_before_new_call"});
-                            if tool == "orch_work" && arguments["action"] == "create" {
-                                outcome["work_id"] = json!(format!("work_{}", &id[..32]));
-                            }
-                            outcome
-                        });
+                        if tool == "orch_work" && arguments["action"] == "create" {
+                            outcome["work_id"] = json!(format!("work_{}", &id[..32]));
+                        }
+                        outcome
+                    });
                     record.result = Some(result);
                     record.request = None;
                     write_record(&path, &record)?;

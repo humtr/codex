@@ -41,8 +41,8 @@ fn resolve_provider(paths: &ExtPaths) -> Result<(LoopbackEndpoint, String), Stri
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".local/state/codex/providers/chatgpt"));
-    let token = read_control_token(&state_dir.join("control.token"))
-        .map_err(|e| e.detail().to_owned())?;
+    let token =
+        read_control_token(&state_dir.join("control.token")).map_err(|e| e.detail().to_owned())?;
     Ok((endpoint, token))
 }
 
@@ -60,7 +60,12 @@ fn fetch_chat_binding(
         None,
         CONTROL_TIMEOUT,
     )
-    .map_err(|e| format!("chatgpt-provider GET /control/chats/{chat_id}: {}", e.detail()))?;
+    .map_err(|e| {
+        format!(
+            "chatgpt-provider GET /control/chats/{chat_id}: {}",
+            e.detail()
+        )
+    })?;
     if resp.status != 200 {
         return Err(format!(
             "chatgpt-provider returned HTTP {} for chat {chat_id}: {}",
@@ -143,7 +148,11 @@ fn put_chat_binding(
     Ok(doc)
 }
 
-fn acquire_chat_attach_lock(paths: &ExtPaths, account: &str, chat_id: &str) -> Result<File, String> {
+fn acquire_chat_attach_lock(
+    paths: &ExtPaths,
+    account: &str,
+    chat_id: &str,
+) -> Result<File, String> {
     let lock_dir = paths
         .sessions_dir
         .parent()

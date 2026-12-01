@@ -552,7 +552,9 @@ impl CdpClient {
             }),
         )
         .await
-        .map_err(|_| ProviderError::unavailable("cdp_timeout", format!("{method} queue timed out")))?
+        .map_err(|_| {
+            ProviderError::unavailable("cdp_timeout", format!("{method} queue timed out"))
+        })?
         .map_err(|_| ProviderError::unavailable("cdp_disconnected", "CDP channel closed"))?;
         tokio::time::timeout_at(deadline, rx)
             .await

@@ -327,9 +327,7 @@ fn total_row_bytes(bindings_dir: &Path, exclude_key: Option<&str>) -> usize {
         .flatten()
         .filter(|de| {
             de.file_name().to_str().is_some_and(|n| {
-                !n.starts_with('.')
-                    && n.ends_with(".json")
-                    && exclude_name.as_deref() != Some(n)
+                !n.starts_with('.') && n.ends_with(".json") && exclude_name.as_deref() != Some(n)
             })
         })
         .filter_map(|de| de.metadata().ok().map(|m| m.len() as usize))
@@ -396,7 +394,11 @@ impl ResponseThreadMap {
             .map(|(k, _)| k.clone())
     }
 
-    pub fn find_by_chat(&self, account_id: Option<&str>, chat_id: &str) -> Option<(String, ThreadEntry)> {
+    pub fn find_by_chat(
+        &self,
+        account_id: Option<&str>,
+        chat_id: &str,
+    ) -> Option<(String, ThreadEntry)> {
         let guard = self.entries.lock().ok()?;
         guard
             .iter()
@@ -603,7 +605,8 @@ impl ResponseThreadMap {
                         .open(&path)?;
                     check_private_file(&file)?;
                     let mut data = Vec::new();
-                    file.take((MAX_ROW_BYTES + 1) as u64).read_to_end(&mut data)?;
+                    file.take((MAX_ROW_BYTES + 1) as u64)
+                        .read_to_end(&mut data)?;
                     if data.len() > MAX_ROW_BYTES || total_bytes + data.len() > MAX_TOTAL_BYTES {
                         return Err(io::Error::other("binding row exceeds size budget"));
                     }
@@ -674,14 +677,13 @@ impl ResponseThreadMap {
                 let Some(mut entry) = existing.cloned() else {
                     return Ok(None);
                 };
-                if entry
-                    .sending
-                    .as_ref()
-                    .is_some_and(|p| p.lane_id == lane_id)
-                {
+                if entry.sending.as_ref().is_some_and(|p| p.lane_id == lane_id) {
                     entry.sending = None;
                 }
-                if entry.chat_id.is_empty() && entry.sending.is_none() && entry.core_thread_id.is_none() {
+                if entry.chat_id.is_empty()
+                    && entry.sending.is_none()
+                    && entry.core_thread_id.is_none()
+                {
                     Ok(None)
                 } else {
                     Ok(Some(entry))

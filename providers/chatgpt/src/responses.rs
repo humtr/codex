@@ -452,7 +452,8 @@ async fn reconcile_pending_send(
         query["chat_id"] = json!(cid);
     }
     if let Ok(obs) = driver.observe_chat(query).await {
-        let same_lane = obs.get("lane_id").and_then(Value::as_str) == Some(pending.lane_id.as_str());
+        let same_lane =
+            obs.get("lane_id").and_then(Value::as_str) == Some(pending.lane_id.as_str());
         let settled = obs.get("state").and_then(Value::as_str) == Some("settled");
         let obs_chat = obs
             .get("chat_id")
@@ -544,14 +545,16 @@ fn settle_and_commit(
     };
     if remote_settled {
         if let Some(plan) = plan {
-            let compact_digest = is_compaction.then(|| {
-                driver_res
-                    .get("assistant_text")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(compaction_summary_digest)
-            }).flatten();
+            let compact_digest = is_compaction
+                .then(|| {
+                    driver_res
+                        .get("assistant_text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(compaction_summary_digest)
+                })
+                .flatten();
             plan.commit(
                 threads,
                 session_key,

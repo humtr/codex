@@ -805,7 +805,8 @@ impl TurnPlan {
             chat_id: chat_id.to_owned(),
             account_id: account_id.or_else(|| prev.as_ref().and_then(|p| p.account_id.clone())),
             project_id: effective_project_id,
-            core_thread_id: core_thread_id.or_else(|| prev.as_ref().and_then(|p| p.core_thread_id.clone())),
+            core_thread_id: core_thread_id
+                .or_else(|| prev.as_ref().and_then(|p| p.core_thread_id.clone())),
             choice: choice.or_else(|| prev.as_ref().and_then(|p| p.choice.clone())),
             remote_observed_head: remote_head.clone(),
             input_len: self.input_len + canonical_output.len(),

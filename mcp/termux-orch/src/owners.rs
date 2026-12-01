@@ -958,10 +958,7 @@ mod tests {
             codex_turn_evidence(&thread, Some("missing")),
             (None, String::new())
         );
-        assert_eq!(
-            codex_turn_evidence(&thread, None),
-            (None, String::new())
-        );
+        assert_eq!(codex_turn_evidence(&thread, None), (None, String::new()));
         assert_eq!(codex_turn_evidence(&json!({}), None), (None, String::new()));
     }
 }

@@ -1225,13 +1225,11 @@ impl CodexMcpServer {
                             "detail": detail
                         })
                     }
-                    Err(
-                        codex_daemon_client::DispatchTurnError::Uncertain {
-                            thread_id,
-                            code,
-                            detail,
-                        },
-                    ) => {
+                    Err(codex_daemon_client::DispatchTurnError::Uncertain {
+                        thread_id,
+                        code,
+                        detail,
+                    }) => {
                         client.close();
                         let mut out = json!({
                             "state": "delivery_unknown",
@@ -1273,12 +1271,9 @@ impl CodexMcpServer {
                         "input": [{ "type": "text", "text": prompt.unwrap() }]
                     }),
                 ) {
-                    Ok(_) => Self::poll_turn_completion(
-                        &mut client,
-                        tid,
-                        &expected_turn_id,
-                        wait_ms,
-                    ),
+                    Ok(_) => {
+                        Self::poll_turn_completion(&mut client, tid, &expected_turn_id, wait_ms)
+                    }
                     Err(err) => {
                         if !matches!(err, DaemonError::Rpc { .. }) {
                             client.close();
