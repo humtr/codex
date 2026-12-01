@@ -154,19 +154,16 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     losslessly.
   - `stream.rs` maintains one authoritative `TurnAssembly` (`Mutable`,
     `Streaming`, `Committed`) and one `ResponsesEncoder` that emits immutable
-    Responses frames for committed items and explicitly stable append-only
-    prefixes. Arbitrary mutable snapshots remain buffered. The page driver
-    retains the authoritative visible answer through raw revisions; Rust
-    does not commit a stale answer when a mutable rewrite is received. The
-    already published projection, rather than the raw draft, governs final
-    prefix consistency. The existing reasoning-summary freeze is unchanged.
-    For presentation, buffer only incomplete render units; subsequent
-    ordinary prose must stream once ambiguity is resolved. A settled strict
-    extension must retain every projected byte already emitted and add the
-    remaining suffix. A projection inconsistency at settlement fails explicitly
-    instead of silently committing truncated output. If a remote turn settles
+    Responses frames for reasoning summaries and public progress during
+    generation while holding the final `Answer` until remote settlement so
+    mid-stream reclassifications, rewrites, or multiple answer messages never
+    publish stale or duplicate final text. At settlement, the encoder emits the
+    complete final answer once as the last output item (bounded at 1 MiB UTF-8
+    per turn); commentary-only or empty turns without a user-visible summary
+    fail explicitly with `chatgpt_output_unavailable` rather than publishing
+    progress as final text. If a remote turn settles
     but publication fails, the existing thread binding persists its account,
-    project, remote head and submitted input digest with output_unavailable,
+    project, remote head and submitted input digest with `output_unavailable`,
     not a fabricated successful output. The same submitted input is not
     redispatched. Failed response IDs, mismatched history or missing remote
     heads require reconciliation; a verified submitted prefix with new input
@@ -177,10 +174,10 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     deduplication across distinct message items. Compaction and
     ordinary structured requests retain their existing session routing and
     persistence; the bypass does not add schema enforcement. SSE and JSON share
-    the encoder; the committed Codex prefix uses exactly its emitted text, not
-    a second projection. If a turn supplies only a user-visible summary with
-    no answer, the same text is returned as the final
-    answer. The stream emits 12-second SSE keepalives with a configurable
+    the encoder and settlement/commit helper; the committed Codex prefix uses
+    exactly its emitted text, not a second projection. If a turn supplies only
+    a user-visible summary with no answer, the same text is returned as the
+    final answer. The stream emits 12-second SSE keepalives with a configurable
     upstream inactivity limit (`[server] sse_idle_secs`, default 660s / 11
     minutes, valid range `30..=7200`) and a two-hour total limit.
   - Completed Responses include upstream token usage when explicitly reported;
@@ -200,17 +197,27 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     keys are accepted as ignored compatibility fields so existing
     `chatgpt.toml` files load cleanly.
   - Client disconnect before remote settlement cancels only that lane via
-    `stop_generation` without recording continuation. Remote settlement
-    disarms cancellation, reconciles the final assembly, and persists up to 256
-    scoped continuation entries in `response_threads.json` (`0600`, atomic under
-    `${XDG_STATE_HOME:-$HOME/.local/state}/codex/providers/chatgpt/`, or the
-    configured state directory) **before** final SSE frame delivery so a local
-    client disconnect after remote completion preserves the conversation pin and
-    rejects duplicate replay inputs (both array and string inputs) with
-    `response_input_already_sent`.
-  - Account and project are checked before using a stored conversation. An
-    incompatible Codex input prefix starts a new ChatGPT conversation under the
-    same account pin.
+    `stop_generation` without recording continuation. Before dispatching a
+    remote turn, the Provider fsyncs a per-session `PendingSend` marker under
+    `bindings/<sha256(key)>.json` (`0600`, schema v4, 16 KiB/row, 256 rows /
+    1 MiB total under `${XDG_STATE_HOME:-$HOME/.local/state}/codex/providers/chatgpt/structured-native-return/`),
+    holding `response_threads.lock` for the process lifetime and isolating any
+    corrupt row to its own key. Proven pre-dispatch rejections (`executed: false`)
+    clear `PendingSend`; transport drops or crashes preserve it so the next
+    request observes the original lane/chat or fails closed (`409
+    response_pending_unknown`) without re-sending. Remote settlement disarms
+    cancellation, reconciles the final assembly, and commits the updated row
+    **before** final SSE/JSON delivery.
+  - Account, project, and conversation-graph ancestry (`current_node -> parent`
+    reaching the recorded head) are verified before continuing a stored
+    conversation; unreachable branches or conversation GET failures fail closed.
+    An incompatible Codex input prefix without `previous_response_id` fails
+    closed (`409 native_context_mismatch`) unless authorized by a verified
+    compaction summary digest (`compact_summary_sha256`) or explicit
+    `turn_metadata.fresh_chat_after_response_id` matching the current response
+    ID, in which case a fresh ChatGPT chat inherits the bound account and
+    project. Unknown `reasoning.effort` values are rejected with HTTP 400
+    `invalid_reasoning_effort`.
 - **Single-Turn MCP Execution & Context Bridge (`turn.rs` + `session.rs`):**
   All `/v1/responses` user turns dispatch as a single native ChatGPT
   `CompletionClient.startCompletionStream` request (identical to typing in the
@@ -272,7 +279,10 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   authentication against `<state_dir>/control.token` (`0600`):
   - `GET /control/status`, `GET /control/viewer`, `POST /control/viewer/open`,
     `POST /control/host/restart`
-  - `GET /control/chats`, `GET /control/chats/{id}`, `POST /control/chats/{id}/rename`
+  - `GET /control/chats`, `GET /control/chats/{id}` (includes `binding` summary),
+    `PUT /control/chats/{id}/binding` (conditional Core thread / choice binding,
+    idempotent or HTTP 409 on conflict/precondition mismatch),
+    `POST /control/chats/{id}/rename`
   - `GET /control/projects`, `GET /control/projects/{id}`, `POST /control/projects`
     (optional `memory_scope`: `"unset"` or `"project_v2"` for project-only memory)
   - `POST /control/send`, `POST /control/observe`, `POST /control/stop`

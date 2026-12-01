@@ -1088,14 +1088,19 @@ import json, sys
 result = json.load(sys.stdin)
 state = result.get("activation_state")
 if result.get("enrolled") is True:
+    print("codex install: enrolled service " + result.get("service", ""), file=sys.stderr)
     sys.exit(0)
-if state == "pending_activation":
+if state == "active":
+    print("codex install: active service " + result.get("service", "") + " ("
+          + ((result.get("running_generation") or {}).get("version") or "unknown") + ")",
+          file=sys.stderr)
+elif state == "pending_activation":
     print("codex install: activation pending for " + result["service"] + ": "
           + result.get("deferred_reason", "selected and running images differ"), file=sys.stderr)
 elif state in ("stopped", "not_enrolled"):
     print("codex install: generation selected; service " + result["service"]
           + " is " + state, file=sys.stderr)
-elif state != "active":
+else:
     print("codex install: service activation could not be verified", file=sys.stderr)
     sys.exit(1)
 '
@@ -1173,14 +1178,20 @@ enroll_direct_service() {
 activate_component_service() {
   ac_tag=$1 ac_comp=$2 ac_bin=$3 ac_root=$4 ac_gen=$5
   if [ "$no_services" -eq 1 ] || [ ! -x /system/bin/linker64 ] || [ "$ac_tag" = tunnel-client ]; then
-    update_generation_links "$ac_root" "$ac_gen"
+    if [ ! -L "$ac_root/current" ] || [ "$ac_tag" = tunnel-client ]; then
+      update_generation_links "$ac_root" "$ac_gen"
+    else
+      note "staged $ac_tag ($ac_gen); preserved existing live link under $ac_root/current"
+    fi
     return 0
   fi
   ac_py=$(find_tool python3 || :)
   ac_sv=$(find_tool sv || :)
   ac_script=$(find_runit_service_script || :)
   if [ -z "$ac_py" ] || [ -z "$ac_sv" ] || [ -z "$ac_script" ]; then
-    update_generation_links "$ac_root" "$ac_gen"
+    if [ ! -L "$ac_root/current" ]; then
+      update_generation_links "$ac_root" "$ac_gen"
+    fi
     note "staged $ac_tag ($ac_gen); install python and termux-services to supervise runit service"
     return 0
   fi
@@ -1594,6 +1605,7 @@ health:
   listen_addr: "127.0.0.1:0"
   url_file: "$HOME/.local/state/codex/services/$st_svc/health.url"
 admin_ui:
+  codex_enabled: false
   open_browser: false
 log:
   level: info

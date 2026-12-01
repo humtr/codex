@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -873,7 +875,7 @@ class RunitSupervisionTests(unittest.TestCase):
             proc_reader=reader,
         )
         orch_sup.activate("0.1.0")
-        orch_sup.enroll(exec_args=["mcp"])
+        orch_sup.enroll(exec_args=["run"])
         relay_sup.enroll(exec_args=["relay"])
         self.assertEqual(orch_sup.status()["activation_state"], "active")
 
@@ -907,6 +909,58 @@ class RunitSupervisionTests(unittest.TestCase):
             self.assertEqual(live["termux-orch-tunnel"]["child_exes"], [str(o2)])
             self.assertEqual(live["termux-orch-relay"]["exe"], str(o2))
             self.assertEqual(o3.exists(), True)
+
+    def test_mcp_enrollment_enforces_codex_disabled_and_rejects_conflicts(self):
+        runner = (
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "print(json.dumps({'args': sys.argv[1:]}))\n"
+        ).encode()
+        self._install_gen("mcp-policy-runner", runner)
+        self._sup().activate("mcp-policy-runner")
+        for short, binary in (("shell", "termux-shell-mcp"), ("codex", "termux-codex-mcp"),
+                              ("chatgpt", "termux-chatgpt-mcp"), ("orch", "termux-orch")):
+            with self.subTest(component=short):
+                component = "mcp/termux-" + short
+                gdir = self.home / ".local/lib/codex" / component / "generations/mcp-policy"
+                gdir.mkdir(parents=True, exist_ok=True)
+                image = gdir / binary
+                image.write_bytes(b"unused MCP fixture")
+                image.chmod(0o700)
+                self._sign_test_generation(gdir, image)
+                sup = ServiceSupervisor(
+                    component=component,
+                    binary_name=binary,
+                    runner_component="transport/tunnel-client",
+                    runner_binary="tunnel-client",
+                    service_name="termux-" + short + "-tunnel",
+                    home=self.home,
+                    prefix=self.prefix,
+                    sv_bin=str(self.sv_bin),
+                    proc_reader=self._proc_reader,
+                )
+                sup.activate("mcp-policy")
+                profile = str(self.root / "existing-user-config.yaml")
+                with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "false"}):
+                    sup.enroll(exec_args=["run", "--config", profile])
+                script = sup.service_dir / "run"
+                res = subprocess.run(["sh", str(script)], text=True, capture_output=True, check=True)
+                self.assertEqual(
+                    json.loads(res.stdout)["args"],
+                    ["run", "--admin-ui.codex-enabled=false", "--config", profile],
+                )
+                before = script.read_bytes()
+                for bad_args, bad_env in (
+                    (["run", "--admin-ui.codex-enabled=true"], {}),
+                    (["run", "--admin-ui.codex-enabled"], {}),
+                    (["run", "--", "--admin-ui.codex-enabled=false"], {}),
+                    (["codex", "status"], {}),
+                    (["run"], {"ADMIN_UI_CODEX_ENABLED": "true"}),
+                ):
+                    with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "false"}):
+                        with self.assertRaisesRegex(SupervisionError, "MCP tunnel enrollment"):
+                            sup.enroll(exec_args=bad_args, extra_env=bad_env)
+                    self.assertEqual(script.read_bytes(), before)
 
 
 if __name__ == "__main__":

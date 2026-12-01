@@ -41,6 +41,11 @@ services (`termux-shell-tunnel`, `termux-codex-tunnel`, `chatgpt-provider`,
   `termux-orch-tunnel` as the primary service and pass
   `--companion-service termux-orch-relay`. The activation receipt is stored under
   `$HOME/.local/state/codex/services/<service>/active-generation.json`.
+  Enrollment of known MCP tunnel services (`mcp/*` with `tunnel-client`)
+  explicitly disables the admin UI's embedded Codex bridge via
+  `--admin-ui.codex-enabled=false` (and newly generated MCP YAML declares
+  `admin_ui.codex_enabled: false`). Conflicting enrollment flags or
+  `ADMIN_UI_CODEX_ENABLED` values are refused before modifying service files.
 - **Hyphenated readiness / busy-check commands & timeout safety:**
   `--readiness-cmd` and `--busy-check-cmd` accept hyphenated subcommand flags
   (such as `curl -fsS http://127.0.0.1:4319/healthz`) cleanly; command timeouts

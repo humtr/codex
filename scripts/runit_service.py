@@ -704,7 +704,37 @@ class ServiceSupervisor:
                 )
         return out
 
+    def _mcp_enrollment_args(self, exec_args: list[str], extra_env: dict[str, str] | None) -> list[str]:
+        args = list(exec_args)
+        if not (
+            self.component in RELEASE_COMPONENTS
+            and self.component.startswith("mcp/")
+            and self.runner_component == "transport/tunnel-client"
+            and self.runner_binary == "tunnel-client"
+        ):
+            return args
+        flag = "--admin-ui.codex-enabled"
+        disabled = {"false", "False", "FALSE", "f", "F", "0"}
+        if not args or args[0] != "run" or "--" in args:
+            raise SupervisionError("MCP tunnel enrollment requires an unambiguous run command")
+        for arg in args[1:]:
+            if arg == flag or (
+                arg.startswith(flag + "=") and arg.split("=", 1)[1] not in disabled
+            ):
+                raise SupervisionError("MCP tunnel enrollment conflicts with an enabled Codex bridge")
+        env_value = (extra_env or {}).get(
+            "ADMIN_UI_CODEX_ENABLED", os.environ.get("ADMIN_UI_CODEX_ENABLED", "")
+        )
+        if env_value and env_value not in disabled:
+            raise SupervisionError("MCP tunnel enrollment conflicts with ADMIN_UI_CODEX_ENABLED")
+        return [
+            "run",
+            flag + "=false",
+            *(arg for arg in args[1:] if not arg.startswith(flag + "=")),
+        ]
+
     def enroll(self, *, exec_args: list[str], extra_env: dict[str, str] | None = None) -> dict:
+        exec_args = self._mcp_enrollment_args(exec_args, extra_env)
         selected = self.selected_generation()
         if not selected["valid"]:
             raise SupervisionError(

@@ -11,6 +11,8 @@
     "./pkg/controlplane/...",
     "./pkg/transport",
     "./pkg/runtimeconfig",
+    "./pkg/config",
+    "./pkg/adminui",
     "./pkg/version",
     "./cmd/client"
   ],
