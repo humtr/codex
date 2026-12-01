@@ -9,8 +9,8 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-**Observed 2026-12-02 KST, after signed Provider deployment and live acceptance.**
-Provider source is `87a4dac8e6a413fb51944039a06509dc6f2e22f3`; unchanged
+**Observed 2026-12-02 KST, after signed Provider project-admission repair.**
+Provider source is `b0080575eaca1e88f3e935aafd5c84871aa3ff8f`; unchanged
 companions retain their earlier generations. The local canonical checkout
 is `~/prj/codex`. This document change is not a new binary release.
 
@@ -18,7 +18,7 @@ is `~/prj/codex`. This document change is not a new binary release.
 | --- | --- | ---: |
 | Standalone Wrapper | `$PREFIX/bin/codex`, SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a` | 161 (local receipt) |
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
-| ChatGPT Provider | `0.1.0-87a4dac8` selected/running; previous `e99f1fe8` | 89 |
+| ChatGPT Provider | `0.1.0-b0080575` selected/running; previous `87a4dac8` | 90 |
 | codex-ext / cdx | `0.1.0-e99f1fe8` selected; previous `97dbb049` | 27 |
 | TermuxShell MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 20 |
 | TermuxCodex MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 15 |
@@ -36,16 +36,16 @@ were zero. This is not a loaded orchestration trial or a fresh inference.
 The running executable paths of Provider and the four MCP workers and relay
 were checked through /proc. Selected generations and locally observed hashes
 do not independently prove public signature/asset identity. The prior signed cutover is reported in the pinned evidence above.
-For Provider sequence 89, the exact signed public asset and running
+For Provider sequence 90, the exact signed public asset and running
 executable digest were verified; post-acceptance authentication is ready,
-no generation is active, and all four preexisting binding rows and unrelated
-process identities match the pre-cutover observations.
+no generation is active, and all preexisting binding rows and unrelated process identities match
+the pre-cutover observations.
 
 ### Selected companion executable SHA-256 (read-only observation)
 
 | Component | SHA-256 |
 | --- | --- |
-| Provider | `9c8fb4c5b53108c8e61d58488fb668e50c6fb0a52ae2e880442515c843f224c2` |
+| Provider | `ad9179305d067e30ca0ebfac59e18e60d8203c679843b4f333c40de55b42922a` |
 | Shell | `cb695d8681987cae98829b9a299c33f704da60e66c3f23a0b36e78c0c82d8f06` |
 | Codex MCP | `421df5f6d637d091810efc8970f5d21ded8a3d866c82a83fd2ebc695736297fd` |
 | ChatGPT MCP | `b1c991f694626800e1eb745f064f34aa1baf321a13763ad1ec0ef3bdbae0ae6c` |
@@ -65,6 +65,31 @@ an actual rollback and return on the new state was not performed. No legacy beha
 old gate.
 
 ## Recent Verified Evidence (Newest-First)
+
+
+- **2026-12-02 — Fresh-session project admission repair.** User reported
+  HTTP 503 `project_lookup_unavailable` before generation. The original
+  driver error was discarded by the old resolver, so its exact cause
+  cannot be reconstructed. The live driver had three read admission
+  rejections. Source and regression tests reproduced a full read-refill
+  shortage (2000 ms refill but only 1500 ms pacing) and an incorrect
+  pagination field (`cursor` rather than `next_cursor`). Source
+  `b0080575` permits a full read refill without raising the rate budget,
+  validates complete project pagination before selection/creation, and
+  propagates the driver error class and Retry-After. Rust tests: 108
+  passed under each umask; JS: 28; native CLI fixture passed.
+  [Signed CI run 46733396215](https://github.com/humtr/codex/actions/runs/46733396215)
+  passed all three jobs; release sequence 90 and running binary digest
+  matched. After idle activation and AppHost restart, a fresh isolated
+  official Codex 0.172.0 CLI session in the real `~/prj/codex` cwd
+  completed its exact-token request and bound to the existing lowercase
+  `codex` project without an explicit project override. Observed 10 paced
+  reads, zero read/send rejections; total CLI time 42.403 s. All
+  preexisting bindings, unrelated processes, Wrapper bytes and upstream
+  selection were preserved. One synthetic test binding was added.
+  Evidence: `~/.local/state/codex/verification/project-admission-20261202/`.
+  Genuine rate-limit/outage failures remain explicit; no unprojected
+  fallback, additional cache or actual rollback switch was introduced.
 
 - **2026-12-02 — Signed Provider presentation/streaming deployment and live acceptance.**
   Ordinary visible answers now stream projected extending prefixes. Remote
