@@ -1252,9 +1252,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let raw = "VISIBLE_FIXTURE_ANSWER <badge color=\"success\">Ready</badge> `Vec<T>`";
+        let out_file = root.join("last-message.txt");
         let router = build_router(
             MockDriver::new(json!({
-                "state":"settled", "reasoning_summary":"VISIBLE_FIXTURE_SUMMARY",
+                "state":"settled", "chat_id":"chat-native-1", "account_id":"acct-native-1",
+                "remote_head":"head-native-1", "reasoning_summary":"VISIBLE_FIXTURE_SUMMARY",
                 "assistant_text":raw, "test_delay_ms":450,
                 "test_snapshots":[{"kind":"reasoning","text":"VISIBLE_FIXTURE_SUMMARY"},
                                   {"kind":"answer","text":raw}]
@@ -1297,6 +1299,8 @@ wire_api = "responses"
                     "--no-daemon",
                     "exec",
                     "--json",
+                    "-o",
+                    out_file.to_str().unwrap(),
                     "--skip-git-repo-check",
                     "-s",
                     "danger-full-access",
@@ -1329,16 +1333,18 @@ wire_api = "responses"
                 && v["item"]["text"] == "VISIBLE_FIXTURE_SUMMARY"),
             "{stdout}"
         );
-        assert!(
-            items.iter().any(|v| v["type"] == "item.completed"
-                && v["item"]["type"] == "agent_message"
-                && v["item"]["text"].as_str().is_some_and(|text| {
-                    text.contains("VISIBLE_FIXTURE_ANSWER")
-                        && text.contains("Ready")
-                        && text.contains("`Vec<T>`")
-                        && !text.contains("<badge")
-                })),
-            "{stdout}"
+        let expected_rendered = crate::presentation::render_for_codex_tui(raw);
+        let agent_msg = items
+            .iter()
+            .find(|v| v["type"] == "item.completed" && v["item"]["type"] == "agent_message")
+            .and_then(|v| v["item"]["text"].as_str())
+            .expect("missing agent_message");
+        assert_eq!(agent_msg, expected_rendered, "{stdout}");
+        let cli_out = std::fs::read_to_string(&out_file).unwrap();
+        assert_eq!(
+            cli_out.strip_suffix('\n').unwrap_or(&cli_out),
+            expected_rendered,
+            "CLI -o file bytes must match rendered final answer"
         );
         let sessions = std::process::Command::new("rg")
             .args(["-l", "VISIBLE_FIXTURE_SUMMARY"])
