@@ -1434,7 +1434,7 @@ wire_api = "responses"
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn list_projects(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok"})) })
+                Box::pin(async { Ok(json!({"state":"ok","projects":[],"next_cursor":null})) })
             }
             fn read_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok"})) })
@@ -2067,7 +2067,7 @@ wire_api = "responses"
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn list_projects(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok"})) })
+                Box::pin(async { Ok(json!({"state":"ok","projects":[],"next_cursor":null})) })
             }
             fn read_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok"})) })
@@ -3179,7 +3179,9 @@ wire_api = "responses"
 
     #[tokio::test]
     async fn project_name_lookup_prefers_unique_exact_case_before_ci_ambiguity() {
-        struct CaseProjectsDriver;
+        struct CaseProjectsDriver {
+            pages: Vec<Value>,
+        }
         impl DriverBackend for CaseProjectsDriver {
             fn host_running(&self) -> BoxFuture<'_, bool> {
                 Box::pin(async { true })
@@ -3196,24 +3198,20 @@ wire_api = "responses"
             fn rename_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
-            fn list_projects(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async {
-                    Ok(json!({
-                        "state": "ok",
-                        "projects": [
-                            {"id": "p-cap", "name": "Codex"},
-                            {"id": "p-low", "name": "codex"},
-                            {"id": "p-dup1", "name": "Dup"},
-                            {"id": "p-dup2", "name": "Dup"}
-                        ]
-                    }))
+            fn list_projects(&self, req: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async move {
+                    let index = req["cursor"]
+                        .as_str()
+                        .map(|s| s.parse::<usize>().unwrap())
+                        .unwrap_or(0);
+                    Ok(self.pages[index].clone())
                 })
             }
             fn read_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok","project_id":"p-new"})) })
+                Box::pin(async { panic!("lookup must not create a project on these cases") })
             }
             fn send_message(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"settled"})) })
@@ -3242,7 +3240,12 @@ wire_api = "responses"
         }
 
         let map = crate::responses::ResponseThreadMap::default();
-        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver);
+        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+            pages: vec![
+                json!({"state":"ok","projects":[{"id":"p-cap","name":"Codex"},{"id":"p-dup1","name":"Dup"}],"next_cursor":"1"}),
+                json!({"state":"ok","projects":[{"id":"p-low","name":"codex"},{"id":"p-dup2","name":"Dup"}],"next_cursor":null}),
+            ],
+        });
         assert_eq!(
             map.resolve_project_by_name(&drv, "Codex", None)
                 .await
@@ -3270,6 +3273,79 @@ wire_api = "responses"
                 .unwrap_err()
                 .code,
             "project_name_ambiguous"
+        );
+
+        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+            pages: vec![
+                json!({"state":"ok","projects":[{"id":"p-cap","name":"Codex"}],"next_cursor":"1"}),
+                json!({"state":"error","error":"local_rate_limit","detail":"AppHost request budget exhausted","retry_after":"2"}),
+            ],
+        });
+        let err = map
+            .resolve_project_by_name(&drv, "Codex", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.retry_after.as_deref(), Some("2"));
+        assert!(err.detail.contains("local_rate_limit"));
+        let router = build_router(
+            drv,
+            config::ModelConfig::default(),
+            config::HistoryConfig::default(),
+            "tok-0123456789abcdef0123456789abcdef".to_owned(),
+            Arc::new(RwLock::new(None)),
+        );
+        let response = oneshot(
+            router,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("thread-id", "fresh-project-error")
+                .body(Body::from(
+                    json!({"model":"auto","stream":true,"input":"ordinary first user turn"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "2");
+
+        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+            pages: vec![
+                json!({"state":"ok","projects":[{"id":"p-cap","name":"Codex"}],"next_cursor":"1"}),
+                json!({"state":"ok","projects":[],"next_cursor":"1"}),
+            ],
+        });
+        assert_eq!(
+            map.resolve_project_by_name(&drv, "Codex", None)
+                .await
+                .unwrap_err()
+                .code,
+            "project_list_invalid"
+        );
+
+        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver { pages: (0..8).map(|i|
+            json!({"state":"ok","projects":[{"id":"p-cap","name":"Codex"}],"next_cursor":(i+1).to_string()})
+        ).collect() });
+        assert_eq!(
+            map.resolve_project_by_name(&drv, "Codex", None)
+                .await
+                .unwrap_err()
+                .code,
+            "project_list_truncated"
+        );
+
+        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+            pages: vec![json!({"state":"ok","next_cursor":null})],
+        });
+        assert_eq!(
+            map.resolve_project_by_name(&drv, "Codex", None)
+                .await
+                .unwrap_err()
+                .code,
+            "project_list_invalid"
         );
     }
 

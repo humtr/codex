@@ -1544,6 +1544,39 @@ test("one conversation fetch serves concurrent reads and read admission fails fa
   assert.equal((await driver.readChat({ chat_id: "original" })).state, "ok");
 });
 
+test("fresh project pagination can use a full read-token refill after connector discovery", async () => {
+  let time = 100_000;
+  let reads = 0;
+  const page = "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0";
+  const {driver} = createMockEnv({
+    now: () => time,
+    afterBackendCall: () => { reads++; },
+    apiMap: {
+      [page]: { status: 200, body: { items: [{ id: "p1", name: "Codex" }], cursor: "page2" } },
+      [page + "&cursor=page2"]: { status: 200, body: { items: [{ id: "p2", name: "codex" }], cursor: null } },
+      [page + "&cursor=bad"]: { status: 200, body: { unexpected: [] } },
+      "GET /backend-api/conversation/prior": { status: 200, body: { mapping: {}, title: "Prior" } },
+      "GET /backend-api/me": { status: 200, body: { account_id: "fixture" } },
+    },
+  });
+  // Prior reads have fully consumed the read burst.
+  for (let i=0; i<5; i++) assert.equal((await driver.readChat({chat_id:"prior"})).state, "ok");
+  const first = driver.listProjects({limit:100});
+  setTimeout(() => { time += 2000; }, 10);
+  const p1 = await first;
+  assert.equal(p1.state, "ok");
+  assert.equal(p1.next_cursor, "page2");
+  const next = driver.listProjects({limit:100,cursor:p1.next_cursor});
+  setTimeout(() => { time += 2000; }, 10);
+  const p2 = await next;
+  assert.equal(p2.state, "ok");
+  assert.equal(p2.projects[0].name, "codex");
+  assert.equal(p2.next_cursor, null);
+  assert.equal(reads, 7);
+  time += 2000;
+  assert.equal((await driver.listProjects({cursor:"bad"})).error,"project_list_invalid");
+});
+
 test("send admission enforces burst and minute and wakes once per accepted Orch turn", async () => {
   let time = 100_000;
   const wakes = [];

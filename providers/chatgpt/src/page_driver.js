@@ -381,7 +381,9 @@
     };
   }
 
-  const readBudget = requestBudget(5, 2000, 25);
+  // Permit one full read refill; ordinary sequential pagination must not
+  // fail solely because it exhausted the initial burst.
+  const readBudget = requestBudget(5, 2000, 25, 2000);
   const sendBudget = requestBudget(3, 5000, 10);
   const conversationReads = new Map();
   const accountCheckPath = "/accounts/check/v4-2023-04-27";
@@ -1129,8 +1131,11 @@
     if (!res.ok || !res.json) {
       return backendFailure(res);
     }
-    const rawItems = Array.isArray(res.json.items) ? res.json.items : [];
-    const projects = rawItems.slice(0, limit).map((item) => {
+    if (!Array.isArray(res.json.items) ||
+        (res.json.cursor != null && typeof res.json.cursor !== "string")) {
+      return { state: "error", error: "project_list_invalid", detail: "invalid project page" };
+    }
+    const projects = res.json.items.slice(0, limit).map((item) => {
       const g = (item.gizmo && item.gizmo.gizmo) || item.gizmo || item;
       return {
         id: g.id || null,

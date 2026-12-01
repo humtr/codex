@@ -290,8 +290,10 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     `project_id`. Fresh chats resolve in priority order: (1) explicit
     `turn_metadata.project_id` / `history.project_id` / `history.project_name`,
     (2) live `listProjects()` match derived from Codex `<cwd>` (preferring a
-    unique exact-case match before case-insensitive matching, failing closed on
-    ambiguity, truncation, or backend error, with no stale in-memory positive
+    unique exact-case match before case-insensitive matching after complete
+    `next_cursor` pagination, failing closed on ambiguity, truncation, invalid
+    pages, or backend error. Preserve the driver error class and Retry-After
+    before dispatch, with no stale in-memory positive
     cache across account switches; collapsing `/tmp`, `$PREFIX/tmp`, `$HOME`,
     `/` to shared project `"Codex"`), or (3) `createProject` for the derived
     name when `history.auto_project = true` (default).

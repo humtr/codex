@@ -335,7 +335,8 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
 - **Provider admission and wake.** The AppHost page driver budgets reads
   (five burst, 0.5/s refill, 25 per rolling minute) and sends/writes (three
   burst, 0.2/s refill, ten per rolling minute). `/me` and stop are exempt.
-  When a token shortage is brief (`<= 1500ms`), the rolling-minute cap has not
+  When a token shortage is brief (up to one 2000 ms read refill, or
+  1500 ms for sends/writes), the rolling-minute cap has not
   been reached, and concurrent waiters are below four, the driver paces once
   before re-checking admission; otherwise admission failures return
   `local_rate_limit` with `retry_after` before the guarded request reaches

@@ -1,6 +1,6 @@
 //! Lightweight persistent per-session store (`bindings/<sha256(key)>.json`),
-//! per-session single-flight leasing, pending-send boundary, account-scoped
-//! project cache, and active MCP connector cache.
+//! per-session single-flight leasing, pending-send boundary, live
+//! project lookup, and active MCP connector cache.
 
 use crate::config::random_hex;
 use crate::driver::DriverBackend;
@@ -676,6 +676,7 @@ impl ResponseThreadMap {
         };
         let _name_guard = name_lock.lock().await;
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
         let mut exact_matched: Vec<String> = Vec::new();
         let mut ci_matched: Vec<String> = Vec::new();
         for _ in 0..8 {
@@ -685,12 +686,22 @@ impl ResponseThreadMap {
             }
             let res = driver.list_projects(req).await?;
             if res.get("state").and_then(Value::as_str) != Some("ok") {
-                return Err(ProviderError::unavailable(
-                    "project_lookup_unavailable",
-                    "failed to list ChatGPT projects",
+                let code = res["error"]
+                    .as_str()
+                    .unwrap_or("project_lookup_unavailable");
+                let detail = res["detail"]
+                    .as_str()
+                    .unwrap_or("unknown project lookup error");
+                return Err(crate::stream::classify_driver_error(
+                    code,
+                    &format!("project lookup before generation: {detail}"),
+                    res["retry_after"].as_str().map(str::to_owned),
                 ));
             }
-            if let Some(arr) = res.get("projects").and_then(Value::as_array) {
+            let arr = res["projects"].as_array().ok_or_else(|| {
+                ProviderError::unavailable("project_list_invalid", "missing project list")
+            })?;
+            {
                 for project in arr {
                     let pid = project
                         .get("project_id")
@@ -715,15 +726,29 @@ impl ResponseThreadMap {
                     }
                 }
             }
-            cursor = res
-                .get("cursor")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .map(str::to_owned);
-            if cursor.is_none() {
-                break;
+            cursor = match &res["next_cursor"] {
+                Value::Null => None,
+                Value::String(c) if !c.trim().is_empty() => Some(c.clone()),
+                _ => {
+                    return Err(ProviderError::unavailable(
+                        "project_list_invalid",
+                        "invalid project page cursor",
+                    ))
+                }
+            };
+            let Some(next) = &cursor else { break };
+            if !seen_cursors.insert(next.clone()) {
+                return Err(ProviderError::unavailable(
+                    "project_list_invalid",
+                    "project list cursor repeated",
+                ));
             }
+        }
+        if cursor.is_some() {
+            return Err(ProviderError::unavailable(
+                "project_list_truncated",
+                "project list exceeded pagination bound; specify project_id explicitly",
+            ));
         }
         if exact_matched.len() == 1 {
             return Ok(Some(exact_matched.remove(0)));
@@ -736,12 +761,6 @@ impl ResponseThreadMap {
         }
         if exact_matched.is_empty() && ci_matched.len() == 1 {
             return Ok(Some(ci_matched.remove(0)));
-        }
-        if cursor.is_some() {
-            return Err(ProviderError::unavailable(
-                "project_list_truncated",
-                "project list exceeded pagination bound; specify project_id explicitly",
-            ));
         }
         let mut req = json!({ "name": trimmed, "instructions": "" });
         if let Some(scope) = memory_scope {
