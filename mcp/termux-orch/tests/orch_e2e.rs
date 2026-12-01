@@ -5698,6 +5698,7 @@ fn codex_launches_verify_owner_evidence_and_rollover_fence_creates_a_fresh_threa
     let fresh = rollover(&mut mcp, "fresh-fence", old_id, "old-thread");
     assert_eq!(fresh["state"], "pending", "{fresh}");
     let pending = mcp.call("orch_works", json!({"action":"read","work_id":old_id}));
+    assert_eq!(fresh["rollover"], pending["work"]["lead_rollover"]);
     assert_eq!(pending["work"]["lead"]["generation"], 1);
     assert_eq!(pending["work"]["lead_round"]["turn_id"], "fresh-turn-1");
     assert!(pending["work"]["lead_round"]["disposition"].is_null());
@@ -5772,6 +5773,7 @@ fn codex_launches_verify_owner_evidence_and_rollover_fence_creates_a_fresh_threa
     let fresh = rollover(&mut mcp, "fresh-cross", cross_id, "old-chat");
     assert_eq!(fresh["state"], "pending", "{fresh}");
     let pending = mcp.call("orch_works", json!({"action":"read","work_id":cross_id}));
+    assert_eq!(fresh["rollover"], pending["work"]["lead_rollover"]);
     assert_eq!(pending["work"]["lead"]["generation"], 1);
     assert_eq!(
         pending["work"]["lead_round"]["turn_id"],

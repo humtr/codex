@@ -154,7 +154,11 @@ impl<'a> Rollover<'a> {
         let result = self.advance(work);
         // A synchronous admission failure before persisting a dispatch
         // does not leave an unauthorized automatic retry of this request.
-        if result.is_err() && work.lead_rollover.as_ref().is_some_and(|r| !r.dispatched) {
+        if result.is_err()
+            && work.lead_rollover.is_some()
+            && work.rollover_round().is_none()
+            && work.retained_lead_effect().is_ok()
+        {
             work.lead_rollover = None;
             self.save(work)?;
         }
@@ -343,160 +347,140 @@ impl<'a> Rollover<'a> {
 
     /// Both model backends use the same replacement bootstrap, exact
     /// execution ownership and Inbox replay, not separate rollover routes.
+    /// Project an existing bootstrap outcome without creating another effect.
+    /// The caller has checked the retained inventory. A returned refusal is
+    /// the original outcome, distinct from an error persisting its projection.
+    pub(crate) fn project_bootstrap(
+        &self,
+        work: &mut WorkRecord,
+    ) -> Result<Option<String>, String> {
+        let Some(round) = work
+            .rollover_round()
+            .cloned()
+            .filter(|round| !round.unresolved())
+        else {
+            return Ok(None);
+        };
+        if round.disposition == Some(RoundDisposition::Completed) {
+            self.project_handoff(work, false)?;
+            return Ok(None);
+        }
+        if matches!(round.rejection(), Some(LeadRejection::RetryAt(_))) {
+            return Ok(None);
+        }
+        let intent = work.lead_rollover.as_ref().expect("bootstrap intent");
+        if intent.size_rejection && round.error.as_deref() == Some("input_too_large") {
+            self.finish_size_rejection(work, &round.lane_id)?;
+            return Ok(None);
+        }
+        work.lead_rollover = None;
+        let reason = round.error.as_deref().unwrap_or("terminal round");
+        if matches!(
+            round.rejection(),
+            Some(LeadRejection::Selection | LeadRejection::Authority)
+        ) {
+            self.pause_admission(work, &round.lane_id, reason)?;
+        } else {
+            self.pause_round(
+                work,
+                &round,
+                "replacement bootstrap did not complete; original Lead retained",
+            )?;
+        }
+        Ok(Some(reason.to_owned()))
+    }
+
     pub fn advance(&self, work: &mut WorkRecord) -> Result<bool, String> {
+        let old_generation = work.lead.as_ref().ok_or("lead_not_bound")?.generation;
         if self.recover_committed_handoff(work)? {
             return Ok(true);
         }
-        // The shared handoff projector preserves the old registration
-        // before replacing the in-record binding.
-        let mut intent = work.lead_rollover.clone().ok_or("lead_rollover_missing")?;
-        let old = work.lead.clone().ok_or("lead_not_bound")?;
-        let generation = old
-            .generation
+        if work.retained_lead_effect().is_err() {
+            return Ok(false);
+        }
+        if let Some(reason) = self.project_bootstrap(work)? {
+            return Err(reason);
+        }
+        let Some(mut intent) = work.lead_rollover.clone() else {
+            return Ok(work
+                .lead
+                .as_ref()
+                .is_some_and(|lead| lead.generation > old_generation));
+        };
+        let generation = old_generation
             .checked_add(1)
             .ok_or("lead_generation_exhausted")?;
-        if !intent.dispatched {
-            if !work.can_wake_lead()
-                || !work.lead_effect_available()
-                || work
-                    .pending_deliveries
-                    .iter()
-                    .any(|d| d.target == "lead" && d.dispatch.is_some())
+        let retrying = if let Some(round) = work.rollover_round() {
+            match round.rejection() {
+                Some(LeadRejection::RetryAt(at)) if round.projected && now_unix() >= at => true,
+                _ => return Ok(false),
+            }
+        } else {
+            false
+        };
+        if !work.can_wake_lead() || !work.lead_effect_available() {
+            return Ok(false);
+        }
+        if crate::relay::pause_if_budget_exhausted(self.ledger, work, now_unix(), false)? {
+            return Ok(false);
+        }
+        if intent.backend == "chatgpt" && self.owners.chatgpt_cooldown_remaining_secs() > 0 {
+            return Ok(false);
+        }
+        match self.resolve_replacement(work, &mut intent) {
+            Ok(true) => (),
+            Ok(false) => return Ok(false),
+            Err(error)
+                if intent.backend == "codex"
+                    && crate::owners::codex_binding_unconfirmed(&error) =>
+            {
+                self.pause_admission(work, &intent.lane_id, &error)?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+        if retrying {
+            intent.lane_id = generate_id("rollover");
+            intent.selection = None;
+        }
+        let checkpoint = self
+            .ledger
+            .read_checkpoint(&work.work_id)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        intent.registration_title.get_or_insert_with(|| {
+            format_lead_title(&work.session_prefixes, generation, &work.title)
+        });
+        let mut next = intent.lead_plan(generation);
+        next.selection = None;
+        let purpose = LeadRoundPurpose::Bootstrap;
+        let marker = purpose.marker(&intent.lane_id);
+        let prompt = bounded_payload(&format!(
+            "{marker}\nResume as Lead L{generation} for work_id={}.\nAcknowledge this handoff and wait for the Typed Inbox replay before taking action. Include expected_lead_generation={generation} in all Work mutations.\nGoal: {}\n\nCriteria: {:?}\n{checkpoint}",
+            work.work_id, work.goal, work.completion_criteria));
+        if crate::relay::pause_if_budget_exhausted(self.ledger, work, now_unix(), false)? {
+            return Ok(false);
+        }
+        work.begin_lead_round(LeadRound::new(intent.lane_id.clone(), &next, purpose))?;
+        work.lead_rollover = Some(intent);
+        self.save(work)?;
+        if let Err(error) = self.dispatch_round(work, &next, &prompt) {
+            if work
+                .lead_round
+                .as_ref()
+                .is_some_and(|round| round.unresolved())
             {
                 return Ok(false);
             }
-            if crate::relay::pause_if_budget_exhausted(self.ledger, work, now_unix(), false)? {
-                return Ok(false);
-            }
-            if intent.backend == "chatgpt" && self.owners.chatgpt_cooldown_remaining_secs() > 0 {
-                return Ok(false);
-            }
-            // The canonical round alone owns the retry deadline. Retain
-            // its original lane on the undispatched intent until due.
-            let retrying =
-                if let Some(round) = work.lead_round.as_ref().filter(|r| {
-                    r.lane_id == intent.lane_id && r.purpose == LeadRoundPurpose::Bootstrap
-                }) {
-                    match round.rejection() {
-                        Some(LeadRejection::RetryAt(at)) if now_unix() < at => return Ok(false),
-                        Some(LeadRejection::RetryAt(_)) if round.projected => true,
-                        _ => return Err("lead_rollover_retry_unconfirmed".into()),
-                    }
-                } else {
-                    false
-                };
-            match self.resolve_replacement(work, &mut intent) {
-                Ok(true) => (),
-                Ok(false) => return Ok(false),
-                Err(error)
-                    if intent.backend == "codex"
-                        && crate::owners::codex_binding_unconfirmed(&error) =>
-                {
-                    // A previously admitted deferred handoff may lose its
-                    // authority before dispatch. Pause that intent; the
-                    // synchronous initial caller may still reject it.
-                    self.pause_admission(work, &intent.lane_id, &error)?;
-                    return Err(error);
-                }
-                Err(error) => return Err(error),
-            }
-            if retrying {
-                intent.lane_id = generate_id("rollover");
-                intent.chat_id = None;
-                intent.selection = None;
-            }
-            let checkpoint = self
-                .ledger
-                .read_checkpoint(&work.work_id)
-                .map_err(|e| e.to_string())?
-                .unwrap_or_default();
-            intent.registration_title.get_or_insert_with(|| {
-                format_lead_title(&work.session_prefixes, generation, &work.title)
-            });
-            let next = LeadBinding {
-                registration_title: intent.registration_title.clone(),
-                kind: intent.backend.clone(),
-                ref_id: String::new(),
-                profile: intent.profile.clone(),
-                codex_binding: intent.codex_binding.clone(),
-                model: intent.model.clone(),
-                model_provider: intent.model_provider.clone(),
-                reasoning_effort: intent.reasoning_effort.clone(),
-                selection: None,
-                generation,
-                history: vec![],
-                rollover_internal_turns: 0,
-                dispatch_id: Some(intent.lane_id.clone()),
-                turn_id: None,
-            };
-            let purpose = LeadRoundPurpose::Bootstrap;
-            let marker = purpose.marker(&intent.lane_id);
-            let prompt=bounded_payload(&format!(
-                "{marker}\nResume as Lead L{generation} for work_id={}.\nAcknowledge this handoff and wait for the Typed Inbox replay before taking action. Include expected_lead_generation={generation} in all Work mutations.\nGoal: {}\n\nCriteria: {:?}\n{checkpoint}",
-                work.work_id,work.goal,work.completion_criteria));
-            if crate::relay::pause_if_budget_exhausted(self.ledger, work, now_unix(), false)? {
-                return Ok(false);
-            }
-            work.begin_lead_round(LeadRound::new(intent.lane_id.clone(), &next, purpose))?;
-            intent.dispatched = true;
-            work.lead_rollover = Some(intent.clone());
-            self.save(work)?;
-            // The same projection handles a synchronous response and a
-            // later recovered disposition. Uncertain transport keeps the
-            // original attempted lane and never admits a new one.
-            if let Err(error) = self.dispatch_round(work, &next, &prompt) {
-                if work.lead_round.as_ref().is_some_and(|r| r.unresolved()) {
-                    return Ok(false);
-                }
-                return Err(error);
-            }
-            intent = work.lead_rollover.clone().expect("bootstrap intent");
+            return Err(error);
         }
-        let Some(round) = work.lead_round.clone().filter(|r| {
-            r.lane_id == intent.lane_id
-                && r.generation == generation
-                && r.backend == intent.backend
-                && matches!(r.purpose, LeadRoundPurpose::Bootstrap)
-        }) else {
-            return Err("lead_rollover_round_unconfirmed".to_owned());
-        };
-        if round.unresolved() {
-            return Ok(false);
+        if let Some(reason) = self.project_bootstrap(work)? {
+            return Err(reason);
         }
-        if round.disposition != Some(RoundDisposition::Completed) {
-            if matches!(round.rejection(), Some(LeadRejection::RetryAt(_))) {
-                intent.dispatched = false;
-                // Retain the original generation, requested model/effort,
-                // title, checkpoint and last rejected lane. No new effect.
-                work.lead_rollover = Some(intent);
-                self.save(work)?;
-                return Ok(false);
-            }
-            if intent.size_rejection && round.error.as_deref() == Some("input_too_large") {
-                return self.finish_size_rejection(work, &intent.lane_id);
-            }
-            work.lead_rollover = None;
-            let reason = round.error.as_deref().unwrap_or("terminal round");
-            if matches!(
-                round.rejection(),
-                Some(LeadRejection::Selection | LeadRejection::Authority)
-            ) {
-                self.pause_admission(work, &round.lane_id, reason)?;
-            } else {
-                self.pause_round(
-                    work,
-                    &round,
-                    "replacement bootstrap did not complete; original Lead retained",
-                )?;
-            }
-            // The caller sees the real terminal refusal rather than a
-            // successful handoff. The same saved outcome drives recovery.
-            return Err(reason.to_owned());
-        }
-        if !work.can_wake_lead() {
-            return Ok(false);
-        }
-        self.project_handoff(work, false)
+        Ok(work
+            .lead
+            .as_ref()
+            .is_some_and(|lead| lead.generation > old_generation))
     }
 
     /// Project a previously fsynced handoff without initiating a new effect.
@@ -506,7 +490,7 @@ impl<'a> Rollover<'a> {
     }
 
     fn project_handoff(&self, work: &mut WorkRecord, committed_only: bool) -> Result<bool, String> {
-        let Some(intent) = work.lead_rollover.clone().filter(|r| r.dispatched) else {
+        let Some(intent) = work.lead_rollover.clone() else {
             return Ok(false);
         };
         let event_id = format!("rollover:{}", intent.lane_id);
@@ -517,14 +501,11 @@ impl<'a> Rollover<'a> {
         if committed.is_none() && (committed_only || !work.can_wake_lead()) {
             return Ok(false);
         }
-        // The retained inventory must identify only this exact original
-        // bootstrap. A committed event is not permission to discard a
-        // conflicting attempt, reinterpret a round, or start a new one.
-        if !work
-            .retained_lead_effect()
-            .is_ok_and(|r| r.is_some_and(|r| r.lane_id == intent.lane_id))
-        {
-            return Err("lead_rollover_round_unconfirmed".to_owned());
+        let original = work.retained_lead_effect().map_err(str::to_owned)?;
+        if !original.is_some_and(|round| {
+            round.purpose == LeadRoundPurpose::Bootstrap && round.lane_id == intent.lane_id
+        }) {
+            return Ok(false);
         }
         let old = work.lead.clone().ok_or("lead_not_bound")?;
         let generation = old
@@ -532,18 +513,10 @@ impl<'a> Rollover<'a> {
             .checked_add(1)
             .ok_or("lead_generation_exhausted")?;
         let round = work
-            .lead_round
-            .clone()
-            .filter(|r| {
-                r.lane_id == intent.lane_id
-                    && r.generation == generation
-                    && r.backend == intent.backend
-                    && r.profile == intent.profile
-                    && r.codex_binding == intent.codex_binding
-                    && intent.chat_id.as_deref() == Some(r.ref_id.as_str())
-                    && r.purpose == LeadRoundPurpose::Bootstrap
-                    && r.disposition == Some(RoundDisposition::Completed)
-                    && !r.projected
+            .rollover_round()
+            .cloned()
+            .filter(|round| {
+                round.disposition == Some(RoundDisposition::Completed) && !round.projected
             })
             .ok_or("lead_rollover_round_unconfirmed")?;
         // A durable completed original turn is historical evidence, not
@@ -557,28 +530,12 @@ impl<'a> Rollover<'a> {
         {
             return Err("replacement_owner_unconfirmed".to_owned());
         }
-        let next = LeadBinding {
-            registration_title: intent.registration_title.clone().or_else(|| {
-                Some(format_lead_title(
-                    &work.session_prefixes,
-                    generation,
-                    &work.title,
-                ))
-            }),
-            kind: round.backend.clone(),
-            ref_id: round.ref_id.clone(),
-            profile: round.profile.clone(),
-            codex_binding: round.codex_binding.clone(),
-            model: intent.model.clone(),
-            model_provider: intent.model_provider.clone(),
-            reasoning_effort: intent.reasoning_effort.clone(),
-            selection: intent.selection.clone(),
-            generation,
-            history: vec![],
-            rollover_internal_turns: 1,
-            dispatch_id: Some(round.lane_id.clone()),
-            turn_id: round.turn_id.clone(),
-        };
+        let mut next = work
+            .creation_candidate(&round)
+            .ok_or("lead_rollover_round_unconfirmed")?;
+        next.registration_title.get_or_insert_with(|| {
+            format_lead_title(&work.session_prefixes, generation, &work.title)
+        });
         if self
             .ledger
             .session_claimed(
@@ -688,9 +645,6 @@ impl<'a> Rollover<'a> {
             )?;
             if bootstrap {
                 let intent = work.lead_rollover.as_mut().expect("bootstrap intent");
-                if !round.ref_id.is_empty() {
-                    intent.chat_id = Some(round.ref_id.clone());
-                }
                 if selection.is_some() {
                     intent.selection = selection;
                 }
@@ -737,10 +691,6 @@ impl<'a> Rollover<'a> {
             // Caller must recover from the exact durable attempt, not use a
             // tentative binding from an unconfirmed write.
             if let Some(intent) = work.lead_rollover.as_mut().filter(|_| bootstrap) {
-                intent.chat_id = work
-                    .lead_round
-                    .as_ref()
-                    .and_then(|r| (!r.ref_id.is_empty()).then(|| r.ref_id.clone()));
                 intent.selection = None;
             }
             return Err(error);

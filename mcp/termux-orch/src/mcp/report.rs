@@ -246,7 +246,10 @@ impl OrchMcpHandler {
                             || d.dispatch.is_some()
                             || owned.as_deref() == Some(d.delivery_id.as_str())
                     });
-                    if work.lead_rollover.as_ref().is_some_and(|r| !r.dispatched) {
+                    if work.lead_rollover.is_some()
+                        && work.rollover_round().is_none()
+                        && work.retained_lead_effect().is_ok()
+                    {
                         work.lead_rollover = None;
                     }
                     if work.lead_replay.is_some()

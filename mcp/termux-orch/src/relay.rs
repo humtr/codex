@@ -420,17 +420,9 @@ impl RelayEngine {
     }
 
     fn reconcile_lead_round(&self, work: &mut WorkRecord, now: u64) -> Result<bool, String> {
-        match work.retained_lead_effect() {
-            Ok(Some(round)) if work.lead_round.is_none() => {
-                work.schema = crate::ledger::SCOPED_REVIEW_SCHEMA.to_owned();
-                work.lead_round = Some(round);
-                self.ledger.save_work(work).map_err(|e| e.to_string())?;
-            }
-            Ok(_) => (),
-            Err(error) => {
-                self.notice_lead_reconciliation(work, None, error)?;
-                return Ok(false);
-            }
+        if let Err(error) = work.retained_lead_effect() {
+            self.notice_lead_reconciliation(work, None, error)?;
+            return Ok(false);
         }
         let Some(mut round) = work.lead_round.clone() else {
             return Ok(false);
@@ -473,8 +465,6 @@ impl RelayEngine {
                             lead.dispatch_id.as_deref() == Some(round.lane_id.as_str())
                                 && lead.generation == round.generation
                         }) {
-                            lead.ref_id = round.ref_id.clone();
-                            lead.turn_id = round.turn_id.clone();
                             if selection.is_some() {
                                 lead.selection = selection;
                             }
@@ -485,9 +475,6 @@ impl RelayEngine {
                             .as_mut()
                             .filter(|r| r.lane_id == round.lane_id)
                         {
-                            if !round.ref_id.is_empty() {
-                                rollover.chat_id = Some(round.ref_id.clone());
-                            }
                             if selection.is_some() {
                                 rollover.selection = selection;
                             }
@@ -531,10 +518,7 @@ impl RelayEngine {
             self.ledger.save_work(work).map_err(|e| e.to_string())?;
         }
         if matches!(round.purpose, LeadRoundPurpose::Launch) {
-            if let Some(mut lead) = work.pending_lead.clone().filter(|l| {
-                l.dispatch_id.as_deref() == Some(round.lane_id.as_str())
-                    && l.generation == round.generation
-            }) {
+            if let Some(mut lead) = work.creation_candidate(&round) {
                 if round.accepted
                     && !matches!(
                         round.disposition,
@@ -656,7 +640,9 @@ impl RelayEngine {
         if work.retained_lead_effect().is_err() {
             return Ok(());
         }
-        crate::rollover::Rollover::new(&self.ledger, &self.owners).project_replay(work)?;
+        let rollover = crate::rollover::Rollover::new(&self.ledger, &self.owners);
+        rollover.project_bootstrap(work)?;
+        rollover.project_replay(work)?;
         let Some(round) = work
             .lead_round
             .clone()
@@ -681,8 +667,13 @@ impl RelayEngine {
                             _ => false,
                         })
             })
-            || (matches!(round.purpose, LeadRoundPurpose::Bootstrap)
-                && work.lead_rollover.as_ref().is_some_and(|r| r.dispatched))
+            || work.rollover_round().is_some_and(|pending| {
+                pending.lane_id == round.lane_id
+                    && !matches!(
+                        round.rejection(),
+                        Some(crate::ledger::LeadRejection::RetryAt(_))
+                    )
+            })
             || work.replay_round().is_some_and(|pending| {
                 pending.lane_id == round.lane_id && round.rejection().is_none()
             })
@@ -1479,17 +1470,13 @@ impl RelayEngine {
             }
         }
         if work.is_terminal() && work.retained_lead_effect().is_ok() {
-            let round = work.lead_round.as_ref();
             // Discard unstarted scheduling, or only the exact already
             // disposed attempt. Never discard a different uncertain effect.
-            if work.lead_rollover.as_ref().is_some_and(|intent| {
-                !intent.dispatched
-                    || round.is_some_and(|r| {
-                        !r.unresolved()
-                            && r.lane_id == intent.lane_id
-                            && matches!(r.purpose, LeadRoundPurpose::Bootstrap)
-                    })
-            }) {
+            if work.lead_rollover.is_some()
+                && work
+                    .rollover_round()
+                    .is_none_or(|round| !round.unresolved())
+            {
                 work.lead_rollover = None;
                 dirty = true;
             }
@@ -1507,10 +1494,8 @@ impl RelayEngine {
         self.project_lead_round(&mut work, now)?;
         if work.can_start()
             && work.pending_lead.is_none()
-            && work
-                .lead_rollover
-                .as_ref()
-                .is_some_and(|intent| work.can_wake_lead() || intent.dispatched)
+            && work.lead_rollover.is_some()
+            && (work.can_wake_lead() || work.rollover_round().is_some())
         {
             if let Err(error) = rollover.advance(&mut work) {
                 relay_log(

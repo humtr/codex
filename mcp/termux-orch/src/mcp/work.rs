@@ -8,7 +8,7 @@ fn lead_operation_outcome(
 ) -> LocalOutcome {
     outcome["work_id"] = json!(work.work_id);
     outcome["lead"] = json!(work.lead_view());
-    outcome["pending_lead"] = json!(work.pending_lead);
+    outcome["pending_lead"] = json!(work.pending_lead_view());
     outcome["lead_round"] = json!(work.lead_round);
     (outcome, disposition)
 }
@@ -439,7 +439,7 @@ impl OrchMcpHandler {
                 "session_prefixes": work.session_prefixes,
                 "front_chat_id": work.front.latest_chat_id,
                 "lead": work.lead_view(),
-                "pending_lead":work.pending_lead,
+                "pending_lead":work.pending_lead_view(),
                 "lead_round":work.lead_round,
                 "delivery_mode": work.delivery_mode,
                 "warnings": warnings
@@ -642,7 +642,7 @@ impl OrchMcpHandler {
                         None,
                         |assigned| self.ledger.record_codex_round(work, assigned),
                     )
-                    .map(|(tid, turn)| (tid, Some(turn), None))
+                    .map(|_| None)
             } else {
                 self.owners
                     .chatgpt_send(
@@ -676,9 +676,8 @@ impl OrchMcpHandler {
                             rejection_saved = true;
                             return Err(reason);
                         }
-                        let chat = round.ref_id.clone();
                         if let Some(selection) = selection {
-                            Ok((chat, None, Some(selection)))
+                            Ok(Some(selection))
                         } else {
                             // Retain the exact terminal disposition of a failed
                             // launch; it cannot establish a usable new binding.
@@ -692,41 +691,39 @@ impl OrchMcpHandler {
                 warnings.push(crate::owners::PICKER_WARNING.to_owned());
             }
             match result {
-                Ok((ref_id, turn_id, selection)) => {
+                Ok(selection) => {
+                    if let Some(pending) = work.pending_lead.as_mut() {
+                        pending.selection = selection;
+                    }
+                    let round = work.lead_round.as_ref().expect("launch recorded");
+                    lead = work.creation_candidate(round).ok_or_else(|| {
+                        (
+                            fail("lead_round_unconfirmed", "Original launch intent changed"),
+                            Unresolved,
+                        )
+                    })?;
                     if self
                         .ledger
-                        .session_claimed(work, kind, &ref_id, &format!("L{generation}"), None)
+                        .session_claimed(work, kind, &lead.ref_id, &format!("L{generation}"), None)
                         .unwrap_or(true)
                     {
-                        // Keep the original accepted/uncertain round and its
-                        // pending launch; do not bind a conflicting reference.
-                        if let Some(pending) = work.pending_lead.as_mut() {
-                            pending.ref_id = ref_id;
-                            pending.turn_id = turn_id;
-                            pending.selection = selection;
-                        }
+                        // Keep the exact accepted round and its selection;
+                        // a conflicting reference never becomes a binding.
                         self.ledger.save_work(work).map_err(|e| {
                             (fail("ledger_write_failed", e.to_string()), Unresolved)
                         })?;
                         warnings.push("lead_session_binding_conflict".to_owned());
                         return Ok(false);
                     }
-                    lead.ref_id = ref_id;
-                    lead.turn_id = turn_id;
-                    lead.selection = selection;
-                    let round = work.lead_round.as_mut().expect("launch recorded");
-                    round.ref_id = lead.ref_id.clone();
-                    round.turn_id = lead.turn_id.clone();
-                    round.accepted = true;
                 }
                 Err(error)
                     if kind == "codex"
                         && crate::owners::CodexPreEffect::parse(&error).is_some() =>
                 {
                     let created = work
-                        .pending_lead
+                        .lead_round
                         .as_ref()
-                        .map(|p| p.ref_id.clone())
+                        .map(|round| round.ref_id.clone())
                         .filter(|id| !id.is_empty());
                     let code = crate::owners::CodexPreEffect::parse(&error)
                         .expect("positive refusal")
@@ -839,7 +836,7 @@ impl OrchMcpHandler {
             Ok(false) => {
                 return (
                     json!({"state":"pending","work_id":wid,"warnings":warnings,
-                        "pending_lead":work.pending_lead,"lead_round":work.lead_round}),
+                        "pending_lead":work.pending_lead_view(),"lead_round":work.lead_round}),
                     Recorded,
                 )
             }

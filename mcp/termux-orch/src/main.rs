@@ -1253,8 +1253,8 @@ mod tests {
                     }
                     "bootstrap-and-delivery" | "terminal-bootstrap" => {
                         let mut bootstrap = LeadRollover::new("codex", "legacy attempt");
-                        bootstrap.dispatched = true;
-                        bootstrap.chat_id = Some("replacement-thread".to_owned());
+                        bootstrap.legacy_dispatched = true;
+                        bootstrap.legacy_chat_id = Some("replacement-thread".to_owned());
                         let mut next = lead.clone();
                         next.generation = 2;
                         next.ref_id = "replacement-thread".to_owned();
@@ -1416,8 +1416,8 @@ mod tests {
                 work.bind_lead(old.clone());
                 let mut intent = LeadRollover::new("codex", "fixture handoff");
                 intent.registration_title = Some("[L2] Handoff crash fixture".to_owned());
-                intent.dispatched = true;
-                intent.chat_id = Some(new_ref.clone());
+                intent.legacy_dispatched = true;
+                intent.legacy_chat_id = Some(new_ref.clone());
                 let lane = intent.lane_id.clone();
                 let mut next = old;
                 next.generation = 2;

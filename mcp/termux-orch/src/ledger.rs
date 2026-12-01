@@ -961,9 +961,12 @@ pub struct LeadRollover {
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<NativeSelection>,
-    #[serde(default)]
-    pub dispatched: bool,
-    pub chat_id: Option<String>,
+    /// Input evidence from the former mirrored execution fields. Current
+    /// execution belongs to LeadRound; snapshot/API views derive these fields.
+    #[serde(default, rename = "dispatched")]
+    pub legacy_dispatched: bool,
+    #[serde(default, rename = "chat_id")]
+    pub legacy_chat_id: Option<String>,
     // Legacy marker-poll deadline, imported into the current round when
     // adopting an old attempted handoff. Never written as a retry policy.
     #[serde(default)]
@@ -977,6 +980,25 @@ fn chatgpt_backend() -> String {
 }
 
 impl LeadRollover {
+    pub(crate) fn lead_plan(&self, generation: u32) -> LeadBinding {
+        LeadBinding {
+            registration_title: self.registration_title.clone(),
+            kind: self.backend.clone(),
+            ref_id: String::new(),
+            profile: self.profile.clone(),
+            codex_binding: self.codex_binding.clone(),
+            model: self.model.clone(),
+            model_provider: self.model_provider.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            selection: self.selection.clone(),
+            generation,
+            history: vec![],
+            rollover_internal_turns: 1,
+            dispatch_id: Some(self.lane_id.clone()),
+            turn_id: None,
+        }
+    }
+
     pub fn new(backend: &str, reason: &str) -> Self {
         Self {
             registration_title: None,
@@ -989,8 +1011,8 @@ impl LeadRollover {
             model: None,
             reasoning_effort: None,
             selection: None,
-            dispatched: false,
-            chat_id: None,
+            legacy_dispatched: false,
+            legacy_chat_id: None,
             next_probe_at_unix: 0,
             size_rejection: false,
         }
@@ -1434,6 +1456,66 @@ impl WorkRecord {
         }
     }
 
+    /// Construct a candidate from its intent and the sole execution owner.
+    /// Empty old mirrors carry no identity; a different known identity remains
+    /// contradictory evidence and is never replaced by this view.
+    pub fn creation_candidate(&self, round: &LeadRound) -> Option<LeadBinding> {
+        let mut candidate = match round.purpose {
+            LeadRoundPurpose::Launch => {
+                let pending = self.pending_lead.as_ref()?;
+                if pending.dispatch_id.as_deref() != Some(round.lane_id.as_str())
+                    || pending.generation != round.generation
+                    || pending.kind != round.backend
+                    || pending.profile != round.profile
+                    || pending.codex_binding != round.codex_binding
+                    || !pending.ref_id.is_empty() && pending.ref_id != round.ref_id
+                    || pending
+                        .turn_id
+                        .as_ref()
+                        .is_some_and(|turn| Some(turn) != round.turn_id.as_ref())
+                {
+                    return None;
+                }
+                pending.clone()
+            }
+            LeadRoundPurpose::Bootstrap => {
+                let intent = self.lead_rollover.as_ref()?;
+                let generation = self.lead.as_ref()?.generation.checked_add(1)?;
+                if intent.lane_id != round.lane_id
+                    || generation != round.generation
+                    || intent.backend != round.backend
+                    || intent.profile != round.profile
+                    || intent.codex_binding != round.codex_binding
+                    || intent
+                        .legacy_chat_id
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty() && id != &round.ref_id)
+                {
+                    return None;
+                }
+                intent.lead_plan(generation)
+            }
+            _ => return None,
+        };
+        candidate.ref_id = round.ref_id.clone();
+        candidate.turn_id = round.turn_id.clone();
+        Some(candidate)
+    }
+
+    pub fn pending_lead_view(&self) -> Option<LeadBinding> {
+        self.lead_round
+            .as_ref()
+            .filter(|round| round.purpose == LeadRoundPurpose::Launch)
+            .and_then(|round| self.creation_candidate(round))
+            .or_else(|| self.pending_lead.clone())
+    }
+
+    pub fn rollover_round(&self) -> Option<&LeadRound> {
+        self.lead_round.as_ref().filter(|round| {
+            round.purpose == LeadRoundPurpose::Bootstrap && self.creation_candidate(round).is_some()
+        })
+    }
+
     /// The complete inventory of retained attempted scheduling records.
     /// Legacy records can be imported only if exactly one original effect
     /// is identifiable, and it agrees with any current round already saved.
@@ -1471,27 +1553,43 @@ impl WorkRecord {
                 .dispatch_id
                 .clone()
                 .ok_or("legacy_lead_effect_identity_unconfirmed")?;
-            let mut round = LeadRound::new(lane, lead, LeadRoundPurpose::Launch);
-            round.turn_id = lead.turn_id.clone();
-            add(round)?;
+            if let Some(round) = self.lead_round.as_ref().filter(|round| {
+                round.purpose == LeadRoundPurpose::Launch
+                    && self.creation_candidate(round).is_some()
+            }) {
+                add(round.clone())?;
+            } else {
+                let mut round = LeadRound::new(lane, lead, LeadRoundPurpose::Launch);
+                round.turn_id = lead.turn_id.clone();
+                add(round)?;
+            }
         }
-        if let Some(intent) = self.lead_rollover.as_ref().filter(|r| r.dispatched) {
-            let mut next = self
-                .lead
-                .clone()
-                .ok_or("legacy_lead_effect_identity_unconfirmed")?;
-            next.generation = next
-                .generation
-                .checked_add(1)
-                .ok_or("lead_generation_exhausted")?;
-            next.kind = intent.backend.clone();
-            next.profile = intent.profile.clone();
-            next.codex_binding = intent.codex_binding.clone();
-            next.ref_id = intent.chat_id.clone().unwrap_or_default();
-            let mut round =
-                LeadRound::new(intent.lane_id.clone(), &next, LeadRoundPurpose::Bootstrap);
-            round.next_probe_at_unix = intent.next_probe_at_unix;
-            add(round)?;
+        if let Some(intent) = self.lead_rollover.as_ref().filter(|intent| {
+            intent.legacy_dispatched
+                || self.rollover_round().is_some_and(|round| !round.projected)
+                || intent
+                    .legacy_chat_id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty())
+                    && self.rollover_round().is_none()
+        }) {
+            if let Some(round) = self.rollover_round() {
+                add(round.clone())?;
+            } else {
+                let generation = self
+                    .lead
+                    .as_ref()
+                    .ok_or("legacy_lead_effect_identity_unconfirmed")?
+                    .generation
+                    .checked_add(1)
+                    .ok_or("lead_generation_exhausted")?;
+                let mut next = intent.lead_plan(generation);
+                next.ref_id = intent.legacy_chat_id.clone().unwrap_or_default();
+                let mut round =
+                    LeadRound::new(intent.lane_id.clone(), &next, LeadRoundPurpose::Bootstrap);
+                round.next_probe_at_unix = intent.next_probe_at_unix;
+                add(round)?;
+            }
         }
         if let Some(replay) = self
             .lead_replay
@@ -1607,22 +1705,37 @@ impl WorkRecord {
     /// Preserve conflicting legacy evidence for the existing reconciliation
     /// path. A successful import only supplies the original identity; it does
     /// not establish admission, completion or a new scheduling permission.
-    fn import_replay_round(&mut self) {
-        if self
-            .lead_replay
-            .as_ref()
-            .is_none_or(|replay| replay.legacy_dispatched_until.is_none())
-        {
+    fn import_lead_round(&mut self) {
+        let Ok(original) = self.retained_lead_effect() else {
             return;
-        }
-        if let Ok(Some(round)) = self.retained_lead_effect() {
+        };
+        if let Some(round) = original {
             self.lead_round.get_or_insert(round);
-            self.lead_replay
-                .as_mut()
-                .expect("legacy replay")
-                .legacy_dispatched_until = None;
             if self.schema == WORK_SCHEMA {
                 self.schema = SCOPED_REVIEW_SCHEMA.to_owned();
+            }
+        }
+        let Some(round) = self.lead_round.as_ref() else {
+            return;
+        };
+        if self.creation_candidate(round).is_some() {
+            match round.purpose {
+                LeadRoundPurpose::Launch => {
+                    let pending = self.pending_lead.as_mut().expect("launch intent");
+                    pending.ref_id.clear();
+                    pending.turn_id = None;
+                }
+                LeadRoundPurpose::Bootstrap => {
+                    let intent = self.lead_rollover.as_mut().expect("rollover intent");
+                    intent.legacy_dispatched = false;
+                    intent.legacy_chat_id = None;
+                }
+                _ => unreachable!("creation candidate"),
+            }
+        }
+        if let Some(replay) = self.lead_replay.as_mut() {
+            if matches!(round.purpose, LeadRoundPurpose::Replay { .. }) {
+                replay.legacy_dispatched_until = None;
             }
         }
     }
@@ -1816,6 +1929,16 @@ impl WorkRecord {
     /// from the current owner. The compatibility field is never a new writer.
     fn snapshot(&self) -> serde_json::Result<Value> {
         let mut value = serde_json::to_value(self)?;
+        if self.pending_lead.is_some() {
+            value["pending_lead"] = serde_json::to_value(self.pending_lead_view())?;
+        }
+        if let Some(round) = self.rollover_round() {
+            value["lead_rollover"]["dispatched"] = serde_json::json!(
+                !round.projected && !matches!(round.rejection(), Some(LeadRejection::RetryAt(_)))
+            );
+            value["lead_rollover"]["chat_id"] =
+                serde_json::json!((!round.ref_id.is_empty()).then_some(&round.ref_id));
+        }
         if let Some(replay) = &self.lead_replay {
             let attempted = self
                 .replay_round()
@@ -2012,7 +2135,7 @@ impl WorkRecord {
             add(&history.kind, &history.ref_id, &history.owner());
         }
         if let Some(rollover) = &self.lead_rollover {
-            if let Some(reference) = &rollover.chat_id {
+            if let Some(reference) = &rollover.legacy_chat_id {
                 // An unbound replacement is still the next Lead's claim.
                 let generation = self
                     .lead
@@ -2144,13 +2267,16 @@ impl WorkRecord {
     pub(crate) fn manual_title_ready(&self, backend: &str, reference: &str) -> bool {
         !self.is_detached()
             && !self
-                .pending_lead
+                .pending_lead_view()
                 .iter()
                 .any(|l| l.kind == backend && l.ref_id == reference)
-            && !self
-                .lead_rollover
-                .iter()
-                .any(|r| r.backend == backend && r.chat_id.as_deref() == Some(reference))
+            && !self.lead_rollover.iter().any(|r| {
+                r.backend == backend
+                    && (r.legacy_chat_id.as_deref() == Some(reference)
+                        || self
+                            .rollover_round()
+                            .is_some_and(|round| round.ref_id == reference))
+            })
             && !self
                 .lead_round
                 .iter()
@@ -2199,7 +2325,7 @@ impl WorkRecord {
         if let Some(r) = self
             .lead_rollover
             .as_ref()
-            .filter(|r| r.backend == "codex" && r.chat_id.as_deref() == Some(reference))
+            .filter(|r| r.backend == "codex" && r.legacy_chat_id.as_deref() == Some(reference))
         {
             matches.push((r.profile.as_deref(), r.codex_binding.as_ref()));
         }
@@ -2905,8 +3031,8 @@ impl Ledger {
         Ok(())
     }
 
-    /// The round is the effect owner; launch and bootstrap intent fields
-    /// remain its existing projections, updated in the same snapshot.
+    /// Persist daemon-assigned identity in the original round. Creation intent
+    /// and its v2 compatibility view never receive a second execution write.
     pub fn record_codex_round(
         &self,
         work: &mut WorkRecord,
@@ -2916,8 +3042,6 @@ impl Ledger {
             .lead_round
             .clone()
             .ok_or("original Lead round missing")?;
-        let previous_pending = work.pending_lead.clone();
-        let previous_rollover = work.lead_rollover.clone();
         let mut round = previous.clone();
         if round.backend != "codex" || !round.unresolved() || round.accepted {
             return Err("original Codex round reservation changed".into());
@@ -2937,43 +3061,9 @@ impl Ledger {
             }
             _ => return Err("original Codex round identity changed".into()),
         }
-        match round.purpose {
-            LeadRoundPurpose::Launch => {
-                let pending = work
-                    .pending_lead
-                    .as_mut()
-                    .filter(|lead| {
-                        lead.dispatch_id.as_deref() == Some(round.lane_id.as_str())
-                            && lead.generation == round.generation
-                            && lead.codex_binding == round.codex_binding
-                            && (lead.ref_id.is_empty() || lead.ref_id == round.ref_id)
-                    })
-                    .ok_or("original Codex launch reservation changed")?;
-                pending.ref_id = round.ref_id.clone();
-                pending.turn_id = round.turn_id.clone();
-            }
-            LeadRoundPurpose::Bootstrap => {
-                let rollover = work
-                    .lead_rollover
-                    .as_mut()
-                    .filter(|intent| {
-                        intent.lane_id == round.lane_id
-                            && intent.codex_binding == round.codex_binding
-                            && intent
-                                .chat_id
-                                .as_deref()
-                                .is_none_or(|id| id == round.ref_id)
-                    })
-                    .ok_or("original Codex bootstrap reservation changed")?;
-                rollover.chat_id = Some(round.ref_id.clone());
-            }
-            _ => {}
-        }
         work.lead_round = Some(round);
         if let Err(error) = self.save_work(work) {
             work.lead_round = Some(previous);
-            work.pending_lead = previous_pending;
-            work.lead_rollover = previous_rollover;
             return Err(error.to_string());
         }
         Ok(())
@@ -3112,7 +3202,7 @@ impl Ledger {
         }
         let stored_schema = work.schema.clone();
         if !work.is_detached() {
-            work.import_replay_round();
+            work.import_lead_round();
             work.import_lead_history()?;
             if stored_schema == ROUND_SCHEMA {
                 work.schema = SCOPED_REVIEW_SCHEMA.to_owned();

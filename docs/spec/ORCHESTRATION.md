@@ -360,6 +360,16 @@ a successful model selection or a usable new Lead.
   field is a derived compatibility view, not another execution authority.
   Import an older attempted batch only when its exact identity agrees with
   the retained round; preserve conflicting evidence for reconciliation.
+  Launch and bootstrap execution identity likewise belongs only to the round.
+  Pending launch and rollover intent retain the requested selection, title and
+  actual observed Native selection; they do not independently advance thread,
+  turn, conversation or dispatch state. Candidate bindings and older v2
+  snapshot/API fields derive from that intent and the exact round. Missing
+  legacy mirrors do not contradict a known canonical identity; a different
+  known identity remains retained and claimed for reconciliation. A created
+  thread remains owned even if its turn is positively rejected before start.
+  Launch may bind after exact acceptance; replacement binding still requires
+  successful bootstrap completion and the committed handoff contract below.
   The session binding
   and Work-owned Lead history retain original creation lineage independently
   of successful binding. The round is recorded before possible

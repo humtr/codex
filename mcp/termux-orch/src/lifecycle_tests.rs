@@ -504,3 +504,198 @@ fn replay_import_and_cursor_projection_share_one_original_round() {
     assert!(f.ledger.save_work(&invalid_path).is_err());
     assert_eq!(fs::read(&file).unwrap(), before);
 }
+
+#[test]
+fn creation_import_keeps_intent_and_all_claims_without_identity_mirrors() {
+    use ledger::{
+        LeadBinding, LeadRollover, LeadRound, LeadRoundPurpose, NativeSelection, RoundDisposition,
+    };
+    let f = Fixture::new();
+    for bootstrap in [false, true] {
+        for backend in ["codex", "chatgpt"] {
+            let id = format!("work_creation_{backend}_{bootstrap}");
+            let reference = format!("original-{backend}-{bootstrap}");
+            let conflicting = format!("conflicting-{backend}-{bootstrap}");
+            let mut work = f.work(&id);
+            let generation = if bootstrap { 2 } else { 1 };
+            let lane = format!("dispatch-{backend}-{bootstrap}");
+            let plan: LeadBinding = serde_json::from_value(json!({
+                "registration_title":"Frozen title", "kind":backend,"ref_id":reference,
+                "profile":null,"model":"kept-model","model_provider":"kept-provider",
+                "reasoning_effort":"max", "generation":generation,"history":[],
+                "rollover_internal_turns":if bootstrap { 1 } else { 0 },
+                "dispatch_id":lane,"turn_id":if backend == "codex" { json!("assigned-turn") } else { Value::Null },
+                "selection":if backend == "chatgpt" {json!(NativeSelection {
+                    model:"kept-model".to_owned(), thinking_effort:Some("max".to_owned())
+                })} else {Value::Null}
+            })).unwrap();
+            let purpose = if bootstrap {
+                let mut old = plan.clone();
+                old.ref_id = format!("old-{reference}");
+                old.generation = 1;
+                old.dispatch_id = None;
+                old.turn_id = None;
+                work.bind_lead(old);
+                let mut intent = LeadRollover::new(backend, "frozen reason");
+                intent.lane_id = lane.clone();
+                intent.registration_title = plan.registration_title.clone();
+                intent.model = plan.model.clone();
+                intent.model_provider = plan.model_provider.clone();
+                intent.reasoning_effort = plan.reasoning_effort.clone();
+                intent.selection = plan.selection.clone();
+                intent.legacy_dispatched = true;
+                intent.legacy_chat_id = Some(reference.clone());
+                work.lead_rollover = Some(intent);
+                LeadRoundPurpose::Bootstrap
+            } else {
+                work.pending_lead = Some(plan.clone());
+                LeadRoundPurpose::Launch
+            };
+            let mut round = LeadRound::new(lane, &plan, purpose);
+            round.turn_id = plan.turn_id.clone();
+            round.accepted = true;
+            work.lead_round = Some(round);
+            let dir = f.ledger.work_dir(&id).unwrap();
+            ledger::ensure_private_dir(&dir).unwrap();
+            let file = dir.join("work.json");
+            let original = serde_json::to_vec(&work).unwrap();
+            ledger::write_atomic_private(&file, &original).unwrap();
+            let loaded = f.ledger.load_work(&id).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), original);
+            assert_eq!(
+                serde_json::to_value(
+                    loaded
+                        .creation_candidate(loaded.lead_round.as_ref().unwrap())
+                        .unwrap()
+                )
+                .unwrap(),
+                serde_json::to_value(&plan).unwrap()
+            );
+            if bootstrap {
+                let intent = loaded.lead_rollover.as_ref().unwrap();
+                assert!(!intent.legacy_dispatched && intent.legacy_chat_id.is_none());
+            } else {
+                let pending = loaded.pending_lead.as_ref().unwrap();
+                assert!(pending.ref_id.is_empty() && pending.turn_id.is_none());
+            }
+            assert_eq!(
+                loaded.session_owner(backend, &reference).unwrap(),
+                Some(format!("L{generation}"))
+            );
+            let mut completed = loaded.clone();
+            completed.lead_round.as_mut().unwrap().disposition = Some(RoundDisposition::Completed);
+            assert!(
+                !completed.manual_title_ready(backend, &reference),
+                "Unbound creation still owns its title"
+            );
+            f.ledger.save_work(&loaded).unwrap();
+            let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            if bootstrap {
+                assert_eq!(saved["lead_rollover"]["chat_id"], reference);
+                assert_eq!(saved["lead_rollover"]["dispatched"], true);
+            } else {
+                assert_eq!(saved["pending_lead"]["ref_id"], reference);
+                assert_eq!(
+                    saved["pending_lead"]["turn_id"],
+                    serde_json::json!(plan.turn_id)
+                );
+            }
+            let mut contradictory = saved;
+            if bootstrap {
+                contradictory["lead_rollover"]["chat_id"] = json!(conflicting);
+            } else {
+                contradictory["pending_lead"]["ref_id"] = json!(conflicting);
+            }
+            ledger::write_atomic_private(&file, &serde_json::to_vec(&contradictory).unwrap())
+                .unwrap();
+            let retained = f.ledger.load_work(&id).unwrap();
+            assert!(retained.retained_lead_effect().is_err());
+            assert!(!retained.lead_effect_available());
+            for known in [&reference, &conflicting] {
+                assert_eq!(
+                    retained.session_owner(backend, known).unwrap(),
+                    Some(format!("L{generation}"))
+                );
+            }
+            f.ledger.save_work(&retained).unwrap();
+            let unchanged: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(unchanged["lead_round"]["ref_id"], reference);
+            assert_eq!(
+                if bootstrap {
+                    &unchanged["lead_rollover"]["chat_id"]
+                } else {
+                    &unchanged["pending_lead"]["ref_id"]
+                },
+                &json!(conflicting)
+            );
+            if bootstrap {
+                // An old created-session claim without a saved round is
+                // still an attempted effect even if its legacy flag is false.
+                work.lead_round = None;
+                work.lead_rollover.as_mut().unwrap().legacy_dispatched = false;
+                ledger::write_atomic_private(&file, &serde_json::to_vec(&work).unwrap()).unwrap();
+                let original = f.ledger.load_work(&id).unwrap();
+                let round = original.rollover_round().unwrap();
+                assert_eq!(round.ref_id, reference);
+                assert!(!round.accepted && round.unresolved() && round.turn_id.is_none());
+                assert!(!original.lead_effect_available());
+                assert_eq!(
+                    original.session_owner(backend, &reference).unwrap(),
+                    Some(format!("L{generation}"))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn assigned_creation_identity_is_persisted_once_before_binding() {
+    use codex_daemon_client::AssignedIdentity;
+    use ledger::{LeadBinding, LeadRound, LeadRoundPurpose};
+    let f = Fixture::new();
+    let mut work = f.work("work_assigned_creation");
+    let plan: LeadBinding = serde_json::from_value(json!({
+        "kind":"codex","ref_id":"","profile":null,"generation":1,
+        "history":[],"rollover_internal_turns":0,"dispatch_id":"dispatch-owned","turn_id":null
+    }))
+    .unwrap();
+    work.lead_round = Some(LeadRound::new(
+        "dispatch-owned".to_owned(),
+        &plan,
+        LeadRoundPurpose::Launch,
+    ));
+    work.pending_lead = Some(plan);
+    f.ledger.save_work(&work).unwrap();
+    f.ledger
+        .record_codex_round(&mut work, AssignedIdentity::Thread("created-thread"))
+        .unwrap();
+    assert!(work.pending_lead.as_ref().unwrap().ref_id.is_empty());
+    let loaded = f.ledger.load_work(&work.work_id).unwrap();
+    assert_eq!(loaded.lead_round.as_ref().unwrap().ref_id, "created-thread");
+    assert_eq!(loaded.pending_lead_view().unwrap().ref_id, "created-thread");
+    assert_eq!(
+        loaded.session_owner("codex", "created-thread").unwrap(),
+        Some("L1".to_owned())
+    );
+    assert!(!loaded.lead_effect_available());
+    f.ledger
+        .record_codex_round(
+            &mut work,
+            AssignedIdentity::Turn {
+                thread_id: "created-thread",
+                turn_id: "assigned-turn",
+            },
+        )
+        .unwrap();
+    assert!(work.pending_lead.as_ref().unwrap().turn_id.is_none());
+    let file = f.ledger.work_dir(&work.work_id).unwrap().join("work.json");
+    let bytes = fs::read(&file).unwrap();
+    let stored: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(stored["lead_round"]["turn_id"], "assigned-turn");
+    assert_eq!(stored["pending_lead"]["turn_id"], "assigned-turn");
+    assert!(f
+        .ledger
+        .record_codex_round(&mut work, AssignedIdentity::Thread("different-thread"))
+        .is_err());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+}

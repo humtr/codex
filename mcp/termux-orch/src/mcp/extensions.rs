@@ -524,7 +524,7 @@ impl OrchMcpHandler {
                     ext_args.get("checkpoint_md").and_then(Value::as_str),
                 ) {
                     Ok(done) => json!({"state":if done {"ok"}else{"pending"},"work_id":wid,
-                        "lead":work.lead_view(),"rollover":work.lead_rollover,
+                        "lead":work.lead_view(),"rollover":work.work_view()["lead_rollover"],
                         "warnings":if next_kind=="chatgpt" {vec![crate::owners::PICKER_WARNING]}else{vec![]}}),
                     Err(e) => {
                         let code = match e.as_str() {
