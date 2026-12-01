@@ -420,7 +420,13 @@ impl CdpClient {
                         }
                         raw.push(0);
                         pending.insert(seq, cmd.reply);
-                        if writer.write_all(&raw).await.is_err() || writer.flush().await.is_err() {
+                        let write_ok = tokio::time::timeout(Duration::from_secs(10), async {
+                            writer.write_all(&raw).await?;
+                            writer.flush().await
+                        })
+                        .await
+                        .is_ok_and(|res| res.is_ok());
+                        if !write_ok {
                             break;
                         }
                     }
@@ -534,17 +540,21 @@ impl CdpClient {
         session_id: Option<String>,
         timeout: Duration,
     ) -> Result<Value> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(CdpCommand {
+        tokio::time::timeout_at(
+            deadline,
+            self.tx.send(CdpCommand {
                 method: method.to_owned(),
                 params,
                 session_id,
                 reply: tx,
-            })
-            .await
-            .map_err(|_| ProviderError::unavailable("cdp_disconnected", "CDP channel closed"))?;
-        tokio::time::timeout(timeout, rx)
+            }),
+        )
+        .await
+        .map_err(|_| ProviderError::unavailable("cdp_timeout", format!("{method} queue timed out")))?
+        .map_err(|_| ProviderError::unavailable("cdp_disconnected", "CDP channel closed"))?;
+        tokio::time::timeout_at(deadline, rx)
             .await
             .map_err(|_| ProviderError::unavailable("cdp_timeout", format!("{method} timed out")))?
             .map_err(|_| {

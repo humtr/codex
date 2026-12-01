@@ -275,19 +275,7 @@ impl ProviderConfig {
     }
 
     pub fn response_state_dir(&self, home: &Path) -> PathBuf {
-        if self.history.structured_native_return {
-            return self.state_dir(home).join("structured-native-return");
-        }
-        if self.server.state_dir.is_some() {
-            return self.state_dir(home);
-        }
-        env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .map_or_else(
-                || self.state_dir(home),
-                |root| root.join("codex/providers/chatgpt"),
-            )
+        self.state_dir(home).join("structured-native-return")
     }
 }
 

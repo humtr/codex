@@ -1429,13 +1429,14 @@
   }
 
   async function sendMessage(opts = {}) {
+    const preErr = (obj) => ({ executed: false, ...obj });
     const candidate = opts.native_candidate || null;
     if (isLoginRequired()) {
-      return { state: "error", error: "login_required", detail: "ChatGPT account login required" };
+      return preErr({ state: "error", error: "login_required", detail: "ChatGPT account login required" });
     }
     const prompt = typeof opts.prompt === "string" ? opts.prompt : "";
     if (!candidate && !prompt.trim()) {
-      return { state: "error", error: "prompt_required", detail: "non-empty prompt required" };
+      return preErr({ state: "error", error: "prompt_required", detail: "non-empty prompt required" });
     }
 
     let chatId = typeof opts.chat_id === "string" && opts.chat_id.trim() ? opts.chat_id.trim() : null;
@@ -1444,36 +1445,36 @@
 
     const blockedLane = () => {
       const cancelledUntil = cancelledLanes.get(laneId);
-      if (cancelledUntil > Date.now()) return { state: "stopped", lane_id: laneId };
+      if (cancelledUntil > Date.now()) return preErr({ state: "stopped", lane_id: laneId });
       const liveTurns = generatingTurns();
       if (activeTurns.has(laneId) && activeTurns.get(laneId).generating) {
-        return {
+        return preErr({
           state: "error",
           error: "generation_already_active",
           detail: "lane already has an active response",
           lane_id: laneId,
           chat_id: activeTurns.get(laneId).chatId || chatId,
-        };
+        });
       }
       if (chatId) {
         const sameChat = liveTurns.find((t) => t.chatId === chatId);
         if (sameChat) {
-          return {
+          return preErr({
             state: "error",
             error: "generation_already_active",
             detail: "conversation already has an active response (cannot send to the currently generating chat; omit chat_id for a new chat or target a different chat_id)",
             lane_id: sameChat.laneId,
             chat_id: chatId,
-          };
+          });
         }
       }
       if (liveTurns.length >= MAX_CONCURRENT_GENERATING) {
-        return {
+        return preErr({
           state: "error",
           error: "too_many_active_generations",
           detail: `at most ${MAX_CONCURRENT_GENERATING} concurrent lanes are allowed`,
           active_turn_count: liveTurns.length,
-        };
+        });
       }
 
       return null;
@@ -1481,23 +1482,23 @@
     const initialBlock = blockedLane();
     if (initialBlock) return initialBlock;
     if (Date.now() < retryAfterUntil) {
-      return {
+      return preErr({
         state: "error",
         error: "backend_http_429",
         detail: "Retry-After cooldown",
         retry_after: String(remainingRetryAfterSecs()),
-      };
+      });
     }
 
     const shouldWaitForBoot =
       isElectronAppOrigin() || Boolean(location && location.protocol === "about:");
     const client = await ensureCompletionClient(shouldWaitForBoot ? 30000 : 0);
     if (!client) {
-      return {
+      return preErr({
         state: "error",
         error: "completion_client_unavailable",
         detail: "in-app CompletionClient not initialized yet",
-      };
+      });
     }
 
     // Reuse cached accountId across turns/tool rounds (avoids redundant GET /me
@@ -1522,18 +1523,18 @@
       }
       if (!me.ok || !me.json) {
         if (me.status === 401 || me.status === 403 || me.status === 432) {
-          return {
+          return preErr({
             state: "error",
             error: "login_required",
             detail: "ChatGPT account login required",
-          };
+          });
         }
-        return {
+        return preErr({
           state: "error",
           error: `backend_http_${me.status}`,
           detail: me.text,
           ...(me.retry_after ? { retry_after: me.retry_after } : {}),
-        };
+        });
       }
       const orgs = me.json.orgs && Array.isArray(me.json.orgs.data) ? me.json.orgs.data : [];
       const personalOrg = orgs.find((o) => o.is_personal) || orgs[0] || null;
@@ -1549,16 +1550,16 @@
         cachedAccountVerifiedAt = Date.now();
       }
       if ((opts.verify_identity && !observedIdentity) || (candidate && !dispatchAccountId)) {
-        return { state: "error", error: "pinned_account_unavailable", detail: "verified ChatGPT account ID unavailable" };
+        return preErr({ state: "error", error: "pinned_account_unavailable", detail: "verified ChatGPT account ID unavailable" });
       }
       if (expectedAccountId) {
         if (observedIdentity !== expectedAccountId) {
-          return { state: "error", error: "pinned_account_mismatch", detail: "active ChatGPT account does not match pinned session" };
+          return preErr({ state: "error", error: "pinned_account_mismatch", detail: "active ChatGPT account does not match pinned session" });
         }
         if (!dispatchAccountId) {
           dispatchAccountId = await verifiedNativeAccountForUser(expectedAccountId);
           if (!dispatchAccountId) {
-            return { state: "error", error: "pinned_account_unavailable", detail: "verified ChatGPT account ID unavailable" };
+            return preErr({ state: "error", error: "pinned_account_unavailable", detail: "verified ChatGPT account ID unavailable" });
           }
           cachedAccountId = dispatchAccountId;
           cachedAccountVerifiedAt = Date.now();
@@ -1582,23 +1583,23 @@
           : undefined);
       if (!candidate) {
         if (!convRes.ok || !convRes.json) {
-          return {
+          return preErr({
             ...backendFailure(convRes),
             detail: convRes.text || "failed to load target conversation",
-          };
+          });
         }
         if (typeof convRes.json.current_node === "string" && convRes.json.current_node) {
           parentMessageId = convRes.json.current_node;
         }
         if ((opts.strict_project || (expectedAccountId && projectId)) &&
             (convRes.json.gizmo_id || null) !== projectId) {
-          return { state: "error", error: "pinned_project_mismatch", detail: "target conversation belongs to a different project" };
+          return preErr({ state: "error", error: "pinned_project_mismatch", detail: "target conversation belongs to a different project" });
         }
         if (!projectId && typeof convRes.json.gizmo_id === "string" && convRes.json.gizmo_id) {
           projectId = convRes.json.gizmo_id;
         }
       } else if (convRes.error === "local_rate_limit" || convRes.status === 429) {
-        return backendFailure(convRes);
+        return preErr(backendFailure(convRes));
       } else if (convRes.ok && convRes.json) {
         const remoteNode = typeof convRes.json.current_node === "string" && convRes.json.current_node
           ? convRes.json.current_node
@@ -1622,11 +1623,11 @@
     const userMsgId = newUuid();
     const wireMessages = candidate ? buildStructuredWireMessages(candidate) : null;
     if (candidate && !wireMessages) {
-      return {
+      return preErr({
         state: "error",
         error: "native_input_unsupported",
         detail: "invalid structured message payload",
-      };
+      });
     }
     const requestPayload = {
       action: "next",

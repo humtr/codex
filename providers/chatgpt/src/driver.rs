@@ -307,7 +307,9 @@ impl CdpDriver {
                 if same_generation {
                     if err.code == "cdp_disconnected" {
                         let _ = self.stop_host(&mut guard).await;
-                    } else if err.code != "cdp_timeout"
+                    } else if (err.code == "cdp_operation_rejected"
+                        || err.detail.contains("Execution context was destroyed")
+                        || err.detail.contains("Session with given id not found"))
                         && guard.session_id.as_deref() == Some(sid.as_str())
                     {
                         guard.session_id = None;

@@ -18,12 +18,13 @@ use crate::cdp::lane_channel;
 use crate::config::{random_hex, HistoryConfig, McpConfig, ModelConfig};
 use crate::driver::DriverBackend;
 use crate::error::Result;
-use crate::session::{wire_uuid, ThreadLease};
+use crate::session::{wire_uuid, Choice, PendingSend, ThreadBinding, ThreadEntry, ThreadLease};
 #[cfg(test)]
 use crate::stream::SSE_IDLE;
 use crate::stream::{
-    estimate_tokens, format_sse_frame, send_chunk, send_frames, CancelTurnGuard, MpscSseStream,
-    ResponsesEncoder, TurnAssembly, RESPONSES_WAIT_MS, SSE_KEEPALIVE_INTERVAL, SSE_LIMIT,
+    estimate_tokens, format_sse_frame, send_chunk_until, send_frames, send_frames_until,
+    CancelTurnGuard, MpscSseStream, ResponsesEncoder, TurnAssembly, RESPONSES_WAIT_MS,
+    SSE_KEEPALIVE_INTERVAL, SSE_LIMIT,
 };
 use crate::turn::{
     build_utility_wire_messages, derive_auto_project_name, extract_workspace_cwd,
@@ -186,7 +187,7 @@ pub async fn handle_responses_with_metadata(
             Some("json_schema" | "json_object")
         );
     let assembly = TurnAssembly::new(preserve_text);
-    let mut encoder = ResponsesEncoder::new(resp_id.clone(), requested_model);
+    let mut encoder = ResponsesEncoder::new(resp_id.clone(), requested_model.clone());
     encoder.input_tokens = estimate_tokens(&json!([body["input"], body["instructions"]]));
 
     if utility {
@@ -235,6 +236,8 @@ pub async fn handle_responses_with_metadata(
             None,
             None,
             None,
+            None,
+            None,
             send_payload,
             lane_id,
             assembly,
@@ -265,8 +268,27 @@ pub async fn handle_responses_with_metadata(
         .as_deref()
         .map(|key| threads.lease(key))
         .transpose()?;
+    if let Some(key) = session_key.as_deref() {
+        threads.check_key_health(key)?;
+    }
 
     let mut prior = session_key.as_deref().and_then(|key| threads.get(key));
+    if let (Some(key), Some(entry)) = (session_key.as_deref(), prior.as_ref()) {
+        if let Some(pending) = entry.sending.as_ref() {
+            prior = Some(reconcile_pending_send(&driver, &threads, key, pending, entry).await?);
+        }
+    }
+    let chat_lease = prior
+        .as_ref()
+        .filter(|e| !e.chat_id.is_empty())
+        .map(|e| {
+            threads.lease(&format!(
+                "chat:{}:{}",
+                e.account_id.as_deref().unwrap_or(""),
+                e.chat_id
+            ))
+        })
+        .transpose()?;
     let expected_account = prior.as_ref().and_then(|e| e.account_id.clone());
     let cwd = extract_workspace_cwd(&body, turn_metadata.as_ref());
     let active_connectors = if mcp_cfg.bridge_guidance && mcp_cfg.preferred_connectors.is_empty() {
@@ -321,6 +343,31 @@ pub async fn handle_responses_with_metadata(
         None
     };
 
+    let choice = Some(Choice {
+        requested_model,
+        requested_effort,
+        wire_model: model.clone(),
+        wire_effort: effort.clone(),
+    });
+
+    if let Some(key) = session_key.as_deref() {
+        threads.mark_sending(
+            key,
+            PendingSend {
+                lane_id: lane_id.clone(),
+                user_message_id: plan.last_user_message_id(),
+                parent: Some(plan.parent.clone()),
+                chat_id: prior
+                    .as_ref()
+                    .map(|e| e.chat_id.clone())
+                    .filter(|s| !s.is_empty()),
+                input_len: plan.input_len,
+                input_sha256: plan.input_digest,
+                choice: choice.clone(),
+            },
+        )?;
+    }
+
     let send_payload = json!({
         "lane_id": lane_id,
         "chat_id": prior.as_ref().map(|entry| &entry.chat_id),
@@ -342,9 +389,11 @@ pub async fn handle_responses_with_metadata(
         driver,
         threads,
         lease,
+        chat_lease,
         session_key,
         Some(plan),
         effective_project_id,
+        choice,
         send_payload,
         lane_id,
         assembly,
@@ -353,6 +402,73 @@ pub async fn handle_responses_with_metadata(
         sse_idle,
     )
     .await
+}
+
+async fn reconcile_pending_send(
+    driver: &Arc<dyn DriverBackend>,
+    threads: &ResponseThreadMap,
+    key: &str,
+    pending: &PendingSend,
+    prior: &ThreadEntry,
+) -> Result<ThreadEntry> {
+    let target_chat = pending
+        .chat_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!prior.chat_id.is_empty()).then_some(prior.chat_id.as_str()));
+    let mut query = json!({ "lane_id": pending.lane_id });
+    if let Some(cid) = target_chat {
+        query["chat_id"] = json!(cid);
+    }
+    if let Ok(obs) = driver.observe_chat(query).await {
+        let same_lane = obs.get("lane_id").and_then(Value::as_str) == Some(pending.lane_id.as_str());
+        let settled = obs.get("state").and_then(Value::as_str) == Some("settled");
+        let obs_chat = obs
+            .get("chat_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .or(target_chat);
+        if settled && same_lane {
+            if let Some(chat_id) = obs_chat {
+                let remote_head = obs
+                    .get("remote_head")
+                    .or_else(|| obs.get("message_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .map(str::to_owned);
+                let recovered = ThreadEntry {
+                    chat_id: chat_id.to_owned(),
+                    account_id: prior.account_id.clone(),
+                    project_id: prior.project_id.clone(),
+                    core_thread_id: prior.core_thread_id.clone(),
+                    choice: pending.choice.clone().or_else(|| prior.choice.clone()),
+                    input_len: pending.input_len,
+                    prefix_sha256: pending.input_sha256,
+                    native: Some(ThreadBinding {
+                        response_id: pending.lane_id.clone(),
+                        remote_head,
+                        request_input_len: pending.input_len,
+                        request_input_sha256: pending.input_sha256,
+                        output_unavailable: true,
+                        compact_summary_sha256: None,
+                    }),
+                    sending: None,
+                };
+                threads.record([(key.to_owned(), recovered.clone())])?;
+                return Ok(recovered);
+            }
+        }
+    }
+    let mut err = crate::error::ProviderError::bad_request(
+        "response_pending_unknown",
+        format!(
+            "previous transmission on this session is unresolved (lane_id={}, chat_id={}); observe remote chat before sending again",
+            pending.lane_id,
+            target_chat.unwrap_or("unknown")
+        ),
+    );
+    err.status = StatusCode::CONFLICT;
+    Err(err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -364,18 +480,28 @@ fn settle_and_commit(
     plan: Option<&TurnPlan>,
     threads: &ResponseThreadMap,
     session_key: Option<&str>,
+    lane_id: &str,
     effective_project_id: Option<String>,
+    choice: Option<Choice>,
     cancel_guard: &mut CancelTurnGuard,
 ) -> Result<(Vec<Value>, Value)> {
     let remote_settled = driver_res.get("state").and_then(Value::as_str) == Some("settled");
+    let pre_dispatch_rejected = driver_res.get("state").and_then(Value::as_str) == Some("error")
+        && driver_res.get("executed").and_then(Value::as_bool) == Some(false);
     let reconciled = assembly.reconcile_settled(driver_res);
     if remote_settled
+        || pre_dispatch_rejected
         || reconciled
             .as_ref()
             .err()
             .is_some_and(|e| e.code != "chatgpt_response_in_progress")
     {
         cancel_guard.disarm();
+    }
+    if pre_dispatch_rejected {
+        if let Some(key) = session_key {
+            let _ = threads.clear_sending(key, lane_id);
+        }
     }
     let finished = match (reconciled, projection_error) {
         (Err(err), _) => Err(err),
@@ -393,6 +519,8 @@ fn settle_and_commit(
                     .ok()
                     .map(|(_, response)| &response["output"]),
                 effective_project_id,
+                choice,
+                None,
             )?;
         }
     }
@@ -404,9 +532,11 @@ async fn dispatch_responses_turn(
     driver: Arc<dyn DriverBackend>,
     threads: Arc<ResponseThreadMap>,
     lease: Option<ThreadLease>,
+    chat_lease: Option<ThreadLease>,
     session_key: Option<String>,
     plan: Option<TurnPlan>,
     effective_project_id: Option<String>,
+    choice: Option<Choice>,
     send_payload: Value,
     lane_id: String,
     mut assembly: TurnAssembly,
@@ -415,8 +545,8 @@ async fn dispatch_responses_turn(
     sse_idle: Duration,
 ) -> Result<Response> {
     if !stream {
-        let _lease = lease;
-        let mut cancel_guard = CancelTurnGuard::new(Arc::clone(&driver), lane_id);
+        let (_lease, _chat_lease) = (lease, chat_lease);
+        let mut cancel_guard = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
         let driver_res = driver.send_message(send_payload).await?;
         let (_, final_resp) = settle_and_commit(
             &driver_res,
@@ -426,7 +556,9 @@ async fn dispatch_responses_turn(
             plan.as_ref(),
             &threads,
             session_key.as_deref(),
+            &lane_id,
             effective_project_id,
+            choice,
             &mut cancel_guard,
         )?;
         return Ok((StatusCode::OK, Json(final_resp)).into_response());
@@ -437,8 +569,8 @@ async fn dispatch_responses_turn(
         let _ = tx.try_send(format_sse_frame(&frame));
     }
     tokio::spawn(async move {
-        let _lease = lease;
-        let mut cancel = CancelTurnGuard::new(Arc::clone(&driver), lane_id);
+        let (_lease, _chat_lease) = (lease, chat_lease);
+        let mut cancel = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
         let (event_tx, mut event_rx) = lane_channel();
         let mut turn = driver.stream_message(send_payload, event_tx);
         let mut keepalive = tokio::time::interval_at(
@@ -451,6 +583,7 @@ async fn dispatch_responses_turn(
         let mut event_open = true;
         let mut projection_error = None;
         let outcome = loop {
+            let write_deadline = idle.deadline().min(limit.deadline());
             tokio::select! {
                 biased;
                 _ = tx.closed() => {
@@ -477,7 +610,7 @@ async fn dispatch_responses_turn(
                             if projection_error.is_none() {
                                 match encoder.flush_ready(&mut assembly) {
                                     Ok(frames) => {
-                                        if !frames.is_empty() && !send_frames(&tx, frames).await {
+                                        if !frames.is_empty() && !send_frames_until(&tx, frames, write_deadline).await {
                                             cancel.cancel_now().await;
                                             return;
                                         }
@@ -491,7 +624,7 @@ async fn dispatch_responses_turn(
                 }
                 result = &mut turn => break result,
                 _ = keepalive.tick() => {
-                    if !send_chunk(&tx, ": keepalive\n\n".to_owned()).await {
+                    if !send_chunk_until(&tx, ": keepalive\n\n".to_owned(), write_deadline).await {
                         cancel.cancel_now().await;
                         return;
                     }
@@ -511,7 +644,9 @@ async fn dispatch_responses_turn(
                 plan.as_ref(),
                 &threads,
                 session_key.as_deref(),
+                &lane_id,
                 effective_project_id,
+                choice,
                 &mut cancel,
             )
             .map(|(frames, _)| frames)
@@ -889,41 +1024,111 @@ mod tests {
     }
 
     #[test]
-    fn thread_store_accepts_legacy_v3_file_with_pending_calls() {
-        let dir = std::env::temp_dir().join(format!("cgp-sess-{}", random_hex(6).unwrap()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn per_row_store_isolates_corrupt_rows_persists_pending_and_blocks_duplicate_writer() {
+        use crate::session::{
+            sha256_hex, PendingSend, ThreadBinding, ThreadEntry, THREAD_SCHEMA_VERSION,
+        };
         use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("cgp-sess-v4-{}", random_hex(6).unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let path = dir.join("response_threads.json");
-        let zero_hash = vec![0u8; 32];
-        let one_hash = vec![1u8; 32];
-        let legacy = json!({
-            "schema_version": 3,
-            "entries": [[
-                "session:s1",
-                {
-                    "chat_id": "chat-1",
-                    "account_id": "acct-1",
-                    "project_id": "proj-1",
-                    "input_len": 2,
-                    "prefix_sha256": zero_hash,
-                    "native": {
-                        "response_id": "resp_old",
-                        "remote_head": "msg_1",
-                        "pending_calls": [{"call_id": "c1", "message_id": "m1", "recipient": "local.exec", "is_custom": false, "name": "exec"}],
-                        "instructions_sha256": one_hash,
-                        "request_input_len": 1,
-                        "request_input_sha256": zero_hash
-                    }
-                }
-            ]]
-        });
-        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
         let store = ResponseThreadMap::open(&dir).unwrap();
-        let entry = store.get("session:s1").unwrap();
-        assert_eq!(entry.chat_id, "chat-1");
-        assert_eq!(entry.native.unwrap().remote_head.as_deref(), Some("msg_1"));
+        // Second writer on the same root must fail via flock.
+        assert!(ResponseThreadMap::open(&dir).is_err());
+
+        // Write healthy session B and pending session P.
+        let entry_b = ThreadEntry {
+            chat_id: "chat-b".into(),
+            account_id: Some("acct-1".into()),
+            project_id: Some("proj-1".into()),
+            input_len: 2,
+            prefix_sha256: [1u8; 32],
+            native: Some(ThreadBinding {
+                response_id: "resp_b".into(),
+                remote_head: Some("msg_b".into()),
+                request_input_len: 1,
+                request_input_sha256: [1u8; 32],
+                output_unavailable: false,
+                compact_summary_sha256: None,
+            }),
+            ..ThreadEntry::default()
+        };
+        store.record([("session:s_b".into(), entry_b)]).unwrap();
+        store
+            .mark_sending(
+                "session:s_pending",
+                PendingSend {
+                    lane_id: "resp_p1".into(),
+                    user_message_id: Some("u1".into()),
+                    parent: Some("p0".into()),
+                    chat_id: Some("chat-p".into()),
+                    input_len: 1,
+                    input_sha256: [2u8; 32],
+                    choice: None,
+                },
+            )
+            .unwrap();
+        drop(store);
+
+        // Corrupt session C row file on disk.
+        let bindings = dir.join("bindings");
+        let corrupt_path = bindings.join(format!("{}.json", sha256_hex(b"session:s_corrupt")));
+        std::fs::write(&corrupt_path, b"{not-valid-json").unwrap();
+        std::fs::set_permissions(&corrupt_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Write a valid v4 row directly to verify exact schema round-trip.
+        let direct_path = bindings.join(format!("{}.json", sha256_hex(b"session:s_direct")));
+        let direct = json!({
+            "schema_version": THREAD_SCHEMA_VERSION,
+            "key": "session:s_direct",
+            "entry": {
+                "chat_id": "chat-d",
+                "account_id": "acct-1",
+                "project_id": "proj-1",
+                "input_len": 2,
+                "prefix_sha256": vec![0u8; 32],
+                "native": {
+                    "response_id": "resp_d",
+                    "remote_head": "msg_d",
+                    "request_input_len": 1,
+                    "request_input_sha256": vec![0u8; 32]
+                }
+            }
+        });
+        std::fs::write(&direct_path, serde_json::to_vec(&direct).unwrap()).unwrap();
+        std::fs::set_permissions(&direct_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let reopened = ResponseThreadMap::open(&dir).unwrap();
+        assert_eq!(reopened.corrupt_row_count(), 1);
+        assert!(reopened.check_key_health("session:s_corrupt").is_err());
+        assert!(reopened.check_key_health("session:s_b").is_ok());
+
+        let b = reopened.get("session:s_b").unwrap();
+        assert_eq!(b.chat_id, "chat-b");
+        assert_eq!(b.native.unwrap().remote_head.as_deref(), Some("msg_b"));
+
+        let d = reopened.get("session:s_direct").unwrap();
+        assert_eq!(d.chat_id, "chat-d");
+
+        let p = reopened.get("session:s_pending").unwrap();
+        assert_eq!(p.sending.unwrap().lane_id, "resp_p1");
+
+        // Directory fsync failure must propagate without mutating in-memory map.
+        let err = reopened.update_key(
+            "session:s_b",
+            |_| {
+                Ok(Some(ThreadEntry {
+                    chat_id: "chat-b-new".into(),
+                    ..ThreadEntry::default()
+                }))
+            },
+            |_| Err(std::io::Error::other("injected fsync failure")),
+        );
+        assert!(err.is_err());
+        assert_eq!(reopened.get("session:s_b").unwrap().chat_id, "chat-b");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

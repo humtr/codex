@@ -1,6 +1,6 @@
-//! Lightweight persistent Responses session store (`response_threads.json`),
-//! per-session single-flight leasing, project name cache, and active MCP
-//! connector cache.
+//! Lightweight persistent per-session store (`bindings/<sha256(key)>.json`),
+//! per-session single-flight leasing, pending-send boundary, account-scoped
+//! project cache, and active MCP connector cache.
 
 use crate::config::random_hex;
 use crate::driver::DriverBackend;
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -18,8 +18,37 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub const MAX_RESPONSE_THREADS: usize = 256;
-pub const THREAD_SCHEMA_VERSION: u32 = 3;
+pub const THREAD_SCHEMA_VERSION: u32 = 4;
+const MAX_ROW_BYTES: usize = 16 * 1024;
+const MAX_TOTAL_BYTES: usize = 1_048_576;
 const CONNECTOR_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    pub requested_model: String,
+    #[serde(default)]
+    pub requested_effort: Option<String>,
+    pub wire_model: String,
+    #[serde(default)]
+    pub wire_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSend {
+    pub lane_id: String,
+    #[serde(default)]
+    pub user_message_id: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub chat_id: Option<String>,
+    #[serde(default)]
+    pub input_len: usize,
+    #[serde(default)]
+    pub input_sha256: [u8; 32],
+    #[serde(default)]
+    pub choice: Option<Choice>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadBinding {
@@ -32,9 +61,11 @@ pub struct ThreadBinding {
     pub request_input_sha256: [u8; 32],
     #[serde(default)]
     pub output_unavailable: bool,
+    #[serde(default)]
+    pub compact_summary_sha256: Option<[u8; 32]>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThreadEntry {
     pub chat_id: String,
     #[serde(default)]
@@ -42,23 +73,29 @@ pub struct ThreadEntry {
     #[serde(default)]
     pub project_id: Option<String>,
     #[serde(default)]
+    pub core_thread_id: Option<String>,
+    #[serde(default)]
+    pub choice: Option<Choice>,
+    #[serde(default)]
     pub input_len: usize,
     #[serde(default)]
     pub prefix_sha256: [u8; 32],
     #[serde(default)]
     pub native: Option<ThreadBinding>,
+    #[serde(default)]
+    pub sending: Option<PendingSend>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct ThreadFile {
+struct RowFile {
     schema_version: u32,
-    entries: VecDeque<(String, ThreadEntry)>,
+    key: String,
+    entry: ThreadEntry,
 }
 
 #[derive(Default)]
 struct ProjectCache {
-    loaded: bool,
-    by_lower_name: HashMap<String, String>,
+    by_account_lower_name: HashMap<(String, String), String>,
 }
 
 #[derive(Default)]
@@ -67,15 +104,21 @@ struct ConnectorCache {
     names: Vec<String>,
 }
 
+struct RowStore {
+    bindings_dir: PathBuf,
+    _lock: File,
+}
+
 #[derive(Default)]
 pub struct ResponseThreadMap {
     entries: Mutex<VecDeque<(String, ThreadEntry)>>,
+    corrupt_hashes: Mutex<HashSet<String>>,
     active: Mutex<HashSet<String>>,
     projects: Mutex<ProjectCache>,
     project_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     connectors: Mutex<ConnectorCache>,
     connector_lock: AsyncMutex<()>,
-    store: Option<(PathBuf, File)>,
+    store: Option<RowStore>,
 }
 
 pub struct ThreadLease(Arc<ResponseThreadMap>, String);
@@ -158,6 +201,15 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in sha256_bytes(data) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
 pub fn prefix_extend(mut digest: [u8; 32], items: &[Value]) -> [u8; 32] {
     for item in items {
         let mut bytes = digest.to_vec();
@@ -191,6 +243,102 @@ fn check_private_file(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+fn check_private_dir(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    let uid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_dir() || meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "response thread bindings directory must be a private directory",
+        ));
+    }
+    Ok(())
+}
+
+fn write_row_atomic(
+    bindings_dir: &Path,
+    key: &str,
+    entry: &ThreadEntry,
+    sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(&RowFile {
+        schema_version: THREAD_SCHEMA_VERSION,
+        key: key.to_owned(),
+        entry: entry.clone(),
+    })
+    .map_err(|err| ProviderError::internal("response_thread_map_write", err.to_string()))?;
+    if bytes.len() > MAX_ROW_BYTES {
+        return Err(ProviderError::unavailable(
+            "response_thread_row_too_large",
+            "session binding row exceeds 16 KiB limit",
+        ));
+    }
+    let stem = sha256_hex(key.as_bytes());
+    let dest = bindings_dir.join(format!("{stem}.json"));
+    let tmp = bindings_dir.join(format!(".{stem}.tmp-{}", random_hex(8)?));
+    let write = || -> io::Result<()> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let mut writer = io::BufWriter::new(file);
+        writer.write_all(&bytes)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        fs::rename(&tmp, &dest)?;
+        Ok(())
+    };
+    if let Err(err) = write() {
+        let _ = fs::remove_file(&tmp);
+        return Err(ProviderError::internal(
+            "response_thread_map_write",
+            err.to_string(),
+        ));
+    }
+    sync_directory(bindings_dir)
+        .map_err(|err| ProviderError::internal("response_thread_map_sync", err.to_string()))
+}
+
+fn conflict(code: &'static str, detail: impl Into<String>) -> ProviderError {
+    let mut err = ProviderError::bad_request(code, detail);
+    err.status = axum::http::StatusCode::CONFLICT;
+    err
+}
+
+fn serialized_row_size(key: &str, entry: &ThreadEntry) -> usize {
+    serde_json::to_vec(&RowFile {
+        schema_version: THREAD_SCHEMA_VERSION,
+        key: key.to_owned(),
+        entry: entry.clone(),
+    })
+    .map(|b| b.len())
+    .unwrap_or(MAX_ROW_BYTES + 1)
+}
+
+fn total_row_bytes(bindings_dir: &Path, exclude_key: Option<&str>) -> usize {
+    let exclude_name = exclude_key.map(|k| format!("{}.json", sha256_hex(k.as_bytes())));
+    fs::read_dir(bindings_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|de| {
+            de.file_name().to_str().is_some_and(|n| {
+                !n.starts_with('.')
+                    && n.ends_with(".json")
+                    && exclude_name.as_deref() != Some(n)
+            })
+        })
+        .filter_map(|de| de.metadata().ok().map(|m| m.len() as usize))
+        .sum()
+}
+
+fn remove_row_file(bindings_dir: &Path, key: &str) {
+    let path = bindings_dir.join(format!("{}.json", sha256_hex(key.as_bytes())));
+    let _ = fs::remove_file(path);
+}
+
 impl ResponseThreadMap {
     pub fn lease(self: &Arc<Self>, key: &str) -> Result<ThreadLease> {
         let mut active = self.active.lock().map_err(|_| {
@@ -203,6 +351,26 @@ impl ResponseThreadMap {
             ));
         }
         Ok(ThreadLease(Arc::clone(self), key.to_owned()))
+    }
+
+    pub fn corrupt_row_count(&self) -> usize {
+        self.corrupt_hashes.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn check_key_health(&self, key: &str) -> Result<()> {
+        let stem = sha256_hex(key.as_bytes());
+        let is_corrupt = self
+            .corrupt_hashes
+            .lock()
+            .map(|g| g.contains(&stem))
+            .unwrap_or(false);
+        if is_corrupt {
+            return Err(ProviderError::unavailable(
+                "response_thread_corrupt",
+                "stored binding file for this session is corrupt; inspect or rebind explicitly",
+            ));
+        }
+        Ok(())
     }
 
     pub fn get(&self, key: &str) -> Option<ThreadEntry> {
@@ -226,6 +394,31 @@ impl ResponseThreadMap {
             .map(|(k, _)| k.clone())
     }
 
+    #[allow(dead_code)]
+    pub fn find_by_chat(&self, account_id: Option<&str>, chat_id: &str) -> Option<(String, ThreadEntry)> {
+        let guard = self.entries.lock().ok()?;
+        guard
+            .iter()
+            .rev()
+            .find(|(_, e)| {
+                e.chat_id == chat_id
+                    && (account_id.is_none()
+                        || e.account_id.is_none()
+                        || e.account_id.as_deref() == account_id)
+            })
+            .cloned()
+    }
+
+    #[allow(dead_code)]
+    pub fn find_by_core_thread(&self, core_thread_id: &str) -> Option<(String, ThreadEntry)> {
+        let guard = self.entries.lock().ok()?;
+        guard
+            .iter()
+            .rev()
+            .find(|(_, e)| e.core_thread_id.as_deref() == Some(core_thread_id))
+            .cloned()
+    }
+
     pub fn open(state_dir: &Path) -> Result<Self> {
         let open = || -> io::Result<Self> {
             let lock = OpenOptions::new()
@@ -240,88 +433,195 @@ impl ResponseThreadMap {
             if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let path = state_dir.join("response_threads.json");
-            let entries = match OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-            {
-                Ok(file) => {
+            let bindings_dir = state_dir.join("bindings");
+            if !bindings_dir.exists() {
+                fs::DirBuilder::new().mode(0o700).create(&bindings_dir)?;
+            }
+            check_private_dir(&bindings_dir)?;
+
+            let mut entries = VecDeque::new();
+            let mut corrupt_hashes = HashSet::new();
+            let mut total_bytes = 0usize;
+
+            let mut files: Vec<_> = fs::read_dir(&bindings_dir)?
+                .filter_map(|res| res.ok())
+                .filter(|de| {
+                    de.file_name()
+                        .to_str()
+                        .is_some_and(|n| !n.starts_with('.') && n.ends_with(".json"))
+                })
+                .collect();
+            files.sort_by_key(|de| de.file_name());
+
+            for de in files {
+                let path = de.path();
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let mut load_row = || -> io::Result<RowFile> {
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&path)?;
                     check_private_file(&file)?;
                     let mut data = Vec::new();
-                    file.take(1_048_577).read_to_end(&mut data)?;
-                    if data.len() > 1_048_576 {
-                        return Err(io::Error::other("response thread map exceeds 1 MiB"));
+                    file.take((MAX_ROW_BYTES + 1) as u64).read_to_end(&mut data)?;
+                    if data.len() > MAX_ROW_BYTES || total_bytes + data.len() > MAX_TOTAL_BYTES {
+                        return Err(io::Error::other("binding row exceeds size budget"));
                     }
-                    let loaded: VecDeque<(String, ThreadEntry)> =
-                        if let Ok(disk) = serde_json::from_slice::<ThreadFile>(&data) {
-                            if disk.schema_version != THREAD_SCHEMA_VERSION {
-                                return Err(io::Error::other(
-                                    "unsupported response thread schema version",
-                                ));
-                            }
-                            disk.entries
-                        } else {
-                            serde_json::from_slice(&data).map_err(io::Error::other)?
-                        };
-                    loaded
-                        .into_iter()
-                        .filter(|(_, e)| !e.chat_id.is_empty())
-                        .take(MAX_RESPONSE_THREADS)
-                        .collect()
+                    let row: RowFile = serde_json::from_slice(&data).map_err(io::Error::other)?;
+                    if row.schema_version != THREAD_SCHEMA_VERSION {
+                        return Err(io::Error::other("unsupported binding schema version"));
+                    }
+                    if sha256_hex(row.key.as_bytes()) != stem {
+                        return Err(io::Error::other("binding key hash mismatch"));
+                    }
+                    total_bytes += data.len();
+                    Ok(row)
+                };
+                match load_row() {
+                    Ok(row) => {
+                        if (!row.entry.chat_id.is_empty() || row.entry.sending.is_some())
+                            && entries.len() < MAX_RESPONSE_THREADS
+                        {
+                            entries.push_back((row.key, row.entry));
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("provider: isolating corrupt binding row {stem}: {err}");
+                        corrupt_hashes.insert(stem);
+                    }
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => VecDeque::new(),
-                Err(err) => return Err(err),
-            };
+            }
             Ok(Self {
                 entries: Mutex::new(entries),
-                store: Some((path, lock)),
+                corrupt_hashes: Mutex::new(corrupt_hashes),
+                store: Some(RowStore {
+                    bindings_dir,
+                    _lock: lock,
+                }),
                 ..Self::default()
             })
         };
         open().map_err(|err| ProviderError::internal("response_thread_map_open", err.to_string()))
     }
 
-    /// Resolve a ChatGPT Project ID by name (case-insensitive), caching `list_projects`
-    /// once per process and creating the project if absent (with optional `memory_scope`).
+    /// Persist a pending-send marker before dispatching to AppHost.
+    pub fn mark_sending(&self, key: &str, pending: PendingSend) -> Result<()> {
+        self.check_key_health(key)?;
+        self.update_key(
+            key,
+            |existing| {
+                let mut entry = existing.cloned().unwrap_or_default();
+                if let Some(prev) = &entry.sending {
+                    if prev.lane_id != pending.lane_id {
+                        return Err(ProviderError::unavailable(
+                            "response_pending_unknown",
+                            "previous transmission on this session is unresolved; inspect remote chat before sending again",
+                        ));
+                    }
+                }
+                entry.sending = Some(pending);
+                Ok(Some(entry))
+            },
+            |path| File::open(path)?.sync_all(),
+        )
+    }
+
+    /// Clear a pending-send marker ONLY when pre-dispatch rejection is proven for the same lane.
+    pub fn clear_sending(&self, key: &str, lane_id: &str) -> Result<()> {
+        self.update_key(
+            key,
+            |existing| {
+                let Some(mut entry) = existing.cloned() else {
+                    return Ok(None);
+                };
+                if entry
+                    .sending
+                    .as_ref()
+                    .is_some_and(|p| p.lane_id == lane_id)
+                {
+                    entry.sending = None;
+                }
+                if entry.chat_id.is_empty() && entry.sending.is_none() && entry.core_thread_id.is_none() {
+                    Ok(None)
+                } else {
+                    Ok(Some(entry))
+                }
+            },
+            |path| File::open(path)?.sync_all(),
+        )
+    }
+
+    /// Resolve a ChatGPT Project ID by name (account-scoped positive cache; returns Result so
+    /// backend/list errors are never mistaken for "project does not exist").
     pub async fn resolve_project_by_name(
         &self,
         driver: &Arc<dyn DriverBackend>,
         name: &str,
         memory_scope: Option<&str>,
     ) -> Option<String> {
+        self.resolve_project_by_name_scoped(driver, "", name, memory_scope)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub async fn resolve_project_by_name_scoped(
+        &self,
+        driver: &Arc<dyn DriverBackend>,
+        account_scope: &str,
+        name: &str,
+        memory_scope: Option<&str>,
+    ) -> Result<Option<String>> {
         let trimmed = name.trim();
         if trimmed.is_empty() || trimmed.len() > 256 {
-            return None;
+            return Ok(None);
         }
         let lower = trimmed.to_ascii_lowercase();
+        let lock_key = format!("{account_scope}\0{lower}");
         let name_lock = {
             let mut locks = self.project_locks.lock().await;
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-            if !locks.contains_key(&lower) && locks.len() >= 256 {
-                return None;
+            if !locks.contains_key(&lock_key) && locks.len() >= 256 {
+                return Err(ProviderError::unavailable(
+                    "project_lock_table_full",
+                    "too many concurrent project lookups",
+                ));
             }
             Arc::clone(
                 locks
-                    .entry(lower.clone())
+                    .entry(lock_key)
                     .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
             )
         };
         let _name_guard = name_lock.lock().await;
-        let needs_load = {
-            let guard = self.projects.lock().ok()?;
-            if let Some(id) = guard.by_lower_name.get(&lower) {
-                return Some(id.clone());
+        if let Ok(guard) = self.projects.lock() {
+            if let Some(id) = guard
+                .by_account_lower_name
+                .get(&(account_scope.to_owned(), lower.clone()))
+            {
+                return Ok(Some(id.clone()));
             }
-            !guard.loaded
-        };
-        if needs_load {
-            let res = driver.list_projects(json!({ "limit": 100 })).await.ok()?;
+        }
+        let mut cursor: Option<String> = None;
+        let mut matched: Vec<String> = Vec::new();
+        for _ in 0..8 {
+            let mut req = json!({ "limit": 100 });
+            if let Some(c) = &cursor {
+                req["cursor"] = json!(c);
+            }
+            let res = driver.list_projects(req).await?;
             if res.get("state").and_then(Value::as_str) != Some("ok") {
-                return None;
+                return Err(ProviderError::unavailable(
+                    "project_lookup_unavailable",
+                    "failed to list ChatGPT projects",
+                ));
             }
-            if let Ok(mut guard) = self.projects.lock() {
-                if let Some(arr) = res.get("projects").and_then(Value::as_array) {
+            if let Some(arr) = res.get("projects").and_then(Value::as_array) {
+                if let Ok(mut guard) = self.projects.lock() {
                     for project in arr {
                         let pid = project
                             .get("project_id")
@@ -333,35 +633,71 @@ impl ResponseThreadMap {
                             .or_else(|| project.get("title"))
                             .and_then(Value::as_str)
                             .map(str::trim)
-                            .filter(|name| !name.is_empty());
+                            .filter(|n| !n.is_empty());
                         if let (Some(pid), Some(pname)) = (pid, pname) {
+                            let pl = pname.to_ascii_lowercase();
+                            if pl == lower && !matched.iter().any(|m| m == pid) {
+                                matched.push(pid.to_owned());
+                            }
                             guard
-                                .by_lower_name
-                                .insert(pname.to_ascii_lowercase(), pid.to_owned());
+                                .by_account_lower_name
+                                .insert((account_scope.to_owned(), pl), pid.to_owned());
                         }
                     }
                 }
-                guard.loaded = true;
-                if let Some(id) = guard.by_lower_name.get(&lower) {
-                    return Some(id.clone());
-                }
             }
+            cursor = res
+                .get("cursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if matched.len() == 1 {
+            return Ok(Some(matched.remove(0)));
+        }
+        if matched.len() > 1 {
+            if let Ok(mut guard) = self.projects.lock() {
+                guard
+                    .by_account_lower_name
+                    .remove(&(account_scope.to_owned(), lower));
+            }
+            return Err(conflict(
+                "project_name_ambiguous",
+                "multiple ChatGPT projects share this name; specify project_id explicitly",
+            ));
+        }
+        if cursor.is_some() {
+            return Err(ProviderError::unavailable(
+                "project_list_truncated",
+                "project list exceeded pagination bound; specify project_id explicitly",
+            ));
         }
         let mut req = json!({ "name": trimmed, "instructions": "" });
         if let Some(scope) = memory_scope {
             req["memory_scope"] = json!(scope);
         }
-        let created = driver.create_project(req).await.ok()?;
+        let created = driver.create_project(req).await?;
         let pid = created
             .get("project_id")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ProviderError::unavailable(
+                    "project_create_failed",
+                    "ChatGPT did not return a project_id",
+                )
+            })?
             .to_owned();
         if let Ok(mut guard) = self.projects.lock() {
-            guard.by_lower_name.insert(lower, pid.clone());
-            guard.loaded = true;
+            guard
+                .by_account_lower_name
+                .insert((account_scope.to_owned(), lower), pid.clone());
         }
-        Some(pid)
+        Ok(Some(pid))
     }
 
     /// Best-effort cached discovery of active custom MCP connector names for the
@@ -418,72 +754,78 @@ impl ResponseThreadMap {
     }
 
     pub fn record(&self, entries: impl IntoIterator<Item = (String, ThreadEntry)>) -> Result<()> {
-        self.update(
-            |next| {
-                for (key, entry) in entries {
-                    if let Some(pos) = next.iter().position(|(existing, _)| existing == &key) {
-                        next.remove(pos);
-                    }
-                    next.push_back((key, entry));
-                    while next.len() > MAX_RESPONSE_THREADS {
-                        next.pop_front();
-                    }
-                }
-                Ok(())
-            },
-            |path| File::open(path)?.sync_all(),
-        )
+        for (key, entry) in entries {
+            self.update_key(
+                &key,
+                |_| Ok(Some(entry)),
+                |path| File::open(path)?.sync_all(),
+            )?;
+        }
+        Ok(())
     }
 
-    pub fn update(
+    pub fn update_key(
         &self,
-        change: impl FnOnce(&mut VecDeque<(String, ThreadEntry)>) -> Result<()>,
+        key: &str,
+        change: impl FnOnce(Option<&ThreadEntry>) -> Result<Option<ThreadEntry>>,
         sync_directory: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<()> {
+        self.check_key_health(key)?;
         let mut guard = self.entries.lock().map_err(|_| {
             ProviderError::internal("response_thread_map_write", "thread map lock poisoned")
         })?;
-        let mut next = guard.clone();
-        change(&mut next)?;
-        if let Some((path, _)) = &self.store {
-            let bytes = serde_json::to_vec(&ThreadFile {
-                schema_version: THREAD_SCHEMA_VERSION,
-                entries: next.clone(),
-            })
-            .map_err(|err| ProviderError::internal("response_thread_map_write", err.to_string()))?;
-            if bytes.len() > 1_048_576 {
+        let existing_pos = guard.iter().position(|(k, _)| k == key);
+        let next_entry = change(existing_pos.map(|i| &guard[i].1))?;
+
+        // Evict oldest settled non-pending, non-active one-shot (`response:`) entry if at capacity.
+        let mut evict_pos: Option<usize> = None;
+        if existing_pos.is_none() && next_entry.is_some() && guard.len() >= MAX_RESPONSE_THREADS {
+            let active = self.active.lock().ok();
+            let pos = guard.iter().position(|(k, e)| {
+                e.sending.is_none()
+                    && !active.as_ref().is_some_and(|a| a.contains(k))
+                    && k.starts_with("response:")
+            });
+            let Some(pos) = pos else {
                 return Err(ProviderError::unavailable(
                     "response_thread_map_full",
-                    "response thread map exceeds 1 MiB",
+                    "all session slots are persistent, active, or pending",
                 ));
-            }
-            let tmp = path.with_extension(format!("tmp-{}", random_hex(8)?));
-            let write = || -> io::Result<()> {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&tmp)?;
-                let mut writer = io::BufWriter::new(file);
-                writer.write_all(&bytes)?;
-                writer.flush()?;
-                writer.get_ref().sync_all()?;
-                fs::rename(&tmp, path)?;
-                Ok(())
             };
-            if let Err(err) = write() {
-                let _ = fs::remove_file(&tmp);
-                return Err(ProviderError::internal(
-                    "response_thread_map_write",
-                    err.to_string(),
-                ));
+            evict_pos = Some(pos);
+        }
+
+        if let Some(store) = &self.store {
+            if let Some(entry) = &next_entry {
+                if total_row_bytes(&store.bindings_dir, Some(key)) + serialized_row_size(key, entry)
+                    > MAX_TOTAL_BYTES
+                {
+                    return Err(ProviderError::unavailable(
+                        "response_thread_map_full",
+                        "binding directory exceeds 1 MiB budget",
+                    ));
+                }
+                write_row_atomic(&store.bindings_dir, key, entry, sync_directory)?;
+            } else {
+                remove_row_file(&store.bindings_dir, key);
+                sync_directory(&store.bindings_dir).map_err(|err| {
+                    ProviderError::internal("response_thread_map_sync", err.to_string())
+                })?;
             }
-            *guard = next;
-            sync_directory(path.parent().expect("state path has a parent")).map_err(|err| {
-                ProviderError::internal("response_thread_map_sync", err.to_string())
-            })?;
-        } else {
-            *guard = next;
+            if let Some(pos) = evict_pos {
+                let evicted_key = guard[pos].0.clone();
+                remove_row_file(&store.bindings_dir, &evicted_key);
+            }
+        }
+
+        if let Some(pos) = evict_pos {
+            guard.remove(pos);
+        }
+        if let Some(pos) = guard.iter().position(|(k, _)| k == key) {
+            guard.remove(pos);
+        }
+        if let Some(entry) = next_entry {
+            guard.push_back((key.to_owned(), entry));
         }
         Ok(())
     }

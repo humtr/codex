@@ -239,6 +239,13 @@ async fn run() -> Result<()> {
             let response_state = cfg.response_state_dir(&home);
             config::ensure_private_dir(&response_state)?;
             let threads = crate::responses::ResponseThreadMap::open(&response_state)?;
+            if threads.corrupt_row_count() > 0 {
+                eprintln!(
+                    "chatgpt-provider: warning: isolated {} corrupt session binding row(s) under {}",
+                    threads.corrupt_row_count(),
+                    response_state.display()
+                );
+            }
             let listener = TcpListener::bind(&cfg.server.bind).await.map_err(|e| {
                 crate::error::ProviderError::unavailable(
                     "bind_failed",
@@ -962,6 +969,7 @@ mod tests {
         use std::time::Duration;
         let driver = MockDriver::new(json!({
             "state": "settled",
+            "chat_id": "chat-flush-1",
             "reasoning_summary": "Visible summary",
             "assistant_text": "Final answer",
             "items": [{"id":"r","kind":"reasoning_summary","text":"Visible summary"}, {"id":"a","kind":"answer","text":"Final answer"}],
@@ -2698,5 +2706,125 @@ wire_api = "responses"
             stopped.load(Ordering::Acquire),
             "idle timeout must cancel stalled upstream lane"
         );
+    }
+
+    #[tokio::test]
+    async fn pending_send_blocks_duplicate_dispatch_and_pre_dispatch_error_clears_marker() {
+        use crate::session::sha256_hex;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgp-phase3-{}",
+            crate::config::random_hex(6).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Corrupt row for session A does not break healthy session B.
+        let bindings = dir.join("bindings");
+        std::fs::create_dir_all(&bindings).unwrap();
+        std::fs::set_permissions(&bindings, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let corrupt = bindings.join(format!("{}.json", sha256_hex(b"session:sess-corrupt")));
+        std::fs::write(&corrupt, b"{broken").unwrap();
+        std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let threads = Arc::new(crate::responses::ResponseThreadMap::open(&dir).unwrap());
+        assert_eq!(threads.corrupt_row_count(), 1);
+
+        // Session A fails closed before any send.
+        let driver = MockDriver::new(json!({
+            "state": "settled",
+            "chat_id": "chat-ok",
+            "account_id": "acct-1",
+            "message_id": "m-1",
+            "assistant_text": "hello"
+        }));
+        let err = crate::responses::handle_responses(
+            driver.clone(),
+            &Default::default(),
+            &Default::default(),
+            Arc::clone(&threads),
+            Some("sess-corrupt".into()),
+            None,
+            json!({"input": "hi", "stream": false}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "response_thread_corrupt");
+        assert!(driver.last_send.lock().unwrap().is_none());
+
+        // Session B succeeds normally alongside corrupt session A.
+        let ok = crate::responses::handle_responses(
+            driver.clone(),
+            &Default::default(),
+            &Default::default(),
+            Arc::clone(&threads),
+            Some("sess-healthy".into()),
+            None,
+            json!({"input": "hi", "stream": false}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(driver.last_send.lock().unwrap().take().is_some());
+
+        // Proven pre-dispatch error (`executed: false`) clears pending marker so a retry works.
+        let pre_err_driver = MockDriver::new(json!({
+            "state": "error",
+            "executed": false,
+            "error": "local_rate_limit",
+            "detail": "cooldown"
+        }));
+        let _ = crate::responses::handle_responses(
+            pre_err_driver,
+            &Default::default(),
+            &Default::default(),
+            Arc::clone(&threads),
+            Some("sess-preerr".into()),
+            None,
+            json!({"input": "try", "stream": false}),
+        )
+        .await
+        .unwrap_err();
+        assert!(threads.get("session:sess-preerr").is_none());
+
+        // Uncertain error (without `executed: false`) preserves pending marker and blocks replay.
+        let uncertain_driver = MockDriver::new(json!({
+            "state": "error",
+            "error": "backend_http_502",
+            "detail": "gateway reset after send"
+        }));
+        let _ = crate::responses::handle_responses(
+            uncertain_driver,
+            &Default::default(),
+            &Default::default(),
+            Arc::clone(&threads),
+            Some("sess-uncertain".into()),
+            None,
+            json!({"input": "once", "stream": false}),
+        )
+        .await
+        .unwrap_err();
+        assert!(threads
+            .get("session:sess-uncertain")
+            .and_then(|e| e.sending)
+            .is_some());
+
+        // Next request on sess-uncertain must fail closed without dispatching a second POST.
+        let err2 = crate::responses::handle_responses(
+            driver.clone(),
+            &Default::default(),
+            &Default::default(),
+            Arc::clone(&threads),
+            Some("sess-uncertain".into()),
+            None,
+            json!({"input": "once", "stream": false}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err2.code, "response_pending_unknown");
+        assert!(driver.last_send.lock().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

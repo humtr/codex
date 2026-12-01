@@ -3,7 +3,9 @@
 
 use crate::config::McpConfig;
 use crate::error::{ProviderError, Result};
-use crate::session::{prefix_extend, wire_uuid, ResponseThreadMap, ThreadBinding, ThreadEntry};
+use crate::session::{
+    prefix_extend, wire_uuid, Choice, ResponseThreadMap, ThreadBinding, ThreadEntry,
+};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -704,6 +706,17 @@ impl TurnPlan {
         })
     }
 
+    pub fn last_user_message_id(&self) -> Option<String> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m["role"].as_str() == Some("user"))
+            .and_then(|m| m["id"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn commit(
         &self,
         threads: &ResponseThreadMap,
@@ -711,11 +724,19 @@ impl TurnPlan {
         settled: &Value,
         output: Option<&Value>,
         project_id: Option<String>,
+        choice: Option<Choice>,
+        compact_summary_sha256: Option<[u8; 32]>,
     ) -> Result<()> {
         let Some(chat_id) = settled["chat_id"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 256)
         else {
+            if session_key.is_some() {
+                return Err(ProviderError::internal(
+                    "missing_chat_id",
+                    "settled response missing valid chat_id",
+                ));
+            }
             return Ok(());
         };
         let account_id = settled["account_id"]
@@ -736,10 +757,17 @@ impl TurnPlan {
             })
             .transpose()?
             .unwrap_or_default();
+        let key = match session_key {
+            Some(k) => k.to_owned(),
+            None => format!("response:{}", self.response_id),
+        };
+        let prev = threads.get(&key);
         let entry = ThreadEntry {
             chat_id: chat_id.to_owned(),
-            account_id,
+            account_id: account_id.or_else(|| prev.as_ref().and_then(|p| p.account_id.clone())),
             project_id,
+            core_thread_id: prev.as_ref().and_then(|p| p.core_thread_id.clone()),
+            choice: choice.or_else(|| prev.as_ref().and_then(|p| p.choice.clone())),
             input_len: self.input_len + canonical_output.len(),
             prefix_sha256: prefix_extend(self.input_digest, &canonical_output),
             native: Some(ThreadBinding {
@@ -748,11 +776,9 @@ impl TurnPlan {
                 request_input_len: self.input_len,
                 request_input_sha256: self.input_digest,
                 output_unavailable: output.is_none(),
+                compact_summary_sha256,
             }),
-        };
-        let key = match session_key {
-            Some(k) => k.to_owned(),
-            None => format!("response:{}", self.response_id),
+            sending: None,
         };
         threads.record([(key, entry)])
     }

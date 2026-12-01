@@ -92,8 +92,26 @@ pub async fn send_frames(tx: &mpsc::Sender<String>, frames: Vec<Value>) -> bool 
     true
 }
 
-pub async fn send_chunk(tx: &mpsc::Sender<String>, chunk: String) -> bool {
-    tx.send(chunk).await.is_ok()
+pub async fn send_frames_until(
+    tx: &mpsc::Sender<String>,
+    frames: Vec<Value>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    for frame in frames {
+        match tokio::time::timeout_at(deadline, tx.send(format_sse_frame(&frame))).await {
+            Ok(Ok(())) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub async fn send_chunk_until(
+    tx: &mpsc::Sender<String>,
+    chunk: String,
+    deadline: tokio::time::Instant,
+) -> bool {
+    matches!(tokio::time::timeout_at(deadline, tx.send(chunk)).await, Ok(Ok(())))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
