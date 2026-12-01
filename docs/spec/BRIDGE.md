@@ -79,6 +79,13 @@ retired pre-rewrite (`0.167.x`) history consult
   dispatch, replay settled outcomes on identical retry, reject payload
   mismatches with conflict errors, and return `state: "delivery_unknown"`
   (never silently replaying) when transport drops mid-flight.
+- **Transport and effect isolation:** Keep receipt deduplication, admission
+  and output framing at the existing transport boundary; actual effects
+  remain with their owner. Independent requests must not be unnecessarily
+  serialized where the transport supports safe concurrency. Bound concurrent
+  work and preserve single-writer complete JSON-RPC frames and owner-specific
+  conflicts. A transport limit is not justification for a second scheduler,
+  executor or task database.
 - **No secret or private-thought leakage:** No bridge exposes OAuth tokens,
   cookies, `control.token` contents, or private model reasoning. The Type 1
   Responses stream carries upstream user-visible reasoning summaries as

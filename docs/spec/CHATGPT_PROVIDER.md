@@ -92,137 +92,134 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   and routes `/v1/responses` dispatches to the
   corresponding ChatGPT variant slug according to the requested reasoning
   effort.
-- **Single-adapter streaming lifecycle (`Page Driver -> LaneMailbox -> TurnAssembly -> ResponsesEncoder`):**
-  The Provider normalizes ChatGPT AppHost completions through one lifecycle
-  pipeline (`catalog.rs`, `session.rs`, `turn.rs`, `stream.rs`, `responses.rs`)
-  shared by both streaming (`stream=true`) and non-streaming (`stream=false`)
-  `/v1/responses` execution:
-  - `page_driver.js` requests `supported_encodings: ["v1"]` and observes
-    messages through `onDecodedEvent` as the single authoritative stream path
-    (with an `onUpdate` fallback only when `onDecodedEvent` has not fired).
-  - Messages are normalized per item ID and semantic channel (`reasoning_summary`,
-    `commentary`, and `answer`), distinguishing uncommitted `Mutable` snapshots
-    (`in_progress`) from `Streaming` items with append-only published
-    prefixes and `Committed` outputs (`status !== "in_progress"`, `end_turn === true`, finished
-    `thoughts` entries, or turn settlement). Uncommitted snapshot revisions,
-    insertions, or deletions update in-place without failing settled streams.
-  - Simultaneous `commentary` + `reasoning` + MCP progress passthrough:
-    - Public interim progress messages (`channel === "commentary"`,
-      `is_thinking_preamble_message === true`, `status === "finished_partial_completion"`,
-      or `end_turn === false`) emit as `type: "message", phase: "commentary"`
-      so Codex TUI displays step-by-step progress inline.
-      Each ChatGPT message `msgKey` owns at most one canonical text item ID so
-      late status updates never duplicate an already-committed message (only
-      genuine strict-suffix extensions emit incremental follow-up items), and
-      `TurnAssembly` suppresses exact duplicate commentary items and repeated
-      commentary prefixes in `final_answer` without discarding unique content.
-    - Remote MCP tool calls and completions observed in the `onDecodedEvent`
-      stream (`author.role === "tool"` or assistant calls targeting a remote
-      MCP recipient) emit concise live progress summaries (`reasoning_summary`)
-      and reset the upstream idle timer (`activity`) so long single-turn
-      builds/tests remain visibly active in Codex TUI.
-    - Native-first DIL-to-GFM presentation projection (`presentation.rs`):
-      user-visible `commentary` and `final_answer` text uses one source-aware
-      semantic projection for stable streaming prefixes and settled responses.
-      Ordinary Markdown, code, literal and unknown ordinary markup remain
-      intact except terminal control characters removed at the display
-      projection boundary (line feeds and tabs retained). Recognized display components retain supplied labels, values,
-      units, links and ordering in native Markdown or explicit readable
-      fallback; unresolved values and unsupported capabilities are identified,
-      not fabricated or silently dropped. Only deterministic local literals
-      and explicitly supported references/operations may be interpreted; no
-      arbitrary script, network access, callbacks, tools, or UI actions.
-      Bounded local literal-array iteration (including index and empty branches)
-      and deterministic grouping of safe integer values are supported. Evaluated
-      local payload cloning shares a 1 MiB budget per projection, in addition to
-      bounded iteration work; unknown or over-budget expressions retain explicit
-      fallbacks.
-      Controls are static unless an actual upstream-owned interaction exists.
-      Raw AppHost history, reasoning and tool payloads are unchanged.
-    - Full AppHost reasoning emitted by the model (`thoughts[*]` entries with
-      `summary` + `content` / `chunks`, formatted as `**{summary}**\n{content}`
-      when both are present; `thoughts` `parts`/`content`; `channel === "analysis"`
-      text; `reasoning_recap` such as `Worked for Ns`; deduplicated
-      `metadata.{rich_reasoning_titles, reasoning_titles, reasoning_title}`)
-      emits simultaneously as `type: "reasoning"` (`summary_text`) for Codex's
-      live working status line and `Ctrl+T` transcript. The Provider never
-      synthesizes private reasoning, never leaks user echo messages or raw tool
-      payloads into reasoning, and keeps `readChat` focused on visible
-      `user`/`assistant` conversation history.
-  - Background utility isolation: Codex background utility calls (identified by
-    the canonical `client_metadata["x-codex-turn-metadata"]`, its compatibility
-    HTTP header, or title/memory prompt signatures) bypass session leasing, project pinning,
-    and per-session `bindings/` persistence, and map unknown non-ChatGPT utility
-    model slugs (such as Codex-only utility slugs) to an available ChatGPT slug so they
-    never trigger `503 response_thread_busy` against the active user turn.
-  - `cdp.rs` delivers structured `StreamEvent` items through a per-lane
-    non-blocking `LaneMailbox` that coalesces rapid mutable snapshots per item
-    without stalling sibling lanes and queues committed/terminal events
-    losslessly.
-  - `stream.rs` maintains one authoritative `TurnAssembly` (`Mutable`,
-    `Streaming`, `Committed`) and one `ResponsesEncoder` that emits immutable
-    Responses frames for reasoning summaries, public progress and ordinary
-    visible answers during generation. Revisable answer snapshots share one
-    live item; the encoder publishes only extending projected text. A revision
-    that changes already-published text waits for settlement and appends an
-    explicit correction with the settled answer, rather than invalidating a
-    completed remote turn. If later progress arrives after publication of an
-    answer, close the provisional segment immediately and deliver the progress
-    live. Further snapshots of that interrupted answer remain buffered until
-    the settled answer is emitted as the last item, so the native CLI
-    final-output file remains correct without repeated answer prefixes. The local transcript is append-only and is not a
-    mirror of remote message text or ordering. Exact utility, compaction and
-    structured output remains buffered. The 1 MiB UTF-8 bound applies to the
-    settled answer; oversized revisable snapshots are not published. A turn
-    without a publishable final answer or genuine public summary fails explicitly
-    with `chatgpt_output_unavailable`, even if it emitted provisional text.
-    If a remote turn completes (`remote_settled: true`) but local output
-    validation or publication fails, the existing thread binding still persists
-    its account, project, remote head, and submitted input digest with
-    `output_unavailable` and clears `PendingSend`, rather than fabricating
-    output or stranding the session. The same submitted input is not
-    redispatched. Failed response IDs, mismatched history or missing remote
-    heads require reconciliation; a verified submitted prefix with new input
-    can continue on the recorded remote head. Background utility text
-    (including the upstream `thread_title` source), explicit compaction
-    summaries (the same normalized metadata fields used for utility
-    classification), and JSON-format responses bypass presentation and visible-text
-    deduplication across distinct message items. Compaction and
-    ordinary structured requests retain their existing session routing and
-    persistence; the bypass does not add schema enforcement. SSE and JSON share
-    the encoder and settlement/commit helper; the committed Codex prefix uses
-    exactly its emitted text, not a second projection. If a turn supplies only
-    a user-visible summary with no answer, the same text is returned as the
-    final answer. The stream emits 12-second SSE keepalives with a configurable
-    upstream inactivity limit (`[server] sse_idle_secs`, default 660s / 11
-    minutes, valid range `30..=7200`) and a two-hour total limit.
-  - Completed Responses include upstream token usage when explicitly reported;
-    otherwise a deterministic estimate based on the UTF-8 JSON size of logical
-    input, instructions, and emitted output (four bytes per token, rounded up)
-    is marked as estimated. This is not a billing measurement or proof of
-    backend context capacity. The catalog retains the 1M context, 95% effective
-    window, and 800k auto-compact baseline.
-  - Server `429` / `Retry-After` deadlines are enforced centrally at
-    `page_driver.js`'s `apiFetch()` gate (default minimum `60s` cooldown when
-    upstream omits `Retry-After`): subsequent backend reads, observations,
-    status refreshes, and dispatches fail fast with `backend_http_429` and
-    `retry_after` until expiry without automatic replay. `status()` caches
-    `/me` and `/models` with a bounded TTL so repeated local health/account
-    checks do not amplify backend traffic. Legacy `[server]
-    min_request_interval_ms` and `[history] structured_native_return` config
-    keys are accepted as ignored compatibility fields so existing
-    `chatgpt.toml` files load cleanly.
-  - Client disconnect before remote settlement cancels only that lane via
-    `stop_generation` without recording continuation. Before dispatching a
-    remote turn, the Provider fsyncs a per-session `PendingSend` marker under
-    `bindings/<sha256(key)>.json` (`0600`, schema v4, 16 KiB/row, 256 rows /
-    1 MiB total under `${XDG_STATE_HOME:-$HOME/.local/state}/codex/providers/chatgpt/structured-native-return/`),
-    holding `response_threads.lock` for the process lifetime. Corrupt rows are tracked separately; a new chat binding is refused if corrupt rows leave uniqueness uncertain. Proven pre-dispatch rejections (`executed: false`)
-    clear `PendingSend`; transport drops or crashes preserve it so the next
-    request observes the original lane/chat or fails closed (`409
-    response_pending_unknown`) without re-sending. Remote settlement disarms
-    cancellation, reconciles the final assembly, and commits the updated row
-    **before** final SSE/JSON delivery.
+- **Single-adapter lifecycle and progress-first output:** Both
+  `/v1/responses` formats and the authenticated control plane use the same
+  remote execution/observation contract. ChatGPT owns the remote outcome and
+  conversation head; official Codex owns local history. The Provider is a
+  narrow adapter: Page Driver normalizes native events and owner outcomes,
+  LaneMailbox transports them, TurnAssembly owns canonical public output,
+  ResponsesEncoder serializes native frames, and Presentation only projects
+  visible content. Reuse that flow for the control result; no competing
+  reducer, execution controller, or durable transcript ledger.
+
+  - **Remote execution vs. attachment:** Distinguish proven pre-dispatch
+    rejection, active execution, confirmed completion, confirmed stop/failure,
+    and an unresolved outcome after possible dispatch. Cancellation intent and
+    local transport/publication state do not determine remote outcome.
+    Use the validated AppHost completion/terminal callback or exact original
+    turn reconciliation. Message completion, partial completion, an interim
+    report, recap, `Worked`/`Stopped thinking`, an inactive conversation stream,
+    missing events or a generic transport error alone is not terminal evidence.
+    `onError` is an execution failure only when the owner proves it; otherwise
+    retain uncertainty. No routine backend polling to mirror app display.
+    Observation of chat readiness is distinct from settlement of an identified
+    request. Bind settlement to account, chat, submitted user/parent and
+    original lane/operation; the actual graph head is not the last visible
+    assistant message. Never use a previous turn or an interim report as the
+    requested outcome. Preserve a proven remote completion even when its
+    final output is unavailable. Unknown/conflicting status cannot authorize
+    a successor, new chat, or replay.
+  - **Cancellation boundary:** An explicit stop must identify the original
+    lane or uniquely owned active chat; only explicit `all=true` may stop all.
+    Never select a recent turn implicitly. HTTP Responses SSE has no distinct
+    native interrupt signal in the qualified client: Escape/SIGINT and peer
+    exit can all close the same stream. Preserve native cancel usability by
+    treating actual downstream peer closure during an unresolved active SSE
+    operation as a scoped stop *request* under this transport convention,
+    not proof of user intent or stop success. This convention may also stop
+    a turn on transport loss; do not promise otherwise. A local display
+    error, write/backpressure deadline, inactivity limit or internal observer
+    failure is not that request. Detach/fail the local delivery as necessary,
+    retain the original operation and reconcile its outcome. Do not stop a
+    proven settled operation. Pending/rejected stop must not silence later
+    authoritative events; observe the same original operation until terminal
+    proof or an explicit unresolved result. No fabricated stop receipt.
+  - **Public progress:** Both `onDecodedEvent` and `onUpdate` contribute
+    recognized observations through one identity/revision-based normalization
+    boundary; a usage-only or unknown callback must not disable other input.
+    Preserve source order and independent equal-text messages/calls. Emit
+    eligible public commentary (`phase: "commentary"`), explicitly
+    user-public reasoning summaries/titles (native `summary_text`) and
+    observed tool request/result status while generation continues. A tool
+    label alone is not identity or evidence of execution/success; distinguish
+    observed request, completion, failure and unknown outcome. Never issue a
+    local function call for an already-remote tool. Exclude private/hidden
+    reasoning, raw analysis, user echo and raw tool payloads; absence of a
+    hidden flag is not affirmative public authorization. Public recap/time
+    labels are progress only. Keep history reads focused on visible
+    user/assistant messages.
+  - **Ordered, bounded transport:** LaneMailbox preserves meaningful event
+    order and terminal/committed observations; coalesce only superseded
+    mutable snapshots within safe boundaries, with bounded memory and
+    backpressure isolated per lane. TurnAssembly reduces normalized
+    source items once. Native SSE output uses sequential compatible items;
+    publish public progress promptly without blocking behind an indefinitely
+    open item or mutable final candidate. Use native same-item consolidation
+    only where verified, not unsupported concurrent item interleaving.
+    Revisions are source changes, not new executions; never deduplicate by
+    string equality or discard revised authoritative content. The encoder's
+    emission bookkeeping is not a second semantic reducer. Native transcript
+    and Ctrl+T supply local work history; no extra transcript store.
+  - **Final output:** Buffer mutable final candidates; at genuine remote
+    completion emit the authoritative final answer once, after public
+    progress. Preserve exact content and ordering of confirmed final parts;
+    no provisional final completion, forced correction notice, substring
+    stripping, or summary-as-answer fallback. A completed turn without a
+    publishable final answer reports `chatgpt_output_unavailable`. Bound raw
+    final content to 1 MiB UTF-8 and retain explicit output-unavailable
+    outcomes rather than invent text. Utility, explicit compaction and
+    structured/JSON output bypass display projection and remain exact;
+    no additional schema-enforcement claim. SSE and JSON share settlement
+    and commit. Persist verified remote binding before final publication,
+    without asserting that Core has consumed that publication. Reconcile the
+    actual native prefix after uncertain delivery; preserve the submitted
+    input digest and remote head even when local output is unavailable.
+  - **Native-first presentation:** `presentation.rs` is a pure, bounded,
+    context-aware projection for visible commentary/final text. Preserve
+    ordinary Markdown, code, intentional literals, unknown non-display
+    markup, data, labels, values, units, links and order; remove unsafe
+    terminal controls at the display boundary. Use verified native Codex
+    tables, lists, math, diagrams and other supported formats rather than
+    recreate their renderer. Recognized display constructs use readable
+    static fallback for malformed, unsupported or unresolved components;
+    failure is construct-local, never exposes display syntax or swallows
+    unrelated following prose. Deterministic local literal-array iteration
+    (index/empty branches), supported reference evaluation and safe-integer
+    grouping are bounded (including 1 MiB evaluated payload and iteration
+    work). No arbitrary code, callbacks, network, tool invocation or UI
+    effects. No second renderer or modification of official client files.
+    Raw remote history is unchanged; projection failure is not remote failure.
+  - **Delivery and recovery:** Retain the existing atomic per-session
+    `PendingSend` and binding ownership. Before possible dispatch persist the
+    original lane, submitted user/parent identity and input digest; bind
+    account/project/chat identity when known in that same record. Existing
+    `bindings/<sha256(key)>.json` storage (0600, bounded 16 KiB/row,
+    256 rows/1 MiB total, process-lifetime `response_threads.lock`) is the
+    sole durable Provider continuation authority. Preserve row uniqueness,
+    protected current bindings and proven pre-dispatch-only clearing.
+    Reconcile original identity/outcome on detach, loss, restart or error,
+    including exact remote graph evidence when available. Persist confirmed
+    settlement and output availability before final delivery; if identity
+    or outcome remains unproved, retain pending and return
+    `response_pending_unknown` instead of redispatching. No speculative
+    migration of retired experimental state or duplicate execution journal.
+    Preserve verified continuation and compaction; local output failure
+    must not strand a proven completed remote operation.
+  - The stream emits 12-second SSE keepalives, configurable upstream
+    inactivity limit (`[server] sse_idle_secs`, default 660s, range
+    `30..=7200`) and two-hour total delivery limit. Keepalive is not upstream
+    activity; local bounds do not prove remote termination. Completed
+    Responses carry explicitly reported usage or an identified estimate
+    (logical UTF-8 input/instructions/output JSON bytes divided by four,
+    rounded up); not billing or backend context proof. Keep the existing
+    1M catalog context, 95% effective window and 800k auto-compact baseline.
+  - **Shared transport admission:** One existing transport gate owns
+    bounded read/send admission and server `429`/`Retry-After` deadlines
+    (60s default cooldown if omitted); callers propagate real errors and
+    never replay uncertain effects. Eliminate nonessential calls before
+    adjusting pacing. Scope account/model freshness and reuse to their
+    verified source/identity. Health/status must not amplify backend
+    traffic. Do not add another quota controller or generic cache.
   - Account, project, remote head presence (`remote_head_unavailable`), remote
     generation activity (`generation_already_active` when `current_node` is
     `in_progress`), and conversation-graph ancestry (`current_node -> parent`
@@ -254,13 +251,12 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     showing only genuine human prompts in the conversation UI.
   - Request-level `instructions` travel on user turns as a trailing hidden
     `developer` message with `exclude_after_next_user_message: true` so they
-    apply to the turn and expire on the next user message. When `[mcp]
-    bridge_guidance = true` (default), `turn.rs` appends a concise one-turn
-    MCP execution bridge directive carrying the resolved workspace `cwd` and
-    the active Stage 2 MCP connector roles (`TermuxShell` for host shell/file
-    work with required `call_id`, `TermuxChatGPT` for other ChatGPT
-    chats/projects, `TermuxCodex` for independent Codex daemon threads) so
-    ChatGPT does not attempt retired local CLI function tools.
+    apply to the turn and expire on the next user message. When
+    `[mcp] bridge_guidance = true` (default), supply concise workspace and
+    configured connector role guidance. Connector management/discovery,
+    tunnel enumeration and tool-schema queries are not prerequisites for
+    ordinary model execution; ChatGPT owns actual connector capabilities.
+    Do not reintroduce retired local CLI function tools.
   - Per-`chat_id` single-flight in `page_driver.js` prevents self-chat and
     cyclic re-entry (`generation_already_active`, returning a clear recovery
     error to the MCP call without interrupting the active turn) while allowing
@@ -268,17 +264,15 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     `codex app-server` (`TermuxCodex`) runs on `~/.codex/config.toml` rather
     than `~/.codex/chatgpt.config.toml`, keeping the daemon leaf physically
     separate from the `:4319` Provider loop.
-  - The Page Driver trusts AppHost's natural `onDecodedEvent` / `onComplete` /
-    `onError` lifecycle without redundant `GET /conversation/{id}` polling and
-    caches verified account identity (`GET /me`) and active connector summaries
-    with bounded TTLs.
-  - On client disconnect (`Ctrl+C`), `CancelTurnGuard` cancels only the active
-    lane without locking the session. When Codex compacts or resets history without `previous_response_id`, a
-    fresh-chat handoff requires the verified compaction or explicit fresh-chat
-    proof described above; arbitrary prefix mismatch is not a new-chat request.
+  - Use the lifecycle/cancellation contract above for all entrypoints.
+    When Codex compacts or resets history without `previous_response_id`,
+    a fresh-chat handoff requires verified compaction or explicit fresh-chat
+    proof; arbitrary prefix mismatch is not a new-chat request.
   - **Background utility isolation:** Codex background utility sub-sessions
-    (`title_gen` including 4-item `"concise, single-line task title"` requests,
-    `memories`, `auto_review`/`guardian`) bypass the session lease, strip heavy
+    (canonical `client_metadata["x-codex-turn-metadata"]`, its supported HTTP
+    metadata, or verified utility prompt signatures; `title_gen` including
+    4-item `"concise, single-line task title"` requests, `memories`,
+    `auto_review`/`guardian`) bypass the session lease, strip heavy
     Codex developer/AGENTS.md boilerplate, omit MCP bridge guidance, route to
     `-instant` with no reasoning effort, and default to ChatGPT temporary chats
     (`history_and_training_disabled: true`, `is_do_not_remember: true`) so zero
@@ -286,17 +280,22 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     Operators may optionally configure `history.utility_project_id` or
     `history.utility_project_name` (auto-created with
     `memory_scope: "project_v2"` for project-only memory isolation).
-  - **3-tier automatic project routing:** Continuing chats keep their bound
-    `project_id`. Fresh chats resolve in priority order: (1) explicit
-    `turn_metadata.project_id` / `history.project_id` / `history.project_name`,
-    (2) live `listProjects()` match derived from Codex `<cwd>` (preferring a
-    unique exact-case match before case-insensitive matching after complete
-    `next_cursor` pagination, failing closed on ambiguity, truncation, invalid
-    pages, or backend error. Preserve the driver error class and Retry-After
-    before dispatch, with no stale in-memory positive
-    cache across account switches; collapsing `/tmp`, `$PREFIX/tmp`, `$HOME`,
-    `/` to shared project `"Codex"`), or (3) `createProject` for the derived
-    name when `history.auto_project = true` (default).
+  - **Account, project and selection authority:** Provider owns account-scoped
+    project ID/name resolution and creation once, shared by Responses,
+    control and Orch. Continuing chats retain verified bound identity.
+    Fresh chats prefer explicit `turn_metadata.project_id` /
+    `history.project_id` / `history.project_name`, then the cwd-derived
+    name (`/tmp`, `$PREFIX/tmp`, `$HOME`, `/` collapse to `Codex`), and
+    create only on a verified absence when `history.auto_project = true`.
+    Complete `next_cursor` pagination within the admission bound before
+    selecting a unique exact-case match or unique case-insensitive fallback;
+    fail closed on ambiguity, truncation, invalid pages or backend errors,
+    preserving error and Retry-After. No stale cross-account cache, competing
+    creation authority or unprojected fallback. Reconcile uncertain creation
+    at the original owner before retry. Preserve explicit model/effort and
+    existing session intent, selecting the eligible latest reasoning model
+    only when genuinely omitted; request metadata is not actual picker/engine
+    proof. Background utilities keep their separately contracted policy.
 - **Local authenticated `/control/*` plane (for Slice 6 `@TermuxChatGPT`):**
   Every `/control/*` endpoint requires constant-time `Authorization: Bearer`
   authentication against `<state_dir>/control.token` (`0600`):
@@ -310,12 +309,12 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   - `GET /control/projects`, `GET /control/projects/{id}`, `POST /control/projects`
     (optional `memory_scope`: `"unset"` or `"project_v2"` for project-only memory)
   - `POST /control/send`, `POST /control/observe`, `POST /control/stop`
-    (all pre-dispatch validation, rate-limit, and stop rejections report
-    `executed: false`; `POST /control/observe` distinguishes execution-level
-    `lane_id` lookup (`not_found` when untracked) from conversation-level
-    readiness and never classifies read failures, missing chat IDs, or
-    unrecognized `stream_status` values as `settled`; multi-lane parallel
-    execution up to 8 concurrent lanes with per-`chat_id` collision guard)
+    use the lifecycle/identity contract above. Only proven pre-dispatch
+    rejections report `executed: false`. Observation distinguishes original
+    lane/operation settlement from conversation readiness; local-only lookup
+    of an untracked lane returns `not_found`, not a previous answer.
+    Stop requires an exact target or explicit all. Retain independent
+    multi-lane execution (up to 8) and per-chat collision guard.
   - `GET /control/connectors`, `POST /control/connectors`,
     `POST /control/connectors/{id}/refresh` (programmatic zero-DOM custom MCP
     tunnel connector discovery, creation, noauth linking, action refresh,

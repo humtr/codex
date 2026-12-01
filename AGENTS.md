@@ -56,6 +56,40 @@ remove superseded callers, tests and documentation together when the
 replacement is qualified. Avoid speculative framework layers, unused fields,
 ceremonial plans, parallel policies and duplicate evidence ledgers.
 
+### Minimality is an acceptance gate, not a preference
+
+For every architectural change, including work resumed in a fresh session,
+start from the current maintained lineage and the next dependency closure in
+the active work order or ROADMAP. Before editing, identify the existing owner,
+the paths/states to remove or consolidate, the smallest justified replacement
+and its actual producer/consumer acceptance tests. Do not start with the
+abandoned design or preserve its complexity for compatibility. Protect
+current user state; retired experimental schemas and execution paths are not
+a support obligation.
+
+Reject fixes that merely stack a flag, branch, retry, cache, proxy, state
+machine or duplicate manager over an existing wrong decision. Change the
+decision at its owner and remove the superseded logic in the same closure.
+A new persistent state, executor, service, controller or cross-module
+abstraction requires a demonstrated responsibility that existing owners
+cannot cover, and explicit user authorization if it expands the agreed
+architecture. Do not invent future modes, fallback routes or general-purpose
+frameworks. Keep interfaces narrow and typed at real ownership boundaries;
+tolerate server variation in the adapter, not by distributing protocol
+heuristics across consumers.
+
+Before accepting each closure, independently compare its exact diff with the
+baseline: affected production source (separate tests), authoritative state
+owners, decision sites, call paths, remote request count, and failure/recovery
+behavior. Explain any unavoidable growth and what obsolete logic was removed.
+A passing gate does not excuse increased structural complexity; a smaller
+diff does not excuse lost capability. Do not build extra production
+instrumentation, documentation ledgers or enforcement frameworks to satisfy
+this review. Record the concise result in the existing work context and
+continue from the next closure, not a new redesign. In a new session, read
+the current contracts and ROADMAP before treating any prior plan, model
+summary, or historical PASS as authority.
+
 ## Recover failures instead of abandoning the goal
 
 A worker, local gate, CI job, review or activation failure is evidence to

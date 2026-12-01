@@ -172,7 +172,13 @@ second executor, conversation database, credential store, or update controller.
   persist only minimal per-session binding rows or caller receipts rather than
   shadow ledgers or duplicated execution controllers, fail closed on uncertain
   post-dispatch outcomes instead of replaying effects, and share common
-  loopback/daemon transport boundaries.
+  loopback/daemon transport boundaries. Each companion is a narrow adapter or
+  independent effect owner, not a second implementation of an upstream owner.
+  Remote execution, transport attachment, and local presentation are distinct;
+  a display failure or unknown transport outcome is not evidence of execution
+  failure or authority to replay. Normal execution must not depend on unrelated
+  management-plane work. Prefer existing native capabilities and remove
+  superseded runtime paths rather than retain parallel compatibility layers.
 
 ---
 

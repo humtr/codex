@@ -3,7 +3,9 @@
 Dated observations, not normative requirements. [SPEC](SPEC.md) and the
 [annexes](docs/INDEX.md#normative-annexes) own requirements;
 [ARCHITECTURE](docs/ARCHITECTURE.md) maps source and [ROADMAP](docs/ROADMAP.md)
-owns outstanding checks. Prior full evidence is retained at
+owns outstanding checks. The 2026-12-02 stage-0 simplification contract
+defines required future behavior; the runtime remains the implementation
+described below until separately qualified and activated. Prior full evidence is retained at
 [e99f1fe8:CURRENT.md](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/CURRENT.md), including the 2026-12-01
 lightweight refactoring and earlier signed deployments.
 
@@ -65,6 +67,35 @@ an actual rollback and return on the new state was not performed. No legacy beha
 old gate.
 
 ## Recent Verified Evidence (Newest-First)
+
+- **2026-12-02 — Provider simplification stage 0 (contract and baseline).**
+  New implementation requirements are recorded in AGENTS, SPEC and the
+  affected annexes; stage 1 is next. No product source or service change.
+  Rechecked both running Provider executable instances against sequence 90
+  SHA-256 `ad9179305d067e30ca0ebfac59e18e60d8203c679843b4f333c40de55b42922a`.
+  Current tracked Provider source: 19 files / 18,076 lines including inline
+  tests (pre-refactor `97831be2`: 19 / 15,989; abandoned `e473e117`:
+  36 / 40,647). Official 0.172.0 no-daemon synthetic SSE consumer probes:
+  TUI Escape, disposable peer exit and exec SIGINT closed the stream in
+  0.228/0.268/0.170 s respectively; no separate cancellation POST observed.
+  This establishes the observed wire ambiguity, not live remote stop proof
+  or every daemon path. Adopted scoped peer-closure stop-request convention
+  while keeping transport failure and confirmed remote outcome distinct.
+  Earlier audits retain their separate boundaries: actual duplicate-final
+  and unconverted 10,518-character transcript; synthetic parser/progress
+  and lifecycle counterexamples; native progress-first and same-item
+  consolidation fixtures; independent official Linux AppHost screen
+  observation with six sequential Shell receipts, two interim reports,
+  510 changed frames and one remote user turn. UI grouping is not
+  settlement. Android's exact label, internal server agent topology,
+  tunnel parallel admission, authenticated terminal callback semantics and
+  full Provider integration/recovery remain unqualified.
+  Private evidence: `~/.local/state/codex/verification/provider-structure-20261202/`
+  (`baseline.json`, `measure_source.py`, `SHA256SUMS`, retained audit
+  fixtures, logs and representative synthetic UI captures). The evidence
+  manifest was read back and hash-verified; private conversation material
+  is not committed to Git.
+
 
 
 - **2026-12-02 — Fresh-session project admission repair.** User reported

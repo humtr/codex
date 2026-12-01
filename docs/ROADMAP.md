@@ -29,30 +29,37 @@ companions. Do not revive the abandoned refactoring or retired local-tool
 route. Prefer deletion and simplification of existing responsibilities to
 new services, managers, ledgers or compatibility layers.
 
-### 0. Contract and baseline (prerequisite)
+### 0. Contract and baseline (complete; no runtime changes)
 
-- Read SPEC, AGENTS and affected annexes; trace actual producers, owners and
-  consumers, including Provider control, Responses, TermuxChatGPT and Orch.
-  Record exact source/live generation and retain independent baseline and
-  counterexample fixtures. Map remote execution, transport, public output,
-  identity binding and presentation separately.
-- Before changing behavior, revise the relevant normative annexes. In
-  particular, the current disconnect-cancels contract and live-answer
-  contract cannot silently be changed by a code patch. Qualify actual
-  native Ctrl+C/cancel and transport-loss signals; preserve explicit
-  cancellation, never confuse presentation/backpressure with user intent,
-  and do not claim a remote stop on a local disconnect. If the native
-  interface cannot distinguish two intents, document that limitation and
-  resolve the behavior contract before implementation.
-- Keep one owner per semantic decision. The Page Driver adapts the native
-  AppHost contract, the mailbox transports, the assembly reduces normalized
-  output, the encoder serializes, and presentation only projects. Remove
-  overlapping reducers/policies; distinguish source identity/state from
-  the encoder's emitted-prefix bookkeeping. Do not build another execution
-  controller or a second durable store. Keep ordinary upstream Wrapper launch
-  unchanged. Assess production size, state owners, execution paths, requests
-  and failure boundaries before/after; explain necessary additions rather
-  than optimizing line count at the expense of correctness.
+The contract and baseline are established. Start the next implementation
+session at stage 1, not with another whole-system redesign. Re-read AGENTS,
+SPEC, the Provider and affected consumer annexes, CURRENT and actual source.
+The [minimality acceptance gate](../AGENTS.md#minimality-is-an-acceptance-gate-not-a-preference)
+is mandatory for each closure. The implementation plan does not authorize
+a release. Use a separate worktree from the maintained current lineage;
+preserve protected current data, not obsolete experimental behavior.
+
+The official 0.172.0 no-daemon TUI Escape, exec SIGINT and disposable peer
+exit probes all closed the same HTTP SSE stream without a distinct stop
+request. The Provider contract preserves that native peer-closure
+cancellation convention as a scoped stop *request*, not proof of user intent
+or termination; a transport loss may also trigger it. Local display,
+backpressure and inactivity failures are not cancellation intent. This
+explicit limitation is not an invitation to build an alternate client or
+a second cancellation controller. Actual daemon/client behavior and native
+AppHost terminal proof remain stage-1 acceptance boundaries.
+
+Baseline: maintained implementation `32906f9d`, live Provider
+`b0080575` / sequence 90, official Codex 0.172.0. The measured Provider
+source scope is 19 files / 18,076 lines including inline tests, compared
+with 19 / 15,989 before the first refactor and 36 / 40,647 in the abandoned
+refactor. These are reproducible tracked source counts, not production LOC
+or a numeric budget. Review each production diff separately from tests and
+measure actual owner/path/request changes. The previous fresh-session
+trial had 10 paced reads and took 42.403 s; compare equivalent workloads
+rather than extrapolate one timing. [CURRENT](../CURRENT.md) records the
+private baseline manifest, counterexamples and native probes. No extra
+production metrics service, ledger or enforcement framework is required.
 
 ### 1. Remote turn lifecycle and original-effect recovery (highest)
 

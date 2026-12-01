@@ -38,7 +38,7 @@ authenticated `/control/*` plane of
 | `chatgpt_status` | `true` | Read-only provider & Linux ChatGPT AppHost status (`host_running`, `auth_state`, `ui_state`, `completion_ready`, account summary, `active_chat_id`, `generating`, live models). Returns `provider_reachable: false` gracefully when `chatgpt-provider` is stopped. Never exposes tokens or cookies. |
 | `chatgpt_chats` | `true` | Pure read-only `list` (`GET /control/chats`, paginated, optional `archived`) and `read` (`GET /control/chats/{id}`, linear branch excluding private `thoughts`). Bounded at `512 KiB`. |
 | `chatgpt_projects` | `true` | Pure read-only `list` (`GET /control/projects`) and `read` (`GET /control/projects/{id}`, paginated). Bounded at `512 KiB`. |
-| `chatgpt_send` | `true` | `send` (`POST /control/send`, requiring `call_id` + `prompt`, optional `chat_id`, `project_id`, `model`, `reasoning_effort`, bounded `wait_ms` `0..=300000`, supporting parallel multi-lane execution across distinct chats), `observe` (`POST /control/observe`, optional `chat_id`), and `stop` (`POST /control/stop`, optional `chat_id` for per-lane targeted cancellation). |
+| `chatgpt_send` | `true` | `send` (`POST /control/send`, requiring `call_id` + `prompt`, optional `chat_id`, `project_id`, `model`, `reasoning_effort`, bounded `wait_ms` `0..=300000`, supporting parallel multi-lane execution across distinct chats), `observe` (`POST /control/observe`, chat/lane identity as appropriate), and `stop` (`POST /control/stop`, requiring a lane or uniquely owned active chat). |
 | `chatgpt_catalog` | `true` | Lists all allowlisted, strictly disjoint extension actions and their exact JSON schemas. |
 | `chatgpt_call` | `false` | Invokes an allowlisted extension action (`project_create`, `chat_rename`, `viewer_url`, `viewer_open`, `host_restart`). Strict schema validation rejects unknown actions/keys/out-of-range values before HTTP dispatch and returns exact `expected_schema` (or `available_actions`) so clients self-correct without connector refresh. |
 
@@ -57,7 +57,12 @@ authenticated `/control/*` plane of
 - If `chatgpt_send(action="send")` returns `state: "in_progress"` (when
   `wait_ms` elapses before completion), that result is intentionally committed
   to the receipt so retries never duplicate the in-flight turn; callers follow
-  up with `chatgpt_send(action="observe")`.
+  up with `chatgpt_send(action="observe")`. The transport receipt is not a
+  terminal execution result. Observation and targeted cancellation use the
+  Provider's [single lifecycle contract](CHATGPT_PROVIDER.md); an inactive
+  chat, delivery failure or accepted stop request alone does not settle the
+  original turn. Never substitute another turn's last answer or add an MCP
+  execution controller.
 - Guaranteed pre-dispatch rejections (`HTTP 400/401/403`, `login_required`,
   `generation_already_active`, `completion_client_unavailable`,
   `host_profile_busy`, `host_rootfs_not_found`, and pre-connect transport

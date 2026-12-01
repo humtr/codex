@@ -84,9 +84,10 @@ their meaning:
   key, such as `humtr/codex` or `humtr/codex@feature`. The account and scope
   resolve to one durable project binding reused across Works. On first use,
   `project_name` overrides the display name, which defaults to the scope.
-  Runtime looks for one exact name and creates a project if the name is absent.
-  An explicit `project_id` selects an existing project and resolves ambiguous
-  names. A call without a project ID or scope leaves the Work unscoped. Existing
+  Runtime delegates name resolution and creation to the Provider's single
+  account-scoped authority ([Provider contract](CHATGPT_PROVIDER.md)); the
+  Work owns only its durable scope-to-project binding. An explicit
+  `project_id` selects an existing project and resolves ambiguous names. A call without a project ID or scope leaves the Work unscoped. Existing
   Work bindings are preserved. An uncertain creation is reconciled by lookup
   before any further create is allowed.
   An explicit name that differs from the saved scope name fails before a
@@ -275,10 +276,13 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
     `delivery_receipt_unconfirmed`). Marker readback propagates provider errors
     as errors rather than `not_found`, and bounded ambiguous delivery
     reconciliation escalates to `waiting_user` + `termux-notification`.
-    Tracked terminal lane errors are turn outcomes, not new observation
-    failures: they settle the affected worker without refreshing cooldown.
-    Chat readiness checks current local activity and server stream status,
-    not a previous terminal lane error.
+    Only Provider-confirmed terminal outcomes bound to the original
+    operation settle the affected worker; local transport/observation errors
+    leave it unresolved, with the existing recovery path and cooldown rules.
+    Chat readiness and exact operation settlement are distinct. An inactive
+    stream or the last visible answer alone must not wake a successor or
+    release a reservation. Consume the Provider's lifecycle evidence rather
+    than duplicate its interpretation.
   - **Dispatch preflight & structured telemetry:** `orch_dispatch` fails fast
     before creating worktrees when ChatGPT is in `429` cooldown or at the
     ChatGPT concurrency cap. `termux-orch relay` emits concise secret-free
