@@ -59,7 +59,7 @@ and [ROADMAP](../ROADMAP.md) records unresolved implementation/qualification.
   child mode.
 - **Clean-room `page_driver.js` (zero DOM clicking / zero computer-use):**
   Minimal greenfield page driver injected via CDP `Runtime.evaluate`, using
-  Electron's native `connect-app-host` Cap'n Web `services.httpFetch` service
+  the app-owned native `appServices.httpFetch` client
   (`X-OpenAI-Attach-Auth: 1`) on `app://-` (and same-origin
   `fetch("/backend-api/...")` on `https://`) for chat/project/status reads, and
   dynamically discovering the app's own internal `CompletionClient`
@@ -69,6 +69,12 @@ and [ROADMAP](../ROADMAP.md) records unresolved implementation/qualification.
   onboarding screens, tutorials, modals, or DOM layout. Never modifies app
   files, never reads or exposes cookies/auth tokens, never hardcodes chunk
   hashes or minified symbol names, and never synthesizes private reasoning.
+  The named Rspack service-owner exports supply the current HTTP capability.
+  The app owns its connection and lifetime; the Provider owns only each
+  request's deadline, bounded response, cancellation and handle disposal.
+  Missing or ambiguous owner discovery returns unavailable without opening a
+  parallel transport or replaying a request. Cleanup failures cannot replace an
+  already received HTTP outcome.
 ### 2.1 Model and effort selection authority
 
 The Provider owns one account-scoped selection lifecycle, using actual AppHost

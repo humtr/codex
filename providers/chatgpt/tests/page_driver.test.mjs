@@ -463,137 +463,294 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
   assert.equal(stopCalls[1].body.conversation_id, "conv-live-10");
 });
 
-test("page_driver on app://- Electron origin uses connect-app-host Cap'n Web httpFetch", async () => {
-  const seenRequests = [];
-  let serverPort = null;
-  let serverExportId = 1;
-  let nextClientExportId = 1;
+// The installed renderer's passive service-owner module exposes these named
+// getters/setters. Module IDs and local variable names are deliberately unrelated
+// to the installed bundle. Only the app's fixture boot calls either setter.
+function appServiceOwnerModule(_module, exports, require) {
+  let host, services;
+  require.r(exports);
+  require.d(exports, {appHost: () => host, appServices: () => services}, {
+    setAppHost: value => { host = value; },
+    setAppServices: value => { services = value; },
+  });
+}
 
-  class FakeMessagePort {
-    constructor() {
-      this.peer = null;
-      this.onmessage = null;
-      this.onmessageerror = null;
-    }
-    start() {}
-    close() {}
-    postMessage(data) {
-      const target = this.peer;
-      queueMicrotask(() => {
-        if (target && target.onmessage) target.onmessage({ data });
+function createAppHostEnv(routes, {clock = null, available = true, ambiguous = false, ownerFactory = appServiceOwnerModule, cleanup = {}} = {}) {
+  const seenRequests = [], cancelled = [], requestDisposed = [], resultDisposed = [], required = [];
+  let nextId = 0, sharedDisposed = 0, moduleScans = 0;
+  const service = {
+    fetch(id, init) {
+      seenRequests.push({id, ...init});
+      const hit = routes[`${init.method} ${init.url}`] || {status: 404, body: {error: "not_found"}};
+      const request = Promise.resolve().then(async () => {
+        const value = hit.run ? await hit.run(init, id) : {
+          response: new Response(typeof hit.body === "string" ? hit.body : JSON.stringify(hit.body),
+            {status: hit.status, headers: hit.headers}),
+        };
+        value[Symbol.dispose] = () => { resultDisposed.push(id); cleanup.result?.(id); };
+        return value;
       });
-    }
-  }
-  class FakeMessageChannel {
-    constructor() {
-      this.port1 = new FakeMessagePort();
-      this.port2 = new FakeMessagePort();
-      this.port1.peer = this.port2;
-      this.port2.peer = this.port1;
-    }
-  }
-
-  const routes = {
-    "GET /me": {
-      status: 200,
-      body: { id: "u-electron", account_id: "acc-e1", name: "Desktop User", orgs: { data: [{ id: "acc-e1", title: "Plus", is_personal: true }] } },
+      request[Symbol.dispose] = () => { requestDisposed.push(id); cleanup.request?.(id); };
+      return request;
     },
-    ["GET " + modelQuery()]: {
-      status: 200,
-      body: {
-        models:[{slug:"gpt-5-6",title:"GPT-5.6",description:"Flagship AppHost model",max_tokens:128000,tags:["default"],reasoning_type:"none"}],
-        versions:[{id:"latest",slugs:["gpt-5-6"],intelligence_presets:[choice("gpt-5-6","instant")]}],
-        categories:[],slider_settings:[],
-      },
-    },
-    "GET /conversations?offset=0&limit=5&order=updated&is_archived=false": {
-      status: 200,
-      body: { total: 1, items: [{ id: "c-el-1", title: "App Chat", create_time: 10, update_time: 20 }] },
+    cancel(id) { cancelled.push(id); return cleanup.cancel?.(id) ?? Promise.resolve(); },
+    [Symbol.dispose]() { sharedDisposed++; throw new Error("shared service was disposed"); },
+  };
+  const modules = {
+    "fixture-owner-renamed-47": ownerFactory,
+    // A consumer mentions every name but defines none of the owner exports.
+    // Requiring it would wrongly initialize another application subsystem.
+    "unrelated-consumer": function () {
+      throw new Error("do not require appHost appServices setAppHost setAppServices httpFetch consumer");
     },
   };
-
+  if (ambiguous) modules["second-owner"] = appServiceOwnerModule;
+  const cache = new Map();
+  function require(id) {
+    required.push(id);
+    if (!cache.has(id)) {
+      const exports = {};
+      modules[id]({exports}, exports, require);
+      cache.set(id, exports);
+    }
+    return cache.get(id);
+  }
+  require.m = new Proxy(modules, {ownKeys(target) { moduleScans++; return Reflect.ownKeys(target); }});
+  require.r = () => {};
+  require.d = (exports, getters, methods = {}) => {
+    for (const [name, get] of Object.entries(getters)) Object.defineProperty(exports, name, {get});
+    Object.assign(exports, methods);
+  };
+  const owner = require("fixture-owner-renamed-47");
+  const services = {httpFetch: service, [Symbol.dispose]() { throw new Error("shared app services disposed"); }};
+  owner.setAppHost({});
+  if (available) owner.setAppServices(services);
+  required.length = 0;
   const sandbox = {
     location: new URL("app://-/index.html"),
-    MessageChannel: FakeMessageChannel,
-    TextEncoder,
-    TextDecoder,
-    Uint8Array,
-    ArrayBuffer,
-    crypto: { randomUUID: () => "uuid-1" },
-    window: {
-      location: new URL("app://-/index.html"),
-      postMessage(msg) {
-        if (msg && msg.type === "connect-app-host" && msg.port) {
-          serverPort = msg.port;
-          serverPort.onmessage = ({ data }) => {
-            if (!Array.isArray(data)) return;
-            if (data[0] === "push") {
-              const impId = serverExportId++;
-              const [, , , args] = data[1];
-              const req = args[1];
-              seenRequests.push(req);
-              const hit = routes[`${req.method} ${req.url}`];
-              const pipeId = nextClientExportId++;
-              serverPort.postMessage(["pipe"]);
-              const payload = new TextEncoder().encode(JSON.stringify(hit ? hit.body : { error: "not_found" }));
-              const status = hit ? hit.status : 404;
-              const respMeta = status === 200 ? { headers: hit?.headers || [] } : { status, headers: hit?.headers || [] };
-              serverPort.postMessage([
-                "resolve",
-                impId,
-                { response: ["response", ["readable", pipeId], respMeta] },
-              ]);
-              nextClientExportId++;
-              serverPort.postMessage(["stream", ["pipeline", pipeId, ["write"], [["bytes", payload]]]]);
-              nextClientExportId++;
-              serverPort.postMessage(["stream", ["pipeline", pipeId, ["close"], []]]);
-            }
-          };
-        }
-      },
-    },
-    document: {
-      querySelector: () => null,
-      querySelectorAll: () => [],
-      getElementById: () => null,
-    },
-    fetch: async () => {
-      throw new Error("raw fetch must not be called on app://- origin");
-    },
-    setTimeout,
-    clearTimeout,
-    Intl,
-    URL,
-    Date,
+    window: {location: new URL("app://-/index.html"), postMessage() { throw new Error("parallel RPC port"); }},
+    document: {querySelector: () => null, querySelectorAll: () => [], getElementById: () => null},
+    MessageChannel: class { constructor() { throw new Error("parallel MessageChannel"); } },
+    fetch: async () => { throw new Error("parallel fetch transport"); },
+    __termuxWebpackRequire: require,
+    crypto: {randomUUID: () => `http-request-${++nextId}`},
+    TextEncoder, TextDecoder, Uint8Array, ArrayBuffer, Symbol,
+    setTimeout: clock?.setTimeout || setTimeout, clearTimeout: clock?.clearTimeout || clearTimeout,
+    performance: {now: clock?.now || Date.now},
+    Date: class extends Date { static now() { return clock?.now() ?? Date.now(); } },
+    Intl, URL,
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(DRIVER_SRC, sandbox);
+  return {
+    driver: sandbox.__termuxChatGptDriver, owner, service, services, modules,
+    seenRequests, cancelled, requestDisposed, resultDisposed, required,
+    sharedDisposed: () => sharedDisposed, moduleScans: () => moduleScans,
+  };
+}
 
-  const driver = sandbox.__termuxChatGptDriver;
-  const st = await driver.status();
+const appMe = {id: "u-electron", account_id: "acc-e1", name: "Desktop User",
+  orgs: {data: [{id: "acc-e1", title: "Plus", is_personal: true}]}};
+
+test("app-owned httpFetch preserves account headers, JSON, HTTP errors and Retry-After", async () => {
+  const routes = {
+    "GET /me": {status: 200, body: appMe},
+    ["GET " + modelQuery()]: {status: 200, body: fixtureCatalog()},
+    "GET /conversations?offset=0&limit=5&order=updated&is_archived=false": {
+      status: 200, body: {total: 1, items: [{id: "c-el-1", title: "App Chat"}]},
+    },
+    "POST /projects": {status: 200, body: {id: "g-new", name: "New Project"}},
+  };
+  const env = createAppHostEnv(routes);
+  const st = await env.driver.status();
   assert.equal(st.transport, "app_host_http_fetch");
   assert.equal(st.auth_state, "authenticated");
   assert.equal(st.account.id, "u-electron");
-  assert.equal(st.models[0].slug, "gpt-5-6");
-  assert.equal(st.models[0].title, "GPT-5.6");
-  assert.equal(st.models[0].description, "Flagship AppHost model");
-  assert.equal(st.models[0].max_tokens, 128000);
-  assert.deepEqual(Array.from(st.models[0].tags), ["default"]);
-  assert.equal(seenRequests[0].headers["X-OpenAI-Attach-Auth"], "1");
-  assert.equal(seenRequests[1].url,modelQuery());
-  assert.equal(seenRequests[1].headers["X-OpenAI-Expected-Account-Id"],"acc-e1");
-
-  const chats = await driver.listChats({ limit: 5 });
-  assert.equal(chats.state, "ok");
+  assert.equal(st.models[0].slug, "gpt-6-2-thinking");
+  assert.equal(env.seenRequests[0].headers["X-OpenAI-Attach-Auth"], "1");
+  assert.equal(env.seenRequests[1].headers["X-OpenAI-Expected-Account-Id"], "acc-e1");
+  assert.equal(env.seenRequests[0].returnErrorResponse, true);
+  const chats = await env.driver.listChats({limit: 5});
   assert.equal(chats.chats[0].id, "c-el-1");
-
-  routes["GET /me"] = { status: 429, body: { error: "rate_limited" }, headers: [["Retry-After", "37"]] };
-  const limited = await driver.status();
+  const project = await env.driver.createProject({name: "New Project", instructions: "Preserve this",
+    expected_account_id: "acc-e1", expected_user_id: "u-electron"});
+  assert.equal(project.state, "assigned");
+  assert.equal(project.project_id, "g-new");
+  const post = env.seenRequests.find(x => x.method === "POST");
+  assert.equal(post.headers["Content-Type"], "application/json");
+  assert.equal(post.headers["X-OpenAI-Expected-Account-Id"], "acc-e1");
+  assert.deepEqual(JSON.parse(post.body), {name: "New Project", instructions: "Preserve this"});
+  routes["GET /me"] = {status: 429, body: {error: "rate_limited"}, headers: [["Retry-After", "37"]]};
+  const limited = await env.driver.status({account_only: true});
   assert.equal(limited.retry_after, "37");
+  const before = env.seenRequests.length;
+  const cooldown = await env.driver.listChats();
+  assert.equal(cooldown.retry_after, "37");
+  assert.equal(env.seenRequests.length, before);
+  assert.deepEqual(env.cancelled, env.seenRequests.map(x => x.id));
+  assert.deepEqual(env.requestDisposed, env.cancelled);
+  assert.deepEqual(env.resultDisposed, env.cancelled);
+  assert.equal(env.sharedDisposed(), 0);
+  assert.deepEqual(env.required, ["fixture-owner-renamed-47"]);
+  assert.equal(env.moduleScans(), 1);
+});
 
-  routes["GET /me"] = { status: 200, body: "x".repeat(8 * 1024 * 1024 + 1) };
-  const oversized = await driver.status();
-  assert.match(oversized.backend_error || "", /response_too_large/);
+test("app-owned httpFetch observes current service readiness and replacement without an extra connection", async () => {
+  const env = createAppHostEnv({"GET /me": {status: 200, body: appMe}}, {available: false});
+  const unavailable = await env.driver.status({account_only: true});
+  assert.match(unavailable.backend_error, /app_host_http_service_unavailable/);
+  assert.equal(env.seenRequests.length, 0);
+  assert.equal(env.moduleScans(), 1);
+  env.owner.setAppServices(env.services);
+  assert.equal((await env.driver.status({account_only: true})).auth_state, "authenticated");
+  assert.equal(env.moduleScans(), 2);
+  const replacement = createAppHostEnv({"GET /me": {status: 200, body: {...appMe, id: "replacement-user"}}});
+  env.owner.setAppServices(replacement.services);
+  assert.equal((await env.driver.status({account_only: true})).account.id, "replacement-user");
+  assert.equal(env.seenRequests.length, 1);
+  assert.equal(replacement.seenRequests.length, 1);
+  assert.equal(env.moduleScans(), 2);
+  assert.equal(env.sharedDisposed() + replacement.sharedDisposed(), 0);
+});
+
+test("app-owned httpFetch refuses ambiguous or absent named owners without invoking a transport", async () => {
+  for (const ambiguous of [false, true]) {
+    const env = createAppHostEnv({"GET /me": {status: 200, body: appMe}}, {ambiguous});
+    if (!ambiguous) delete env.modules["fixture-owner-renamed-47"];
+    const st = await env.driver.status({account_only: true});
+    assert.match(st.backend_error, /app_host_http_service_unavailable/);
+    assert.equal(env.seenRequests.length, 0);
+    assert.deepEqual(env.required, []);
+    assert.deepEqual(env.cancelled, []);
+    assert.equal(env.moduleScans(), 1);
+    if (ambiguous) delete env.modules["second-owner"];
+    else env.modules["fixture-owner-renamed-47"] = appServiceOwnerModule;
+    assert.equal((await env.driver.status({account_only: true})).auth_state, "authenticated");
+    assert.equal(env.moduleScans(), 2);
+    assert.equal((await env.driver.status({account_only: true})).auth_state, "authenticated");
+    assert.equal(env.moduleScans(), 2);
+  }
+});
+
+test("app-owned httpFetch bounds streamed UTF-8 bytes and disposes only its request", async () => {
+  let bodyCancelled = 0;
+  const routes = {"GET /me": {run: () => ({response: new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('"' + "한".repeat(3 * 1024 * 1024)));
+    },
+    cancel() { bodyCancelled++; },
+  }))})}};
+  const env = createAppHostEnv(routes);
+  const oversized = await env.driver.status({account_only: true});
+  assert.match(oversized.backend_error, /response_too_large/);
+  assert.equal(bodyCancelled, 1);
+  assert.equal(env.cancelled.length, 1);
+  assert.equal(env.requestDisposed.length, 1);
+  assert.equal(env.resultDisposed.length, 1);
+  routes["GET /me"] = {status: 200, body: appMe};
+  assert.equal((await env.driver.status({account_only: true})).auth_state, "authenticated");
+  assert.equal(env.sharedDisposed(), 0);
+});
+
+test("app-owned httpFetch cancels only a timed-out request while another request completes", async () => {
+  const clock = controlledClock();
+  let calls = 0;
+  const env = createAppHostEnv({"GET /me": {run: () => ++calls === 1
+    ? new Promise(() => {}) : {response: new Response(JSON.stringify(appMe))}}}, {clock});
+  const stalled = env.driver.status({account_only: true});
+  await clock.drain();
+  const completed = await env.driver.status({account_only: true});
+  assert.equal(completed.auth_state, "authenticated");
+  assert.deepEqual(env.cancelled, ["http-request-2"]);
+  await clock.advance(14999);
+  assert.deepEqual(env.cancelled, ["http-request-2"]);
+  await clock.advance(1);
+  assert.match((await stalled).backend_error, /app_host_fetch_timeout/);
+  assert.deepEqual(env.cancelled, ["http-request-2", "http-request-1"]);
+  assert.deepEqual(env.requestDisposed, env.cancelled);
+  assert.deepEqual(env.resultDisposed, ["http-request-2"]);
+  assert.equal(clock.pending().length, 0);
+  assert.equal(env.sharedDisposed(), 0);
+});
+
+test("app-owned httpFetch bounds a stalled body and retains HTTP error-result semantics", async () => {
+  const clock = controlledClock();
+  let bodyCancelled = 0;
+  const routes = {"GET /me": {run: () => ({response: new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode('{"id":')); },
+    cancel() { bodyCancelled++; },
+  }))})}};
+  const env = createAppHostEnv(routes, {clock});
+  const stalled = env.driver.status({account_only: true});
+  await clock.drain();
+  await clock.advance(15000);
+  assert.match((await stalled).backend_error, /app_host_body_timeout/);
+  assert.equal(bodyCancelled, 1);
+  assert.deepEqual(env.requestDisposed, ["http-request-1"]);
+  assert.deepEqual(env.resultDisposed, ["http-request-1"]);
+  routes["GET /me"] = {run: () => ({responseType: "error", responseStatus: 403,
+    error: "denied", errorCode: "auth-denied"})};
+  assert.equal((await env.driver.status({account_only: true})).auth_state, "login_required");
+  assert.deepEqual(env.requestDisposed, ["http-request-1", "http-request-2"]);
+  assert.deepEqual(env.resultDisposed, env.requestDisposed);
+  assert.equal(clock.pending().length, 0);
+});
+
+test("app-owned httpFetch does not turn a POST timeout into pre-effect proof or replay", async () => {
+  const clock = controlledClock();
+  const env = createAppHostEnv({"GET /me": {status: 200, body: appMe},
+    "POST /projects": {run: () => new Promise(() => {})}}, {clock});
+  const creation = env.driver.createProject({name: "Uncertain", expected_account_id: "acc-e1",
+    expected_user_id: "u-electron"});
+  await clock.drain();
+  assert.equal(env.seenRequests.filter(x => x.method === "POST").length, 1);
+  await clock.advance(15000);
+  const result = await creation;
+  assert.equal(result.state, "error");
+  assert.match(result.detail, /app_host_fetch_timeout/);
+  assert.notEqual(result.pre_dispatch, true);
+  assert.notEqual(result.pre_effect, true);
+  assert.equal(env.seenRequests.filter(x => x.method === "POST").length, 1);
+  assert.deepEqual(env.requestDisposed, env.seenRequests.map(x => x.id));
+  assert.equal(env.sharedDisposed(), 0);
+});
+
+test("app-owned httpFetch preserves confirmed project assignment when cleanup throws", async () => {
+  const failPost = id => { if (id === "http-request-2") throw new Error("request cleanup failed"); };
+  const env = createAppHostEnv({"GET /me": {status: 200, body: appMe},
+    "POST /projects": {status: 200, body: {id: "g-already-assigned", name: "Confirmed"}}},
+    {cleanup: {cancel: failPost, result: failPost, request: failPost}});
+  const result = await env.driver.createProject({name: "Confirmed", expected_account_id: "acc-e1",
+    expected_user_id: "u-electron"});
+  assert.equal(result.state, "assigned");
+  assert.equal(result.project_id, "g-already-assigned");
+  assert.equal(env.seenRequests.filter(x => x.method === "POST").length, 1);
+  // A failing cancellation cannot skip either independently owned disposer.
+  assert.deepEqual(env.cancelled, ["http-request-1", "http-request-2"]);
+  assert.deepEqual(env.resultDisposed, env.cancelled);
+  assert.deepEqual(env.requestDisposed, env.cancelled);
+  assert.equal(env.sharedDisposed(), 0);
+});
+
+test("app-owned httpFetch preserves its timeout when cleanup throws", async () => {
+  const clock = controlledClock();
+  const fail = () => { throw new Error("request cleanup failed"); };
+  const env = createAppHostEnv({"GET /me": {run: () => new Promise(() => {})}},
+    {clock, cleanup: {cancel: fail, request: fail}});
+  const request = env.driver.status({account_only: true});
+  // Observe rejection too, so the pre-repair counterexample is a settled result.
+  const observed = request.then(value => ({value}), error => ({error}));
+  await clock.drain();
+  await clock.advance(15000);
+  const result = await observed;
+  assert.equal(result.error, undefined);
+  assert.match(result.value.backend_error, /app_host_fetch_timeout/);
+  assert.equal(env.seenRequests.length, 1);
+  assert.deepEqual(env.cancelled, ["http-request-1"]);
+  assert.deepEqual(env.requestDisposed, ["http-request-1"]);
+  assert.deepEqual(env.resultDisposed, []);
+  assert.equal(clock.pending().length, 0);
+  assert.equal(env.sharedDisposed(), 0);
 });
 
 test("page_driver does not leak stale text, surfaces MCP progress, observeChat reports async error, and listProjects cursor works", async () => {

@@ -7,8 +7,8 @@
 //
 // Architecture:
 // - Authenticated REST reads/mutations:
-//     * On `app://-` (Electron ChatGPT Desktop): native `connect-app-host`
-//       MessageChannel (`services.httpFetch` with `X-OpenAI-Attach-Auth: 1`).
+//     * On `app://-` (Electron ChatGPT Desktop): the app-owned
+//       `appServices.httpFetch` client (`X-OpenAI-Attach-Auth: 1`).
 //     * On `https://` (web / unit tests): same-origin `fetch("/backend-api/...")`.
 // - Programmatic turn execution / streaming / cancellation:
 //     * Dynamically discovers the app's own internal CompletionClient
@@ -53,326 +53,128 @@
     return new TextDecoder("utf-8", { fatal: false }).decode(merged);
   }
 
-  function toUint8Array(val) {
-    if (Array.isArray(val) && val[0] === "bytes") {
-      return toUint8Array(val[1]);
+  // Borrow the app's current service. Its Rspack owner has named exports; the
+  // Provider neither opens a second RPC port nor retains the service lifetime.
+  let cachedAppServicesOwner = null;
+  async function findAppHttpService() {
+    let owner = cachedAppServicesOwner;
+    if (!owner) {
+      const require = await findWebpackRequire();
+      if (!require?.m) return null;
+      const candidates = Object.entries(require.m).filter(([, factory]) => {
+        if (typeof factory !== "function") return false;
+        const source = Function.prototype.toString.call(factory);
+        return ["appHost", "appServices", "setAppHost", "setAppServices"]
+          .every((name) => new RegExp(`\\b${name}\\s*:`).test(source));
+      });
+      if (candidates.length !== 1) return null;
+      owner = require(candidates[0][0]);
+      if (typeof owner?.setAppHost !== "function" ||
+          typeof owner?.setAppServices !== "function") return null;
     }
-    if (val instanceof Uint8Array) return val;
-    if (ArrayBuffer.isView(val)) {
-      return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
-    }
-    if (val instanceof ArrayBuffer) return new Uint8Array(val);
-    if (typeof val === "string") return new TextEncoder().encode(val);
-    return null;
+    // Cache only successful discovery of the passive owner, never its current
+    // service capability or an unavailable/ambiguous discovery result.
+    const service = owner.appServices?.httpFetch;
+    if (typeof service?.fetch !== "function" || typeof service?.cancel !== "function") return null;
+    cachedAppServicesOwner = owner;
+    return service;
   }
 
-  // Minimal Cap'n Web client for Electron's `connect-app-host` MessagePort
-  // `services.httpFetch` service.
-  class AppHostHttpClient {
-    constructor() {
-      this.port = null;
-      this.nextImportId = 1;
-      this.nextExportId = 1;
-      this.pendingPulls = new Map();
-      this.pipes = new Map();
-      this.closed = false;
-      this.everReceived = false;
-    }
-
-    ensureConnected() {
-      if (this.port && !this.closed) return;
-      if (typeof MessageChannel !== "function" || typeof window.postMessage !== "function") {
-        throw new Error("connect-app-host MessageChannel unavailable");
-      }
-      const { port1, port2 } = new MessageChannel();
-      this.port = port1;
-      this.closed = false;
-      this.everReceived = false;
-      this.nextImportId = 1;
-      this.nextExportId = 1;
-      this.pendingPulls.clear();
-      this.pipes.clear();
-
-      port1.onmessage = (ev) => this._onMessage(ev.data);
-      port1.onmessageerror = () => this._failAll("app_host_port_message_error");
-      port1.start();
-
-      const targetOrigin =
-        window.location && window.location.origin && window.location.origin !== "null"
-          ? window.location.origin
-          : "*";
-      window.postMessage({ type: "connect-app-host", port: port2 }, targetOrigin, [port2]);
-    }
-
-    _failAll(reason) {
-      this.closed = true;
-      try {
-        if (this.port) this.port.close();
-      } catch (_) {}
-      this.port = null;
-      for (const [, p] of this.pendingPulls) p.reject(new Error(reason));
-      this.pendingPulls.clear();
-      for (const [, pipe] of this.pipes) pipe.reject(new Error(reason));
-      this.pipes.clear();
-    }
-
-    _allocPipe() {
-      const id = this.nextExportId++;
-      let resolve;
-      let reject;
-      const done = new Promise((res, rej) => {
-        resolve = res;
-        reject = rej;
-      });
-      const pipeState = {
-        chunks: [],
-        bytes: 0,
-        settled: false,
-        done,
-        resolve: (v) => {
-          const p = this.pipes.get(id);
-          if (p && !p.settled) {
-            p.settled = true;
-            resolve(v);
-          }
-        },
-        reject: (e) => {
-          const p = this.pipes.get(id);
-          if (p && !p.settled) {
-            p.settled = true;
-            reject(e);
-          }
-        },
-      };
-      // A stream may fail before the HTTP response metadata is delivered.
-      // Mark the rejection handled until fetch() attaches its Promise.race.
-      pipeState.done.catch(() => {});
-      this.pipes.set(id, pipeState);
-      return id;
-    }
-
-    _onMessage(msg) {
-      if (msg == null) {
-        this._failAll("app_host_port_closed");
-        return;
-      }
-      this.everReceived = true;
-      if (!Array.isArray(msg) || msg.length === 0) return;
-      const tag = msg[0];
-      if (tag === "pipe") {
-        this._allocPipe();
-        return;
-      }
-      if (tag === "stream" || tag === "push") {
-        const expId = this.nextExportId++;
-        const expr = msg[1];
-        if (
-          Array.isArray(expr) &&
-          expr[0] === "pipeline" &&
-          typeof expr[1] === "number" &&
-          Array.isArray(expr[2])
-        ) {
-          const pipe = this.pipes.get(expr[1]);
-          const method = expr[2][0];
-          const args = Array.isArray(expr[3]) ? expr[3] : [];
-          if (pipe) {
-            if (method === "write") {
-              const bytes = toUint8Array(args[0]);
-              if (bytes) {
-                if (pipe.bytes + bytes.byteLength > MAX_RESPONSE_BYTES) {
-                  pipe.reject(new Error("response_too_large"));
-                  pipe.chunks = [];
-                } else {
-                  pipe.chunks.push(bytes);
-                  pipe.bytes += bytes.byteLength;
-                }
-              }
-            } else if (method === "close" || method === "abort") {
-              pipe.resolve(decodeUtf8Chunks(pipe.chunks));
-              pipe.chunks = [];
-            }
-          }
-        }
-        if (tag === "stream" && this.port) {
-          this.port.postMessage(["resolve", expId, undefined]);
-        }
-        return;
-      }
-      if (tag === "pull") {
-        const expId = msg[1];
-        if (typeof expId === "number" && this.port) {
-          this.port.postMessage(["resolve", expId, undefined]);
-        }
-        return;
-      }
-      if (tag === "resolve" || tag === "reject") {
-        const impId = msg[1];
-        const pending = this.pendingPulls.get(impId);
-        if (!pending) return;
-        this.pendingPulls.delete(impId);
-        if (tag === "resolve") {
-          pending.resolve(msg[2]);
-        } else {
-          const errVal = msg[2];
-          const errMsg =
-            Array.isArray(errVal) && errVal[0] === "error"
-              ? String(errVal[2] || errVal[1] || "rpc_rejected")
-              : String(errVal || "rpc_rejected");
-          pending.reject(new Error(errMsg));
-        }
-        return;
-      }
-      if (tag === "abort") {
-        this._failAll("app_host_rpc_aborted");
-      }
-    }
-
-    async fetch(path, options = {}, timeoutMs = 15000) {
-      this.ensureConnected();
-      const reqId = newUuid();
-      const method = (options.method || "GET").toUpperCase();
-      const headers = {
-        "X-OpenAI-Attach-Auth": "1",
-        Accept: "application/json",
-        ...(options.body != null ? { "Content-Type": "application/json" } : {}),
-        ...(options.headers || {}),
-      };
+  async function appHostFetch(path, options = {}, timeoutMs = 15000) {
+    let service, requestId, request, result, reader, timer;
+    const deadline = (promise, message) => {
+      clearTimeout(timer);
+      return Promise.race([promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      })]);
+    };
+    try {
+      service = await findAppHttpService();
+      if (!service) throw new Error("app_host_http_service_unavailable");
       const init = {
         url: path,
-        method,
-        headers,
+        method: (options.method || "GET").toUpperCase(),
+        headers: {
+          "X-OpenAI-Attach-Auth": "1",
+          Accept: "application/json",
+          ...(options.body != null ? { "Content-Type": "application/json" } : {}),
+          ...(options.headers || {}),
+        },
         returnErrorResponse: true,
+        ...(options.body != null ? {
+          body: typeof options.body === "string" ? options.body : JSON.stringify(options.body),
+        } : {}),
       };
-      if (options.body != null) {
-        init.body = typeof options.body === "string" ? options.body : JSON.stringify(options.body);
+      requestId = newUuid();
+      request = service.fetch(requestId, init);
+      result = await deadline(request, "app_host_fetch_timeout");
+      if (result && typeof result === "object" && "response" in result) {
+        const response = result.response;
+        let text = "";
+        if (response.body) {
+          reader = response.body.getReader();
+          text = await deadline((async () => {
+            const chunks = [];
+            let bytes = 0;
+            for (;;) {
+              const part = await reader.read();
+              if (part.done) break;
+              bytes += part.value.byteLength;
+              if (bytes > MAX_RESPONSE_BYTES) throw new Error("response_too_large");
+              chunks.push(part.value);
+            }
+            return decodeUtf8Chunks(chunks);
+          })(), "app_host_body_timeout");
+        }
+        let json = null;
+        try { json = text ? JSON.parse(text) : null; } catch (_) {}
+        const status = Number(response.status);
+        const headers = Array.from(response.headers.entries());
+        const retry_after = extractRetryAfter(headers);
+        return {
+          ok: status >= 200 && status < 300,
+          http_response_received: true,
+          status, json, text: truncate(text, 4096), headers,
+          ...(retry_after ? { retry_after } : {}),
+        };
       }
-
-      const impId = this.nextImportId++;
-      let timer = null;
-      const rpcPromise = new Promise((resolve, reject) => {
-        this.pendingPulls.set(impId, { resolve, reject });
-        timer = setTimeout(() => {
-          this.pendingPulls.delete(impId);
-          if (!this.everReceived) {
-            this._failAll("app_host_fetch_timeout");
-          }
-          reject(new Error("app_host_fetch_timeout"));
-        }, timeoutMs);
-      });
-
-      this.port.postMessage([
-        "push",
-        ["pipeline", 0, ["services", "httpFetch", "fetch"], [reqId, init]],
-      ]);
-      this.port.postMessage(["pull", impId]);
-
-      try {
-        const resVal = await rpcPromise;
-        if (this.port) {
-          this.port.postMessage(["release", impId, 1]);
-        }
-        if (resVal && typeof resVal === "object" && "response" in resVal) {
-          const respWire = resVal.response;
-          // Standard Cap'n Web Response encoding: ["response", bodyExpr, { status?, statusText?, headers? }]
-          // Cap'n Web omits `status` when HTTP status is 200 (default).
-          if (Array.isArray(respWire) && respWire[0] === "response") {
-            const bodyExpr = respWire[1];
-            const meta = respWire[2] || {};
-            const status = meta.status == null ? 200 : Number(meta.status);
-            const headers = meta.headers || [];
-            const retry_after = extractRetryAfter(headers);
-            let text = "";
-            if (Array.isArray(bodyExpr) && bodyExpr[0] === "readable") {
-              const pipeId = bodyExpr[1];
-              const pipe = this.pipes.get(pipeId);
-              if (pipe) {
-                let bodyTimer = null;
-                try {
-                  text = await Promise.race([
-                    pipe.done,
-                    new Promise((_, rej) => {
-                      bodyTimer = setTimeout(
-                        () => rej(new Error("app_host_body_timeout")),
-                        timeoutMs
-                      );
-                    }),
-                  ]);
-                } finally {
-                  if (bodyTimer) clearTimeout(bodyTimer);
-                  this.pipes.delete(pipeId);
-                }
-              }
-            } else if (typeof bodyExpr === "string") {
-              text = bodyExpr;
-            }
-            let json = null;
-            try {
-              json = text ? JSON.parse(text) : null;
-            } catch (_) {
-              json = null;
-            }
-            return {
-              ok: status >= 200 && status < 300,
-              http_response_received: true,
-              status,
-              json,
-              text: truncate(text, 4096),
-              headers,
-              ...(retry_after ? { retry_after } : {}),
-            };
-          }
-          if (respWire && typeof respWire.text === "function") {
-            const text = await respWire.text();
-            let json = null;
-            try {
-              json = text ? JSON.parse(text) : null;
-            } catch (_) {
-              json = null;
-            }
-            const status = Number(respWire.status || 0);
-            const retry_after = extractRetryAfter(respWire.headers);
-            return {
-              ok: status >= 200 && status < 300,
-              http_response_received: true,
-              status,
-              json,
-              text: truncate(text, 4096),
-              ...(retry_after ? { retry_after } : {}),
-            };
-          }
-        }
-        if (resVal && typeof resVal === "object" && resVal.responseType === "error") {
-          const status = Number(resVal.responseStatus ?? resVal.status ?? 0);
-          const retry_after = extractRetryAfter(resVal);
-          return {
-            ok: false,
-            status,
-            json: null,
-            text: truncate(String(resVal.error || resVal.errorCode || "fetch_error"), 1024),
-            ...(retry_after ? { retry_after } : {}),
-          };
-        }
+      if (result && typeof result === "object" && result.responseType === "error") {
+        const status = Number(result.responseStatus ?? result.status ?? 0);
+        const retry_after = extractRetryAfter(result);
         return {
-          ok: false,
-          status: 0,
-          json: null,
-          text: truncate(`unexpected_app_host_response: ${JSON.stringify(resVal)}`, 512),
+          ok: false, status, json: null,
+          text: truncate(String(result.error || result.errorCode || "fetch_error"), 1024),
+          ...(retry_after ? { retry_after } : {}),
         };
-      } catch (err) {
-        return {
-          ok: false,
-          status: 0,
-          json: null,
-          error: err && err.message === "response_too_large" ? "response_too_large" : "app_host_fetch_failed",
-          text: truncate(String(err && err.message ? err.message : err), 512),
-        };
-      } finally {
-        if (timer) clearTimeout(timer);
+      }
+      return {
+        ok: false, status: 0, json: null,
+        text: truncate(`unexpected_app_host_response: ${JSON.stringify(result)}`, 512),
+      };
+    } catch (err) {
+      return {
+        ok: false, status: 0, json: null,
+        error: err?.message === "response_too_large" ? "response_too_large" : "app_host_fetch_failed",
+        text: truncate(String(err?.message || err), 512),
+      };
+    } finally {
+      clearTimeout(timer);
+      // These handles belong only to this request, matching the app's own fetch
+      // wrapper. Never dispose appServices or its shared httpFetch capability.
+      // An RPC cleanup may throw synchronously or reject. Attempt every owned
+      // release without replacing an already observed response or timeout.
+      for (const release of [
+        () => reader?.cancel(),
+        () => reader?.releaseLock(),
+        () => requestId && service.cancel(requestId),
+        () => result?.[Symbol.dispose]?.(),
+        () => request?.[Symbol.dispose]?.(),
+      ]) {
+        try { Promise.resolve(release()).catch(() => {}); } catch (_) {}
       }
     }
   }
 
-  const appHostClient = new AppHostHttpClient();
   let cachedCompletionClient = null;
   let cachedAccountId = null;
   let cachedUserId = null;
@@ -600,7 +402,7 @@
   async function fetchBackend(path, options, timeoutMs) {
     let result;
     if (isElectronAppOrigin()) {
-      result = await appHostClient.fetch(path, options, timeoutMs);
+      result = await appHostFetch(path, options, timeoutMs);
     } else {
       const apiBase =
         location && location.protocol === "https:"
