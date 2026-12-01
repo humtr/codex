@@ -68,10 +68,13 @@ pub enum StreamEvent {
     },
 }
 
-/// The two non-presentation events required by the original dispatch boundary.
+/// Non-presentation identity events at the original dispatch boundary.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IdentityEvent {
+    Reserved {
+        token: String,
+    },
     Admission {
         token: String,
         identity: crate::session::DispatchIdentity,

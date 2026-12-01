@@ -68,7 +68,7 @@ refactor. The following is the implementation work order. The design
 evidence is in CURRENT. Do not expand this closure into stages 2–5 or
 another architecture project.
 
-**Development checkpoint — 1A + 1B/1C, 2026-12-02 (not a deployment candidate).**
+**Development checkpoint — 1A through 1E, 2026-12-02 (not a deployment candidate).**
 Work branch `work/provider-lifecycle-20261202`, based on `172b5890`;
 local worktree `~/prj/codex-provider-lifecycle-20261202`. Resume the actual
 branch, not the original base. The 1A checkpoint is `76bda43c`. One native
@@ -100,16 +100,45 @@ later answer. Evidence (exact source diff, logs and manifest):
 The prior 1A evidence remains in
 `~/.local/state/codex/verification/provider-structure-stage1-implementation-20261202/`.
 
-Next complete 1D/1E: cancellation/delivery lifetime and direct MCP/Orch
-consumers. The intermediate source still has implicit Rust cancellation
-and pre-reservation tombstones, and direct consumers still require the
-new readiness/outcome contract. No independent acceptance, authenticated
-AppHost dispatch/abort/graph/restart qualification, or real interrupted
-native transcript recovery has been performed for the new implementation.
-The isolated official CLI test remains a fixture, not live remote proof.
-No merge, activation or signed release before integrated acceptance.
-The current operating main and Provider remain unchanged. Preserve the
-worktree and continue the contracted closures, not an alternative redesign.
+The 1D/1E source checkpoint removes Drop-triggered stop and canceled-lane
+tombstones. Both SSE and JSON use the existing turn task, keeping original
+observation independent of delivery. Exact SSE peer closure requests a
+scoped stop only after reservation; local delivery timeout detaches without
+stopping, and a later proved settlement commits before any final publication.
+The three Rust control consumers use the same pure outcome/identity module.
+TermuxChatGPT retains active receipts as started and exact send retry reads
+back rather than dispatching again. Orch uses original operation evidence
+for participant/Lead recovery, wake delivery, cancellation, rollover and
+replay; chat readiness and another answer are no longer settlement.
+Attached ChatGPT workers require their original lane. No new service,
+persistent store, executor, or polling loop. The shared source file is
+included in all three affected CI path filters.
+
+Measured Rust/JS/MJS source deltas (inline test modules and test files
+counted separately): 1D/1E adds a net 611 production and 198 test lines;
+all stage-1 checkpoints add a net 963 production and 855 test lines over
+`172b5890`. This is not a minimality acceptance. Review the cumulative
+responsibility paths and remove unnecessary boundaries before qualification.
+Synthetic checks: Provider 112 pass per umask 022 and 077, Node 33/33,
+isolated official CLI fixture 1/1, TermuxChatGPT 8/8, Orch 34/34
+(16 unit + 18 integration), mcp-kit 5/5, Shell 8/8 and Codex MCP 5/5.
+Fmt/clippy passed on the four directly modified Rust workspaces. Evidence:
+`~/.local/state/codex/verification/provider-structure-stage1de-20261202/`.
+Earlier failing rollover fixture runs are retained; the final run verifies
+all replay sequence numbers, rather than assuming a fixed event count.
+
+Next: integrated source review and qualification of stage 1, not stage 2.
+No independent acceptance, real authenticated AppHost gate/abort/restart
+qualification, real native interrupted transcript resume, or integrated
+production-like consumer recovery has been performed. In particular review
+the concurrent started-receipt update and direct-observe identity retention,
+unknown-operation cancellation and restart paths, and the cumulative
+production growth. A direct observe is read-only with respect to MCP
+receipts; exact send retry refreshes the existing receipt. Verify that
+this boundary retains enough original evidence for recovery. Do not
+treat synthetic PASS or the isolated CLI fixture as proof of actual
+remote acceptance. No merge, activation or signed release until stage-1
+acceptance. The current operating main and Provider remain unchanged.
 
 **1A — One owner outcome (Page Driver → typed driver result).**
 The existing `activeTurns` entry owns the original native execution and its

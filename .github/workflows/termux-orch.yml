@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'crates/loopback_http.rs'
+      - 'crates/chatgpt_control.rs'
       - 'crates/mcp-kit/**'
       - 'crates/codex-daemon-client/**'
       - 'mcp/termux-orch/**'
@@ -18,6 +19,7 @@ on:
       - main
     paths:
       - 'crates/loopback_http.rs'
+      - 'crates/chatgpt_control.rs'
       - 'crates/mcp-kit/**'
       - 'crates/codex-daemon-client/**'
       - 'mcp/termux-orch/**'

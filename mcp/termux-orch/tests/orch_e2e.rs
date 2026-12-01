@@ -842,11 +842,15 @@ fn exercise_compiled_rollover(
                 }
                 "/control/observe" => {
                     let lane = body["lane_id"].as_str().unwrap_or_default();
-                    if body["local_only"] == true && body["chat_id"] == "lead-1" {
-                        json!({"state":if p.local_turn_error.is_some() {"error"} else {"settled"},
-                            "generating":false,"chat_id":"lead-1","error":p.local_turn_error})
+                    if lane.is_empty() {
+                        json!({"state":"ready","chat_id":body["chat_id"],"generating":false})
+                    } else if let Some(chat) = p.lanes.get(lane) {
+                        json!({"state":"settled","generating":false,"lane_id":lane,"chat_id":chat,
+                            "account_id":"pinned-account","project_id":project,
+                            "user_message_id":format!("user-{lane}"),"parent_message_id":format!("parent-{lane}"),
+                            "assistant_text":"ACK"})
                     } else {
-                        json!({"state":"settled","generating":false,"lane_id":lane,"chat_id":p.lanes.get(lane)})
+                        json!({"state":"not_found","lane_id":lane,"chat_id":body["chat_id"]})
                     }
                 }
                 "/control/send" => {
@@ -854,13 +858,19 @@ fn exercise_compiled_rollover(
                     assert_eq!(body["project_id"].as_str(), project);
                     let prompt = body["prompt"].as_str().unwrap().to_owned();
                     let lane = body["lane_id"].as_str().unwrap().to_owned();
+                    if body["chat_id"] == "lead-1" && p.local_turn_error.is_some() {
+                        let result = json!({"state":"rejected","executed":false,"lane_id":lane,"error":p.local_turn_error});
+                        let raw = result.to_string();
+                        write!(conn,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw}",raw.len()).unwrap();
+                        continue;
+                    }
                     if body["chat_id"].is_null() {
                         p.create_calls += 1;
                         assert!(prompt.contains("CHECKPOINT_LEAD"));
                         if let Some(reject) = reject_fresh_size {
                             assert!(prompt.len() <= 32 * 1024);
                             if reject {
-                                let result = json!({"state":"error","error":"input_too_large","lane_id":lane});
+                                let result = json!({"state":"rejected","executed":false,"error":"input_too_large","lane_id":lane});
                                 let raw = result.to_string();
                                 write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw}", raw.len()).unwrap();
                                 continue;
@@ -871,14 +881,16 @@ fn exercise_compiled_rollover(
                         }
                     }
                     let next = format!("lead-{}", p.create_calls + 1);
-                    p.lanes.insert(lane, next.clone());
+                    p.lanes.insert(lane.clone(), next.clone());
                     p.messages.push(prompt);
                     if body["chat_id"].is_null() && p.reject_create_receipt {
                         p.reject_create_receipt = false;
 
                         continue;
                     }
-                    json!({"state":"settled","chat_id":next})
+                    json!({"state":"settled","chat_id":next,"lane_id":lane,"account_id":"pinned-account",
+                        "project_id":project,"user_message_id":format!("user-{lane}"),"parent_message_id":format!("parent-{lane}"),
+                        "assistant_text":"ACK","generating":false})
                 }
                 "/control/chats" if unscoped => {
                     p.listing_pages += 1;
@@ -984,6 +996,33 @@ fn exercise_compiled_rollover(
             });
         }
     }
+    if context_limit {
+        let path = state.join("jobs").join(wid).join("work.json");
+        let mut work: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        work["pending_deliveries"].as_array_mut().unwrap().push(json!({
+            "delivery_id":"fixture-context-delivery","target":"lead","kind":"wakeup","title":"context fixture",
+            "payload_text":"wake lead","advance_seq_to":null,"dispatch":null,
+            "receipts_tracked":true,"notified":false,"attempts":0,"next_attempt_unix":0,
+            "last_error":null,"created_at_unix":0
+        }));
+        fs::write(&path, work.to_string()).unwrap();
+        tick(); // Proven pre-dispatch rejection of the original delivery.
+        let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let rejected = record["pending_deliveries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["delivery_id"] == "fixture-context-delivery")
+            .unwrap();
+        assert!(rejected["dispatch"].is_null());
+        assert_eq!(
+            rejected["last_error"],
+            format!(
+                "pre_dispatch_rejected:{}",
+                provider.lock().unwrap().local_turn_error.unwrap()
+            )
+        );
+    }
     if reject_fresh_size == Some(true) {
         for _ in 0..4 {
             tick();
@@ -1064,13 +1103,23 @@ fn exercise_compiled_rollover(
         let p = provider.lock().unwrap();
         assert_eq!(p.create_calls, 1);
         assert_eq!(p.titles["/control/chats/lead-2/rename"], "[L2] Pinned Lead");
-        assert_eq!(
-            p.messages
-                .iter()
-                .filter(|text| text.starts_with("[ORCH_INBOX_REPLAY"))
-                .count(),
-            3
-        );
+        // The context-rejection fixture now really defers a delivery, so
+        // Front delivery events may also precede the rollover. Assert exact
+        // ordered coverage instead of an obsolete hardcoded batch count.
+        let mut seqs = Vec::new();
+        for text in p
+            .messages
+            .iter()
+            .filter(|text| text.starts_with("[ORCH_INBOX_REPLAY"))
+        {
+            let (_, payload) = text.split_once("Typed Inbox events:\n").unwrap();
+            let batch: Vec<Value> = serde_json::from_str(payload).unwrap();
+            assert!(!batch.is_empty() && batch.len() <= 8);
+            seqs.extend(batch.iter().map(|event| event["seq"].as_u64().unwrap()));
+        }
+        let through = rollover["seq"].as_u64().unwrap();
+        assert_eq!(seqs, (1..=through).collect::<Vec<_>>());
+        assert_eq!(w["work"]["consumed_seq"], through);
         let messages = p.messages.join("\n");
         for seq in 0..18 {
             assert_eq!(

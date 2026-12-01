@@ -16,15 +16,14 @@ pub use crate::session::ResponseThreadMap;
 
 use crate::cdp::lane_channel;
 use crate::config::{random_hex, HistoryConfig, McpConfig, ModelConfig};
-use crate::driver::{DriverBackend, TurnOutcome};
-use crate::error::Result;
+use crate::driver::{parse_turn_outcome, DriverBackend, TurnOutcome};
+use crate::error::{ProviderError, Result};
 use crate::session::{wire_uuid, PendingBinding, PendingSend, ThreadEntry, ThreadLease};
 #[cfg(test)]
 use crate::stream::SSE_IDLE;
 use crate::stream::{
-    estimate_tokens, format_sse_frame, send_chunk_until, send_frames, send_frames_until,
-    CancelTurnGuard, MpscSseStream, ResponsesEncoder, TurnAssembly, RESPONSES_WAIT_MS,
-    SSE_KEEPALIVE_INTERVAL, SSE_LIMIT,
+    estimate_tokens, format_sse_frame, MpscSseStream, ResponsesEncoder, TurnAssembly,
+    RESPONSES_WAIT_MS, SSE_KEEPALIVE_INTERVAL, SSE_LIMIT,
 };
 use crate::turn::{
     build_utility_wire_messages, compaction_summary_digest, derive_auto_project_name,
@@ -37,10 +36,11 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub async fn handle_models(
     driver: Arc<dyn DriverBackend>,
@@ -486,12 +486,10 @@ fn settle_and_commit(
     session_key: Option<&str>,
     lane_id: &str,
     is_compaction: bool,
-    cancel_guard: &mut CancelTurnGuard,
 ) -> Result<(Vec<Value>, Value)> {
     // Only the owner's typed outcome can settle or clear the pending effect.
     // Neither output projection nor an error code determines execution.
-    cancel_guard.disarm();
-    let outcome = TurnOutcome::parse(driver_res)?;
+    let outcome = parse_turn_outcome(driver_res)?;
     if outcome == TurnOutcome::Rejected {
         if let Some(key) = session_key {
             threads.clear_sending(key, lane_id)?;
@@ -571,6 +569,36 @@ fn settle_and_commit(
     finished
 }
 
+/// Delivery is attached to one turn, not its execution owner. Dropping or
+/// failing it never implicitly stops an operation.
+enum Delivery {
+    Sse(mpsc::Sender<String>),
+    Json(oneshot::Sender<Result<Value>>),
+    Detached,
+}
+
+impl Delivery {
+    async fn closed(&mut self) {
+        match self {
+            Self::Sse(tx) => tx.closed().await,
+            Self::Json(tx) => tx.closed().await,
+            Self::Detached => std::future::pending().await,
+        }
+    }
+
+    fn detach(&mut self, encoder: &mut ResponsesEncoder, error: ProviderError) {
+        match std::mem::replace(self, Self::Detached) {
+            Self::Sse(tx) => {
+                let _ = tx.try_send(format_sse_frame(&encoder.failed(error)));
+            }
+            Self::Json(tx) => {
+                let _ = tx.send(Err(error));
+            }
+            Self::Detached => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_responses_turn(
     driver: Arc<dyn DriverBackend>,
@@ -590,33 +618,23 @@ async fn dispatch_responses_turn(
         threads: Arc::clone(&threads),
         key: key.clone(),
     });
-    if !stream {
-        let (_lease, _chat_lease) = (lease, chat_lease);
-        let mut cancel_guard = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
-        let driver_res = driver.send_message(send_payload, binding).await?;
-        let (_, final_resp) = settle_and_commit(
-            &driver_res,
-            &mut assembly,
-            &mut encoder,
-            None,
-            &threads,
-            session_key.as_deref(),
-            &lane_id,
-            is_compaction,
-            &mut cancel_guard,
-        )?;
-        return Ok((StatusCode::OK, Json(final_resp)).into_response());
-    }
-
-    let (tx, rx) = mpsc::channel::<String>(32);
-    for frame in encoder.start() {
-        let _ = tx.try_send(format_sse_frame(&frame));
-    }
+    let (mut delivery, sse_rx, json_rx) = if stream {
+        let (tx, rx) = mpsc::channel::<String>(32);
+        (Delivery::Sse(tx), Some(rx), None)
+    } else {
+        let (tx, rx) = oneshot::channel();
+        (Delivery::Json(tx), None, Some(rx))
+    };
     tokio::spawn(async move {
         let (_lease, _chat_lease) = (lease, chat_lease);
-        let mut cancel = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
         let (event_tx, mut event_rx) = lane_channel();
-        let mut turn = driver.stream_message(send_payload, event_tx, binding);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        // JSON and SSE use the same native observation and settlement path.
+        let mut turn = driver.stream_message(send_payload, event_tx, binding, stop_rx);
+        let mut pending_frames = VecDeque::new();
+        if stream {
+            pending_frames.extend(encoder.start().iter().map(format_sse_frame));
+        }
         let mut keepalive = tokio::time::interval_at(
             tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL,
             SSE_KEEPALIVE_INTERVAL,
@@ -625,58 +643,66 @@ async fn dispatch_responses_turn(
         let limit = tokio::time::sleep(SSE_LIMIT);
         tokio::pin!(idle, limit);
         let mut event_open = true;
-        let mut projection_error = None;
+        let mut delivery_error = None;
         let outcome = loop {
-            let write_deadline = idle.deadline().min(limit.deadline());
-            tokio::select! {
+            // A single pending frame batch and the existing bounded lane
+            // mailbox provide backpressure without blocking owner observation.
+            let sse = match &delivery {
+                Delivery::Sse(tx) => Some(tx.clone()),
+                _ => None,
+            };
+            let attached = !matches!(delivery, Delivery::Detached);
+            let error = tokio::select! {
                 biased;
-                _ = tx.closed() => {
-                    cancel.cancel_now().await;
-                    return;
-                }
-                _ = &mut limit => break Err(crate::error::ProviderError::unavailable(
-                    "chatgpt_stream_limit",
-                    "response exceeded two hours",
-                )),
-                _ = &mut idle => break Err(crate::error::ProviderError::unavailable(
-                    "chatgpt_stream_idle",
-                    if sse_idle.as_secs() > 0 {
-                        format!("no upstream event within {}s", sse_idle.as_secs())
-                    } else {
-                        format!("no upstream event within {}ms", sse_idle.as_millis())
-                    },
-                )),
-                event = event_rx.recv(), if event_open => {
-                    match event {
-                        Some(event) => {
-                            idle.as_mut().reset(tokio::time::Instant::now() + sse_idle);
-                            assembly.apply_event(event);
-                            if projection_error.is_none() {
-                                match encoder.flush_ready(&mut assembly) {
-                                    Ok(frames) => {
-                                        if !frames.is_empty() && !send_frames_until(&tx, frames, write_deadline).await {
-                                            cancel.cancel_now().await;
-                                            return;
-                                        }
-                                    }
-                                    Err(err) => projection_error = Some(err),
-                                }
-                            }
-                        }
-                        None => event_open = false,
-                    }
-                }
                 result = &mut turn => break result,
-                _ = keepalive.tick() => {
-                    if !send_chunk_until(&tx, ": keepalive\n\n".to_owned(), write_deadline).await {
-                        cancel.cancel_now().await;
-                        return;
+                _ = &mut limit => break Err(ProviderError::unavailable(
+                    "chatgpt_stream_limit", "response exceeded two hours")),
+                _ = delivery.closed(), if attached => {
+                    // Only SSE peer closure is the qualified native interrupt
+                    // convention. JSON loss detaches delivery, not execution.
+                    if sse.is_some() { let _ = stop_tx.send(true); }
+                    Some(ProviderError::unavailable("chatgpt_delivery_closed", "client disconnected"))
+                }
+                _ = &mut idle, if attached => Some(ProviderError::unavailable(
+                    if pending_frames.is_empty() {"chatgpt_stream_idle"} else {"chatgpt_delivery_backpressure"},
+                    if !pending_frames.is_empty() {"response delivery blocked".to_owned()}
+                    else if sse_idle.as_secs() > 0 { format!("no upstream event within {}s",sse_idle.as_secs()) }
+                    else { format!("no upstream event within {}ms",sse_idle.as_millis()) })),
+                event = event_rx.recv(), if event_open && pending_frames.is_empty() => {
+                    if let Some(event) = event {
+                        idle.as_mut().reset(tokio::time::Instant::now() + sse_idle);
+                        assembly.apply_event(event);
+                        if sse.is_some() {
+                            match encoder.flush_ready(&mut assembly) {
+                                Ok(frames) => { pending_frames.extend(frames.iter().map(format_sse_frame)); None }
+                                Err(err) => Some(err),
+                            }
+                        } else { None }
+                    } else { event_open = false; None }
+                }
+                sent = async {
+                    sse.as_ref().unwrap().send(pending_frames.front().unwrap().clone()).await
+                }, if sse.is_some() && !pending_frames.is_empty() => {
+                    if sent.is_ok() { pending_frames.pop_front(); None }
+                    else {
+                        let _ = stop_tx.send(true);
+                        Some(ProviderError::unavailable("chatgpt_delivery_closed", "client disconnected"))
                     }
                 }
+                _ = keepalive.tick(), if sse.is_some() && pending_frames.is_empty() => {
+                    pending_frames.push_back(": keepalive\n\n".to_owned());
+                    None
+                }
+            };
+            if let Some(error) = error {
+                delivery_error = Some(error.clone());
+                delivery.detach(&mut encoder, error);
+                pending_frames.clear();
+                // No cancellation on idle, projection or write deadline.
+                // Keep the same owner future and leases until result/limit.
             }
         };
-        let result = (|| -> Result<Vec<Value>> {
-            let settled = outcome?;
+        let result = outcome.and_then(|settled| {
             while let Ok(event) = event_rx.try_recv() {
                 assembly.apply_event(event);
             }
@@ -684,31 +710,61 @@ async fn dispatch_responses_turn(
                 &settled,
                 &mut assembly,
                 &mut encoder,
-                projection_error,
+                delivery_error,
                 &threads,
                 session_key.as_deref(),
                 &lane_id,
                 is_compaction,
-                &mut cancel,
             )
-            .map(|(frames, _)| frames)
-        })();
-        let frames = match result {
-            Ok(frames) => frames,
-            Err(err) => vec![encoder.failed(err)],
-        };
-        send_frames(&tx, frames).await;
+        });
+        match delivery {
+            Delivery::Sse(tx) => {
+                let frames = match result {
+                    Ok((frames, _)) => frames,
+                    Err(err) => vec![encoder.failed(err)],
+                };
+                pending_frames.extend(frames.iter().map(format_sse_frame));
+                // The binding is already committed; closing or a final write
+                // timeout must not issue a stop or trigger redispatch.
+                let deadline = limit.deadline().min(idle.deadline());
+                let _ = tokio::time::timeout_at(deadline, async {
+                    for frame in pending_frames {
+                        if tx.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            }
+            Delivery::Json(tx) => {
+                let _ = tx.send(result.map(|(_, response)| response));
+            }
+            Delivery::Detached => {}
+        }
     });
 
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "text/event-stream; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        Body::from_stream(MpscSseStream { rx }),
-    )
-        .into_response())
+    if let Some(rx) = sse_rx {
+        Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(MpscSseStream { rx }),
+        )
+            .into_response())
+    } else {
+        let value = json_rx
+            .expect("JSON delivery receiver")
+            .await
+            .map_err(|_| {
+                ProviderError::unavailable(
+                    "chatgpt_observer_lost",
+                    "turn observation ended without a result",
+                )
+            })??;
+        Ok((StatusCode::OK, Json(value)).into_response())
+    }
 }
 
 use axum::body::Body;

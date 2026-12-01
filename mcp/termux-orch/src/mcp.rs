@@ -10,6 +10,7 @@
 //! 6. `orch_call`     — invokes allowlisted extension action (`lead_rollover`, `budget_extend`,
 //!    `reconcile_delivery`, `relay_status`, `rename_session`)
 
+use crate::chatgpt_control::{DispatchIdentity, TurnOutcome};
 use crate::ledger::{
     format_front_title, format_lead_title, format_participant_title, generate_id, is_safe_work_id,
     now_unix, read_private_file, truncate_chars, write_atomic_private, FrontBinding,
@@ -92,6 +93,7 @@ pub(super) const DISPATCH_ALLOWED_KEYS: &[&str] = &[
     "lead_ref_id",
     "backend",
     "ref_id",
+    "lane_id",
     "profile",
     "slug",
     "task_summary",

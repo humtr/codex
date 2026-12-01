@@ -12,6 +12,7 @@
 //!    backoff + `termux-notification`, advancing `consumed_seq` only on confirmed
 //!    dispatch.
 
+use crate::chatgpt_control::{DispatchIdentity, TurnOutcome};
 use crate::ledger::{
     generate_id, now_unix, truncate_chars, InboxEvent, Isolation, Ledger, Participant,
     PendingDelivery, StepFailure, Verdict, Verification, VerificationPolicy, WaitSet, WorkRecord,
@@ -115,31 +116,44 @@ impl RelayEngine {
         &self,
         work: &WorkRecord,
         participant: &Participant,
-    ) -> Result<crate::owners::ChatGptObservation, String> {
-        let local = self.owners.chatgpt_observe_tracked(
-            &participant.ref_id,
-            participant.dispatch_id.as_deref(),
-            true,
-        )?;
-        if local.state != "not_found" {
+    ) -> Result<serde_json::Value, String> {
+        let lane = participant
+            .dispatch_id
+            .as_deref()
+            .or(participant.turn_id.as_deref())
+            .ok_or("original_operation_required")?;
+        let chat = Some(participant.ref_id.as_str()).filter(|id| !id.is_empty());
+        let account = work.account_id.as_deref();
+        let project = Some(work.project_id.as_deref());
+        let origin = participant.chatgpt_origin.as_ref();
+        let local = self
+            .owners
+            .chatgpt_observe_operation(lane, chat, account, project, origin, true)?;
+        if !matches!(local["state"].as_str(), Some("not_found" | "unknown")) || origin.is_none() {
             return Ok(local);
         }
-        let key = format!("{}:{}", work.work_id, participant.participant_id);
+        if !self.remote_probe_due(lane)? {
+            return Ok(local);
+        }
+        self.owners
+            .chatgpt_observe_operation(lane, chat, account, project, origin, false)
+    }
+
+    fn remote_probe_due(&self, lane: &str) -> Result<bool, String> {
         let mut checks = self
             .remote_observe_checks
             .lock()
             .map_err(|error| error.to_string())?;
         let now = Instant::now();
         if checks
-            .get(&key)
+            .get(lane)
             .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(60))
         {
-            return Err("remote_observe_deferred".to_owned());
+            return Ok(false);
         }
         checks.retain(|_, last| now.duration_since(*last) < Duration::from_secs(60));
-        checks.insert(key, now);
-        drop(checks);
-        self.owners.chatgpt_observe(&participant.ref_id)
+        checks.insert(lane.to_owned(), now);
+        Ok(true)
     }
 
     pub fn tick_once(&self) -> TickSummary {
@@ -193,16 +207,64 @@ impl RelayEngine {
                         )
                         .map_err(|error| error.to_string())?;
                     dirty = true;
-                } else if let Some((ref_id, turn_id)) = self.owners.reconcile_model_dispatch(
-                    &lead.kind,
-                    lead.profile.as_deref(),
-                    &lead.ref_id,
-                    lead.dispatch_id.as_deref().unwrap_or_default(),
-                    work.account_id.as_deref(),
-                    work.project_id.as_deref(),
-                ) {
-                    lead.ref_id = ref_id;
-                    lead.turn_id = turn_id;
+                } else if lead.kind == "chatgpt" {
+                    let lane = lead.dispatch_id.as_deref().unwrap_or_default();
+                    if let Ok(receipt) = self.owners.chatgpt_observe_operation(
+                        lane,
+                        Some(lead.ref_id.as_str()).filter(|id| !id.is_empty()),
+                        work.account_id.as_deref(),
+                        Some(work.project_id.as_deref()),
+                        lead.chatgpt_origin.as_ref(),
+                        true,
+                    ) {
+                        let outcome = TurnOutcome::parse(&receipt);
+                        if outcome == Ok(TurnOutcome::Rejected) {
+                            work.pending_lead = None;
+                            if work.state != "cancelling" {
+                                work.state = "waiting_user".to_owned();
+                            }
+                            dirty = true;
+                        } else if let Some(origin) = DispatchIdentity::from_result(&receipt, lane) {
+                            lead.chatgpt_origin = Some(origin.clone());
+                            if let Some(chat) = origin.chat_id {
+                                lead.ref_id = chat;
+                            }
+                            if matches!(outcome, Ok(TurnOutcome::InProgress | TurnOutcome::Settled))
+                                && receipt["output_unavailable"] != true
+                                && !lead.ref_id.is_empty()
+                                && work.state != "cancelling"
+                            {
+                                work.bind_lead(lead);
+                            } else if matches!(
+                                outcome,
+                                Ok(TurnOutcome::Settled
+                                    | TurnOutcome::Stopped
+                                    | TurnOutcome::Failed)
+                            ) {
+                                work.pending_lead = None;
+                                if work.state != "cancelling" {
+                                    work.state = "waiting_user".to_owned();
+                                }
+                            } else {
+                                work.pending_lead = Some(lead);
+                            }
+                            self.ledger.save_work(&work).map_err(|e| e.to_string())?;
+                        }
+                    }
+                } else if let Some(turn) = self
+                    .owners
+                    .codex_find_marked_turn(
+                        lead.profile.as_deref(),
+                        &lead.ref_id,
+                        &format!(
+                            "[ORCH_DISPATCH {}]",
+                            lead.dispatch_id.as_deref().unwrap_or_default()
+                        ),
+                    )
+                    .ok()
+                    .flatten()
+                {
+                    lead.turn_id = Some(turn);
                     work.bind_lead(lead);
                     self.ledger.save_work(&work).map_err(|e| e.to_string())?;
                 }
@@ -214,24 +276,29 @@ impl RelayEngine {
                 let Some(id) = participant.dispatch_id.as_deref() else {
                     continue;
                 };
-                if let Some((ref_id, turn_id)) = self.owners.reconcile_model_dispatch(
-                    &participant.backend,
-                    participant.profile.as_deref(),
-                    &participant.ref_id,
-                    id,
-                    work.account_id.as_deref(),
-                    work.project_id.as_deref(),
-                ) {
-                    participant.ref_id = ref_id;
-                    participant.turn_id = turn_id;
-                    participant.state = "running".to_owned();
-                    dirty = true;
+                if participant.backend == "codex" && !participant.ref_id.is_empty() {
+                    if let Some(turn) = self
+                        .owners
+                        .codex_find_marked_turn(
+                            participant.profile.as_deref(),
+                            &participant.ref_id,
+                            &format!("[ORCH_DISPATCH {id}]"),
+                        )
+                        .ok()
+                        .flatten()
+                    {
+                        participant.turn_id = Some(turn);
+                        participant.state = "running".to_owned();
+                        dirty = true;
+                    }
                 }
             }
             if work.state == "cancelling" {
                 self.progress_cancellation(&mut work)?;
+                return Ok(summary);
             }
             let mut newly_settled: Vec<(usize, String, String)> = Vec::new();
+            let mut observed_origins = Vec::new();
             for (idx, p) in work.participants.iter().enumerate() {
                 // The dispatcher holds this lock and saves the thread UUID
                 // before turn/start. An empty UUID cannot hide an accepted turn.
@@ -245,7 +312,8 @@ impl RelayEngine {
                 }
                 if !work.can_start()
                     || p.is_terminal()
-                    || matches!(p.state.as_str(), "dispatching" | "starting")
+                    || p.state == "starting"
+                    || (p.state == "dispatching" && p.backend != "chatgpt")
                 {
                     continue;
                 }
@@ -273,40 +341,48 @@ impl RelayEngine {
                     }
                     "chatgpt" => {
                         if let Ok(obs) = self.observe_chatgpt_participant(&work, p) {
-                            if !obs.generating && obs.state == "settled" {
-                                newly_settled.push((
-                                    idx,
-                                    "completed".to_owned(),
-                                    obs.assistant_text,
-                                ));
-                            } else if !obs.generating && obs.state == "stopped" {
-                                newly_settled.push((
-                                    idx,
-                                    "failed".to_owned(),
-                                    "ChatGPT turn stopped".to_owned(),
-                                ));
-                            } else if obs.state == "error" {
-                                let detail =
-                                    obs.error.unwrap_or_else(|| "chatgpt_turn_error".to_owned());
-                                if !obs.terminal_turn
-                                    && matches!(
-                                        detail.as_str(),
-                                        "backend_http_429"
-                                            | "retry_after_cooldown"
-                                            | "local_rate_limit"
-                                    )
+                            let lane = p
+                                .dispatch_id
+                                .as_deref()
+                                .or(p.turn_id.as_deref())
+                                .unwrap_or_default();
+                            if let Some(origin) = DispatchIdentity::from_result(&obs, lane) {
+                                if p.chatgpt_origin.as_ref() != Some(&origin)
+                                    || p.state == "dispatching"
                                 {
-                                    relay_log(
-                                        "worker_observe_rate_limited",
-                                        json!({
-                                            "work_id": work_id,
-                                            "participant": p.participant_id,
-                                            "retry_after_secs": obs.retry_after_secs.unwrap_or(DEFAULT_429_COOLDOWN_SECS)
-                                        }),
-                                    );
-                                } else if obs.terminal_turn && !obs.generating {
-                                    newly_settled.push((idx, "failed".to_owned(), detail));
+                                    observed_origins.push((idx, origin));
                                 }
+                            }
+                            let error = obs["error"].as_str().unwrap_or("chatgpt_turn_error");
+                            let answer = obs["assistant_text"].as_str().unwrap_or_default();
+                            let settlement = match TurnOutcome::parse(&obs) {
+                                Ok(TurnOutcome::Settled)
+                                    if obs["output_unavailable"] != true
+                                        && !answer.trim().is_empty() =>
+                                {
+                                    Some(("completed", answer))
+                                }
+                                Ok(TurnOutcome::Settled) => {
+                                    Some(("failed", "chatgpt_output_unavailable"))
+                                }
+                                Ok(TurnOutcome::Stopped) => {
+                                    Some(("failed", "ChatGPT turn stopped"))
+                                }
+                                Ok(TurnOutcome::Failed | TurnOutcome::Rejected) => {
+                                    Some(("failed", error))
+                                }
+                                _ => None,
+                            };
+                            if let Some((state, detail)) = settlement {
+                                newly_settled.push((idx, state.to_owned(), detail.to_owned()));
+                            } else if crate::owners::is_rate_limited(&obs) {
+                                relay_log(
+                                    "worker_observe_rate_limited",
+                                    json!({
+                                        "work_id": work_id, "participant": p.participant_id,
+                                        "retry_after_secs": crate::owners::parse_retry_after_secs(&obs).unwrap_or(DEFAULT_429_COOLDOWN_SECS)
+                                    }),
+                                );
                             }
                         }
                     }
@@ -337,6 +413,17 @@ impl RelayEngine {
                 }
             }
 
+            for (idx, origin) in observed_origins {
+                let participant = &mut work.participants[idx];
+                if participant.state == "dispatching" {
+                    if let Some(chat) = &origin.chat_id {
+                        participant.ref_id = chat.clone();
+                        participant.state = "running".to_owned();
+                    }
+                }
+                participant.chatgpt_origin = Some(origin);
+                dirty = true;
+            }
             // A worker settling in this tick changes the subject of an earlier review.
             newly_settled.sort_by_key(|(idx, _, _)| work.participants[*idx].role == "verifier");
             for (idx, mut next_state, mut text) in newly_settled {
@@ -487,7 +574,10 @@ impl RelayEngine {
                 .map_err(|e| format!("lead rollover advance failed: {e}"))?;
             return Ok(summary);
         }
-        if !matches!(work.state.as_str(), "cancelling" | "cancelled") && work.lead_replay.is_some()
+        if !matches!(
+            work.state.as_str(),
+            "cancelling" | "cancelled" | "waiting_user"
+        ) && work.lead_replay.is_some()
         {
             rollover
                 .replay(&mut work)
@@ -762,7 +852,18 @@ impl RelayEngine {
                         }),
                     );
                     work.state = "waiting_user".to_owned();
-                    work.pending_deliveries.remove(index);
+                    if delivery
+                        .dispatch
+                        .as_ref()
+                        .is_some_and(|d| d.backend == "chatgpt")
+                    {
+                        delivery.last_error = Some(truncate_chars(&reason, 240));
+                        delivery.next_attempt_unix = now.saturating_add(600);
+                        work.pending_deliveries[index] = delivery;
+                        index += 1;
+                    } else {
+                        work.pending_deliveries.remove(index);
+                    }
                     summary.deliveries_deferred += 1;
                 }
             }
@@ -786,11 +887,29 @@ impl RelayEngine {
                     participant.dispatch_id.as_deref(),
                     participant.turn_id.as_deref(),
                     work.account_id.as_deref(),
+                    Some(work.project_id.as_deref()),
+                    participant.chatgpt_origin.as_ref(),
                 )
             };
             if stopped {
                 participant.state = "cancelled".to_owned();
                 participant.updated_at_unix = now_unix();
+            }
+        }
+        let account = work.account_id.as_deref();
+        let project = work.project_id.as_deref();
+        if let Some(lead) = &work.pending_lead {
+            if self.stop_model_launch(
+                &lead.kind,
+                &lead.ref_id,
+                lead.profile.as_deref(),
+                lead.dispatch_id.as_deref(),
+                lead.turn_id.as_deref(),
+                account,
+                Some(project),
+                lead.chatgpt_origin.as_ref(),
+            ) {
+                work.pending_lead = None;
             }
         }
         let lead_settled = work.pending_lead.is_none()
@@ -801,10 +920,85 @@ impl RelayEngine {
                     lead.profile.as_deref(),
                     lead.dispatch_id.as_deref(),
                     lead.turn_id.as_deref(),
-                    work.account_id.as_deref(),
+                    account,
+                    Some(project),
+                    lead.chatgpt_origin.as_ref(),
                 )
             });
-        if lead_settled && work.participants.iter().all(Participant::is_terminal) {
+        if let Some(rollover) = &work.lead_rollover {
+            if !rollover.dispatched
+                || self.stop_model_launch(
+                    "chatgpt",
+                    rollover.chat_id.as_deref().unwrap_or_default(),
+                    None,
+                    Some(&rollover.lane_id),
+                    None,
+                    account,
+                    Some(project),
+                    rollover.chatgpt_origin.as_ref(),
+                )
+            {
+                work.lead_rollover = None;
+            }
+        }
+        if let Some(replay) = &work.lead_replay {
+            if replay.dispatched_until.is_none()
+                || work.lead.as_ref().is_some_and(|lead| {
+                    let lane = format!(
+                        "{}_L{}_inbox_{}",
+                        work.work_id,
+                        lead.generation,
+                        replay.dispatched_until.unwrap()
+                    );
+                    self.stop_model_launch(
+                        "chatgpt",
+                        &lead.ref_id,
+                        None,
+                        Some(&lane),
+                        None,
+                        account,
+                        Some(project),
+                        replay.chatgpt_origin.as_ref(),
+                    )
+                })
+            {
+                work.lead_replay = None;
+            }
+        }
+        work.pending_deliveries.retain(|delivery| {
+            let Some(d) = &delivery.dispatch else {
+                return false;
+            };
+            if d.backend == "chatgpt" {
+                !self.stop_model_launch(
+                    "chatgpt",
+                    &d.ref_id,
+                    None,
+                    Some(&d.lane_id),
+                    None,
+                    account,
+                    (delivery.target == "lead").then_some(project),
+                    d.chatgpt_origin.as_ref(),
+                )
+            } else if d.backend == "codex" {
+                !self
+                    .owners
+                    .codex_has_delivery_marker(
+                        d.profile.as_deref(),
+                        &d.ref_id,
+                        &format!("[ORCH_DELIVERY {}]", d.lane_id),
+                    )
+                    .unwrap_or(false)
+            } else {
+                true
+            }
+        });
+        if lead_settled
+            && work.lead_rollover.is_none()
+            && work.lead_replay.is_none()
+            && work.pending_deliveries.is_empty()
+            && work.participants.iter().all(Participant::is_terminal)
+        {
             work.state = "cancelled".to_owned();
             self.ledger
                 .append_event_if_absent(
@@ -820,6 +1014,7 @@ impl RelayEngine {
         self.ledger.save_work(work).map_err(|e| e.to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stop_model_launch(
         &self,
         backend: &str,
@@ -828,6 +1023,8 @@ impl RelayEngine {
         dispatch_id: Option<&str>,
         turn_id: Option<&str>,
         account: Option<&str>,
+        project: Option<Option<&str>>,
+        origin: Option<&DispatchIdentity>,
     ) -> bool {
         // A pre-existing model session has no Work-owned launch to stop.
         let Some(dispatch) = dispatch_id else {
@@ -849,28 +1046,43 @@ impl RelayEngine {
                     _ => false,
                 }
             }
-            "chatgpt"
-                if account.is_some_and(|pinned| {
-                    self.owners
-                        .chatgpt_account_id()
-                        .is_ok_and(|actual| actual == pinned)
-                }) =>
-            {
-                let Ok(observed) = self.owners.chatgpt_observe_lane(dispatch) else {
+            "chatgpt" => {
+                let chat = Some(ref_id).filter(|id| !id.is_empty());
+                let Ok(mut observed) = self
+                    .owners
+                    .chatgpt_observe_operation(dispatch, chat, account, project, origin, true)
+                else {
                     return false;
                 };
-                if ref_id.is_empty()
-                    || observed["lane_id"] != dispatch
-                    || observed["chat_id"] != ref_id
+                if matches!(observed["state"].as_str(), Some("unknown" | "not_found"))
+                    && origin.is_some()
+                    && self.remote_probe_due(dispatch).unwrap_or(false)
                 {
-                    return false;
+                    if let Ok(remote) = self
+                        .owners
+                        .chatgpt_observe_operation(dispatch, chat, account, project, origin, false)
+                    {
+                        observed = remote;
+                    }
                 }
-                if observed["generating"] == true {
-                    let _ = self.owners.chatgpt_stop_lane(dispatch, ref_id);
-                    false
-                } else {
-                    matches!(observed["state"].as_str(), Some("settled" | "stopped"))
-                        || (observed["state"] == "error" && observed["terminal_turn"] == true)
+                match TurnOutcome::parse(&observed) {
+                    Ok(
+                        TurnOutcome::Rejected
+                        | TurnOutcome::Settled
+                        | TurnOutcome::Stopped
+                        | TurnOutcome::Failed,
+                    ) => true,
+                    Ok(TurnOutcome::InProgress) => {
+                        if let Some(id) = DispatchIdentity::from_result(&observed, dispatch) {
+                            if let Some(chat) = id.chat_id.as_deref() {
+                                let _ =
+                                    self.owners
+                                        .chatgpt_stop_lane(dispatch, chat, &id.account_id);
+                            }
+                        }
+                        false
+                    }
+                    _ => false,
                 }
             }
             _ => false,
@@ -922,6 +1134,7 @@ impl RelayEngine {
             let index = work.next_role_index("verifier");
             let id = format!("V{index}");
             let participant = Participant {
+                chatgpt_origin: None,
                 extra: Default::default(),
                 participant_id: id.clone(),
                 index,

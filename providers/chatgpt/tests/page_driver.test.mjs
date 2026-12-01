@@ -94,7 +94,7 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
     __termuxOrchWake: orchWake,
     __termuxChatGptStream: (data) => {
       const event = JSON.parse(data);
-      if (event.kind === "admission" || event.kind === "conversation_identity") {
+      if (["reserved", "admission", "conversation_identity"].includes(event.kind)) {
         identityUpdates.push(event);
         if (event.kind === "admission") {
           const ack = () => sandbox.__termuxChatGptDriver.acknowledgeAdmission(event.lane_id, event.token);
@@ -2375,15 +2375,15 @@ test("native admission waits for its exact single ACK and rejects missing, cance
       }
     }
     const result = await pending;
-    assert.equal(result.state,mode === "accept" ? "settled" : "unknown",mode);
+    assert.equal(result.state,mode === "accept" ? "settled" : mode === "cancel" ? "rejected" : "unknown",mode);
     assert.equal(env.startCalls.length,mode === "accept" || mode === "ignore" ? 1 : 0,mode);
     if (mode === "accept") {
-      assert.deepEqual(env.identityUpdates.map(e=>e.kind),["admission","conversation_identity"]);
-      const identity=env.identityUpdates[0].identity;
+      assert.deepEqual(env.identityUpdates.map(e=>e.kind),["reserved","admission","conversation_identity"]);
+      const identity=env.identityUpdates[1].identity;
       assert.equal(identity.user_message_id,env.startCalls[0].request.messages[0].id);
       assert.equal(identity.parent_message_id,env.startCalls[0].request.parent_message_id);
-      assert.equal(env.identityUpdates[1].chat_id,result.chat_id);
-    } else {
+      assert.equal(env.identityUpdates[2].chat_id,result.chat_id);
+    } else if (mode !== "cancel") {
       assert.equal(result.state,"unknown");
       const replay=await env.driver.sendMessage({lane_id:"gate-lane",prompt:"no replay"});
       assert.equal(replay.error,"original_lane_exists");
@@ -2467,7 +2467,7 @@ test("restart graph recovery proves original segment and uses the actual selecte
       assert.equal(resumed.state,"settled",JSON.stringify(resumed));
       assert.equal(env.startCalls.length,1);
       assert.equal(env.startCalls[0].request.parent_message_id,graph.current_node);
-      assert.equal(env.identityUpdates[0].identity.parent_message_id,graph.current_node);
+      assert.equal(env.identityUpdates[1].identity.parent_message_id,graph.current_node);
       assert.equal(statusReads,1,"ordinary continuation does not add a stream-status read");
       assert.equal(graphReads,2);
       if (mode === "later") {

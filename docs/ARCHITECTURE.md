@@ -15,7 +15,7 @@ implementation; the current map below describes existing code, not the new
 lifecycle/progress behavior. See [ROADMAP](ROADMAP.md#1-current-development-priority)
 for the next implementation closure.
 
-On development branch `work/provider-lifecycle-20261202`, the 1A–1C
+On development branch `work/provider-lifecycle-20261202`, the stage-1
 source checkpoints replace independent execution flags with one owner
 outcome and separate chat readiness from exact-lane observation. The
 existing CDP session/lane carries the awaited native dispatch admission;
@@ -24,9 +24,15 @@ compare-and-commit boundary replaces separate normal and recovery writes.
 Page Driver uses the same bounded selected-branch walk for original
 operation proof and continuation ancestry. Rust does not substitute a
 visible message as a remote head or retransmit recognized local output
-history as new input. This is not the live implementation: delivery,
-direct-consumer and authenticated integration qualification remain open
-(ROADMAP). No new persistent operation store or controller was added.
+history as new input. The existing Responses turn task now separates
+owner observation from SSE/JSON delivery, and explicit SSE peer closure
+requests a scoped stop after native reservation. Provider, TermuxChatGPT
+and Orch share a pure wire-outcome/identity vocabulary in
+`crates/chatgpt_control.rs`. They use the existing session, receipt and
+Work records; no persistent operation store or controller was added.
+This is not the live implementation or independent acceptance:
+authenticated integration and interrupted native-transcript qualification,
+and cumulative minimality review, remain open (ROADMAP).
 
 **Four independent facts must not be conflated:**
 (1) source compiled, (2) behavior qualified, (3) artifact publicly published,

@@ -23,30 +23,7 @@ const MAX_ROW_BYTES: usize = 16 * 1024;
 const MAX_TOTAL_BYTES: usize = 1_048_576;
 const CONNECTOR_CACHE_TTL: Duration = Duration::from_secs(300);
 
-/// Identity resolved at the native first-dispatch boundary, not a planned parent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DispatchIdentity {
-    pub account_id: String,
-    pub project_id: Option<String>,
-    pub chat_id: Option<String>,
-    pub user_message_id: String,
-    pub parent_message_id: String,
-}
-
-impl DispatchIdentity {
-    pub fn valid(&self) -> bool {
-        fn id(s: &str) -> bool {
-            !s.is_empty()
-                && s.len() <= 256
-                && !s.chars().any(|c| c.is_control() || c.is_whitespace())
-        }
-        id(&self.account_id)
-            && id(&self.user_message_id)
-            && id(&self.parent_message_id)
-            && self.project_id.as_deref().is_none_or(id)
-            && self.chat_id.as_deref().is_none_or(id)
-    }
-}
+pub use crate::chatgpt_control::DispatchIdentity;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSend {
@@ -851,28 +828,21 @@ impl ResponseThreadMap {
         compact_summary_sha256: Option<[u8; 32]>,
     ) -> Result<ThreadEntry> {
         self.check_key_health(key)?;
-        if !matches!(
-            outcome,
-            TurnOutcome::Settled | TurnOutcome::Stopped | TurnOutcome::Failed
-        ) || result["lane_id"] != lane
+        if !outcome.terminal()
+            || TurnOutcome::parse(result).ok() != Some(outcome)
+            || result["lane_id"] != lane
         {
             return Err(conflict(
                 "response_pending_unknown",
                 "result is not terminal for the original lane",
             ));
         }
-        let identity: DispatchIdentity = serde_json::from_value(result.clone()).map_err(|_| {
+        let identity = DispatchIdentity::from_result(result, lane).ok_or_else(|| {
             conflict(
                 "dispatch_identity_invalid",
-                "terminal identity is incomplete",
+                "terminal identity is incomplete or invalid",
             )
         })?;
-        if !identity.valid() {
-            return Err(conflict(
-                "dispatch_identity_invalid",
-                "terminal identity is invalid",
-            ));
-        }
         let chat = identity.chat_id.as_ref().ok_or_else(|| {
             conflict(
                 "dispatch_identity_invalid",

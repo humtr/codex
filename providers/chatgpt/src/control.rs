@@ -495,7 +495,7 @@ async fn send_message(
         payload["expected_head"] = json!(eh);
     }
     let res = st.driver.send_message(payload, None).await?;
-    crate::driver::TurnOutcome::parse(&res)?;
+    crate::driver::parse_turn_outcome(&res)?;
     Ok((StatusCode::OK, Json(res)))
 }
 
@@ -554,6 +554,7 @@ async fn observe_chat(
 struct StopGenerationBody {
     chat_id: Option<String>,
     lane_id: Option<String>,
+    account_id: Option<String>,
     all: Option<bool>,
 }
 
@@ -580,11 +581,22 @@ async fn stop_generation(
             ));
         }
     }
+    if body
+        .account_id
+        .as_deref()
+        .is_some_and(|id| !is_safe_control_id(id))
+    {
+        return Err(ProviderError::bad_request(
+            "invalid_account_id",
+            "invalid account_id",
+        ));
+    }
     Ok(Json(
         st.driver
             .stop_generation(json!({
                 "chat_id": body.chat_id,
                 "lane_id": body.lane_id,
+                "account_id": body.account_id,
                 "all": body.all.unwrap_or(false),
             }))
             .await?,

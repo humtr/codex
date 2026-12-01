@@ -1,15 +1,13 @@
 //! Linear 3-state Responses streaming (`Mutable` -> `Streaming` -> `Committed`),
-//! DIL-to-GFM projection, SSE framing, usage accounting, and lane cancellation.
+//! DIL-to-GFM projection, SSE framing and usage accounting.
 
 use crate::cdp::{StreamEvent, StreamItemKind};
-use crate::driver::DriverBackend;
 use crate::error::{ProviderError, Result};
 use axum::body::Bytes;
 use futures_util::Stream;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -20,44 +18,6 @@ pub const SSE_IDLE_MIN_SECS: u64 = 30;
 pub const SSE_IDLE_MAX_SECS: u64 = 2 * 60 * 60;
 pub const SSE_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
-
-pub struct CancelTurnGuard {
-    driver: Arc<dyn DriverBackend>,
-    lane_id: Option<String>,
-}
-
-impl CancelTurnGuard {
-    pub fn new(driver: Arc<dyn DriverBackend>, lane_id: String) -> Self {
-        Self {
-            driver,
-            lane_id: Some(lane_id),
-        }
-    }
-
-    pub fn disarm(&mut self) {
-        self.lane_id = None;
-    }
-
-    pub async fn cancel_now(&mut self) {
-        if let Some(lane_id) = self.lane_id.take() {
-            let _ = self
-                .driver
-                .stop_generation(json!({ "lane_id": lane_id }))
-                .await;
-        }
-    }
-}
-
-impl Drop for CancelTurnGuard {
-    fn drop(&mut self) {
-        if let Some(lane_id) = self.lane_id.take() {
-            let driver = Arc::clone(&self.driver);
-            tokio::spawn(async move {
-                let _ = driver.stop_generation(json!({ "lane_id": lane_id })).await;
-            });
-        }
-    }
-}
 
 pub struct MpscSseStream {
     pub rx: mpsc::Receiver<String>,
@@ -81,40 +41,6 @@ pub fn format_sse_frame(frame: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("message");
     format!("event: {event}\ndata: {frame}\n\n")
-}
-
-pub async fn send_frames(tx: &mpsc::Sender<String>, frames: Vec<Value>) -> bool {
-    for frame in frames {
-        if tx.send(format_sse_frame(&frame)).await.is_err() {
-            return false;
-        }
-    }
-    true
-}
-
-pub async fn send_frames_until(
-    tx: &mpsc::Sender<String>,
-    frames: Vec<Value>,
-    deadline: tokio::time::Instant,
-) -> bool {
-    for frame in frames {
-        match tokio::time::timeout_at(deadline, tx.send(format_sse_frame(&frame))).await {
-            Ok(Ok(())) => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
-pub async fn send_chunk_until(
-    tx: &mpsc::Sender<String>,
-    chunk: String,
-    deadline: tokio::time::Instant,
-) -> bool {
-    matches!(
-        tokio::time::timeout_at(deadline, tx.send(chunk)).await,
-        Ok(Ok(()))
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

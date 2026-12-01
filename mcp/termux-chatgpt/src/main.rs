@@ -5,9 +5,13 @@
 //! slots). Owns zero local code execution privilege, zero shadow task DB, zero CDP connection,
 //! and zero `crates/wrapper` coupling.
 
+#[path = "../../../crates/chatgpt_control.rs"]
+mod chatgpt_control;
+
 #[path = "../../../crates/loopback_http.rs"]
 mod http_client;
 
+use chatgpt_control::{DispatchIdentity, TurnOutcome};
 use http_client::{
     check_healthz, parse_loopback_base_url, read_control_token, request_json, url_encode,
     HttpClientError, LoopbackEndpoint,
@@ -93,9 +97,12 @@ fn static_tools() -> Vec<ToolDef> {
                     "action": { "type": "string", "enum": ["send", "observe", "stop"] },
                     "call_id": { "type": "string", "minLength": 1, "maxLength": 160, "description": "Required for action=send; resend identical args after uncertain delivery to retrieve original receipt" },
                     "chat_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Target conversation ID (optional for send/observe/stop)" },
-                    "lane_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Optional lane ID to observe or stop an in-flight turn" },
+                    "lane_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Exact original lane ID for observe/stop; call_id also resolves its own lane" },
                     "expected_head": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Optional expected conversation current_node guard for action=send" },
-                    "project_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Target project ID when creating a new chat inside a project (action=send)" },
+                    "account_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Original verified account from a send receipt (observe)" },
+                    "user_message_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Original submitted user anchor (observe)" },
+                    "parent_message_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Actual original submitted parent from the send receipt (observe)" },
+                    "project_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 128, "description": "Target project for fresh send, or exact original project identity for observe (null means unscoped)" },
                     "prompt": { "type": "string", "minLength": 1, "maxLength": 65536, "description": "Required for action=send" },
                     "model": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Optional model slug (e.g. gpt-6-sol-wm, gpt-5-6-thinking, auto)" },
                     "reasoning_effort": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Optional reasoning effort forwarded to chatgpt-provider" },
@@ -200,6 +207,13 @@ fn build_extension_registry() -> ExtensionRegistry {
             .expect("static and extension names must be disjoint");
     }
     reg
+}
+
+fn control_lane(call_id: &str) -> String {
+    format!(
+        "mcp-{}",
+        &sha256_hex(format!("chatgpt-lane\0{call_id}").as_bytes())[..24]
+    )
 }
 
 fn fail(code: &str, detail: impl Into<String>) -> Value {
@@ -628,6 +642,9 @@ impl TermuxChatGptServer {
                 "call_id",
                 "chat_id",
                 "lane_id",
+                "account_id",
+                "user_message_id",
+                "parent_message_id",
                 "expected_head",
                 "project_id",
                 "prompt",
@@ -646,87 +663,143 @@ impl TermuxChatGptServer {
         };
 
         match action {
-            "observe" => {
-                if obj.contains_key("call_id") && validate_call_id(args).is_err() {
-                    return fail(
-                        "chatgpt_call_id_invalid",
-                        "optional call_id must be a 1..=160 byte string without NUL",
-                    );
-                }
-                for forbidden in [
+            action @ ("observe" | "stop") => {
+                let call_id = if obj.contains_key("call_id") {
+                    match validate_call_id(args) {
+                        Ok(id) => Some(id),
+                        Err(_) => {
+                            return fail("chatgpt_call_id_invalid", "invalid original call_id")
+                        }
+                    }
+                } else {
+                    None
+                };
+                for key in [
                     "prompt",
-                    "project_id",
                     "expected_head",
                     "model",
                     "reasoning_effort",
                     "wait_ms",
                 ] {
-                    if obj.contains_key(forbidden) {
+                    if obj.contains_key(key) {
                         return fail(
                             "invalid_arguments",
-                            format!("'{forbidden}' is not accepted for action=observe"),
+                            format!("'{key}' is not accepted for {action}"),
                         );
                     }
                 }
-                let chat_id = match validate_safe_id(obj, "chat_id", false) {
-                    Ok(v) => v,
-                    Err(e) => return fail("invalid_arguments", e),
-                };
-                let lane_id = match validate_safe_id(obj, "lane_id", false) {
-                    Ok(v) => v,
-                    Err(e) => return fail("invalid_arguments", e),
-                };
-                let mut body = json!({ "chat_id": chat_id });
-                if let Some(lid) = lane_id {
-                    body["lane_id"] = json!(lid);
+                let mut body = json!({});
+                for key in [
+                    "chat_id",
+                    "lane_id",
+                    "account_id",
+                    "project_id",
+                    "user_message_id",
+                    "parent_message_id",
+                ] {
+                    if action == "stop"
+                        && !matches!(key, "chat_id" | "lane_id")
+                        && obj.contains_key(key)
+                    {
+                        return fail(
+                            "invalid_arguments",
+                            format!("'{key}' is not accepted for stop"),
+                        );
+                    }
+                    if action == "observe"
+                        && key == "project_id"
+                        && obj.get(key) == Some(&Value::Null)
+                    {
+                        body[key] = Value::Null;
+                        continue;
+                    }
+                    match validate_safe_id(obj, key, false) {
+                        Ok(Some(id)) => body[key] = json!(id),
+                        Ok(None) => {}
+                        Err(e) => return fail("invalid_arguments", e),
+                    }
                 }
-                self.finish_control(self.control_call(
-                    "POST",
-                    "/control/observe",
-                    Some(&body),
-                    CONTROL_READ_TIMEOUT,
-                ))
-            }
-            "stop" => {
-                if obj.contains_key("call_id") && validate_call_id(args).is_err() {
+                if let Some(id) = call_id {
+                    let lane = control_lane(id);
+                    if body["lane_id"].as_str().is_some_and(|given| given != lane) {
+                        return fail(
+                            "invalid_arguments",
+                            "call_id and lane_id identify different operations",
+                        );
+                    }
+                    body["lane_id"] = json!(lane);
+                    if action == "observe" {
+                        if let Ok(store) = self.open_receipt_store() {
+                            let saved = store.inspect(id, &[]);
+                            if let Some(identity) = DispatchIdentity::from_result(&saved, &lane) {
+                                for (key, value) in
+                                    serde_json::to_value(identity).unwrap().as_object().unwrap()
+                                {
+                                    if let Some(given) = body.get(key) {
+                                        if given != value && !(key == "chat_id" && value.is_null())
+                                        {
+                                            return fail(
+                                                "invalid_arguments",
+                                                "observe identity differs from original receipt",
+                                            );
+                                        }
+                                    } else {
+                                        body[key] = value.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !body["lane_id"].is_string() && !body["chat_id"].is_string() {
                     return fail(
-                        "chatgpt_call_id_invalid",
-                        "optional call_id must be a 1..=160 byte string without NUL",
+                        "invalid_arguments",
+                        "provide an original lane/call_id or explicit chat_id",
                     );
                 }
-                for forbidden in [
-                    "project_id",
-                    "expected_head",
-                    "prompt",
-                    "model",
-                    "reasoning_effort",
-                    "wait_ms",
-                ] {
-                    if obj.contains_key(forbidden) {
-                        return fail(
-                            "invalid_arguments",
-                            format!("'{forbidden}' is not accepted for action=stop"),
-                        );
-                    }
-                }
-                let chat_id = match validate_safe_id(obj, "chat_id", false) {
-                    Ok(v) => v,
-                    Err(e) => return fail("invalid_arguments", e),
+                let path = if action == "observe" {
+                    "/control/observe"
+                } else {
+                    "/control/stop"
                 };
-                let lane_id = match validate_safe_id(obj, "lane_id", false) {
-                    Ok(v) => v,
-                    Err(e) => return fail("invalid_arguments", e),
-                };
-                let mut body = json!({ "chat_id": chat_id });
-                if let Some(lid) = lane_id {
-                    body["lane_id"] = json!(lid);
-                }
-                self.finish_control(self.control_call(
+                let result = self.finish_control(self.control_call(
                     "POST",
-                    "/control/stop",
+                    path,
                     Some(&body),
                     CONTROL_READ_TIMEOUT,
-                ))
+                ));
+                if let Some(lane) = body["lane_id"].as_str().filter(|_| action == "observe") {
+                    if matches!(
+                        result["state"].as_str(),
+                        Some("not_found" | "unknown" | "error")
+                    ) {
+                        return result;
+                    }
+                    if TurnOutcome::parse(&result) == Ok(TurnOutcome::Rejected)
+                        && result["lane_id"] == lane
+                    {
+                        return result;
+                    }
+                    let exact = DispatchIdentity::from_result(&result, lane).is_some()
+                        && [
+                            "account_id",
+                            "project_id",
+                            "chat_id",
+                            "user_message_id",
+                            "parent_message_id",
+                        ]
+                        .iter()
+                        .all(|key| {
+                            body.get(*key).is_none_or(|expected| {
+                                (*key == "chat_id" && expected.is_null())
+                                    || result[*key] == *expected
+                            })
+                        });
+                    if !exact {
+                        return json!({"state":"unknown","lane_id":lane,"error":"dispatch_identity_unconfirmed"});
+                    }
+                }
+                result
             }
             "send" => self.handle_send_dispatch(args, obj),
             other => fail(
@@ -737,6 +810,15 @@ impl TermuxChatGptServer {
     }
 
     fn handle_send_dispatch(&self, args: &Value, obj: &Map<String, Value>) -> Value {
+        if ["account_id", "user_message_id", "parent_message_id"]
+            .iter()
+            .any(|k| obj.contains_key(*k))
+        {
+            return fail(
+                "invalid_arguments",
+                "original operation identity is accepted only for observe",
+            );
+        }
         let call_id = match validate_call_id(args) {
             Ok(id) => id,
             Err(_) => {
@@ -755,7 +837,11 @@ impl TermuxChatGptServer {
             Ok(v) => v,
             Err(e) => return fail("invalid_arguments", e),
         };
-        let project_id = match validate_safe_id(obj, "project_id", false) {
+        let project_id = match if obj.get("project_id") == Some(&Value::Null) {
+            Ok(None)
+        } else {
+            validate_safe_id(obj, "project_id", false)
+        } {
             Ok(v) => v,
             Err(e) => return fail("invalid_arguments", e),
         };
@@ -812,15 +898,58 @@ impl TermuxChatGptServer {
             fp_items.push(json!(["expected_head", eh]));
         }
         let fp = sha256_hex(Value::Array(fp_items).to_string().as_bytes());
-        let lane_id = format!(
-            "mcp-{}",
-            &sha256_hex(format!("chatgpt-lane\0{call_id}").as_bytes())[..24]
-        );
+        let lane_id = control_lane(call_id);
 
         // 1. Inspect existing receipt FIRST so replays and payload conflicts work even while provider is down.
         let existing = store.inspect(call_id, &[&fp]);
         if existing["state"] != "not_found" {
-            return existing;
+            if existing["state"] == "rejected"
+                || TurnOutcome::parse(&existing).is_ok_and(TurnOutcome::terminal)
+            {
+                return existing;
+            }
+            // Exact retry is readback of the original lane, never another send.
+            let original = DispatchIdentity::from_result(&existing, &lane_id);
+            let mut query = original
+                .as_ref()
+                .map(|id| serde_json::to_value(id).unwrap())
+                .unwrap_or_else(|| json!({ "chat_id":chat_id }));
+            query["lane_id"] = json!(lane_id);
+            if original.is_none() {
+                query["local_only"] = json!(true);
+            }
+            let mut observed = self.finish_control(self.control_call(
+                "POST",
+                "/control/observe",
+                Some(&query),
+                CONTROL_READ_TIMEOUT,
+            ));
+            if let Some(identity) = DispatchIdentity::from_result(&observed, &lane_id) {
+                if chat_id.is_none_or(|chat| identity.chat_id.as_deref() == Some(chat))
+                    && project_id
+                        .is_none_or(|project| identity.project_id.as_deref() == Some(project))
+                    && original.as_ref().is_none_or(|id| identity.agrees_with(id))
+                {
+                    observed["replayed_from_receipt"] = json!(true);
+                    observed["replay_safe"] = json!(true);
+                    let path = store.receipt_path(call_id);
+                    let write = if TurnOutcome::parse(&observed).is_ok_and(TurnOutcome::terminal) {
+                        store.commit(&path, &fp, &observed)
+                    } else {
+                        store.remember_started(&path, &fp, &observed)
+                    };
+                    if let Err(err) = write {
+                        observed["receipt_error"] = json!(err);
+                    }
+                    return observed;
+                }
+            }
+            let mut uncertain = existing;
+            uncertain["state"] = json!("delivery_unknown");
+            uncertain["executed"] = json!("unknown");
+            uncertain["lane_id"] = json!(lane_id);
+            uncertain["error"] = json!("original_effect_unsettled_check_before_new_call");
+            return uncertain;
         }
 
         // 2. Verify provider reachability & token BEFORE claiming a brand-new call_id so a stopped
@@ -913,29 +1042,48 @@ impl TermuxChatGptServer {
                     })
                 };
 
-                // Only release the claimed intent when the provider explicitly proves
-                // pre-dispatch non-execution (`executed: false`) or rejects control-plane auth
-                // before entering the send handler. Never infer non-execution from generic HTTP codes.
-                let is_pre_dispatch_rejection = outcome.get("executed").and_then(Value::as_bool)
-                    == Some(false)
-                    || matches!(resp.status, 401 | 403);
-                if is_pre_dispatch_rejection {
+                // The Provider must explicitly prove pre-dispatch rejection.
+                // Control bearer rejection is the known pre-handler boundary.
+                let rejected = TurnOutcome::parse(&outcome) == Ok(TurnOutcome::Rejected)
+                    && outcome["lane_id"]
+                        .as_str()
+                        .is_none_or(|lane| lane == lane_id);
+                let auth_rejected = resp.status == 401
+                    && matches!(
+                        outcome["error"].as_str(),
+                        Some(
+                            "control_auth_required"
+                                | "control_auth_invalid"
+                                | "control_auth_rejected"
+                        )
+                    );
+                if rejected || auth_rejected {
                     let _ = store.release_intent(&receipt_path);
-                    if let Some(o) = outcome.as_object_mut() {
-                        o.insert("executed".to_owned(), json!(false));
-                    }
+                    outcome["state"] = json!("rejected");
+                    outcome["executed"] = json!(false);
                     return outcome;
                 }
-
-                if let Some(o) = outcome.as_object_mut() {
-                    o.insert("replay_safe".to_owned(), json!(true));
+                let identity = DispatchIdentity::from_result(&outcome, &lane_id);
+                if !identity.as_ref().is_some_and(|identity| {
+                    chat_id.is_none_or(|chat| identity.chat_id.as_deref() == Some(chat))
+                        && project_id
+                            .is_none_or(|project| identity.project_id.as_deref() == Some(project))
+                }) {
+                    return json!({"state":"delivery_unknown","executed":"unknown","lane_id":lane_id,
+                        "error":outcome["error"].as_str().unwrap_or("dispatch_identity_unconfirmed"),
+                        "detail":outcome["detail"],"retry_after":outcome["retry_after"]});
                 }
-                if let Err(err) = store.commit(&receipt_path, &fp, &outcome) {
-                    if let Some(o) = outcome.as_object_mut() {
-                        o.insert("receipt_error".to_owned(), json!(err));
-                        o.insert("replay_safe".to_owned(), json!(false));
-                    }
+                outcome["replay_safe"] = json!(true);
+                let terminal = TurnOutcome::parse(&outcome).is_ok_and(TurnOutcome::terminal);
+                let write = if terminal {
+                    store.commit(&receipt_path, &fp, &outcome)
                 } else {
+                    store.remember_started(&receipt_path, &fp, &outcome)
+                };
+                if let Err(err) = write {
+                    outcome["receipt_error"] = json!(err);
+                    outcome["replay_safe"] = json!(false);
+                } else if terminal {
                     store.prune_settled(512);
                 }
                 outcome
@@ -1141,7 +1289,7 @@ impl McpHandler for TermuxChatGptServer {
         // Fail closed: only explicit non-error terminal/active states clear `isError`.
         let is_error = !matches!(
             result.get("state").and_then(Value::as_str),
-            Some("ok" | "settled" | "in_progress" | "stopped" | "idle")
+            Some("ok" | "settled" | "in_progress" | "stopped" | "ready" | "busy")
         );
         (result, is_error)
     }

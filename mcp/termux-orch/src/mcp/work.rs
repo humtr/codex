@@ -370,6 +370,7 @@ impl OrchMcpHandler {
             ));
         }
         let mut lead = LeadBinding {
+            chatgpt_origin: None,
             kind: kind.to_owned(),
             ref_id: String::new(),
             profile: obj
@@ -471,16 +472,30 @@ impl OrchMcpHandler {
                             work.pending_lead = None;
                             self.ledger.save_work(work).map_err(|e| e.to_string())?;
                         }
-                        receipt["chat_id"]
-                            .as_str()
-                            .filter(|cid| {
-                                !cid.is_empty()
-                                    && matches!(
-                                        receipt["state"].as_str(),
-                                        Some("settled" | "in_progress")
-                                    )
-                            })
-                            .map(|cid| (cid.to_owned(), None))
+                        if work.pending_lead.is_none() {
+                            return Err("Lead dispatch rejected".to_owned());
+                        }
+                        let origin = DispatchIdentity::from_result(&receipt, &id)
+                            .ok_or("missing confirmed Lead operation identity".to_owned())?;
+                        let chat = origin.chat_id.clone();
+                        work.pending_lead.as_mut().unwrap().chatgpt_origin = Some(origin);
+                        self.ledger.save_work(work).map_err(|e| e.to_string())?;
+                        if matches!(
+                            TurnOutcome::parse(&receipt),
+                            Ok(TurnOutcome::Failed | TurnOutcome::Stopped)
+                        ) || receipt["output_unavailable"] == true
+                        {
+                            work.state = "waiting_user".to_owned();
+                            self.ledger.save_work(work).map_err(|e| e.to_string())?;
+                            return Err("Lead operation ended without a usable result".to_owned());
+                        }
+                        if !matches!(
+                            TurnOutcome::parse(&receipt),
+                            Ok(TurnOutcome::InProgress | TurnOutcome::Settled)
+                        ) {
+                            return Err("Lead operation outcome unconfirmed".to_owned());
+                        }
+                        chat.map(|id| (id, None))
                             .ok_or("missing confirmed Lead chat ID".to_owned())
                     })
             };
@@ -488,6 +503,10 @@ impl OrchMcpHandler {
                 Ok((ref_id, turn_id)) => {
                     lead.ref_id = ref_id;
                     lead.turn_id = turn_id;
+                    lead.chatgpt_origin = work
+                        .pending_lead
+                        .as_ref()
+                        .and_then(|pending| pending.chatgpt_origin.clone());
                 }
                 Err(error) if kind == "codex" && error.starts_with("codex_preflight_failed: ") => {
                     work.pending_lead = None;

@@ -20,35 +20,11 @@ pub const PAGE_DRIVER_JS: &str = include_str!("page_driver.js");
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// The native owner outcome, not a presentation or transport status.
-/// A malformed or contradictory result is never affirmative effect evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnOutcome {
-    Rejected,
-    InProgress,
-    Settled,
-    Stopped,
-    Failed,
-    Unknown,
-}
+pub use crate::chatgpt_control::TurnOutcome;
 
-impl TurnOutcome {
-    pub fn parse(value: &Value) -> Result<Self> {
-        let state: Self = serde_json::from_value(value["state"].clone()).map_err(|_| {
-            ProviderError::unavailable(
-                "completion_outcome_unknown",
-                "missing or unrecognized native turn outcome",
-            )
-        })?;
-        if (state == Self::Rejected) != (value["executed"] == false) {
-            return Err(ProviderError::unavailable(
-                "completion_outcome_unknown",
-                "contradictory native pre-dispatch evidence",
-            ));
-        }
-        Ok(state)
-    }
+pub fn parse_turn_outcome(value: &Value) -> Result<TurnOutcome> {
+    TurnOutcome::parse(value)
+        .map_err(|detail| ProviderError::unavailable("completion_outcome_unknown", detail))
 }
 
 pub trait DriverBackend: Send + Sync {
@@ -73,8 +49,24 @@ pub trait DriverBackend: Send + Sync {
         params: Value,
         _events: LaneSender,
         binding: Option<PendingBinding>,
+        mut stop: watch::Receiver<bool>,
     ) -> BoxFuture<'_, Result<Value>> {
-        self.send_message(params, binding)
+        // Substitute drivers share the explicit stop convention. The CDP
+        // implementation below owns the exact native reservation boundary.
+        Box::pin(async move {
+            let lane = params["lane_id"].clone();
+            let mut result = self.send_message(params, binding);
+            tokio::select! {
+                biased;
+                result = &mut result => result,
+                request = async { stop.wait_for(|v| *v).await.map(|_| ()) } => {
+                    if request.is_ok() {
+                        let _ = self.stop_generation(json!({"lane_id":lane})).await;
+                    }
+                    result.await
+                }
+            }
+        })
     }
     fn observe_chat(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn stop_generation(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
@@ -236,7 +228,7 @@ impl CdpDriver {
         arg: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        self.while_serving(self.call_host(method, arg, timeout, None, None))
+        self.while_serving(self.call_host(method, arg, timeout, None, None, None))
             .await
     }
 
@@ -247,6 +239,7 @@ impl CdpDriver {
         timeout: Duration,
         events: Option<LaneSender>,
         binding: Option<PendingBinding>,
+        stop: Option<watch::Receiver<bool>>,
     ) -> Result<Value> {
         let (client, sid) = {
             let mut guard = self.state.lock().await;
@@ -330,7 +323,11 @@ impl CdpDriver {
             if arg["native_candidate"].is_null() {
                 arg["user_message_id"] = json!(control_user_uuid(&lane));
             }
-            let (identity_tx, rx) = tokio::sync::mpsc::channel(2);
+            if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Ok(json!({"state":"rejected","executed":false,"lane_id":lane,
+                    "error":"chatgpt_generation_stopped","detail":"client closed before native invocation"}));
+            }
+            let (identity_tx, rx) = tokio::sync::mpsc::channel(3);
             identity_rx = Some(rx);
             Some(client.route_stream(&sid, &lane, events, Some(identity_tx))?)
         } else {
@@ -358,6 +355,7 @@ impl CdpDriver {
                 &admission_token,
                 binding.as_ref(),
                 rx,
+                stop,
             )
             .await
         } else {
@@ -468,6 +466,7 @@ impl DriverBackend for CdpDriver {
                 Duration::from_millis(wait_ms + 45_000),
                 None,
                 binding,
+                None,
             ))
             .await
         })
@@ -478,6 +477,7 @@ impl DriverBackend for CdpDriver {
         mut params: Value,
         events: LaneSender,
         binding: Option<PendingBinding>,
+        stop: watch::Receiver<bool>,
     ) -> BoxFuture<'_, Result<Value>> {
         params["push_events"] = json!(true);
         Box::pin(self.while_serving(self.call_host(
@@ -486,6 +486,7 @@ impl DriverBackend for CdpDriver {
             Duration::from_secs(2 * 60 * 60 + 30),
             Some(events),
             binding,
+            Some(stop),
         )))
     }
 
@@ -568,17 +569,30 @@ async fn evaluate_turn(
     admission_token: &str,
     binding: Option<&PendingBinding>,
     mut rx: tokio::sync::mpsc::Receiver<IdentityEvent>,
+    mut stop: Option<watch::Receiver<bool>>,
 ) -> Result<Value> {
     let mut evaluation = std::pin::pin!(client.evaluate_json(sid, expr, timeout));
     let mut admitted: Option<DispatchIdentity> = None;
     let mut identity_open = true;
+    let mut reserved = false;
+    let mut stop_requested = false;
+    let mut stopping = None;
     let value = loop {
         tokio::select! {
             biased;
             event = rx.recv(), if identity_open => match event {
+                Some(IdentityEvent::Reserved { token }) => {
+                    if token != admission_token || reserved {
+                        return Err(ProviderError::unavailable("dispatch_identity_invalid", "invalid native reservation"));
+                    }
+                    reserved = true;
+                }
                 Some(IdentityEvent::Admission { token, identity }) => {
-                    if token != admission_token || admitted.is_some() || !identity.valid() {
+                    if token != admission_token || !reserved || admitted.is_some() || !identity.valid() {
                         return Err(ProviderError::unavailable("dispatch_identity_invalid", "invalid or duplicate native admission"));
+                    }
+                    if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        continue;
                     }
                     if let Some(binding) = binding {
                         binding.admit(lane, &identity)?;
@@ -610,9 +624,26 @@ async fn evaluate_turn(
                 None => identity_open = false,
             },
             result = &mut evaluation => break result?,
+            request = async {
+                stop.as_mut().unwrap().wait_for(|v| *v).await.map(|_| ())
+            }, if reserved && !stop_requested && stop.is_some() => {
+                stop_requested = true;
+                if request.is_ok() {
+                    // Same CDP session and invocation token. Continue polling
+                    // the native result while the scoped stop is outstanding.
+                    let expr = format!("globalThis.__termuxChatGptDriver.stopGeneration({})",
+                        json!({"lane_id":lane,"admission_token":admission_token}));
+                    stopping = Some(Box::pin(async move {
+                        client.evaluate_json(sid, &expr, Duration::from_secs(15)).await
+                    }));
+                }
+            }
+            _ = async { stopping.as_mut().unwrap().await }, if stopping.is_some() => {
+                stopping = None;
+            }
         }
     };
-    let outcome = TurnOutcome::parse(&value)?;
+    let outcome = parse_turn_outcome(&value)?;
     if value["lane_id"] != lane {
         return Err(ProviderError::unavailable(
             "dispatch_identity_changed",
@@ -627,13 +658,20 @@ async fn evaluate_turn(
             ));
         }
     } else {
-        let observed: DispatchIdentity = serde_json::from_value(value.clone()).map_err(|_| {
+        let observed = DispatchIdentity::from_result(&value, lane).ok_or_else(|| {
             ProviderError::unavailable(
                 "dispatch_identity_invalid",
                 "native result lacks admission identity",
             )
         })?;
-        if admitted.as_ref() != Some(&observed) {
+        if admitted
+            .as_ref()
+            .is_none_or(|identity| !observed.agrees_with(identity))
+            || admitted
+                .as_ref()
+                .and_then(|identity| identity.chat_id.as_ref())
+                != observed.chat_id.as_ref()
+        {
             return Err(ProviderError::unavailable(
                 "dispatch_identity_changed",
                 "native result does not match original admission",
@@ -691,7 +729,7 @@ mod outcome_tests {
             let (lr, lw) = tokio::io::split(left);
             let (rr, mut rw) = tokio::io::split(right);
             let client = crate::cdp::CdpClient::from_pipe(lr, lw, "fixture-generation".into());
-            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            let (tx, rx) = tokio::sync::mpsc::channel(3);
             let _route = client
                 .route_stream("session", "lane", None, Some(tx))
                 .unwrap();
@@ -722,6 +760,12 @@ mod outcome_tests {
                 } else {
                     "token"
                 };
+                rw.write_all(
+                    native_event(json!({"kind":"reserved","lane_id":"lane","token":"token"}))
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
                 rw.write_all(native_event(json!({"kind":"admission","lane_id":"lane","token":token,"identity":identity})).as_bytes()).await.unwrap();
                 frame.clear();
                 if mode == "wrong_identity" || mode == "wrong_token" {
@@ -772,6 +816,7 @@ mod outcome_tests {
                 "token",
                 Some(&binding),
                 rx,
+                None,
             )
             .await;
             peer.await.unwrap();

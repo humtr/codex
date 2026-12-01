@@ -195,8 +195,9 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
   final delivery also emits a `termux-notification` (and `notify_only` skips
   chat injection entirely when requested). Before dispatch to ChatGPT or
   Codex, `R` persists the destination and a delivery marker. After an
-  uncertain response, `R` reads back the original destination for matching
-  owner evidence. A missing marker leaves the dispatch pending. A failed
+  uncertain response, `R` observes the original ChatGPT lane and its verified
+  identity, or the exact Codex delivery marker. Missing proof leaves the
+  dispatch pending. A failed
   notification in `notify_only` mode remains pending for retry.
 - **Codex participant settlement:** A newly dispatched Codex participant
   records the returned turn ID. Settlement uses that turn's terminal state
@@ -207,8 +208,10 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
   thread UUID before `turn/start`. When the relay takes the Work lock and a
   pending Codex intent still has no thread UUID, it records a failed dispatch
   and releases any worker reservation. ChatGPT dispatch uses a pinned account and
-  request lane. An uncertain dispatch stays pending until the original
-  owner confirms the turn. Repeating the registration does not resend it.
+  request lane. Attaching an existing ChatGPT worker/verifier requires its
+  original `lane_id` and confirmed identity; it does not confer ownership
+  of an external launch. An uncertain dispatch stays pending until the
+  original owner confirms the turn. Repeating registration does not resend it.
 - **Fixed step plans:** `orch_work(create)` accepts a `steps` array of shell
   commands with `cwd`, unique `step_id`, and optional `depends_on`,
   `write_paths`, `isolation`, `on_failure`, and `auto_verify`. Dependencies
@@ -262,20 +265,21 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
   looping indefinitely.
   - **Local vs. remote polling separation:** Routine relay ticks use Shell
     exit receipts, Codex UDS state, and the Provider's in-memory ChatGPT turns.
-    Participant settlement first observes the local tracked turn by chat and,
-    when available, its dispatch lane; only a missing tracked turn uses a
-    known-chat remote observation at most once per minute. Automatic Lead
-    rollover reacts to tracked context-limit
-    errors. The optional turn-count trigger reads history at most once per
-    minute per Work by default. Explicit delivery and reconciliation use the
-    original destination and the Provider admission limits.
-  - **Global `429` cooldown gate & 3-state delivery:** `backend_http_429`
-    (with `retry_after`, default `60s`) pauses remote ChatGPT calls across all
-    Works until cooldown expiry and is classified as `RejectedBeforeSend`
-    (clearing unsubmitted `dispatch` instead of sticking in
-    `delivery_receipt_unconfirmed`). Marker readback propagates provider errors
-    as errors rather than `not_found`, and bounded ambiguous delivery
-    reconciliation escalates to `waiting_user` + `termux-notification`.
+    Participant settlement uses the exact local lane and original identity.
+    A missing or uncertain lane with sufficient original identity permits
+    bounded remote reconciliation at most once per minute per lane. Without
+    proof, retain the original reservation; do not substitute chat readiness
+    or a previous answer. Automatic Lead rollover uses proved pre-dispatch
+    context-limit rejection of a tracked delivery. The optional turn-count
+    trigger reads history at most once per minute per Work by default.
+    Explicit delivery and reconciliation use the original destination and
+    the Provider admission limits.
+  - **Global `429` cooldown gate:** `backend_http_429` (with `retry_after`,
+    default `60s`) pauses remote ChatGPT calls across Works. A pre-dispatch
+    refusal may clear the unsubmitted dispatch only with explicit
+    non-execution proof; uncertain receipts retain their original identity.
+    Bounded ambiguous delivery reconciliation escalates to `waiting_user`
+    and notification while retaining unresolved ChatGPT dispatch records.
     Only Provider-confirmed terminal outcomes bound to the original
     operation settle the affected worker; local transport/observation errors
     leave it unresolved, with the existing recovery path and cooldown rules.
@@ -369,7 +373,8 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
 
 ## 7. Lead rollover, detached shell receipts, and wake pushes
 
-- A ChatGPT Lead rolls over after a context-limit signal or a configured
+- A ChatGPT Lead rolls over after a proved pre-dispatch context-limit
+  rejection or a configured
   user-turn count. Set `lead_rollover_turns` on `orch_work(create)`; the Work
   stores it in the budget. New Works default to zero, which disables the
   turn-count trigger. Existing Works retain their persisted threshold and
@@ -385,7 +390,8 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
   requesting the replacement. The Provider checks the live account against
   the pinned account before dispatch, passes that identity to CompletionClient,
   and sends within the Work's project scope, including unscoped chats. The
-  relay confirms the replacement chat and its creation marker, applies the
+  relay confirms the original replacement lane's terminal result and
+  usable output, applies the
   `[L<n>]` title, then persists the new
   generation, history and `lead.rolled_over` Inbox event. Manual rollover can
   return `pending` while the relay reconciles that transaction. A missing
@@ -399,9 +405,9 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
   reference is only a fence, never the new Lead binding. Omission preserves
   legacy callers.
 - Replay starts at the saved `consumed_seq`, in ascending batches. The relay
-  confirms each exact user-message marker in the replacement chat before
-  advancing the cursor. An uncertain write remains pending for reconciliation
-  against its original marker. The existing Wait-Set stays in the ledger.
+  confirms each exact replay operation's settlement in the replacement
+  chat before advancing the cursor. An uncertain write retains the
+  original lane and identity for reconciliation. The existing Wait-Set stays in the ledger.
 - A Shell Worker accepts one of `command` or `prompt` with an optional
   `cwd`, or a `ref_id` identifying a verified receipt in the same Work's
   shell directory. The detached receipt writer publishes `<id>.meta.json`

@@ -56,65 +56,55 @@ impl RelayEngine {
                 });
             }
         }
-        if let Some(dispatch) = &delivery.dispatch {
-            let marker = format!("[ORCH_DELIVERY {}]", dispatch.lane_id);
-            let confirmation = match dispatch.backend.as_str() {
-                "chatgpt" => {
-                    let rem = self.owners.chatgpt_cooldown_remaining_secs();
-                    if rem > 0 {
-                        return Ok(defer_with("backend_http_429".to_owned(), rem));
-                    }
-                    let account_matches = match work.account_id.as_deref() {
-                        Some(account) => self
-                            .owners
-                            .chatgpt_account_id()
-                            .is_ok_and(|actual| actual == account),
-                        None => false,
+        if let Some(dispatch) = delivery.dispatch.clone() {
+            if dispatch.backend == "chatgpt" {
+                let account = work.account_id.as_deref();
+                let project = (delivery.target == "lead").then_some(work.project_id.as_deref());
+                let origin = dispatch.chatgpt_origin.as_ref();
+                let mut receipt = match self.owners.chatgpt_observe_operation(
+                    &dispatch.lane_id,
+                    Some(&dispatch.ref_id),
+                    account,
+                    project,
+                    origin,
+                    true,
+                ) {
+                    Ok(receipt) => receipt,
+                    Err(error) => return Ok(defer(error)),
+                };
+                if matches!(receipt["state"].as_str(), Some("unknown" | "not_found"))
+                    && origin.is_some()
+                    && self.remote_probe_due(&dispatch.lane_id)?
+                {
+                    receipt = match self.owners.chatgpt_observe_operation(
+                        &dispatch.lane_id,
+                        Some(&dispatch.ref_id),
+                        account,
+                        project,
+                        origin,
+                        false,
+                    ) {
+                        Ok(receipt) => receipt,
+                        Err(error) => return Ok(defer(error)),
                     };
-                    if !account_matches {
-                        return Ok(defer("delivery_account_unverified".to_owned()));
-                    }
-                    self.owners.chatgpt_has_delivery_marker(
-                        &dispatch.ref_id,
-                        if delivery.target == "lead" {
-                            work.project_id.as_deref()
-                        } else {
-                            None
-                        },
-                        &marker,
-                    )
                 }
-                "codex" => self.owners.codex_has_delivery_marker(
+                return Ok(self.resolve_chatgpt_delivery(work, delivery, &receipt));
+            }
+            let marker = format!("[ORCH_DELIVERY {}]", dispatch.lane_id);
+            return Ok(match dispatch.backend.as_str() {
+                "codex" => match self.owners.codex_has_delivery_marker(
                     dispatch.profile.as_deref(),
                     &dispatch.ref_id,
                     &marker,
-                ),
-                _ => return Ok(defer("unsupported_delivery_backend".to_owned())),
-            };
-            return Ok(match confirmation {
-                Ok(true) => Delivered,
-                Ok(false) => {
-                    if delivery.attempts >= MAX_UNCONFIRMED_READBACK_ATTEMPTS {
-                        Escalate(format!(
-                            "delivery_receipt_unconfirmed after {} verified readbacks",
-                            delivery.attempts
-                        ))
-                    } else {
-                        defer("delivery_receipt_unconfirmed".to_owned())
+                ) {
+                    Ok(true) => Delivered,
+                    Ok(false) if delivery.attempts >= MAX_UNCONFIRMED_READBACK_ATTEMPTS => {
+                        Escalate("delivery_receipt_unconfirmed".to_owned())
                     }
-                }
-                Err(error) => {
-                    let backoff = if error.contains("backend_http_429")
-                        || error.contains("retry_after_cooldown")
-                    {
-                        self.owners
-                            .chatgpt_cooldown_remaining_secs()
-                            .max(DEFAULT_429_COOLDOWN_SECS)
-                    } else {
-                        0
-                    };
-                    defer_with(error, backoff)
-                }
+                    Ok(false) => defer("delivery_receipt_unconfirmed".to_owned()),
+                    Err(error) => defer(error),
+                },
+                _ => defer("unsupported_delivery_backend".to_owned()),
             });
         }
 
@@ -151,31 +141,26 @@ impl RelayEngine {
             }
         }
         let ready = match backend {
-            "chatgpt" => self.owners.chatgpt_observe(&ref_id).and_then(|obs| {
-                if obs.state == "error"
-                    && matches!(
-                        obs.error.as_deref(),
-                        Some("backend_http_429" | "retry_after_cooldown" | "local_rate_limit")
-                    )
-                {
-                    Err(format!(
-                        "backend_http_429:retry_after={}",
-                        obs.retry_after_secs.unwrap_or(DEFAULT_429_COOLDOWN_SECS)
-                    ))
-                } else if obs.state == "error" {
-                    Err(obs
-                        .error
-                        .unwrap_or_else(|| "chat_readiness_unconfirmed".to_owned()))
-                } else if obs.generating {
-                    Err(format!(
+            "chatgpt" => self
+                .owners
+                .chatgpt_readiness(
+                    &ref_id,
+                    work.account_id.as_deref(),
+                    lead.as_ref().map(|_| work.project_id.as_deref()),
+                    false,
+                )
+                .and_then(|obs| match obs["state"].as_str() {
+                    Some("ready") => Ok(()),
+                    Some("busy") => Err(format!(
                         "{}_chat_busy({})",
                         delivery.target,
-                        obs.remote_stream_status.as_deref().unwrap_or("local")
-                    ))
-                } else {
-                    Ok(())
-                }
-            }),
+                        obs["remote_stream_status"].as_str().unwrap_or("local")
+                    )),
+                    _ => Err(obs["error"]
+                        .as_str()
+                        .unwrap_or("chat_readiness_unconfirmed")
+                        .to_owned()),
+                }),
             "codex" => self
                 .owners
                 .codex_preflight(profile.as_deref())
@@ -205,6 +190,7 @@ impl RelayEngine {
         let lane_id = generate_id("delivery");
         let marker = format!("[ORCH_DELIVERY {lane_id}]");
         delivery.dispatch = Some(DeliveryDispatch {
+            chatgpt_origin: None,
             backend: backend.to_owned(),
             ref_id: ref_id.clone(),
             profile: profile.clone(),
@@ -225,48 +211,7 @@ impl RelayEngine {
                 &lane_id,
                 &prompt,
             ) {
-                Ok(receipt) if crate::rollover::rejected_before_send(&receipt) => {
-                    delivery.dispatch = None;
-                    let err_code = receipt["error"]
-                        .as_str()
-                        .unwrap_or("delivery_rejected")
-                        .to_owned();
-                    let min_backoff = if matches!(
-                        err_code.as_str(),
-                        "backend_http_429" | "retry_after_cooldown" | "local_rate_limit"
-                    ) {
-                        parse_retry_after_secs(&receipt)
-                            .unwrap_or(DEFAULT_429_COOLDOWN_SECS)
-                            .max(self.owners.chatgpt_cooldown_remaining_secs())
-                    } else {
-                        0
-                    };
-                    defer_with(err_code, min_backoff)
-                }
-                Ok(receipt)
-                    if receipt["state"] == "error"
-                        && delivery.target == "lead"
-                        && crate::rollover::is_context_limit_error(
-                            receipt["error"].as_str().unwrap_or_default(),
-                        ) =>
-                {
-                    delivery.dispatch = None;
-                    self.invalidate_rollover_check(&work.work_id);
-                    defer_with(
-                        receipt["error"]
-                            .as_str()
-                            .unwrap_or("context_limit")
-                            .to_owned(),
-                        2,
-                    )
-                }
-                Ok(receipt)
-                    if receipt["chat_id"] == ref_id
-                        && matches!(receipt["state"].as_str(), Some("settled" | "in_progress")) =>
-                {
-                    Delivered
-                }
-                Ok(_) => defer("delivery_receipt_unconfirmed".to_owned()),
+                Ok(receipt) => self.resolve_chatgpt_delivery(work, delivery, &receipt),
                 Err(error) => defer(error),
             },
             "codex" => match self.owners.codex_dispatch_turn(
@@ -291,6 +236,58 @@ impl RelayEngine {
             },
             _ => unreachable!("unsupported backend rejected before dispatch"),
         })
+    }
+    fn resolve_chatgpt_delivery(
+        &self,
+        work: &WorkRecord,
+        delivery: &mut PendingDelivery,
+        receipt: &serde_json::Value,
+    ) -> DeliveryOutcome {
+        use DeliveryOutcome::{Defer, Delivered, Escalate};
+        let dispatch = delivery
+            .dispatch
+            .as_mut()
+            .expect("original delivery dispatch");
+        if let Some(origin) = DispatchIdentity::from_result(receipt, &dispatch.lane_id) {
+            dispatch.chatgpt_origin = Some(origin);
+        }
+        let error = receipt["error"]
+            .as_str()
+            .unwrap_or("delivery_receipt_unconfirmed");
+        let backoff = parse_retry_after_secs(receipt)
+            .unwrap_or(0)
+            .max(self.owners.chatgpt_cooldown_remaining_secs());
+        match TurnOutcome::parse(receipt) {
+            Ok(TurnOutcome::Settled) => Delivered,
+            Ok(TurnOutcome::Rejected) if dispatch.chatgpt_origin.is_none() => {
+                delivery.dispatch = None;
+                if delivery.target == "lead" && crate::rollover::is_context_limit_error(error) {
+                    self.invalidate_rollover_check(&work.work_id);
+                }
+                Defer {
+                    reason: if crate::rollover::is_context_limit_error(error) {
+                        format!("pre_dispatch_rejected:{error}")
+                    } else {
+                        error.to_owned()
+                    },
+                    min_backoff_secs: backoff,
+                }
+            }
+            Ok(TurnOutcome::Stopped | TurnOutcome::Failed) => {
+                Escalate(format!("delivery ended without completion: {error}"))
+            }
+            Ok(TurnOutcome::InProgress) => Defer {
+                reason: "delivery_in_progress".to_owned(),
+                min_backoff_secs: backoff,
+            },
+            _ if delivery.attempts >= MAX_UNCONFIRMED_READBACK_ATTEMPTS && backoff == 0 => {
+                Escalate("delivery_receipt_unconfirmed".to_owned())
+            }
+            _ => Defer {
+                reason: error.to_owned(),
+                min_backoff_secs: backoff,
+            },
+        }
     }
 }
 

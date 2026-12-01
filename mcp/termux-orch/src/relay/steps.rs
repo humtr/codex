@@ -177,6 +177,7 @@ impl RelayEngine {
                     format!("W{index}")
                 };
                 work.participants.push(Participant {
+                    chatgpt_origin: None,
                     extra: Default::default(),
                     participant_id: id.clone(),
                     index,
@@ -338,6 +339,7 @@ impl RelayEngine {
         };
         let position = work.participants.len();
         work.participants.push(Participant {
+            chatgpt_origin: None,
             extra: Default::default(),
             participant_id: id,
             index,

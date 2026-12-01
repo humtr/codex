@@ -4,6 +4,9 @@
 //! `codex -p chatgpt`) + authenticated local `/control/*` (for `@TermuxChatGPT`).
 //! Zero DDPE, zero MCP server, zero `shared_server`, zero Wrapper coupling.
 
+#[path = "../../../crates/chatgpt_control.rs"]
+mod chatgpt_control;
+
 mod catalog;
 mod cdp;
 mod config;
@@ -550,6 +553,7 @@ mod tests {
             p: Value,
             tx: crate::cdp::LaneSender,
             _binding: Option<crate::session::PendingBinding>,
+            _stop: tokio::sync::watch::Receiver<bool>,
         ) -> BoxFuture<'_, Result<Value>> {
             use crate::cdp::{StreamEvent, StreamItemKind};
             let result = self.send_message(p, _binding);
@@ -1736,6 +1740,7 @@ wire_api = "responses"
                 _: Value,
                 _: crate::cdp::LaneSender,
                 _binding: Option<crate::session::PendingBinding>,
+                _stop: tokio::sync::watch::Receiver<bool>,
             ) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({})) })
             }
@@ -2124,7 +2129,7 @@ wire_api = "responses"
     }
 
     #[tokio::test]
-    async fn responses_blocks_string_replay_and_disarms_cancel_after_settlement() {
+    async fn responses_blocks_string_replay_and_never_stops_after_settlement() {
         use axum::body::to_bytes;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2181,6 +2186,7 @@ wire_api = "responses"
                 p: Value,
                 _tx: crate::cdp::LaneSender,
                 _binding: Option<crate::session::PendingBinding>,
+                _stop: tokio::sync::watch::Receiver<bool>,
             ) -> BoxFuture<'_, Result<Value>> {
                 self.send_message(p, _binding)
             }
@@ -2228,7 +2234,7 @@ wire_api = "responses"
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(
             !stopped.load(Ordering::Acquire),
-            "settled response must disarm CancelTurnGuard"
+            "settled response must not send a stop"
         );
         let replay_err = crate::responses::handle_responses(
             driver,
@@ -2847,7 +2853,7 @@ wire_api = "responses"
     }
 
     #[tokio::test]
-    async fn configured_sse_idle_aborts_stalled_stream_and_cancels_lane() {
+    async fn configured_sse_idle_detaches_delivery_without_stopping_lane() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         struct HangingDriver {
@@ -2880,23 +2886,18 @@ wire_api = "responses"
             }
             fn send_message(
                 &self,
-                _: Value,
-                _binding: Option<crate::session::PendingBinding>,
+                p: Value,
+                binding: Option<crate::session::PendingBinding>,
             ) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    Ok(json!({"state":"settled"}))
-                })
-            }
-            fn stream_message(
-                &self,
-                _p: Value,
-                _tx: crate::cdp::LaneSender,
-                _binding: Option<crate::session::PendingBinding>,
-            ) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    Ok(json!({"state":"settled"}))
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    fixture_dispatch(
+                        &p,
+                        binding,
+                        json!({"state":"settled",
+                        "chat_id":"idle-chat","assistant_text":"LATE",
+                        "remote_head":"fixture-head"}),
+                    )
                 })
             }
             fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
@@ -2927,13 +2928,14 @@ wire_api = "responses"
         let driver: Arc<dyn DriverBackend> = Arc::new(HangingDriver {
             stopped: Arc::clone(&stopped),
         });
+        let threads = Arc::new(crate::session::ResponseThreadMap::default());
         let resp = crate::responses::handle_responses_with_metadata(
             driver,
             &Default::default(),
             &Default::default(),
             &Default::default(),
-            Arc::new(Default::default()),
-            None,
+            threads.clone(),
+            Some("idle-fixture".to_owned()),
             None,
             None,
             Duration::from_millis(80),
@@ -2951,10 +2953,27 @@ wire_api = "responses"
         assert!(raw.contains("response.failed"), "got: {raw}");
         assert!(raw.contains("chatgpt_stream_idle"), "got: {raw}");
         assert!(raw.contains("no upstream event within 80ms"), "got: {raw}");
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(threads
+            .get("session:idle-fixture")
+            .unwrap()
+            .sending
+            .is_some());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let row = threads.get("session:idle-fixture").unwrap();
+                if row.sending.is_none() {
+                    assert_eq!(row.chat_id, "idle-chat");
+                    assert!(row.native.unwrap().output_unavailable);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(
-            stopped.load(Ordering::Acquire),
-            "idle timeout must cancel stalled upstream lane"
+            !stopped.load(Ordering::Acquire),
+            "idle timeout must not cancel stalled upstream lane"
         );
     }
 

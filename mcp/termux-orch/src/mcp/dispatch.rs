@@ -327,6 +327,55 @@ impl OrchMcpHandler {
         } else {
             existing.unwrap_or_default().to_owned()
         };
+        let mut attached_origin = None;
+        let attached_lane = if backend == "chatgpt" && existing.is_some() {
+            let Some(lane) = obj.get("lane_id").and_then(Value::as_str).filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            }) else {
+                return (
+                    fail(
+                        "original_operation_required",
+                        "Attach a ChatGPT chat with its original lane_id",
+                    ),
+                    false,
+                );
+            };
+            let observed = self.owners.chatgpt_observe_operation(
+                lane,
+                Some(&ref_id),
+                work.account_id.as_deref(),
+                Some(work.project_id.as_deref()),
+                None,
+                true,
+            );
+            attached_origin = observed
+                .ok()
+                .and_then(|value| DispatchIdentity::from_result(&value, lane));
+            if attached_origin.is_none() {
+                return (
+                    fail(
+                        "original_operation_unconfirmed",
+                        "Cannot verify the attached ChatGPT operation",
+                    ),
+                    false,
+                );
+            }
+            Some(lane.to_owned())
+        } else {
+            if obj.contains_key("lane_id") {
+                return (
+                    fail(
+                        "invalid_arguments",
+                        "lane_id is only for an attached ChatGPT participant",
+                    ),
+                    false,
+                );
+            }
+            None
+        };
         let launch = backend != "shell" && existing.is_none();
         if launch && prompt.is_none_or(|p| p.trim().is_empty()) {
             return (
@@ -406,13 +455,14 @@ impl OrchMcpHandler {
         }
         let now = now_unix();
         let mut participant = Participant {
+            chatgpt_origin: attached_origin,
             extra: Default::default(),
             participant_id: participant_id.clone(),
             index,
             role: role.to_owned(),
             backend: backend.to_owned(),
             ref_id,
-            turn_id: None,
+            turn_id: attached_lane,
             profile,
             slug: slug.to_owned(),
             task_summary: task_summary.to_owned(),
@@ -508,16 +558,12 @@ impl OrchMcpHandler {
                             self.ledger.save_work(&work).map_err(|e| e.to_string())?;
                             return Err("owner rejected the request before dispatch".to_owned());
                         }
-                        receipt["chat_id"]
-                            .as_str()
-                            .filter(|id| {
-                                !id.is_empty()
-                                    && matches!(
-                                        receipt["state"].as_str(),
-                                        Some("settled" | "in_progress")
-                                    )
-                            })
-                            .map(|id| (id.to_owned(), None))
+                        let origin = DispatchIdentity::from_result(&receipt, id)
+                            .ok_or("missing confirmed ChatGPT operation identity".to_owned())?;
+                        let chat = origin.chat_id.clone();
+                        work.participants[position].chatgpt_origin = Some(origin);
+                        self.ledger.save_work(&work).map_err(|e| e.to_string())?;
+                        chat.map(|id| (id, None))
                             .ok_or("missing confirmed ChatGPT chat ID".to_owned())
                     })
             };
@@ -525,6 +571,7 @@ impl OrchMcpHandler {
                 Ok((ref_id, turn_id)) => {
                     participant.ref_id = ref_id;
                     participant.turn_id = turn_id;
+                    participant.chatgpt_origin = work.participants[position].chatgpt_origin.clone();
                     participant.state = "running".to_owned();
                     work.participants[position] = participant.clone();
                     if let Err(error) = self.ledger.save_work(&work) {

@@ -224,7 +224,6 @@
   let cachedAccountVerifiedAt = 0;
   const ACCOUNT_CACHE_TTL_MS = 10 * 60 * 1000;
   const activeTurns = new Map(); // laneId -> turn state (supports multi-lane parallel execution)
-  const cancelledLanes = new Map();
   let lastTurn = null;
   const MAX_TRACKED_TURNS = 32;
   const MAX_CONCURRENT_GENERATING = 8;
@@ -1308,8 +1307,8 @@
       chat_id: turn.chatId,
       account_id: turn.accountId,
       project_id: turn.projectId,
-      user_message_id: turn.userMessageId,
-      parent_message_id: turn.parentMessageId,
+      user_message_id: turn.admissionGranted ? turn.userMessageId : null,
+      parent_message_id: turn.admissionGranted ? turn.parentMessageId : null,
       message_id: turn.messageId,
       ...(turn.remoteHead ? { remote_head: turn.remoteHead } : {}),
       generating: turn.state === "in_progress",
@@ -1406,11 +1405,15 @@
     if ([...activeTurns.values()].some(t => t.chatId === chatId && !isTerminalTurn(t))) {
       return { state: "unknown", chat_id: chatId, error: "response_pending_unknown" };
     }
+    if (rd.state === "ready" && ((Object.hasOwn(opts, "project_id") && (graph.gizmo_id || null) !== opts.project_id) ||
+        (graph.conversation_id && graph.conversation_id !== chatId))) {
+      return { state: "unknown", chat_id: chatId, error: "dispatch_identity_changed" };
+    }
     return rd.state === "ready" ? { ...rd, generating: false } : rd;
   }
 
   async function stopSingleTurn(turn, client) {
-    if (turn.state !== "in_progress") return;
+    if (activeTurns.get(turn.laneId) !== turn || turn.state !== "in_progress") return;
     if (!turn.dispatched) {
       turn.stopRequest = "requested";
       turn.startup.abort();
@@ -1430,9 +1433,9 @@
         { conversation_id: turn.chatId },
         { conduitToken: turn.conduitToken || undefined }
       );
-      turn.stopRequest = "accepted";
+      if (activeTurns.get(turn.laneId) === turn && !isTerminalTurn(turn)) turn.stopRequest = "accepted";
     } catch (_) {
-      turn.stopRequest = null;
+      if (activeTurns.get(turn.laneId) === turn && !isTerminalTurn(turn)) turn.stopRequest = null;
     }
     // The HTTP stop ACK is not a remote terminal event. Do not cancel the
     // native observation stream or suppress a racing normal completion.
@@ -1454,15 +1457,8 @@
     const turn = laneId ? findTrackedTurn({ laneId, chatId })
       : generatingTurns().filter(t => t.chatId === chatId).length === 1
         ? generatingTurns().find(t => t.chatId === chatId) : null;
-    if (!turn) {
-      // The existing pre-invocation fence is removed when stage 1B reserves
-      // the lane before async preparation. Never select a different lane.
-      if (laneId && !chatId && !activeTurns.has(laneId)) {
-        cancelledLanes.set(laneId, Date.now() + 300000);
-        while (cancelledLanes.size > MAX_TRACKED_TURNS * 2) {
-          cancelledLanes.delete(cancelledLanes.keys().next().value);
-        }
-      }
+    if (!turn || (opts.admission_token && turn.admissionToken !== opts.admission_token) ||
+        (opts.account_id && turn.accountId !== opts.account_id)) {
       return { state: "not_found", lane_id: laneId, chat_id: chatId };
     }
     await stopSingleTurn(turn, await ensureCompletionClient());
@@ -1528,8 +1524,6 @@
     if (!candidate && !prompt.trim()) return preErr({ error: "prompt_required", detail: "non-empty prompt required" });
 
     const blockedLane = () => {
-      const cancelledUntil = cancelledLanes.get(laneId);
-      if (cancelledUntil > Date.now()) return preErr({ state: "stopped", lane_id: laneId });
       const liveTurns = generatingTurns();
       if (activeTurns.has(laneId) && activeTurns.get(laneId).state !== "rejected") {
         return {
@@ -1585,7 +1579,7 @@
         turn.state = state;
         turn.error = error;
         resolveDone();
-        if (turn.dispatched && isTerminalTurn(turn) && opts.orch_wake === true &&
+        if (turn.admissionGranted && isTerminalTurn(turn) && opts.orch_wake === true &&
             typeof globalThis.__termuxOrchWake === "function") {
           globalThis.__termuxOrchWake("settled");
         }
@@ -1594,6 +1588,9 @@
     activeTurns.set(laneId, turn);
     lastTurn = turn;
     pruneSettledTurns();
+    globalThis.__termuxChatGptStream(JSON.stringify({
+      kind: "reserved", lane_id: laneId, token: admissionToken
+    }));
     if (Date.now() < retryAfterUntil) {
       return preErr({
         state: "error",
@@ -1786,7 +1783,11 @@
           turn.startup.signal.removeEventListener("abort", abort);
           turn.admissionAck = null;
         };
-        const abort = () => { cleanup(); reject(new Error("native admission cancelled")); };
+        const abort = () => {
+          cleanup();
+          turn.finish("rejected", { code: "chatgpt_generation_stopped", detail: "stopped before native admission" });
+          reject(new Error("native admission cancelled"));
+        };
         const timer = setTimeout(() => { cleanup(); reject(new Error("native admission timed out")); }, 15000);
         turn.startup.signal.addEventListener("abort", abort, { once: true });
         turn.admissionAck = () => {
