@@ -61,35 +61,236 @@ rather than extrapolate one timing. [CURRENT](../CURRENT.md) records the
 private baseline manifest, counterexamples and native probes. No extra
 production metrics service, ledger or enforcement framework is required.
 
-### 1. Remote turn lifecycle and original-effect recovery (highest)
+### 1. Remote turn lifecycle and original-effect recovery (highest; design fixed)
 
-- Separate verified remote outcome (running/completed/stopped/failed or
-  unresolved after possible dispatch) from transport attachment and
-  cancellation intent. Fix rejected/in-flight stop races: continue
-  consuming valid callbacks until authoritative outcome; never select an
-  implicit latest lane to stop another operation. Verify the native
-  completion callback contract; neither message completion, partial final,
-  recap, UI grouping, lack of events nor a generic transport error alone
-  establishes terminal execution. No routine remote polling or new timer
-  controller merely to reproduce the app UI.
-- Make observation and settlement one owner-level contract across
-  Responses, control, MCP and Orch. Inactive conversation stream status
-  alone is not proof of completion of the requested operation. Bind to
-  account, chat, original submitted user/parent/lane identity and the
-  authoritative remote graph/head when available; never substitute the
-  last visible assistant message or a previous turn. Distinguish a
-  confirmed completed operation with unavailable output from unresolved
-  execution. Fail closed when evidence conflicts or is insufficient.
-- Preserve existing PendingSend/atomic binding ownership. Resolve original
-  effects after disconnect, stream failure, rejected stop, AppHost or
-  Provider restart via exact native receipt/graph evidence; retain an
-  unresolved pending marker when identity or outcome cannot be proved.
-  Persist proven completion before final publication. No automatic replay,
-  new chat, rebind or regeneration to mask uncertainty. Preserve verified
-  continuation, compaction and independent session boundaries; do not
-  weaken corrupt-row uniqueness. Consume the same owner result in Orch
-  settlement/cancellation/wake paths, including transport errors versus
-  proven terminal failures.
+Implementation subject is the maintained stage-0 lineage, not the retired
+refactor. The following is the implementation work order. No production
+changes or deployment have been made. The design evidence is in CURRENT.
+Do not expand this closure into stages 2–5 or another architecture project.
+
+**1A — One owner outcome (Page Driver → typed driver result).**
+The existing `activeTurns` entry owns the original native execution and its
+observations. Use one outcome discriminant: `rejected` (proven no initial
+dispatch), `in_progress`, `settled`, `stopped`, `failed` (proven owner
+failure), or `unknown` (possible effect, unproved outcome). Preparation
+and stop intent are local facts, not remote outcomes. Derive any display
+activity from the owner; do not maintain independent `generating`,
+`settled`, `completedRemote`, `stopped`, `terminal_turn` and
+`remote_settled` policies. Replace the send/observe/stop result builders
+with one owner snapshot and parse it once at the Rust driver boundary.
+Use identity (lane, account, project, chat, submitted user and parent) and
+typed reason/output availability; consumers must not re-derive terminal
+state from booleans, errors or text. Retain actual Retry-After.
+A local wait ending is not an outcome transition.
+
+Installed AppHost's native `onComplete` distinguishes `reason: "done"`
+(SSE [DONE] / websocket done after pending decode), `"eof"` and
+`"aborted"`. The former is positive native end-of-stream evidence for
+the exact operation, not a blanket success predicate. Require consistent
+identity and terminal semantics; explicit remote stop/failure evidence
+takes precedence. A still-active/partial message contradicts normal
+settlement until reconciled. Proven completion with no final content is
+output-unavailable, never a summary substituted as an answer. EOF,
+aborted, unknown reason, premature termination, exhausted local/native
+transport recovery, decode/delivery errors or callback absence do not
+prove remote completion or failure. Preserve original identity and
+accept later authoritative observations for that operation. Use the
+AppHost's own resume/handoff/recovery, not another Provider resend or
+resume controller. Validate actual authenticated terminal shapes; if
+positive owner evidence is absent, return unknown, not a guessed status.
+Do not use UI labels or an intermediate finished message as terminal proof.
+
+**1B — Durable admission at the native dispatch boundary.**
+Use the installed AppHost's awaited `beforeFirstDispatch` hook. The
+actual lower HTTP helper waits for it, rechecks abort/identity before fetch,
+and the initial stream path disables its retry loop when the hook is
+supplied. Keep one initial invocation per original lane; use a one-shot
+guard against a second initial dispatch. Native same-operation recovery
+is distinct. Do not add separate prepare/cache/token/receipt machinery
+or call an alternate backend. Existing native account/context/project/head
+preflight remains in the Page Driver; resolve the exact account once for
+dispatch and identity-bound reads, without status/user-ID fallback
+overwriting the verified account. This is the identity prerequisite to
+stage 2, not its broader admission optimization.
+
+For ordinary Responses, retain the existing pre-invocation `PendingSend`
+intent (lane, input digest/length, stable user anchor and target known so
+far). It fences uncertainty even if a future native hook is absent or
+ignored. Do not mark the planned parent as verified actual admission.
+Reserve the existing lane before asynchronous preparation. The native
+hook delivers its actual resolved admission identity over the existing
+session/lane CDP binding route; atomically refine the same pending row
+before returning a one-shot acknowledgement to the same captured CDP
+generation/session/lane. Reuse an already identical durable admission
+without another write. One bounded per-turn promise, no general ACK
+store, second controller or detached reservation table. No extra backend
+prepare/read. A failed write, rejected/expired gate, canceled pre-dispatch
+lane or missing ACK cannot allow fetch on the qualified native path.
+Qualify this hook on new AppHost generations using the existing native
+acceptance boundary, not minified names or a second dispatch path.
+If the hook is missing/violated, never infer successful admission or
+clear the intent; reconcile possible effects, and refuse unqualified
+dispatch. ACK means possibly dispatched, not remote acceptance. Never
+send an ACK through a replacement host/session. Existing CDP multiplexing
+supports a second evaluation while the first awaits; real AppHost
+admission/abort remains an acceptance gate.
+
+In the same row/lease preserve the actual wire user anchor and resolved
+parent, request digest, account, project, chat (if known), and Core
+binding. Only the actual native account identity verified at the existing
+expected-account boundary qualifies; use the existing scoped account
+resolution and reject ambiguity, not a guessed personal-org or user ID.
+For a fresh handoff never borrow the old chat ID. Ordinary one-shot
+Responses use their existing response-key namespace before dispatch.
+Update the same pending row on the first consistent native conversation
+ID, including incomplete delivery; identity evidence cannot be dropped
+or overtaken by mutable text. Conflicting identity fails closed. Retain
+the prior committed binding until the original successor settles.
+Temporary utilities stay outside durable Core bindings, but use the
+same no-replay native admission boundary.
+
+Control sends use the same native owner and first-dispatch guard; the
+existing MCP receipt/Orch dispatch intent owns durable caller admission,
+not a new Provider operation ledger. Generate the single plain-control
+wire user UUID deterministically from its stable lane (domain-separated
+existing SHA-256, UUID bits set correctly); return original identity in
+every result. On a known chat, exact-lane recovery can use this anchor and
+the pinned account/project/parent where known. Preserve current caller
+receipt fingerprints and stable lane identity; no claim of exactly-once
+raw control retries across restart without caller proof. Missing account
+or chat identity after loss before first ID observation remains unknown;
+do not scan unrelated chats, create a replacement, or redispatch.
+
+**1C — One reconciliation/commit boundary (session + existing turn plan).**
+Separate chat readiness from original-operation observation on the existing
+control route. A chat-only readiness query returns ready/busy/unknown,
+not an arbitrary last answer. A lane query must match all supplied
+identities; local-only miss is not_found. On a missing/unknown tracked
+lane, use at most a bounded on-demand account-scoped conversation graph
+and stream-status read of its known chat. Read the original user anchor
+and actual parent ancestry, validate graph bounds, branch, uniqueness,
+identity and positive terminal evidence for the exact submitted segment.
+The original segment ends at its proven terminal boundary, not any
+later user's final response. IDLE/COMPLETE alone, a previous answer, a
+partial report, incomplete/cyclic graph, ambiguous later turns, foreign
+account/project/head or unknown status is not proof. Never serialize raw
+private reasoning, hidden text or tool arguments in the observation.
+After restart without native completion proof, require corroborated
+terminal graph evidence; a final-looking string alone is insufficient.
+Qualify exact normal/stopped/failed native graph markers; unsupported
+shapes remain unknown. Reuse the same graph walker for continuation
+ancestry and recovery, rather than parallel history-search heuristics.
+
+Do not substitute the last visible assistant ID or last received message
+for the authoritative graph head. On native verified completion, commit
+the exact original operation and its user/parent anchor even if an exact
+head is not yet known. Record a verified head when available, otherwise
+defer head resolution to the existing next-continuation graph read; no
+mandatory extra read on every successful turn. The binding retains the
+minimal anchor only as needed to locate the exact original segment. If
+new remote turns followed it, prove their ancestry/readiness and reuse
+the existing missed-remote-turn sync; no guessed branch or duplicate
+sync. No proven continuation head/anchor means no successor dispatch.
+
+Replace separate row construction in `reconcile_pending_send` and
+`TurnPlan::commit` with one compare-and-commit of the exact pending lane
+in the existing row store. Retain request digest, canonical projected
+prefix when available, remote outcome and authoritative identity/anchor;
+clear only the matching pending operation on proven non-execution or
+settled, reconciled submission. Proven stop/failure of a submitted
+operation also preserves its original continuation evidence. Unproved
+submission remains pending; a missing head fences the successor until
+reconciled, not a reason to repeat or treat a known terminal as running.
+Use the smallest
+terminal discriminant and origin fields necessary in the existing binding,
+not another file or ledger. Preserve readable current schema-4 rows and
+their recorded prefixes; no retired-schema migration or guessed old
+anchors. Keep row bounds/atomic fsync, corrupt-row uniqueness, Core
+write-once binding and protected state. Resolve previous-response and
+compaction constraints without reintroducing alternate chat creation.
+
+Commit before final publication, including when local output is unavailable.
+Commit is not proof Core consumed all output. On resume, compare the
+actual native transcript against the committed full prefix or exact
+submitted-input digest; consume only its recognized local
+assistant/reasoning history after the proved request, never retransmit it
+as remote user input. Fold observed native history into the next local
+digest. Require a genuine new user turn (not merely a machine abort
+preamble or the same submitted input) before sending; reject unverified
+prefix, local tool execution, conflicting previous-response ID or
+ambiguous compaction. Verify this against actual native interrupted and
+partially delivered rollouts, not a permissive string/prefix heuristic.
+No automatically regenerated lost answer.
+
+**1D — Cancellation and delivery lifetime.**
+Remove `CancelTurnGuard`'s unconditional Drop stop and the bool-return
+write helpers' conflation of peer close with deadline. Use the existing
+Responses turn task for both SSE and JSON delivery, retaining the session
+lease and owner observation while appropriate; no separate executor.
+Only actual downstream peer closure triggers one scoped native stop
+request under the stage-0 HTTP convention. Local timeout/backpressure,
+projection or observer failure detaches/fails delivery; keep original
+observation and persist any proven result within existing bounds, else
+retain pending for later reconciliation. Prioritize already-available
+terminal evidence before stop. Keep idle/total/keepalive policy at existing
+boundary. A stop during preparation aborts the gate/startup signal; do
+not install long-lived canceled-lane tombstones. Exact target selection
+must not fall through to lastTurn or another chat; explicit all targets
+the captured active set. Recheck current owner after awaited stop.
+Native `stopCompletion` HTTP acknowledgement is not confirmation of
+terminal stop; do not cancel its observation stream immediately on ACK.
+Keep callbacks live on stop request/rejection, accept racing normal
+completion, and observe until exact proof or bounded unresolved outcome.
+Use `cancelStream` only for native transport disposal, not as remote
+stop evidence. Prune only confirmed terminal/non-executed or safely
+owned entries; do not turn eviction of uncertainty into readiness.
+
+**1E — Direct consumers and acceptance.**
+In TermuxChatGPT, release the existing caller intent only on explicit
+pre-dispatch proof; transport errors and in-progress receipts are not
+execution results. In Orch `owners.rs`, relay participant settlement,
+delivery, cancellation, dispatch reconciliation and rollover/replay must
+consume the same typed owner state. Remove relay's lost-lane fallback
+to chat-only latest answer and readiness inferred from !generating.
+Keep the exact dispatch identity across retries and bounded remote
+reconciliation; an attached session needs an identified original
+operation, not a fabricated dispatch. Only confirmed terminal outcomes
+settle workers/release reservations; completed-without-output is not a
+successful task result. Retain existing pending marker/recovery ownership
+and cooldown behavior; no new Work scheduler or polling loop.
+
+Implement/review dependency closures in order 1A → 1B/1C → 1D/1E; no
+intermediate live deployment. Delete old stop/settlement/row-write paths
+with their replacement, not a parallel compatibility route. Stage 1
+removes outcome-related summary/last-answer fallback; stage 3 owns the
+remaining provisional-answer and progress projection redesign. Required
+tests (synthetic expectations independent of implementation plus actual
+producer/consumer):
+- Native done with a valid final, done without publishable output,
+  contradictory partial, EOF/aborted/unknown reason, private progress,
+  error/recoverable/handoff/late completion, stop accept/reject/race and
+  target mismatch, missing native handle; no fake success or wake.
+- Real gate ordering: before fsync/after fsync before ACK/ACK loss/after
+  native dispatch; abort/timeout/stale generation, duplicate gate and
+  sibling lanes. Verify no initial fetch on rejected gate, one native
+  initial send, preserved native same-operation resume. Test actual
+  AppHost (the current exact-source helper and synthetic CDP fixtures
+  only establish feasibility), and no new mandatory remote requests.
+- Lost/new chat ID, adjusted parent, fresh handoff, conflicting account,
+  actual graph head different from visible answer, selected-branch
+  change, prior answer/interim/active/unknown status, pending readback
+  after AppHost/Provider loss; exact original binding or fail closed,
+  no second effect, no unrelated row change.
+- Native CLI/TUI/app-server and daemon interruption, JSON/SSE close,
+  output deadline/idle, stop race, partial transcript and exact resume,
+  no-new-input duplicate guard, compaction, current protected rows and
+  unrelated lanes. Verify actual remote result and Core continuation,
+  not a local error/receipt alone.
+- Direct MCP and Orch exact owner settlement, readiness, repeated receipt,
+  unknown delivery, cancellation, wake/rollover and attached participant;
+  read/cooldown/request count, production diff, deletion and state-owner
+  comparison. Preserve the earlier counterexamples and verify their
+  intended inversion, not merely their existing PASS counts.
 
 ### 2. Admission, identity and selection (highest)
 

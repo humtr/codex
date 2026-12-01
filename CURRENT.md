@@ -68,6 +68,30 @@ old gate.
 
 ## Recent Verified Evidence (Newest-First)
 
+- **2026-12-02 — Stage 1 design qualification (no product change).**
+  Inspected maintained source `03dcb58f` and installed AppHost completion
+  resources. Native `done`/`eof`/`aborted` are distinct; the current
+  Page Driver treats all three and an unknown reason as settled (six-case
+  probe, including the four reason inputs). Re-ran the earlier five-case
+  lifecycle reproduction harness. The existing synthetic admission fixture
+  chat read returned a user-ID-shaped account rather than its stored account
+  UUID and did not resolve the bound Core ID; exact local-lane result
+  omitted account/head. Head/project and known test marker still matched.
+  Actual installed native HTTP helper isolated with a mock fetch:
+  first-dispatch gate accept/reject/abort produced 1/0/0 fetch invocations;
+  original source awaits the gate before fetch and rechecks abort/identity.
+  Native initial retry path is disabled with the hook; native resume is
+  separately owned. An isolated existing Rust CDP pipe test routed a lane
+  event and second same-session evaluation before the first reply.
+  [Stage 1 implementation work order](docs/ROADMAP.md#1-remote-turn-lifecycle-and-original-effect-recovery-highest-design-fixed)
+  records the single outcome, narrow admission gate, exact graph
+  recovery, delivery and direct consumer design. No authenticated
+  gate/stop/restart or daemon acceptance is claimed. Private evidence:
+  `~/.local/state/codex/verification/provider-structure-stage1-20261202/`
+  (resource hashes, summary, exact-source helper and synthetic fixtures,
+  logs, SHA256SUMS); manifest verified. Prior stage-0 evidence is unchanged.
+
+
 - **2026-12-02 — Provider simplification stage 0 (contract and baseline).**
   New implementation requirements are recorded in AGENTS, SPEC and the
   affected annexes; stage 1 is next. No product source or service change.

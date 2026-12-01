@@ -106,8 +106,13 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     rejection, active execution, confirmed completion, confirmed stop/failure,
     and an unresolved outcome after possible dispatch. Cancellation intent and
     local transport/publication state do not determine remote outcome.
-    Use the validated AppHost completion/terminal callback or exact original
-    turn reconciliation. Message completion, partial completion, an interim
+    Use one typed owner outcome across send/observe/stop, distinguishing
+    rejected, in-progress, settled, stopped, failed and unknown. The installed
+    native completion reason `done` supplies exact-stream end evidence;
+    `eof`/`aborted` or an unrecognized reason alone does not. Require consistent
+    original identity and positive terminal evidence, not a callback name.
+    Reuse the AppHost's original-stream recovery; no Provider resend.
+    Message completion, partial completion, an interim
     report, recap, `Worked`/`Stopped thinking`, an inactive conversation stream,
     missing events or a generic transport error alone is not terminal evidence.
     `onError` is an execution failure only when the owner proves it; otherwise
@@ -133,7 +138,9 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     retain the original operation and reconcile its outcome. Do not stop a
     proven settled operation. Pending/rejected stop must not silence later
     authoritative events; observe the same original operation until terminal
-    proof or an explicit unresolved result. No fabricated stop receipt.
+    proof or an explicit unresolved result. Native stop acknowledgement is
+    not terminal proof; local stream disposal is not a remote stop. No
+    fabricated stop receipt.
   - **Public progress:** Both `onDecodedEvent` and `onUpdate` contribute
     recognized observations through one identity/revision-based normalization
     boundary; a usage-only or unknown callback must not disable other input.
@@ -192,7 +199,14 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   - **Delivery and recovery:** Retain the existing atomic per-session
     `PendingSend` and binding ownership. Before possible dispatch persist the
     original lane, submitted user/parent identity and input digest; bind
-    account/project/chat identity when known in that same record. Existing
+    the actual resolved account/project/chat identity when known in that
+    same record. Retain the pre-invocation intent; refine that row at the
+    qualified native awaited first-dispatch boundary before a single
+    exact-generation/lane acknowledgement. No initial fetch before the
+    required durable acknowledgement on a qualified native path; missing
+    or violated hooks leave effects unresolved, never authorize replay.
+    No second prepared-operation store. Control callers retain their own
+    existing receipt/dispatch intent, not another Provider ledger. Existing
     `bindings/<sha256(key)>.json` storage (0600, bounded 16 KiB/row,
     256 rows/1 MiB total, process-lifetime `response_threads.lock`) is the
     sole durable Provider continuation authority. Preserve row uniqueness,
@@ -203,8 +217,13 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     or outcome remains unproved, retain pending and return
     `response_pending_unknown` instead of redispatching. No speculative
     migration of retired experimental state or duplicate execution journal.
-    Preserve verified continuation and compaction; local output failure
-    must not strand a proven completed remote operation.
+    A proven terminal operation may lack an authoritative head: preserve its
+    original anchor and resolve the head in the existing next-continuation
+    graph read, never substitute a visible answer ID. Preserve verified
+    continuation and compaction; local output failure must not strand a
+    proven completed remote operation. Commit before output, not as proof
+    of client consumption; reconcile the actual native transcript without
+    sending prior assistant history as new input.
   - The stream emits 12-second SSE keepalives, configurable upstream
     inactivity limit (`[server] sse_idle_secs`, default 660s, range
     `30..=7200`) and two-hour total delivery limit. Keepalive is not upstream
@@ -310,9 +329,10 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     (optional `memory_scope`: `"unset"` or `"project_v2"` for project-only memory)
   - `POST /control/send`, `POST /control/observe`, `POST /control/stop`
     use the lifecycle/identity contract above. Only proven pre-dispatch
-    rejections report `executed: false`. Observation distinguishes original
-    lane/operation settlement from conversation readiness; local-only lookup
-    of an untracked lane returns `not_found`, not a previous answer.
+    rejections report `executed: false`. A chat-only readiness observation
+    is ready/busy/unknown, not an operation result. Exact lane observation
+    preserves original identity and outcome; local-only lookup of an
+    untracked lane returns `not_found`, not a previous answer.
     Stop requires an exact target or explicit all. Retain independent
     multi-lane execution (up to 8) and per-chat collision guard.
   - `GET /control/connectors`, `POST /control/connectors`,
