@@ -40,7 +40,7 @@ In descending priority order:
 6. **Keep Stage 2 companion tools and services (`codex-ext`/`cdx`, `providers/chatgpt`, independent MCP servers, `tunnel-client`) strictly decoupled as separate executables/services — never compiled into, spawned by, or prerequisites for standalone `codex`.**
 7. **Maintain independent qualification gates; never trade correctness for velocity.**
 
-This repository is a clean rewrite. Legacy source is historical reference only
+This repository maintains the standalone Wrapper and independent optional companions. Legacy source is historical reference only
 ([docs/history/LEGACY_RUST_CORE.md](docs/history/LEGACY_RUST_CORE.md)), never a runtime dependency.
 
 ---
@@ -167,8 +167,8 @@ second executor, conversation database, credential store, or update controller.
   `SHA256SUMS.sig` Ed25519 signing contract ([DELIVERY.md](docs/spec/DELIVERY.md))
   without becoming a build or runtime prerequisite for standalone `codex` or
   official OpenAI upstream updates. Stage 2 components follow the same
-  single-owner discipline: official Codex Core and ChatGPT remain the sole
-  authorities for conversation content and remote heads; companion adapters
+  single-owner discipline: official Codex Core owns its local transcript and ChatGPT owns its remote
+  conversation and head; companion adapters
   persist only minimal per-session binding rows or caller receipts rather than
   shadow ledgers or duplicated execution controllers, fail closed on uncertain
   post-dispatch outcomes instead of replaying effects, and share common

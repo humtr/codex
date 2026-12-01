@@ -44,7 +44,7 @@ and [crates/mcp-kit](../../crates/mcp-kit/src/lib.rs).
   `codex_daemon_not_running` without poisoning the `call_id`), and writes an
   atomic `0600` (`O_NOFOLLOW`, `fsync`) `started` receipt under
   `$PREFIX/var/tmp/termux-codex-mcp-receipts` strictly before issuing any
-  mutating RPC, pruning oldest settled receipts beyond 512 entries.
+  mutating RPC, pruning oldest settled receipts beyond 512 entries. Start/resume and turn dispatch use the shared `DaemonClient::dispatch_turn` boundary also used by Orch; existing Core thread and turn ownership stays upstream.
 - If the daemon disconnects mid-turn while `codex_turn` is polling, the bridge
   breaks immediately instead of waiting out `wait_ms` and reports
   `state: "delivery_unknown"` with `poll_error`.

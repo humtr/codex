@@ -432,6 +432,12 @@ install.sh --prefix <DIR> --recover
   pre-existing generation. Activation-journal recovery is separate and is not
   bypassed by the installer.
 
+For existing supervised components, a staged install without service activation
+(`--no-services`, or unavailable supervisor prerequisites) preserves an existing
+`current` symlink; a first installation can select its initial generation.
+The independent tunnel-client package selection is the explicit exception in
+the installer. Installation is not a readiness or running-image receipt.
+
 ### Stage 1 standalone update lifecycle (`codex update`)
 
 After installation, Wrapper exclusively owns `codex update`:

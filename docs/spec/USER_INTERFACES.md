@@ -82,7 +82,10 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
   `model_providers.chatgpt_desktop` and `model_catalog_json` from
   `$CODEX_HOME/chatgpt.config.toml` via `ThreadStartParams.config` if absent
   from the daemon's `modelProvider/list`), write-once bind it via
-  `PUT /control/chats/{id}/binding` before `turn/start`, and resume the TUI.
+  `PUT /control/chats/{id}/binding` before `turn/start`, and resume the TUI. Existing bindings can be queried
+  using `--no-launch`; an unbound chat requires an explicit `--prompt` to
+  create/bind and send its first follow-up. `--model` and `--effort` are explicit
+  creation inputs; binding conflicts and unresolved sends fail closed.
 
 ### 2.2 Non-PTY launcher & in-TUI `!cdx switch` / `!cdx provider`
 

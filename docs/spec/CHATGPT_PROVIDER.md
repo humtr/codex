@@ -206,8 +206,7 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     remote turn, the Provider fsyncs a per-session `PendingSend` marker under
     `bindings/<sha256(key)>.json` (`0600`, schema v4, 16 KiB/row, 256 rows /
     1 MiB total under `${XDG_STATE_HOME:-$HOME/.local/state}/codex/providers/chatgpt/structured-native-return/`),
-    holding `response_threads.lock` for the process lifetime and isolating any
-    corrupt row to its own key. Proven pre-dispatch rejections (`executed: false`)
+    holding `response_threads.lock` for the process lifetime. Corrupt rows are tracked separately; a new chat binding is refused if corrupt rows leave uniqueness uncertain. Proven pre-dispatch rejections (`executed: false`)
     clear `PendingSend`; transport drops or crashes preserve it so the next
     request observes the original lane/chat or fails closed (`409
     response_pending_unknown`) without re-sending. Remote settlement disarms
@@ -254,7 +253,7 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   - Per-`chat_id` single-flight in `page_driver.js` prevents self-chat and
     cyclic re-entry (`generation_already_active`, returning a clear recovery
     error to the MCP call without interrupting the active turn) while allowing
-    unbounded parallel sibling lanes up to `MAX_CONCURRENT_GENERATING`. Native
+    independent sibling lanes up to `MAX_CONCURRENT_GENERATING`. Native
     `codex app-server` (`TermuxCodex`) runs on `~/.codex/config.toml` rather
     than `~/.codex/chatgpt.config.toml`, keeping the daemon leaf physically
     separate from the `:4319` Provider loop.
@@ -263,9 +262,9 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     caches verified account identity (`GET /me`) and active connector summaries
     with bounded TTLs.
   - On client disconnect (`Ctrl+C`), `CancelTurnGuard` cancels only the active
-    lane without locking the session. When Codex compacts or resets history
-    without `previous_response_id`, the Provider hands off cleanly to a fresh
-    ChatGPT conversation.
+    lane without locking the session. When Codex compacts or resets history without `previous_response_id`, a
+    fresh-chat handoff requires the verified compaction or explicit fresh-chat
+    proof described above; arbitrary prefix mismatch is not a new-chat request.
   - **Background utility isolation:** Codex background utility sub-sessions
     (`title_gen` including 4-item `"concise, single-line task title"` requests,
     `memories`, `auto_review`/`guardian`) bypass the session lease, strip heavy

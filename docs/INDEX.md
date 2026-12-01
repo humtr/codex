@@ -2,7 +2,7 @@
 
 Read this page before interpreting an older report or conditional annex as
 active code. The shipped product is the **standalone Termux Wrapper around
-official Codex** (`rewrite/wrapper`), not the archived `rewrite/rust-core`
+official Codex** (the maintained `main` lineage), not the archived `rewrite/rust-core`
 distribution.
 
 ## 1. Document Directory and Authority
@@ -14,8 +14,8 @@ distribution.
 | What does the current codebase **actually implement**, and who owns each file/state? | [ARCHITECTURE.md](ARCHITECTURE.md) | Source-traceable active/deferred ownership map; updated when routes, modules, or owners change |
 | What is currently running, verified, and unfinished? | [CURRENT.md](../CURRENT.md) | Crisp live snapshot + recent dated evidence ledger (newest-first); rotate superseded checkpoints to `docs/history/` |
 | How does a Termux user install, update, diagnose, and recover? | [README.md](../README.md) | User guide (bundled in releases); no architecture or release authority |
-| What is the active execution work order on this branch? | `HANDOFF.md` *(ephemeral, repo root when present)* | Sole location for active milestone execution/checklists; delete or archive to `docs/history/` when complete |
-| What is the deferred Stage 2 integration plan and open verification backlog? | [ROADMAP.md](ROADMAP.md) | Unimplemented Stage 2 sequencing, lineage rules, and deferred verification criteria; grants no activation authority |
+| What is the active execution work order? | Authorized Work, or ephemeral `HANDOFF.md` for non-orchestrated work | Task-specific evidence belongs to its execution owner; retire the handoff after completion |
+| What remains to be implemented or qualified? | [ROADMAP.md](ROADMAP.md) | Unimplemented Stage 2 sequencing, lineage rules, and deferred verification criteria; grants no activation authority |
 | What principles govern coding agents in this repo? | [AGENTS.md](../AGENTS.md) | Engineering, verification, and handoff discipline; not product functionality |
 | What happened in completed Stage 1 and Stage 2 milestones or earlier lineages? | [Historical archives](#historical-archives) (`docs/history/*`) | Non-normative provenance only |
 
@@ -32,6 +32,8 @@ distribution.
 - [docs/spec/ORCHESTRATION.md](spec/ORCHESTRATION.md): **Stage 2 Slice 7** optional `@TermuxOrch` (`mcp/termux-orch`) durable multi-role orchestration contract (`F · L · W · V · R`, Tier 0–3 progressive durability, `Work Ledger` + `Typed Inbox` + `Wait-Set`, project/session naming, `inject_and_notify`).
 
 ### Historical Archives
+
+- [Operating evidence through 2026-12-01](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/CURRENT.md) and [superseded roadmap and work orders](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/docs/ROADMAP.md): exact prior Git snapshots, not active authority.
 
 - [docs/history/PRODUCT_POST_DEPLOY_AUDIT_20261124.md](history/PRODUCT_POST_DEPLOY_AUDIT_20261124.md) records the component-by-component audit, signed artifacts, and deployment checks.
 - [docs/history/APPHOST_SHUTDOWN_AUDIT_20261123.md](history/APPHOST_SHUTDOWN_AUDIT_20261123.md): Independent 2026-11-23 audit of Android Termux ChatGPT AppHost orphan/zombie shutdown behavior, PRoot `v5.1.107.102` `--sysvipc` subreaper deadlock counterexample, and conditional `host-supervisor` design & acceptance matrix (non-normative).
@@ -52,6 +54,7 @@ distribution.
 | **Published** | Exact peeled Git tag commit, release metadata, and downloaded asset bytes passed independent public readback |
 | **Activated** | Explicitly selected binary/generation is active on a device; unrelated services retain their own selection |
 | **Deferred** | Absent from the active distribution; a saved config flag, old service, or planned CLI spelling is not delivery |
+| **Retired** | Superseded source or procedure, retained in Git/history only; not a fallback or runtime requirement |
 | **Unknown / warning** | Evidence is insufficient or another owner reported degradation; never silently normalize to healthy |
 
 ---
@@ -59,7 +62,7 @@ distribution.
 ## 3. Documentation Lifecycle and Change Propagation
 
 1. **Keep one authority per question:** Avoid duplicate feature ledgers in `README.md`, `CURRENT.md`, `AGENTS.md`, or `docs/history/*`.
-2. **Use `HANDOFF.md` for active work orders.** At closeout, record verified receipts in [CURRENT.md](../CURRENT.md), preserve significant milestones in the matching [historical archive](#historical-archives), and retire the work order.
+2. **Use the actual execution owner for active work orders (Work or ephemeral handoff).** At closeout, record verified receipts in [CURRENT.md](../CURRENT.md), preserve significant milestones in the matching [historical archive](#historical-archives), and retire the work order.
 3. **Keep `CURRENT.md` concise and newest-first.** Start with the live snapshot, then record open work and recent verified receipts. Move superseded checkpoints to the matching [historical archive](#historical-archives).
 4. **Propagate changes in order:**
    - Deliberate invariant/behavior change → update [SPEC.md](../SPEC.md) / relevant annex first, then source & tests.

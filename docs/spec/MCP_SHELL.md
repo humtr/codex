@@ -47,7 +47,7 @@ independent recovery and automation plane even if every other component is down.
     group (`process_group(0)`).
   - Timeout or drop terminates **only** the owned process group (`kill(-pid, SIGKILL)`),
     preserving already-captured stdout/stderr and actual exit/signal metadata.
-    The worker waits for the shell leader, terminates remaining members of its
+    The worker observes the shell leader with `waitid(WNOWAIT)` before group termination, preserving its PID until the single reap; it terminates remaining members of its
     group and gives both capture readers a shared 100 ms window to drain to
     EOF. A detached process that keeps a pipe open past the deadline causes
     that stream to be marked truncated. If JSON escaping makes the receipt too

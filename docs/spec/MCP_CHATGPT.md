@@ -20,7 +20,7 @@ authenticated `/control/*` plane of
 - **Loopback-only fail-closed transport:** `CHATGPT_PROVIDER_URL` (default
   `http://127.0.0.1:4319`) must be a literal loopback address (`127.0.0.0/8`,
   `[::1]`, or `localhost` with a non-zero port — never issuing external DNS);
-  non-loopback or non-HTTP URLs are rejected before reading the bearer token.
+  non-loopback or non-HTTP URLs are rejected before reading the bearer token. The common loopback HTTP implementation is [crates/loopback_http.rs](../../crates/loopback_http.rs), shared with Orch and cdx.
 - **Zero Wrapper coupling:** Runs as an independent workspace and binary
   (`~/.local/lib/codex/mcp/termux-chatgpt/current/termux-chatgpt-mcp`,
   `$PREFIX/bin/termux-chatgpt-mcp`), with zero compile-time or runtime

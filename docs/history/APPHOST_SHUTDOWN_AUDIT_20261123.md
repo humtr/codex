@@ -3,7 +3,7 @@
 - **문서 성격:** 비규범적(Non-normative) 독립 감사·설계 검증 기록 (`docs/history/*`). 규범 계약은 [docs/spec/CHATGPT_PROVIDER.md](../spec/CHATGPT_PROVIDER.md), 현재 구현은 [docs/ARCHITECTURE.md](../ARCHITECTURE.md), 라이브 증빙은 [CURRENT.md](../../CURRENT.md)를 참조.
 - **조사 기준선:** `main` @ `4c6dae31`, Android 14 / Linux `6.1.162` (비루트 Termux UID), `chatgpt-provider 0.1.0+7b`, ChatGPT Desktop `26.1117.41037`, Termux PRoot `5.1.107.102`, `runit 2.3.1`.
 - **최종 판정 (2차 `host-supervisor` 수정안):** **조건부 채택** — 비루트 Android Termux(PID namespace·위임 cgroup 불가, 순정 PRoot `--sysvipc`의 `subreaper` 교착 확인)에서 `Provider SIGKILL`·`PRoot SIGKILL`·동일 프로필 즉시 재시작을 모두 만족하는 최소 경계는 `chatgpt-provider` 내부 단일 스레드 `host-supervisor`(`PR_SET_CHILD_SUBREAPER` + `<profile>.lock` 소유)가 맞다. 다만 현 수정안의 `SIGQUIT` 의존 구간, FD 상속, `SingletonLock` 무조건 삭제, Provider 종료 경로 결함을 반드시 보완한 뒤 Android 수락 실험을 통과해야 운영 적용이 가능하다.
-- **후속 조치** [현재 증빙](../../CURRENT.md#2026-11-23--slice-5-slice-7-and-product-completion-audit)에 구현 후보의 Android 수락 결과를 기록했다. 아래 설계와 검증 경계는 감사 당시 기준이다.
+- **후속 조치** [현재 증빙](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/CURRENT.md#2026-11-23--slice-5-slice-7-and-product-completion-audit)에 구현 후보의 Android 수락 결과를 기록했다. 아래 설계와 검증 경계는 감사 당시 기준이다.
 
 ---
 

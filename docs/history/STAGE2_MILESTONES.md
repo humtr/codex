@@ -13,7 +13,7 @@ for the product contract, and [ROADMAP.md](../ROADMAP.md) for open verification.
 - **Slice 2 (`aa0b8c09`, `941eb277`).** Shipped the daemon client and standalone
   `codex-ext` / `cdx` profile, `!cdx switch`, provider and notification routes.
   Isolated upstream `0.171.0` verification covered the writer lock and shared
-  history. Retired `contrib/codex-account`. [Slice 2 evidence](../../CURRENT.md#2026-11-22--stage-2-slice-2-codex-daemon-client-standalone-codex-ext-cdx-7-proof--live-termux-install)
+  history. Retired `contrib/codex-account`. [Slice 2 evidence](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/CURRENT.md#2026-11-22--stage-2-slice-2-codex-daemon-client-standalone-codex-ext-cdx-7-proof--live-termux-install)
 - **Slices 3 and 4 (`816ab755`, `f0f90d81`, `ed3d9daf`).** Shipped
   `mcp-kit`, patched `tunnel-client v0.0.21`, the three-state `runit`
   supervisor, and independently enrolled and exercised the stateless
@@ -22,7 +22,7 @@ for the product contract, and [ROADMAP.md](../ROADMAP.md) for open verification.
   Qualified immutable AppHost `26.1117.41037`, enrolled the Provider and
   `@TermuxChatGPT`, and exercised programmatic registration, multi-worker
   iteration and three-lane re-entrant execution through the live connectors.
-  [Device evidence](../../CURRENT.md#recent-verified-evidence-newest-first)
+  [Device evidence](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/CURRENT.md#recent-verified-evidence-newest-first)
 - **Slice 7A (`fd3c445d`).** Deployed `@TermuxOrch`, the Work Ledger, Typed
   Inbox, Wait-Set, relay and tiered orchestration. Verified Front rebinding,
   Tier 2 promotion, and Tier 3 restart recovery with two workers and a
@@ -31,7 +31,7 @@ for the product contract, and [ROADMAP.md](../ROADMAP.md) for open verification.
   generation fencing and Inbox replay, detached Shell settlement across a
   relay restart, and Stop-hook wake-up. Natural context exhaustion and a
   continuous Shell run longer than ten minutes remain open.
-  [Slice 7B evidence](../../CURRENT.md#2026-11-23--stage-2-slice-7b-resilience-on-android-api-37-termux)
+  [Slice 7B evidence](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/CURRENT.md#2026-11-23--stage-2-slice-7b-resilience-on-android-api-37-termux)
 
 ## 2026-11-27 — Phase 1 presentation and Orch verdict transport closeout
 
@@ -63,7 +63,7 @@ together while both writers were stopped. The device retained the previous
 binary generations and proved chat continuity, existing Work readback and
 one final delivery from a live smoke Work. The user accepted deferring the
 remaining isolated real-account cases.
-[Device activation](../../CURRENT.md#2026-11-24--signed-provider-and-orch-cutover) ·
+[Device activation](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/CURRENT.md#2026-11-24--signed-provider-and-orch-cutover) ·
 [Long-term checks](../ROADMAP.md#slice-7-long-term-authenticated-checks)
 
 ### Baseline Stage 2 releases
@@ -74,7 +74,7 @@ sequence `8` and Orchestration sequence `5`. The next deployment restored
 the development package version `0.1.0+7b` with the audit fixes on both
 release tags and the device.
 [Initial deployment record](https://github.com/humtr/codex/blob/d8a58a4655390285a5ead5e6fef1be36833cee4c/CURRENT.md#2026-11-23--signed-provider-and-orchestration-011-active-on-termux) ·
-[Version restoration record](../../CURRENT.md#2026-11-23--provider-and-orchestration-development-version-restored-on-termux)
+[Version restoration record](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/CURRENT.md#2026-11-23--provider-and-orchestration-development-version-restored-on-termux)
 
 All seven stable releases were dispatched from `main` at
 `f3c9334ef3e31679ce0323bf5bf9786f69546c41` with `publish_release=true`.

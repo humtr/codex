@@ -1,6 +1,8 @@
 # Durable Multi-Role Orchestration Contract (`@TermuxOrch` / `mcp/termux-orch`)
 
 **Status:** Normative annex of [SPEC.md](../../SPEC.md) — **Stage 2 Slice 7 (7A and 7B)**.
+The relay owns durable Work execution and pending reconciliation; partial Work listing isolates unreadable rows rather than asserting a complete inventory. Codex starts use the shared daemon dispatch boundary, not a relay-owned executor.
+
 For active implemented code consult [docs/ARCHITECTURE.md](../ARCHITECTURE.md);
 for verified live receipts consult [CURRENT.md](../../CURRENT.md).
 The completed rollout is recorded in [Stage 2 milestones](../history/STAGE2_MILESTONES.md).

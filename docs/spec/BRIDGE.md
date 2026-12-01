@@ -41,13 +41,13 @@ retired pre-rewrite (`0.167.x`) history consult
    - **Linux ChatGPT AppHost + `chatgpt-provider`** owns the single CDP
      `--remote-debugging-pipe`, clean-room programmatic `page_driver.js`
      (`connect-app-host` `httpFetch` + dynamically discovered `CompletionClient`
-     + native `local_function_signatures` + multi-lane parallel execution up to
+     + MCP Single-Turn (no local-function signatures) + multi-lane parallel execution up to
      8 lanes), OpenAI `/v1/responses` adaptation for `codex -p chatgpt`, and
      authenticated local `/control/*` (including programmatic `/control/connectors*`).
    - **Each MCP worker (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`)** is
-     an independent stateless stdio process sharing only `crates/mcp-kit`
+     an independent stateless stdio process sharing `crates/mcp-kit`
      (uniform annotations, disjoint `*_catalog`/`*_call`, bounded `call_id`
-     transport receipts) and connected via its own opt-in `runit` tunnel.
+     transport receipts) and connected via its own opt-in `runit` tunnel. Codex RPC dispatch is shared through `crates/codex-daemon-client`; Provider loopback HTTP is shared through `crates/loopback_http.rs`. Neither is a second executor.
 3. **Fault isolation across the 3 MCP planes:**
    - `@TermuxShell` has **zero** dependency on Codex, `chatgpt-provider`, or
      Linux AppHost — it survives as an independent recovery plane if everything
