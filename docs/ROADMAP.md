@@ -141,13 +141,38 @@ Initial malformed-graph fixtures were corrected to supply actual head
 nodes; the absent-head and unknown-later-turn refusals remain explicit
 negative tests. No change to running services or protected rows.
 
-Next, independently qualify only 1A–1D against authenticated native
-admission, stop, restart and interrupted Core transcripts. This acceptance
-does not require 1E or sections 2–5. The current CLI fixture still asserts
-the old provisional-final behavior: its PASS is transport evidence, not
-progress/final-output acceptance. Leave the earlier consumer changes
-unaccepted. Preserve protected current sessions and the operating main/
-Provider. No merge, activation or signed release is authorized here.
+**Authenticated core lifecycle scenario — PASS, 2026-12-02.**
+Exact source `bc1f58c1`; isolated candidate binary, authenticated AppHost
+profile, explicitly selected existing Project, official Codex CLI 0.172.0
+through its normal Termux runtime adapter. Actual normal generation and
+same-thread continuation completed. The persisted original intent and
+admission identity were observed before a confirmed remote submission;
+an actual CLI SIGINT at 5.417s interrupted that operation. Native outcome
+was stopped and the original binding committed. AppHost restart removed
+the local lane; exact remote graph observation recovered the stopped
+operation. Graceful Provider restart preserved binding bytes and login.
+The interrupted Core thread then resumed in the same remote conversation,
+returning both exact context markers. The remote graph showed all four
+original user anchors once, in order, in the same account and Project,
+with gpt-6-2-thinking/max. Protected operating rows, process identities,
+activation and main were unchanged. The owned test instance was shut
+down gracefully; its login profile, Core history and evidence remain.
+Private evidence:
+`~/.local/state/codex/verification/provider-authenticated-stage1-20261202/`
+(`qualification-state.json`, `AUTHENTICATED-SHA256SUMS`).
+Initial harness failures (raw CLI launch without Termux runtime descriptors,
+incorrect observer path, and a missed interruption window) are retained;
+they are not reported as native execution failures or successful stops.
+
+This is a positive actual scenario, not independent acceptance or complete
+fault coverage. In particular, forced process/transport loss during the
+admission/ACK boundary has not been qualified against an authenticated
+remote operation; the restart above followed a proved stop. Finish 1A–1D
+independent review/acceptance on the exact source, without 1E or sections
+2–5. The scenario does not qualify progress/final-output or presentation
+behavior. Leave earlier consumer changes unaccepted. Preserve protected
+sessions and the operating main/Provider. No merge, activation or signed
+release is authorized here.
 
 **1A — One owner outcome (Page Driver → typed driver result).**
 The existing `activeTurns` entry owns the original native execution and its
