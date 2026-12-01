@@ -11,8 +11,10 @@ superseded tests.
 
 ## 1. Current development priority
 
-1. **Presentation and real-time answer output.** Restore useful visible
-   Answer streaming without conflating remote settlement and local output.
+1. **Presentation follow-up.** Ordinary Answer streaming and static
+   projection are deployed and live-qualified for the cases in CURRENT.
+   Verify remaining rendering and recovery boundaries without conflating
+   remote settlement and local output.
    Preserve information, ordinary Markdown, code, literal examples, source
    links and numbers; handle unsupported display constructs explicitly and
    do not execute model script. Preserve exact structured/utility/compaction
@@ -93,18 +95,20 @@ Native-only thresholds prove the active MCP path.
 
 Phase 1 was previously implemented and qualified at its specific subject.
 The 2026-12-02 user observed remaining unconverted rendering and requested
-real-time Answer streaming. The isolated candidate restores streaming of visible
-answer snapshots, immutable local corrections, late-progress final-item ordering,
-and bounded static literal iteration and integer grouping. Physical TUI and
-authenticated live AppHost acceptance remain outstanding. Preserve single adapter ownership
+real-time Answer streaming. Provider `87a4dac8` (signed sequence 89) restores streaming of visible
+answer snapshots, immutable local corrections, immediate late progress with
+final-item ordering, and bounded static literal iteration and integer grouping.
+Authenticated AppHost/official CLI long output and same-session TUI resume
+passed, including real terminal captures; see [CURRENT](../CURRENT.md).
+Physical device display/clipboard and additional recovery cases remain open. Preserve single adapter ownership
 (Page Driver -> LaneMailbox -> TurnAssembly -> ResponsesEncoder), static
 GFM projection and literal/code preservation. Investigate actual stream
 snapshots, revisions and channel transitions; do not treat a display mismatch
 as a remote execution failure. Test append, rewrite, removal, reclassification,
 multi-part answers, malformed markup, disconnect, exact structured output,
 SSE/JSON settlement and resume using the committed local transcript.
-Physical TUI/clipboard and authenticated ordinary client proof remain
-separate gates. An optional browser viewer or richer external UI is deferred,
+Physical device display/clipboard and additional authenticated client
+entrypoints remain separate gates. An optional browser viewer or richer external UI is deferred,
 not a prerequisite or authorization to add a second renderer/executor.
 [Historical Phase 1/2 criteria](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/docs/ROADMAP.md#11-deferred-codex-presentation-improvements).
 

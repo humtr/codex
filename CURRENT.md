@@ -9,17 +9,16 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-**Observed 2026-12-02 KST, read-only inspection.** The clean production source
-baseline is `e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2`; remote `main` was
-observed at the same commit before this documentation refresh. The local
-canonical checkout is `~/prj/codex`, an independent clone. This document
-change is not a new binary release.
+**Observed 2026-12-02 KST, after signed Provider deployment and live acceptance.**
+Provider source is `87a4dac8e6a413fb51944039a06509dc6f2e22f3`; unchanged
+companions retain their earlier generations. The local canonical checkout
+is `~/prj/codex`. This document change is not a new binary release.
 
 | Component | Selected / running observation | Installed sequence |
 | --- | --- | ---: |
 | Standalone Wrapper | `$PREFIX/bin/codex`, SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a` | 161 (local receipt) |
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
-| ChatGPT Provider | `0.1.0-e99f1fe8` selected/running; previous `2ffd11a6` | 88 |
+| ChatGPT Provider | `0.1.0-87a4dac8` selected/running; previous `e99f1fe8` | 89 |
 | codex-ext / cdx | `0.1.0-e99f1fe8` selected; previous `97dbb049` | 27 |
 | TermuxShell MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 20 |
 | TermuxCodex MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 15 |
@@ -28,7 +27,7 @@ change is not a new binary release.
 | Tunnel Client | `v0.0.21-f0d0776d` selected/running; previous `47844f60` | 24 |
 | ChatGPT AppHost | `26.1120.50957` selected; Electron processes observed | upstream package |
 
-Live checks: `codex doctor --json` healthy; `codex wrapper status --verify
+Before the Provider cutover: `codex doctor --json` healthy; `codex wrapper status --verify
 --json` active/qualified; all four MCP tunnel readiness and Orch relay
 readiness HTTP 200. Authenticated Provider status HTTP 200, authenticated,
 host running and completion ready. Relay health OK, 2143 ticks, no rate-limit
@@ -36,15 +35,17 @@ hits or last-tick errors at the first inspection; owner-call and wake counts
 were zero. This is not a loaded orchestration trial or a fresh inference.
 The running executable paths of Provider and the four MCP workers and relay
 were checked through /proc. Selected generations and locally observed hashes
-do not independently prove public signature/asset identity. The prior signed
-cutover is reported in the pinned evidence above; no new publication or
-activation was performed in this refresh.
+do not independently prove public signature/asset identity. The prior signed cutover is reported in the pinned evidence above.
+For Provider sequence 89, the exact signed public asset and running
+executable digest were verified; post-acceptance authentication is ready,
+no generation is active, and all four preexisting binding rows and unrelated
+process identities match the pre-cutover observations.
 
 ### Selected companion executable SHA-256 (read-only observation)
 
 | Component | SHA-256 |
 | --- | --- |
-| Provider | `e764f2bec4ff79aad18a4b8044675dc62522b90c732fc5a8bd9a4c92ba004cda` |
+| Provider | `9c8fb4c5b53108c8e61d58488fb668e50c6fb0a52ae2e880442515c843f224c2` |
 | Shell | `cb695d8681987cae98829b9a299c33f704da60e66c3f23a0b36e78c0c82d8f06` |
 | Codex MCP | `421df5f6d637d091810efc8970f5d21ded8a3d866c82a83fd2ebc695736297fd` |
 | ChatGPT MCP | `b1c991f694626800e1eb745f064f34aa1baf321a13763ad1ec0ef3bdbae0ae6c` |
@@ -56,15 +57,16 @@ activation was performed in this refresh.
 
 See [ROADMAP](docs/ROADMAP.md). Previous authenticated, physical, synthetic,
 CI and activation evidence retains its original subject. In particular
-current long-running Answer streaming and presentation changes are not yet
-qualified, current all-entrypoint model/effort and multi-role orchestration
-are not fully proven, and rollback compatibility must be tested against
-the exact selected state. No legacy behavior is restored merely to satisfy an
+ordinary authenticated CLI/TUI streaming and presentation are qualified
+for the deployed Provider and tested cases below. Physical device pixels,
+clipboard, other entrypoints/model-effort paths, and loaded multi-role
+orchestration remain unqualified. The prior signed Provider is retained;
+an actual rollback and return on the new state was not performed. No legacy behavior is restored merely to satisfy an
 old gate.
 
 ## Recent Verified Evidence (Newest-First)
 
-- **2026-12-02 — Isolated presentation/streaming candidate (not activated).**
+- **2026-12-02 — Signed Provider presentation/streaming deployment and live acceptance.**
   Ordinary visible answers now stream projected extending prefixes. Remote
   rewrites preserve the already published transcript and append a correction;
   late progress is settled before the authoritative final item. The existing
@@ -83,9 +85,39 @@ old gate.
   output, late commentary, final item, exact `-o` output and session log.
   An earlier version failed the native `-o` assertion when progress followed
   the answer; final-item ordering was repaired and the fixture rerun.
-  Authenticated AppHost generation, physical TUI rendering, signed
-  publication and live activation are unverified for this candidate.
-  The operating snapshot above remains unchanged.
+  [CI run 46690898414](https://github.com/humtr/codex/actions/runs/46690898414)
+  passed checks, Android packaging, and signed publication of the stable
+  [Provider release](https://github.com/humtr/codex/releases/tag/chatgpt-provider),
+  sequence 89, at exact source `87a4dac8`. The Ed25519 manifest and public
+  archive digest `f0f18e79b19920376f7aeb9032e851aae227748951c40aa271a43f0eb4246559`
+  were independently read back; installed and running binary hashes agree.
+  The installer required a Wrapper reinstall: signed sequence 161 was used
+  with identical bytes because the default Wrapper tag had sequence 160,
+  below the installed floor. Wrapper bytes, floor, upstream activation,
+  other service generations and process identities were preserved. Provider
+  only was activated with idle admission and its previous generation retained.
+  AppHost restarted once; an immediate status request timed out during cold
+  start, then authenticated completion readiness was confirmed.
+  The authenticated official Codex 0.172.0 `-p chatgpt` test requested
+  `gpt-6-2-thinking` / `max` (request evidence, not independent engine proof).
+  A long answer delivered 94 final-answer deltas over 33.429 s (10,822 B),
+  with exact `-o` and final text agreement. Readback of the synthetic remote
+  chat confirmed original display markup and code literals; local projection
+  converted the former and preserved the latter. A same-UUID TUI resume
+  delivered 24 deltas over 9.060 s (3,257 B), recalled the prior token, kept
+  the same remote chat and advanced its head. Actual tmux terminal captures
+  show the computed value during streaming and the table/end marker at
+  settlement. The original controller failed by requiring both ends of a
+  long answer in a 34-row viewport; distinct captures and full SSE frames
+  reconciled that assertion without resending a turn. The typed `/exit`
+  required a separate Enter; natural exit was observed. Four preexisting
+  binding rows remained byte-identical; one synthetic test row was added,
+  with no unresolved binding or active generation. Physical pixels and
+  clipboard were not tested; actual rollback was not exercised.
+  Private local evidence: `~/.local/state/codex/verification/presentation-20261202-87a4dac8/`,
+  especially `signed-readback.json`, `activate.json`, `final.json` and
+  `live-acceptance-reconciled.json`. The original failed controller receipt
+  is retained alongside the reconciled acceptance.
 
 - **2026-12-02 — Canonical checkout relocation.** Fourteen earlier project
   directories relocated to `~/prj/legacy/codex-20261202/`. Seven Git
