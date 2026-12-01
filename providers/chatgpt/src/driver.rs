@@ -5,7 +5,7 @@ use crate::cdp::{IdentityEvent, LaneSender, STREAM_BINDING};
 use crate::config::ProviderConfig;
 use crate::error::{ProviderError, Result};
 use crate::host::OwnedHost;
-use crate::session::{control_user_uuid, DispatchIdentity, PendingBinding};
+use crate::session::{DispatchIdentity, ThreadLease};
 use crate::viewer::{Viewer, ViewerSlot};
 use serde_json::{json, Value};
 use std::future::Future;
@@ -39,35 +39,13 @@ pub trait DriverBackend: Send + Sync {
     fn list_projects(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn read_project(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn create_project(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
-    fn send_message(
-        &self,
+    fn send_message<'a>(
+        &'a self,
         params: Value,
-        binding: Option<PendingBinding>,
-    ) -> BoxFuture<'_, Result<Value>>;
-    fn stream_message(
-        &self,
-        params: Value,
-        _events: LaneSender,
-        binding: Option<PendingBinding>,
-        mut stop: watch::Receiver<bool>,
-    ) -> BoxFuture<'_, Result<Value>> {
-        // Substitute drivers share the explicit stop convention. The CDP
-        // implementation below owns the exact native reservation boundary.
-        Box::pin(async move {
-            let lane = params["lane_id"].clone();
-            let mut result = self.send_message(params, binding);
-            tokio::select! {
-                biased;
-                result = &mut result => result,
-                request = async { stop.wait_for(|v| *v).await.map(|_| ()) } => {
-                    if request.is_ok() {
-                        let _ = self.stop_generation(json!({"lane_id":lane})).await;
-                    }
-                    result.await
-                }
-            }
-        })
-    }
+        events: Option<LaneSender>,
+        binding: Option<&'a ThreadLease>,
+        stop: Option<watch::Receiver<bool>>,
+    ) -> BoxFuture<'a, Result<Value>>;
     fn observe_chat(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn stop_generation(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn viewer_info(&self) -> BoxFuture<'_, Result<Value>>;
@@ -235,7 +213,7 @@ impl CdpDriver {
         mut arg: Value,
         timeout: Duration,
         events: Option<LaneSender>,
-        binding: Option<PendingBinding>,
+        binding: Option<&ThreadLease>,
         stop: Option<watch::Receiver<bool>>,
     ) -> Result<Value> {
         let (client, sid) = {
@@ -304,14 +282,15 @@ impl CdpDriver {
             lane = arg["lane_id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or(format!("lane_{}", crate::config::random_hex(16)?));
+                .ok_or_else(|| {
+                    ProviderError::bad_request(
+                        "dispatch_lane_required",
+                        "send requires its original lane",
+                    )
+                })?
+                .to_owned();
             admission_token = crate::config::random_hex(16)?;
-            arg["lane_id"] = json!(lane);
             arg["admission_token"] = json!(admission_token);
-            if arg["native_candidate"].is_null() {
-                arg["user_message_id"] = json!(control_user_uuid(&lane));
-            }
             if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
                 return Ok(json!({"state":"rejected","executed":false,"lane_id":lane,
                     "error":"chatgpt_generation_stopped","detail":"client closed before native invocation"}));
@@ -342,7 +321,7 @@ impl CdpDriver {
                 timeout,
                 &lane,
                 &admission_token,
-                binding.as_ref(),
+                binding,
                 rx,
                 stop,
             )
@@ -438,44 +417,27 @@ impl DriverBackend for CdpDriver {
         })
     }
 
-    fn send_message(
-        &self,
-        params: Value,
-        binding: Option<PendingBinding>,
-    ) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(async move {
-            let wait_ms = params
-                .get("wait_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(30_000)
-                .min(300_000);
-            self.while_serving(self.call_host(
-                "sendMessage",
-                params,
-                Duration::from_millis(wait_ms + 45_000),
-                None,
-                binding,
-                None,
-            ))
-            .await
-        })
-    }
-
-    fn stream_message(
-        &self,
+    fn send_message<'a>(
+        &'a self,
         mut params: Value,
-        events: LaneSender,
-        binding: Option<PendingBinding>,
-        stop: watch::Receiver<bool>,
-    ) -> BoxFuture<'_, Result<Value>> {
-        params["push_events"] = json!(true);
+        events: Option<LaneSender>,
+        binding: Option<&'a ThreadLease>,
+        stop: Option<watch::Receiver<bool>>,
+    ) -> BoxFuture<'a, Result<Value>> {
+        let timeout = if events.is_some() {
+            params["push_events"] = json!(true);
+            Duration::from_secs(2 * 60 * 60 + 30)
+        } else {
+            let wait_ms = params["wait_ms"].as_u64().unwrap_or(30_000).min(300_000);
+            Duration::from_millis(wait_ms + 45_000)
+        };
         Box::pin(self.while_serving(self.call_host(
             "sendMessage",
             params,
-            Duration::from_secs(2 * 60 * 60 + 30),
-            Some(events),
+            timeout,
+            events,
             binding,
-            Some(stop),
+            stop,
         )))
     }
 
@@ -556,7 +518,7 @@ async fn evaluate_turn(
     timeout: Duration,
     lane: &str,
     admission_token: &str,
-    binding: Option<&PendingBinding>,
+    binding: Option<&ThreadLease>,
     mut rx: tokio::sync::mpsc::Receiver<IdentityEvent>,
     mut stop: Option<watch::Receiver<bool>>,
 ) -> Result<Value> {
@@ -590,10 +552,13 @@ async fn evaluate_turn(
                     // A failed/uncertain ACK must never be retried through a new host.
                     let ack = format!("globalThis.__termuxChatGptDriver.acknowledgeAdmission({}, {})",
                         json!(lane), json!(admission_token));
-                    if client.evaluate_json(sid, &ack, Duration::from_secs(10)).await? != true {
+                    admitted = Some(identity);
+                    if client.evaluate_json(sid, &ack, Duration::from_secs(10)).await.is_ok_and(|value| value != true) {
                         return Err(ProviderError::unavailable("dispatch_admission_unknown", "native admission gate no longer accepts ACK"));
                     }
-                    admitted = Some(identity);
+                    // A lost acknowledgement reply does not revoke the
+                    // original observation. Await the original result/ID;
+                    // never submit another ACK or move to a new host.
                 }
                 Some(IdentityEvent::ConversationIdentity { token, chat_id }) => {
                     let Some(identity) = admitted.as_mut() else {
@@ -646,26 +611,20 @@ async fn evaluate_turn(
                 "rejection after possible dispatch",
             ));
         }
-    } else {
-        let observed = DispatchIdentity::from_result(&value, lane).ok_or_else(|| {
-            ProviderError::unavailable(
-                "dispatch_identity_invalid",
-                "native result lacks admission identity",
-            )
-        })?;
-        if admitted
-            .as_ref()
-            .is_none_or(|identity| !observed.agrees_with(identity))
-            || admitted
-                .as_ref()
-                .and_then(|identity| identity.chat_id.as_ref())
-                != observed.chat_id.as_ref()
-        {
+    } else if let Some(observed) = DispatchIdentity::from_result(&value, lane) {
+        if !admitted.as_ref().is_some_and(|identity| {
+            observed.agrees_with(identity) && observed.chat_id == identity.chat_id
+        }) {
             return Err(ProviderError::unavailable(
                 "dispatch_identity_changed",
                 "native result does not match original admission",
             ));
         }
+    } else if outcome != TurnOutcome::Unknown {
+        return Err(ProviderError::unavailable(
+            "dispatch_identity_invalid",
+            "native result lacks admission identity",
+        ));
     }
     Ok(value)
 }
@@ -685,7 +644,9 @@ mod outcome_tests {
             "wrong_token",
             "wrong_identity",
             "lost_ack",
+            "ack_error_with_result",
             "missing_gate",
+            "unknown_before_gate",
         ] {
             let root = std::env::temp_dir().join(format!(
                 "native-gate-{}",
@@ -696,19 +657,17 @@ mod outcome_tests {
                 .unwrap();
             let store = Arc::new(ResponseThreadMap::open(&root).unwrap());
             let key = "response:lane";
-            store
-                .mark_sending(
-                    key,
-                    PendingSend {
-                        lane_id: "lane".into(),
-                        user_message_id: Some("user".into()),
-                        parent: Some("planned".into()),
-                        project_id: Some("project".into()),
-                        input_len: 1,
-                        input_sha256: [7; 32],
-                        ..PendingSend::default()
-                    },
-                )
+            let binding = store.lease(key).unwrap();
+            binding
+                .mark_sending(PendingSend {
+                    lane_id: "lane".into(),
+                    user_message_id: Some("user".into()),
+                    parent: Some("planned".into()),
+                    project_id: Some("project".into()),
+                    input_len: 1,
+                    input_sha256: [7; 32],
+                    ..PendingSend::default()
+                })
                 .unwrap();
             let path = root.join("bindings").join(format!(
                 "{}.json",
@@ -739,6 +698,14 @@ mod outcome_tests {
                 result["state"] = json!("settled");
                 result["lane_id"] = json!("lane");
                 result["chat_id"] = json!("new-chat");
+                if mode == "unknown_before_gate" {
+                    let r = json!({"id":initial["id"],"result":{"result":{"value":{
+                        "state":"unknown", "lane_id":"lane", "error":"backend_http_429", "retry_after":"45"
+                    }}}});
+                    rw.write_all(format!("{r}\0").as_bytes()).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    return;
+                }
                 if mode == "missing_gate" {
                     let r = json!({"id":initial["id"],"result":{"result":{"value":result}}});
                     rw.write_all(format!("{r}\0").as_bytes()).await.unwrap();
@@ -784,7 +751,11 @@ mod outcome_tests {
                 if mode == "lost_ack" {
                     return;
                 }
-                let r = json!({"id":ack["id"],"result":{"result":{"value":true}}});
+                let r = if mode == "ack_error_with_result" {
+                    json!({"id":ack["id"],"error":{"message":"ACK reply unavailable"}})
+                } else {
+                    json!({"id":ack["id"],"result":{"result":{"value":true}}})
+                };
                 rw.write_all(format!("{r}\0").as_bytes()).await.unwrap();
                 rw.write_all(native_event(json!({"kind":"conversation_identity","lane_id":"lane","token":"token","chat_id":"new-chat"})).as_bytes()).await.unwrap();
                 let r = json!({"id":initial["id"],"result":{"result":{"value":result}}});
@@ -792,10 +763,6 @@ mod outcome_tests {
                 // Give the actor time to deliver its final reply before closing.
                 tokio::time::sleep(Duration::from_millis(20)).await;
             });
-            let binding = PendingBinding {
-                threads: store.clone(),
-                key: key.into(),
-            };
             let result = evaluate_turn(
                 &client,
                 "session",
@@ -810,10 +777,16 @@ mod outcome_tests {
             .await;
             peer.await.unwrap();
             let p = store.get(key).unwrap().sending.unwrap();
-            if mode == "accept" {
+            if matches!(mode, "accept" | "ack_error_with_result") {
                 assert_eq!(result.unwrap()["chat_id"], "new-chat");
                 assert_eq!(p.chat_id.as_deref(), Some("new-chat"));
                 assert!(p.admitted);
+            } else if mode == "unknown_before_gate" {
+                let value = result.unwrap();
+                assert_eq!(value["error"], "backend_http_429");
+                assert_eq!(value["retry_after"], "45");
+                assert!(!p.admitted);
+                assert!(p.chat_id.is_none());
             } else {
                 assert!(result.is_err(), "{mode}");
                 assert_eq!(p.admitted, mode == "lost_ack");

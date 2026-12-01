@@ -442,7 +442,7 @@ mod tests {
     // missing remote identity from a reply string.
     fn fixture_dispatch(
         params: &Value,
-        binding: Option<crate::session::PendingBinding>,
+        binding: Option<&crate::session::ThreadLease>,
         mut reply: Value,
     ) -> Result<Value> {
         let Some(binding) = binding else {
@@ -456,7 +456,7 @@ mod tests {
         ) {
             return Ok(reply);
         }
-        let row = binding.threads.get(&binding.key).unwrap();
+        let row = binding.entry().unwrap();
         let pending = row.sending.as_ref().unwrap();
         let initial_chat = params["chat_id"].as_str().map(str::to_owned);
         let mut identity = crate::session::DispatchIdentity {
@@ -538,27 +538,19 @@ mod tests {
         fn create_project(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
             Box::pin(async move { Ok(json!({"state":"ok","project_id":"p2","name":p["name"]})) })
         }
-        fn send_message(
-            &self,
+        fn send_message<'a>(
+            &'a self,
             p: Value,
-            _binding: Option<crate::session::PendingBinding>,
-        ) -> BoxFuture<'_, Result<Value>> {
-            *self.last_send.lock().unwrap() = Some(p.clone());
-            let r = self.reply.clone();
-            Box::pin(async move { fixture_dispatch(&p, _binding, r) })
-        }
-        fn stream_message(
-            &self,
-            p: Value,
-            tx: crate::cdp::LaneSender,
-            _binding: Option<crate::session::PendingBinding>,
-            _stop: tokio::sync::watch::Receiver<bool>,
-        ) -> BoxFuture<'_, Result<Value>> {
+            events: Option<crate::cdp::LaneSender>,
+            binding: Option<&'a crate::session::ThreadLease>,
+            _stop: Option<tokio::sync::watch::Receiver<bool>>,
+        ) -> BoxFuture<'a, Result<Value>> {
             use crate::cdp::{StreamEvent, StreamItemKind};
-            let result = self.send_message(p, _binding);
+            *self.last_send.lock().unwrap() = Some(p.clone());
+            let reply = self.reply.clone();
             Box::pin(async move {
-                let reply = result.await?;
-                if let Some(snapshots) = reply["test_snapshots"].as_array() {
+                let reply = fixture_dispatch(&p, binding, reply)?;
+                if let (Some(tx), Some(snapshots)) = (events, reply["test_snapshots"].as_array()) {
                     for (idx, snapshot) in snapshots.iter().enumerate() {
                         let event = if let Some(raw_ev) = snapshot.get("event") {
                             serde_json::from_value::<StreamEvent>(raw_ev.clone()).unwrap()
@@ -1521,16 +1513,28 @@ wire_api = "responses"
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok","project_id":"p-slow"})) })
             }
-            fn send_message(
-                &self,
-                _: Value,
-                _binding: Option<crate::session::PendingBinding>,
-            ) -> BoxFuture<'_, Result<Value>> {
+            fn send_message<'a>(
+                &'a self,
+                p: Value,
+                _events: Option<crate::cdp::LaneSender>,
+                _binding: Option<&'a crate::session::ThreadLease>,
+                mut stop: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> BoxFuture<'a, Result<Value>> {
                 let started = Arc::clone(&self.started);
                 Box::pin(async move {
                     started.notify_one();
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    Ok(json!({"state":"settled","assistant_text":"late","tool_calls":[]}))
+                    let wait = async {
+                        if let Some(stop) = &mut stop {
+                            let _ = stop.wait_for(|v| *v).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        _ = wait => self.stop_generation(json!({"lane_id":p["lane_id"]})).await,
+                        _ = tokio::time::sleep(Duration::from_secs(30)) =>
+                            Ok(json!({"state":"settled","assistant_text":"late","tool_calls":[]})),
+                    }
                 })
             }
             fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
@@ -1731,20 +1735,13 @@ wire_api = "responses"
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({})) })
             }
-            fn send_message(
-                &self,
+            fn send_message<'a>(
+                &'a self,
                 _: Value,
-                _binding: Option<crate::session::PendingBinding>,
-            ) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({})) })
-            }
-            fn stream_message(
-                &self,
-                _: Value,
-                _: crate::cdp::LaneSender,
-                _binding: Option<crate::session::PendingBinding>,
-                _stop: tokio::sync::watch::Receiver<bool>,
-            ) -> BoxFuture<'_, Result<Value>> {
+                _events: Option<crate::cdp::LaneSender>,
+                _binding: Option<&'a crate::session::ThreadLease>,
+                _stop: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> BoxFuture<'a, Result<Value>> {
                 Box::pin(async { Ok(json!({})) })
             }
             fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
@@ -2164,11 +2161,13 @@ wire_api = "responses"
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok","project_id":"p-slow"})) })
             }
-            fn send_message(
-                &self,
+            fn send_message<'a>(
+                &'a self,
                 p: Value,
-                _binding: Option<crate::session::PendingBinding>,
-            ) -> BoxFuture<'_, Result<Value>> {
+                _events: Option<crate::cdp::LaneSender>,
+                _binding: Option<&'a crate::session::ThreadLease>,
+                _stop: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> BoxFuture<'a, Result<Value>> {
                 Box::pin(async move {
                     fixture_dispatch(
                         &p,
@@ -2183,15 +2182,6 @@ wire_api = "responses"
                         }),
                     )
                 })
-            }
-            fn stream_message(
-                &self,
-                p: Value,
-                _tx: crate::cdp::LaneSender,
-                _binding: Option<crate::session::PendingBinding>,
-                _stop: tokio::sync::watch::Receiver<bool>,
-            ) -> BoxFuture<'_, Result<Value>> {
-                self.send_message(p, _binding)
             }
             fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"settled"})) })
@@ -2887,11 +2877,13 @@ wire_api = "responses"
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok","project_id":"p-slow"})) })
             }
-            fn send_message(
-                &self,
+            fn send_message<'a>(
+                &'a self,
                 p: Value,
-                binding: Option<crate::session::PendingBinding>,
-            ) -> BoxFuture<'_, Result<Value>> {
+                _events: Option<crate::cdp::LaneSender>,
+                binding: Option<&'a crate::session::ThreadLease>,
+                _stop: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> BoxFuture<'a, Result<Value>> {
                 Box::pin(async move {
                     tokio::time::sleep(Duration::from_millis(180)).await;
                     fixture_dispatch(
@@ -3143,11 +3135,13 @@ wire_api = "responses"
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok","project_id":"proj-dual"})) })
             }
-            fn send_message(
-                &self,
+            fn send_message<'a>(
+                &'a self,
                 p: Value,
-                _binding: Option<crate::session::PendingBinding>,
-            ) -> BoxFuture<'_, Result<Value>> {
+                _events: Option<crate::cdp::LaneSender>,
+                _binding: Option<&'a crate::session::ThreadLease>,
+                _stop: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> BoxFuture<'a, Result<Value>> {
                 *self.last_send.lock().unwrap() = Some(p.clone());
                 Box::pin(async move {
                     fixture_dispatch(
@@ -3340,11 +3334,13 @@ wire_api = "responses"
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { panic!("lookup must not create a project on these cases") })
             }
-            fn send_message(
-                &self,
+            fn send_message<'a>(
+                &'a self,
                 _: Value,
-                _binding: Option<crate::session::PendingBinding>,
-            ) -> BoxFuture<'_, Result<Value>> {
+                _events: Option<crate::cdp::LaneSender>,
+                _binding: Option<&'a crate::session::ThreadLease>,
+                _stop: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> BoxFuture<'a, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"settled"})) })
             }
             fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {

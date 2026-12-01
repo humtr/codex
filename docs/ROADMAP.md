@@ -114,15 +114,40 @@ build checks qualify only the moved contract import, not consumer
 behavior. Evidence:
 `~/.local/state/codex/verification/provider-core-first-20261202/`.
 
-Next, independently qualify the core lifecycle (1A–1D) against actual
-authenticated native admission, stop, restart, and interrupted Core
-transcripts; then core admission/selection, public progress and native
-presentation (sections 2–4). The current CLI fixture still asserts the
-old provisional-final behavior: its PASS is transport evidence, not
-progress/final-output acceptance. Do not accept or extend 1E or section 5
-until the primary path passes its own gates. Preserve protected current
-sessions and the operating main/Provider. No merge, activation or
-signed release is authorized here.
+**Development checkpoint — 1A–1D-only ownership review, 2026-12-02.**
+Starting from `b48f9b7b`, remove the separate `PendingBinding`, secondary
+chat lease, duplicate driver send/stream method, stored terminal outcome,
+mutable recent-turn pointer and unused completion notification. The existing
+session lease owns the pending write/refinement/commit; the row write
+boundary enforces uniqueness across committed and pending chat/Core claims
+before dispatch and protects attached rows from one-shot eviction. The
+actual native lane remains the active remote-operation owner. Both HTTP
+response formats use one send method, and only the explicit control adapter
+constructs its plain-control identity. Both recorded-head and original-anchor
+continuation share the later-turn proof and sync path. No new backend read,
+service, state file, controller or consumer-specific workflow. Keep original
+observation after a lost ACK reply without another ACK or native send; an
+unknown result need not invent admitted identity, and preserves real errors
+and Retry-After. Release the existing lease after the terminal write (or
+retention of the pending intent), not after final HTTP delivery.
+
+Measured active production source: 13,736 lines/19 files, −51 from the
+core-first correction, −275 from the 1D/1E checkpoint and +175 from
+`172b5890`. Explicit test source: 8,388 lines (+170 from `b48f9b7b`).
+The isolated Provider copy passed 115 Rust tests under each umask 022 and
+077, 33 JS tests, fmt, strict clippy and the installed official CLI fixture.
+Evidence: `~/.local/state/codex/verification/provider-core-minimal-20261202/`.
+Initial malformed-graph fixtures were corrected to supply actual head
+nodes; the absent-head and unknown-later-turn refusals remain explicit
+negative tests. No change to running services or protected rows.
+
+Next, independently qualify only 1A–1D against authenticated native
+admission, stop, restart and interrupted Core transcripts. This acceptance
+does not require 1E or sections 2–5. The current CLI fixture still asserts
+the old provisional-final behavior: its PASS is transport evidence, not
+progress/final-output acceptance. Leave the earlier consumer changes
+unaccepted. Preserve protected current sessions and the operating main/
+Provider. No merge, activation or signed release is authorized here.
 
 **1A — One owner outcome (Page Driver → typed driver result).**
 The existing `activeTurns` entry owns the original native execution and its
@@ -133,7 +158,9 @@ and stop intent are local facts, not remote outcomes. Derive any display
 activity from the owner; do not maintain independent `generating`,
 `settled`, `completedRemote`, `stopped`, `terminal_turn` and
 `remote_settled` policies. Replace the send/observe/stop result builders
-with one owner snapshot and parse it once at the Rust driver boundary.
+with one owner snapshot and one typed validation contract at the Rust
+driver boundary. Unknown results retain real errors without claiming
+positive admission or terminal evidence.
 Use identity (lane, account, project, chat, submitted user and parent) and
 typed reason/output availability; consumers must not re-derive terminal
 state from booleans, errors or text. Retain actual Retry-After.
@@ -187,7 +214,9 @@ acceptance boundary, not minified names or a second dispatch path.
 If the hook is missing/violated, never infer successful admission or
 clear the intent; reconcile possible effects, and refuse unqualified
 dispatch. ACK means possibly dispatched, not remote acceptance. Never
-send an ACK through a replacement host/session. Existing CDP multiplexing
+send an ACK through a replacement host/session. A lost ACK reply does not
+discard the original observation; retain any later verified identity or
+result without sending again. Existing CDP multiplexing
 supports a second evaluation while the first awaits; real AppHost
 admission/abort remains an acceptance gate.
 
@@ -208,9 +237,10 @@ same no-replay native admission boundary.
 Control sends use the same native owner and first-dispatch guard; the
 existing MCP receipt/Orch dispatch intent owns durable caller admission,
 not a new Provider operation ledger. Generate the single plain-control
-wire user UUID deterministically from its stable lane (domain-separated
-existing SHA-256, UUID bits set correctly); return original identity in
-every result. On a known chat, exact-lane recovery can use this anchor and
+wire user UUID in the explicit control adapter, deterministically from its
+stable lane (domain-separated
+existing SHA-256, UUID bits set correctly); preserve original identity when
+proved, without requiring an unknown result to invent it. On a known chat, exact-lane recovery can use this anchor and
 the pinned account/project/parent where known. Preserve current caller
 receipt fingerprints and stable lane identity; no claim of exactly-once
 raw control retries across restart without caller proof. Missing account
@@ -250,19 +280,20 @@ sync. No proven continuation head/anchor means no successor dispatch.
 
 Replace separate row construction in `reconcile_pending_send` and
 `TurnPlan::commit` with one compare-and-commit of the exact pending lane
-in the existing row store. Retain request digest, canonical projected
-prefix when available, remote outcome and authoritative identity/anchor;
+through the existing session lease and row store. Retain request digest,
+canonical projected prefix when available and authoritative identity/anchor;
 clear only the matching pending operation on proven non-execution or
 settled, reconciled submission. Proven stop/failure of a submitted
 operation also preserves its original continuation evidence. Unproved
 submission remains pending; a missing head fences the successor until
 reconciled, not a reason to repeat or treat a known terminal as running.
-Use the smallest
-terminal discriminant and origin fields necessary in the existing binding,
-not another file or ledger. Preserve readable current schema-4 rows and
-their recorded prefixes; no retired-schema migration or guessed old
-anchors. Keep row bounds/atomic fsync, corrupt-row uniqueness, Core
-write-once binding and protected state. Resolve previous-response and
+A committed binding already represents a proved terminal operation; do
+not store a second outcome discriminant there. Preserve readable current
+schema-4 rows and their recorded prefixes; no retired-schema migration or
+guessed old anchors. One row-write boundary enforces committed and pending
+chat/Core uniqueness; no second chat lease or reservation namespace. Keep
+row bounds/atomic fsync, corrupt-row isolation, Core write-once binding and
+protected state, including attached rows with one-shot keys. Resolve previous-response and
 compaction constraints without reintroducing alternate chat creation.
 
 Commit before final publication, including when local output is unavailable.
@@ -282,7 +313,9 @@ No automatically regenerated lost answer.
 Remove `CancelTurnGuard`'s unconditional Drop stop and the bool-return
 write helpers' conflation of peer close with deadline. Use the existing
 Responses turn task for both SSE and JSON delivery, retaining the session
-lease and owner observation while appropriate; no separate executor.
+lease and owner observation through settlement or retention of pending
+intent; release the lease before final output delivery. No separate executor,
+parallel stream-send implementation or redundant completion event.
 Only actual downstream peer closure triggers one scoped native stop
 request under the stage-0 HTTP convention. Local timeout/backpressure,
 projection or observer failure detaches/fails delivery; keep original
@@ -291,7 +324,7 @@ retain pending for later reconciliation. Prioritize already-available
 terminal evidence before stop. Keep idle/total/keepalive policy at existing
 boundary. A stop during preparation aborts the gate/startup signal; do
 not install long-lived canceled-lane tombstones. Exact target selection
-must not fall through to lastTurn or another chat; explicit all targets
+must not fall through to a recent turn or another chat; explicit all targets
 the captured active set. Recheck current owner after awaited stop.
 Native `stopCompletion` HTTP acknowledgement is not confirmation of
 terminal stop; do not cancel its observation stream immediately on ACK.
@@ -315,7 +348,8 @@ settle workers/release reservations; completed-without-output is not a
 successful task result. Retain existing pending marker/recovery ownership
 and cooldown behavior; no new Work scheduler or polling loop.
 
-Core implementation/review order: 1A → 1B/1C → 1D → core sections 2–4;
+Core implementation/review order: independently close 1A → 1B/1C → 1D,
+then core sections 2–4;
 only then 1E and optional section 5. No intermediate live deployment
 is authorized by this work order. Delete old stop/settlement/row-write paths
 with their replacement, not a parallel compatibility route. Stage 1

@@ -224,23 +224,19 @@
   let cachedAccountVerifiedAt = 0;
   const ACCOUNT_CACHE_TTL_MS = 10 * 60 * 1000;
   const activeTurns = new Map(); // laneId -> turn state (supports multi-lane parallel execution)
-  let lastTurn = null;
   const MAX_TRACKED_TURNS = 32;
   const MAX_CONCURRENT_GENERATING = 8;
 
   function generatingTurns() {
-    const out = [];
-    for (const t of activeTurns.values()) {
-      if (t.state === "in_progress") out.push(t);
-    }
-    return out;
+    return [...activeTurns.values()].filter(turn => turn.state === "in_progress");
   }
 
   function pruneSettledTurns() {
     if (activeTurns.size <= MAX_TRACKED_TURNS) return;
+    const latest = [...activeTurns.values()].at(-1);
     for (const [key, turn] of activeTurns.entries()) {
       if (activeTurns.size <= MAX_TRACKED_TURNS) break;
-      if (isTerminalTurn(turn) && turn !== lastTurn) {
+      if (isTerminalTurn(turn) && turn !== latest) {
         activeTurns.delete(key);
       }
     }
@@ -265,7 +261,7 @@
       const active = generatingTurns();
       if (active.length > 0) return active[active.length - 1];
     }
-    return lastTurn;
+    return [...activeTurns.values()].at(-1) || null;
   }
 
   function isElectronAppOrigin() {
@@ -861,12 +857,6 @@
     return visibleBranchMessages(selectedBranch(conv).nodes);
   }
 
-  function extractMissedRemoteTurns(conv, afterNodeId) {
-    if (!afterNodeId) return { reached: false, visible: [] };
-    const branch = selectedBranch(conv, afterNodeId);
-    return { reached: branch.reached, visible: branch.reached ? visibleBranchMessages(branch.nodes.slice(1)) : [] };
-  }
-
   function isPublicUser(msg) {
     return msg?.author?.role === "user" && msg.metadata?.is_visually_hidden_from_conversation !== true;
   }
@@ -882,6 +872,12 @@
     return "settled";
   }
 
+  function incompleteMessage(msg) {
+    return msg?.metadata?.is_error === true ||
+      (msg?.author?.role === "assistant" ? msg.status !== "finished_successfully"
+        : ["in_progress", "finished_partial_completion"].includes(msg?.status));
+  }
+
   function segmentOutcome(nodes) {
     if (nodes.some(n => n.message?.metadata?.is_error === true)) return null;
     const terminals = nodes.filter(n => terminalMessage(n.message));
@@ -889,7 +885,7 @@
     const terminal = terminals[0];
     const state = terminalMessage(terminal.message);
     const after = nodes.slice(nodes.indexOf(terminal) + 1);
-    if (nodes.some(n => n !== terminal && ["in_progress", "finished_partial_completion"].includes(n.message?.status)) ||
+    if (nodes.some(n => n !== terminal && incompleteMessage(n.message)) ||
         after.some(n => n.message && !n.message.metadata?.is_visually_hidden_from_conversation)) return null;
     const text = state === "settled" && isVisibleAssistantMessage(terminal.message) &&
       !["analysis", "commentary"].includes(terminal.message.channel) &&
@@ -915,9 +911,13 @@
   }
 
   function laterTurnsComplete(nodes) {
-    // Do not advance across another unresolved user turn.
-    let start = 0;
-    for (let i = 1; i <= nodes.length; i++) {
+    // A previously proved head may be followed by hidden bookkeeping
+    // before the next public user. Never mistake it for a new turn.
+    let start = nodes.findIndex(n => isPublicUser(n.message));
+    if (start < 0) start = nodes.length;
+    if (nodes.slice(0, start).some(n => n.message &&
+        (!n.message.metadata?.is_visually_hidden_from_conversation || incompleteMessage(n.message)))) return false;
+    for (let i = start + 1; i <= nodes.length; i++) {
       if (i === nodes.length || isPublicUser(nodes[i].message)) {
         if (!segmentOutcome(nodes.slice(start + 1, i))) return false;
         start = i;
@@ -1052,7 +1052,7 @@
             : "loading";
 
     const liveTurns = [...activeTurns.values()].filter(t => !isTerminalTurn(t));
-    const primaryTurn = liveTurns.length > 0 ? liveTurns[liveTurns.length - 1] : lastTurn;
+    const primaryTurn = liveTurns.length > 0 ? liveTurns[liveTurns.length - 1] : [...activeTurns.values()].at(-1);
 
     const activeRetryAfter = retryAfter || (remainingRetryAfterSecs() > 0 ? String(remainingRetryAfterSecs()) : null);
 
@@ -1581,8 +1581,8 @@
         resolveDone();
       },
     };
+    activeTurns.delete(laneId);
     activeTurns.set(laneId, turn);
-    lastTurn = turn;
     pruneSettledTurns();
     globalThis.__termuxChatGptStream(JSON.stringify({
       kind: "reserved", lane_id: laneId, token: admissionToken
@@ -1637,7 +1637,7 @@
         typeof convRes.json.current_node === "string" && convRes.json.current_node
           ? convRes.json.current_node
           : null;
-      if (!remoteNode) {
+      if (!remoteNode || (convRes.json.conversation_id && convRes.json.conversation_id !== chatId)) {
         return preErr({
           state: "error",
           error: "remote_head_unavailable",
@@ -1666,34 +1666,39 @@
           (convRes.json.gizmo_id || null) !== projectId) {
         return preErr({ state: "error", error: "pinned_project_mismatch", detail: "target conversation belongs to a different project" });
       }
+      if (!convRes.json.mapping?.[remoteNode]) {
+        return preErr({ error: "remote_head_unavailable", detail: "selected conversation head is absent from its graph" });
+      }
       if (!candidate) {
         parentMessageId = remoteNode;
         if (!projectId && typeof convRes.json.gizmo_id === "string" && convRes.json.gizmo_id) {
           projectId = convRes.json.gizmo_id;
         }
-      } else if (candidate.previous_origin) {
-        const original = originalSegment(convRes.json, candidate.previous_origin);
-        if (!original || !laterTurnsComplete(original.later)) {
-          return preErr({ error: "native_reconciliation_required", detail: "original operation or subsequent remote branch is not confirmed" });
+      } else {
+        let later;
+        if (candidate.previous_origin) {
+          const original = originalSegment(convRes.json, candidate.previous_origin);
+          if (!original) {
+            return preErr({ error: "native_reconciliation_required", detail: "original operation is not confirmed" });
+          }
+          later = original.later;
+        } else {
+          const branch = selectedBranch(convRes.json, parentMessageId);
+          if (!branch.reached) {
+            return preErr({
+              error: "stale_conversation_branch",
+              detail: "pinned parent node is not an ancestor of current conversation head",
+              current_node: remoteNode,
+            });
+          }
+          later = branch.nodes.slice(1);
         }
-        const missed = visibleBranchMessages(original.later);
+        if (!laterTurnsComplete(later)) {
+          return preErr({ error: "native_reconciliation_required", detail: "subsequent remote branch is not confirmed" });
+        }
+        const missed = visibleBranchMessages(later);
         if (missed.length) {
           missedRemoteSyncText = formatMissedRemoteTurnsCommentary(missed);
-          syncedRemoteNode = remoteNode;
-        }
-        parentMessageId = remoteNode;
-      } else if (remoteNode !== parentMessageId) {
-        const missed = extractMissedRemoteTurns(convRes.json, parentMessageId);
-        if (!missed.reached) {
-          return preErr({
-            state: "error",
-            error: "stale_conversation_branch",
-            detail: "pinned parent node is not an ancestor of current conversation head",
-            current_node: remoteNode,
-          });
-        }
-        if (missed.visible.length > 0) {
-          missedRemoteSyncText = formatMissedRemoteTurnsCommentary(missed.visible);
           syncedRemoteNode = remoteNode;
         }
         parentMessageId = remoteNode;
@@ -2139,11 +2144,7 @@
           streamable: false,
         });
       }
-      emitStream({
-        kind: "turn_completed",
-        chat_id: turn.chatId,
-        message_id: turn.messageId,
-      });
+
     };
 
     const rejectTurn = (error) => {

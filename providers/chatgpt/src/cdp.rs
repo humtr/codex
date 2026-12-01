@@ -59,12 +59,6 @@ pub enum StreamEvent {
         #[serde(default)]
         native_recipient: Option<String>,
     },
-    TurnCompleted {
-        #[serde(default)]
-        chat_id: Option<String>,
-        #[serde(default)]
-        message_id: Option<String>,
-    },
 }
 
 /// Non-presentation identity events at the original dispatch boundary.
@@ -250,7 +244,7 @@ impl LaneSender {
                 q.committed_bytes += event_bytes;
                 q.committed.push_back(event);
             }
-            StreamEvent::ToolCall { .. } | StreamEvent::TurnCompleted { .. } => {
+            StreamEvent::ToolCall { .. } => {
                 let event_bytes =
                     serde_json::to_vec(&event).map_or(usize::MAX, |bytes| bytes.len());
                 if q.committed.len() >= MAX_LANE_COMMITTED_EVENTS
@@ -847,10 +841,6 @@ mod tests {
             committed: true,
             streamable: false,
         }));
-        assert!(tx_a.send_nonblocking(StreamEvent::TurnCompleted {
-            chat_id: Some("c1".to_owned()),
-            message_id: Some("m1".to_owned()),
-        }));
         assert!(tx_b.send_nonblocking(StreamEvent::ItemUpsert {
             item_id: "answer:b".to_owned(),
             item_kind: StreamItemKind::Answer,
@@ -895,10 +885,6 @@ mod tests {
                     text: "final".to_owned(),
                     committed: true,
                     streamable: false,
-                },
-                StreamEvent::TurnCompleted {
-                    chat_id: Some("c1".to_owned()),
-                    message_id: Some("m1".to_owned()),
                 },
             ]
         );

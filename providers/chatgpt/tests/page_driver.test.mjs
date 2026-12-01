@@ -1042,7 +1042,10 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
   const env = createMockEnv({
     apiMap: {
       "GET /backend-api/me": { status: 200, body: () => { apiHits.push("GET /me"); return { account_id: "acc-mcp" }; } },
-      "GET /backend-api/conversation/conv-mcp-1": { status: 200, body: { current_node: "ans-mcp-1", mapping: {} } },
+      "GET /backend-api/conversation/conv-mcp-1": { status: 200, body: { current_node: "ans-mcp-1", mapping: {
+        "ans-mcp-1": { id: "ans-mcp-1", parent: null, message: { id: "ans-mcp-1", author: { role: "assistant" },
+          status: "finished_successfully", end_turn: true, channel: "final", content: { content_type: "text", parts: ["Single turn complete"] } } }
+      } } },
     },
     completionBehavior(args) {
       queueMicrotask(() => {
@@ -1197,7 +1200,10 @@ test("MCP single-turn resolves native account pin and rejects chat identity swit
   const switched = createMockEnv({
     apiMap: {
       "GET /backend-api/me": { status: 200, body: { account_id: "acc-1" } },
-      "GET /backend-api/conversation/conv-expected": { status: 200, body: { current_node: "p-1", mapping: {} } },
+      "GET /backend-api/conversation/conv-expected": { status: 200, body: { current_node: "p-1", mapping: {
+        "p-1": { id: "p-1", parent: null, message: { id: "p-1", author: { role: "assistant" },
+          status: "finished_successfully", end_turn: true, channel: "final", content: { content_type: "text", parts: ["Prior answer"] } } }
+      } } },
     },
     completionBehavior(args) {
       queueMicrotask(() => {
@@ -1470,7 +1476,7 @@ test("continuation syncs advanced ChatGPT App current_node and surfaces missed t
             "app-asst-3": {
               id: "app-asst-3",
               parent: "app-user-3",
-              message: { id: "app-asst-3", author: { role: "assistant" }, content: { content_type: "text", parts: ["Phone reply done"] } },
+              message: { id: "app-asst-3", author: { role: "assistant" }, status: "finished_successfully", end_turn: true, content: { content_type: "text", parts: ["Phone reply done"] } },
             },
           },
         },
@@ -2186,6 +2192,19 @@ test("Audit fixes: 70k final & revised draft, observeChat strictness, pre-dispat
   assert.equal(noHead.state, "rejected");
   assert.equal(noHead.executed, false);
   assert.equal(noHead.error, "remote_head_unavailable");
+  // Isolate this malformed graph probe from the preceding read-budget test.
+  const absentEnv = createMockEnv({apiMap: {
+    "GET /backend-api/me": {status: 200, body: {account_id: "acc-1"}},
+    "GET /backend-api/conversation/c-absent-node": {status: 200, body: {current_node: "missing-node", mapping: {}}}
+  }});
+  const absentHead = await absentEnv.driver.sendMessage({
+    chat_id: "c-absent-node", expected_account_id: "acc-1",
+    native_candidate: { parent_message_id: "missing-node", messages: [{ id: "new-u", role: "user", parts: ["next"] }] }
+  });
+  assert.equal(absentEnv.startCalls.length, 0);
+  assert.equal(absentHead.state, "rejected");
+  assert.equal(absentHead.executed, false);
+  assert.equal(absentHead.error, "remote_head_unavailable");
 
   // Remote in_progress head must block continuation send pre-dispatch
   const busyHead = await obsDrv.sendMessage({ chat_id: "c-busy", prompt: "hi" });
@@ -2311,7 +2330,7 @@ test("native owner outcome distinguishes terminal done from EOF, abort, missing 
     assert.equal(observed.remote_head,undefined);
     assert.equal(result.assistant_text,expected === "settled" ? "ANSWER" : "");
 
-    assert.equal(streamUpdates.filter(e=>e.kind === "turn_completed").length,expected === "settled" ? 1 : 0);
+    assert.equal(streamUpdates.filter(e=>e.kind === "item_upsert" && e.item_kind === "answer" && e.committed).length,expected === "settled" ? 1 : 0);
     if (expected === "unknown") {
       assert.equal((await driver.observeChat({chat_id:"fixture-chat"})).state,"unknown");
       assert.equal((await driver.sendMessage({lane_id:"successor",chat_id:"fixture-chat",prompt:"no replay"})).state,"rejected");
@@ -2425,12 +2444,13 @@ test("restart graph recovery proves original segment and uses the actual selecte
     }};
   }
   const origin={lane_id:"original",chat_id:"chat",account_id:"account",project_id:"project",user_message_id:"u",parent_message_id:"root"};
-  for (const mode of ["valid","later","wrong_account","wrong_project","wrong_parent","wrong_anchor","cycle","partial","error","active","stopped","private"]) {
+  for (const mode of ["valid","later","wrong_account","wrong_project","wrong_parent","wrong_anchor","cycle","partial","unknown_intermediate","unknown_later","wrong_chat","error","active","stopped","private"]) {
     const graph=makeGraph(); const input={...origin};
-    if (mode === "later") {
+    if (mode === "later" || mode === "unknown_later") {
       graph.mapping.u2={parent:"hidden",message:{...graph.mapping.u.message,id:"u2",content:{content_type:"text",parts:["LATER_USER"]}}};
       graph.mapping.a2={parent:"u2",message:{...graph.mapping.a.message,id:"a2",content:{content_type:"text",parts:["LATER_ANSWER"]}}};
       graph.current_node="a2";
+      if (mode === "unknown_later") graph.mapping.a2.message.status="future_status";
     }
     if (mode === "wrong_account") input.account_id="other";
     if (mode === "wrong_project") input.project_id="other";
@@ -2438,6 +2458,8 @@ test("restart graph recovery proves original segment and uses the actual selecte
     if (mode === "wrong_anchor") input.user_message_id="other";
     if (mode === "cycle") graph.mapping.u.parent="hidden";
     if (mode === "partial") graph.mapping.a.message.status="finished_partial_completion";
+    if (mode === "unknown_intermediate") graph.mapping.c.message.status="future_status";
+    if (mode === "wrong_chat") graph.conversation_id="unrelated-chat";
     if (mode === "error") graph.mapping.a.message.metadata={is_error:true};
     if (mode === "stopped") {
       graph.mapping.a.message.status="finished_partial_completion";
@@ -2452,13 +2474,13 @@ test("restart graph recovery proves original segment and uses the actual selecte
       "GET /backend-api/conversation/chat":{status:200,body:()=>{graphReads++;return graph;}}
     }});
     const result=await env.driver.observeChat(input);
-    const settled=["valid","later","private"].includes(mode);
+    const settled=["valid","later","private","unknown_later"].includes(mode);
     assert.equal(result.state,settled ? "settled" : mode === "stopped" ? "stopped" : "unknown",mode);
     assert.ok(!JSON.stringify(result).includes("HIDDEN_PAYLOAD"),mode);
     assert.ok(!JSON.stringify(result).includes("LATER_ANSWER"),mode);
     if (settled) {
       assert.equal(result.assistant_text,mode === "private" ? "" : "ORIGINAL_ANSWER");
-      assert.equal(result.remote_head,mode === "later" ? null : "hidden");
+      assert.equal(result.remote_head,["later","unknown_later"].includes(mode) ? null : "hidden");
     }
     if (["valid","later","stopped"].includes(mode)) {
       const resumed=await env.driver.sendMessage({lane_id:"successor",chat_id:"chat",project_id:"project",expected_account_id:"account",wait_ms:1000,
@@ -2474,6 +2496,16 @@ test("restart graph recovery proves original segment and uses the actual selecte
         assert.match(sync.text,/LATER_ANSWER/);
         assert.doesNotMatch(sync.text,/ORIGINAL_ANSWER|HIDDEN_PAYLOAD/);
       }
+    } else if (mode === "unknown_later") {
+      for (const previous_origin of [origin, undefined]) {
+        const refused=await env.driver.sendMessage({lane_id: previous_origin ? "origin-next" : "head-next", chat_id:"chat",
+          project_id:"project",expected_account_id:"account",wait_ms:1000,
+          native_candidate:{parent_message_id:previous_origin ? "u" : "a",previous_origin,
+            messages:[{id:"new-u",role:"user",parts:["next"]}]}});
+        assert.equal(refused.state,"rejected");
+        assert.equal(refused.error,"native_reconciliation_required");
+      }
+      assert.equal(env.startCalls.length,0);
     } else {
       assert.equal(env.startCalls.length,0);
     }

@@ -18,7 +18,7 @@ use crate::cdp::lane_channel;
 use crate::config::{random_hex, HistoryConfig, McpConfig, ModelConfig};
 use crate::driver::{parse_turn_outcome, DriverBackend, TurnOutcome};
 use crate::error::{ProviderError, Result};
-use crate::session::{wire_uuid, PendingBinding, PendingSend, ThreadEntry, ThreadLease};
+use crate::session::{wire_uuid, PendingSend, ThreadEntry, ThreadLease};
 #[cfg(test)]
 use crate::stream::SSE_IDLE;
 use crate::stream::{
@@ -233,9 +233,6 @@ pub async fn handle_responses_with_metadata(
         });
         return dispatch_responses_turn(
             driver,
-            threads,
-            None,
-            None,
             None,
             false,
             send_payload,
@@ -278,34 +275,14 @@ pub async fn handle_responses_with_metadata(
                 .or_else(|| Some(format!("response:{prev_id}")));
         }
     }
-    if session_key.is_none() {
-        session_key = Some(format!("response:{resp_id}"));
-    }
-    let lease = session_key
-        .as_deref()
-        .map(|key| threads.lease(key))
-        .transpose()?;
-    if let Some(key) = session_key.as_deref() {
-        threads.check_key_health(key)?;
-    }
+    let session_key = session_key.unwrap_or_else(|| format!("response:{resp_id}"));
+    let lease = threads.lease(&session_key)?;
+    threads.check_key_health(&session_key)?;
 
-    let mut prior = session_key.as_deref().and_then(|key| threads.get(key));
-    if let (Some(key), Some(entry)) = (session_key.as_deref(), prior.as_ref()) {
-        if let Some(pending) = entry.sending.as_ref() {
-            prior = reconcile_pending_send(&driver, &threads, key, pending).await?;
-        }
+    let mut prior = lease.entry();
+    if let Some(pending) = prior.as_ref().and_then(|entry| entry.sending.as_ref()) {
+        prior = reconcile_pending_send(&driver, &lease, pending).await?;
     }
-    let chat_lease = prior
-        .as_ref()
-        .filter(|e| !e.chat_id.is_empty())
-        .map(|e| {
-            threads.lease(&format!(
-                "chat:{}:{}",
-                e.account_id.as_deref().unwrap_or(""),
-                e.chat_id
-            ))
-        })
-        .transpose()?;
     let expected_account = prior.as_ref().and_then(|e| e.account_id.clone());
     let inherited_project_id = prior.as_ref().and_then(|e| e.project_id.clone());
     let cwd = extract_workspace_cwd(&body, turn_metadata.as_ref());
@@ -357,26 +334,21 @@ pub async fn handle_responses_with_metadata(
         None
     };
 
-    if let Some(key) = session_key.as_deref() {
-        threads.mark_sending(
-            key,
-            PendingSend {
-                lane_id: lane_id.clone(),
-                user_message_id: plan.last_user_message_id(),
-                parent: Some(plan.parent.clone()),
-                chat_id: prior
-                    .as_ref()
-                    .map(|e| e.chat_id.clone())
-                    .filter(|s| !s.is_empty()),
-                account_id: expected_account.clone(),
-                project_id: effective_project_id.clone(),
-                core_thread_id: core_thread_id.clone(),
-                admitted: false,
-                input_len: plan.input_len,
-                input_sha256: plan.input_digest,
-            },
-        )?;
-    }
+    lease.mark_sending(PendingSend {
+        lane_id: lane_id.clone(),
+        user_message_id: plan.last_user_message_id(),
+        parent: None,
+        chat_id: prior
+            .as_ref()
+            .map(|e| e.chat_id.clone())
+            .filter(|s| !s.is_empty()),
+        account_id: expected_account.clone(),
+        project_id: effective_project_id.clone(),
+        core_thread_id: core_thread_id.clone(),
+        admitted: false,
+        input_len: plan.input_len,
+        input_sha256: plan.input_digest,
+    })?;
 
     let previous_origin = prior
         .as_ref()
@@ -407,10 +379,7 @@ pub async fn handle_responses_with_metadata(
 
     dispatch_responses_turn(
         driver,
-        threads,
-        lease,
-        chat_lease,
-        session_key,
+        Some(lease),
         is_compaction,
         send_payload,
         lane_id,
@@ -424,8 +393,7 @@ pub async fn handle_responses_with_metadata(
 
 async fn reconcile_pending_send(
     driver: &Arc<dyn DriverBackend>,
-    threads: &ResponseThreadMap,
-    key: &str,
+    lease: &ThreadLease,
     pending: &PendingSend,
 ) -> Result<Option<ThreadEntry>> {
     let target_chat = pending.chat_id.as_deref();
@@ -440,14 +408,14 @@ async fn reconcile_pending_send(
         if obs["lane_id"] == pending.lane_id {
             match TurnOutcome::parse(&obs) {
                 Ok(TurnOutcome::Rejected) if !pending.admitted => {
-                    threads.clear_sending(key, &pending.lane_id)?;
-                    return Ok(threads.get(key));
+                    lease.clear_sending(&pending.lane_id)?;
+                    return Ok(lease.entry());
                 }
-                Ok(
-                    outcome @ (TurnOutcome::Settled | TurnOutcome::Stopped | TurnOutcome::Failed),
-                ) if pending.admitted => {
-                    return threads
-                        .commit_pending(key, &pending.lane_id, outcome, &obs, None, None)
+                Ok(TurnOutcome::Settled | TurnOutcome::Stopped | TurnOutcome::Failed)
+                    if pending.admitted =>
+                {
+                    return lease
+                        .commit_pending(&pending.lane_id, &obs, None, None)
                         .map(Some);
                 }
                 _ => {}
@@ -472,8 +440,7 @@ fn settle_and_commit(
     assembly: &mut TurnAssembly,
     encoder: &mut ResponsesEncoder,
     projection_error: Option<crate::error::ProviderError>,
-    threads: &ResponseThreadMap,
-    session_key: Option<&str>,
+    lease: Option<&ThreadLease>,
     lane_id: &str,
     is_compaction: bool,
 ) -> Result<(Vec<Value>, Value)> {
@@ -481,8 +448,8 @@ fn settle_and_commit(
     // Neither output projection nor an error code determines execution.
     let outcome = parse_turn_outcome(driver_res)?;
     if outcome == TurnOutcome::Rejected {
-        if let Some(key) = session_key {
-            threads.clear_sending(key, lane_id)?;
+        if let Some(lease) = lease {
+            lease.clear_sending(lane_id)?;
         }
     }
     let owner_error = || {
@@ -514,11 +481,8 @@ fn settle_and_commit(
         (Ok(()), Some(err)) => Err(err),
         (Ok(()), None) => encoder.finish(assembly, driver_res),
     };
-    if matches!(
-        outcome,
-        TurnOutcome::Settled | TurnOutcome::Stopped | TurnOutcome::Failed
-    ) {
-        if let Some(key) = session_key {
+    if outcome.terminal() {
+        if let Some(lease) = lease {
             let projected = finished
                 .as_ref()
                 .ok()
@@ -546,14 +510,7 @@ fn settle_and_commit(
                         .map(compaction_summary_digest)
                 })
                 .flatten();
-            threads.commit_pending(
-                key,
-                lane_id,
-                outcome,
-                driver_res,
-                output.as_deref(),
-                compact_digest,
-            )?;
+            lease.commit_pending(lane_id, driver_res, output.as_deref(), compact_digest)?;
         }
     }
     finished
@@ -592,10 +549,7 @@ impl Delivery {
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_responses_turn(
     driver: Arc<dyn DriverBackend>,
-    threads: Arc<ResponseThreadMap>,
     lease: Option<ThreadLease>,
-    chat_lease: Option<ThreadLease>,
-    session_key: Option<String>,
     is_compaction: bool,
     send_payload: Value,
     lane_id: String,
@@ -604,10 +558,6 @@ async fn dispatch_responses_turn(
     stream: bool,
     sse_idle: Duration,
 ) -> Result<Response> {
-    let binding = session_key.as_ref().map(|key| PendingBinding {
-        threads: Arc::clone(&threads),
-        key: key.clone(),
-    });
     let (mut delivery, sse_rx, json_rx) = if stream {
         let (tx, rx) = mpsc::channel::<String>(32);
         (Delivery::Sse(tx), Some(rx), None)
@@ -616,11 +566,15 @@ async fn dispatch_responses_turn(
         (Delivery::Json(tx), None, Some(rx))
     };
     tokio::spawn(async move {
-        let (_lease, _chat_lease) = (lease, chat_lease);
         let (event_tx, mut event_rx) = lane_channel();
         let (stop_tx, stop_rx) = watch::channel(false);
         // JSON and SSE use the same native observation and settlement path.
-        let mut turn = driver.stream_message(send_payload, event_tx, binding, stop_rx);
+        let mut turn = driver.send_message(
+            send_payload,
+            Some(event_tx),
+            lease.as_ref(),
+            stream.then_some(stop_rx),
+        );
         let mut pending_frames = VecDeque::new();
         if stream {
             pending_frames.extend(encoder.start().iter().map(format_sse_frame));
@@ -701,12 +655,15 @@ async fn dispatch_responses_turn(
                 &mut assembly,
                 &mut encoder,
                 delivery_error,
-                &threads,
-                session_key.as_deref(),
+                lease.as_ref(),
                 &lane_id,
                 is_compaction,
             )
         });
+        // No delivery write owns the session after the original result
+        // was committed (or its unresolved intent retained).
+        drop(turn);
+        drop(lease);
         match delivery {
             Delivery::Sse(tx) => {
                 let frames = match result {
@@ -1210,7 +1167,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
-        let store = ResponseThreadMap::open(&dir).unwrap();
+        let store = Arc::new(ResponseThreadMap::open(&dir).unwrap());
         let input = crate::turn::canonical_input(
             &json!({"input":[{"role":"user","content":"Original request"}]}),
         )
@@ -1227,8 +1184,9 @@ mod tests {
             ..PendingSend::default()
         };
         let key = "response:lane";
-        store.mark_sending(key, p.clone()).unwrap();
-        assert!(store.mark_sending(key, p.clone()).is_err());
+        let lease = store.lease(key).unwrap();
+        lease.mark_sending(p.clone()).unwrap();
+        assert!(lease.mark_sending(p.clone()).is_err());
         let identity = DispatchIdentity {
             account_id: "account".into(),
             project_id: Some("project".into()),
@@ -1236,22 +1194,22 @@ mod tests {
             user_message_id: "user-anchor".into(),
             parent_message_id: "actual-parent".into(),
         };
-        assert!(store.refine_pending(key, "wrong-lane", &identity).is_err());
+        assert!(lease.refine_identity("wrong-lane", &identity).is_err());
         let mut wrong = identity.clone();
         wrong.user_message_id = "wrong-user".into();
-        assert!(store.refine_pending(key, "lane", &wrong).is_err());
-        store.refine_pending(key, "lane", &identity).unwrap();
+        assert!(lease.refine_identity("lane", &wrong).is_err());
+        lease.refine_identity("lane", &identity).unwrap();
         let mut learned = identity.clone();
         learned.chat_id = Some("new-chat".into());
-        store.refine_pending(key, "lane", &learned).unwrap();
-        assert!(store.refine_pending(key, "lane", &identity).is_err());
+        lease.refine_identity("lane", &learned).unwrap();
+        assert!(lease.refine_identity("lane", &identity).is_err());
         let mut wrong = learned.clone();
         wrong.chat_id = Some("other-chat".into());
-        assert!(store.refine_pending(key, "lane", &wrong).is_err());
+        assert!(lease.refine_identity("lane", &wrong).is_err());
         wrong = learned.clone();
         wrong.parent_message_id = "other-parent".into();
-        assert!(store.refine_pending(key, "lane", &wrong).is_err());
-        assert!(store.clear_sending(key, "lane").is_err());
+        assert!(lease.refine_identity("lane", &wrong).is_err());
+        assert!(lease.clear_sending("lane").is_err());
         assert!(store
             .bind_chat_conditional(
                 "new-chat",
@@ -1265,9 +1223,11 @@ mod tests {
                 "other-core"
             )
             .is_err());
+        drop(lease);
         drop(store);
-        let store = ResponseThreadMap::open(&dir).unwrap();
-        let pending = store.get(key).unwrap().sending.unwrap();
+        let store = Arc::new(ResponseThreadMap::open(&dir).unwrap());
+        let lease = store.lease(key).unwrap();
+        let pending = lease.entry().unwrap().sending.unwrap();
         assert!(pending.admitted);
         assert_eq!(pending.parent.as_deref(), Some("actual-parent"));
         assert_eq!(pending.chat_id.as_deref(), Some("new-chat"));
@@ -1277,13 +1237,9 @@ mod tests {
         result["chat_id"] = json!("new-chat");
         let mut wrong = result.clone();
         wrong["account_id"] = json!("different-account");
-        assert!(store
-            .commit_pending(key, "lane", TurnOutcome::Settled, &wrong, None, None)
-            .is_err());
+        assert!(lease.commit_pending("lane", &wrong, None, None).is_err());
         assert_eq!(store.get(key).unwrap().sending.as_ref(), Some(&pending));
-        let entry = store
-            .commit_pending(key, "lane", TurnOutcome::Settled, &result, None, None)
-            .unwrap();
+        let entry = lease.commit_pending("lane", &result, None, None).unwrap();
         assert!(entry.sending.is_none());
         assert_eq!(entry.chat_id, "new-chat");
         assert_eq!(store.core_key("core").as_deref(), Some(key));
@@ -1292,9 +1248,7 @@ mod tests {
         assert_eq!(state.user_message_id.as_deref(), Some("user-anchor"));
         assert_eq!(state.parent_message_id.as_deref(), Some("actual-parent"));
         assert!(state.output_unavailable);
-        assert!(store
-            .commit_pending(key, "lane", TurnOutcome::Settled, &result, None, None)
-            .is_err());
+        assert!(lease.commit_pending("lane", &result, None, None).is_err());
 
         let prepare =
             |body: &Value| TurnPlan::prepare(body, Some(&entry), None, &McpConfig::default(), None);
@@ -1326,6 +1280,7 @@ mod tests {
             .messages
             .iter()
             .any(|m| m["parts"][0] == "New user request"));
+        drop(lease);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1341,7 +1296,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let store = ResponseThreadMap::open(&dir).unwrap();
+        let store = Arc::new(ResponseThreadMap::open(&dir).unwrap());
         // Second writer on the same root must fail via flock.
         assert!(ResponseThreadMap::open(&dir).is_err());
 
@@ -1357,7 +1312,6 @@ mod tests {
                 remote_head: Some("msg_b".into()),
                 user_message_id: None,
                 parent_message_id: None,
-                outcome: None,
                 request_input_len: 1,
                 request_input_sha256: [1u8; 32],
                 output_unavailable: false,
@@ -1367,18 +1321,17 @@ mod tests {
         };
         store.record([("session:s_b".into(), entry_b)]).unwrap();
         store
-            .mark_sending(
-                "session:s_pending",
-                PendingSend {
-                    lane_id: "resp_p1".into(),
-                    user_message_id: Some("u1".into()),
-                    parent: Some("p0".into()),
-                    chat_id: Some("chat-p".into()),
-                    input_len: 1,
-                    input_sha256: [2u8; 32],
-                    ..PendingSend::default()
-                },
-            )
+            .lease("session:s_pending")
+            .unwrap()
+            .mark_sending(PendingSend {
+                lane_id: "resp_p1".into(),
+                user_message_id: Some("u1".into()),
+                parent: Some("p0".into()),
+                chat_id: Some("chat-p".into()),
+                input_len: 1,
+                input_sha256: [2u8; 32],
+                ..PendingSend::default()
+            })
             .unwrap();
         drop(store);
 

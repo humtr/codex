@@ -199,7 +199,7 @@ impl TurnAssembly {
 
     pub fn apply_event(&mut self, event: StreamEvent) {
         match event {
-            StreamEvent::Activity | StreamEvent::TurnCompleted { .. } => {}
+            StreamEvent::Activity => {}
             StreamEvent::Overflow => {
                 self.lane_overflowed = true;
             }

@@ -78,8 +78,6 @@ pub struct ThreadBinding {
     #[serde(default)]
     pub parent_message_id: Option<String>,
     #[serde(default)]
-    pub outcome: Option<TurnOutcome>,
-    #[serde(default)]
     pub request_input_len: usize,
     #[serde(default)]
     pub request_input_sha256: [u8; 32],
@@ -106,6 +104,43 @@ pub struct ThreadEntry {
     pub native: Option<ThreadBinding>,
     #[serde(default)]
     pub sending: Option<PendingSend>,
+}
+
+impl ThreadEntry {
+    fn chat_claims(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        [
+            (!self.chat_id.is_empty())
+                .then_some((self.chat_id.as_str(), self.account_id.as_deref())),
+            self.sending.as_ref().and_then(|p| {
+                p.chat_id
+                    .as_deref()
+                    .map(|chat| (chat, p.account_id.as_deref()))
+            }),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn core_claims(&self) -> impl Iterator<Item = &str> {
+        [
+            self.core_thread_id.as_deref(),
+            self.sending
+                .as_ref()
+                .and_then(|p| p.core_thread_id.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn conflicts_with(&self, other: &Self) -> bool {
+        self.core_claims()
+            .any(|core| other.core_claims().any(|id| id == core))
+            || self.chat_claims().any(|(chat, account)| {
+                other.chat_claims().any(|(id, owner)| {
+                    chat == id && (account.is_none() || owner.is_none() || account == owner)
+                })
+            })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -139,16 +174,202 @@ pub struct ResponseThreadMap {
 
 pub struct ThreadLease(Arc<ResponseThreadMap>, String);
 
-/// Per-invocation access to the existing row. No independent durable state.
-#[derive(Clone)]
-pub struct PendingBinding {
-    pub threads: Arc<ResponseThreadMap>,
-    pub key: String,
-}
+impl ThreadLease {
+    pub fn entry(&self) -> Option<ThreadEntry> {
+        self.0.get(&self.1)
+    }
 
-impl PendingBinding {
+    /// Persist a pending-send marker before dispatching to AppHost.
+    pub fn mark_sending(&self, pending: PendingSend) -> Result<()> {
+        let Self(store, key) = self;
+        store.update_key(
+            key,
+            |existing| {
+                let mut entry = existing.cloned().unwrap_or_default();
+                if entry.sending.is_some() {
+                    return Err(conflict(
+                        "response_pending_unknown",
+                        "previous transmission is unresolved",
+                    ));
+                }
+                if entry.core_thread_id.is_some()
+                    && pending.core_thread_id.is_some()
+                    && entry.core_thread_id != pending.core_thread_id
+                {
+                    return Err(conflict(
+                        "binding_conflict",
+                        "Core thread binding is write-once",
+                    ));
+                }
+                entry.sending = Some(pending);
+                Ok(Some(entry))
+            },
+            |path| File::open(path)?.sync_all(),
+        )
+    }
+
+    /// Record exact native identity at the dispatch gate and refine it when
+    /// the same operation first receives its conversation ID. Never regress
+    /// a confirmed identity or borrow the predecessor's chat.
     pub fn refine_identity(&self, lane: &str, identity: &DispatchIdentity) -> Result<()> {
-        self.threads.refine_pending(&self.key, lane, identity)
+        let Self(store, key) = self;
+        if !identity.valid() {
+            return Err(conflict(
+                "dispatch_identity_invalid",
+                "native dispatch identity is incomplete",
+            ));
+        }
+        store.update_key(
+            key,
+            |existing| {
+                let mut entry = existing.cloned().ok_or_else(|| {
+                    conflict("response_pending_unknown", "missing original intent")
+                })?;
+                let p = entry
+                    .sending
+                    .as_mut()
+                    .filter(|p| p.lane_id == lane)
+                    .ok_or_else(|| {
+                        conflict("response_pending_unknown", "different pending lane")
+                    })?;
+                if !p.accepts_identity(identity, &entry.chat_id) {
+                    return Err(conflict(
+                        "dispatch_identity_changed",
+                        "native dispatch differs from original intent",
+                    ));
+                }
+                p.chat_id = identity.chat_id.clone();
+                p.account_id = Some(identity.account_id.clone());
+                p.parent = Some(identity.parent_message_id.clone());
+                p.admitted = true;
+                Ok(Some(entry))
+            },
+            |path| File::open(path)?.sync_all(),
+        )
+    }
+
+    /// Clear a pending-send marker ONLY when pre-dispatch rejection is proven for the same lane.
+    pub fn clear_sending(&self, lane_id: &str) -> Result<()> {
+        let Self(store, key) = self;
+        store.update_key(
+            key,
+            |existing| {
+                let Some(mut entry) = existing.cloned() else {
+                    return Err(conflict(
+                        "response_pending_unknown",
+                        "original pending row missing",
+                    ));
+                };
+                if !entry
+                    .sending
+                    .as_ref()
+                    .is_some_and(|p| p.lane_id == lane_id && !p.admitted)
+                {
+                    return Err(conflict(
+                        "response_pending_unknown",
+                        "no matching unadmitted intent to clear",
+                    ));
+                }
+                entry.sending = None;
+                if entry.chat_id.is_empty()
+                    && entry.sending.is_none()
+                    && entry.core_thread_id.is_none()
+                {
+                    Ok(None)
+                } else {
+                    Ok(Some(entry))
+                }
+            },
+            |path| File::open(path)?.sync_all(),
+        )
+    }
+
+    /// The only terminal write for a submitted ordinary Responses operation.
+    /// Live delivery and recovery both compare the exact original intent.
+    pub fn commit_pending(
+        &self,
+        lane: &str,
+        result: &Value,
+        output: Option<&[Value]>,
+        compact_summary_sha256: Option<[u8; 32]>,
+    ) -> Result<ThreadEntry> {
+        let Self(store, key) = self;
+        store.check_key_health(key)?;
+        if !TurnOutcome::parse(result).is_ok_and(TurnOutcome::terminal) || result["lane_id"] != lane
+        {
+            return Err(conflict(
+                "response_pending_unknown",
+                "result is not terminal for the original lane",
+            ));
+        }
+        let identity = DispatchIdentity::from_result(result, lane).ok_or_else(|| {
+            conflict(
+                "dispatch_identity_invalid",
+                "terminal identity is incomplete or invalid",
+            )
+        })?;
+        let chat = identity.chat_id.as_ref().ok_or_else(|| {
+            conflict(
+                "dispatch_identity_invalid",
+                "terminal conversation is unknown",
+            )
+        })?;
+        let mut guard = store.entries.lock().map_err(|_| {
+            ProviderError::internal("response_thread_map_write", "thread map lock poisoned")
+        })?;
+        let entry = guard
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, e)| e)
+            .ok_or_else(|| conflict("response_pending_unknown", "original pending row missing"))?;
+        let p = entry
+            .sending
+            .as_ref()
+            .filter(|p| p.lane_id == lane && p.admitted)
+            .ok_or_else(|| {
+                conflict(
+                    "response_pending_unknown",
+                    "original admission is not proven",
+                )
+            })?;
+        if !p.accepts_identity(&identity, &entry.chat_id) {
+            return Err(conflict(
+                "dispatch_identity_changed",
+                "terminal result contradicts original admission",
+            ));
+        }
+        let core = p
+            .core_thread_id
+            .clone()
+            .or_else(|| entry.core_thread_id.clone());
+        let remote_head = result["remote_head"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(str::to_owned);
+        let projected = output.unwrap_or_default();
+        let next = ThreadEntry {
+            chat_id: chat.clone(),
+            account_id: Some(identity.account_id),
+            project_id: identity.project_id,
+            core_thread_id: core,
+            input_len: p.input_len + projected.len(),
+            prefix_sha256: prefix_extend(p.input_sha256, projected),
+            native: Some(ThreadBinding {
+                response_id: lane.to_owned(),
+                remote_head,
+                user_message_id: Some(identity.user_message_id),
+                parent_message_id: Some(identity.parent_message_id),
+                request_input_len: p.input_len,
+                request_input_sha256: p.input_sha256,
+                output_unavailable: output.is_none(),
+                compact_summary_sha256,
+            }),
+            sending: None,
+        };
+        store.persist_locked(&mut guard, key, Some(next.clone()), |path| {
+            File::open(path)?.sync_all()
+        })?;
+        Ok(next)
     }
 }
 
@@ -258,18 +479,6 @@ pub fn wire_uuid() -> Result<String> {
         &hex[17..20],
         &hex[20..32]
     ))
-}
-
-pub fn control_user_uuid(lane: &str) -> String {
-    let hex = sha256_hex(format!("control-user-v1:{lane}").as_bytes());
-    format!(
-        "{}-{}-4{}-8{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[13..16],
-        &hex[17..20],
-        &hex[20..32]
-    )
 }
 
 fn check_private_file(file: &File) -> io::Result<()> {
@@ -425,7 +634,7 @@ impl ResponseThreadMap {
         let guard = self.entries.lock().ok()?;
         guard
             .iter()
-            .find(|(_, entry)| entry.core_thread_id.as_deref() == Some(core))
+            .find(|(_, entry)| entry.core_claims().any(|id| id == core))
             .map(|(key, _)| key.clone())
     }
 
@@ -504,7 +713,7 @@ impl ResponseThreadMap {
         let existing_core = guard
             .iter()
             .rev()
-            .find(|(_, e)| e.core_thread_id.as_deref() == Some(new_core))
+            .find(|(_, e)| e.core_claims().any(|id| id == new_core))
             .cloned();
         if existing_chat.is_none() && self.corrupt_row_count() > 0 {
             return Err(conflict(
@@ -566,9 +775,32 @@ impl ResponseThreadMap {
         }
 
         let mut next = current_entry.cloned().unwrap_or_default();
-        let key = existing_chat
-            .map(|(k, _)| k)
-            .unwrap_or_else(|| format!("session:{new_core}"));
+        let key = match existing_chat {
+            Some((key, _)) => key,
+            None => {
+                let key = format!("session:{new_core}");
+                if guard.iter().any(|(k, _)| k == &key) {
+                    return Err(conflict(
+                        "binding_conflict",
+                        "Core session row already belongs to another binding",
+                    ));
+                }
+                key
+            }
+        };
+        if self
+            .active
+            .lock()
+            .map_err(|_| {
+                ProviderError::internal("response_thread_map_lock", "thread lease lock poisoned")
+            })?
+            .contains(&key)
+        {
+            return Err(conflict(
+                "response_thread_busy",
+                "cannot change an active Core session binding",
+            ));
+        }
         self.check_key_health(&key)?;
         next.chat_id = chat_id.to_owned();
         next.account_id = live_account
@@ -582,7 +814,6 @@ impl ResponseThreadMap {
                 remote_head: live_head.map(str::to_owned),
                 user_message_id: None,
                 parent_message_id: None,
-                outcome: None,
                 request_input_len: 0,
                 request_input_sha256: [0; 32],
                 output_unavailable: false,
@@ -680,214 +911,6 @@ impl ResponseThreadMap {
             })
         };
         open().map_err(|err| ProviderError::internal("response_thread_map_open", err.to_string()))
-    }
-
-    /// Persist a pending-send marker before dispatching to AppHost.
-    pub fn mark_sending(&self, key: &str, pending: PendingSend) -> Result<()> {
-        self.check_key_health(key)?;
-        self.update_key(
-            key,
-            |existing| {
-                let mut entry = existing.cloned().unwrap_or_default();
-                if entry.sending.is_some() {
-                    return Err(conflict(
-                        "response_pending_unknown",
-                        "previous transmission is unresolved",
-                    ));
-                }
-                if entry.core_thread_id.is_some()
-                    && pending.core_thread_id.is_some()
-                    && entry.core_thread_id != pending.core_thread_id
-                {
-                    return Err(conflict(
-                        "binding_conflict",
-                        "Core thread binding is write-once",
-                    ));
-                }
-                entry.sending = Some(pending);
-                Ok(Some(entry))
-            },
-            |path| File::open(path)?.sync_all(),
-        )
-    }
-
-    /// Record exact native identity at the dispatch gate and refine it when
-    /// the same operation first receives its conversation ID. Never regress
-    /// a confirmed identity or borrow the predecessor's chat.
-    pub fn refine_pending(&self, key: &str, lane: &str, identity: &DispatchIdentity) -> Result<()> {
-        if !identity.valid() {
-            return Err(conflict(
-                "dispatch_identity_invalid",
-                "native dispatch identity is incomplete",
-            ));
-        }
-        self.update_key(
-            key,
-            |existing| {
-                let mut entry = existing.cloned().ok_or_else(|| {
-                    conflict("response_pending_unknown", "missing original intent")
-                })?;
-                let p = entry
-                    .sending
-                    .as_mut()
-                    .filter(|p| p.lane_id == lane)
-                    .ok_or_else(|| {
-                        conflict("response_pending_unknown", "different pending lane")
-                    })?;
-                if !p.accepts_identity(identity, &entry.chat_id) {
-                    return Err(conflict(
-                        "dispatch_identity_changed",
-                        "native dispatch differs from original intent",
-                    ));
-                }
-                p.chat_id = identity.chat_id.clone();
-                p.account_id = Some(identity.account_id.clone());
-                p.parent = Some(identity.parent_message_id.clone());
-                p.admitted = true;
-                Ok(Some(entry))
-            },
-            |path| File::open(path)?.sync_all(),
-        )
-    }
-
-    /// Clear a pending-send marker ONLY when pre-dispatch rejection is proven for the same lane.
-    pub fn clear_sending(&self, key: &str, lane_id: &str) -> Result<()> {
-        self.update_key(
-            key,
-            |existing| {
-                let Some(mut entry) = existing.cloned() else {
-                    return Err(conflict(
-                        "response_pending_unknown",
-                        "original pending row missing",
-                    ));
-                };
-                if !entry
-                    .sending
-                    .as_ref()
-                    .is_some_and(|p| p.lane_id == lane_id && !p.admitted)
-                {
-                    return Err(conflict(
-                        "response_pending_unknown",
-                        "no matching unadmitted intent to clear",
-                    ));
-                }
-                entry.sending = None;
-                if entry.chat_id.is_empty()
-                    && entry.sending.is_none()
-                    && entry.core_thread_id.is_none()
-                {
-                    Ok(None)
-                } else {
-                    Ok(Some(entry))
-                }
-            },
-            |path| File::open(path)?.sync_all(),
-        )
-    }
-
-    /// The only terminal write for a submitted ordinary Responses operation.
-    /// Live delivery and recovery both compare the exact original intent.
-    pub fn commit_pending(
-        &self,
-        key: &str,
-        lane: &str,
-        outcome: TurnOutcome,
-        result: &Value,
-        output: Option<&[Value]>,
-        compact_summary_sha256: Option<[u8; 32]>,
-    ) -> Result<ThreadEntry> {
-        self.check_key_health(key)?;
-        if !outcome.terminal()
-            || TurnOutcome::parse(result).ok() != Some(outcome)
-            || result["lane_id"] != lane
-        {
-            return Err(conflict(
-                "response_pending_unknown",
-                "result is not terminal for the original lane",
-            ));
-        }
-        let identity = DispatchIdentity::from_result(result, lane).ok_or_else(|| {
-            conflict(
-                "dispatch_identity_invalid",
-                "terminal identity is incomplete or invalid",
-            )
-        })?;
-        let chat = identity.chat_id.as_ref().ok_or_else(|| {
-            conflict(
-                "dispatch_identity_invalid",
-                "terminal conversation is unknown",
-            )
-        })?;
-        let mut guard = self.entries.lock().map_err(|_| {
-            ProviderError::internal("response_thread_map_write", "thread map lock poisoned")
-        })?;
-        let entry = guard
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, e)| e)
-            .ok_or_else(|| conflict("response_pending_unknown", "original pending row missing"))?;
-        let p = entry
-            .sending
-            .as_ref()
-            .filter(|p| p.lane_id == lane && p.admitted)
-            .ok_or_else(|| {
-                conflict(
-                    "response_pending_unknown",
-                    "original admission is not proven",
-                )
-            })?;
-        if !p.accepts_identity(&identity, &entry.chat_id) {
-            return Err(conflict(
-                "dispatch_identity_changed",
-                "terminal result contradicts original admission",
-            ));
-        }
-        let core = p
-            .core_thread_id
-            .clone()
-            .or_else(|| entry.core_thread_id.clone());
-        if guard.iter().any(|(k, e)| {
-            k != key
-                && ((e.chat_id == *chat
-                    && e.account_id
-                        .as_ref()
-                        .is_none_or(|id| id == &identity.account_id))
-                    || (core.is_some() && e.core_thread_id == core))
-        }) {
-            return Err(conflict(
-                "binding_conflict",
-                "terminal chat or Core identity already belongs to another binding",
-            ));
-        }
-        let remote_head = result["remote_head"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .map(str::to_owned);
-        let projected = output.unwrap_or_default();
-        let next = ThreadEntry {
-            chat_id: chat.clone(),
-            account_id: Some(identity.account_id),
-            project_id: identity.project_id,
-            core_thread_id: core,
-            input_len: p.input_len + projected.len(),
-            prefix_sha256: prefix_extend(p.input_sha256, projected),
-            native: Some(ThreadBinding {
-                response_id: lane.to_owned(),
-                remote_head,
-                user_message_id: Some(identity.user_message_id),
-                parent_message_id: Some(identity.parent_message_id),
-                outcome: Some(outcome),
-                request_input_len: p.input_len,
-                request_input_sha256: p.input_sha256,
-                output_unavailable: output.is_none(),
-                compact_summary_sha256,
-            }),
-            sending: None,
-        };
-        self.persist_locked(&mut guard, key, Some(next.clone()), |path| {
-            File::open(path)?.sync_all()
-        })?;
-        Ok(next)
     }
 
     /// Resolve a ChatGPT Project ID by name live from the active account (no stale in-memory
@@ -1064,12 +1087,23 @@ impl ResponseThreadMap {
         sync_directory: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<()> {
         let existing_pos = guard.iter().position(|(k, _)| k == key);
+        if next_entry.as_ref().is_some_and(|next| {
+            guard
+                .iter()
+                .any(|(k, entry)| k != key && next.conflicts_with(entry))
+        }) {
+            return Err(conflict(
+                "binding_conflict",
+                "chat or Core identity belongs to another binding or unresolved submission",
+            ));
+        }
         // Evict oldest settled non-pending, non-active one-shot (`response:`) entry if at capacity.
         let mut evict_pos: Option<usize> = None;
         if existing_pos.is_none() && next_entry.is_some() && guard.len() >= MAX_RESPONSE_THREADS {
             let active = self.active.lock().ok();
             let pos = guard.iter().position(|(k, e)| {
                 e.sending.is_none()
+                    && e.core_thread_id.is_none()
                     && !active.as_ref().is_some_and(|a| a.contains(k))
                     && k.starts_with("response:")
             });
@@ -1121,6 +1155,146 @@ impl ResponseThreadMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_binding_claims_both_pending_and_committed_identities_before_dispatch() {
+        use serde_json::json;
+        let store = Arc::new(ResponseThreadMap::default());
+        let first = store.lease("session:first").unwrap();
+        let other = store.lease("session:other").unwrap();
+        assert!(store.lease("session:first").is_err());
+        let pending = |lane: &str, chat: Option<&str>, core: &str| PendingSend {
+            lane_id: lane.into(),
+            chat_id: chat.map(str::to_owned),
+            core_thread_id: Some(core.into()),
+            account_id: Some("account".into()),
+            user_message_id: Some(format!("user-{lane}")),
+            ..PendingSend::default()
+        };
+        let identity = |lane: &str, chat: Option<&str>| DispatchIdentity {
+            account_id: "account".into(),
+            project_id: None,
+            chat_id: chat.map(str::to_owned),
+            user_message_id: format!("user-{lane}"),
+            parent_message_id: "parent".into(),
+        };
+        let terminal = |lane: &str, id: &DispatchIdentity| {
+            let mut value = serde_json::to_value(id).unwrap();
+            value["state"] = json!("settled");
+            value["lane_id"] = json!(lane);
+            value
+        };
+        first
+            .mark_sending(pending("one", Some("old-chat"), "core-one"))
+            .unwrap();
+        assert_eq!(store.core_key("core-one").as_deref(), Some("session:first"));
+        assert!(other
+            .mark_sending(pending("two", Some("old-chat"), "core-two"))
+            .is_err());
+        assert!(other
+            .mark_sending(pending("two", Some("different-chat"), "core-one"))
+            .is_err());
+        let old = identity("one", Some("old-chat"));
+        first.refine_identity("one", &old).unwrap();
+        first
+            .commit_pending("one", &terminal("one", &old), None, None)
+            .unwrap();
+
+        first
+            .mark_sending(pending("next", None, "core-one"))
+            .unwrap();
+        first
+            .refine_identity("next", &identity("next", None))
+            .unwrap();
+        let new = identity("next", Some("new-chat"));
+        first.refine_identity("next", &new).unwrap();
+        assert!(other
+            .mark_sending(pending("two", Some("old-chat"), "core-two"))
+            .is_err());
+        assert!(other
+            .mark_sending(pending("two", Some("new-chat"), "core-two"))
+            .is_err());
+        assert!(other.entry().is_none());
+        first
+            .commit_pending("next", &terminal("next", &new), None, None)
+            .unwrap();
+        other
+            .mark_sending(pending("two", Some("old-chat"), "core-two"))
+            .unwrap();
+        assert!(store
+            .bind_chat_conditional(
+                "third-chat",
+                Some("account"),
+                None,
+                Some("head"),
+                Some("account"),
+                None,
+                Some("head"),
+                None,
+                "other"
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn explicit_attachment_cannot_overwrite_a_reserved_core_row() {
+        let store = Arc::new(ResponseThreadMap::default());
+        let lease = store.lease("session:core").unwrap();
+        assert!(store
+            .bind_chat_conditional(
+                "chat",
+                Some("account"),
+                None,
+                Some("head"),
+                Some("account"),
+                None,
+                Some("head"),
+                None,
+                "core"
+            )
+            .is_err());
+        assert!(lease.entry().is_none());
+        drop(lease);
+        assert!(store
+            .bind_chat_conditional(
+                "chat",
+                Some("account"),
+                None,
+                Some("head"),
+                Some("account"),
+                None,
+                Some("head"),
+                None,
+                "core"
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn capacity_evicts_only_unbound_one_shots_not_core_bindings() {
+        let store = Arc::new(ResponseThreadMap::default());
+        let rows = (0..MAX_RESPONSE_THREADS).map(|n| {
+            (
+                format!("response:{n}"),
+                ThreadEntry {
+                    chat_id: format!("chat-{n}"),
+                    core_thread_id: (n != 1).then(|| format!("core-{n}")),
+                    ..ThreadEntry::default()
+                },
+            )
+        });
+        store.record(rows).unwrap();
+        let lease = store.lease("response:new").unwrap();
+        lease
+            .mark_sending(PendingSend {
+                lane_id: "new".into(),
+                ..PendingSend::default()
+            })
+            .unwrap();
+        assert!(store.get("response:0").is_some());
+        assert!(store.get("response:1").is_none());
+        assert!(lease.entry().unwrap().sending.is_some());
+    }
 
     #[test]
     fn row_owner_drop_releases_lock_even_with_retained_file_description() {

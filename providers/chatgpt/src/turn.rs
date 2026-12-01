@@ -522,19 +522,6 @@ impl TurnPlan {
 
         let (mut base_len, mut base_digest, mut tail, parent) = if let Some(entry) = previous {
             if let Some(state) = entry.native.as_ref() {
-                if state.outcome.is_some_and(|outcome| {
-                    !matches!(
-                        outcome,
-                        crate::driver::TurnOutcome::Settled
-                            | crate::driver::TurnOutcome::Stopped
-                            | crate::driver::TurnOutcome::Failed
-                    )
-                }) {
-                    return Err(ProviderError::bad_request(
-                        "native_reconciliation_required",
-                        "stored operation is not proven terminal",
-                    ));
-                }
                 if explicit_previous.is_some_and(|id| id != state.response_id) {
                     return Err(ProviderError::bad_request(
                         "previous_response_unavailable",

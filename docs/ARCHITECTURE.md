@@ -17,8 +17,11 @@ for the next implementation closure.
 
 On development branch `work/provider-lifecycle-20261202`, the core
 lifecycle checkpoints use one native owner outcome, the existing binding
-row, one monotonic identity refinement/commit boundary and one Responses
-observation/delivery lifetime. The ordinary model path never discovers
+row, one session-lease-owned identity refinement/commit boundary and one
+Responses observation/delivery lifetime. The row write enforces uniqueness
+of both committed and pending chat/Core claims; no separate chat lease,
+pending-binding capability or persisted terminal outcome. One driver send
+method serves streaming and nonstreaming; no unused completion event. The ordinary model path never discovers
 MCP connectors or sends Orch-specific wake events. Provider owns the pure
 wire vocabulary in `providers/chatgpt/src/chatgpt_control.rs`; optional
 consumers import that contract, not the reverse. Explicit connector

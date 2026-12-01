@@ -110,6 +110,9 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     native completion reason `done` supplies exact-stream end evidence;
     `eof`/`aborted` or an unrecognized reason alone does not. Require consistent
     original identity and positive terminal evidence, not a callback name.
+    Unknown results preserve actual errors and Retry-After without
+    fabricating admission identity. No separate terminal notification or
+    stored outcome is needed to duplicate that evidence.
     Reuse the AppHost's original-stream recovery; no Provider resend.
     Message completion, partial completion, an interim
     report, recap, `Worked`/`Stopped thinking`, an inactive conversation stream,
@@ -196,20 +199,24 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     effects. No second renderer or modification of official client files.
     Raw remote history is unchanged; projection failure is not remote failure.
   - **Delivery and recovery:** Retain the existing atomic per-session
-    `PendingSend` and binding ownership. Before possible dispatch persist the
-    original lane, submitted user/parent identity and input digest; bind
-    the actual resolved account/project/chat identity when known in that
-    same record. Retain the pre-invocation intent; refine that row at the
+    `PendingSend` and binding ownership under one existing session lease.
+    Before possible dispatch persist the original lane, user anchor and
+    input digest; refine the actual resolved account/project/chat/parent
+    identity when known in that same record. Retain the pre-invocation intent; refine that row at the
     qualified native awaited first-dispatch boundary before a single
     exact-generation/lane acknowledgement. No initial fetch before the
     required durable acknowledgement on a qualified native path; missing
     or violated hooks leave effects unresolved, never authorize replay.
-    No second prepared-operation store. Control callers retain their own
+    A lost ACK reply preserves observation of that original operation,
+    not another ACK or send. No second prepared-operation store. Control callers retain their own
     existing receipt/dispatch intent, not another Provider ledger. Existing
     `bindings/<sha256(key)>.json` storage (0600, bounded 16 KiB/row,
     256 rows/1 MiB total, process-lifetime `response_threads.lock`) is the
-    sole durable Provider continuation authority. Preserve row uniqueness,
-    protected current bindings and proven pre-dispatch-only clearing.
+    sole durable Provider continuation authority. The same row-write
+    boundary enforces committed and pending chat/Core uniqueness; no
+    separate chat lease or reservation namespace. Preserve protected
+    bindings, including attached one-shot rows, and proven
+    pre-dispatch-only clearing.
     Reconcile original identity/outcome on detach, loss, restart or error,
     including exact remote graph evidence when available. Persist confirmed
     settlement and output availability before final delivery; if identity
@@ -218,10 +225,12 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     migration of retired experimental state or duplicate execution journal.
     A proven terminal operation may lack an authoritative head: preserve its
     original anchor and resolve the head in the existing next-continuation
-    graph read, never substitute a visible answer ID. Preserve verified
+    graph read, never substitute a visible answer ID. Recorded-head and
+    original-anchor continuations use the same later-turn proof and sync. Preserve verified
     continuation and compaction; local output failure must not strand a
-    proven completed remote operation. Commit before output, not as proof
-    of client consumption; reconcile the actual native transcript without
+    proven completed remote operation. Commit before output and release
+    the session lease before final HTTP delivery, not as proof of client
+    consumption; reconcile the actual native transcript without
     sending prior assistant history as new input.
   - The stream emits 12-second SSE keepalives, configurable upstream
     inactivity limit (`[server] sse_idle_secs`, default 660s, range
