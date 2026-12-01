@@ -69,10 +69,16 @@ old gate.
   rewrites preserve the already published transcript and append a correction;
   late progress is settled before the authoritative final item. The existing
   renderer supports bounded literal-array loops and grouped safe integers.
-  Local Provider tests: 104 passed under each of umasks 022 and 077 (one
+  Local Provider tests: 108 passed under each of umasks 022 and 077 (one
   explicitly ignored native fixture run separately); Node page-driver:
-  27 passed; formatting, strict locked offline clippy, doc links/anchors
-  (24 documents) and doc-checker tests (6) passed. The isolated official
+  27 passed; AppHost Python: 8 passed; formatting, strict locked offline
+  clippy, doc links/anchors (24 documents) and doc-checker tests (6) passed.
+  Additional counterexamples found that late progress was buffered and a
+  16,952-byte static iteration expanded to 4,194,304 bytes. Live progress
+  now interrupts the provisional answer immediately, and shared evaluated
+  local payloads have a bounded cloning budget (the same input projects to
+  1,049,184 bytes including explicit fallbacks). The interrupted answer
+  remains buffered until final settlement to avoid duplicate prefixes. The isolated official
   installed Codex CLI with a mock Provider driver verified provisional
   output, late commentary, final item, exact `-o` output and session log.
   An earlier version failed the native `-o` assertion when progress followed

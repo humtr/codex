@@ -1085,6 +1085,50 @@ mod tests {
     }
 
     #[test]
+    fn late_progress_is_live_and_the_settled_answer_is_last() {
+        let mut enc = ResponsesEncoder::new("resp_late".into(), "model".into());
+        let mut assembly = TurnAssembly::default();
+        let _ = enc.start();
+        let answer = |text: &str| StreamEvent::ItemUpsert {
+            item_id: "answer:live".into(),
+            item_kind: StreamItemKind::Answer,
+            text: text.into(),
+            committed: false,
+            streamable: true,
+        };
+        assembly.apply_event(answer("Provisional"));
+        assert!(enc
+            .flush_ready(&mut assembly)
+            .unwrap()
+            .iter()
+            .any(|f| f["delta"] == "Provisional"));
+        assembly.apply_event(StreamEvent::ItemUpsert {
+            item_id: "late".into(),
+            item_kind: StreamItemKind::Commentary,
+            text: "More work".into(),
+            committed: true,
+            streamable: false,
+        });
+        let frames = enc.flush_ready(&mut assembly).unwrap();
+        assert!(frames.iter().any(|f| f["delta"] == "More work"));
+        assert!(frames.iter().any(
+            |f| f["type"] == "response.output_item.done" && f["item"]["phase"] == "commentary"
+        ));
+        assembly.apply_event(answer("Provisional extended"));
+        assert!(enc.flush_ready(&mut assembly).unwrap().is_empty());
+        let settled = json!({"state":"settled","items":[
+            {"id":"late","kind":"commentary","text":"More work"},
+            {"id":"final","kind":"answer","text":"Authoritative final"}
+        ]});
+        assembly.reconcile_settled(&settled).unwrap();
+        let (_, response) = enc.finish(&mut assembly, &settled).unwrap();
+        let items = response["output"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1]["content"][0]["text"], "More work");
+        assert_eq!(items[2]["content"][0]["text"], "Authoritative final");
+    }
+
+    #[test]
     fn exact_output_does_not_stream_provisional_text() {
         let mut enc = ResponsesEncoder::new("resp_exact".into(), "model".into());
         let mut assembly = TurnAssembly::new(true);

@@ -133,8 +133,10 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
       and explicitly supported references/operations may be interpreted; no
       arbitrary script, network access, callbacks, tools, or UI actions.
       Bounded local literal-array iteration (including index and empty branches)
-      and deterministic grouping of safe integer values are supported; unknown
-      iteration sources and unsupported operations retain explicit fallbacks.
+      and deterministic grouping of safe integer values are supported. Evaluated
+      local payload cloning shares a 1 MiB budget per projection, in addition to
+      bounded iteration work; unknown or over-budget expressions retain explicit
+      fallbacks.
       Controls are static unless an actual upstream-owned interaction exists.
       Raw AppHost history, reasoning and tool payloads are unchanged.
     - Full AppHost reasoning emitted by the model (`thoughts[*]` entries with
@@ -165,9 +167,10 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     that changes already-published text waits for settlement and appends an
     explicit correction with the settled answer, rather than invalidating a
     completed remote turn. If later progress arrives after publication of an
-    answer, close the provisional segment, deliver the progress, then emit
-    the settled answer as the last item so the native CLI final-output file
-    remains correct. The local transcript is append-only and is not a
+    answer, close the provisional segment immediately and deliver the progress
+    live. Further snapshots of that interrupted answer remain buffered until
+    the settled answer is emitted as the last item, so the native CLI
+    final-output file remains correct without repeated answer prefixes. The local transcript is append-only and is not a
     mirror of remote message text or ordering. Exact utility, compaction and
     structured output remains buffered. The 1 MiB UTF-8 bound applies to the
     settled answer; oversized revisable snapshots are not published. A turn

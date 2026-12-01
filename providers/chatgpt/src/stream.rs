@@ -346,8 +346,12 @@ impl TurnAssembly {
         }
 
         // Drop all uncommitted drafts; only settled authoritative items enter final output.
-        self.items
-            .retain(|item| item.state != ContentState::Mutable);
+        self.items.retain(|item| {
+            item.state != ContentState::Mutable
+                && !(item.state == ContentState::Streaming
+                    && item.emitted
+                    && matches!(item.content, AssembledContent::Answer(_)))
+        });
         let live_id = self
             .items
             .iter()
@@ -630,6 +634,48 @@ impl ResponsesEncoder {
 
     pub fn flush_ready(&mut self, assembly: &mut TurnAssembly) -> Result<Vec<Value>> {
         let mut frames = vec![];
+        // A published answer must yield to real progress, but the native CLI
+        // requires the settled answer to remain its last assistant message.
+        let ready_progress = assembly.items.iter().any(|item| {
+            !item.emitted
+                && item.state != ContentState::Mutable
+                && !matches!(item.content, AssembledContent::Answer(_))
+        });
+        if ready_progress
+            && self
+                .open
+                .as_ref()
+                .is_some_and(|open| open.part_id.is_some() && open.item["phase"] == "final_answer")
+        {
+            let index = self.completed_output.len();
+            let open = self.open.as_mut().unwrap();
+            let notice = "\n\n[Final reply follows subsequent progress.]";
+            frames.push(open.frame(index, "delta", "delta", json!(notice)));
+            open.text.push_str(notice);
+            // The provisional item is published once. Further snapshots of
+            // it stay buffered until the settled answer replaces the draft.
+            for item in &mut assembly.items {
+                if open.part_id.as_ref() == Some(&item.id) && item.state == ContentState::Streaming
+                {
+                    item.emitted = true;
+                }
+            }
+            self.complete_part(&mut frames);
+        }
+        let active = self
+            .open
+            .as_ref()
+            .and_then(|open| open.part_id.as_ref())
+            .cloned();
+        assembly.items.sort_by_key(|item| {
+            if Some(&item.id) == active.as_ref() {
+                0
+            } else if matches!(item.content, AssembledContent::Answer(_)) {
+                2
+            } else {
+                1
+            }
+        });
         for item in &mut assembly.items {
             if item.emitted || item.state == ContentState::Mutable {
                 continue;
@@ -738,46 +784,7 @@ impl ResponsesEncoder {
         assembly: &mut TurnAssembly,
         settled: &Value,
     ) -> Result<(Vec<Value>, Value)> {
-        // A native CLI treats the last assistant message as the final output
-        // (-o). If progress arrived after an answer was already published,
-        // close that provisional segment before progress, then emit the settled
-        // answer as the final item. Never overwrite or reorder published frames.
-        let mut provisional = vec![];
-        let has_late_progress = assembly
-            .items
-            .iter()
-            .any(|item| !item.emitted && !matches!(item.content, AssembledContent::Answer(_)));
-        if has_late_progress
-            && self
-                .open
-                .as_ref()
-                .is_some_and(|open| open.part_id.is_some() && open.item["phase"] == "final_answer")
-        {
-            let index = self.completed_output.len();
-            let open = self.open.as_mut().unwrap();
-            let notice = "\n\n[Final reply follows subsequent progress.]";
-            provisional.push(open.frame(index, "delta", "delta", json!(notice)));
-            open.text.push_str(notice);
-            self.complete_part(&mut provisional);
-        }
-        // Prioritize an already-open item so no blocked progress is stranded.
-        // All remaining answers follow progress, preserving local item order.
-        let active = self
-            .open
-            .as_ref()
-            .and_then(|open| open.part_id.as_ref())
-            .cloned();
-        assembly.items.sort_by_key(|item| {
-            if Some(&item.id) == active.as_ref() {
-                0
-            } else if matches!(item.content, AssembledContent::Answer(_)) {
-                2
-            } else {
-                1
-            }
-        });
-        let mut frames: Vec<Value> = provisional.into_iter().map(|v| self.stamp(v)).collect();
-        frames.extend(self.flush_ready(assembly)?);
+        let mut frames = self.flush_ready(assembly)?;
         let mut closing = vec![];
         self.close_open(&mut closing);
         let usage = &settled["usage"];

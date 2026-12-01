@@ -48,6 +48,7 @@ fn project(input: &str, streaming: bool) -> String {
         locals: Vec::new(),
         repeat_budget: 256,
         repeat_bytes: 1024 * 1024,
+        expansion_bytes: 1024 * 1024,
     };
     let mut out = String::with_capacity(input.len());
     while parser.pos < input.len() {
@@ -249,7 +250,30 @@ fn split_top(s: &str, delimiter: char) -> Vec<&str> {
     parts
 }
 
+// Charge cloned local payloads before allocating them. A small expression
+// can otherwise expand a large literal repeatedly (or exponentially through
+// aliases). Unsupported/over-budget references retain their expression.
+fn payload_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) => 5,
+        Value::Number(s) | Value::String(s) | Value::Unknown(s) => s.len(),
+        Value::Array(items) => items.iter().fold(2usize, |n, v| {
+            n.saturating_add(payload_bytes(v)).saturating_add(2)
+        }),
+        Value::Object(fields) => fields.iter().fold(2usize, |n, (k, v)| {
+            n.saturating_add(k.len())
+                .saturating_add(payload_bytes(v))
+                .saturating_add(4)
+        }),
+    }
+}
+
+#[cfg(test)]
 fn eval(s: &str, locals: &Locals, depth: usize) -> Value {
+    eval_bounded(s, locals, depth, &mut (1024 * 1024))
+}
+
+fn eval_bounded(s: &str, locals: &Locals, depth: usize, budget: &mut usize) -> Value {
     let s = s.trim();
     let unknown = || Value::Unknown(s.to_owned());
     // Stack safety: never discard the original expression on fallback.
@@ -298,7 +322,7 @@ fn eval(s: &str, locals: &Locals, depth: usize) -> Value {
         return Value::Array(
             parts
                 .into_iter()
-                .map(|p| eval(p, locals, depth + 1))
+                .map(|p| eval_bounded(p, locals, depth + 1, budget))
                 .collect(),
         );
     }
@@ -323,12 +347,12 @@ fn eval(s: &str, locals: &Locals, depth: usize) -> Value {
             if fields.iter().any(|(k, _)| k == &key) {
                 return unknown();
             }
-            fields.push((key, eval(pair[1], locals, depth + 1)));
+            fields.push((key, eval_bounded(pair[1], locals, depth + 1, budget)));
         }
         return Value::Object(fields);
     }
     if s.starts_with('(') && balanced(s) == Some(s.len()) {
-        return eval(&s[1..s.len() - 1], locals, depth + 1);
+        return eval_bounded(&s[1..s.len() - 1], locals, depth + 1, budget);
     }
     // Only a single unambiguous top-level operation is interpreted. Do not
     // approximate JS coercion, precedence, associativity or object identity.
@@ -359,8 +383,8 @@ fn eval(s: &str, locals: &Locals, depth: usize) -> Value {
         }
     }
     if let Some((i, op)) = operation {
-        let a = eval(&s[..i], locals, depth + 1);
-        let b = eval(&s[i + op.len()..], locals, depth + 1);
+        let a = eval_bounded(&s[..i], locals, depth + 1, budget);
+        let b = eval_bounded(&s[i + op.len()..], locals, depth + 1, budget);
         if matches!(op, " === " | " !== ") {
             let equal = match (&a, &b) {
                 (Value::Unknown(_) | Value::Array(_) | Value::Object(_), _)
@@ -388,12 +412,12 @@ fn eval(s: &str, locals: &Locals, depth: usize) -> Value {
         return unknown();
     }
     if let Some(rhs) = s.strip_prefix('!') {
-        if let Value::Bool(b) = eval(rhs, locals, depth + 1) {
+        if let Value::Bool(b) = eval_bounded(rhs, locals, depth + 1, budget) {
             return Value::Bool(!b);
         }
     }
     if let Some(receiver) = s.strip_suffix(".toLocaleString()") {
-        if let Value::Number(number) = eval(receiver, locals, depth + 1) {
+        if let Value::Number(number) = eval_bounded(receiver, locals, depth + 1, budget) {
             if let Ok(n) = number.parse::<i64>() {
                 if n.unsigned_abs() <= 9_007_199_254_740_991 {
                     let digits = n.unsigned_abs().to_string();
@@ -412,19 +436,18 @@ fn eval(s: &str, locals: &Locals, depth: usize) -> Value {
     }
     let n = local_name_len(s);
     if let Some((_, value)) = locals.iter().rev().find(|(key, _)| key == &s[..n]) {
-        let mut value = value.clone();
+        let mut value = value;
         let mut tail = &s[n..];
         while !tail.is_empty() {
             if let Some(rest) = tail.strip_prefix('.') {
                 let n = local_name_len(rest);
                 value = match value {
-                    Value::Object(fields) => fields
-                        .into_iter()
-                        .find(|(k, _)| k == &rest[..n])
-                        .map(|(_, v)| v)
-                        .unwrap_or_else(unknown),
-                    Value::Array(items) if &rest[..n] == "length" => {
-                        Value::Number(items.len().to_string())
+                    Value::Object(fields) => match fields.iter().find(|(k, _)| k == &rest[..n]) {
+                        Some((_, v)) => v,
+                        None => return unknown(),
+                    },
+                    Value::Array(items) if &rest[..n] == "length" && rest.len() == n => {
+                        return Value::Number(items.len().to_string())
                     }
                     _ => return unknown(),
                 };
@@ -434,9 +457,10 @@ fn eval(s: &str, locals: &Locals, depth: usize) -> Value {
                     return unknown();
                 };
                 value = match (value, tail[1..n - 1].trim().parse::<usize>()) {
-                    (Value::Array(items), Ok(index)) => {
-                        items.get(index).cloned().unwrap_or_else(unknown)
-                    }
+                    (Value::Array(items), Ok(index)) => match items.get(index) {
+                        Some(v) => v,
+                        None => return unknown(),
+                    },
                     _ => return unknown(),
                 };
                 tail = &tail[n..];
@@ -444,7 +468,12 @@ fn eval(s: &str, locals: &Locals, depth: usize) -> Value {
                 return unknown();
             }
         }
-        return value;
+        let bytes = payload_bytes(value);
+        if bytes > *budget {
+            return unknown();
+        }
+        *budget -= bytes;
+        return value.clone();
     }
     unknown()
 }
@@ -647,7 +676,7 @@ enum Context {
     Svg,
 }
 
-fn attrs(mut s: &str, locals: &Locals) -> Vec<(String, Value)> {
+fn attrs(mut s: &str, locals: &Locals, budget: &mut usize) -> Vec<(String, Value)> {
     let mut result = Vec::new();
     loop {
         s = s.trim_start();
@@ -672,7 +701,7 @@ fn attrs(mut s: &str, locals: &Locals) -> Vec<(String, Value)> {
                     result.push((key.into(), Value::Unknown(s.into())));
                     break;
                 };
-                value = eval(&s[1..n - 1], locals, 0);
+                value = eval_bounded(&s[1..n - 1], locals, 0, budget);
                 s = &s[n..];
             } else {
                 let n = s.find(char::is_whitespace).unwrap_or(s.len());
@@ -693,6 +722,7 @@ struct Parser<'a> {
     locals: Locals,
     repeat_budget: usize,
     repeat_bytes: usize,
+    expansion_bytes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -908,7 +938,10 @@ impl<'a> Parser<'a> {
                         let key = key.trim();
                         let val = val.trim().trim_end_matches(';');
                         if local_ident(key) {
-                            self.locals.push((key.into(), eval(val, &self.locals, 0)));
+                            self.locals.push((
+                                key.into(),
+                                eval_bounded(val, &self.locals, 0, &mut self.expansion_bytes),
+                            ));
                             return Some(vec![]);
                         }
                         if let (Some(keys), Some(initial)) = (
@@ -919,8 +952,15 @@ impl<'a> Parser<'a> {
                             if let Some(k) =
                                 keys.split(',').next().filter(|k| local_ident(k.trim()))
                             {
-                                self.locals
-                                    .push((k.trim().into(), eval(initial, &self.locals, 0)));
+                                self.locals.push((
+                                    k.trim().into(),
+                                    eval_bounded(
+                                        initial,
+                                        &self.locals,
+                                        0,
+                                        &mut self.expansion_bytes,
+                                    ),
+                                ));
                                 return Some(vec![]);
                             }
                         }
@@ -930,7 +970,7 @@ impl<'a> Parser<'a> {
                     "[Unavailable declaration: {body}]"
                 ))]);
             }
-            let v = eval(expr, &self.locals, 0);
+            let v = eval_bounded(expr, &self.locals, 0, &mut self.expansion_bytes);
             let root = local_name_len(expr);
             let local = root > 0 && self.locals.iter().any(|(key, _)| key == &expr[..root]);
             let member = root > 0
@@ -968,7 +1008,11 @@ impl<'a> Parser<'a> {
         let end = tag_end(s)?;
         let raw = s[1 + n..end - 1].trim();
         let closed = raw.ends_with('/');
-        let attributes = attrs(raw.strip_suffix('/').unwrap_or(raw), &self.locals);
+        let attributes = attrs(
+            raw.strip_suffix('/').unwrap_or(raw),
+            &self.locals,
+            &mut self.expansion_bytes,
+        );
         self.pos += end;
         let mut children = Vec::new();
         if !closed && !matches!(name, "divider" | "spacer" | "icon" | "slider") {
@@ -1030,7 +1074,7 @@ impl<'a> Parser<'a> {
             return None;
         }
         let saved = self.locals.clone();
-        let values = eval(source, &saved, 0);
+        let values = eval_bounded(source, &saved, 0, &mut self.expansion_bytes);
         let known = matches!(values, Value::Array(_));
         let values = match values {
             Value::Array(values) => values,
@@ -1043,7 +1087,11 @@ impl<'a> Parser<'a> {
         let mut body_end = body_start;
         let mut next_index = values.len();
         for i in 0..values.len().max(1) {
-            if i > 0 && (self.repeat_budget == 0 || self.repeat_bytes < body_end - body_start) {
+            if i > 0
+                && (self.repeat_budget == 0
+                    || self.expansion_bytes == 0
+                    || self.repeat_bytes < body_end - body_start)
+            {
                 next_index = i;
                 break;
             }
@@ -1149,7 +1197,9 @@ impl<'a> Parser<'a> {
         let mut result = Vec::new();
         let mut ambiguous = false;
         for (condition, nodes) in branches {
-            let choice = condition.map_or(Value::Bool(true), |c| eval(c, &self.locals, 0));
+            let choice = condition.map_or(Value::Bool(true), |c| {
+                eval_bounded(c, &self.locals, 0, &mut self.expansion_bytes)
+            });
             match choice {
                 Value::Bool(false) => {}
                 Value::Bool(true) => {
@@ -1387,6 +1437,34 @@ mod parser_tests {
             render_for_codex_tui("{#each [1,2] as n}{#each [3,4] as k}{n}{k} {/each}{/each}"),
             "13 14 23 24 "
         );
+    }
+
+    #[test]
+    fn literal_expansion_budget_applies_to_shared_values_and_aliases() {
+        let input = format!(
+            "{{@body const payload = \"{}\"}}{{#each [{}] as i}}{{payload}}{{/each}}",
+            "x".repeat(16_384),
+            vec!["1"; 256].join(","),
+        );
+        let rendered = render_for_codex_tui(&input);
+        assert!(
+            rendered.len() <= 1024 * 1024 + input.len(),
+            "{}",
+            rendered.len()
+        );
+        assert!(
+            rendered.contains("Unavailable: payload")
+                || rendered.contains("Remaining iteration values")
+        );
+        assert_eq!(render_stream_prefix(&input), rendered);
+        let literal = "y".repeat(100_000);
+        let aliased = format!(
+            "{{@body const x = \"{literal}\"}}{{@body const a = [x,x,x,x,x,x,x,x,x,x,x,x]}}{{a}}"
+        );
+        let rendered = render_for_codex_tui(&aliased);
+        assert!(rendered.len() < 1024 * 1024 + aliased.len());
+        assert!(rendered.contains("Unavailable"));
+        assert_eq!(render_stream_prefix(&aliased), rendered);
     }
 
     #[test]
