@@ -3159,4 +3159,100 @@ wire_api = "responses"
         assert_eq!(sent["project_id"], "proj-dual");
         assert_eq!(sent["native_candidate"]["parent_message_id"], "node-app-1");
     }
+
+    #[tokio::test]
+    async fn project_name_lookup_prefers_unique_exact_case_before_ci_ambiguity() {
+        struct CaseProjectsDriver;
+        impl DriverBackend for CaseProjectsDriver {
+            fn host_running(&self) -> BoxFuture<'_, bool> {
+                Box::pin(async { true })
+            }
+            fn status(&self) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"ok"})) })
+            }
+            fn list_chats(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"ok","chats":[]})) })
+            }
+            fn read_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"ok"})) })
+            }
+            fn rename_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"ok"})) })
+            }
+            fn list_projects(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async {
+                    Ok(json!({
+                        "state": "ok",
+                        "projects": [
+                            {"id": "p-cap", "name": "Codex"},
+                            {"id": "p-low", "name": "codex"},
+                            {"id": "p-dup1", "name": "Dup"},
+                            {"id": "p-dup2", "name": "Dup"}
+                        ]
+                    }))
+                })
+            }
+            fn read_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"ok"})) })
+            }
+            fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"ok","project_id":"p-new"})) })
+            }
+            fn send_message(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"settled"})) })
+            }
+            fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"settled"})) })
+            }
+            fn stop_generation(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"stopped"})) })
+            }
+            fn viewer_info(&self) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"ok"})) })
+            }
+            fn restart_host(&self) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"ok"})) })
+            }
+            fn list_connectors(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"ok"})) })
+            }
+            fn register_connector(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"ok"})) })
+            }
+            fn refresh_connector(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({"state":"ok"})) })
+            }
+        }
+
+        let map = crate::responses::ResponseThreadMap::default();
+        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver);
+        assert_eq!(
+            map.resolve_project_by_name_scoped(&drv, "acct", "Codex", None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("p-cap")
+        );
+        assert_eq!(
+            map.resolve_project_by_name_scoped(&drv, "acct", "codex", None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("p-low")
+        );
+        assert_eq!(
+            map.resolve_project_by_name_scoped(&drv, "acct", "CODEX", None)
+                .await
+                .unwrap_err()
+                .code,
+            "project_name_ambiguous"
+        );
+        assert_eq!(
+            map.resolve_project_by_name_scoped(&drv, "acct", "Dup", None)
+                .await
+                .unwrap_err()
+                .code,
+            "project_name_ambiguous"
+        );
+    }
 }

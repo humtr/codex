@@ -739,13 +739,14 @@ impl ResponseThreadMap {
         if let Ok(guard) = self.projects.lock() {
             if let Some(id) = guard
                 .by_account_lower_name
-                .get(&(account_scope.to_owned(), lower.clone()))
+                .get(&(account_scope.to_owned(), trimmed.to_owned()))
             {
                 return Ok(Some(id.clone()));
             }
         }
         let mut cursor: Option<String> = None;
-        let mut matched: Vec<String> = Vec::new();
+        let mut exact_matched: Vec<String> = Vec::new();
+        let mut ci_matched: Vec<String> = Vec::new();
         for _ in 0..8 {
             let mut req = json!({ "limit": 100 });
             if let Some(c) = &cursor {
@@ -759,27 +760,26 @@ impl ResponseThreadMap {
                 ));
             }
             if let Some(arr) = res.get("projects").and_then(Value::as_array) {
-                if let Ok(mut guard) = self.projects.lock() {
-                    for project in arr {
-                        let pid = project
-                            .get("project_id")
-                            .or_else(|| project.get("id"))
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty());
-                        let pname = project
-                            .get("name")
-                            .or_else(|| project.get("title"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|n| !n.is_empty());
-                        if let (Some(pid), Some(pname)) = (pid, pname) {
-                            let pl = pname.to_ascii_lowercase();
-                            if pl == lower && !matched.iter().any(|m| m == pid) {
-                                matched.push(pid.to_owned());
-                            }
-                            guard
-                                .by_account_lower_name
-                                .insert((account_scope.to_owned(), pl), pid.to_owned());
+                for project in arr {
+                    let pid = project
+                        .get("project_id")
+                        .or_else(|| project.get("id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty());
+                    let pname = project
+                        .get("name")
+                        .or_else(|| project.get("title"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty());
+                    if let (Some(pid), Some(pname)) = (pid, pname) {
+                        if pname == trimmed && !exact_matched.iter().any(|m| m == pid) {
+                            exact_matched.push(pid.to_owned());
+                        }
+                        if pname.to_ascii_lowercase() == lower
+                            && !ci_matched.iter().any(|m| m == pid)
+                        {
+                            ci_matched.push(pid.to_owned());
                         }
                     }
                 }
@@ -794,19 +794,29 @@ impl ResponseThreadMap {
                 break;
             }
         }
-        if matched.len() == 1 {
-            return Ok(Some(matched.remove(0)));
-        }
-        if matched.len() > 1 {
+        if exact_matched.len() == 1 {
+            let pid = exact_matched.remove(0);
             if let Ok(mut guard) = self.projects.lock() {
                 guard
                     .by_account_lower_name
-                    .remove(&(account_scope.to_owned(), lower));
+                    .insert((account_scope.to_owned(), trimmed.to_owned()), pid.clone());
             }
+            return Ok(Some(pid));
+        }
+        if exact_matched.len() > 1 || (exact_matched.is_empty() && ci_matched.len() > 1) {
             return Err(conflict(
                 "project_name_ambiguous",
                 "multiple ChatGPT projects share this name; specify project_id explicitly",
             ));
+        }
+        if exact_matched.is_empty() && ci_matched.len() == 1 {
+            let pid = ci_matched.remove(0);
+            if let Ok(mut guard) = self.projects.lock() {
+                guard
+                    .by_account_lower_name
+                    .insert((account_scope.to_owned(), trimmed.to_owned()), pid.clone());
+            }
+            return Ok(Some(pid));
         }
         if cursor.is_some() {
             return Err(ProviderError::unavailable(
@@ -833,7 +843,7 @@ impl ResponseThreadMap {
         if let Ok(mut guard) = self.projects.lock() {
             guard
                 .by_account_lower_name
-                .insert((account_scope.to_owned(), lower), pid.clone());
+                .insert((account_scope.to_owned(), trimmed.to_owned()), pid.clone());
         }
         Ok(Some(pid))
     }
