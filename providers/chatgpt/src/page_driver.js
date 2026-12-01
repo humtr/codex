@@ -1053,13 +1053,30 @@
     if (messages.length > limit) {
       messages = messages.slice(messages.length - limit);
     }
+    let accountId = cachedAccountId || null;
+    if (opts.verify_account && !accountId) {
+      const me = await apiFetch("/me");
+      if (me.ok && me.json) {
+        const orgs = me.json.orgs && Array.isArray(me.json.orgs.data) ? me.json.orgs.data : [];
+        const personalOrg = orgs.find((o) => o.is_personal) || orgs[0] || null;
+        accountId = personalOrg?.id || me.json.account_id || me.json.id || null;
+        if (accountId) {
+          cachedAccountId = accountId;
+          cachedAccountVerifiedAt = Date.now();
+        }
+      }
+    }
+    const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant") || null;
     return {
       state: "ok",
       chat_id: chatId,
+      account_id: accountId,
       title: res.json.title || "",
       gizmo_id: res.json.gizmo_id || null,
       current_node: res.json.current_node || null,
       user_turn_count: userTurnCount,
+      ...(lastAssistant?.model ? { last_model: lastAssistant.model } : {}),
+      ...(lastAssistant?.effort ? { last_effort: lastAssistant.effort } : {}),
       ...(tracked?.chatId === chatId && tracked.error ? { local_turn_error: tracked.error.code } : {}),
       messages,
     };

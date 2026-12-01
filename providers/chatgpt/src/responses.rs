@@ -239,6 +239,7 @@ pub async fn handle_responses_with_metadata(
             None,
             None,
             None,
+            None,
             false,
             send_payload,
             lane_id,
@@ -250,15 +251,25 @@ pub async fn handle_responses_with_metadata(
         .await;
     }
 
-    let mut session_key = session_hint
-        .or_else(|| {
+    let (mut session_key, core_thread_id) = match session_hint {
+        Some(hint) => {
+            if let Some(tid) = hint.strip_prefix("thread:") {
+                let tid = tid.to_owned();
+                let key = (tid.len() <= 512).then(|| format!("session:{tid}"));
+                (key, Some(tid))
+            } else {
+                let key = (hint.len() <= 512).then(|| format!("session:{hint}"));
+                (key, None)
+            }
+        }
+        None => (
             body.get("prompt_cache_key")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty() && s.len() <= 512)
-                .map(ToOwned::to_owned)
-        })
-        .filter(|key| key.len() <= 512)
-        .map(|key| format!("session:{key}"));
+                .map(|key| format!("session:{key}")),
+            None,
+        ),
+    };
     if session_key.is_none() {
         if let Some(prev_id) = body.get("previous_response_id").and_then(Value::as_str) {
             session_key = threads
@@ -412,6 +423,7 @@ pub async fn handle_responses_with_metadata(
         Some(plan),
         effective_project_id,
         choice,
+        core_thread_id,
         is_compaction,
         send_payload,
         lane_id,
@@ -461,6 +473,7 @@ async fn reconcile_pending_send(
                     project_id: prior.project_id.clone(),
                     core_thread_id: prior.core_thread_id.clone(),
                     choice: pending.choice.clone().or_else(|| prior.choice.clone()),
+                    remote_observed_head: remote_head.clone(),
                     input_len: pending.input_len,
                     prefix_sha256: pending.input_sha256,
                     native: Some(ThreadBinding {
@@ -502,6 +515,7 @@ fn settle_and_commit(
     lane_id: &str,
     effective_project_id: Option<String>,
     choice: Option<Choice>,
+    core_thread_id: Option<String>,
     is_compaction: bool,
     cancel_guard: &mut CancelTurnGuard,
 ) -> Result<(Vec<Value>, Value)> {
@@ -548,6 +562,7 @@ fn settle_and_commit(
                     .map(|(_, response)| &response["output"]),
                 effective_project_id,
                 choice,
+                core_thread_id,
                 compact_digest,
             )?;
         }
@@ -565,6 +580,7 @@ async fn dispatch_responses_turn(
     plan: Option<TurnPlan>,
     effective_project_id: Option<String>,
     choice: Option<Choice>,
+    core_thread_id: Option<String>,
     is_compaction: bool,
     send_payload: Value,
     lane_id: String,
@@ -588,6 +604,7 @@ async fn dispatch_responses_turn(
             &lane_id,
             effective_project_id,
             choice,
+            core_thread_id,
             is_compaction,
             &mut cancel_guard,
         )?;
@@ -677,6 +694,7 @@ async fn dispatch_responses_turn(
                 &lane_id,
                 effective_project_id,
                 choice,
+                core_thread_id,
                 is_compaction,
                 &mut cancel,
             )

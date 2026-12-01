@@ -77,6 +77,8 @@ pub struct ThreadEntry {
     #[serde(default)]
     pub choice: Option<Choice>,
     #[serde(default)]
+    pub remote_observed_head: Option<String>,
+    #[serde(default)]
     pub input_len: usize,
     #[serde(default)]
     pub prefix_sha256: [u8; 32],
@@ -394,7 +396,6 @@ impl ResponseThreadMap {
             .map(|(k, _)| k.clone())
     }
 
-    #[allow(dead_code)]
     pub fn find_by_chat(&self, account_id: Option<&str>, chat_id: &str) -> Option<(String, ThreadEntry)> {
         let guard = self.entries.lock().ok()?;
         guard
@@ -409,7 +410,6 @@ impl ResponseThreadMap {
             .cloned()
     }
 
-    #[allow(dead_code)]
     pub fn find_by_core_thread(&self, core_thread_id: &str) -> Option<(String, ThreadEntry)> {
         let guard = self.entries.lock().ok()?;
         guard
@@ -417,6 +417,142 @@ impl ResponseThreadMap {
             .rev()
             .find(|(_, e)| e.core_thread_id.as_deref() == Some(core_thread_id))
             .cloned()
+    }
+
+    /// Conditionally bind or update `(chat_id, core_thread_id, choice)` in one atomic check.
+    /// Idempotent when target state already matches; returns 409 on conflict, pending send, or stale expected state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_chat_conditional(
+        &self,
+        chat_id: &str,
+        live_account: Option<&str>,
+        live_project: Option<&str>,
+        live_head: Option<&str>,
+        expected_account: Option<&str>,
+        expected_project: Option<&str>,
+        expected_head: Option<&str>,
+        expected_core: Option<&str>,
+        expected_choice: Option<&Choice>,
+        new_core: Option<String>,
+        new_choice: Option<Choice>,
+    ) -> Result<ThreadEntry> {
+        let existing_chat = self.find_by_chat(live_account, chat_id);
+        let existing_core = new_core
+            .as_deref()
+            .and_then(|cid| self.find_by_core_thread(cid));
+        if existing_chat.is_none() && self.corrupt_row_count() > 0 {
+            return Err(conflict(
+                "response_thread_corrupt",
+                "corrupt binding rows exist; cannot safely create a new chat binding",
+            ));
+        }
+        if let (Some((k1, _)), Some((k2, _))) = (&existing_chat, &existing_core) {
+            if k1 != k2 {
+                return Err(conflict(
+                    "binding_conflict",
+                    "chat and core thread are already bound to different entries",
+                ));
+            }
+        }
+        if existing_chat.is_none() && existing_core.is_some() {
+            return Err(conflict(
+                "binding_conflict",
+                "core thread is already bound to a different chat",
+            ));
+        }
+
+        let current_entry = existing_chat.as_ref().map(|(_, e)| e);
+        if current_entry.is_some_and(|e| e.sending.is_some()) {
+            return Err(conflict(
+                "response_pending_unknown",
+                "chat has an unresolved pending transmission; observe before rebinding",
+            ));
+        }
+
+        // Idempotent no-op if already bound to the exact requested pair & choice.
+        if let Some(cur) = current_entry {
+            if cur.chat_id == chat_id
+                && cur.core_thread_id == new_core
+                && (new_choice.is_none() || cur.choice == new_choice)
+                && (expected_head.is_none() || expected_head == live_head)
+            {
+                return Ok(cur.clone());
+            }
+        }
+
+        // Precondition verification (returns 409 on stale client view or conflicting Core UUID).
+        if expected_account != live_account
+            || expected_project != live_project
+            || expected_head != live_head
+            || expected_core != current_entry.and_then(|e| e.core_thread_id.as_deref())
+            || expected_choice != current_entry.and_then(|e| e.choice.as_ref())
+        {
+            return Err(conflict(
+                "binding_precondition_failed",
+                "binding state or conversation head changed since last read",
+            ));
+        }
+
+        let mut next = current_entry.cloned().unwrap_or_default();
+        let key = if let Some((k, _)) = existing_chat {
+            k
+        } else if let Some(ref cid) = new_core {
+            format!("session:{cid}")
+        } else {
+            format!("chat:{}:{chat_id}", live_account.unwrap_or(""))
+        };
+        next.chat_id = chat_id.to_owned();
+        next.account_id = live_account
+            .map(str::to_owned)
+            .or_else(|| next.account_id.clone());
+        next.project_id = live_project.map(str::to_owned);
+        next.core_thread_id = new_core;
+        if let Some(ch) = new_choice {
+            next.choice = Some(ch);
+        }
+        next.remote_observed_head = live_head.map(str::to_owned);
+        if next.native.is_none() {
+            next.native = Some(ThreadBinding {
+                response_id: String::new(),
+                remote_head: live_head.map(str::to_owned),
+                request_input_len: 0,
+                request_input_sha256: [0; 32],
+                output_unavailable: false,
+                compact_summary_sha256: None,
+            });
+        }
+        self.record([(key, next.clone())])?;
+        Ok(next)
+    }
+
+    /// Advance remote observed head & choice after a settled `/control/send` without
+    /// clobbering Core's `native.remote_head` (`seen_head`) or `input_len`/`prefix_sha256`.
+    pub fn advance_control_send(
+        &self,
+        account_id: Option<&str>,
+        chat_id: &str,
+        remote_head: Option<&str>,
+        choice: Option<Choice>,
+    ) {
+        let Some((key, _)) = self.find_by_chat(account_id, chat_id) else {
+            return;
+        };
+        let _ = self.update_key(
+            &key,
+            |existing| {
+                let Some(mut entry) = existing.cloned() else {
+                    return Ok(None);
+                };
+                if let Some(h) = remote_head.filter(|s| !s.is_empty() && s.len() <= 256) {
+                    entry.remote_observed_head = Some(h.to_owned());
+                }
+                if let Some(ch) = choice {
+                    entry.choice = Some(ch);
+                }
+                Ok(Some(entry))
+            },
+            |path| File::open(path)?.sync_all(),
+        );
     }
 
     pub fn open(state_dir: &Path) -> Result<Self> {

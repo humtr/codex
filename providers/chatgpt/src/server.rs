@@ -74,12 +74,13 @@ pub fn build_router_with_threads(
         new_live_model_set(model_cfg.available.iter().cloned(), catalog_path.as_deref());
     let model_cfg = Arc::new(model_cfg);
     let parallel_tool_calls = false;
+    let threads = Arc::new(threads);
     let app_state = AppState {
         driver: Arc::clone(&driver),
         model_cfg: Arc::clone(&model_cfg),
         history_cfg: Arc::new(history_cfg),
         mcp_cfg: Arc::new(mcp_cfg),
-        threads: Arc::new(threads),
+        threads: Arc::clone(&threads),
         catalog_path: catalog_path.clone(),
         live_models: Arc::clone(&live_models),
         sse_idle,
@@ -93,6 +94,7 @@ pub fn build_router_with_threads(
     let ctrl_router = control_router(ControlState {
         driver,
         token: control_token.into(),
+        threads,
         catalog_path,
         model_cfg,
         live_models,
@@ -129,13 +131,17 @@ async fn v1_responses(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
-    let session_hint = headers
-        .get("thread-id")
-        .or_else(|| headers.get("session-id"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let header_str = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let session_hint = header_str("thread-id")
+        .map(|tid| format!("thread:{tid}"))
+        .or_else(|| header_str("session-id"));
     // Upstream carries the authoritative metadata in the request body; the
     // bounded HTTP header is a compatibility projection (and can be absent).
     let parse_metadata = |s: &str| {

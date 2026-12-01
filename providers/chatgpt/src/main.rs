@@ -2957,4 +2957,161 @@ wire_api = "responses"
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn control_chat_binding_roundtrip_idempotency_conflict_and_first_core_turn() {
+        let token = "tok-0123456789abcdef0123456789abcdef";
+        let auth = format!("Bearer {token}");
+        struct BindDriver {
+            last_send: Mutex<Option<Value>>,
+        }
+        impl DriverBackend for BindDriver {
+            fn host_running(&self) -> BoxFuture<'_, bool> { Box::pin(async { true }) }
+            fn status(&self) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"ok"})) }) }
+            fn list_chats(&self, _: Value) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"ok","chats":[]})) }) }
+            fn read_chat(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async move {
+                    Ok(json!({
+                        "state": "ok",
+                        "chat_id": p["chat_id"],
+                        "account_id": "acct-dual",
+                        "gizmo_id": "proj-dual",
+                        "current_node": "node-app-1",
+                        "messages": [{"role":"user","text":"From app"}]
+                    }))
+                })
+            }
+            fn rename_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"ok"})) }) }
+            fn list_projects(&self, _: Value) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"ok","projects":[]})) }) }
+            fn read_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"ok"})) }) }
+            fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"ok","project_id":"proj-dual"})) }) }
+            fn send_message(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
+                *self.last_send.lock().unwrap() = Some(p);
+                Box::pin(async {
+                    Ok(json!({
+                        "state": "settled",
+                        "chat_id": "chat-app-1",
+                        "account_id": "acct-dual",
+                        "remote_head": "node-core-2",
+                        "assistant_text": "Continued cleanly"
+                    }))
+                })
+            }
+            fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"settled"})) }) }
+            fn stop_generation(&self, _: Value) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"stopped"})) }) }
+            fn viewer_info(&self) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"ok","available":false})) }) }
+            fn restart_host(&self) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"ok"})) }) }
+            fn list_connectors(&self, _: Value) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"ok","connectors":[]})) }) }
+            fn register_connector(&self, _: Value) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"ok"})) }) }
+            fn refresh_connector(&self, _: Value) -> BoxFuture<'_, Result<Value>> { Box::pin(async { Ok(json!({"state":"ok"})) }) }
+        }
+
+        let driver = Arc::new(BindDriver { last_send: Mutex::new(None) });
+        let router = build_router(
+            driver.clone(),
+            config::ModelConfig::default(),
+            config::HistoryConfig::default(),
+            token.to_owned(),
+            Arc::new(RwLock::new(None)),
+        );
+
+        // 1. GET /control/chats/chat-app-1 returns binding with core=null.
+        let r_get = oneshot(
+            router.clone(),
+            Request::builder()
+                .method("GET")
+                .uri("/control/chats/chat-app-1")
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_get.status(), StatusCode::OK);
+        let get_doc: Value = serde_json::from_slice(&to_bytes(r_get.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(get_doc["binding"]["account"], "acct-dual");
+        assert_eq!(get_doc["binding"]["project"], "proj-dual");
+        assert_eq!(get_doc["binding"]["current_node"], "node-app-1");
+        assert!(get_doc["binding"]["core"].is_null());
+
+        // 2. PUT /control/chats/chat-app-1/binding binds core UUID conditionally.
+        let put_body = json!({
+            "expected": {
+                "account": "acct-dual",
+                "project": "proj-dual",
+                "head": "node-app-1",
+                "core": null,
+                "choice": null
+            },
+            "core": "core-uuid-1"
+        });
+        let r_put = oneshot(
+            router.clone(),
+            Request::builder()
+                .method("PUT")
+                .uri("/control/chats/chat-app-1/binding")
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(put_body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_put.status(), StatusCode::OK);
+        let put_doc: Value = serde_json::from_slice(&to_bytes(r_put.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(put_doc["binding"]["core"], "core-uuid-1");
+
+        // 3. Idempotent PUT returns 200; conflicting Core UUID returns 409.
+        let r_idem = oneshot(
+            router.clone(),
+            Request::builder()
+                .method("PUT")
+                .uri("/control/chats/chat-app-1/binding")
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(put_body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_idem.status(), StatusCode::OK);
+
+        let conflict_body = json!({
+            "expected": {
+                "account": "acct-dual",
+                "project": "proj-dual",
+                "head": "node-app-1",
+                "core": null,
+                "choice": null
+            },
+            "core": "core-uuid-other"
+        });
+        let r_conf = oneshot(
+            router.clone(),
+            Request::builder()
+                .method("PUT")
+                .uri("/control/chats/chat-app-1/binding")
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(conflict_body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_conf.status(), StatusCode::CONFLICT);
+
+        // 4. First Core turn on thread-id=core-uuid-1 continues chat-app-1 from node-app-1!
+        let r_turn = oneshot(
+            router,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("thread-id", "core-uuid-1")
+                .body(Body::from(json!({"model": "auto", "stream": false, "input": "Follow up from TUI"}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_turn.status(), StatusCode::OK);
+        let sent = driver.last_send.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["chat_id"], "chat-app-1");
+        assert_eq!(sent["project_id"], "proj-dual");
+        assert_eq!(sent["native_candidate"]["parent_message_id"], "node-app-1");
+    }
 }

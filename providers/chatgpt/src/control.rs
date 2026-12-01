@@ -6,11 +6,15 @@
 use crate::config::{constant_time_eq, ModelConfig};
 use crate::driver::DriverBackend;
 use crate::error::{ProviderError, Result};
-use crate::responses::{sync_catalog_from_status, LiveModelSet};
+use crate::responses::{
+    resolve_dispatch_model_and_effort, sync_catalog_from_status, validate_reasoning_effort,
+    LiveModelSet, ResponseThreadMap,
+};
+use crate::session::{Choice, ThreadEntry};
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde::Deserialize;
@@ -22,6 +26,7 @@ use std::sync::Arc;
 pub struct ControlState {
     pub driver: Arc<dyn DriverBackend>,
     pub token: Arc<str>,
+    pub threads: Arc<ResponseThreadMap>,
     pub catalog_path: Option<PathBuf>,
     pub model_cfg: Arc<ModelConfig>,
     pub live_models: LiveModelSet,
@@ -58,6 +63,7 @@ pub fn control_router(state: ControlState) -> Router {
         .route("/control/status", get(get_status))
         .route("/control/chats", get(list_chats))
         .route("/control/chats/{id}", get(read_chat))
+        .route("/control/chats/{id}/binding", put(put_chat_binding))
         .route("/control/chats/{id}/rename", post(rename_chat))
         .route("/control/projects", get(list_projects).post(create_project))
         .route("/control/projects/{id}", get(read_project))
@@ -160,6 +166,24 @@ fn is_safe_control_id(id: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
 }
 
+fn binding_summary(
+    account: Option<&str>,
+    project: Option<&str>,
+    current_node: Option<&str>,
+    entry: Option<&ThreadEntry>,
+) -> Value {
+    json!({
+        "account": account.or_else(|| entry.and_then(|e| e.account_id.as_deref())),
+        "project": project.or_else(|| entry.and_then(|e| e.project_id.as_deref())),
+        "current_node": current_node
+            .or_else(|| entry.and_then(|e| e.remote_observed_head.as_deref()))
+            .or_else(|| entry.and_then(|e| e.native.as_ref()?.remote_head.as_deref())),
+        "core": entry.and_then(|e| e.core_thread_id.as_deref()),
+        "choice": entry.and_then(|e| e.choice.as_ref()),
+        "pending_lane": entry.and_then(|e| e.sending.as_ref().map(|p| p.lane_id.as_str())),
+    })
+}
+
 async fn read_chat(
     State(st): State<ControlState>,
     headers: HeaderMap,
@@ -174,11 +198,118 @@ async fn read_chat(
         ));
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    Ok(Json(
-        st.driver
-            .read_chat(json!({ "chat_id": id, "limit": limit }))
-            .await?,
-    ))
+    let mut res = st
+        .driver
+        .read_chat(json!({ "chat_id": id, "limit": limit, "verify_account": true }))
+        .await?;
+    if res.get("state").and_then(Value::as_str) == Some("ok") {
+        let acct = res
+            .get("account_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let proj = res
+            .get("gizmo_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let node = res
+            .get("current_node")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let found = st.threads.find_by_chat(acct.as_deref(), &id);
+        let summary = binding_summary(
+            acct.as_deref(),
+            proj.as_deref(),
+            node.as_deref(),
+            found.as_ref().map(|(_, e)| e),
+        );
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("binding".to_owned(), summary);
+        }
+    }
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct ExpectedBinding {
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    head: Option<String>,
+    #[serde(default)]
+    core: Option<String>,
+    #[serde(default)]
+    choice: Option<Choice>,
+}
+
+#[derive(Deserialize)]
+struct PutBindingBody {
+    expected: ExpectedBinding,
+    #[serde(default)]
+    core: Option<String>,
+    #[serde(default)]
+    choice: Option<Choice>,
+}
+
+async fn put_chat_binding(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<PutBindingBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    if !is_safe_control_id(&id) {
+        return Err(ProviderError::bad_request(
+            "invalid_chat_id",
+            "invalid chat id",
+        ));
+    }
+    if let Some(ref cid) = body.core {
+        if !is_safe_control_id(cid) {
+            return Err(ProviderError::bad_request(
+                "invalid_core_thread_id",
+                "invalid core thread id",
+            ));
+        }
+    }
+    if let Some(ref ch) = body.choice {
+        validate_reasoning_effort(ch.requested_effort.as_deref())?;
+        validate_reasoning_effort(ch.wire_effort.as_deref())?;
+    }
+    let live = st
+        .driver
+        .read_chat(json!({ "chat_id": id, "limit": 1, "verify_account": true }))
+        .await?;
+    if live.get("state").and_then(Value::as_str) != Some("ok") {
+        return Err(ProviderError::unavailable(
+            "chat_unavailable",
+            live.get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or("target chat is inaccessible on active account"),
+        ));
+    }
+    let live_acct = live.get("account_id").and_then(Value::as_str);
+    let live_proj = live.get("gizmo_id").and_then(Value::as_str);
+    let live_head = live.get("current_node").and_then(Value::as_str);
+    let saved = st.threads.bind_chat_conditional(
+        &id,
+        live_acct,
+        live_proj,
+        live_head,
+        body.expected.account.as_deref(),
+        body.expected.project.as_deref(),
+        body.expected.head.as_deref(),
+        body.expected.core.as_deref(),
+        body.expected.choice.as_ref(),
+        body.core,
+        body.choice,
+    )?;
+    Ok(Json(json!({
+        "state": "ok",
+        "chat_id": id,
+        "binding": binding_summary(live_acct, live_proj, live_head, Some(&saved))
+    })))
 }
 
 async fn rename_chat(
@@ -306,6 +437,16 @@ async fn send_message(
             ));
         }
     }
+    if let Some(eh) = body.get("expected_head").and_then(Value::as_str) {
+        if !is_safe_control_id(eh) {
+            return Err(ProviderError::bad_request(
+                "invalid_expected_head",
+                "invalid expected_head",
+            ));
+        }
+    }
+    let requested_effort =
+        validate_reasoning_effort(body.get("reasoning_effort").and_then(Value::as_str))?;
     let prompt = body
         .get("prompt")
         .and_then(Value::as_str)
@@ -318,21 +459,60 @@ async fn send_message(
         .and_then(Value::as_u64)
         .unwrap_or(30_000)
         .min(300_000);
-    Ok(Json(
-        st.driver
-            .send_message(json!({
-                "lane_id": body.get("lane_id"),
-                "chat_id": body.get("chat_id"),
-                "project_id": body.get("project_id"),
-                "expected_account_id": body.get("expected_account_id"),
-                "prompt": prompt,
-                "model": body.get("model"),
-                "reasoning_effort": body.get("reasoning_effort"),
-                "wait_ms": wait_ms,
-                "orch_wake": body["orch_wake"] == true
-            }))
-            .await?,
-    ))
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (wire_model, wire_effort, choice) = if let Some(req_model) = requested_model {
+        let known = st
+            .live_models
+            .read()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let (wm, we) =
+            resolve_dispatch_model_and_effort(req_model, requested_effort.as_deref(), &known);
+        let ch = Choice {
+            requested_model: req_model.to_owned(),
+            requested_effort: requested_effort.clone(),
+            wire_model: wm.clone(),
+            wire_effort: we.clone(),
+        };
+        (Some(wm), we, Some(ch))
+    } else {
+        (None, requested_effort.clone(), None)
+    };
+    let mut payload = json!({
+        "lane_id": body.get("lane_id"),
+        "chat_id": body.get("chat_id"),
+        "project_id": body.get("project_id"),
+        "expected_account_id": body.get("expected_account_id"),
+        "prompt": prompt,
+        "model": wire_model,
+        "reasoning_effort": wire_effort,
+        "wait_ms": wait_ms,
+        "orch_wake": body["orch_wake"] == true
+    });
+    if let Some(eh) = body.get("expected_head").and_then(Value::as_str) {
+        payload["expected_head"] = json!(eh);
+    }
+    let res = st.driver.send_message(payload).await?;
+    if res.get("state").and_then(Value::as_str) == Some("settled") {
+        if let Some(cid) = res
+            .get("chat_id")
+            .and_then(Value::as_str)
+            .or_else(|| body.get("chat_id").and_then(Value::as_str))
+        {
+            let acct = res.get("account_id").and_then(Value::as_str);
+            let head = res
+                .get("remote_head")
+                .or_else(|| res.get("message_id"))
+                .and_then(Value::as_str);
+            st.threads.advance_control_send(acct, cid, head, choice);
+        }
+    }
+    Ok(Json(res))
 }
 
 async fn observe_chat(

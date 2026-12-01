@@ -761,8 +761,9 @@ impl TurnPlan {
         session_key: Option<&str>,
         settled: &Value,
         output: Option<&Value>,
-        project_id: Option<String>,
+        effective_project_id: Option<String>,
         choice: Option<Choice>,
+        core_thread_id: Option<String>,
         compact_summary_sha256: Option<[u8; 32]>,
     ) -> Result<()> {
         let Some(chat_id) = settled["chat_id"]
@@ -803,9 +804,10 @@ impl TurnPlan {
         let entry = ThreadEntry {
             chat_id: chat_id.to_owned(),
             account_id: account_id.or_else(|| prev.as_ref().and_then(|p| p.account_id.clone())),
-            project_id,
-            core_thread_id: prev.as_ref().and_then(|p| p.core_thread_id.clone()),
+            project_id: effective_project_id,
+            core_thread_id: core_thread_id.or_else(|| prev.as_ref().and_then(|p| p.core_thread_id.clone())),
             choice: choice.or_else(|| prev.as_ref().and_then(|p| p.choice.clone())),
+            remote_observed_head: remote_head.clone(),
             input_len: self.input_len + canonical_output.len(),
             prefix_sha256: prefix_extend(self.input_digest, &canonical_output),
             native: Some(ThreadBinding {
