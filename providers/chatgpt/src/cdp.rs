@@ -140,6 +140,12 @@ impl LaneSender {
                 committed: false,
                 streamable: false,
                 ..
+            }
+            | StreamEvent::ItemUpsert {
+                ref item_id,
+                item_kind: StreamItemKind::Answer,
+                committed: false,
+                ..
             } => {
                 let event_bytes =
                     serde_json::to_vec(&event).map_or(usize::MAX, |bytes| bytes.len());
@@ -686,6 +692,36 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Ok(StreamEvent::ItemUpsert {text, streamable: true, ..}) if text == "different")
         );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn lane_coalesces_revisable_live_answer_snapshots() {
+        let (tx, mut rx) = lane_channel();
+        for text in ["a", "abc", "revised"] {
+            assert!(tx.send_nonblocking(StreamEvent::ItemUpsert {
+                item_id: "answer:live".into(),
+                item_kind: StreamItemKind::Answer,
+                text: text.into(),
+                committed: false,
+                streamable: true,
+            }));
+        }
+        assert!(
+            matches!(rx.try_recv(), Ok(StreamEvent::ItemUpsert {text, ..}) if text == "revised")
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(tx.send_nonblocking(StreamEvent::ItemUpsert {
+            item_id: "answer:live".into(),
+            item_kind: StreamItemKind::Answer,
+            text: "withdrawn".into(),
+            committed: false,
+            streamable: true,
+        }));
+        assert!(tx.send_nonblocking(StreamEvent::ItemRemove {
+            item_id: "answer:live".into()
+        }));
+        assert!(matches!(rx.try_recv(), Ok(StreamEvent::ItemRemove { .. })));
         assert!(rx.try_recv().is_err());
     }
 

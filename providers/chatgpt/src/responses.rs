@@ -962,6 +962,9 @@ mod tests {
             );
             frames.extend(enc.flush_ready(&mut assembly).unwrap());
         }
+        assert!(frames
+            .iter()
+            .any(|f| f["type"] == "response.output_text.delta"));
         assembly.reconcile_settled(&settled).unwrap();
         let (tail, response) = enc.finish(&mut assembly, &settled).unwrap();
         frames.extend(tail);
@@ -1009,7 +1012,7 @@ mod tests {
             "a".into(),
             StreamItemKind::Answer,
             "Draft".into(),
-            ContentState::Streaming,
+            ContentState::Mutable,
         );
         let live_frames = enc.flush_ready(&mut assembly).unwrap();
         assert!(live_frames.is_empty());
@@ -1031,6 +1034,74 @@ mod tests {
         assert_eq!(out[0]["phase"], "commentary");
         assert_eq!(out[1]["phase"], "final_answer");
         assert_eq!(out[1]["content"][0]["text"], "Start **Done**");
+    }
+
+    #[test]
+    fn revised_live_answer_keeps_emitted_prefix_and_commits_corrected_text() {
+        let mut enc = ResponsesEncoder::new("resp_revised".into(), "model".into());
+        let mut assembly = TurnAssembly::default();
+        let mut frames = enc.start();
+        for text in ["Original", "Original text", "Different"] {
+            assembly.apply_event(StreamEvent::ItemUpsert {
+                item_id: "answer:live".into(),
+                item_kind: StreamItemKind::Answer,
+                text: text.into(),
+                committed: false,
+                streamable: true,
+            });
+            frames.extend(enc.flush_ready(&mut assembly).unwrap());
+        }
+        assert!(frames.iter().any(|f| f["delta"] == "Original"));
+        assert!(frames.iter().any(|f| f["delta"] == " text"));
+        assert!(!frames.iter().any(|f| f["delta"] == "Different"));
+        assembly.apply_event(StreamEvent::ItemRemove {
+            item_id: "answer:live".into(),
+        });
+        assert!(enc.flush_ready(&mut assembly).unwrap().is_empty());
+        let settled = json!({"state":"settled","items":[{"id":"new-final","kind":"answer","text":"Correct <bold>answer</bold>"}]});
+        assembly.reconcile_settled(&settled).unwrap();
+        let (tail, response) = enc.finish(&mut assembly, &settled).unwrap();
+        frames.extend(tail);
+        let emitted: String = frames
+            .iter()
+            .filter(|f| f["type"] == "response.output_text.delta")
+            .map(|f| f["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(emitted, "Original text\n\n[Remote reply was revised; corrected answer follows.]\n\nCorrect **answer**");
+        assert_eq!(response["output"][0]["content"][0]["text"], emitted);
+        assert!(frames
+            .iter()
+            .any(|f| f["type"] == "response.output_text.done" && f["text"] == emitted));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["type"] == "response.output_item.done")
+                .count(),
+            1
+        );
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(frame["sequence_number"], i);
+        }
+    }
+
+    #[test]
+    fn exact_output_does_not_stream_provisional_text() {
+        let mut enc = ResponsesEncoder::new("resp_exact".into(), "model".into());
+        let mut assembly = TurnAssembly::new(true);
+        assembly.apply_event(StreamEvent::ItemUpsert {
+            item_id: "answer:live".into(),
+            item_kind: StreamItemKind::Answer,
+            text: "draft".into(),
+            committed: false,
+            streamable: true,
+        });
+        assert!(enc.flush_ready(&mut assembly).unwrap().is_empty());
+        let raw = "{\"value\":\"<bold>literal</bold>\"}";
+        let settled =
+            json!({"state":"settled","items":[{"id":"final","kind":"answer","text":raw}]});
+        assembly.reconcile_settled(&settled).unwrap();
+        let (_, response) = enc.finish(&mut assembly, &settled).unwrap();
+        assert_eq!(response["output"][0]["content"][0]["text"], raw);
     }
 
     #[test]

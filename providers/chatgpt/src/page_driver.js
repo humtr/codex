@@ -1849,6 +1849,24 @@
     const preserveText = opts.preserve_text === true;
     const utf8Bytes = (str) => new TextEncoder().encode(str).byteLength;
     const latestAnswers = new Map(); // msgKey -> { id, msgKey, text }
+    const joinedAnswer = (liveOnly = false) => Array.from(new Set(
+      Array.from(latestAnswers.values()).filter((a) => !liveOnly || a.visibleFinal).map((a) => a.text)
+    )).join("\n\n");
+    let lastLiveAnswer = "";
+    const publishAnswerSnapshot = () => {
+      if (preserveText || opts.push_events !== true) return;
+      const joined = joinedAnswer(true);
+      const text = utf8Bytes(joined) <= MAX_FINAL_BYTES ? joined : "";
+      if (text === lastLiveAnswer) return;
+      lastLiveAnswer = text;
+      emitStream(text ? {
+        kind: "item_upsert", item_id: "answer:live", item_kind: "answer",
+        text, committed: false, streamable: true,
+      } : { kind: "item_remove", item_id: "answer:live" });
+    };
+    const removeAnswer = (key) => {
+      if (latestAnswers.delete(key) && lastLiveAnswer) publishAnswerSnapshot();
+    };
     const publicSummaryParts = new Map(); // itemId -> text (genuine reasoning summaries, excl. MCP/recap)
     const releasedCommentary = new Set();
 
@@ -1927,7 +1945,7 @@
 
       const mcpProgress = extractMcpProgressLabel(msg);
       if (mcpProgress) {
-        latestAnswers.delete(msgKey);
+        removeAnswer(msgKey);
         if (msg.author?.role === "assistant" || msgCommitted) {
           upsertProgressItem(`mcp:${msgKey}`, "reasoning_summary", mcpProgress, msgCommitted, true, false);
         }
@@ -1935,7 +1953,7 @@
       }
 
       if (contentType === "thoughts") {
-        latestAnswers.delete(msgKey);
+        removeAnswer(msgKey);
         if (!canExposeReasoning(msg)) return;
         let emittedThought = false;
         if (Array.isArray(content.thoughts)) {
@@ -1974,7 +1992,7 @@
       }
 
       if (contentType === "reasoning_recap") {
-        latestAnswers.delete(msgKey);
+        removeAnswer(msgKey);
         if (!canExposeReasoning(msg)) return;
         const recap = typeof content.content === "string" ? content.content : extractRawPartsText(msg);
         if (typeof recap === "string" && recap.trim()) {
@@ -1984,7 +2002,7 @@
       }
 
       if (msg.channel === "analysis") {
-        latestAnswers.delete(msgKey);
+        removeAnswer(msgKey);
         if (!canExposeReasoning(msg) || msg.author?.role !== "assistant") return;
         const analysisText = extractRawPartsText(msg);
         if (analysisText && analysisText.trim()) {
@@ -2001,12 +2019,12 @@
       }
 
       if (!isVisibleAssistantMessage(msg)) {
-        latestAnswers.delete(msgKey);
+        removeAnswer(msgKey);
         return;
       }
       const raw = extractRawPartsText(msg);
       if (raw === null || !raw.trim()) {
-        latestAnswers.delete(msgKey);
+        removeAnswer(msgKey);
         return;
       }
       const isCommentary =
@@ -2015,12 +2033,16 @@
         msg.status === "finished_partial_completion" ||
         (msg.status === "finished_successfully" && msg.end_turn === false);
       if (isCommentary) {
-        latestAnswers.delete(msgKey);
+        removeAnswer(msgKey);
         upsertProgressItem(`commentary:${msgKey}`, "commentary", raw, msgCommitted, false, false);
         return;
       }
-      // Replace entire answer snapshot for this message ID; hold publication until onComplete.
-      latestAnswers.set(msgKey, { id: `answer:${msgKey}`, msgKey, text: raw });
+      // Publish revisable visible snapshots; remote settlement remains authoritative.
+      latestAnswers.set(msgKey, {
+        id: `answer:${msgKey}`, msgKey, text: raw,
+        visibleFinal: msg.channel === "final" || msgCommitted,
+      });
+      if (!msgCommitted || lastLiveAnswer) publishAnswerSnapshot();
     };
 
     let sawDecodedEvent = false;
@@ -2099,17 +2121,8 @@
             turn.messageId = rawAnswers[rawAnswers.length - 1].msgKey;
           }
         } else {
-          const uniqueTexts = [];
-          const seen = new Set();
-          let lastKey = null;
-          for (const a of rawAnswers) {
-            if (!seen.has(a.text)) {
-              seen.add(a.text);
-              uniqueTexts.push(a.text);
-            }
-            lastKey = a.msgKey;
-          }
-          const joined = uniqueTexts.join("\n\n");
+          const joined = joinedAnswer();
+          const lastKey = rawAnswers[rawAnswers.length - 1].msgKey;
           if (utf8Bytes(joined) > MAX_FINAL_BYTES) {
             turn.error = { code: "native_content_bound", detail: "final answer exceeds 1 MiB UTF-8 limit" };
           } else {

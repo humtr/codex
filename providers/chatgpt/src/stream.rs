@@ -140,6 +140,7 @@ pub struct AssembledItem {
 }
 
 const MAX_FINAL_ANSWER_BYTES: usize = 1024 * 1024;
+const LIVE_ANSWER_ID: &str = "answer:live";
 
 #[derive(Default)]
 pub struct TurnAssembly {
@@ -178,8 +179,8 @@ impl TurnAssembly {
         mut text: String,
         mut state: ContentState,
     ) {
-        // Hold mutable/streaming answers until settlement so final_answer is published once at finish.
-        if kind == StreamItemKind::Answer && state != ContentState::Committed {
+        if self.preserve_text && kind == StreamItemKind::Answer && state != ContentState::Committed
+        {
             state = ContentState::Mutable;
         }
         let committed = state == ContentState::Committed;
@@ -194,7 +195,7 @@ impl TurnAssembly {
         {
             return;
         }
-        if !self.preserve_text && committed {
+        if !self.preserve_text && (committed || kind == StreamItemKind::Answer) {
             match kind {
                 StreamItemKind::Commentary => {
                     let norm = text.trim().to_owned();
@@ -229,7 +230,7 @@ impl TurnAssembly {
                 return;
             }
             let existing = &mut self.items[index];
-            if existing.state == ContentState::Streaming {
+            if existing.state == ContentState::Streaming && kind != StreamItemKind::Answer {
                 let extends = match (&existing.content, &next_content) {
                     (
                         AssembledContent::ReasoningSummary(old),
@@ -258,8 +259,12 @@ impl TurnAssembly {
     pub fn remove_mutable(&mut self, id: &str) {
         for item in &mut self.items {
             if item.id == id && item.state == ContentState::Streaming {
-                eprintln!("provider: append-only item removed; preserving published prefix");
-                item.state = ContentState::Committed;
+                if let AssembledContent::Answer(text) = &mut item.content {
+                    text.clear();
+                } else {
+                    eprintln!("provider: append-only item removed; preserving published prefix");
+                    item.state = ContentState::Committed;
+                }
             }
         }
         self.items
@@ -279,10 +284,18 @@ impl TurnAssembly {
                 committed,
                 streamable,
             } => {
-                // Only reasoning summaries stream live; answers are held until reconcile_settled/finish.
-                let state = if item_kind == StreamItemKind::Answer {
-                    ContentState::Mutable
-                } else if committed {
+                if item_kind == StreamItemKind::Answer {
+                    if !self.preserve_text && streamable && !committed {
+                        self.upsert_text(
+                            LIVE_ANSWER_ID.to_owned(),
+                            item_kind,
+                            text,
+                            ContentState::Streaming,
+                        );
+                    }
+                    return;
+                }
+                let state = if committed {
                     ContentState::Committed
                 } else if streamable && item_kind == StreamItemKind::ReasoningSummary {
                     ContentState::Streaming
@@ -335,13 +348,25 @@ impl TurnAssembly {
         // Drop all uncommitted drafts; only settled authoritative items enter final output.
         self.items
             .retain(|item| item.state != ContentState::Mutable);
+        let live_id = self
+            .items
+            .iter()
+            .find(|item| {
+                item.state == ContentState::Streaming
+                    && matches!(item.content, AssembledContent::Answer(_))
+            })
+            .map(|item| item.id.clone());
         for item in &mut self.items {
-            if item.state == ContentState::Streaming {
+            if item.state == ContentState::Streaming && Some(&item.id) != live_id.as_ref() {
                 item.state = ContentState::Committed;
             }
         }
-        let committed_ids: HashSet<String> =
-            self.items.iter().map(|item| item.id.clone()).collect();
+        let committed_ids: HashSet<String> = self
+            .items
+            .iter()
+            .filter(|item| item.state == ContentState::Committed)
+            .map(|item| item.id.clone())
+            .collect();
 
         let mut settled_answers: Vec<(String, String)> = Vec::new();
         if let Some(items) = driver_res.get("items").and_then(Value::as_array) {
@@ -403,8 +428,13 @@ impl TurnAssembly {
             }
         }
 
-        // Emit settled answers LAST so final_answer always closes after all progress items.
-        for (item_id, text) in settled_answers {
+        // Finish the existing live item with the authoritative settled text.
+        for (index, (item_id, text)) in settled_answers.into_iter().enumerate() {
+            let item_id = if index == 0 {
+                live_id.clone().unwrap_or(item_id)
+            } else {
+                item_id
+            };
             if text.len() > MAX_FINAL_ANSWER_BYTES {
                 return Err(ProviderError::bad_request(
                     "native_content_bound",
@@ -421,10 +451,10 @@ impl TurnAssembly {
             }
         }
 
-        let has_answer = self
-            .items
-            .iter()
-            .any(|item| matches!(&item.content, AssembledContent::Answer(t) if !t.is_empty()));
+        let has_answer = self.items.iter().any(|item| {
+            item.state == ContentState::Committed
+                && matches!(&item.content, AssembledContent::Answer(t) if !t.is_empty())
+        });
         if !has_answer {
             if driver_res
                 .get("output_unavailable")
@@ -454,7 +484,7 @@ impl TurnAssembly {
                 ));
             }
             self.upsert_text(
-                "settled_answer_fallback".to_owned(),
+                live_id.unwrap_or_else(|| "settled_answer_fallback".to_owned()),
                 StreamItemKind::Answer,
                 summary_text,
                 ContentState::Committed,
@@ -583,6 +613,21 @@ impl ResponsesEncoder {
         }
     }
 
+    fn complete_part(&mut self, frames: &mut Vec<Value>) {
+        let index = self.completed_output.len();
+        let open = self.open.as_mut().unwrap();
+        let part = open.part(&open.text);
+        frames.push(open.frame(index, "done", "text", json!(open.text)));
+        frames.push(open.frame(index, "done", "part", part.clone()));
+        let key = open.part_key();
+        open.item[key].as_array_mut().unwrap().push(part);
+        open.part_id = None;
+        open.text.clear();
+        if !open.reasoning() {
+            self.close_open(frames);
+        }
+    }
+
     pub fn flush_ready(&mut self, assembly: &mut TurnAssembly) -> Result<Vec<Value>> {
         let mut frames = vec![];
         for item in &mut assembly.items {
@@ -666,25 +711,24 @@ impl ResponsesEncoder {
                     open.text = rendered;
                 }
             } else if committed {
-                return Err(ProviderError::internal(
-                    "chatgpt_output_prefix_inconsistent",
-                    "Settled output does not extend the published text prefix",
-                ));
+                if matches!(item.content, AssembledContent::Answer(_)) && !assembly.preserve_text {
+                    let correction = format!(
+                        "\n\n[Remote reply was revised; corrected answer follows.]\n\n{rendered}"
+                    );
+                    frames.push(open.frame(index, "delta", "delta", json!(correction)));
+                    open.text.push_str(&correction);
+                } else {
+                    return Err(ProviderError::internal(
+                        "chatgpt_output_prefix_inconsistent",
+                        "Settled output does not extend the published text prefix",
+                    ));
+                }
             }
             if !committed {
                 break;
             }
-            let part = open.part(&open.text);
-            frames.push(open.frame(index, "done", "text", json!(open.text)));
-            frames.push(open.frame(index, "done", "part", part.clone()));
-            let key = open.part_key();
-            open.item[key].as_array_mut().unwrap().push(part);
-            open.part_id = None;
-            open.text.clear();
             item.emitted = true;
-            if !reasoning {
-                self.close_open(&mut frames);
-            }
+            self.complete_part(&mut frames);
         }
         Ok(frames.into_iter().map(|v| self.stamp(v)).collect())
     }
@@ -694,7 +738,46 @@ impl ResponsesEncoder {
         assembly: &mut TurnAssembly,
         settled: &Value,
     ) -> Result<(Vec<Value>, Value)> {
-        let mut frames = self.flush_ready(assembly)?;
+        // A native CLI treats the last assistant message as the final output
+        // (-o). If progress arrived after an answer was already published,
+        // close that provisional segment before progress, then emit the settled
+        // answer as the final item. Never overwrite or reorder published frames.
+        let mut provisional = vec![];
+        let has_late_progress = assembly
+            .items
+            .iter()
+            .any(|item| !item.emitted && !matches!(item.content, AssembledContent::Answer(_)));
+        if has_late_progress
+            && self
+                .open
+                .as_ref()
+                .is_some_and(|open| open.part_id.is_some() && open.item["phase"] == "final_answer")
+        {
+            let index = self.completed_output.len();
+            let open = self.open.as_mut().unwrap();
+            let notice = "\n\n[Final reply follows subsequent progress.]";
+            provisional.push(open.frame(index, "delta", "delta", json!(notice)));
+            open.text.push_str(notice);
+            self.complete_part(&mut provisional);
+        }
+        // Prioritize an already-open item so no blocked progress is stranded.
+        // All remaining answers follow progress, preserving local item order.
+        let active = self
+            .open
+            .as_ref()
+            .and_then(|open| open.part_id.as_ref())
+            .cloned();
+        assembly.items.sort_by_key(|item| {
+            if Some(&item.id) == active.as_ref() {
+                0
+            } else if matches!(item.content, AssembledContent::Answer(_)) {
+                2
+            } else {
+                1
+            }
+        });
+        let mut frames: Vec<Value> = provisional.into_iter().map(|v| self.stamp(v)).collect();
+        frames.extend(self.flush_ready(assembly)?);
         let mut closing = vec![];
         self.close_open(&mut closing);
         let usage = &settled["usage"];

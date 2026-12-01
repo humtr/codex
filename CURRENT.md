@@ -64,6 +64,23 @@ old gate.
 
 ## Recent Verified Evidence (Newest-First)
 
+- **2026-12-02 — Isolated presentation/streaming candidate (not activated).**
+  Ordinary visible answers now stream projected extending prefixes. Remote
+  rewrites preserve the already published transcript and append a correction;
+  late progress is settled before the authoritative final item. The existing
+  renderer supports bounded literal-array loops and grouped safe integers.
+  Local Provider tests: 104 passed under each of umasks 022 and 077 (one
+  explicitly ignored native fixture run separately); Node page-driver:
+  27 passed; formatting, strict locked offline clippy, doc links/anchors
+  (24 documents) and doc-checker tests (6) passed. The isolated official
+  installed Codex CLI with a mock Provider driver verified provisional
+  output, late commentary, final item, exact `-o` output and session log.
+  An earlier version failed the native `-o` assertion when progress followed
+  the answer; final-item ordering was repaired and the fixture rerun.
+  Authenticated AppHost generation, physical TUI rendering, signed
+  publication and live activation are unverified for this candidate.
+  The operating snapshot above remains unchanged.
+
 - **2026-12-02 — Canonical checkout relocation.** Fourteen earlier project
   directories relocated to `~/prj/legacy/codex-20261202/`. Seven Git
   working-tree status/diff digests matched before/after; linked worktrees

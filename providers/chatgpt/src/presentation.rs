@@ -46,6 +46,8 @@ fn project(input: &str, streaming: bool) -> String {
         source: input,
         pos: 0,
         locals: Vec::new(),
+        repeat_budget: 256,
+        repeat_bytes: 1024 * 1024,
     };
     let mut out = String::with_capacity(input.len());
     while parser.pos < input.len() {
@@ -390,6 +392,24 @@ fn eval(s: &str, locals: &Locals, depth: usize) -> Value {
             return Value::Bool(!b);
         }
     }
+    if let Some(receiver) = s.strip_suffix(".toLocaleString()") {
+        if let Value::Number(number) = eval(receiver, locals, depth + 1) {
+            if let Ok(n) = number.parse::<i64>() {
+                if n.unsigned_abs() <= 9_007_199_254_740_991 {
+                    let digits = n.unsigned_abs().to_string();
+                    let mut formatted = if n < 0 { "-".to_owned() } else { String::new() };
+                    for (i, digit) in digits.chars().enumerate() {
+                        if i > 0 && (digits.len() - i) % 3 == 0 {
+                            formatted.push(',');
+                        }
+                        formatted.push(digit);
+                    }
+                    return Value::String(formatted);
+                }
+            }
+        }
+        return unknown();
+    }
     let n = local_name_len(s);
     if let Some((_, value)) = locals.iter().rev().find(|(key, _)| key == &s[..n]) {
         let mut value = value.clone();
@@ -671,6 +691,8 @@ struct Parser<'a> {
     source: &'a str,
     pos: usize,
     locals: Locals,
+    repeat_budget: usize,
+    repeat_bytes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -742,9 +764,13 @@ impl<'a> Parser<'a> {
                 });
                 let explicit_layout = context != Context::Prose
                     && !previous_blank
-                    && tag.is_some_and(|tag| {
+                    && (tag.is_some_and(|tag| {
                         TAGS.contains(&tag) || context == Context::Svg && svg_tag(tag)
-                    });
+                    }) || trimmed.starts_with("{#each ")
+                        || trimmed.starts_with("{#if ")
+                        || trimmed.starts_with("{/each}")
+                        || trimmed.starts_with("{/if}")
+                        || trimmed.starts_with("{:else"));
                 if !explicit_layout {
                     return Some(self.text(line.len()));
                 }
@@ -866,6 +892,9 @@ impl<'a> Parser<'a> {
             if let Some(condition) = expr.strip_prefix("#if ") {
                 return self.condition(n, condition, depth, context);
             }
+            if let Some(iteration) = expr.strip_prefix("#each ") {
+                return self.each(n, iteration, depth, context);
+            }
             if let Some(body) = expr
                 .strip_prefix("@body ")
                 .or_else(|| expr.strip_prefix("@module "))
@@ -979,6 +1008,105 @@ impl<'a> Parser<'a> {
             attrs: attributes,
             children,
         }])
+    }
+
+    // Interpret only local literal arrays. Reuse the source-aware parser for
+    // every body so nested markup, branches and protected code retain semantics.
+    fn each(
+        &mut self,
+        n: usize,
+        iteration: &str,
+        depth: usize,
+        context: Context,
+    ) -> Option<Vec<Node>> {
+        if depth >= 128 {
+            return None;
+        }
+        let (source, bindings) = iteration.rsplit_once(" as ")?;
+        let (name, index) = bindings
+            .split_once(',')
+            .map_or((bindings.trim(), None), |(a, b)| (a.trim(), Some(b.trim())));
+        if !local_ident(name) || index.is_some_and(|i| !local_ident(i) || i == name) {
+            return None;
+        }
+        let saved = self.locals.clone();
+        let values = eval(source, &saved, 0);
+        let known = matches!(values, Value::Array(_));
+        let values = match values {
+            Value::Array(values) => values,
+            _ => vec![Value::Unknown(name.to_owned())],
+        };
+        self.pos += n;
+        let body_start = self.pos;
+        let mut result = Vec::new();
+        let empty = known && values.is_empty();
+        let mut body_end = body_start;
+        let mut next_index = values.len();
+        for i in 0..values.len().max(1) {
+            if i > 0 && (self.repeat_budget == 0 || self.repeat_bytes < body_end - body_start) {
+                next_index = i;
+                break;
+            }
+            self.repeat_budget = self.repeat_budget.saturating_sub(1);
+            self.pos = body_start;
+            self.locals = saved.clone();
+            self.locals.push((
+                name.to_owned(),
+                values
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Unknown(name.to_owned())),
+            ));
+            if let Some(index) = index {
+                self.locals.push((
+                    index.to_owned(),
+                    if known && !empty {
+                        Value::Number(i.to_string())
+                    } else {
+                        Value::Unknown(index.to_owned())
+                    },
+                ));
+            }
+            let mut nodes = Vec::new();
+            while !self.rest().starts_with("{/each}") && !self.rest().starts_with("{:else}") {
+                append_nodes(&mut nodes, self.unit(depth + 1, context)?);
+            }
+            body_end = self.pos;
+            self.repeat_bytes = self.repeat_bytes.saturating_sub(body_end - body_start);
+            if !empty {
+                append_nodes(&mut result, nodes);
+            }
+        }
+        self.pos = body_end;
+        self.locals = saved.clone();
+        if self.rest().starts_with("{:else}") {
+            self.pos += 7;
+            let mut alternative = Vec::new();
+            while !self.rest().starts_with("{/each}") {
+                append_nodes(&mut alternative, self.unit(depth + 1, context)?);
+            }
+            if empty || !known {
+                if !known {
+                    result.push(Node::Text("\n[Alternative: empty list]\n".into()));
+                }
+                append_nodes(&mut result, alternative);
+            }
+        }
+        self.pos += "{/each}".len();
+        self.locals = saved;
+        if !known {
+            result.insert(
+                0,
+                Node::Text(format!("[Unavailable iteration: {source}]\n")),
+            );
+        }
+        if next_index < values.len() {
+            result.push(Node::Text(format!(
+                "\n[Remaining iteration values: {}]\n",
+                value_text(Value::Array(values.into_iter().skip(next_index).collect()))
+            )));
+        }
+        Some(result)
     }
 
     fn condition(
@@ -1237,6 +1365,30 @@ mod parser_tests {
             "<bold>unfinished"
         );
     }
+    #[test]
+    fn literal_iteration_and_numeric_labels_are_projected() {
+        let input = r#"{#each [{name:"A",n:67830},{name:"B",n:1250}] as item, i}<row><text>{i}: {item.name}</text><badge>{item.n.toLocaleString()}</badge></row>{/each}"#;
+        let rendered = render_for_codex_tui(input);
+        for value in ["0: A", "67,830", "1: B", "1,250"] {
+            assert!(rendered.contains(value), "{rendered}");
+        }
+        assert!(!rendered.contains("Unavailable"), "{rendered}");
+        for (i, _) in input.char_indices() {
+            assert!(
+                rendered.starts_with(&render_stream_prefix(&input[..i])),
+                "{i}: {rendered}"
+            );
+        }
+        assert_eq!(
+            render_for_codex_tui("{#each [] as n}{n}{:else}Empty{/each}"),
+            "Empty"
+        );
+        assert_eq!(
+            render_for_codex_tui("{#each [1,2] as n}{#each [3,4] as k}{n}{k} {/each}{/each}"),
+            "13 14 23 24 "
+        );
+    }
+
     #[test]
     fn static_values() {
         assert_eq!(render_for_codex_tui("{@body const x = {n: 2}}{x.n}"), "2");

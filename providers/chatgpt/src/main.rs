@@ -1120,12 +1120,15 @@ mod tests {
             .collect();
         assert_eq!(rs_deltas.len(), 2);
         assert!(rs_deltas[1].0 < time("response.completed"));
-        // Final answer is published once at settlement rather than mid-stream.
+        // Both answer increments must arrive before remote completion.
         let out_deltas: Vec<_> = observed
             .iter()
             .filter(|(_, e)| e["type"] == "response.output_text.delta")
             .collect();
-        assert_eq!(out_deltas.len(), 1);
+        assert_eq!(out_deltas.len(), 2);
+        assert_eq!(out_deltas[0].1["delta"], "Final");
+        assert_eq!(out_deltas[1].1["delta"], " answer");
+        assert!(out_deltas[1].0 < time("response.completed"));
         let response = &observed.last().unwrap().1["response"];
         assert!(response["usage"]["input_tokens"].as_u64().unwrap() > 0);
         assert!(response["usage"]["output_tokens"].as_u64().unwrap() > 0);
@@ -1260,8 +1263,12 @@ mod tests {
                 "state":"settled", "chat_id":"chat-native-1", "account_id":"acct-native-1",
                 "remote_head":"head-native-1", "reasoning_summary":"VISIBLE_FIXTURE_SUMMARY",
                 "assistant_text":raw, "test_delay_ms":450,
-                "test_snapshots":[{"kind":"reasoning","text":"VISIBLE_FIXTURE_SUMMARY"},
-                                  {"kind":"answer","text":raw}]
+                "items":[{"id":"r","kind":"reasoning_summary","text":"VISIBLE_FIXTURE_SUMMARY"},
+                         {"id":"late","kind":"commentary","text":"LATE_PUBLIC_PROGRESS"},
+                         {"id":"final","kind":"answer","text":raw}],
+                "test_snapshots":[{"item_id":"r","kind":"reasoning","text":"VISIBLE_FIXTURE_SUMMARY"},
+                                  {"item_id":"answer:live","kind":"answer","text":"VISIBLE_FIXTURE_DRAFT","committed":false,"streamable":true},
+                                  {"item_id":"late","kind":"commentary","text":"LATE_PUBLIC_PROGRESS"}]
             })),
             Default::default(),
             Default::default(),
@@ -1336,12 +1343,20 @@ wire_api = "responses"
             "{stdout}"
         );
         let expected_rendered = crate::presentation::render_for_codex_tui(raw);
-        let agent_msg = items
+        let agent_messages: Vec<_> = items
             .iter()
-            .find(|v| v["type"] == "item.completed" && v["item"]["type"] == "agent_message")
-            .and_then(|v| v["item"]["text"].as_str())
-            .expect("missing agent_message");
-        assert_eq!(agent_msg, expected_rendered, "{stdout}");
+            .filter(|v| v["type"] == "item.completed" && v["item"]["type"] == "agent_message")
+            .filter_map(|v| v["item"]["text"].as_str())
+            .collect();
+        assert_eq!(
+            agent_messages,
+            [
+                "VISIBLE_FIXTURE_DRAFT\n\n[Final reply follows subsequent progress.]",
+                "LATE_PUBLIC_PROGRESS",
+                expected_rendered.as_str(),
+            ],
+            "{stdout}"
+        );
         let cli_out = std::fs::read_to_string(&out_file).unwrap();
         assert_eq!(
             cli_out.strip_suffix('\n').unwrap_or(&cli_out),
@@ -2382,7 +2397,7 @@ wire_api = "responses"
             .filter_map(|line| line.strip_prefix("data: "))
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert!(!events.iter().any(|e| e["delta"] == "Original"));
+        assert!(events.iter().any(|e| e["delta"] == "Original"));
         assert!(!events.iter().any(|e| e["type"] == "response.completed"));
         let failed: Vec<_> = events
             .iter()
@@ -2589,7 +2604,8 @@ wire_api = "responses"
         let raw = "Result: <badge color=\"success\">Ready</badge>";
         let driver = MockDriver::new(json!({
             "state":"settled", "chat_id":"conv-projected", "account_id":"acct-projected",
-            "remote_head":"head-projected", "assistant_text":raw,
+            "remote_head":"head-projected", "assistant_text":raw, "test_delay_ms":5,
+            "test_snapshots":[{"item_id":"answer:live","kind":"answer","text":"Provisional result","committed":false,"streamable":true}]
         }));
         let threads = Arc::new(crate::responses::ResponseThreadMap::default());
         let history = config::HistoryConfig {
@@ -2621,6 +2637,7 @@ wire_api = "responses"
             .as_str()
             .unwrap();
         assert!(projected.contains("Ready") && !projected.contains("<badge"));
+        assert!(projected.starts_with("Provisional result\n\n[Remote reply was revised;"));
         assert_ne!(projected, raw);
         let mut input = vec![user];
         input.extend(response["output"].as_array().unwrap().iter().cloned());

@@ -943,7 +943,7 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   const itemEvents = streamUpdates
     .filter((x) => x.kind === "item_upsert")
     .map((x) => [x.lane_id, x.item_id, x.item_kind, x.text, x.committed]);
-  // Before onComplete: zero private thoughts and zero premature answer items.
+  // Before onComplete: only public progress and revisable answer snapshots.
   assert.deepEqual(itemEvents, [
     ["lane", "thought:direct-parts", "reasoning_summary", "Direct thought line", true],
     ["lane", "analysis:analysis", "reasoning_summary", "Full analysis reasoning", true],
@@ -953,6 +953,9 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
     ["lane", "title:titled:0", "reasoning_summary", "Reading metadata title", true],
     ["lane", "recap:recap", "reasoning_summary", "Visible recap", true],
     ["lane", "commentary:pre-1", "commentary", "Step 1 preamble", true],
+    ["lane", "answer:live", "answer", "Draft A", false],
+    ["lane", "answer:live", "answer", "Replaced 한국어  text", false],
+    ["lane", "answer:live", "answer", "  Final 한국어 🚀 answer\nLine 2", false],
   ]);
 
   callbacks.onComplete();
@@ -1292,7 +1295,8 @@ test("live eligible snapshots grow before completion and retain revised settled 
   update("r", "analysis", "Looking now", "finished_successfully");
   for (const text of ["한", "한국어", "한국어 🚀"]) update("a", "final", text);
   const live = streamUpdates.filter((e) => e.streamable && !e.committed);
-  assert.deepEqual(live.map((e) => e.text), ["Looking", "Looking now"]);
+  assert.deepEqual(live.filter((e) => e.item_kind === "reasoning_summary").map((e) => e.text), ["Looking", "Looking now"]);
+  assert.deepEqual(live.filter((e) => e.item_kind === "answer").map((e) => e.text), ["한", "한국어", "한국어 🚀"]);
   update("a", "final", "rewritten");
   callbacks.onComplete({ usage: { input_tokens: 12, output_tokens: 3 } });
   const settled = await pending;
@@ -1881,7 +1885,7 @@ test("Phase 2: reclassification to commentary/hidden/empty clears prior answer a
     assert.equal(res.assistant_text, expectText, label);
     assert.equal(Boolean(res.output_unavailable), expectUnavailable, label);
     assert.ok(!JSON.stringify(res).includes("LATE_LEAK"), label);
-    const answerUpserts = streamUpdates.filter((e) => e.kind === "item_upsert" && e.item_kind === "answer");
+    const answerUpserts = streamUpdates.filter((e) => e.kind === "item_upsert" && e.item_kind === "answer" && e.committed);
     if (expectText) {
       assert.equal(answerUpserts.length, 1, label);
       assert.equal(answerUpserts[0].text, expectText, label);

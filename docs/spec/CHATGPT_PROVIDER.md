@@ -102,8 +102,8 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     (with an `onUpdate` fallback only when `onDecodedEvent` has not fired).
   - Messages are normalized per item ID and semantic channel (`reasoning_summary`,
     `commentary`, and `answer`), distinguishing uncommitted `Mutable` snapshots
-    (`in_progress`) from append-only `Streaming` prefixes and `Committed`
-    outputs (`status !== "in_progress"`, `end_turn === true`, finished
+    (`in_progress`) from `Streaming` items with append-only published
+    prefixes and `Committed` outputs (`status !== "in_progress"`, `end_turn === true`, finished
     `thoughts` entries, or turn settlement). Uncommitted snapshot revisions,
     insertions, or deletions update in-place without failing settled streams.
   - Simultaneous `commentary` + `reasoning` + MCP progress passthrough:
@@ -132,6 +132,9 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
       not fabricated or silently dropped. Only deterministic local literals
       and explicitly supported references/operations may be interpreted; no
       arbitrary script, network access, callbacks, tools, or UI actions.
+      Bounded local literal-array iteration (including index and empty branches)
+      and deterministic grouping of safe integer values are supported; unknown
+      iteration sources and unsupported operations retain explicit fallbacks.
       Controls are static unless an actual upstream-owned interaction exists.
       Raw AppHost history, reasoning and tool payloads are unchanged.
     - Full AppHost reasoning emitted by the model (`thoughts[*]` entries with
@@ -156,15 +159,20 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     losslessly.
   - `stream.rs` maintains one authoritative `TurnAssembly` (`Mutable`,
     `Streaming`, `Committed`) and one `ResponsesEncoder` that emits immutable
-    Responses frames for reasoning summaries and public progress during
-    generation while holding the final `Answer` until remote settlement so
-    mid-stream reclassifications, rewrites, or multiple answer messages never
-    publish stale or duplicate final text. At settlement, the encoder emits the
-    complete final answer once as the last output item; the 1 MiB UTF-8 size
-    bound is checked once on the final assembled answer (never poisoning
-    revisable drafts or capping answers at 64 KiB). Commentary-only or empty
-    turns without a user-visible summary fail explicitly with
-    `chatgpt_output_unavailable` rather than publishing progress as final text.
+    Responses frames for reasoning summaries, public progress and ordinary
+    visible answers during generation. Revisable answer snapshots share one
+    live item; the encoder publishes only extending projected text. A revision
+    that changes already-published text waits for settlement and appends an
+    explicit correction with the settled answer, rather than invalidating a
+    completed remote turn. If later progress arrives after publication of an
+    answer, close the provisional segment, deliver the progress, then emit
+    the settled answer as the last item so the native CLI final-output file
+    remains correct. The local transcript is append-only and is not a
+    mirror of remote message text or ordering. Exact utility, compaction and
+    structured output remains buffered. The 1 MiB UTF-8 bound applies to the
+    settled answer; oversized revisable snapshots are not published. A turn
+    without a publishable final answer or genuine public summary fails explicitly
+    with `chatgpt_output_unavailable`, even if it emitted provisional text.
     If a remote turn completes (`remote_settled: true`) but local output
     validation or publication fails, the existing thread binding still persists
     its account, project, remote head, and submitted input digest with

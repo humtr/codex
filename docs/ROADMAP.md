@@ -93,7 +93,10 @@ Native-only thresholds prove the active MCP path.
 
 Phase 1 was previously implemented and qualified at its specific subject.
 The 2026-12-02 user observed remaining unconverted rendering and requested
-real-time Answer streaming. Preserve single adapter ownership
+real-time Answer streaming. The isolated candidate restores streaming of visible
+answer snapshots, immutable local corrections, late-progress final-item ordering,
+and bounded static literal iteration and integer grouping. Physical TUI and
+authenticated live AppHost acceptance remain outstanding. Preserve single adapter ownership
 (Page Driver -> LaneMailbox -> TurnAssembly -> ResponsesEncoder), static
 GFM projection and literal/code preservation. Investigate actual stream
 snapshots, revisions and channel transitions; do not treat a display mismatch
