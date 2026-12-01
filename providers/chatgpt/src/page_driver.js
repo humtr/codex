@@ -1579,10 +1579,6 @@
         turn.state = state;
         turn.error = error;
         resolveDone();
-        if (turn.admissionGranted && isTerminalTurn(turn) && opts.orch_wake === true &&
-            typeof globalThis.__termuxOrchWake === "function") {
-          globalThis.__termuxOrchWake("settled");
-        }
       },
     };
     activeTurns.set(laneId, turn);

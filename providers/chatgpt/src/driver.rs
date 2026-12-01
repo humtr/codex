@@ -1,7 +1,7 @@
 //! Abstract `DriverBackend` trait + real CDP-backed `CdpDriver` executing
 //! the clean-room `page_driver.js` inside the owned Linux ChatGPT AppHost.
 
-use crate::cdp::{IdentityEvent, LaneSender, ORCH_WAKE_BINDING, STREAM_BINDING};
+use crate::cdp::{IdentityEvent, LaneSender, STREAM_BINDING};
 use crate::config::ProviderConfig;
 use crate::error::{ProviderError, Result};
 use crate::host::OwnedHost;
@@ -90,7 +90,6 @@ pub struct CdpDriver {
     host_running: RwLock<Option<Arc<AtomicBool>>>,
     stopping: watch::Sender<bool>,
     state: Mutex<LiveHostState>,
-    orch_wake: tokio::sync::mpsc::Sender<()>,
 }
 
 impl CdpDriver {
@@ -100,7 +99,6 @@ impl CdpDriver {
         listen_port: u16,
         viewer_slot: ViewerSlot,
     ) -> Arc<Self> {
-        let orch_wake = crate::orch_wake::start(&home);
         Arc::new(Self {
             config,
             home,
@@ -108,7 +106,6 @@ impl CdpDriver {
             viewer_slot,
             host_running: RwLock::new(None),
             stopping: watch::Sender::new(false),
-            orch_wake,
             state: Mutex::new(LiveHostState {
                 host: None,
                 session_id: None,
@@ -267,14 +264,6 @@ impl CdpDriver {
                             Some(s.clone()),
                         )
                         .await?;
-                    client
-                        .request(
-                            "Runtime.addBinding",
-                            json!({"name": ORCH_WAKE_BINDING}),
-                            Some(s.clone()),
-                        )
-                        .await?;
-                    client.route_orch_wake(&s, self.orch_wake.clone());
                     guard.session_id = Some(s.clone());
                     (s, true)
                 }
@@ -595,7 +584,7 @@ async fn evaluate_turn(
                         continue;
                     }
                     if let Some(binding) = binding {
-                        binding.admit(lane, &identity)?;
+                        binding.refine_identity(lane, &identity)?;
                     }
                     // This exact CDP generation, page and token own the one-shot gate.
                     // A failed/uncertain ACK must never be retried through a new host.
@@ -613,12 +602,12 @@ async fn evaluate_turn(
                     if token != admission_token || identity.chat_id.as_ref().is_some_and(|id| id != &chat_id) {
                         return Err(ProviderError::unavailable("dispatch_identity_changed", "native conversation differs from admitted identity"));
                     }
-                    if let Some(binding) = binding {
-                        binding.observe_chat(lane, &chat_id)?;
-                    }
                     identity.chat_id = Some(chat_id);
                     if !identity.valid() {
                         return Err(ProviderError::unavailable("dispatch_identity_invalid", "invalid native conversation identity"));
+                    }
+                    if let Some(binding) = binding {
+                        binding.refine_identity(lane, identity)?;
                     }
                 }
                 None => identity_open = false,

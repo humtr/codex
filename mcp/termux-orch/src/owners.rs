@@ -510,7 +510,7 @@ impl OwnerClient {
             Some(&json!({
                 "expected_account_id":work.account_id, "project_id":work.project_id,
                 "lane_id":lane_id, "prompt":prompt, "model":model,
-                "reasoning_effort":reasoning_effort, "wait_ms":50, "orch_wake":true
+                "reasoning_effort":reasoning_effort, "wait_ms":50
             })),
             SEND_TIMEOUT,
         )?;
@@ -551,7 +551,7 @@ impl OwnerClient {
                 "prompt": prompt,
                 "model": lead.and_then(|lead| lead.model.as_deref()),
                 "reasoning_effort": lead.and_then(|lead| lead.reasoning_effort.as_deref()),
-                "wait_ms": 50, "orch_wake":true
+                "wait_ms": 50
             })),
             SEND_TIMEOUT,
         )?;

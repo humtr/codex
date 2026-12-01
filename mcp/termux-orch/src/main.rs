@@ -7,7 +7,7 @@
 //! - `termux-orch status`                                        — inspect state root & works summary
 //! - `termux-orch --describe-tools | --version | --help`
 
-#[path = "../../../crates/chatgpt_control.rs"]
+#[path = "../../../providers/chatgpt/src/chatgpt_control.rs"]
 mod chatgpt_control;
 
 #[path = "../../../crates/loopback_http.rs"]

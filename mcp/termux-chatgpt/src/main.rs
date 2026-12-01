@@ -5,7 +5,7 @@
 //! slots). Owns zero local code execution privilege, zero shadow task DB, zero CDP connection,
 //! and zero `crates/wrapper` coupling.
 
-#[path = "../../../crates/chatgpt_control.rs"]
+#[path = "../../../providers/chatgpt/src/chatgpt_control.rs"]
 mod chatgpt_control;
 
 #[path = "../../../crates/loopback_http.rs"]

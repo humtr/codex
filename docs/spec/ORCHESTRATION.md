@@ -340,7 +340,7 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
   authentication requirement before any thread start/resume or turn start,
   including promotion, rollover, automatic verification and wake delivery.
   Known pre-dispatch authentication rejection leaves no uncertain launch.
-- **Provider admission and wake.** The AppHost page driver budgets reads
+- **Provider admission and consumer-owned observation.** The AppHost page driver budgets reads
   (five burst, 0.5/s refill, 25 per rolling minute) and sends/writes (three
   burst, 0.2/s refill, ten per rolling minute). `/me` and stop are exempt.
   When a token shortage is brief (up to one 2000 ms read refill, or
@@ -349,9 +349,10 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
   before re-checking admission; otherwise admission failures return
   `local_rate_limit` with `retry_after` before the guarded request reaches
   ChatGPT. Concurrent equivalent conversation reads share one in-progress
-  request and successful account checks are cached for 30 seconds. Provider
-  sends a coalesced authenticated loopback wake on tracked Orch turn
-  settlement. The relay continues periodic recovery if a wake is lost.
+  request and successful account checks are scoped at the native owner.
+  Orch consumes the Provider's ordinary operation observations on its
+  existing relay tick and owns its own explicit wake requests. Provider
+  does not know about the relay, its bearer, Work state, or wake endpoint.
 - **Static 6-tool core + disjoint extension slot** (uniform immutable MCP
   annotations `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`):
   1. `orch_works` (`list | read | checkpoint | inbox`)

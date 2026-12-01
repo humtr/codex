@@ -1,21 +1,11 @@
-//! Single-turn MCP request planner, utility-turn isolation, workspace project
-//! derivation, and extensible `TurnStrategy` seam.
+//! Native Responses request planner, utility-turn isolation, workspace project
+//! derivation, and native continuation planning.
 
 use crate::config::McpConfig;
 use crate::error::{ProviderError, Result};
 use crate::session::{prefix_extend, sha256_bytes, wire_uuid, ThreadEntry};
 use serde_json::{json, Value};
 use std::path::Path;
-
-/// Extensible execution-mode seam for `/v1/responses` turns.
-/// Active production runs `McpSingleTurn`; archived client-side local tools
-/// (`providers/chatgpt/archive/local-tools/`) can be plugged in via a future
-/// variant without changing `catalog.rs`, `session.rs`, or `stream.rs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TurnStrategy {
-    #[default]
-    McpSingleTurn,
-}
 
 pub struct TurnPlan {
     pub messages: Vec<Value>,
@@ -443,11 +433,7 @@ pub fn canonical_input(body: &Value) -> Result<Vec<Value>> {
 /// trailing `developer` message so ChatGPT uses registered remote MCP connectors
 /// directly inside this single `/f/conversation` turn instead of retired local
 /// CLI function tools (`exec_command`, `apply_patch`).
-pub fn format_mcp_bridge_directive(
-    cwd: Option<&str>,
-    active_connectors: &[String],
-    mcp_cfg: &McpConfig,
-) -> Option<String> {
+pub fn format_mcp_bridge_directive(cwd: Option<&str>, mcp_cfg: &McpConfig) -> Option<String> {
     if !mcp_cfg.bridge_guidance {
         return None;
     }
@@ -458,25 +444,19 @@ pub fn format_mcp_bridge_directive(
             .map(String::as_str)
             .filter(|s| !s.trim().is_empty())
             .collect()
-    } else if !active_connectors.is_empty() {
-        active_connectors.iter().map(String::as_str).collect()
     } else {
         vec!["TermuxShell", "TermuxChatGPT", "TermuxCodex", "TermuxOrch"]
     };
     let mut lines = vec![
         "[Termux MCP Single-Turn Execution Mode]".to_owned(),
-        "Client-side local CLI tools (exec_command, apply_patch, update_plan, etc.) are disabled on this transport. Complete all host work inside this single turn using the connected ChatGPT MCP connectors:".to_owned(),
-        format!("- Active MCP connectors: {}", connectors.join(", ")),
+        "Client-side local CLI tools are unavailable on this transport. If host work is needed, use tools actually connected to ChatGPT within this turn.".to_owned(),
+        format!("- Optional connector names (not an availability claim): {}", connectors.join(", ")),
     ];
     if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
         lines.push(format!("- Workspace cwd: {dir}"));
     }
     lines.push(
-        "- Role split: use TermuxShell (`termux_shell` with required `call_id` and `command`) for direct single-turn host shell/file/git/build/test work; use TermuxChatGPT to read/manage other ChatGPT chats or projects (never target the currently generating chat); use TermuxCodex for independent Codex daemon threads; use TermuxOrch (`orch_work`/`orch_dispatch`/`orch_report`) for durable multi-step/background jobs, isolated Git worktrees, independent review, or `F1 -> Fn` mobile continuation."
-            .to_owned(),
-    );
-    lines.push(
-        "- Batch independent commands where sensible, avoid retired `@TermuxBridge`, and return the full answer in this single turn."
+        "- Use TermuxShell for direct host work when available (stable call_id); other connected tools may provide Codex, chat management or optional coordination. Do not assume any is installed, and do not target the currently generating chat."
             .to_owned(),
     );
     Some(lines.join("\n"))
@@ -504,10 +484,7 @@ impl TurnPlan {
     pub fn prepare(
         body: &Value,
         previous: Option<&ThreadEntry>,
-        _response_id: &str,
-        _strategy: TurnStrategy,
         cwd: Option<&str>,
-        active_connectors: &[String],
         mcp_cfg: &McpConfig,
         turn_metadata: Option<&Value>,
     ) -> Result<Self> {
@@ -739,7 +716,7 @@ impl TurnPlan {
             ));
         }
 
-        let bridge = format_mcp_bridge_directive(cwd, active_connectors, mcp_cfg);
+        let bridge = format_mcp_bridge_directive(cwd, mcp_cfg);
         let combined_developer = match (instructions, bridge) {
             (Some(inst), Some(guide)) => Some(format!("{inst}\n\n{guide}")),
             (Some(inst), None) => Some(inst.to_owned()),

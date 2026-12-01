@@ -83,7 +83,7 @@ old gate.
   Native initial retry path is disabled with the hook; native resume is
   separately owned. An isolated existing Rust CDP pipe test routed a lane
   event and second same-session evaluation before the first reply.
-  [Stage 1 implementation work order](docs/ROADMAP.md#1-remote-turn-lifecycle-and-original-effect-recovery-highest-design-fixed)
+  [Stage 1 implementation work order](docs/ROADMAP.md#1-remote-turn-lifecycle-and-original-effect-recovery-core-first)
   records the single outcome, narrow admission gate, exact graph
   recovery, delivery and direct consumer design. No authenticated
   gate/stop/restart or daemon acceptance is claimed. Private evidence:

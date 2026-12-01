@@ -179,6 +179,16 @@ second executor, conversation database, credential store, or update controller.
   failure or authority to replay. Normal execution must not depend on unrelated
   management-plane work. Prefer existing native capabilities and remove
   superseded runtime paths rather than retain parallel compatibility layers.
+  The primary ChatGPT model path is official Codex CLI/Core → Provider →
+  native ChatGPT AppHost. Establish and qualify this path independently of
+  every optional MCP and orchestration consumer. Provider owns its narrow
+  native execution and observation contract; optional consumers adapt to
+  that contract and own their own receipts, workflows, wakeups and recovery
+  policy. Provider must not depend on, inspect, notify or schedule an Orch
+  Work, nor enumerate MCP capabilities as a model-admission prerequisite.
+  Explicit control-plane operations remain independent; preserving optional
+  consumer behavior does not justify adding its execution controller,
+  policy or state to the primary model path.
 
 ---
 

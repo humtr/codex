@@ -11,7 +11,7 @@ const DRIVER_SRC = fs.readFileSync(
   "utf8"
 );
 
-function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, afterBackendCall = () => {}, orchWake = () => {}, admissionBehavior, ignoreAdmission = false } = {}) {
+function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, afterBackendCall = () => {}, admissionBehavior, ignoreAdmission = false } = {}) {
   const startCalls = [];
   const cancelCalls = [];
   const stopCalls = [];
@@ -91,7 +91,6 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
     crypto: { randomUUID: () => `uuid-test-${++uuidSeq}`, subtle: webcrypto.subtle },
     __termuxMockCompletionClient: mockCompletionClient,
     __termuxMockLocalFunctionSubmit: localFunctionSubmit,
-    __termuxOrchWake: orchWake,
     __termuxChatGptStream: (data) => {
       const event = JSON.parse(data);
       if (["reserved", "admission", "conversation_identity"].includes(event.kind)) {
@@ -1589,15 +1588,15 @@ test("fresh project pagination can use a full read-token refill after connector 
   assert.equal((await driver.listProjects({cursor:"bad"})).error,"project_list_invalid");
 });
 
-test("send admission enforces burst and minute and wakes once per accepted Orch turn", async () => {
+test("send admission enforces burst and minute without optional consumer callbacks", async () => {
   let time = 100_000;
-  const wakes = [];
+
   const {driver, startCalls} = createMockEnv({
     now: () => time,
-    orchWake: (payload) => wakes.push(payload),
+
     apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "fixture" } } },
   });
-  const send = () => driver.sendMessage({ prompt: "test", wait_ms: 1000, orch_wake: true });
+  const send = () => driver.sendMessage({ prompt: "test", wait_ms: 1000 });
   for (let index = 0; index < 3; index++) assert.equal((await send()).state, "settled");
   const burst = await send();
   assert.equal(burst.error, "local_rate_limit");
@@ -1612,7 +1611,7 @@ test("send admission enforces burst and minute and wakes once per accepted Orch 
   assert.equal(minute.error, "local_rate_limit");
   assert.equal(minute.retry_after, "20");
   assert.equal(startCalls.length, 10);
-  assert.deepEqual(wakes, Array(10).fill("settled"));
+
 });
 
 test("pinned project metadata uses one direct read and account checks expire after 30 seconds", async () => {
@@ -2289,10 +2288,10 @@ test("native owner outcome distinguishes terminal done from EOF, abort, missing 
     [undefined, "finished_successfully", "unknown"],
   ]) {
     let callbacks;
-    const wakes = [];
+
     const {driver,startCalls,streamUpdates} = createMockEnv({
       apiMap: {"GET /backend-api/me": {status:200,body:{account_id:"fixture-account"}}},
-      orchWake: value => wakes.push(value),
+
       completionBehavior(args) {
         callbacks = args;
         args.onUpdate({type:"message",conversationId:"fixture-chat",message:nativeMessage("ANSWER",status)});
@@ -2301,7 +2300,7 @@ test("native owner outcome distinguishes terminal done from EOF, abort, missing 
       }
     });
     const result = await driver.sendMessage({
-      lane_id:"fixture-lane",prompt:"fixture",orch_wake:true,push_events:true
+      lane_id:"fixture-lane",prompt:"fixture",push_events:true
     });
     assert.equal(result.state,expected,JSON.stringify({reason,status,result}));
     const observed = await driver.observeChat({lane_id:"fixture-lane",chat_id:"fixture-chat",local_only:true});
@@ -2311,7 +2310,7 @@ test("native owner outcome distinguishes terminal done from EOF, abort, missing 
     assert.equal(observed.parent_message_id,startCalls[0].request.parent_message_id);
     assert.equal(observed.remote_head,undefined);
     assert.equal(result.assistant_text,expected === "settled" ? "ANSWER" : "");
-    assert.equal(wakes.length,expected === "settled" ? 1 : 0);
+
     assert.equal(streamUpdates.filter(e=>e.kind === "turn_completed").length,expected === "settled" ? 1 : 0);
     if (expected === "unknown") {
       assert.equal((await driver.observeChat({chat_id:"fixture-chat"})).state,"unknown");
@@ -2322,7 +2321,7 @@ test("native owner outcome distinguishes terminal done from EOF, abort, missing 
       const recovered = await driver.observeChat({lane_id:"fixture-lane",chat_id:"fixture-chat"});
       assert.equal(recovered.state,"settled");
       assert.equal(recovered.assistant_text,"LATE_COMPLETE");
-      assert.equal(wakes.length,1);
+
     }
     assert.equal(startCalls.length,1);
   }

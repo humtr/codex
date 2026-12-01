@@ -7,7 +7,6 @@ on:
     paths:
       - 'host/chatgpt-desktop/**'
       - 'providers/chatgpt/**'
-      - 'crates/chatgpt_control.rs'
       - '.github/workflows/chatgpt-provider.yml'
       - '.github/scripts/qualify_wrapper.py'
       - '.github/scripts/release_sign.py'
@@ -18,7 +17,6 @@ on:
     paths:
       - 'host/chatgpt-desktop/**'
       - 'providers/chatgpt/**'
-      - 'crates/chatgpt_control.rs'
       - '.github/workflows/chatgpt-provider.yml'
       - '.github/scripts/qualify_wrapper.py'
       - '.github/scripts/release_sign.py'

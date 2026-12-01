@@ -4,7 +4,6 @@
 //! `codex -p chatgpt`) + authenticated local `/control/*` (for `@TermuxChatGPT`).
 //! Zero DDPE, zero MCP server, zero `shared_server`, zero Wrapper coupling.
 
-#[path = "../../../crates/chatgpt_control.rs"]
 mod chatgpt_control;
 
 mod catalog;
@@ -14,7 +13,6 @@ mod control;
 mod driver;
 mod error;
 mod host;
-mod orch_wake;
 mod presentation;
 mod responses;
 mod server;
@@ -461,7 +459,7 @@ mod tests {
         let row = binding.threads.get(&binding.key).unwrap();
         let pending = row.sending.as_ref().unwrap();
         let initial_chat = params["chat_id"].as_str().map(str::to_owned);
-        let identity = crate::session::DispatchIdentity {
+        let mut identity = crate::session::DispatchIdentity {
             account_id: reply["account_id"]
                 .as_str()
                 .or(params["expected_account_id"].as_str())
@@ -488,7 +486,7 @@ mod tests {
             pending.user_message_id.as_deref(),
             Some(identity.user_message_id.as_str())
         );
-        binding.admit(lane, &identity)?;
+        binding.refine_identity(lane, &identity)?;
         let mut chat = initial_chat
             .clone()
             .or_else(|| reply["chat_id"].as_str().map(str::to_owned))
@@ -497,7 +495,8 @@ mod tests {
         if initial_chat.is_none() && !row.chat_id.is_empty() && row.chat_id == chat {
             chat = format!("{chat}-{lane}");
         }
-        binding.observe_chat(lane, &chat)?;
+        identity.chat_id = Some(chat.clone());
+        binding.refine_identity(lane, &identity)?;
         reply["chat_id"] = json!(chat);
         reply["account_id"] = json!(identity.account_id);
         reply["project_id"] = json!(identity.project_id);
@@ -651,6 +650,10 @@ mod tests {
         }
         fn list_connectors(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
             Box::pin(async move {
+                assert!(
+                    p.get("include_details").is_some(),
+                    "normal model execution must not discover connectors"
+                );
                 Ok(json!({"state":"ok","account_id":p["account_id"],"tunnels":[],"connectors":[]}))
             })
         }

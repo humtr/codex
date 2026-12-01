@@ -72,13 +72,12 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   JSON) dispatching **one prompt-box-identical `POST /f/conversation` per user
   turn** with **zero `local_function_names` / `local_function_signatures`**.
   Host execution and multi-step tool loops are performed server-side inside
-  that single `/f/conversation` turn through registered ChatGPT remote MCP
-  connectors (`TermuxShell`, `TermuxCodex`, `TermuxChatGPT`, and
-  `TermuxOrch`). The retired client-side `local_function_names` /
+  that single `/f/conversation` turn through whatever ChatGPT-side
+  connectors are actually available and needed by the user's request.
+  They are optional capabilities, not dependencies of model admission. The retired client-side `local_function_names` /
   `pending_calls` implementation is archived for developer reference in
   [providers/chatgpt/archive/local-tools](../../providers/chatgpt/archive/local-tools/README.md),
-  and `turn.rs` preserves a clean `TurnStrategy` extension seam for future
-  execution modes. The
+  with no speculative execution-mode seam. The
   Provider also maintains a Codex-compatible catalog file at
   `<state_dir>/model-catalog.json` (`0600`, atomic; seeded from configured
   fallback models at startup and refreshed whenever `GET /v1/models`,
@@ -272,7 +271,9 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     `developer` message with `exclude_after_next_user_message: true` so they
     apply to the turn and expire on the next user message. When
     `[mcp] bridge_guidance = true` (default), supply concise workspace and
-    configured connector role guidance. Connector management/discovery,
+    configured or illustrative connector guidance without claiming that
+    any connector is attached. Provider does not choose an orchestration
+    workflow. Connector management/discovery,
     tunnel enumeration and tool-schema queries are not prerequisites for
     ordinary model execution; ChatGPT owns actual connector capabilities.
     Do not reintroduce retired local CLI function tools.

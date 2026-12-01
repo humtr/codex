@@ -488,8 +488,7 @@ async fn send_message(
         "prompt": prompt,
         "model": wire_model,
         "reasoning_effort": wire_effort,
-        "wait_ms": wait_ms,
-        "orch_wake": body["orch_wake"] == true
+        "wait_ms": wait_ms
     });
     if let Some(eh) = body.get("expected_head").and_then(Value::as_str) {
         payload["expected_head"] = json!(eh);

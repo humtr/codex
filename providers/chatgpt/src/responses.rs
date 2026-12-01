@@ -28,7 +28,6 @@ use crate::stream::{
 use crate::turn::{
     build_utility_wire_messages, compaction_summary_digest, derive_auto_project_name,
     extract_workspace_cwd, is_background_utility_request, is_compaction_request, TurnPlan,
-    TurnStrategy,
 };
 use axum::{
     http::{header, StatusCode},
@@ -310,19 +309,10 @@ pub async fn handle_responses_with_metadata(
     let expected_account = prior.as_ref().and_then(|e| e.account_id.clone());
     let inherited_project_id = prior.as_ref().and_then(|e| e.project_id.clone());
     let cwd = extract_workspace_cwd(&body, turn_metadata.as_ref());
-    let active_connectors = if mcp_cfg.bridge_guidance && mcp_cfg.preferred_connectors.is_empty() {
-        threads.active_mcp_connectors(&driver).await
-    } else {
-        Vec::new()
-    };
-
     let plan = TurnPlan::prepare(
         &body,
         prior.as_ref(),
-        &resp_id,
-        TurnStrategy::McpSingleTurn,
         cwd.as_deref(),
-        &active_connectors,
         mcp_cfg,
         turn_metadata.as_ref(),
     )?;
@@ -774,7 +764,7 @@ mod tests {
     use super::*;
     use crate::cdp::{StreamEvent, StreamItemKind};
     use crate::stream::ContentState;
-    use crate::turn::{format_mcp_bridge_directive, TurnPlan, TurnStrategy};
+    use crate::turn::{format_mcp_bridge_directive, TurnPlan};
     use std::collections::HashSet;
 
     #[test]
@@ -888,18 +878,8 @@ mod tests {
         });
         let cwd = extract_workspace_cwd(&body, None);
         assert_eq!(cwd.as_deref(), Some("/home/u/prj/codex"));
-        let active = vec!["TermuxShell".to_owned(), "TermuxChatGPT".to_owned()];
-        let plan = TurnPlan::prepare(
-            &body,
-            None,
-            "resp_1",
-            TurnStrategy::McpSingleTurn,
-            cwd.as_deref(),
-            &active,
-            &McpConfig::default(),
-            None,
-        )
-        .unwrap();
+        let plan =
+            TurnPlan::prepare(&body, None, cwd.as_deref(), &McpConfig::default(), None).unwrap();
         assert_eq!(plan.messages.len(), 3);
         assert_eq!(plan.messages[0]["hidden"], true);
         assert!(plan.messages[1].get("hidden").is_none());
@@ -914,34 +894,16 @@ mod tests {
     #[test]
     fn turn_plan_rejects_input_image_and_retired_tool_outputs() {
         let img = json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}]});
-        let err = TurnPlan::prepare(
-            &img,
-            None,
-            "resp_img",
-            TurnStrategy::McpSingleTurn,
-            None,
-            &[],
-            &McpConfig::default(),
-            None,
-        )
-        .err()
-        .unwrap();
+        let err = TurnPlan::prepare(&img, None, None, &McpConfig::default(), None)
+            .err()
+            .unwrap();
         assert_eq!(err.code, "native_content_unsupported");
 
         let tool_out =
             json!({"input": [{"type": "function_call_output", "call_id": "c1", "output": "ok"}]});
-        let err = TurnPlan::prepare(
-            &tool_out,
-            None,
-            "resp_tool",
-            TurnStrategy::McpSingleTurn,
-            None,
-            &[],
-            &McpConfig::default(),
-            None,
-        )
-        .err()
-        .unwrap();
+        let err = TurnPlan::prepare(&tool_out, None, None, &McpConfig::default(), None)
+            .err()
+            .unwrap();
         assert_eq!(err.code, "local_tools_retired");
     }
 
@@ -951,13 +913,13 @@ mod tests {
             bridge_guidance: false,
             preferred_connectors: vec![],
         };
-        assert!(format_mcp_bridge_directive(Some("/tmp"), &[], &disabled).is_none());
+        assert!(format_mcp_bridge_directive(Some("/tmp"), &disabled).is_none());
 
         let pref = McpConfig {
             bridge_guidance: true,
             preferred_connectors: vec!["TermuxShell".into(), "TermuxCodex".into()],
         };
-        let text = format_mcp_bridge_directive(Some("/repo"), &[], &pref).unwrap();
+        let text = format_mcp_bridge_directive(Some("/repo"), &pref).unwrap();
         assert!(text.contains("TermuxShell, TermuxCodex"));
         assert!(text.contains("/repo"));
     }
@@ -1279,8 +1241,16 @@ mod tests {
         wrong.user_message_id = "wrong-user".into();
         assert!(store.refine_pending(key, "lane", &wrong).is_err());
         store.refine_pending(key, "lane", &identity).unwrap();
-        store.note_pending_chat(key, "lane", "new-chat").unwrap();
-        assert!(store.note_pending_chat(key, "lane", "other-chat").is_err());
+        let mut learned = identity.clone();
+        learned.chat_id = Some("new-chat".into());
+        store.refine_pending(key, "lane", &learned).unwrap();
+        assert!(store.refine_pending(key, "lane", &identity).is_err());
+        let mut wrong = learned.clone();
+        wrong.chat_id = Some("other-chat".into());
+        assert!(store.refine_pending(key, "lane", &wrong).is_err());
+        wrong = learned.clone();
+        wrong.parent_message_id = "other-parent".into();
+        assert!(store.refine_pending(key, "lane", &wrong).is_err());
         assert!(store.clear_sending(key, "lane").is_err());
         assert!(store
             .bind_chat_conditional(
@@ -1326,18 +1296,8 @@ mod tests {
             .commit_pending(key, "lane", TurnOutcome::Settled, &result, None, None)
             .is_err());
 
-        let prepare = |body: &Value| {
-            TurnPlan::prepare(
-                body,
-                Some(&entry),
-                "next",
-                TurnStrategy::McpSingleTurn,
-                None,
-                &[],
-                &McpConfig::default(),
-                None,
-            )
-        };
+        let prepare =
+            |body: &Value| TurnPlan::prepare(body, Some(&entry), None, &McpConfig::default(), None);
         let same = json!({"input":[{"role":"user","content":"Original request"}]});
         assert_eq!(
             prepare(&same).err().unwrap().code,
@@ -1483,18 +1443,18 @@ mod tests {
     }
 
     #[test]
-    fn default_model_config_avoids_hardcoded_versions_and_bridge_includes_orch() {
+    fn default_model_config_avoids_hardcoded_versions_and_bridge_does_not_claim_availability() {
         let cfg = ModelConfig::default();
         assert_eq!(cfg.available, vec!["auto"]);
         let guide = crate::turn::format_mcp_bridge_directive(
             Some("/data/data/com.termux/files/home/prj/codex"),
-            &[],
             &McpConfig::default(),
         )
         .unwrap();
         assert!(guide.contains("TermuxShell"));
         assert!(guide.contains("TermuxChatGPT"));
         assert!(guide.contains("TermuxCodex"));
-        assert!(guide.contains("TermuxOrch"));
+        assert!(guide.contains("not an availability claim"));
+        assert!(!guide.contains("Active MCP connectors"));
     }
 }

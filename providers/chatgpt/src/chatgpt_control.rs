@@ -1,5 +1,6 @@
-//! Shared wire vocabulary, not an executor or store. Included by the three
-//! independent Provider/control consumers just like the loopback HTTP adapter.
+//! Provider-owned wire contract, independent of optional consumers.
+//! Consumers may reuse these pure types; they own their own workflow and
+//! receipt policies. No executor, storage, or reverse dependency.
 use serde_json::Value;
 
 /// Native execution outcome. Readiness and transport failures are not outcomes.

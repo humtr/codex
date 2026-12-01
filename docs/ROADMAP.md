@@ -61,84 +61,68 @@ rather than extrapolate one timing. [CURRENT](../CURRENT.md) records the
 private baseline manifest, counterexamples and native probes. No extra
 production metrics service, ledger or enforcement framework is required.
 
-### 1. Remote turn lifecycle and original-effect recovery (highest; design fixed)
+### 1. Remote turn lifecycle and original-effect recovery (core first)
+
+**Dependency direction correction, 2026-12-02.** Complete and independently
+qualify official Codex CLI/Core → Provider → native ChatGPT AppHost before
+accepting or further extending TermuxChatGPT or Orch. The existing 1E
+checkpoint is retained as unaccepted downstream work, not an authority
+for Provider design. Inspect the whole cumulative Provider diff, remove
+optional-consumer responsibilities and speculative seams, simplify its
+actual native admission/binding/delivery path, and run the core gates
+without any optional service dependency. Only then adapt the consumers
+to the accepted Provider contract. Move the nonessential connector
+discovery deletion forward from stage 2 because it is on the ordinary
+core admission path. No new execution manager, receipt store, event
+service, caller-specific callback or compatibility runtime path. No
+deployment on the basis of a downstream fixture PASS.
 
 Implementation subject is the maintained stage-0 lineage, not the retired
 refactor. The following is the implementation work order. The design
 evidence is in CURRENT. Do not expand this closure into stages 2–5 or
 another architecture project.
 
-**Development checkpoint — 1A through 1E, 2026-12-02 (not a deployment candidate).**
-Work branch `work/provider-lifecycle-20261202`, based on `172b5890`;
-local worktree `~/prj/codex-provider-lifecycle-20261202`. Resume the actual
-branch, not the original base. The 1A checkpoint is `76bda43c`. One native
-owner outcome now controls settlement; readiness and exact observation
-are separate. The 1B/1C source checkpoint refines the existing pending row
-at the awaited native dispatch hook, acknowledges on the captured CDP
-session/lane only after durable write, and records the first conversation
-identity. Normal settlement and recovery share the compare-and-commit
-boundary. A bounded selected-branch walk proves the original segment and
-resolves the actual continuation head, rather than using the last answer.
-The recognized local output prefix is consumed without retransmission.
-Known terminal stop markers are handled conservatively; unsupported
-failure/graph shapes remain unknown. No new production module, persistent
-store, service, alternate backend, or routine remote preflight request.
-The previous normal/recovery row constructors were replaced, not retained.
+**Development checkpoint — core-first correction, 2026-12-02 (not a release).**
+Resume branch `work/provider-lifecycle-20261202` in
+`~/prj/codex-provider-lifecycle-20261202`, based on `172b5890`.
+The earlier source checkpoints `76bda43c` (1A), `fe8832ce` (1B/1C),
+and `5d9d89d6` (1D/1E) are retained in Git. Their local evidence is under
+`~/.local/state/codex/verification/provider-structure-stage1*-20261202/`.
+The prior consumer implementation is not an accepted authority or the
+next work item.
 
-Compared with 1A, affected production source is +590 lines, tests +539;
-compared with `172b5890`, production +352, tests +657. Most production
-growth is the durable identity/refinement/commit boundary and scoped
-native admission exchange. This is a source checkpoint, not a completed
-minimality acceptance; assess and simplify the cumulative implementation
-at the next dependency closure. Node 33/33, Rust 111 pass per umask 022
-and 077 (official CLI fixture separately pass), fmt and clippy pass.
-The new synthetic tests cover durable-before-ACK, wrong/stale identity,
-lost ACK, missing/ignored hook, admission cancellation, original-row
-restart, selected-branch recovery and continuation, and refusal to use a
-later answer. Evidence (exact source diff, logs and manifest):
-`~/.local/state/codex/verification/provider-structure-stage1bc-20261202/`.
-The prior 1A evidence remains in
-`~/.local/state/codex/verification/provider-structure-stage1-implementation-20261202/`.
+The core-first correction deletes implicit MCP discovery/cache, the
+unused execution-mode seam, the Orch-specific wake sender/CDP binding,
+and duplicate pending-identity refinement. The Provider owns the pure
+wire contract; optional consumers import it. The same existing binding
+row records admission and discovered conversation identity and guards
+terminal commit. Owner drop explicitly releases its file lock.
+Measured active Provider production source (including the wire contract,
+excluding archived code and explicit test modules): baseline 13,561
+lines/19 files; prior checkpoint 14,011/20; corrected 13,787/19
+(-224 from checkpoint, +226 from baseline). No new durable state or
+runtime service. Both ordinary execution and explicit management remain
+available. Optional consumers retain their own observation and wake policy.
 
-The 1D/1E source checkpoint removes Drop-triggered stop and canceled-lane
-tombstones. Both SSE and JSON use the existing turn task, keeping original
-observation independent of delivery. Exact SSE peer closure requests a
-scoped stop only after reservation; local delivery timeout detaches without
-stopping, and a later proved settlement commits before any final publication.
-The three Rust control consumers use the same pure outcome/identity module.
-TermuxChatGPT retains active receipts as started and exact send retry reads
-back rather than dispatching again. Orch uses original operation evidence
-for participant/Lead recovery, wake delivery, cancellation, rollover and
-replay; chat readiness and another answer are no longer settlement.
-Attached ChatGPT workers require their original lane. No new service,
-persistent store, executor, or polling loop. The shared source file is
-included in all three affected CI path filters.
+A copy of only the Provider directory (no MCP or shared crates) passed
+112 Rust tests under each umask 022 and 077, 33 JS tests, fmt/clippy and
+the isolated official CLI fixture. One earlier concurrent reopen failure
+was retained; an independent file-description probe demonstrated the
+lease-release hazard, not its exact historical cause. The regression
+test proves explicit owner release with a retained descriptor. Consumer
+build checks qualify only the moved contract import, not consumer
+behavior. Evidence:
+`~/.local/state/codex/verification/provider-core-first-20261202/`.
 
-Measured Rust/JS/MJS source deltas (inline test modules and test files
-counted separately): 1D/1E adds a net 611 production and 198 test lines;
-all stage-1 checkpoints add a net 963 production and 855 test lines over
-`172b5890`. This is not a minimality acceptance. Review the cumulative
-responsibility paths and remove unnecessary boundaries before qualification.
-Synthetic checks: Provider 112 pass per umask 022 and 077, Node 33/33,
-isolated official CLI fixture 1/1, TermuxChatGPT 8/8, Orch 34/34
-(16 unit + 18 integration), mcp-kit 5/5, Shell 8/8 and Codex MCP 5/5.
-Fmt/clippy passed on the four directly modified Rust workspaces. Evidence:
-`~/.local/state/codex/verification/provider-structure-stage1de-20261202/`.
-Earlier failing rollover fixture runs are retained; the final run verifies
-all replay sequence numbers, rather than assuming a fixed event count.
-
-Next: integrated source review and qualification of stage 1, not stage 2.
-No independent acceptance, real authenticated AppHost gate/abort/restart
-qualification, real native interrupted transcript resume, or integrated
-production-like consumer recovery has been performed. In particular review
-the concurrent started-receipt update and direct-observe identity retention,
-unknown-operation cancellation and restart paths, and the cumulative
-production growth. A direct observe is read-only with respect to MCP
-receipts; exact send retry refreshes the existing receipt. Verify that
-this boundary retains enough original evidence for recovery. Do not
-treat synthetic PASS or the isolated CLI fixture as proof of actual
-remote acceptance. No merge, activation or signed release until stage-1
-acceptance. The current operating main and Provider remain unchanged.
+Next, independently qualify the core lifecycle (1A–1D) against actual
+authenticated native admission, stop, restart, and interrupted Core
+transcripts; then core admission/selection, public progress and native
+presentation (sections 2–4). The current CLI fixture still asserts the
+old provisional-final behavior: its PASS is transport evidence, not
+progress/final-output acceptance. Do not accept or extend 1E or section 5
+until the primary path passes its own gates. Preserve protected current
+sessions and the operating main/Provider. No merge, activation or
+signed release is authorized here.
 
 **1A — One owner outcome (Page Driver → typed driver result).**
 The existing `activeTurns` entry owns the original native execution and its
@@ -317,7 +301,7 @@ Use `cancelStream` only for native transport disposal, not as remote
 stop evidence. Prune only confirmed terminal/non-executed or safely
 owned entries; do not turn eviction of uncertainty into readiness.
 
-**1E — Direct consumers and acceptance.**
+**1E — Direct consumers (deferred until core acceptance).**
 In TermuxChatGPT, release the existing caller intent only on explicit
 pre-dispatch proof; transport errors and in-progress receipts are not
 execution results. In Orch `owners.rs`, relay participant settlement,
@@ -331,8 +315,9 @@ settle workers/release reservations; completed-without-output is not a
 successful task result. Retain existing pending marker/recovery ownership
 and cooldown behavior; no new Work scheduler or polling loop.
 
-Implement/review dependency closures in order 1A → 1B/1C → 1D/1E; no
-intermediate live deployment. Delete old stop/settlement/row-write paths
+Core implementation/review order: 1A → 1B/1C → 1D → core sections 2–4;
+only then 1E and optional section 5. No intermediate live deployment
+is authorized by this work order. Delete old stop/settlement/row-write paths
 with their replacement, not a parallel compatibility route. Stage 1
 removes outcome-related summary/last-answer fallback; stage 3 owns the
 remaining provisional-answer and progress projection redesign. Required
@@ -358,7 +343,7 @@ producer/consumer):
   no-new-input duplicate guard, compaction, current protected rows and
   unrelated lanes. Verify actual remote result and Core continuation,
   not a local error/receipt alone.
-- Direct MCP and Orch exact owner settlement, readiness, repeated receipt,
+- After core acceptance, direct MCP and Orch exact owner settlement, readiness, repeated receipt,
   unknown delivery, cancellation, wake/rollover and attached participant;
   read/cooldown/request count, production diff, deletion and state-owner
   comparison. Preserve the earlier counterexamples and verify their
@@ -366,14 +351,12 @@ producer/consumer):
 
 ### 2. Admission, identity and selection (highest)
 
-- Remove nonessential connector discovery from ordinary model admission;
-  do not require management-plane success for a model request. Retain
-  actual connector capability and optional concise guidance without
-  per-turn connector schemas/tunnel enumeration. Eliminate obsolete
-  connector-name cache/fallback policy as appropriate.
-- One Provider account/project-resolution and creation authority for
-  Responses/control and Orch; no duplicated page limits, case matching,
-  creation locks or competing account caches. Reuse a verified bound
+- Connector discovery removal moved into the core-first closure above.
+  Retain explicit management and optional concise guidance.
+- First qualify the Provider's own account/project-resolution and creation
+  authority for Responses and explicit control operations. Later consumers
+  use this existing contract, without driving new Provider workflow
+  policy or duplicating its selection/creation logic. Reuse a verified bound
   account/project ID; resolve an unresolved name completely and safely,
   preserving exact-case preference, ambiguity and error propagation.
   Do not silently fall back to an unprojected chat. Define freshness and

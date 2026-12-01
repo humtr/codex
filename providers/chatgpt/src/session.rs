@@ -1,6 +1,5 @@
 //! Lightweight persistent per-session store (`bindings/<sha256(key)>.json`),
-//! per-session single-flight leasing, pending-send boundary, live
-//! project lookup, and active MCP connector cache.
+//! per-session single-flight leasing, pending-send boundary, and live project lookup.
 
 use crate::config::random_hex;
 use crate::driver::{DriverBackend, TurnOutcome};
@@ -14,14 +13,12 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub const MAX_RESPONSE_THREADS: usize = 256;
 pub const THREAD_SCHEMA_VERSION: u32 = 4;
 const MAX_ROW_BYTES: usize = 16 * 1024;
 const MAX_TOTAL_BYTES: usize = 1_048_576;
-const CONNECTOR_CACHE_TTL: Duration = Duration::from_secs(300);
 
 pub use crate::chatgpt_control::DispatchIdentity;
 
@@ -46,6 +43,29 @@ pub struct PendingSend {
     pub input_len: usize,
     #[serde(default)]
     pub input_sha256: [u8; 32],
+}
+
+impl PendingSend {
+    fn accepts_identity(&self, identity: &DispatchIdentity, previous_chat: &str) -> bool {
+        self.user_message_id.as_deref() == Some(identity.user_message_id.as_str())
+            && self.project_id == identity.project_id
+            && if self.admitted {
+                self.account_id.as_deref() == Some(identity.account_id.as_str())
+                    && self.parent.as_deref() == Some(identity.parent_message_id.as_str())
+                    && self
+                        .chat_id
+                        .as_ref()
+                        .is_none_or(|id| identity.chat_id.as_ref() == Some(id))
+                    && !(self.chat_id.is_none()
+                        && identity.chat_id.as_deref() == Some(previous_chat))
+            } else {
+                self.chat_id == identity.chat_id
+                    && self
+                        .account_id
+                        .as_ref()
+                        .is_none_or(|id| id == &identity.account_id)
+            }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,15 +115,17 @@ struct RowFile {
     entry: ThreadEntry,
 }
 
-#[derive(Default)]
-struct ConnectorCache {
-    fetched_at: Option<Instant>,
-    names: Vec<String>,
-}
-
 struct RowStore {
     bindings_dir: PathBuf,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for RowStore {
+    fn drop(&mut self) {
+        // End this owner's lease even if a transient child inherited the
+        // open file description during fork before close-on-exec.
+        unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 #[derive(Default)]
@@ -112,8 +134,6 @@ pub struct ResponseThreadMap {
     corrupt_hashes: Mutex<HashSet<String>>,
     active: Mutex<HashSet<String>>,
     project_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    connectors: Mutex<ConnectorCache>,
-    connector_lock: AsyncMutex<()>,
     store: Option<RowStore>,
 }
 
@@ -127,12 +147,8 @@ pub struct PendingBinding {
 }
 
 impl PendingBinding {
-    pub fn admit(&self, lane: &str, identity: &DispatchIdentity) -> Result<()> {
+    pub fn refine_identity(&self, lane: &str, identity: &DispatchIdentity) -> Result<()> {
         self.threads.refine_pending(&self.key, lane, identity)
-    }
-
-    pub fn observe_chat(&self, lane: &str, chat_id: &str) -> Result<()> {
-        self.threads.note_pending_chat(&self.key, lane, chat_id)
     }
 }
 
@@ -659,10 +675,7 @@ impl ResponseThreadMap {
             Ok(Self {
                 entries: Mutex::new(entries),
                 corrupt_hashes: Mutex::new(corrupt_hashes),
-                store: Some(RowStore {
-                    bindings_dir,
-                    _lock: lock,
-                }),
+                store: Some(RowStore { bindings_dir, lock }),
                 ..Self::default()
             })
         };
@@ -698,7 +711,9 @@ impl ResponseThreadMap {
         )
     }
 
-    /// Refine the original intent only at the qualified native dispatch gate.
+    /// Record exact native identity at the dispatch gate and refine it when
+    /// the same operation first receives its conversation ID. Never regress
+    /// a confirmed identity or borrow the predecessor's chat.
     pub fn refine_pending(&self, key: &str, lane: &str, identity: &DispatchIdentity) -> Result<()> {
         if !identity.valid() {
             return Err(conflict(
@@ -719,62 +734,16 @@ impl ResponseThreadMap {
                     .ok_or_else(|| {
                         conflict("response_pending_unknown", "different pending lane")
                     })?;
-                if p.user_message_id.as_deref() != Some(identity.user_message_id.as_str())
-                    || p.chat_id != identity.chat_id
-                    || p.project_id != identity.project_id
-                    || p.account_id
-                        .as_ref()
-                        .is_some_and(|a| a != &identity.account_id)
-                    || (p.admitted
-                        && p.parent.as_deref() != Some(identity.parent_message_id.as_str()))
-                {
+                if !p.accepts_identity(identity, &entry.chat_id) {
                     return Err(conflict(
                         "dispatch_identity_changed",
                         "native dispatch differs from original intent",
                     ));
                 }
+                p.chat_id = identity.chat_id.clone();
                 p.account_id = Some(identity.account_id.clone());
                 p.parent = Some(identity.parent_message_id.clone());
                 p.admitted = true;
-                Ok(Some(entry))
-            },
-            |path| File::open(path)?.sync_all(),
-        )
-    }
-
-    pub fn note_pending_chat(&self, key: &str, lane: &str, chat_id: &str) -> Result<()> {
-        if chat_id.is_empty()
-            || chat_id.len() > 256
-            || chat_id.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(conflict(
-                "dispatch_identity_invalid",
-                "invalid observed conversation identity",
-            ));
-        }
-        self.update_key(
-            key,
-            |existing| {
-                let mut entry = existing.cloned().ok_or_else(|| {
-                    conflict("response_pending_unknown", "missing original intent")
-                })?;
-                let p = entry
-                    .sending
-                    .as_mut()
-                    .filter(|p| p.lane_id == lane)
-                    .ok_or_else(|| {
-                        conflict("response_pending_unknown", "different pending lane")
-                    })?;
-                if !p.admitted
-                    || p.chat_id.as_deref().is_some_and(|id| id != chat_id)
-                    || (p.chat_id.is_none() && entry.chat_id == chat_id)
-                {
-                    return Err(conflict(
-                        "dispatch_identity_changed",
-                        "observed conversation differs from admission",
-                    ));
-                }
-                p.chat_id = Some(chat_id.to_owned());
                 Ok(Some(entry))
             },
             |path| File::open(path)?.sync_all(),
@@ -867,13 +836,7 @@ impl ResponseThreadMap {
                     "original admission is not proven",
                 )
             })?;
-        if p.account_id.as_deref() != Some(identity.account_id.as_str())
-            || p.project_id != identity.project_id
-            || p.user_message_id.as_deref() != Some(identity.user_message_id.as_str())
-            || p.parent.as_deref() != Some(identity.parent_message_id.as_str())
-            || p.chat_id.as_ref().is_some_and(|id| id != chat)
-            || (p.chat_id.is_none() && &entry.chat_id == chat)
-        {
+        if !p.accepts_identity(&identity, &entry.chat_id) {
             return Err(conflict(
                 "dispatch_identity_changed",
                 "terminal result contradicts original admission",
@@ -1062,59 +1025,6 @@ impl ResponseThreadMap {
         Ok(Some(pid))
     }
 
-    /// Best-effort cached discovery of active custom MCP connector names for the
-    /// one-turn bridge directive (filters retired `@TermuxBridge`; fails open).
-    pub async fn active_mcp_connectors(&self, driver: &Arc<dyn DriverBackend>) -> Vec<String> {
-        if let Ok(guard) = self.connectors.lock() {
-            if guard
-                .fetched_at
-                .is_some_and(|t| t.elapsed() < CONNECTOR_CACHE_TTL)
-            {
-                return guard.names.clone();
-            }
-        }
-        let _guard = self.connector_lock.lock().await;
-        if let Ok(guard) = self.connectors.lock() {
-            if guard
-                .fetched_at
-                .is_some_and(|t| t.elapsed() < CONNECTOR_CACHE_TTL)
-            {
-                return guard.names.clone();
-            }
-        }
-        let mut names = Vec::new();
-        if let Ok(res) = driver.list_connectors(json!({})).await {
-            if res.get("state").and_then(Value::as_str) == Some("ok") {
-                if let Some(arr) = res.get("connectors").and_then(Value::as_array) {
-                    for c in arr {
-                        let has_tunnel = c
-                            .get("tunnel_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.trim().is_empty());
-                        let name = c
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or("");
-                        if has_tunnel
-                            && !name.is_empty()
-                            && !name.eq_ignore_ascii_case("@TermuxBridge")
-                            && !name.eq_ignore_ascii_case("TermuxBridge")
-                            && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(name))
-                        {
-                            names.push(name.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(mut guard) = self.connectors.lock() {
-            guard.fetched_at = Some(Instant::now());
-            guard.names = names.clone();
-        }
-        names
-    }
-
     #[cfg(test)]
     pub fn record(&self, entries: impl IntoIterator<Item = (String, ThreadEntry)>) -> Result<()> {
         for (key, entry) in entries {
@@ -1205,5 +1115,25 @@ impl ResponseThreadMap {
             guard.push_back((key.to_owned(), entry));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_owner_drop_releases_lock_even_with_retained_file_description() {
+        let root = std::env::temp_dir().join(format!("cgp-row-owner-{}", random_hex(8).unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let store = ResponseThreadMap::open(&root).unwrap();
+        let retained = store.store.as_ref().unwrap().lock.try_clone().unwrap();
+        assert!(ResponseThreadMap::open(&root).is_err());
+        drop(store);
+        let reopened = ResponseThreadMap::open(&root).unwrap();
+        assert!(ResponseThreadMap::open(&root).is_err());
+        drop(retained);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
     }
 }
