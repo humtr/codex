@@ -18,7 +18,7 @@ use crate::cdp::lane_channel;
 use crate::config::{random_hex, HistoryConfig, McpConfig, ModelConfig};
 use crate::driver::{DriverBackend, TurnOutcome};
 use crate::error::Result;
-use crate::session::{wire_uuid, PendingSend, ThreadBinding, ThreadEntry, ThreadLease};
+use crate::session::{wire_uuid, PendingBinding, PendingSend, ThreadEntry, ThreadLease};
 #[cfg(test)]
 use crate::stream::SSE_IDLE;
 use crate::stream::{
@@ -238,9 +238,6 @@ pub async fn handle_responses_with_metadata(
             None,
             None,
             None,
-            None,
-            None,
-            None,
             false,
             send_payload,
             lane_id,
@@ -256,7 +253,11 @@ pub async fn handle_responses_with_metadata(
         Some(hint) => {
             if let Some(tid) = hint.strip_prefix("thread:") {
                 let tid = tid.to_owned();
-                let key = (tid.len() <= 512).then(|| format!("session:{tid}"));
+                let key = (tid.len() <= 512).then(|| {
+                    threads
+                        .core_key(&tid)
+                        .unwrap_or_else(|| format!("session:{tid}"))
+                });
                 (key, Some(tid))
             } else {
                 let key = (hint.len() <= 512).then(|| format!("session:{hint}"));
@@ -278,6 +279,9 @@ pub async fn handle_responses_with_metadata(
                 .or_else(|| Some(format!("response:{prev_id}")));
         }
     }
+    if session_key.is_none() {
+        session_key = Some(format!("response:{resp_id}"));
+    }
     let lease = session_key
         .as_deref()
         .map(|key| threads.lease(key))
@@ -289,7 +293,7 @@ pub async fn handle_responses_with_metadata(
     let mut prior = session_key.as_deref().and_then(|key| threads.get(key));
     if let (Some(key), Some(entry)) = (session_key.as_deref(), prior.as_ref()) {
         if let Some(pending) = entry.sending.as_ref() {
-            prior = Some(reconcile_pending_send(&driver, &threads, key, pending, entry).await?);
+            prior = reconcile_pending_send(&driver, &threads, key, pending).await?;
         }
     }
     let chat_lease = prior
@@ -374,12 +378,25 @@ pub async fn handle_responses_with_metadata(
                     .as_ref()
                     .map(|e| e.chat_id.clone())
                     .filter(|s| !s.is_empty()),
+                account_id: expected_account.clone(),
+                project_id: effective_project_id.clone(),
+                core_thread_id: core_thread_id.clone(),
+                admitted: false,
                 input_len: plan.input_len,
                 input_sha256: plan.input_digest,
             },
         )?;
     }
 
+    let previous_origin = prior
+        .as_ref()
+        .and_then(|entry| entry.native.as_ref())
+        .and_then(|binding| {
+            Some(
+                json!({ "user_message_id": binding.user_message_id.as_ref()?,
+            "parent_message_id": binding.parent_message_id.as_ref()? }),
+            )
+        });
     let send_payload = json!({
         "lane_id": lane_id,
         "chat_id": prior.as_ref().map(|entry| &entry.chat_id),
@@ -392,7 +409,8 @@ pub async fn handle_responses_with_metadata(
         "is_continuation": prior.is_some(),
         "native_candidate": {
             "messages": plan.messages,
-            "parent_message_id": plan.parent
+            "parent_message_id": plan.parent,
+            "previous_origin": previous_origin
         },
         "wait_ms": RESPONSES_WAIT_MS
     });
@@ -403,9 +421,6 @@ pub async fn handle_responses_with_metadata(
         lease,
         chat_lease,
         session_key,
-        Some(plan),
-        effective_project_id,
-        core_thread_id,
         is_compaction,
         send_payload,
         lane_id,
@@ -422,52 +437,30 @@ async fn reconcile_pending_send(
     threads: &ResponseThreadMap,
     key: &str,
     pending: &PendingSend,
-    prior: &ThreadEntry,
-) -> Result<ThreadEntry> {
-    let target_chat = pending
-        .chat_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| (!prior.chat_id.is_empty()).then_some(prior.chat_id.as_str()));
-    let mut query = json!({ "lane_id": pending.lane_id });
-    if let Some(cid) = target_chat {
-        query["chat_id"] = json!(cid);
+) -> Result<Option<ThreadEntry>> {
+    let target_chat = pending.chat_id.as_deref();
+    let mut query = json!({ "lane_id": pending.lane_id, "chat_id": target_chat });
+    if pending.admitted {
+        query["account_id"] = json!(pending.account_id);
+        query["project_id"] = json!(pending.project_id);
+        query["user_message_id"] = json!(pending.user_message_id);
+        query["parent_message_id"] = json!(pending.parent);
     }
     if let Ok(obs) = driver.observe_chat(query).await {
-        let same_lane =
-            obs.get("lane_id").and_then(Value::as_str) == Some(pending.lane_id.as_str());
-        let settled = TurnOutcome::parse(&obs).is_ok_and(|state| state == TurnOutcome::Settled);
-        let obs_chat = obs
-            .get("chat_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .or(target_chat);
-        if settled && same_lane {
-            if let Some(chat_id) = obs_chat {
-                let remote_head = obs
-                    .get("remote_head")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty() && s.len() <= 256)
-                    .map(str::to_owned);
-                let recovered = ThreadEntry {
-                    chat_id: chat_id.to_owned(),
-                    account_id: prior.account_id.clone(),
-                    project_id: prior.project_id.clone(),
-                    core_thread_id: prior.core_thread_id.clone(),
-                    input_len: pending.input_len,
-                    prefix_sha256: pending.input_sha256,
-                    native: Some(ThreadBinding {
-                        response_id: pending.lane_id.clone(),
-                        remote_head,
-                        request_input_len: pending.input_len,
-                        request_input_sha256: pending.input_sha256,
-                        output_unavailable: true,
-                        compact_summary_sha256: None,
-                    }),
-                    sending: None,
-                };
-                threads.record([(key.to_owned(), recovered.clone())])?;
-                return Ok(recovered);
+        if obs["lane_id"] == pending.lane_id {
+            match TurnOutcome::parse(&obs) {
+                Ok(TurnOutcome::Rejected) if !pending.admitted => {
+                    threads.clear_sending(key, &pending.lane_id)?;
+                    return Ok(threads.get(key));
+                }
+                Ok(
+                    outcome @ (TurnOutcome::Settled | TurnOutcome::Stopped | TurnOutcome::Failed),
+                ) if pending.admitted => {
+                    return threads
+                        .commit_pending(key, &pending.lane_id, outcome, &obs, None, None)
+                        .map(Some);
+                }
+                _ => {}
             }
         }
     }
@@ -489,12 +482,9 @@ fn settle_and_commit(
     assembly: &mut TurnAssembly,
     encoder: &mut ResponsesEncoder,
     projection_error: Option<crate::error::ProviderError>,
-    plan: Option<&TurnPlan>,
     threads: &ResponseThreadMap,
     session_key: Option<&str>,
     lane_id: &str,
-    effective_project_id: Option<String>,
-    core_thread_id: Option<String>,
     is_compaction: bool,
     cancel_guard: &mut CancelTurnGuard,
 ) -> Result<(Vec<Value>, Value)> {
@@ -531,33 +521,49 @@ fn settle_and_commit(
         )),
         TurnOutcome::Rejected | TurnOutcome::Failed | TurnOutcome::Unknown => Err(owner_error()),
     };
-    let finished = match (reconciled, projection_error) {
+    let mut finished = match (reconciled, projection_error) {
         (Err(err), _) => Err(err),
         (Ok(()), Some(err)) => Err(err),
         (Ok(()), None) => encoder.finish(assembly, driver_res),
     };
-    if outcome == TurnOutcome::Settled {
-        if let Some(plan) = plan {
-            let compact_digest = is_compaction
+    if matches!(
+        outcome,
+        TurnOutcome::Settled | TurnOutcome::Stopped | TurnOutcome::Failed
+    ) {
+        if let Some(key) = session_key {
+            let projected = finished
+                .as_ref()
+                .ok()
+                .and_then(|(_, response)| response["output"].as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| crate::turn::canonical_item(item).transpose())
+                        .collect::<Result<Vec<_>>>()
+                });
+            let output = match projected {
+                Some(Ok(items)) => Some(items),
+                Some(Err(err)) => {
+                    finished = Err(err);
+                    None
+                }
+                None => None,
+            };
+            let compact_digest = (is_compaction && outcome == TurnOutcome::Settled)
                 .then(|| {
-                    driver_res
-                        .get("assistant_text")
-                        .and_then(Value::as_str)
+                    driver_res["assistant_text"]
+                        .as_str()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(compaction_summary_digest)
                 })
                 .flatten();
-            plan.commit(
-                threads,
-                session_key,
+            threads.commit_pending(
+                key,
+                lane_id,
+                outcome,
                 driver_res,
-                finished
-                    .as_ref()
-                    .ok()
-                    .map(|(_, response)| &response["output"]),
-                effective_project_id,
-                core_thread_id,
+                output.as_deref(),
                 compact_digest,
             )?;
         }
@@ -572,9 +578,6 @@ async fn dispatch_responses_turn(
     lease: Option<ThreadLease>,
     chat_lease: Option<ThreadLease>,
     session_key: Option<String>,
-    plan: Option<TurnPlan>,
-    effective_project_id: Option<String>,
-    core_thread_id: Option<String>,
     is_compaction: bool,
     send_payload: Value,
     lane_id: String,
@@ -583,21 +586,22 @@ async fn dispatch_responses_turn(
     stream: bool,
     sse_idle: Duration,
 ) -> Result<Response> {
+    let binding = session_key.as_ref().map(|key| PendingBinding {
+        threads: Arc::clone(&threads),
+        key: key.clone(),
+    });
     if !stream {
         let (_lease, _chat_lease) = (lease, chat_lease);
         let mut cancel_guard = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
-        let driver_res = driver.send_message(send_payload).await?;
+        let driver_res = driver.send_message(send_payload, binding).await?;
         let (_, final_resp) = settle_and_commit(
             &driver_res,
             &mut assembly,
             &mut encoder,
             None,
-            plan.as_ref(),
             &threads,
             session_key.as_deref(),
             &lane_id,
-            effective_project_id,
-            core_thread_id,
             is_compaction,
             &mut cancel_guard,
         )?;
@@ -612,7 +616,7 @@ async fn dispatch_responses_turn(
         let (_lease, _chat_lease) = (lease, chat_lease);
         let mut cancel = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
         let (event_tx, mut event_rx) = lane_channel();
-        let mut turn = driver.stream_message(send_payload, event_tx);
+        let mut turn = driver.stream_message(send_payload, event_tx, binding);
         let mut keepalive = tokio::time::interval_at(
             tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL,
             SSE_KEEPALIVE_INTERVAL,
@@ -681,12 +685,9 @@ async fn dispatch_responses_turn(
                 &mut assembly,
                 &mut encoder,
                 projection_error,
-                plan.as_ref(),
                 &threads,
                 session_key.as_deref(),
                 &lane_id,
-                effective_project_id,
-                core_thread_id,
                 is_compaction,
                 &mut cancel,
             )
@@ -1185,6 +1186,135 @@ mod tests {
     }
 
     #[test]
+    fn original_pending_commit_survives_restart_and_requires_exact_identity() {
+        use crate::session::{prefix_extend, DispatchIdentity, PendingSend};
+        let dir = std::env::temp_dir().join(format!("cgp-original-{}", random_hex(6).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let store = ResponseThreadMap::open(&dir).unwrap();
+        let input = crate::turn::canonical_input(
+            &json!({"input":[{"role":"user","content":"Original request"}]}),
+        )
+        .unwrap();
+        let digest = prefix_extend([0; 32], &input);
+        let p = PendingSend {
+            lane_id: "lane".into(),
+            user_message_id: Some("user-anchor".into()),
+            parent: Some("planned-parent".into()),
+            project_id: Some("project".into()),
+            core_thread_id: Some("core".into()),
+            input_len: input.len(),
+            input_sha256: digest,
+            ..PendingSend::default()
+        };
+        let key = "response:lane";
+        store.mark_sending(key, p.clone()).unwrap();
+        assert!(store.mark_sending(key, p.clone()).is_err());
+        let identity = DispatchIdentity {
+            account_id: "account".into(),
+            project_id: Some("project".into()),
+            chat_id: None,
+            user_message_id: "user-anchor".into(),
+            parent_message_id: "actual-parent".into(),
+        };
+        assert!(store.refine_pending(key, "wrong-lane", &identity).is_err());
+        let mut wrong = identity.clone();
+        wrong.user_message_id = "wrong-user".into();
+        assert!(store.refine_pending(key, "lane", &wrong).is_err());
+        store.refine_pending(key, "lane", &identity).unwrap();
+        store.note_pending_chat(key, "lane", "new-chat").unwrap();
+        assert!(store.note_pending_chat(key, "lane", "other-chat").is_err());
+        assert!(store.clear_sending(key, "lane").is_err());
+        assert!(store
+            .bind_chat_conditional(
+                "new-chat",
+                Some("account"),
+                Some("project"),
+                Some("head"),
+                Some("account"),
+                Some("project"),
+                Some("head"),
+                None,
+                "other-core"
+            )
+            .is_err());
+        drop(store);
+        let store = ResponseThreadMap::open(&dir).unwrap();
+        let pending = store.get(key).unwrap().sending.unwrap();
+        assert!(pending.admitted);
+        assert_eq!(pending.parent.as_deref(), Some("actual-parent"));
+        assert_eq!(pending.chat_id.as_deref(), Some("new-chat"));
+        let mut result = serde_json::to_value(identity).unwrap();
+        result["state"] = json!("settled");
+        result["lane_id"] = json!("lane");
+        result["chat_id"] = json!("new-chat");
+        let mut wrong = result.clone();
+        wrong["account_id"] = json!("different-account");
+        assert!(store
+            .commit_pending(key, "lane", TurnOutcome::Settled, &wrong, None, None)
+            .is_err());
+        assert_eq!(store.get(key).unwrap().sending.as_ref(), Some(&pending));
+        let entry = store
+            .commit_pending(key, "lane", TurnOutcome::Settled, &result, None, None)
+            .unwrap();
+        assert!(entry.sending.is_none());
+        assert_eq!(entry.chat_id, "new-chat");
+        assert_eq!(store.core_key("core").as_deref(), Some(key));
+        let state = entry.native.as_ref().unwrap();
+        assert!(state.remote_head.is_none());
+        assert_eq!(state.user_message_id.as_deref(), Some("user-anchor"));
+        assert_eq!(state.parent_message_id.as_deref(), Some("actual-parent"));
+        assert!(state.output_unavailable);
+        assert!(store
+            .commit_pending(key, "lane", TurnOutcome::Settled, &result, None, None)
+            .is_err());
+
+        let prepare = |body: &Value| {
+            TurnPlan::prepare(
+                body,
+                Some(&entry),
+                "next",
+                TurnStrategy::McpSingleTurn,
+                None,
+                &[],
+                &McpConfig::default(),
+                None,
+            )
+        };
+        let same = json!({"input":[{"role":"user","content":"Original request"}]});
+        assert_eq!(
+            prepare(&same).err().unwrap().code,
+            "response_input_already_sent"
+        );
+        let progress = json!({"input":[{"role":"user","content":"Original request"},{"role":"assistant","content":"Previously observed draft"},
+            {"type":"reasoning","summary":[{"type":"summary_text","text":"public work"}]},
+            {"role":"user","content":"<turn_aborted>machine only"}]});
+        assert_eq!(
+            prepare(&progress).err().unwrap().code,
+            "native_user_input_required"
+        );
+        let mut next = progress;
+        next["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"New user request"}));
+        let plan = prepare(&next).unwrap();
+        assert_eq!(plan.parent, "user-anchor");
+        assert_eq!(plan.input_len, 5);
+        assert!(!plan
+            .messages
+            .iter()
+            .any(|m| m["parts"][0] == "Previously observed draft"));
+        assert!(plan
+            .messages
+            .iter()
+            .any(|m| m["parts"][0] == "New user request"));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn per_row_store_isolates_corrupt_rows_persists_pending_and_blocks_duplicate_writer() {
         use crate::session::{
             sha256_hex, PendingSend, ThreadBinding, ThreadEntry, THREAD_SCHEMA_VERSION,
@@ -1209,6 +1339,9 @@ mod tests {
             native: Some(ThreadBinding {
                 response_id: "resp_b".into(),
                 remote_head: Some("msg_b".into()),
+                user_message_id: None,
+                parent_message_id: None,
+                outcome: None,
                 request_input_len: 1,
                 request_input_sha256: [1u8; 32],
                 output_unavailable: false,
@@ -1227,6 +1360,7 @@ mod tests {
                     chat_id: Some("chat-p".into()),
                     input_len: 1,
                     input_sha256: [2u8; 32],
+                    ..PendingSend::default()
                 },
             )
             .unwrap();

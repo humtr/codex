@@ -824,52 +824,107 @@
     };
   }
 
-  function extractLinearMessages(conv) {
-    const mapping = conv && conv.mapping ? conv.mapping : {};
-    const chain = [];
-    let nodeId = conv && conv.current_node ? conv.current_node : null;
+  // All history, ancestry and original-operation recovery use the same
+  // bounded selected-branch walk. A partial walk is never terminal evidence.
+  function selectedBranch(conv, ancestor = null) {
+    const mapping = conv?.mapping;
+    const nodes = [];
     const seen = new Set();
-    while (nodeId && mapping[nodeId] && !seen.has(nodeId)) {
+    const messageIds = new Set();
+    let nodeId = conv?.current_node;
+    while (typeof nodeId === "string" && nodeId && nodes.length < 4096 && !seen.has(nodeId)) {
+      const node = mapping?.[nodeId];
+      if (!node || (node.id != null && node.id !== nodeId)) break;
       seen.add(nodeId);
-      const node = mapping[nodeId];
-      if (node.message) {
-        const extracted = extractTextFromMessage(node.message);
-        if (extracted && (extracted.role === "user" || extracted.role === "assistant")) {
-          chain.push({ ...extracted, id: extracted.id || nodeId });
-        }
+      if (node.message?.id) {
+        if (messageIds.has(node.message.id)) break;
+        messageIds.add(node.message.id);
       }
-      nodeId = node.parent || null;
+      nodes.push({ id: nodeId, message: node.message });
+      if (nodeId === ancestor || (ancestor === null && node.parent == null)) {
+        return { reached: true, nodes: nodes.reverse() };
+      }
+      nodeId = node.parent;
     }
-    chain.reverse();
-    return chain;
+    return { reached: false, nodes: nodes.reverse() };
+  }
+
+  function visibleBranchMessages(nodes) {
+    return nodes.flatMap(({ id, message }) => {
+      if (message?.metadata?.is_visually_hidden_from_conversation) return [];
+      const extracted = extractTextFromMessage(message);
+      return extracted && ["user", "assistant"].includes(extracted.role)
+        ? [{ ...extracted, id: extracted.id || id }] : [];
+    });
+  }
+
+  function extractLinearMessages(conv) {
+    return visibleBranchMessages(selectedBranch(conv).nodes);
   }
 
   function extractMissedRemoteTurns(conv, afterNodeId) {
-    const mapping = conv && conv.mapping ? conv.mapping : {};
-    let nodeId = conv && conv.current_node ? conv.current_node : null;
-    if (!nodeId || !afterNodeId) return { reached: false, visible: [] };
-    if (nodeId === afterNodeId) return { reached: true, visible: [] };
-    const chain = [];
-    const seen = new Set();
-    let reached = false;
-    while (nodeId && mapping[nodeId] && !seen.has(nodeId)) {
-      if (nodeId === afterNodeId) {
-        reached = true;
-        break;
+    if (!afterNodeId) return { reached: false, visible: [] };
+    const branch = selectedBranch(conv, afterNodeId);
+    return { reached: branch.reached, visible: branch.reached ? visibleBranchMessages(branch.nodes.slice(1)) : [] };
+  }
+
+  function isPublicUser(msg) {
+    return msg?.author?.role === "user" && msg.metadata?.is_visually_hidden_from_conversation !== true;
+  }
+
+  function terminalMessage(msg) {
+    if (msg?.author?.role !== "assistant" || msg.end_turn !== true) return null;
+    const finish = msg.metadata?.finish_details;
+    // Native AppHost recognizes this explicit interrupted/client_stopped marker.
+    if (["finished_successfully", "finished_partial_completion"].includes(msg.status) &&
+        finish?.type === "interrupted" && finish.reason === "client_stopped") return "stopped";
+    if (msg.status !== "finished_successfully" || finish?.type === "interrupted" ||
+        msg.metadata?.is_error === true) return null;
+    return "settled";
+  }
+
+  function segmentOutcome(nodes) {
+    if (nodes.some(n => n.message?.metadata?.is_error === true)) return null;
+    const terminals = nodes.filter(n => terminalMessage(n.message));
+    if (terminals.length !== 1) return null;
+    const terminal = terminals[0];
+    const state = terminalMessage(terminal.message);
+    const after = nodes.slice(nodes.indexOf(terminal) + 1);
+    if (nodes.some(n => n !== terminal && ["in_progress", "finished_partial_completion"].includes(n.message?.status)) ||
+        after.some(n => n.message && !n.message.metadata?.is_visually_hidden_from_conversation)) return null;
+    const text = state === "settled" && isVisibleAssistantMessage(terminal.message) &&
+      !["analysis", "commentary"].includes(terminal.message.channel) &&
+      terminal.message.content?.content_type === "text"
+      ? extractRawPartsText(terminal.message) || "" : "";
+    return { state, terminal, text: new TextEncoder().encode(text).byteLength <= MAX_FINAL_BYTES ? text : "" };
+  }
+
+  function originalSegment(conv, origin) {
+    if (!origin?.user_message_id || !origin.parent_message_id) return null;
+    const branch = selectedBranch(conv, origin.parent_message_id);
+    if (!branch.reached) return null;
+    const index = branch.nodes.findIndex(n => n.message?.id === origin.user_message_id && isPublicUser(n.message));
+    if (index < 1) return null;
+    const remaining = branch.nodes.slice(index + 1);
+    const nextUser = remaining.findIndex(n => isPublicUser(n.message));
+    const segment = nextUser < 0 ? remaining : remaining.slice(0, nextUser);
+    const proof = segmentOutcome(segment);
+    if (!proof) return null;
+    return { ...proof, later: nextUser < 0 ? [] : remaining.slice(nextUser),
+      // Only the graph's selected head is an authoritative current head.
+      remote_head: nextUser < 0 ? conv.current_node : null };
+  }
+
+  function laterTurnsComplete(nodes) {
+    // Do not advance across another unresolved user turn.
+    let start = 0;
+    for (let i = 1; i <= nodes.length; i++) {
+      if (i === nodes.length || isPublicUser(nodes[i].message)) {
+        if (!segmentOutcome(nodes.slice(start + 1, i))) return false;
+        start = i;
       }
-      seen.add(nodeId);
-      const node = mapping[nodeId];
-      if (node.message) {
-        const extracted = extractTextFromMessage(node.message);
-        if (extracted && (extracted.role === "user" || extracted.role === "assistant")) {
-          chain.push({ ...extracted, id: extracted.id || nodeId });
-        }
-      }
-      nodeId = node.parent || null;
     }
-    if (!reached) return { reached: false, visible: [] };
-    chain.reverse();
-    return { reached: true, visible: chain };
+    return true;
   }
 
   function formatMissedRemoteTurnsCommentary(turns) {
@@ -951,10 +1006,9 @@
         authState = "authenticated";
         const orgs = me.json.orgs && Array.isArray(me.json.orgs.data) ? me.json.orgs.data : [];
         const personalOrg = orgs.find((o) => o.is_personal) || orgs[0] || null;
-        cachedAccountId = personalOrg?.id || me.json.account_id || null;
         account = {
           id: me.json.id || null,
-          account_id: cachedAccountId || null,
+          account_id: me.json.account_id || (orgs.length === 1 ? personalOrg?.id : null) || null,
           name: me.json.name || null,
           plan: personalOrg?.title || null,
         };
@@ -1068,32 +1122,49 @@
     };
   }
 
+  async function resolveNativeAccount(expected = null, force = false) {
+    if (!force && cachedAccountId && Date.now() - cachedAccountVerifiedAt < ACCOUNT_CACHE_TTL_MS &&
+        (!expected || expected === cachedAccountId)) return { id: cachedAccountId };
+    const me = await apiFetch("/me");
+    if (!me.ok || !me.json) {
+      cachedAccountId = null;
+      cachedAccountVerifiedAt = 0;
+      return backendFailure(me);
+    }
+    const orgs = Array.isArray(me.json.orgs?.data) ? me.json.orgs.data : [];
+    let id = me.json.account_id || (orgs.length === 1 ? orgs[0]?.id : null);
+    if (!id && me.json.id) id = await verifiedNativeAccountForUser(me.json.id);
+    if (!id || (expected && expected !== id && expected !== me.json.id)) {
+      cachedAccountId = null;
+      cachedAccountVerifiedAt = 0;
+      return { error: id ? "pinned_account_mismatch" : "pinned_account_unavailable",
+        detail: "native ChatGPT account identity could not be verified" };
+    }
+    cachedAccountId = id;
+    cachedAccountVerifiedAt = Date.now();
+    return { id };
+  }
+
+  function accountScope(id) {
+    return { headers: { "X-OpenAI-Expected-Account-Id": id } };
+  }
+
   async function readChat(opts = {}) {
     const tracked = findTrackedTurn({ laneId: opts.lane_id, chatId: opts.chat_id });
     const chatId = opts.chat_id || (tracked && tracked.chatId) || currentChatIdFromUrl();
     if (!chatId) {
       return { state: "error", error: "chat_id_required", detail: "no chat_id provided or active" };
     }
-    const res = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`);
+    const account = opts.verify_account ? await resolveNativeAccount(opts.expected_account_id || null) : null;
+    if (account && !account.id) return { ...account, state: "error" };
+    const accountId = account?.id || null;
+    const res = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`, accountId ? accountScope(accountId) : undefined);
     if (!res.ok || !res.json) return backendFailure(res);
     let messages = extractLinearMessages(res.json);
     const userTurnCount = messages.filter((message) => message.role === "user").length;
     const limit = Math.max(1, Math.min(200, Number(opts.limit) || 50));
     if (messages.length > limit) {
       messages = messages.slice(messages.length - limit);
-    }
-    let accountId = cachedAccountId || null;
-    if (opts.verify_account && !accountId) {
-      const me = await apiFetch("/me");
-      if (me.ok && me.json) {
-        const orgs = me.json.orgs && Array.isArray(me.json.orgs.data) ? me.json.orgs.data : [];
-        const personalOrg = orgs.find((o) => o.is_personal) || orgs[0] || null;
-        accountId = personalOrg?.id || me.json.account_id || me.json.id || null;
-        if (accountId) {
-          cachedAccountId = accountId;
-          cachedAccountVerifiedAt = Date.now();
-        }
-      }
     }
     const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant") || null;
     return {
@@ -1240,6 +1311,7 @@
       user_message_id: turn.userMessageId,
       parent_message_id: turn.parentMessageId,
       message_id: turn.messageId,
+      ...(turn.remoteHead ? { remote_head: turn.remoteHead } : {}),
       generating: turn.state === "in_progress",
       ...(turn.state === "rejected" ? { executed: false } : {}),
       ...(turn.error ? { error: turn.error.code, detail: turn.error.detail,
@@ -1253,25 +1325,9 @@
     };
   }
 
-  async function observeChat(opts = {}) {
-    const laneId = typeof opts.lane_id === "string" && opts.lane_id.trim() || null;
-    const chatId = typeof opts.chat_id === "string" && opts.chat_id.trim() || null;
-    if (laneId) {
-      const turn = findTrackedTurn({ laneId, chatId });
-      return turn ? turnSnapshot(turn) : { state: "not_found", lane_id: laneId, chat_id: chatId };
-    }
-    if (!chatId) return { state: "unknown", error: "chat_id_required" };
-    const local = [...activeTurns.values()].filter(t => t.chatId === chatId && !isTerminalTurn(t));
-    if (local.some(t => t.state === "in_progress")) {
-      return { state: "busy", chat_id: chatId, generating: true };
-    }
-    if (local.length) return { state: "unknown", chat_id: chatId, error: "response_pending_unknown" };
-    if (opts.local_only) return { state: "not_found", chat_id: chatId };
-
-    // Readiness is not an original operation result. Never return a last answer.
-    const ss = await apiFetch(
-      `/conversation/${encodeURIComponent(chatId)}/stream_status`, { method: "GET" }, 8000
-    );
+  async function readyGraph(chatId, accountId) {
+    const scope = accountScope(accountId);
+    const ss = await apiFetch(`/conversation/${encodeURIComponent(chatId)}/stream_status`, scope, 8000);
     if (!ss.ok || !ss.json || typeof ss.json.status !== "string") {
       return { ...backendFailure(ss), state: "unknown", chat_id: chatId };
     }
@@ -1282,28 +1338,91 @@
     if (!["COMPLETE", "IDLE", "NOT_STREAMING", "NONE"].includes(remote_stream_status)) {
       return { state: "unknown", error: "stream_status_unknown", chat_id: chatId, remote_stream_status };
     }
-    const conv = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`);
-    if (!conv.ok || !conv.json) return { ...backendFailure(conv), state: "unknown", chat_id: chatId };
-    const head = conv.json.mapping?.[conv.json.current_node];
-    if (!head || ["in_progress", "finished_partial_completion"].includes(head.message?.status)) {
+    const res = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`, scope);
+    if (!res.ok || !res.json) return { ...backendFailure(res), state: "unknown", chat_id: chatId };
+    const head = res.json.mapping?.[res.json.current_node];
+    if (!head || ["in_progress", "finished_partial_completion"].includes(head.message?.status) &&
+        !terminalMessage(head.message)) {
       return { state: "unknown", chat_id: chatId, error: "remote_head_unavailable" };
     }
-    // A local operation could have started while the reads were in flight.
+    return { state: "ready", chat_id: chatId, remote_stream_status, graph: res.json };
+  }
+
+  async function observeChat(opts = {}) {
+    const laneId = typeof opts.lane_id === "string" && opts.lane_id.trim() || null;
+    const chatId = typeof opts.chat_id === "string" && opts.chat_id.trim() || null;
+    if (laneId) {
+      const turn = activeTurns.get(laneId);
+      if (turn && chatId && turn.chatId !== chatId) {
+        return { state: "unknown", lane_id: laneId, error: "dispatch_identity_changed" };
+      }
+      const local = turn ? turnSnapshot(turn) : null;
+      const fields = ["chat_id", "account_id", "project_id", "user_message_id", "parent_message_id"];
+      if (local && fields.some(key => opts[key] !== undefined && (key === "project_id" || opts[key] !== null) && opts[key] !== local[key])) {
+        return { state: "unknown", lane_id: laneId, error: "dispatch_identity_changed" };
+      }
+      if (turn && (turn.state !== "unknown" || opts.local_only)) return local;
+      if (opts.local_only) return { state: "not_found", lane_id: laneId, chat_id: chatId };
+      const origin = local || opts;
+      if (!origin.chat_id || !origin.account_id || !origin.user_message_id || !origin.parent_message_id ||
+          !Object.prototype.hasOwnProperty.call(origin, "project_id") || (turn && !turn.admissionGranted)) {
+        return local || { state: "not_found", lane_id: laneId, chat_id: chatId };
+      }
+      const account = await resolveNativeAccount(origin.account_id);
+      if (account.id !== origin.account_id) return { state: "unknown", lane_id: laneId,
+        error: account.error || "pinned_account_mismatch", ...(account.retry_after ? { retry_after: account.retry_after } : {}) };
+      const rd = await readyGraph(origin.chat_id, account.id);
+      const unknown = { state: "unknown", lane_id: laneId, chat_id: origin.chat_id,
+        error: rd.error || "response_pending_unknown", ...(rd.retry_after ? { retry_after: rd.retry_after } : {}) };
+      if (turn && isTerminalTurn(turn)) return turnSnapshot(turn);
+      if (rd.state !== "ready" || (rd.graph.gizmo_id || null) !== (origin.project_id || null) ||
+          (rd.graph.conversation_id && rd.graph.conversation_id !== origin.chat_id) ||
+          [...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t))) return unknown;
+      const proof = originalSegment(rd.graph, origin);
+      if (!proof) return unknown;
+      const result = { state: proof.state, lane_id: laneId, chat_id: origin.chat_id,
+        account_id: account.id, project_id: origin.project_id || null,
+        user_message_id: origin.user_message_id, parent_message_id: origin.parent_message_id,
+        remote_head: proof.remote_head, message_id: proof.terminal.message.id,
+        generating: false, assistant_text: proof.text, output_unavailable: !proof.text };
+      if (turn) {
+        turn.items.clear();
+        if (proof.text) turn.items.set("answer:recovered", { id: "answer:recovered", kind: "answer", text: proof.text, committed: true });
+        turn.messageId = result.message_id;
+        turn.remoteHead = proof.remote_head;
+        turn.finish(proof.state);
+        return turnSnapshot(turn);
+      }
+      return result;
+    }
+    if (!chatId) return { state: "unknown", error: "chat_id_required" };
+    const local = [...activeTurns.values()].filter(t => t.chatId === chatId && !isTerminalTurn(t));
+    if (local.some(t => t.state === "in_progress")) return { state: "busy", chat_id: chatId, generating: true };
+    if (local.length) return { state: "unknown", chat_id: chatId, error: "response_pending_unknown" };
+    if (opts.local_only) return { state: "not_found", chat_id: chatId };
+    const account = await resolveNativeAccount(opts.account_id || null);
+    if (!account.id) return { ...account, state: "unknown", chat_id: chatId };
+    const { graph, ...rd } = await readyGraph(chatId, account.id);
     if ([...activeTurns.values()].some(t => t.chatId === chatId && !isTerminalTurn(t))) {
       return { state: "unknown", chat_id: chatId, error: "response_pending_unknown" };
     }
-    return { state: "ready", chat_id: chatId, generating: false, remote_stream_status };
+    return rd.state === "ready" ? { ...rd, generating: false } : rd;
   }
 
   async function stopSingleTurn(turn, client) {
     if (turn.state !== "in_progress") return;
     if (!turn.dispatched) {
       turn.stopRequest = "requested";
+      turn.startup.abort();
       turn.finish("rejected", { code: "chatgpt_generation_stopped", detail: "stopped before dispatch" });
       return;
     }
     if (turn.stopRequest === "in_flight" || turn.stopRequest === "accepted") return;
     turn.stopRequest = "requested";
+    if (!turn.admissionGranted) {
+      turn.startup.abort();
+      return;
+    }
     if (!client || !turn.requestId || !turn.chatId) return;
     turn.stopRequest = "in_flight";
     try {
@@ -1387,32 +1506,39 @@
   }
 
   async function sendMessage(opts = {}) {
-    const preErr = (obj) => ({ ...obj, state: "rejected", executed: false });
     const candidate = opts.native_candidate || null;
-    if (isLoginRequired()) {
-      return preErr({ state: "error", error: "login_required", detail: "ChatGPT account login required" });
-    }
     const prompt = typeof opts.prompt === "string" ? opts.prompt : "";
-    if (!candidate && !prompt.trim()) {
-      return preErr({ state: "error", error: "prompt_required", detail: "non-empty prompt required" });
+    const chatId = typeof opts.chat_id === "string" && opts.chat_id.trim() || null;
+    const laneId = typeof opts.lane_id === "string" && opts.lane_id.trim() || newUuid();
+    const admissionToken = opts.admission_token;
+    let turn = null;
+    const preErr = (obj) => {
+      if (turn) {
+        turn.finish("rejected", { code: obj.error || "dispatch_rejected", detail: obj.detail || "",
+          retry_after: obj.retry_after });
+        return { ...obj, ...turnSnapshot(turn) };
+      }
+      return { ...obj, state: "rejected", executed: false, lane_id: laneId, chat_id: chatId };
+    };
+    if (typeof admissionToken !== "string" || !admissionToken ||
+        typeof globalThis.__termuxChatGptStream !== "function") {
+      return preErr({ error: "dispatch_admission_unavailable", detail: "native admission route is required" });
     }
-
-    let chatId = typeof opts.chat_id === "string" && opts.chat_id.trim() ? opts.chat_id.trim() : null;
-    const laneId =
-      typeof opts.lane_id === "string" && opts.lane_id.trim() ? opts.lane_id.trim() : newUuid();
+    if (isLoginRequired()) return preErr({ error: "login_required", detail: "ChatGPT account login required" });
+    if (!candidate && !prompt.trim()) return preErr({ error: "prompt_required", detail: "non-empty prompt required" });
 
     const blockedLane = () => {
       const cancelledUntil = cancelledLanes.get(laneId);
       if (cancelledUntil > Date.now()) return preErr({ state: "stopped", lane_id: laneId });
       const liveTurns = generatingTurns();
       if (activeTurns.has(laneId) && activeTurns.get(laneId).state !== "rejected") {
-        return preErr({
-          state: "error",
-          error: "generation_already_active",
+        return {
+          state: "unknown",
+          error: "original_lane_exists",
           detail: "lane already has a possibly submitted response",
           lane_id: laneId,
           chat_id: activeTurns.get(laneId).chatId || chatId,
-        });
+        };
       }
       if (chatId) {
         const sameChat = [...activeTurns.values()].find(t => t.chatId === chatId && !isTerminalTurn(t));
@@ -1440,6 +1566,34 @@
     };
     const initialBlock = blockedLane();
     if (initialBlock) return initialBlock;
+    let resolveDone;
+    const donePromise = new Promise(resolve => { resolveDone = resolve; });
+    turn = {
+      dispatched: false,
+      laneId, chatId, admissionToken,
+      startedAt: new Date().toISOString(),
+      requestId: null, conduitToken: null,
+      projectId: null, model: null, accountId: null,
+      userMessageId: null, parentMessageId: null,
+      state: "in_progress", stopRequest: null, error: null,
+      startup: new AbortController(),
+      admissionAck: null, admissionGranted: false,
+      messageId: null, lastAssistant: null,
+      items: new Map(), donePromise,
+      finish: (state, error = null) => {
+        if (isTerminalTurn(turn)) return;
+        turn.state = state;
+        turn.error = error;
+        resolveDone();
+        if (turn.dispatched && isTerminalTurn(turn) && opts.orch_wake === true &&
+            typeof globalThis.__termuxOrchWake === "function") {
+          globalThis.__termuxOrchWake("settled");
+        }
+      },
+    };
+    activeTurns.set(laneId, turn);
+    lastTurn = turn;
+    pruneSettledTurns();
     if (Date.now() < retryAfterUntil) {
       return preErr({
         state: "error",
@@ -1460,71 +1614,10 @@
       });
     }
 
-    // Reuse cached accountId across turns/tool rounds (avoids redundant GET /me
-    // per round); refresh on cold boot, TTL expiry, or explicit identity mismatch.
-    const expectedAccountId =
-      typeof opts.expected_account_id === "string" && opts.expected_account_id.trim()
-        ? opts.expected_account_id.trim()
-        : null;
-    const accountCacheFresh =
-      Boolean(cachedAccountId) && Date.now() - cachedAccountVerifiedAt < ACCOUNT_CACHE_TTL_MS;
-    const mustRefreshAccount =
-      !accountCacheFresh ||
-      (expectedAccountId && cachedAccountId !== expectedAccountId) ||
-      (!candidate && (opts.verify_identity === true || Boolean(expectedAccountId)));
-    let dispatchAccountId = cachedAccountId;
-    let observedIdentity = cachedAccountId;
-    if (mustRefreshAccount) {
-      let me = await apiFetch("/me");
-      for (let attempt = 0; attempt < 4 && !me.ok && me.status === 0 && isElectronAppOrigin(); attempt++) {
-        await new Promise((r) => setTimeout(r, 1500));
-        me = await apiFetch("/me");
-      }
-      if (!me.ok || !me.json) {
-        if (me.status === 401 || me.status === 403 || me.status === 432) {
-          return preErr({
-            state: "error",
-            error: "login_required",
-            detail: "ChatGPT account login required",
-          });
-        }
-        return preErr({
-          state: "error",
-          error: `backend_http_${me.status}`,
-          detail: me.text,
-          ...(me.retry_after ? { retry_after: me.retry_after } : {}),
-        });
-      }
-      const orgs = me.json.orgs && Array.isArray(me.json.orgs.data) ? me.json.orgs.data : [];
-      const personalOrg = orgs.find((o) => o.is_personal) || orgs[0] || null;
-      cachedAccountId = personalOrg?.id || me.json.account_id || null;
-      dispatchAccountId = cachedAccountId;
-      observedIdentity = dispatchAccountId || me.json.id || null;
-      if (candidate && !dispatchAccountId && me.json.id) {
-        dispatchAccountId = await verifiedNativeAccountForUser(me.json.id);
-        cachedAccountId = dispatchAccountId;
-        observedIdentity = dispatchAccountId;
-      }
-      if (cachedAccountId) {
-        cachedAccountVerifiedAt = Date.now();
-      }
-      if ((opts.verify_identity && !observedIdentity) || (candidate && !dispatchAccountId)) {
-        return preErr({ state: "error", error: "pinned_account_unavailable", detail: "verified ChatGPT account ID unavailable" });
-      }
-      if (expectedAccountId) {
-        if (observedIdentity !== expectedAccountId) {
-          return preErr({ state: "error", error: "pinned_account_mismatch", detail: "active ChatGPT account does not match pinned session" });
-        }
-        if (!dispatchAccountId) {
-          dispatchAccountId = await verifiedNativeAccountForUser(expectedAccountId);
-          if (!dispatchAccountId) {
-            return preErr({ state: "error", error: "pinned_account_unavailable", detail: "verified ChatGPT account ID unavailable" });
-          }
-          cachedAccountId = dispatchAccountId;
-          cachedAccountVerifiedAt = Date.now();
-        }
-      }
-    }
+    const expectedAccountId = typeof opts.expected_account_id === "string" && opts.expected_account_id.trim() || null;
+    const resolved = await resolveNativeAccount(expectedAccountId, !candidate && (opts.verify_identity === true || !!expectedAccountId));
+    if (!resolved.id) return preErr(resolved);
+    const dispatchAccountId = resolved.id;
 
     let projectId =
       typeof opts.project_id === "string" && opts.project_id.trim() ? opts.project_id.trim() : null;
@@ -1540,10 +1633,7 @@
         typeof opts.expected_head === "string" && opts.expected_head.trim()
           ? opts.expected_head.trim()
           : null;
-      const convRes = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`,
-        opts.strict_project && dispatchAccountId
-          ? { headers: { "X-OpenAI-Expected-Account-Id": dispatchAccountId } }
-          : undefined);
+      const convRes = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`, accountScope(dispatchAccountId));
       if (!convRes.ok || !convRes.json) {
         return preErr({
           ...backendFailure(convRes),
@@ -1562,7 +1652,8 @@
           chat_id: chatId,
         });
       }
-      if (convRes.json.mapping?.[remoteNode]?.message?.status === "in_progress") {
+      const headMessage = convRes.json.mapping?.[remoteNode]?.message;
+      if (["in_progress", "finished_partial_completion"].includes(headMessage?.status) && !terminalMessage(headMessage)) {
         return preErr({
           state: "error",
           error: "generation_already_active",
@@ -1578,7 +1669,7 @@
           current_node: remoteNode,
         });
       }
-      if ((opts.strict_project || ((expectedAccountId || candidate) && projectId)) &&
+      if ((opts.strict_project || candidate || (expectedAccountId && projectId)) &&
           (convRes.json.gizmo_id || null) !== projectId) {
         return preErr({ state: "error", error: "pinned_project_mismatch", detail: "target conversation belongs to a different project" });
       }
@@ -1587,6 +1678,17 @@
         if (!projectId && typeof convRes.json.gizmo_id === "string" && convRes.json.gizmo_id) {
           projectId = convRes.json.gizmo_id;
         }
+      } else if (candidate.previous_origin) {
+        const original = originalSegment(convRes.json, candidate.previous_origin);
+        if (!original || !laterTurnsComplete(original.later)) {
+          return preErr({ error: "native_reconciliation_required", detail: "original operation or subsequent remote branch is not confirmed" });
+        }
+        const missed = visibleBranchMessages(original.later);
+        if (missed.length) {
+          missedRemoteSyncText = formatMissedRemoteTurnsCommentary(missed);
+          syncedRemoteNode = remoteNode;
+        }
+        parentMessageId = remoteNode;
       } else if (remoteNode !== parentMessageId) {
         const missed = extractMissedRemoteTurns(convRes.json, parentMessageId);
         if (!missed.reached) {
@@ -1622,7 +1724,8 @@
     const thinkingEffort = normalizedEffort.wire;
     const isTemporary = opts.temporary === true;
 
-    const userMsgId = newUuid();
+    if (isTemporary) projectId = null;
+    const userMsgId = opts.user_message_id || newUuid();
     const wireMessages = candidate ? buildStructuredWireMessages(candidate) : null;
     if (candidate && !wireMessages) {
       return preErr({
@@ -1659,47 +1762,45 @@
       timezone_offset_min: new Date().getTimezoneOffset(),
     };
 
-    let resolveDone;
-    const donePromise = new Promise((resolve) => {
-      resolveDone = resolve;
+    if (isTerminalTurn(turn)) return turnSnapshot(turn);
+    Object.assign(turn, {
+      accountId: dispatchAccountId, projectId, model: modelSlug, parentMessageId,
+      userMessageId: candidate
+        ? [...wireMessages].reverse().find(m => m.author?.role === "user" && !m.metadata?.is_visually_hidden_from_conversation)?.id
+        : userMsgId,
     });
+    if (!turn.userMessageId) return preErr({ error: "native_user_input_required", detail: "genuine user anchor required" });
 
-    const turn = {
-      dispatched: false,
-      laneId,
-      startedAt: new Date().toISOString(),
-      requestId: null,
-      conduitToken: null,
-      chatId,
-      projectId,
-      model: modelSlug,
-      accountId: dispatchAccountId,
-      userMessageId: candidate ? [...wireMessages].reverse().find(m => m.author?.role === "user")?.id : userMsgId,
-      parentMessageId,
-      state: "in_progress",
-      stopRequest: null,
-      error: null,
-      messageId: null,
-      lastAssistantStatus: null,
-      items: new Map(),
-      donePromise,
-      finish: (state, error = null) => {
-        if (isTerminalTurn(turn)) return;
-        turn.state = state;
-        turn.error = error;
-        resolveDone();
-        if (turn.dispatched && isTerminalTurn(turn) && opts.orch_wake === true &&
-            typeof globalThis.__termuxOrchWake === "function") {
-          globalThis.__termuxOrchWake("settled");
-        }
-      },
+    const emitIdentity = event => globalThis.__termuxChatGptStream(JSON.stringify({
+      lane_id: laneId, token: admissionToken, ...event,
+    }));
+    let gateInvoked = false;
+    const beforeFirstDispatch = () => {
+      if (gateInvoked || turn.startup.signal.aborted || isTerminalTurn(turn)) {
+        throw new Error("native initial dispatch gate is closed");
+      }
+      gateInvoked = true;
+      return new Promise((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          turn.startup.signal.removeEventListener("abort", abort);
+          turn.admissionAck = null;
+        };
+        const abort = () => { cleanup(); reject(new Error("native admission cancelled")); };
+        const timer = setTimeout(() => { cleanup(); reject(new Error("native admission timed out")); }, 15000);
+        turn.startup.signal.addEventListener("abort", abort, { once: true });
+        turn.admissionAck = () => {
+          cleanup();
+          turn.admissionGranted = true;
+          resolve();
+          if (!chatId && turn.chatId) emitIdentity({ kind: "conversation_identity", chat_id: turn.chatId });
+        };
+        emitIdentity({ kind: "admission", identity: {
+          account_id: dispatchAccountId, project_id: projectId, chat_id: chatId,
+          user_message_id: turn.userMessageId, parent_message_id: parentMessageId,
+        } });
+      });
     };
-    // Auth, boot, and conversation reads above yield to other callers.
-    const finalBlock = blockedLane();
-    if (finalBlock) return finalBlock;
-    activeTurns.set(laneId, turn);
-    lastTurn = turn;
-    pruneSettledTurns();
 
     const emitStream = opts.push_events === true && typeof globalThis.__termuxChatGptStream === "function"
       ? (payload) => globalThis.__termuxChatGptStream(JSON.stringify({ lane_id: laneId, ...payload }))
@@ -1832,7 +1933,8 @@
     const recordMessage = (msg) => {
       if (!msg || typeof msg !== "object" || isTerminalTurn(turn)) return;
       if (msg.author?.role === "assistant") {
-        turn.lastAssistantStatus = msg.status ?? null;
+        turn.lastAssistant = { status: msg.status, terminal: terminalMessage(msg),
+          error: msg.metadata?.is_error === true || (msg.metadata?.finish_details?.type === "interrupted" && !terminalMessage(msg)) };
       }
       const content = msg.content;
       const contentType = content?.content_type;
@@ -1950,7 +2052,10 @@
           turn.finish("unknown", { code: "native_chat_changed", detail: "stream changed its original conversation identity" });
           return;
         }
-        turn.chatId = cid;
+        if (!turn.chatId) {
+          turn.chatId = cid;
+          if (turn.admissionGranted) emitIdentity({ kind: "conversation_identity", chat_id: cid });
+        }
       }
       if (!isInput && msg) {
         recordMessage(msg);
@@ -2054,7 +2159,6 @@
       const code = err?.errorCode || (err?.responseStatus ? `backend_http_${err.responseStatus}` : "completion_stream_error");
       const retry_after = noteRetryAfter(err, err?.responseStatus === 429 || code === "backend_http_429");
       if (turn.state === "unknown" && turn.error && !err?.errorCode && !err?.responseStatus) return;
-      if (turn.state === "unknown" && turn.error && ["completion_transport_closed", "completion_premature_termination"].includes(code)) return;
       turn.finish("unknown", { code: String(code),
         detail: truncate(String(err?.error || err?.message || "completion transport outcome unknown"), 512),
         ...(retry_after ? { retry_after } : {}) });
@@ -2074,15 +2178,23 @@
       turn.dispatched = true;
       const handle = await client.startCompletionStream({
         request: requestPayload,
-        expectedAccountId: dispatchAccountId || undefined,
+        expectedAccountId: dispatchAccountId,
+        beforeFirstDispatch,
+        startupSignal: turn.startup.signal,
         turnTraceId: newUuid(),
         ...observeCompletion,
         onEarlyStreamHandoff: cid => handleStreamPayload(cid, null, false),
         onComplete: (result) => {
           if (isTerminalTurn(turn) || turn.error?.code === "native_chat_changed") return;
-          if (result?.reason !== "done" || !turn.chatId ||
+          const exactEnd = turn.admissionGranted && result?.reason === "done" && turn.chatId;
+          const terminal = turn.lastAssistant?.terminal;
+          if (exactEnd && terminal === "stopped") {
+            turn.finish(terminal);
+            return;
+          }
+          if (!exactEnd || turn.lastAssistant?.error ||
               [...latestAnswers.values()].some(a => a.status !== "finished_successfully") ||
-              (turn.lastAssistantStatus != null && turn.lastAssistantStatus !== "finished_successfully") ||
+              (turn.lastAssistant?.status != null && turn.lastAssistant.status !== "finished_successfully") ||
               (turn.stopRequest && !latestAnswers.size)) {
             turn.finish("unknown", turn.error || { code: "completion_outcome_unknown", detail: "native completion lacks consistent terminal evidence" });
             return;
@@ -2093,9 +2205,11 @@
           turn.finish("settled", turn.error);
         },
         onError: transportFailure,
-        onRecoverableError: transportFailure,
-        onPrematureTermination: () => transportFailure({ errorCode: "completion_premature_termination" }),
-        onTransportClose: () => transportFailure({ errorCode: "completion_transport_closed" }),
+        onRecoverableError: err => { activity(); noteRetryAfter(err, err?.responseStatus === 429); },
+        // These are native transport observations, including recoverable
+        // closure. Only the final onError/onComplete determines our result.
+        onPrematureTermination: activity,
+        onTransportClose: activity,
       });
       if (handle && typeof handle === "object") {
         turn.requestId = handle.streamRequestId || null;
@@ -2177,14 +2291,6 @@
           plan_type: acc.plan_type || (entry.entitlement && entry.entitlement.subscription_plan) || null,
           is_deactivated: Boolean(acc.is_deactivated),
         });
-      }
-    }
-    if (!cachedAccountId) {
-      const me = await apiFetch("/me");
-      if (me.ok && me.json) {
-        const orgs = me.json.orgs && Array.isArray(me.json.orgs.data) ? me.json.orgs.data : [];
-        const personalOrg = orgs.find((o) => o.is_personal) || orgs[0] || null;
-        cachedAccountId = personalOrg?.id || me.json.account_id || cachedAccountId;
       }
     }
     const explicit =
@@ -2655,7 +2761,16 @@
     };
   }
 
+  function acknowledgeAdmission(lane, token) {
+    const turn = activeTurns.get(lane);
+    if (!turn || turn.admissionToken !== token || turn.state !== "in_progress" ||
+        turn.startup.signal.aborted || typeof turn.admissionAck !== "function") return false;
+    turn.admissionAck();
+    return true;
+  }
+
   globalThis.__termuxChatGptDriver = {
+    acknowledgeAdmission,
     status,
     listChats,
     readChat,

@@ -494,7 +494,7 @@ async fn send_message(
     if let Some(eh) = body.get("expected_head").and_then(Value::as_str) {
         payload["expected_head"] = json!(eh);
     }
-    let res = st.driver.send_message(payload).await?;
+    let res = st.driver.send_message(payload, None).await?;
     crate::driver::TurnOutcome::parse(&res)?;
     Ok((StatusCode::OK, Json(res)))
 }
@@ -521,15 +521,33 @@ async fn observe_chat(
             ));
         }
     }
-    Ok(Json(
-        st.driver
-            .observe_chat(json!({
-                "chat_id": body.get("chat_id"),
-                "lane_id": body.get("lane_id"),
-                "local_only": body["local_only"] == true
-            }))
-            .await?,
-    ))
+    let mut params = json!({
+        "chat_id": body.get("chat_id"), "lane_id": body.get("lane_id"),
+        "local_only": body["local_only"] == true
+    });
+    for key in [
+        "account_id",
+        "project_id",
+        "user_message_id",
+        "parent_message_id",
+    ] {
+        if let Some(value) = body.get(key) {
+            if !value.is_null() && !value.as_str().is_some_and(is_safe_control_id) {
+                return Err(ProviderError::bad_request(
+                    "invalid_operation_identity",
+                    "invalid operation identity",
+                ));
+            }
+            params[key] = value.clone();
+        }
+    }
+    // A plain control send's anchor is stable for its caller-owned lane.
+    if params["user_message_id"].is_null() && params["parent_message_id"].is_string() {
+        if let Some(lane) = params["lane_id"].as_str() {
+            params["user_message_id"] = json!(crate::session::control_user_uuid(lane));
+        }
+    }
+    Ok(Json(st.driver.observe_chat(params).await?))
 }
 
 #[derive(Deserialize, Default)]

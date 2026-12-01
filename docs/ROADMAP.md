@@ -68,32 +68,48 @@ refactor. The following is the implementation work order. The design
 evidence is in CURRENT. Do not expand this closure into stages 2–5 or
 another architecture project.
 
-**Development checkpoint — 1A, 2026-12-02 (not a deployment candidate).**
+**Development checkpoint — 1A + 1B/1C, 2026-12-02 (not a deployment candidate).**
 Work branch `work/provider-lifecycle-20261202`, based on `172b5890`;
 local worktree `~/prj/codex-provider-lifecycle-20261202`. Resume the actual
-branch, not the original base. The Page Driver now uses one owner outcome
-and one send/exact-observation result builder; readiness cannot substitute
-a previous answer. Stop intent/ACK no longer suppresses callbacks or proves
-a terminal stop. Rust checks the outcome before projection/commit, and
-summary-as-answer and visible-message-as-remote-head fallbacks are removed.
-Affected production source decreased by 238 lines (test source +118);
-no new production module, store, service or remote request path.
-Source-level checks: Node 30/30, Rust 109 pass per umask 022 and 077
-(official CLI fixture separately pass), fmt and clippy pass. Evidence:
-`~/.local/state/codex/verification/provider-structure-stage1-implementation-20261202/`
-with exact source diff and manifest. Self-verified, not independently
-accepted or authenticated AppHost qualification.
+branch, not the original base. The 1A checkpoint is `76bda43c`. One native
+owner outcome now controls settlement; readiness and exact observation
+are separate. The 1B/1C source checkpoint refines the existing pending row
+at the awaited native dispatch hook, acknowledges on the captured CDP
+session/lane only after durable write, and records the first conversation
+identity. Normal settlement and recovery share the compare-and-commit
+boundary. A bounded selected-branch walk proves the original segment and
+resolves the actual continuation head, rather than using the last answer.
+The recognized local output prefix is consumed without retransmission.
+Known terminal stop markers are handled conservatively; unsupported
+failure/graph shapes remain unknown. No new production module, persistent
+store, service, alternate backend, or routine remote preflight request.
+The previous normal/recovery row constructors were replaced, not retained.
 
-Next implement 1B/1C together, then 1D/1E. This intermediate source
-deliberately refuses to invent a remote head; genuine next-turn continuation
-needs the remaining durable anchor and graph recovery path. Existing
-PendingSend write/commit and CDP dispatch are not yet unified, implicit
-Rust cancellation and pre-reservation tombstones remain, and direct MCP/Orch
-consumers still require the new readiness/outcome contract. Do not merge,
-activate, publish a signed release, or treat tests using explicit fixture
-heads as proof of live continuation. The current operating main and Provider
-remain unchanged. Preserve the worktree, continue the contracted closures,
-and complete independent and integrated acceptance before publication.
+Compared with 1A, affected production source is +590 lines, tests +539;
+compared with `172b5890`, production +352, tests +657. Most production
+growth is the durable identity/refinement/commit boundary and scoped
+native admission exchange. This is a source checkpoint, not a completed
+minimality acceptance; assess and simplify the cumulative implementation
+at the next dependency closure. Node 33/33, Rust 111 pass per umask 022
+and 077 (official CLI fixture separately pass), fmt and clippy pass.
+The new synthetic tests cover durable-before-ACK, wrong/stale identity,
+lost ACK, missing/ignored hook, admission cancellation, original-row
+restart, selected-branch recovery and continuation, and refusal to use a
+later answer. Evidence (exact source diff, logs and manifest):
+`~/.local/state/codex/verification/provider-structure-stage1bc-20261202/`.
+The prior 1A evidence remains in
+`~/.local/state/codex/verification/provider-structure-stage1-implementation-20261202/`.
+
+Next complete 1D/1E: cancellation/delivery lifetime and direct MCP/Orch
+consumers. The intermediate source still has implicit Rust cancellation
+and pre-reservation tombstones, and direct consumers still require the
+new readiness/outcome contract. No independent acceptance, authenticated
+AppHost dispatch/abort/graph/restart qualification, or real interrupted
+native transcript recovery has been performed for the new implementation.
+The isolated official CLI test remains a fixture, not live remote proof.
+No merge, activation or signed release before integrated acceptance.
+The current operating main and Provider remain unchanged. Preserve the
+worktree and continue the contracted closures, not an alternative redesign.
 
 **1A — One owner outcome (Page Driver → typed driver result).**
 The existing `activeTurns` entry owns the original native execution and its

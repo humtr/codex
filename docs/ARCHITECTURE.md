@@ -15,13 +15,18 @@ implementation; the current map below describes existing code, not the new
 lifecycle/progress behavior. See [ROADMAP](ROADMAP.md#1-current-development-priority)
 for the next implementation closure.
 
-On development branch `work/provider-lifecycle-20261202`, the 1A source
-checkpoint replaces Page Driver's independent execution flags with a single
-owner outcome, derives activity for display, and separates chat readiness
-from exact-lane observation. Rust consumes the typed outcome before output
-projection and no longer substitutes a visible message as a remote head.
-This is not the live implementation: the required dispatch/graph,
-delivery and direct-consumer closures remain unfinished (ROADMAP).
+On development branch `work/provider-lifecycle-20261202`, the 1A–1C
+source checkpoints replace independent execution flags with one owner
+outcome and separate chat readiness from exact-lane observation. The
+existing CDP session/lane carries the awaited native dispatch admission;
+Rust refines the existing pending row before acknowledging. One row-store
+compare-and-commit boundary replaces separate normal and recovery writes.
+Page Driver uses the same bounded selected-branch walk for original
+operation proof and continuation ancestry. Rust does not substitute a
+visible message as a remote head or retransmit recognized local output
+history as new input. This is not the live implementation: delivery,
+direct-consumer and authenticated integration qualification remain open
+(ROADMAP). No new persistent operation store or controller was added.
 
 **Four independent facts must not be conflated:**
 (1) source compiled, (2) behavior qualified, (3) artifact publicly published,

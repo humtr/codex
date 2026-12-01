@@ -68,11 +68,32 @@ pub enum StreamEvent {
     },
 }
 
+/// The two non-presentation events required by the original dispatch boundary.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IdentityEvent {
+    Admission {
+        token: String,
+        identity: crate::session::DispatchIdentity,
+    },
+    ConversationIdentity {
+        token: String,
+        chat_id: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BindingEvent {
+    Identity(IdentityEvent),
+    Stream(StreamEvent),
+}
+
 #[derive(Deserialize)]
 struct BindingUpdate {
     lane_id: String,
     #[serde(flatten)]
-    event: StreamEvent,
+    event: BindingEvent,
 }
 
 #[derive(Default)]
@@ -321,7 +342,20 @@ impl Drop for LaneReceiver {
     }
 }
 
-type StreamRoutes = Arc<Mutex<BTreeMap<(String, String), LaneSender>>>;
+struct RouteTarget {
+    progress: Option<LaneSender>,
+    identity: Option<mpsc::Sender<IdentityEvent>>,
+}
+
+impl RouteTarget {
+    fn close(&self) {
+        if let Some(progress) = &self.progress {
+            progress.close();
+        }
+    }
+}
+
+type StreamRoutes = Arc<Mutex<BTreeMap<(String, String), RouteTarget>>>;
 
 pub struct StreamRoute {
     routes: StreamRoutes,
@@ -467,8 +501,19 @@ impl CdpClient {
                             if let (Some(sid), Some(payload)) = (sid, payload) {
                                 if let Ok(update) = serde_json::from_str::<BindingUpdate>(payload) {
                                     if let Ok(routes) = routes.lock() {
-                                        if let Some(sender) = routes.get(&(sid.to_owned(), update.lane_id)) {
-                                            sender.send_nonblocking(update.event);
+                                        if let Some(route) = routes.get(&(sid.to_owned(), update.lane_id)) {
+                                            match update.event {
+                                                BindingEvent::Identity(event) => {
+                                                    if let Some(tx) = &route.identity {
+                                                        let _ = tx.try_send(event);
+                                                    }
+                                                }
+                                                BindingEvent::Stream(event) => {
+                                                    if let Some(tx) = &route.progress {
+                                                        tx.send_nonblocking(event);
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -510,7 +555,8 @@ impl CdpClient {
         &self,
         session: &str,
         lane: &str,
-        sender: LaneSender,
+        progress: Option<LaneSender>,
+        identity: Option<mpsc::Sender<IdentityEvent>>,
     ) -> Result<StreamRoute> {
         let key = (session.to_owned(), lane.to_owned());
         let mut routes = self.streams.lock().map_err(|_| {
@@ -522,7 +568,7 @@ impl CdpClient {
                 "duplicate CDP stream route",
             ));
         }
-        routes.insert(key.clone(), sender);
+        routes.insert(key.clone(), RouteTarget { progress, identity });
         Ok(StreamRoute {
             routes: Arc::clone(&self.streams),
             key,
@@ -757,7 +803,9 @@ mod tests {
         let (reader, writer) = tokio::io::split(pipe);
         let client = CdpClient::from_pipe(reader, writer, "test".to_owned());
         let (tx, mut rx) = lane_channel();
-        let _route = client.route_stream("session", "lane", tx).unwrap();
+        let _route = client
+            .route_stream("session", "lane", Some(tx), None)
+            .unwrap();
         for (session, lane, text) in [
             ("wrong", "lane", "wrong session"),
             ("session", "wrong", "wrong lane"),

@@ -3,9 +3,7 @@
 
 use crate::config::McpConfig;
 use crate::error::{ProviderError, Result};
-use crate::session::{
-    prefix_extend, sha256_bytes, wire_uuid, ResponseThreadMap, ThreadBinding, ThreadEntry,
-};
+use crate::session::{prefix_extend, sha256_bytes, wire_uuid, ThreadEntry};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -25,7 +23,6 @@ pub struct TurnPlan {
     pub input_digest: [u8; 32],
     pub parent: String,
     pub fresh_handoff: bool,
-    pub response_id: String,
 }
 
 pub fn extract_content_text(content: Option<&Value>) -> String {
@@ -507,7 +504,7 @@ impl TurnPlan {
     pub fn prepare(
         body: &Value,
         previous: Option<&ThreadEntry>,
-        response_id: &str,
+        _response_id: &str,
         _strategy: TurnStrategy,
         cwd: Option<&str>,
         active_connectors: &[String],
@@ -546,8 +543,21 @@ impl TurnPlan {
         let mut fresh_handoff = false;
         let explicit_previous = body.get("previous_response_id").and_then(Value::as_str);
 
-        let (base_len, base_digest, tail, parent) = if let Some(entry) = previous {
+        let (mut base_len, mut base_digest, mut tail, parent) = if let Some(entry) = previous {
             if let Some(state) = entry.native.as_ref() {
+                if state.outcome.is_some_and(|outcome| {
+                    !matches!(
+                        outcome,
+                        crate::driver::TurnOutcome::Settled
+                            | crate::driver::TurnOutcome::Stopped
+                            | crate::driver::TurnOutcome::Failed
+                    )
+                }) {
+                    return Err(ProviderError::bad_request(
+                        "native_reconciliation_required",
+                        "stored operation is not proven terminal",
+                    ));
+                }
                 if explicit_previous.is_some_and(|id| id != state.response_id) {
                     return Err(ProviderError::bad_request(
                         "previous_response_unavailable",
@@ -560,10 +570,19 @@ impl TurnPlan {
                     && canonical.len() >= state.request_input_len
                     && prefix_extend([0; 32], &canonical[..state.request_input_len])
                         == state.request_input_sha256;
-                let has_head = state
+                let continuation_parent = state
                     .remote_head
-                    .as_deref()
-                    .is_some_and(|id| !id.is_empty());
+                    .as_ref()
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| {
+                        state
+                            .parent_message_id
+                            .as_ref()
+                            .filter(|id| !id.is_empty())
+                            .and(state.user_message_id.as_ref())
+                            .filter(|id| !id.is_empty())
+                    });
+                let has_head = continuation_parent.is_some();
                 if state.output_unavailable
                     && (explicit_previous.is_some() || !matches_request_prefix || !has_head)
                 {
@@ -606,21 +625,21 @@ impl TurnPlan {
                         entry.input_len,
                         entry.prefix_sha256,
                         &canonical[entry.input_len..],
-                        state.remote_head.clone().expect("has_head"),
+                        continuation_parent.expect("has_head").clone(),
                     )
                 } else if matches_request_prefix && has_head {
                     (
                         state.request_input_len,
                         state.request_input_sha256,
                         &canonical[state.request_input_len..],
-                        state.remote_head.clone().expect("has_head"),
+                        continuation_parent.expect("has_head").clone(),
                     )
                 } else if is_delta_with_prev && has_head {
                     (
                         entry.input_len,
                         entry.prefix_sha256,
                         canonical.as_slice(),
-                        state.remote_head.clone().expect("has_head"),
+                        continuation_parent.expect("has_head").clone(),
                     )
                 } else if is_compacted_fresh {
                     fresh_handoff = true;
@@ -647,6 +666,18 @@ impl TurnPlan {
             (0, [0; 32], canonical.as_slice(), wire_uuid()?)
         };
 
+        if previous.is_some() && !fresh_handoff && explicit_previous.is_none() {
+            let prior_local = tail
+                .iter()
+                .take_while(|item| {
+                    matches!(item["type"].as_str(), Some("reasoning" | "agent_message"))
+                        || item["type"] == "message" && item["role"] == "assistant"
+                })
+                .count();
+            base_digest = prefix_extend(base_digest, &tail[..prior_local]);
+            base_len += prior_local;
+            tail = &tail[prior_local..];
+        }
         if tail.is_empty() {
             return Err(ProviderError::bad_request(
                 "response_input_already_sent",
@@ -678,13 +709,6 @@ impl TurnPlan {
                     }
                     messages.push(msg);
                 }
-                Some("agent_message") => {
-                    messages.push(json!({
-                        "id": wire_uuid()?,
-                        "role": "user",
-                        "parts": item["parts"]
-                    }));
-                }
                 Some("function_call_output" | "custom_tool_call_output") => {
                     return Err(ProviderError::bad_request(
                         "local_tools_retired",
@@ -693,8 +717,10 @@ impl TurnPlan {
                 }
                 // Historical assistant/reasoning/call items may appear when resuming an older
                 // compacted transcript on a fresh handoff; skip them and forward user/developer.
-                Some("message" | "reasoning" | "function_call" | "custom_tool_call")
-                    if fresh_handoff || previous.is_none() => {}
+                Some(
+                    "message" | "reasoning" | "agent_message" | "function_call"
+                    | "custom_tool_call",
+                ) if fresh_handoff || previous.is_none() => {}
                 _ => {
                     return Err(ProviderError::bad_request(
                         "native_input_unsupported",
@@ -703,7 +729,10 @@ impl TurnPlan {
                 }
             }
         }
-        if !messages.iter().any(|message| message["role"] == "user") {
+        if !messages
+            .iter()
+            .any(|message| message["role"] == "user" && message["hidden"] != true)
+        {
             return Err(ProviderError::bad_request(
                 "native_user_input_required",
                 "developer context must accompany a genuine user message",
@@ -740,7 +769,6 @@ impl TurnPlan {
             input_digest: prefix_extend(base_digest, tail),
             parent,
             fresh_handoff,
-            response_id: response_id.to_owned(),
         })
     }
 
@@ -748,75 +776,9 @@ impl TurnPlan {
         self.messages
             .iter()
             .rev()
-            .find(|m| m["role"].as_str() == Some("user"))
+            .find(|m| m["role"].as_str() == Some("user") && m["hidden"] != true)
             .and_then(|m| m["id"].as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn commit(
-        &self,
-        threads: &ResponseThreadMap,
-        session_key: Option<&str>,
-        settled: &Value,
-        output: Option<&Value>,
-        effective_project_id: Option<String>,
-        core_thread_id: Option<String>,
-        compact_summary_sha256: Option<[u8; 32]>,
-    ) -> Result<()> {
-        let Some(chat_id) = settled["chat_id"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-        else {
-            if session_key.is_some() {
-                return Err(ProviderError::internal(
-                    "missing_chat_id",
-                    "settled response missing valid chat_id",
-                ));
-            }
-            return Ok(());
-        };
-        let account_id = settled["account_id"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .map(str::to_owned);
-        let remote_head = settled["remote_head"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .map(str::to_owned);
-        let canonical_output = output
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| canonical_item(item).transpose())
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let key = match session_key {
-            Some(k) => k.to_owned(),
-            None => format!("response:{}", self.response_id),
-        };
-        let prev = threads.get(&key);
-        let entry = ThreadEntry {
-            chat_id: chat_id.to_owned(),
-            account_id: account_id.or_else(|| prev.as_ref().and_then(|p| p.account_id.clone())),
-            project_id: effective_project_id,
-            core_thread_id: core_thread_id
-                .or_else(|| prev.as_ref().and_then(|p| p.core_thread_id.clone())),
-            input_len: self.input_len + canonical_output.len(),
-            prefix_sha256: prefix_extend(self.input_digest, &canonical_output),
-            native: Some(ThreadBinding {
-                response_id: self.response_id.clone(),
-                remote_head,
-                request_input_len: self.input_len,
-                request_input_sha256: self.input_digest,
-                output_unavailable: output.is_none(),
-                compact_summary_sha256,
-            }),
-            sending: None,
-        };
-        threads.record([(key, entry)])
     }
 }

@@ -11,15 +11,18 @@ const DRIVER_SRC = fs.readFileSync(
   "utf8"
 );
 
-function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, afterBackendCall = () => {}, orchWake = () => {} } = {}) {
+function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, afterBackendCall = () => {}, orchWake = () => {}, admissionBehavior, ignoreAdmission = false } = {}) {
   const startCalls = [];
   const cancelCalls = [];
   const stopCalls = [];
   const streamUpdates = [];
+  const identityUpdates = [];
 
   const mockCompletionClient = {
     scope: { get: () => mockCompletionClient },
     async startCompletionStream(args) {
+      if (!ignoreAdmission) await args.beforeFirstDispatch();
+      args.startupSignal.throwIfAborted();
       startCalls.push(args);
       if (completionBehavior) {
         return completionBehavior(args);
@@ -89,7 +92,19 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
     __termuxMockCompletionClient: mockCompletionClient,
     __termuxMockLocalFunctionSubmit: localFunctionSubmit,
     __termuxOrchWake: orchWake,
-    __termuxChatGptStream: (data) => streamUpdates.push(JSON.parse(data)),
+    __termuxChatGptStream: (data) => {
+      const event = JSON.parse(data);
+      if (event.kind === "admission" || event.kind === "conversation_identity") {
+        identityUpdates.push(event);
+        if (event.kind === "admission") {
+          const ack = () => sandbox.__termuxChatGptDriver.acknowledgeAdmission(event.lane_id, event.token);
+          if (admissionBehavior) admissionBehavior(event, ack, sandbox.__termuxChatGptDriver);
+          else ack();
+        }
+      } else {
+        streamUpdates.push(event);
+      }
+    },
     fetch: async (reqUrl, opts = {}) => {
       afterBackendCall();
       const key = `${(opts.method || "GET").toUpperCase()} ${reqUrl}`;
@@ -114,7 +129,11 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(DRIVER_SRC, sandbox);
-  return { driver: sandbox.__termuxChatGptDriver, startCalls, cancelCalls, stopCalls, streamUpdates };
+  const driver = sandbox.__termuxChatGptDriver;
+  const send = driver.sendMessage;
+  let gate = 0;
+  driver.sendMessage = (opts = {}) => send({ ...opts, admission_token: `fixture-gate-${++gate}` });
+  return { driver, startCalls, cancelCalls, stopCalls, streamUpdates, identityUpdates };
 }
 
 test("page_driver status, chats, linear branch read (no private thoughts), projects, project send, and tool callback parsing", async () => {
@@ -763,6 +782,7 @@ test("page_driver observeChat inspects server stream_status for remote mobile/we
   let remoteStatus = "IS_STREAMING";
   const { driver } = createMockEnv({
     apiMap: {
+      "GET /backend-api/me": { status: 200, body: { account_id: "fixture" } },
       "GET /backend-api/conversation/conv-mobile-1/stream_status": {
         status: 200,
         body: () => ({ status: remoteStatus }),
@@ -2331,4 +2351,132 @@ test("inactive conversation cannot settle an exact missing lane or advertise unf
   assert.equal(ready.state,"unknown");
   assert.equal(ready.assistant_text,undefined);
   assert.equal(reads,1);
+});
+
+test("native admission waits for its exact single ACK and rejects missing, cancelled and ignored gates", async () => {
+  const apiMap = {"GET /backend-api/me": {status:200,body:{account_id:"fixture"}}};
+  for (const mode of ["accept", "cancel", "timeout", "ignore"]) {
+    let entered;
+    const gate = new Promise(resolve => { entered = resolve; });
+    const env = createMockEnv({apiMap, ignoreAdmission:mode === "ignore",
+      admissionBehavior(event,ack) { entered({event,ack}); }});
+    const pending = env.driver.sendMessage({lane_id:"gate-lane",prompt:"fixture",wait_ms:1000});
+    if (mode !== "ignore") {
+      const {event,ack} = await gate;
+      assert.equal(env.startCalls.length,0);
+      assert.equal(env.driver.acknowledgeAdmission("other-lane",event.token),false);
+      assert.equal(env.driver.acknowledgeAdmission(event.lane_id,"stale-token"),false);
+      if (mode === "accept") {
+        assert.equal(ack(),true);
+        assert.equal(ack(),false);
+      } else if (mode === "cancel") {
+        await env.driver.stopGeneration({lane_id:event.lane_id});
+        assert.equal(ack(),false);
+      }
+    }
+    const result = await pending;
+    assert.equal(result.state,mode === "accept" ? "settled" : "unknown",mode);
+    assert.equal(env.startCalls.length,mode === "accept" || mode === "ignore" ? 1 : 0,mode);
+    if (mode === "accept") {
+      assert.deepEqual(env.identityUpdates.map(e=>e.kind),["admission","conversation_identity"]);
+      const identity=env.identityUpdates[0].identity;
+      assert.equal(identity.user_message_id,env.startCalls[0].request.messages[0].id);
+      assert.equal(identity.parent_message_id,env.startCalls[0].request.parent_message_id);
+      assert.equal(env.identityUpdates[1].chat_id,result.chat_id);
+    } else {
+      assert.equal(result.state,"unknown");
+      const replay=await env.driver.sendMessage({lane_id:"gate-lane",prompt:"no replay"});
+      assert.equal(replay.error,"original_lane_exists");
+    }
+  }
+});
+
+test("recoverable native transport events are not terminal; explicit client stop requires terminal evidence", async () => {
+  for (const stopped of [false,true]) {
+    const {driver,startCalls}=createMockEnv({
+      apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"fixture"}}},
+      completionBehavior(args) {
+        args.onRecoverableError?.({responseStatus:502});
+        args.onPrematureTermination?.();
+        args.onTransportClose?.();
+        args.onUpdate({type:"message",conversationId:"fixture-chat",message:{
+          id:"a",author:{role:"assistant"},channel:"final",end_turn:true,
+          status:stopped ? "finished_partial_completion" : "finished_successfully",
+          metadata:stopped ? {finish_details:{type:"interrupted",reason:"client_stopped"}} : {},
+          content:{content_type:"text",parts:["fixture reply"]}
+        }});
+        args.onComplete({reason:"done"});
+        return {streamRequestId:"fixture-stream"};
+      }
+    });
+    assert.equal((await driver.sendMessage({lane_id:"l",prompt:"fixture",wait_ms:1000})).state,stopped ? "stopped" : "settled");
+    assert.equal(startCalls.length,1);
+  }
+});
+
+test("restart graph recovery proves original segment and uses the actual selected continuation head", async () => {
+  function makeGraph() {
+    const msg=(id,role,text,extra={})=>({id,author:{role},content:{content_type:"text",parts:[text]},...extra});
+    return {gizmo_id:"project",conversation_id:"chat",current_node:"hidden",mapping:{
+      root:{parent:null,message:null},
+      u:{parent:"root",message:msg("u","user","ORIGINAL_USER")},
+      c:{parent:"u",message:msg("c","assistant","ORIGINAL_PROGRESS",{channel:"commentary",end_turn:false,status:"finished_successfully"})},
+      a:{parent:"c",message:msg("a","assistant","ORIGINAL_ANSWER",{channel:"final",end_turn:true,status:"finished_successfully"})},
+      hidden:{parent:"a",message:msg("hidden","tool","HIDDEN_PAYLOAD",{metadata:{is_visually_hidden_from_conversation:true},status:"finished_successfully"})}
+    }};
+  }
+  const origin={lane_id:"original",chat_id:"chat",account_id:"account",project_id:"project",user_message_id:"u",parent_message_id:"root"};
+  for (const mode of ["valid","later","wrong_account","wrong_project","wrong_parent","wrong_anchor","cycle","partial","error","active","stopped","private"]) {
+    const graph=makeGraph(); const input={...origin};
+    if (mode === "later") {
+      graph.mapping.u2={parent:"hidden",message:{...graph.mapping.u.message,id:"u2",content:{content_type:"text",parts:["LATER_USER"]}}};
+      graph.mapping.a2={parent:"u2",message:{...graph.mapping.a.message,id:"a2",content:{content_type:"text",parts:["LATER_ANSWER"]}}};
+      graph.current_node="a2";
+    }
+    if (mode === "wrong_account") input.account_id="other";
+    if (mode === "wrong_project") input.project_id="other";
+    if (mode === "wrong_parent") input.parent_message_id="other";
+    if (mode === "wrong_anchor") input.user_message_id="other";
+    if (mode === "cycle") graph.mapping.u.parent="hidden";
+    if (mode === "partial") graph.mapping.a.message.status="finished_partial_completion";
+    if (mode === "error") graph.mapping.a.message.metadata={is_error:true};
+    if (mode === "stopped") {
+      graph.mapping.a.message.status="finished_partial_completion";
+      graph.mapping.a.message.metadata={finish_details:{type:"interrupted",reason:"client_stopped"}};
+      graph.current_node="a";
+    }
+    if (mode === "private") graph.mapping.a.message.channel="analysis";
+    let graphReads=0,statusReads=0;
+    const env=createMockEnv({apiMap:{
+      "GET /backend-api/me":{status:200,body:{account_id:"account"}},
+      "GET /backend-api/conversation/chat/stream_status":{status:200,body:()=>{statusReads++; return {status:mode === "active" ? "IS_STREAMING" : "IDLE"};}},
+      "GET /backend-api/conversation/chat":{status:200,body:()=>{graphReads++;return graph;}}
+    }});
+    const result=await env.driver.observeChat(input);
+    const settled=["valid","later","private"].includes(mode);
+    assert.equal(result.state,settled ? "settled" : mode === "stopped" ? "stopped" : "unknown",mode);
+    assert.ok(!JSON.stringify(result).includes("HIDDEN_PAYLOAD"),mode);
+    assert.ok(!JSON.stringify(result).includes("LATER_ANSWER"),mode);
+    if (settled) {
+      assert.equal(result.assistant_text,mode === "private" ? "" : "ORIGINAL_ANSWER");
+      assert.equal(result.remote_head,mode === "later" ? null : "hidden");
+    }
+    if (["valid","later","stopped"].includes(mode)) {
+      const resumed=await env.driver.sendMessage({lane_id:"successor",chat_id:"chat",project_id:"project",expected_account_id:"account",wait_ms:1000,
+        native_candidate:{parent_message_id:"u",previous_origin:origin,messages:[{id:"new-u",role:"user",parts:["next"]}]}});
+      assert.equal(resumed.state,"settled",JSON.stringify(resumed));
+      assert.equal(env.startCalls.length,1);
+      assert.equal(env.startCalls[0].request.parent_message_id,graph.current_node);
+      assert.equal(env.identityUpdates[0].identity.parent_message_id,graph.current_node);
+      assert.equal(statusReads,1,"ordinary continuation does not add a stream-status read");
+      assert.equal(graphReads,2);
+      if (mode === "later") {
+        const sync=resumed.items.find(i=>i.id.startsWith("sync:"));
+        assert.match(sync.text,/LATER_ANSWER/);
+        assert.doesNotMatch(sync.text,/ORIGINAL_ANSWER|HIDDEN_PAYLOAD/);
+      }
+    } else {
+      assert.equal(env.startCalls.length,0);
+    }
+  }
 });
