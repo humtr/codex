@@ -104,7 +104,7 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
         text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
       };
     },
-    setTimeout,
+    setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms || 0, 50)),
     clearTimeout,
     AbortController,
     Intl,
@@ -329,35 +329,12 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
   assert.equal(stopCalls[1].body.conversation_id, "conv-live-10");
 });
 
-test("page_driver on app://- Electron origin uses connect-app-host Cap'n Web httpFetch", async () => {
+test("page_driver on app://- Electron origin uses appServices.httpFetch with per-request isolation", async () => {
   const seenRequests = [];
-  let serverPort = null;
-  let serverExportId = 1;
-  let nextClientExportId = 1;
-
-  class FakeMessagePort {
-    constructor() {
-      this.peer = null;
-      this.onmessage = null;
-      this.onmessageerror = null;
-    }
-    start() {}
-    close() {}
-    postMessage(data) {
-      const target = this.peer;
-      queueMicrotask(() => {
-        if (target && target.onmessage) target.onmessage({ data });
-      });
-    }
-  }
-  class FakeMessageChannel {
-    constructor() {
-      this.port1 = new FakeMessagePort();
-      this.port2 = new FakeMessagePort();
-      this.port1.peer = this.port2;
-      this.port2.peer = this.port1;
-    }
-  }
+  const cancelledIds = [];
+  let failCleanup = false;
+  let slowBodyFor = null;
+  let seq = 0;
 
   const routes = {
     "GET /me": {
@@ -382,46 +359,101 @@ test("page_driver on app://- Electron origin uses connect-app-host Cap'n Web htt
       status: 200,
       body: { total: 1, items: [{ id: "c-el-1", title: "App Chat", create_time: 10, update_time: 20 }] },
     },
+    "GET /conversation/fast-ok": {
+      status: 200,
+      body: { title: "Fast", current_node: "n1", mapping: {} },
+    },
+    "GET /conversation/slow-hang": {
+      status: 200,
+      body: { title: "Slow", current_node: "n2", mapping: {} },
+    },
   };
+
+  function makeReadableBody(bytes, hang) {
+    let done = false;
+    return {
+      getReader() {
+        return {
+          async read() {
+            if (hang) {
+              return new Promise(() => {});
+            }
+            if (done) return { done: true, value: undefined };
+            done = true;
+            return { done: false, value: bytes };
+          },
+          cancel() {
+            if (failCleanup) throw new Error("reader_cancel_boom");
+            return Promise.resolve();
+          },
+          releaseLock() {
+            if (failCleanup) throw new Error("release_lock_boom");
+          },
+        };
+      },
+    };
+  }
+
+  const httpFetch = {
+    fetch(reqId, init) {
+      seenRequests.push({ reqId, ...init });
+      const key = `${init.method} ${init.url}`;
+      const hit = routes[key];
+      const status = hit ? hit.status : 404;
+      const raw = hit ? (typeof hit.body === "string" ? hit.body : JSON.stringify(hit.body)) : JSON.stringify({ error: "not_found" });
+      const bytes = new TextEncoder().encode(raw);
+      const headers = new Headers(hit?.headers || []);
+      const hang = slowBodyFor && init.url === slowBodyFor;
+      const resObj = {
+        response: {
+          status,
+          headers,
+          body: makeReadableBody(bytes, hang),
+        },
+        [Symbol.dispose]() {
+          if (failCleanup) throw new Error("result_dispose_boom");
+        },
+      };
+      const p = Promise.resolve(resObj);
+      p[Symbol.dispose] = () => {
+        if (failCleanup) throw new Error("request_dispose_boom");
+      };
+      return p;
+    },
+    cancel(reqId) {
+      cancelledIds.push(reqId);
+      if (failCleanup) return Promise.reject(new Error("cancel_reject_boom"));
+      return Promise.resolve();
+    },
+  };
+
+  const ownerModule = {
+    appHost: {},
+    appServices: { httpFetch },
+    setAppHost() {},
+    setAppServices() {},
+  };
+  const ownerFactory = function () {
+    return { appHost: 1, appServices: 1, setAppHost: 1, setAppServices: 1 };
+  };
+  const wpReq = (id) => (id === "owner" ? ownerModule : {});
+  wpReq.m = { owner: ownerFactory };
 
   const sandbox = {
     location: new URL("app://-/index.html"),
-    MessageChannel: FakeMessageChannel,
+    __termuxWebpackRequire: wpReq,
     TextEncoder,
     TextDecoder,
     Uint8Array,
     ArrayBuffer,
-    crypto: { randomUUID: () => "uuid-1" },
+    Headers,
+    crypto: { randomUUID: () => `uuid-${++seq}` },
     window: {
       location: new URL("app://-/index.html"),
-      postMessage(msg) {
-        if (msg && msg.type === "connect-app-host" && msg.port) {
-          serverPort = msg.port;
-          serverPort.onmessage = ({ data }) => {
-            if (!Array.isArray(data)) return;
-            if (data[0] === "push") {
-              const impId = serverExportId++;
-              const [, , , args] = data[1];
-              const req = args[1];
-              seenRequests.push(req);
-              const hit = routes[`${req.method} ${req.url}`];
-              const pipeId = nextClientExportId++;
-              serverPort.postMessage(["pipe"]);
-              const payload = new TextEncoder().encode(JSON.stringify(hit ? hit.body : { error: "not_found" }));
-              const status = hit ? hit.status : 404;
-              const respMeta = status === 200 ? { headers: hit?.headers || [] } : { status, headers: hit?.headers || [] };
-              serverPort.postMessage([
-                "resolve",
-                impId,
-                { response: ["response", ["readable", pipeId], respMeta] },
-              ]);
-              nextClientExportId++;
-              serverPort.postMessage(["stream", ["pipeline", pipeId, ["write"], [["bytes", payload]]]]);
-              nextClientExportId++;
-              serverPort.postMessage(["stream", ["pipeline", pipeId, ["close"], []]]);
-            }
-          };
-        }
+      webpackChunk_N_E: {
+        push(entry) {
+          entry[2](wpReq);
+        },
       },
     },
     document: {
@@ -432,7 +464,7 @@ test("page_driver on app://- Electron origin uses connect-app-host Cap'n Web htt
     fetch: async () => {
       throw new Error("raw fetch must not be called on app://- origin");
     },
-    setTimeout,
+    setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms || 0, 50)),
     clearTimeout,
     Intl,
     URL,
@@ -453,9 +485,27 @@ test("page_driver on app://- Electron origin uses connect-app-host Cap'n Web htt
   assert.deepEqual(Array.from(st.models[0].tags), ["default"]);
   assert.equal(seenRequests[0].headers["X-OpenAI-Attach-Auth"], "1");
 
+  // Cleanup exceptions must not replace observed 200 response
+  failCleanup = true;
   const chats = await driver.listChats({ limit: 5 });
   assert.equal(chats.state, "ok");
   assert.equal(chats.chats[0].id, "c-el-1");
+  failCleanup = false;
+
+  // Delayed body timeout must NOT fail another concurrent GET
+  slowBodyFor = "/conversation/slow-hang";
+  const [slowRes, fastRes] = await Promise.all([
+    driver.readChat({ chat_id: "slow-hang", timeout_ms: 40 }),
+    driver.readChat({ chat_id: "fast-ok" }),
+  ]);
+  slowBodyFor = null;
+  assert.equal(fastRes.state, "ok");
+  assert.equal(slowRes.state, "error");
+  assert.ok(cancelledIds.length > 0);
+
+  routes["GET /me"] = { status: 401, body: { error: "unauthorized" } };
+  const unauth = await driver.status();
+  assert.equal(unauth.auth_state, "login_required");
 
   routes["GET /me"] = { status: 429, body: { error: "rate_limited" }, headers: [["Retry-After", "37"]] };
   const limited = await driver.status();
