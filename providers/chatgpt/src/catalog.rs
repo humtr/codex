@@ -371,6 +371,35 @@ fn make_catalog_entry(spec: CatalogEntrySpec<'_>) -> Value {
     })
 }
 
+pub fn validate_reasoning_effort(raw: Option<&str>) -> crate::error::Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "none"
+            | "zero"
+            | "minimal"
+            | "min"
+            | "low"
+            | "medium"
+            | "standard"
+            | "high"
+            | "extended"
+            | "xhigh"
+            | "max"
+            | "ultra"
+    ) {
+        Ok(Some(lower))
+    } else {
+        Err(crate::error::ProviderError::bad_request(
+            "invalid_reasoning_effort",
+            format!("unsupported reasoning_effort '{trimmed}'"),
+        ))
+    }
+}
+
 pub fn resolve_dispatch_model_and_effort(
     requested_model: &str,
     requested_effort: Option<&str>,

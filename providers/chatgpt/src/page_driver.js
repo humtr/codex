@@ -819,13 +819,14 @@
   function extractMissedRemoteTurns(conv, afterNodeId) {
     const mapping = conv && conv.mapping ? conv.mapping : {};
     let nodeId = conv && conv.current_node ? conv.current_node : null;
-    if (!nodeId || !afterNodeId || nodeId === afterNodeId) return [];
+    if (!nodeId || !afterNodeId) return { reached: false, visible: [] };
+    if (nodeId === afterNodeId) return { reached: true, visible: [] };
     const chain = [];
     const seen = new Set();
-    let reachedAnchor = false;
+    let reached = false;
     while (nodeId && mapping[nodeId] && !seen.has(nodeId)) {
       if (nodeId === afterNodeId) {
-        reachedAnchor = true;
+        reached = true;
         break;
       }
       seen.add(nodeId);
@@ -838,9 +839,9 @@
       }
       nodeId = node.parent || null;
     }
-    if (!reachedAnchor || chain.length === 0) return [];
+    if (!reached) return { reached: false, visible: [] };
     chain.reverse();
-    return chain;
+    return { reached: true, visible: chain };
   }
 
   function formatMissedRemoteTurnsCommentary(turns) {
@@ -1577,47 +1578,75 @@
     // ChatGPT Web/Mobile App between Codex TUI turns are never forked/orphaned,
     // and surface any missed remote turns as a concise opening commentary block.
     if (chatId) {
+      const expectedHead =
+        typeof opts.expected_head === "string" && opts.expected_head.trim()
+          ? opts.expected_head.trim()
+          : null;
       const convRes = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`,
         opts.strict_project && dispatchAccountId
           ? { headers: { "X-OpenAI-Expected-Account-Id": dispatchAccountId } }
           : undefined);
+      if (!convRes.ok || !convRes.json) {
+        return preErr({
+          ...backendFailure(convRes),
+          detail: convRes.text || "failed to load target conversation",
+        });
+      }
+      const remoteNode =
+        typeof convRes.json.current_node === "string" && convRes.json.current_node
+          ? convRes.json.current_node
+          : null;
+      if (expectedHead && remoteNode !== expectedHead) {
+        return preErr({
+          state: "error",
+          error: "expected_head_mismatch",
+          detail: "conversation head changed since last read",
+          current_node: remoteNode,
+        });
+      }
+      if ((opts.strict_project || ((expectedAccountId || candidate) && projectId)) &&
+          (convRes.json.gizmo_id || null) !== projectId) {
+        return preErr({ state: "error", error: "pinned_project_mismatch", detail: "target conversation belongs to a different project" });
+      }
       if (!candidate) {
-        if (!convRes.ok || !convRes.json) {
-          return preErr({
-            ...backendFailure(convRes),
-            detail: convRes.text || "failed to load target conversation",
-          });
-        }
-        if (typeof convRes.json.current_node === "string" && convRes.json.current_node) {
-          parentMessageId = convRes.json.current_node;
-        }
-        if ((opts.strict_project || (expectedAccountId && projectId)) &&
-            (convRes.json.gizmo_id || null) !== projectId) {
-          return preErr({ state: "error", error: "pinned_project_mismatch", detail: "target conversation belongs to a different project" });
+        if (remoteNode) {
+          parentMessageId = remoteNode;
         }
         if (!projectId && typeof convRes.json.gizmo_id === "string" && convRes.json.gizmo_id) {
           projectId = convRes.json.gizmo_id;
         }
-      } else if (convRes.error === "local_rate_limit" || convRes.status === 429) {
-        return preErr(backendFailure(convRes));
-      } else if (convRes.ok && convRes.json) {
-        const remoteNode = typeof convRes.json.current_node === "string" && convRes.json.current_node
-          ? convRes.json.current_node
-          : null;
-        if (remoteNode && remoteNode !== parentMessageId) {
-          const missed = extractMissedRemoteTurns(convRes.json, parentMessageId);
-          if (missed.length > 0) {
-            missedRemoteSyncText = formatMissedRemoteTurnsCommentary(missed);
-            syncedRemoteNode = remoteNode;
-          }
-          parentMessageId = remoteNode;
+      } else if (remoteNode && remoteNode !== parentMessageId) {
+        const missed = extractMissedRemoteTurns(convRes.json, parentMessageId);
+        if (!missed.reached) {
+          return preErr({
+            state: "error",
+            error: "stale_conversation_branch",
+            detail: "pinned parent node is not an ancestor of current conversation head",
+            current_node: remoteNode,
+          });
         }
+        if (missed.visible.length > 0) {
+          missedRemoteSyncText = formatMissedRemoteTurnsCommentary(missed.visible);
+          syncedRemoteNode = remoteNode;
+        }
+        parentMessageId = remoteNode;
       }
     }
 
     const modelSlug =
       typeof opts.model === "string" && opts.model.trim() ? opts.model.trim() : "auto";
-    const thinkingEffort = normalizeThinkingEffort(modelSlug, opts.reasoning_effort);
+    const rawEffort =
+      typeof opts.reasoning_effort === "string" && opts.reasoning_effort.trim()
+        ? opts.reasoning_effort.trim()
+        : null;
+    const thinkingEffort = normalizeThinkingEffort(modelSlug, rawEffort);
+    if (rawEffort && !thinkingEffort && !modelSlug.toLowerCase().includes("instant")) {
+      return preErr({
+        state: "error",
+        error: "invalid_reasoning_effort",
+        detail: `unsupported reasoning_effort '${rawEffort}'`,
+      });
+    }
     const isTemporary = opts.temporary === true;
 
     const userMsgId = newUuid();

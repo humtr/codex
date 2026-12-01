@@ -10,7 +10,7 @@ use crate::catalog::CatalogModel;
 pub use crate::catalog::{
     build_codex_model_catalog, fallback_catalog_models, new_live_model_set,
     resolve_dispatch_model_and_effort, set_catalog_parallel_tool_calls, sync_catalog_from_status,
-    sync_model_catalog_file, LiveModelSet,
+    sync_model_catalog_file, validate_reasoning_effort, LiveModelSet,
 };
 pub use crate::session::ResponseThreadMap;
 
@@ -27,8 +27,9 @@ use crate::stream::{
     SSE_KEEPALIVE_INTERVAL, SSE_LIMIT,
 };
 use crate::turn::{
-    build_utility_wire_messages, derive_auto_project_name, extract_workspace_cwd,
-    is_background_utility_request, is_compaction_request, TurnPlan, TurnStrategy,
+    build_utility_wire_messages, compaction_summary_digest, derive_auto_project_name,
+    extract_workspace_cwd, is_background_utility_request, is_compaction_request, TurnPlan,
+    TurnStrategy,
 };
 use axum::{
     http::{header, StatusCode},
@@ -135,12 +136,11 @@ pub async fn handle_responses_with_metadata(
         .filter(|s| !s.is_empty())
         .unwrap_or(&model_cfg.default)
         .to_owned();
-    let requested_effort = body
-        .get("reasoning")
-        .and_then(|r| r.get("effort"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned);
+    let requested_effort = validate_reasoning_effort(
+        body.get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str),
+    )?;
     let known_slugs = live_models
         .and_then(|lock| lock.read().ok().map(|guard| guard.clone()))
         .unwrap_or_else(|| {
@@ -180,8 +180,9 @@ pub async fn handle_responses_with_metadata(
     // Local compaction consumes its assistant summary as future context;
     // structured output is parsed by the caller, not displayed as Markdown.
     // Neither condition changes the existing conversation routing.
+    let is_compaction = is_compaction_request(turn_metadata.as_ref());
     let preserve_text = utility
-        || is_compaction_request(turn_metadata.as_ref())
+        || is_compaction
         || matches!(
             body["text"]["format"]["type"].as_str(),
             Some("json_schema" | "json_object")
@@ -238,6 +239,7 @@ pub async fn handle_responses_with_metadata(
             None,
             None,
             None,
+            false,
             send_payload,
             lane_id,
             assembly,
@@ -290,6 +292,7 @@ pub async fn handle_responses_with_metadata(
         })
         .transpose()?;
     let expected_account = prior.as_ref().and_then(|e| e.account_id.clone());
+    let inherited_project_id = prior.as_ref().and_then(|e| e.project_id.clone());
     let cwd = extract_workspace_cwd(&body, turn_metadata.as_ref());
     let active_connectors = if mcp_cfg.bridge_guidance && mcp_cfg.preferred_connectors.is_empty() {
         threads.active_mcp_connectors(&driver).await
@@ -305,6 +308,7 @@ pub async fn handle_responses_with_metadata(
         cwd.as_deref(),
         &active_connectors,
         mcp_cfg,
+        turn_metadata.as_ref(),
     )?;
     if plan.fresh_handoff {
         prior = None;
@@ -312,6 +316,8 @@ pub async fn handle_responses_with_metadata(
 
     let effective_project_id = if let Some(entry) = &prior {
         entry.project_id.clone()
+    } else if let Some(pid) = inherited_project_id {
+        Some(pid)
     } else if let Some(explicit) = turn_metadata
         .as_ref()
         .and_then(|m| m.get("project_id"))
@@ -333,12 +339,24 @@ pub async fn handle_responses_with_metadata(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        threads.resolve_project_by_name(&driver, pname, None).await
+        threads
+            .resolve_project_by_name_scoped(
+                &driver,
+                expected_account.as_deref().unwrap_or(""),
+                pname,
+                None,
+            )
+            .await?
     } else if history_cfg.auto_project {
         let auto_name = derive_auto_project_name(cwd.as_deref());
         threads
-            .resolve_project_by_name(&driver, &auto_name, None)
-            .await
+            .resolve_project_by_name_scoped(
+                &driver,
+                expected_account.as_deref().unwrap_or(""),
+                &auto_name,
+                None,
+            )
+            .await?
     } else {
         None
     };
@@ -394,6 +412,7 @@ pub async fn handle_responses_with_metadata(
         Some(plan),
         effective_project_id,
         choice,
+        is_compaction,
         send_payload,
         lane_id,
         assembly,
@@ -483,6 +502,7 @@ fn settle_and_commit(
     lane_id: &str,
     effective_project_id: Option<String>,
     choice: Option<Choice>,
+    is_compaction: bool,
     cancel_guard: &mut CancelTurnGuard,
 ) -> Result<(Vec<Value>, Value)> {
     let remote_settled = driver_res.get("state").and_then(Value::as_str) == Some("settled");
@@ -510,6 +530,14 @@ fn settle_and_commit(
     };
     if remote_settled {
         if let Some(plan) = plan {
+            let compact_digest = is_compaction.then(|| {
+                driver_res
+                    .get("assistant_text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(compaction_summary_digest)
+            }).flatten();
             plan.commit(
                 threads,
                 session_key,
@@ -520,7 +548,7 @@ fn settle_and_commit(
                     .map(|(_, response)| &response["output"]),
                 effective_project_id,
                 choice,
-                None,
+                compact_digest,
             )?;
         }
     }
@@ -537,6 +565,7 @@ async fn dispatch_responses_turn(
     plan: Option<TurnPlan>,
     effective_project_id: Option<String>,
     choice: Option<Choice>,
+    is_compaction: bool,
     send_payload: Value,
     lane_id: String,
     mut assembly: TurnAssembly,
@@ -559,6 +588,7 @@ async fn dispatch_responses_turn(
             &lane_id,
             effective_project_id,
             choice,
+            is_compaction,
             &mut cancel_guard,
         )?;
         return Ok((StatusCode::OK, Json(final_resp)).into_response());
@@ -647,6 +677,7 @@ async fn dispatch_responses_turn(
                 &lane_id,
                 effective_project_id,
                 choice,
+                is_compaction,
                 &mut cancel,
             )
             .map(|(frames, _)| frames)
@@ -799,6 +830,7 @@ mod tests {
             cwd.as_deref(),
             &active,
             &McpConfig::default(),
+            None,
         )
         .unwrap();
         assert_eq!(plan.messages.len(), 3);
@@ -823,6 +855,7 @@ mod tests {
             None,
             &[],
             &McpConfig::default(),
+            None,
         )
         .err()
         .unwrap();
@@ -838,6 +871,7 @@ mod tests {
             None,
             &[],
             &McpConfig::default(),
+            None,
         )
         .err()
         .unwrap();

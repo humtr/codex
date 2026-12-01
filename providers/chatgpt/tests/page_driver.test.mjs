@@ -1017,6 +1017,7 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
   const env = createMockEnv({
     apiMap: {
       "GET /backend-api/me": { status: 200, body: () => { apiHits.push("GET /me"); return { account_id: "acc-mcp" }; } },
+      "GET /backend-api/conversation/conv-mcp-1": { status: 200, body: { current_node: "ans-mcp-1", mapping: {} } },
     },
     completionBehavior(args) {
       queueMicrotask(() => {
@@ -1168,7 +1169,10 @@ test("MCP single-turn resolves native account pin and rejects chat identity swit
   }
 
   const switched = createMockEnv({
-    apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "acc-1" } } },
+    apiMap: {
+      "GET /backend-api/me": { status: 200, body: { account_id: "acc-1" } },
+      "GET /backend-api/conversation/conv-expected": { status: 200, body: { current_node: "p-1", mapping: {} } },
+    },
     completionBehavior(args) {
       queueMicrotask(() => {
         args.onDecodedEvent({ update: { type: "message", conversationId: "wrong-chat" } });
@@ -1873,4 +1877,76 @@ test("Phase 2: reclassification to commentary/hidden/empty clears prior answer a
       assert.equal(answerUpserts.length, 0, label);
     }
   }
+});
+
+test("Phase 4: continuation fails closed on GET 503, stale branch, expected_head mismatch, and invalid effort", async () => {
+  let completionsStarted = 0;
+  const { driver } = createMockEnv({
+    apiMap: {
+      "GET /backend-api/me": { status: 200, body: { account_id: "acc-1" } },
+      "GET /backend-api/conversation/c-503": { status: 503, body: { detail: "upstream down" } },
+      "GET /backend-api/conversation/c-fork": {
+        status: 200,
+        body: {
+          current_node: "other-branch-head",
+          gizmo_id: "proj-1",
+          mapping: {
+            root: { id: "root", parent: null, message: null },
+            "other-branch-head": {
+              id: "other-branch-head",
+              parent: "root",
+              message: { id: "other-branch-head", author: { role: "assistant" }, content: { content_type: "text", parts: ["forked"] } },
+            },
+          },
+        },
+      },
+    },
+    completionBehavior() {
+      completionsStarted++;
+      return { streamRequestId: "should-not-run" };
+    },
+  });
+
+  const res503 = await driver.sendMessage({
+    lane_id: "l-503",
+    chat_id: "c-503",
+    expected_account_id: "acc-1",
+    native_candidate: { parent_message_id: "old-parent", messages: [{ id: "u1", role: "user", parts: ["hi"] }] },
+  });
+  assert.equal(res503.state, "error");
+  assert.equal(res503.executed, false);
+  assert.equal(res503.error, "backend_http_503");
+
+  const resFork = await driver.sendMessage({
+    lane_id: "l-fork",
+    chat_id: "c-fork",
+    expected_account_id: "acc-1",
+    project_id: "proj-1",
+    native_candidate: { parent_message_id: "missing-ancestor", messages: [{ id: "u2", role: "user", parts: ["hi"] }] },
+  });
+  assert.equal(resFork.state, "error");
+  assert.equal(resFork.executed, false);
+  assert.equal(resFork.error, "stale_conversation_branch");
+
+  const resHead = await driver.sendMessage({
+    lane_id: "l-head",
+    chat_id: "c-fork",
+    expected_head: "stale-head",
+    prompt: "hello",
+  });
+  assert.equal(resHead.state, "error");
+  assert.equal(resHead.executed, false);
+  assert.equal(resHead.error, "expected_head_mismatch");
+
+  const resEffort = await driver.sendMessage({
+    lane_id: "l-eff",
+    prompt: "hello",
+    model: "gpt-6-2",
+    reasoning_effort: "not_a_real_effort",
+  });
+  assert.equal(resEffort.state, "error");
+  assert.equal(resEffort.executed, false);
+  assert.equal(resEffort.error, "invalid_reasoning_effort");
+
+  assert.equal(completionsStarted, 0);
 });

@@ -4,7 +4,7 @@
 use crate::config::McpConfig;
 use crate::error::{ProviderError, Result};
 use crate::session::{
-    prefix_extend, wire_uuid, Choice, ResponseThreadMap, ThreadBinding, ThreadEntry,
+    prefix_extend, sha256_bytes, wire_uuid, Choice, ResponseThreadMap, ThreadBinding, ThreadEntry,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -485,7 +485,25 @@ pub fn format_mcp_bridge_directive(
     Some(lines.join("\n"))
 }
 
+pub fn compaction_summary_digest(text: &str) -> [u8; 32] {
+    sha256_bytes(text.trim().as_bytes())
+}
+
+fn canonical_item_matches_digest(item: &Value, expected: [u8; 32]) -> bool {
+    item.get("parts")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            let joined = parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            !joined.trim().is_empty() && compaction_summary_digest(&joined) == expected
+        })
+}
+
 impl TurnPlan {
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         body: &Value,
         previous: Option<&ThreadEntry>,
@@ -494,6 +512,7 @@ impl TurnPlan {
         cwd: Option<&str>,
         active_connectors: &[String],
         mcp_cfg: &McpConfig,
+        turn_metadata: Option<&Value>,
     ) -> Result<Self> {
         let instructions = match body.get("instructions") {
             None | Some(Value::Null) => None,
@@ -560,7 +579,24 @@ impl TurnPlan {
                             && matches!(item["role"].as_str(), Some("developer" | "user"))
                     })
                     && canonical.iter().any(|item| item["role"] == "user");
-                let is_compacted_fresh = explicit_previous.is_none()
+                let explicit_fresh_reset = explicit_previous.is_none()
+                    && !state.response_id.is_empty()
+                    && turn_metadata
+                        .and_then(|m| m.get("fresh_chat_after_response_id"))
+                        .and_then(Value::as_str)
+                        == Some(state.response_id.as_str());
+                let verified_compaction_handoff = explicit_previous.is_none()
+                    && state.compact_summary_sha256.is_some_and(|digest| {
+                        canonical
+                            .iter()
+                            .position(|item| canonical_item_matches_digest(item, digest))
+                            .is_some_and(|idx| {
+                                canonical[idx + 1..]
+                                    .iter()
+                                    .any(|item| item["type"] == "message" && item["role"] == "user")
+                            })
+                    });
+                let is_compacted_fresh = (explicit_fresh_reset || verified_compaction_handoff)
                     && !canonical.is_empty()
                     && canonical
                         .iter()
@@ -590,10 +626,12 @@ impl TurnPlan {
                     fresh_handoff = true;
                     (0, [0; 32], canonical.as_slice(), wire_uuid()?)
                 } else {
-                    return Err(ProviderError::bad_request(
+                    let mut err = ProviderError::bad_request(
                         "native_context_mismatch",
-                        "committed input/output prefix changed; compaction or fresh session required",
-                    ));
+                        "committed input/output prefix changed; verified compaction summary or explicit fresh_chat_after_response_id required",
+                    );
+                    err.status = axum::http::StatusCode::CONFLICT;
+                    return Err(err);
                 }
             } else {
                 fresh_handoff = true;

@@ -896,7 +896,21 @@ mod tests {
         )
         .await;
         assert_eq!(resp2.status(), StatusCode::OK);
-        let sent2 = driver.last_send.lock().unwrap().clone().unwrap();
+        let sse2 = String::from_utf8(
+            to_bytes(resp2.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let resp2_id = sse2
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v["type"] == "response.completed")
+            .and_then(|v| v["response"]["id"].as_str().map(str::to_owned))
+            .unwrap();
+        let sent2 = driver.last_send.lock().unwrap().take().unwrap();
         assert_eq!(sent2["chat_id"], "conv-orch-1");
         let msgs2 = sent2["native_candidate"]["messages"].as_array().unwrap();
         assert_eq!(msgs2[0]["role"], "user");
@@ -906,8 +920,8 @@ mod tests {
             .unwrap_or("")
             .contains("Inspect the repo")));
 
-        // Compacted input without previous_response_id starts a fresh ChatGPT chat cleanly.
-        let r3_body = json!({
+        // Arbitrary mismatched prefix without verified compaction digest or explicit reset MUST fail closed (409, 0 POST).
+        let r3_unverified = json!({
             "model": "gpt-6-2",
             "stream": true,
             "prompt_cache_key": "sess-orch-1",
@@ -916,20 +930,105 @@ mod tests {
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continue after compaction"}]}
             ]
         });
-        let resp3 = oneshot(
-            router,
+        let resp3_err = oneshot(
+            router.clone(),
             Request::builder()
                 .method("POST")
                 .uri("/v1/responses")
                 .header("content-type", "application/json")
                 .header("thread-id", "thread-orch-1")
-                .body(Body::from(r3_body.to_string()))
+                .body(Body::from(r3_unverified.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp3_err.status(), StatusCode::CONFLICT);
+        assert!(driver.last_send.lock().unwrap().is_none());
+
+        // Explicit reset via turn metadata `fresh_chat_after_response_id` matching current response ID starts a fresh chat inheriting project_id.
+        let resp3 = oneshot(
+            router.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("thread-id", "thread-orch-1")
+                .header(
+                    "x-codex-turn-metadata",
+                    json!({"fresh_chat_after_response_id": resp2_id}).to_string(),
+                )
+                .body(Body::from(r3_unverified.to_string()))
                 .unwrap(),
         )
         .await;
         assert_eq!(resp3.status(), StatusCode::OK);
-        let sent3 = driver.last_send.lock().unwrap().clone().unwrap();
+        let sent3 = driver.last_send.lock().unwrap().take().unwrap();
         assert!(sent3["chat_id"].is_null());
+        assert_eq!(sent3["project_id"], "g-p-test-proj");
+
+        // Verified compaction turn -> summary digest handoff starts a fresh chat cleanly.
+        let mut compact_body = r3_unverified.clone();
+        compact_body["input"].as_array_mut().unwrap().push(json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Summarize for compaction"}]
+        }));
+        let resp_compact = oneshot(
+            router.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("thread-id", "thread-orch-1")
+                .header("x-codex-turn-metadata", r#"{"request_kind":"compact"}"#)
+                .body(Body::from(compact_body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp_compact.status(), StatusCode::OK);
+        let _ = to_bytes(resp_compact.into_body(), 1024 * 1024).await.unwrap();
+        let _ = driver.last_send.lock().unwrap().take();
+
+        let verified_handoff_body = json!({
+            "model": "gpt-6-2",
+            "stream": true,
+            "prompt_cache_key": "sess-orch-1",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "All host commands completed in one turn via TermuxShell."}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Resume with verified summary"}]}
+            ]
+        });
+        let resp_handoff = oneshot(
+            router.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("thread-id", "thread-orch-1")
+                .body(Body::from(verified_handoff_body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp_handoff.status(), StatusCode::OK);
+        let sent_handoff = driver.last_send.lock().unwrap().take().unwrap();
+        assert!(sent_handoff["chat_id"].is_null());
+        assert_eq!(sent_handoff["project_id"], "g-p-test-proj");
+
+        // Invalid reasoning.effort is rejected cleanly before dispatch.
+        let bad_effort = oneshot(
+            router,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-6-2", "reasoning": {"effort": "bogus_tier"}, "input": "hi"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(bad_effort.status(), StatusCode::BAD_REQUEST);
+        assert!(driver.last_send.lock().unwrap().is_none());
 
         // Background Transcript Title Generation MUST use temporary chat and omit project_id!
         let title_body = json!({
@@ -1052,15 +1151,37 @@ mod tests {
             .push(json!({"role":"user","content":"Second"}));
         let mut compacted = second.clone();
         compacted["input"][0]["content"] = json!("Compressed history");
+        let mut round1_resp_id = String::new();
         for (round, body) in [first, second.clone(), compacted].into_iter().enumerate() {
             let map = Arc::new(crate::responses::ResponseThreadMap::open(&state).unwrap());
-            let response = crate::responses::handle_responses(
+            let meta = if round == 2 {
+                // Unverified prefix change without metadata must be rejected (409).
+                let unverified = crate::responses::handle_responses(
+                    driver.clone(),
+                    &Default::default(),
+                    &Default::default(),
+                    Arc::clone(&map),
+                    Some("test-session".to_owned()),
+                    None,
+                    body.clone(),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(unverified.code, "native_context_mismatch");
+                Some(json!({"fresh_chat_after_response_id": round1_resp_id}))
+            } else {
+                None
+            };
+            let response = crate::responses::handle_responses_with_metadata(
                 driver.clone(),
+                &Default::default(),
                 &Default::default(),
                 &Default::default(),
                 Arc::clone(&map),
                 Some("test-session".to_owned()),
+                meta,
                 None,
+                crate::stream::SSE_IDLE,
                 body,
             )
             .await
@@ -1071,6 +1192,15 @@ mod tests {
             assert!(sse.contains("Only summary"));
             assert!(sse.contains("response.reasoning_summary_text.delta"));
             assert!(sse.contains("response.output_text.delta"));
+            if round == 1 {
+                round1_resp_id = sse
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                    .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+                    .find(|v| v["type"] == "response.completed")
+                    .and_then(|v| v["response"]["id"].as_str().map(str::to_owned))
+                    .unwrap();
+            }
             let sent = driver.last_send.lock().unwrap().clone();
             if round == 0 {
                 assert!(sent.as_ref().unwrap()["chat_id"].is_null());
@@ -1287,7 +1417,7 @@ wire_api = "responses"
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok"})) })
+                Box::pin(async { Ok(json!({"state":"ok","project_id":"p-slow"})) })
             }
             fn send_message(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 let started = Arc::clone(&self.started);
@@ -1920,7 +2050,7 @@ wire_api = "responses"
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok"})) })
+                Box::pin(async { Ok(json!({"state":"ok","project_id":"p-slow"})) })
             }
             fn send_message(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async {
@@ -2631,7 +2761,7 @@ wire_api = "responses"
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok"})) })
+                Box::pin(async { Ok(json!({"state":"ok","project_id":"p-slow"})) })
             }
             fn send_message(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async {
