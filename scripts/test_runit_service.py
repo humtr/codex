@@ -681,7 +681,7 @@ class RunitSupervisionTests(unittest.TestCase):
         self.assertEqual(unknown["activation_state"], "pending_activation")
         self.assertEqual(sup._read_link_version(sup.current_link), "v0.0.20")
 
-    def _provider_fixture_source(self, sup, state, identity, bind, args, version):
+    def _provider_fixture_source(self, sup, state, identity, bind, args, version, *, conservative_originals=False):
         # This signed executable fixture models only the persistence owner's
         # response contract. The real Core census is tested in Rust, not here.
         return (f"#!{sys.executable}\n"
@@ -690,7 +690,8 @@ class RunitSupervisionTests(unittest.TestCase):
                 f"marker_path=Path({str(sup.active_marker_path)!r})\n"
                 f"activation_path=Path({str(sup.comp_root / '.activation.lock')!r})\n"
                 f"serve_args={args!r}; identity={identity!r}; bind={bind!r}\n"
-                f"protocol={PROVIDER_ACTIVATION_PROTOCOL}\n" + textwrap.dedent('''
+                f"protocol={PROVIDER_ACTIVATION_PROTOCOL}\n"
+                f"conservative_originals={conservative_originals!r}\n" + textwrap.dedent('''
             def read():
                 raw=p.read_bytes() if p.exists() else None
                 data=json.loads(raw) if raw is not None else {'schema_version':0}
@@ -703,7 +704,9 @@ class RunitSupervisionTests(unittest.TestCase):
                 return dict(activation_fence_version=protocol,writer_schema=4,
                     disk_schema=data['schema_version'],state_identity=identity,
                     state_digest=hashlib.sha256(raw).hexdigest() if raw is not None else None,
-                    native_pending=len(data.get('native_admissions',[])),bind=bind,
+                    native_pending=(len(data.get('native_admissions',[])) +
+                        (sum(o.get('result') is None for o in data.get('originals',[]))
+                         if conservative_originals else 0)),bind=bind,
                     profile_lock=[meta.st_dev,meta.st_ino] if meta is not None else None)
             def write(data):
                 temp=p.with_suffix('.owned-tmp')
@@ -767,7 +770,7 @@ class RunitSupervisionTests(unittest.TestCase):
                 metadata_only=metadata_only,probe=probe())))
         ''') + f"\n# {version}\n")
 
-    def _provider_rollback_fixture(self, *, fresh=False):
+    def _provider_rollback_fixture(self, *, fresh=False, conservative_originals=False):
         sup = ServiceSupervisor(
             component="providers/chatgpt", binary_name="chatgpt-provider",
             service_name="chatgpt-provider", home=self.home, prefix=self.prefix,
@@ -814,10 +817,13 @@ class RunitSupervisionTests(unittest.TestCase):
                                  and marker.get("rollback_sha256") == (
                                      hashlib.sha256(sup.generation_binary(rollback).read_bytes()).hexdigest() if rollback else None)
                                  and marker.get("activation_fence_version") == PROVIDER_ACTIVATION_PROTOCOL)
+                    stored = json.loads(state.read_text()) if state.exists() else {}
+                    pending = len(stored.get("native_admissions", []))
+                    if conservative_originals and version == "candidate-v4":
+                        pending += sum(o.get("result") is None for o in stored.get("originals", []))
                     data.update(activation_fence_version=PROVIDER_ACTIVATION_PROTOCOL, state_identity=identity,
                                 activation_supervised=True, activation_fenced=fenced,
-                                activation_committed=committed,
-                                activation_idle=not state.exists() or not json.loads(state.read_text()).get("native_admissions"))
+                                activation_committed=committed, activation_idle=pending == 0)
                 body = json.dumps(data).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
@@ -842,7 +848,8 @@ class RunitSupervisionTests(unittest.TestCase):
             else:
                 # An executable signed fixture exercises the actual supervisor
                 # subprocess, exact run arguments, and compatibility receipt.
-                binary.write_text(self._provider_fixture_source(sup, state, identity, bind, args, version))
+                binary.write_text(self._provider_fixture_source(sup, state, identity, bind, args, version,
+                    conservative_originals=conservative_originals and version == "candidate-v4"))
             binary.chmod(0o755)
             sequence = {"older-v3":10, "legacy-v3":11, "compatible-v4":12, "candidate-v4":13}[version]
             self._sign_test_generation(binary.parent, binary, sequence=sequence, commit=f"{sequence:040x}")
@@ -878,6 +885,184 @@ class RunitSupervisionTests(unittest.TestCase):
             f"from pathlib import Path; import sys; r=Path({str(self.root)!r}); "
             "sys.exit(int((r/'fail-readiness').exists() and 'candidate-v4' in (r/'running-exe').read_text()))"]
         return sup, state, readiness
+
+
+    def _provider_phase_fixture(self):
+        # Domain phase classification belongs to the real Provider tests. These
+        # signed executable fixtures expose the two observed decoder contracts:
+        # the old owner counts a retained reservation; the qualified pair does not.
+        sup, state, readiness = self._provider_rollback_fixture(fresh=True, conservative_originals=True)
+        self.assertEqual(sup.activate("candidate-v4", readiness_cmd=readiness,
+                                      start_provider=True)["activation_state"], "active")
+        prior = sup._component_generation("candidate-v4")
+        probe = sup._provider_probe(prior)
+        command, _, _ = sup._provider_command(prior, "activation-check")
+        for version, sequence in (("phase-rollback-v4", 14), ("phase-candidate-v4", 15)):
+            binary = sup.generation_binary(version)
+            binary.parent.mkdir(parents=True)
+            binary.write_text(self._provider_fixture_source(sup, state, probe["state_identity"],
+                                                             probe["bind"], command[2:], version))
+            binary.chmod(0o755)
+            self._sign_test_generation(binary.parent, binary, sequence=sequence, commit=f"{sequence:040x}")
+        state.write_text(json.dumps({"schema_version": 4, "entries": [], "originals": [
+            {"lane_id": "retained-pre-native", "intent": {"frozen": True}, "attempts": []}
+        ]}))
+        readiness = [sys.executable, "-c",
+            f"from pathlib import Path; import sys; r=Path({str(self.root)!r}); "
+            "sys.exit(int((r/'fail-readiness').exists() and "
+            "Path((r/'running-exe').read_text()).parent.name == 'phase-candidate-v4'))"]
+        return sup, state, readiness
+
+    def _phase_activate(self, sup, readiness, **kwargs):
+        return sup.activate("phase-candidate-v4", provider_rollback_generation="phase-rollback-v4",
+                            readiness_cmd=readiness, **kwargs)
+
+    def test_provider_corrected_pair_classifies_quiescence_without_changing_stored_state(self):
+        sup, state, readiness = self._provider_phase_fixture()
+        before = state.read_bytes()
+        prior = sup._provider_probe(sup._component_generation("candidate-v4"))
+        pair = sup._provider_probe_pair(sup._component_generation("phase-candidate-v4"),
+                                       sup._component_generation("phase-rollback-v4"))
+        self.assertEqual((prior["native_pending"], pair["native_pending"]), (1, 0))
+        self.assertTrue(sup._provider_same_state(prior, pair))
+        with sup._activation_lock():
+            self.assertFalse(sup._provider_health(prior)["activation_idle"])
+            self.assertTrue(sup._provider_health(prior)["activation_fenced"])
+        # No second external idle policy is needed under the actual EX permit.
+        self.assertEqual(self._phase_activate(sup, readiness)["activation_state"], "active")
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(sup._provider_links(), ("phase-candidate-v4", "phase-rollback-v4"))
+        self.assertEqual((self.root / "started-images").read_text().splitlines(),
+                         ["candidate-v4", "phase-rollback-v4", "phase-candidate-v4"])
+
+    def test_provider_replacement_pair_must_agree_on_native_quiescence(self):
+        sup, state, readiness = self._provider_phase_fixture()
+        before, log, marker = state.read_bytes(), self.sv_log.read_bytes(), sup.active_marker_path.read_bytes()
+        with self.assertRaisesRegex(SupervisionError, "pair disagrees on unresolved native effects"):
+            sup.activate("phase-candidate-v4", provider_rollback_generation="candidate-v4",
+                         readiness_cmd=readiness)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        self.assertEqual(sup.active_marker_path.read_bytes(), marker)
+
+    def test_provider_live_shared_permit_blocks_phase_replacement_before_effect(self):
+        sup, state, readiness = self._provider_phase_fixture()
+        before, log, marker = state.read_bytes(), self.sv_log.read_bytes(), sup.active_marker_path.read_bytes()
+        with (sup.comp_root / ".activation.lock").open("rb") as request_owner:
+            fcntl.flock(request_owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(SupervisionError, "another activation is running"):
+                self._phase_activate(sup, readiness)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        self.assertEqual(sup.active_marker_path.read_bytes(), marker)
+
+    def test_provider_phase_replacement_keeps_declared_guards_and_prior_fence_binding(self):
+        sup, state, readiness = self._provider_phase_fixture()
+        before, log, marker = state.read_bytes(), self.sv_log.read_bytes(), sup.active_marker_path.read_bytes()
+        for guard in (["false"], [str(self.root / "unavailable-guard")]):
+            with self.subTest(guard=guard):
+                self.assertEqual(self._phase_activate(sup, readiness, busy_check_cmd=guard)
+                                 ["activation_state"], "pending_activation")
+        real_health = sup._provider_health
+        for field in ("activation_fenced", "activation_committed"):
+            with self.subTest(field=field), mock.patch.object(sup, "_provider_health",
+                    side_effect=lambda probe: dict(real_health(probe), **{field: False})):
+                self.assertEqual(self._phase_activate(sup, readiness)["activation_state"], "pending_activation")
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        self.assertEqual(sup.active_marker_path.read_bytes(), marker)
+
+    def test_provider_phase_replacement_still_blocks_a_native_admission(self):
+        sup, state, readiness = self._provider_phase_fixture()
+        data = json.loads(state.read_text())
+        data["native_admissions"] = [{"lane_id": "unresolved-native"}]
+        state.write_text(json.dumps(data))
+        before, log, marker = state.read_bytes(), self.sv_log.read_bytes(), sup.active_marker_path.read_bytes()
+        self.assertEqual(self._phase_activate(sup, readiness)["activation_state"], "pending_activation")
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        self.assertEqual(sup.active_marker_path.read_bytes(), marker)
+
+    def test_provider_resumed_drain_rechecks_native_quiescence_before_stop(self):
+        sup, state, readiness = self._provider_phase_fixture()
+        class PowerLoss(BaseException):
+            pass
+        with mock.patch.object(sup, "_stop_service", side_effect=PowerLoss):
+            with self.assertRaises(PowerLoss):
+                self._phase_activate(sup, readiness)
+        self.assertEqual(json.loads(sup.active_marker_path.read_text())["stage"], "draining")
+        data = json.loads(state.read_text())
+        data["native_admissions"] = [{"lane_id": "unresolved-native"}]
+        state.write_text(json.dumps(data))
+        before, log = state.read_bytes(), self.sv_log.read_bytes()
+        with self.assertRaisesRegex(SupervisionError, "native admissions remain"):
+            self._phase_activate(sup, readiness)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(self.sv_log.read_bytes(), log)
+        self.assertEqual(sup._provider_links(), ("candidate-v4", None))
+        self.assertEqual(json.loads(sup.active_marker_path.read_text())["phase"], "committed")
+
+    def _assert_phase_resume_rechecks_native_quiescence(self, stage):
+        sup, state, readiness = self._provider_phase_fixture()
+        original_write = sup._write_activation_marker
+        class PowerLoss(BaseException):
+            pass
+        def interrupted_write(marker):
+            original_write(marker)
+            if marker is not None and marker.get("phase") == "pending" and marker.get("stage") == stage:
+                raise PowerLoss()
+        with mock.patch.object(sup, "_write_activation_marker", side_effect=interrupted_write):
+            with self.assertRaises(PowerLoss):
+                self._phase_activate(sup, readiness)
+        self.assertEqual(json.loads(sup.active_marker_path.read_text())["stage"], stage)
+        data = json.loads(state.read_text())
+        data["native_admissions"] = [{"lane_id": "unresolved-native"}]
+        state.write_text(json.dumps(data))
+        before, started = state.read_bytes(), (self.root / "started-images").read_bytes()
+        with self.assertRaisesRegex(SupervisionError, "native admissions remain.*recovery incomplete"):
+            self._phase_activate(sup, readiness)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual((self.root / "started-images").read_bytes(), started)
+        self.assertEqual(json.loads(sup.active_marker_path.read_text())["stage"], "restoring")
+
+    def test_provider_resumed_prepared_pair_rechecks_native_quiescence(self):
+        self._assert_phase_resume_rechecks_native_quiescence("prepared")
+
+    def test_provider_resumed_qualified_rollback_rechecks_native_quiescence(self):
+        self._assert_phase_resume_rechecks_native_quiescence("rollback_verified")
+
+    def test_provider_rollback_drain_rechecks_quiescence_before_candidate_start(self):
+        sup, state, readiness = self._provider_phase_fixture()
+        original_stop = sup._stop_service
+        retained = {}
+        def stop_with_late_admission(**kwargs):
+            running = self.root / "running-exe"
+            version = Path(running.read_text()).parent.name if running.exists() else None
+            original_stop(**kwargs)
+            if version == "phase-rollback-v4":
+                data = json.loads(state.read_text())
+                data["native_admissions"] = [{"lane_id": "late-unresolved-native"}]
+                state.write_text(json.dumps(data))
+                retained["state"] = state.read_bytes()
+        with mock.patch.object(sup, "_stop_service", side_effect=stop_with_late_admission):
+            with self.assertRaisesRegex(SupervisionError, "native admissions remain.*recovery incomplete"):
+                self._phase_activate(sup, readiness)
+        self.assertEqual(state.read_bytes(), retained["state"])
+        self.assertEqual((self.root / "started-images").read_text().splitlines(),
+                         ["candidate-v4", "phase-rollback-v4"])
+        self.assertEqual(json.loads(sup.active_marker_path.read_text())["stage"], "restoring")
+
+    def test_provider_failed_phase_candidate_restores_exact_conservative_prior(self):
+        sup, state, readiness = self._provider_phase_fixture()
+        before, marker = state.read_bytes(), json.loads(sup.active_marker_path.read_text())
+        (self.root / "fail-readiness").touch()
+        with self.assertRaisesRegex(SupervisionError, "activation failed \\(rolled back\\)"):
+            self._phase_activate(sup, readiness, restart_timeout=0.4)
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(json.loads(sup.active_marker_path.read_text()), marker)
+        self.assertEqual(sup._provider_links(), ("candidate-v4", None))
+        self.assertEqual((self.root / "started-images").read_text().splitlines(),
+                         ["candidate-v4", "phase-rollback-v4", "phase-candidate-v4", "candidate-v4"])
 
     def _pair_activate(self, sup, readiness, **kwargs):
         return sup.activate("candidate-v4", busy_check_cmd=["true"], readiness_cmd=readiness,
@@ -1253,6 +1438,8 @@ class RunitSupervisionTests(unittest.TestCase):
                  "native_pending": 0, "bind": "127.0.0.1:4319", "profile_lock": None}
         self.assertEqual(ServiceSupervisor._provider_validate_probe(probe), probe)
         self.assertTrue(ServiceSupervisor._provider_same_state(probe, dict(probe, profile_lock=[1, 2])))
+        self.assertTrue(ServiceSupervisor._provider_same_state(probe, dict(probe, native_pending=1)))
+        self.assertFalse(ServiceSupervisor._provider_same_state(probe, dict(probe, state_identity="b" * 64)))
         with self.assertRaisesRegex(SupervisionError, "invalid Provider compatibility receipt"):
             ServiceSupervisor._provider_validate_probe(dict(probe, activation_fence_version=2))
 

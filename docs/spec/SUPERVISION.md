@@ -102,11 +102,15 @@ in `stopped` with no running service PID.
 
 ## 3. Safe Rebinding and Automatic Rollback
 
-- Before restarting an enrolled running service, `activate` runs any declared
+- Before draining an enrolled running service, `activate` runs any declared
   busy-check guard. If active work/leases exist, it does **not** force-kill the
   service; it leaves the old process operational and reports
   `pending_activation`.
   With companions, a busy guard also leaves the shared selection in place.
+  Provider guards remain binding at fresh preflight and the draining phase,
+  including a resumed drain. After a completed drain, recovery uses the exact
+  transaction and paired state-owner proof; it does not require a guard that
+  expects the old host to remain running.
 - Activation and rollback hold the component's activation lock. When idle,
   activation stops the primary and all running companions and waits for their
   observed descendants to exit before changing `previous` and `current`, for
@@ -148,9 +152,14 @@ in `stopped` with no running service PID.
   Responses ownership until the owner task ends. The installed persistent
   Provider requires a matching committed activation receipt even if runit
   enrollment does not yet exist. Standalone development with a separate
-  disposable home/state remains independent. A committed same-image
-  restart retains its authority; unresolved native admissions prohibit
-  a change of executing image.
+  disposable home/state remains independent. Acquiring that exclusive
+  permit positively excludes current HTTP and detached Responses owners.
+  The qualified candidate and rollback decoders own classification of retained
+  execution phases; an older runtime's aggregate idle flag is not a second
+  admission policy. A known reservation before Native admission remains
+  durable without becoming an unresolved Native effect. Unknown or unresolved
+  Native effects still prohibit a change of executing image. A committed
+  same-image restart retains its existing authority and unresolved evidence.
 - The existing `active-generation.json` is the Provider's selection
   transaction record (fence protocol 3). Under the exclusive activation
   lock, persist a unique pending transaction with exact signed before,
@@ -171,7 +180,15 @@ in `stopped` with no running service PID.
   digest, unresolved admission count and writer/admission contract.
   It also reads the existing AppHost profile lease identity without creating
   or acquiring that lease. Normal activation/rollback verifies both images
-  against the same state and compatible writer/admission semantics. A newly
+  against the same state and compatible writer/admission semantics. Stored-state
+  equality compares format, path identity, raw digest, fence and bind; the
+  derived unresolved-effect count is a separate paired agreement. Candidate and
+  rollback must agree on that count. Every forward cross-image transition
+  requires zero before and after drain, before either fenced start, and after
+  each start. Resuming a prepared or rollback-qualified transaction repeats
+  this proof. The prior image must decode the exact same stored bytes and
+  positively honor its committed fence; its older phase classification cannot
+  replace the qualified pair's shared decision. A newly
   created profile can change this optional identity from absent to present;
   that does not by itself change the persistent response state.
   A legacy schema-3 transition must specify

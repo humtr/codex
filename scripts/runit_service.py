@@ -1154,7 +1154,7 @@ class ServiceSupervisor:
     def _provider_same_state(before: dict, after: dict | None) -> bool:
         return after is not None and all(before[key] == after[key] for key in (
             "activation_fence_version", "writer_schema", "state_identity", "disk_schema",
-            "state_digest", "native_pending", "bind",
+            "state_digest", "bind",
         ))
 
     def _provider_health(self, probe: dict) -> dict:
@@ -1241,7 +1241,7 @@ class ServiceSupervisor:
             raise SupervisionError("Provider transaction generation identity changed")
         return image
 
-    def _provider_probe_pair(self, candidate: dict, rollback: dict | None) -> dict:
+    def _provider_probe_pair(self, candidate: dict, rollback: dict | None, *, quiescent=False) -> dict:
         if candidate["release_sequence"] is None or candidate["release_commit"] is None:
             raise SupervisionError("Provider target requires signed release provenance")
         if rollback is not None:
@@ -1253,8 +1253,14 @@ class ServiceSupervisor:
         probe = self._provider_probe(candidate)
         if probe is None:
             raise SupervisionError("Provider target lacks a compatible state/admission owner")
-        if rollback is not None and not self._provider_same_state(probe, self._provider_probe(rollback)):
-            raise SupervisionError("Provider rollback owner is not state-compatible")
+        if rollback is not None:
+            rollback_probe = self._provider_probe(rollback)
+            if not self._provider_same_state(probe, rollback_probe):
+                raise SupervisionError("Provider rollback owner is not state-compatible")
+            if probe["native_pending"] != rollback_probe["native_pending"]:
+                raise SupervisionError("Provider pair disagrees on unresolved native effects")
+        if quiescent and probe["native_pending"]:
+            raise SupervisionError("Provider native admissions remain")
         return probe
 
     def _provider_links(self) -> tuple[str | None, str | None]:
@@ -1590,18 +1596,17 @@ class ServiceSupervisor:
                 status = self.status(readiness_cmd=readiness)
                 status.update(activation_state="pending_activation", deferred_reason="Provider native admissions remain")
                 return status
-            if running is not None:
-                if busy is None and not legacy:
+            if running is not None and prior_probe is not None:
+                # The exclusive activation permit excludes current HTTP and
+                # detached Responses owners. The qualified pair classifies
+                # durable native effects; an older aggregate idle flag may
+                # also count a reservation that never reached native admission.
+                health = self._provider_health(prior_probe)
+                if (health.get("activation_fenced") is not True
+                        or (prior_committed and health.get("activation_committed") is not True)):
                     status = self.status(readiness_cmd=readiness)
-                    status.update(activation_state="pending_activation", deferred_reason="busy check required for a running Provider")
+                    status.update(activation_state="pending_activation", deferred_reason="Provider admission fence or commitment unconfirmed")
                     return status
-                if prior_probe is not None:
-                    health = self._provider_health(prior_probe)
-                    if (health.get("activation_fenced") is not True or health.get("activation_idle") is not True
-                            or (prior_committed and health.get("activation_committed") is not True)):
-                        status = self.status(readiness_cmd=readiness)
-                        status.update(activation_state="pending_activation", deferred_reason="Provider admission owner not idle")
-                        return status
             if busy is not None and (reason := command_failure(busy, "busy check", "busy")) is not None:
                 status = self.status(readiness_cmd=readiness)
                 status.update(activation_state="pending_activation", deferred_reason=reason)
@@ -1626,11 +1631,10 @@ class ServiceSupervisor:
                 _, running = self._provider_running([prior], timeout)
                 if busy is not None and command_failure(busy, "busy check", "busy") is not None:
                     raise SupervisionError("Provider busy guard rejected drain")
+                self._provider_probe_pair(candidate, rollback, quiescent=True)
                 if running is not None or tx["legacy"]:
                     self._stop_service(timeout=timeout)
-                probe = self._provider_probe_pair(candidate, rollback)
-                if probe["native_pending"]:
-                    raise SupervisionError("Provider native admissions remain after drain")
+                probe = self._provider_probe_pair(candidate, rollback, quiescent=True)
                 if tx["legacy"] and (probe["disk_schema"] != 3
                         or probe["profile_lock"] != tx["cutover"]["profile_lock"]):
                     raise SupervisionError("Provider legacy state or original profile lease changed before cutoff")
@@ -1648,7 +1652,7 @@ class ServiceSupervisor:
                 tx["cutover"].update(cutoff_digest=result["cutoff_digest"], after=result["probe"])
                 tx["stage"] = "prepared"
                 self._write_activation_marker(tx)
-            probe = self._provider_probe_pair(candidate, rollback)
+            probe = self._provider_probe_pair(candidate, rollback, quiescent=True)
             qualified = tx["cutover"]["after"] if tx.get("cutover") else tx["snapshot"]
             if not self._provider_same_state(qualified, probe):
                 raise SupervisionError("Provider drained state changed during activation")
@@ -1658,16 +1662,18 @@ class ServiceSupervisor:
                 # rollback window. A crash before C can recover this intent.
                 self._select(rollback["version"], prior["version"])
                 self._provider_start_fenced(rollback, probe, readiness, timeout)
-                if not self._provider_same_state(probe, self._provider_probe_pair(candidate, rollback)):
+                if not self._provider_same_state(probe, self._provider_probe_pair(candidate, rollback, quiescent=True)):
                     raise SupervisionError("Provider rollback image changed drained state")
                 tx["stage"] = "rollback_verified"
                 self._write_activation_marker(tx)
             _, running = self._provider_running([candidate, rollback], timeout)
             if running is not None and running != candidate:
                 self._stop_service(timeout=timeout)
+            if not self._provider_same_state(probe, self._provider_probe_pair(candidate, rollback, quiescent=True)):
+                raise SupervisionError("Provider drained state changed before candidate start")
             self._select(version, rollback["version"] if rollback else None)
             info = self._provider_start_fenced(candidate, probe, readiness, timeout)
-            if (not self._provider_same_state(probe, self._provider_probe_pair(candidate, rollback))
+            if (not self._provider_same_state(probe, self._provider_probe_pair(candidate, rollback, quiescent=True))
                     or self._provider_links() != (version, rollback["version"] if rollback else None)):
                 raise SupervisionError("Provider state or selected pair changed before commitment")
             receipt = {"component": self.component, "activation_fence_version": PROVIDER_ACTIVATION_PROTOCOL,

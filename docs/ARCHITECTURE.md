@@ -66,6 +66,10 @@ Operator / shell / existing ChatGPT or terminal client
   activation/rollback. For Provider the existing activation receipt also
   owns the pending/committed compatible-pair transaction; the Provider's
   admission permit checks its committed image, state and selection links.
+  Its exclusive permit excludes live local requests. Signed candidate and
+  rollback decoders separately agree on stored-state identity and Native-effect
+  quiescence before each forward activation stage; restoration retains the
+  exact original state and commitment.
   The supervisor is delivered by the signed tunnel-client bundle. The
   tunnel transports MCP and does not own the work.
 
