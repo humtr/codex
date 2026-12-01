@@ -7,6 +7,7 @@
 //! - `termux-orch status`                                        — inspect state root & works summary
 //! - `termux-orch --describe-tools | --version | --help`
 
+#[path = "../../../crates/loopback_http.rs"]
 mod http_client;
 mod ledger;
 mod mcp;

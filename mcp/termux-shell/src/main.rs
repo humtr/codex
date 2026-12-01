@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -81,17 +81,50 @@ fn default_shell_path() -> Result<PathBuf, &'static str> {
     Err("termux_shell_binary_unavailable")
 }
 
-struct ProcessGroupGuard(Option<i32>);
+struct ProcessGroupGuard(Option<Child>);
+
+impl ProcessGroupGuard {
+    /// Observe without reaping so the leader PID stays reserved until all
+    /// process-group signals have been issued.
+    fn exited(&self) -> io::Result<bool> {
+        let child = self
+            .0
+            .as_ref()
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ECHILD))?;
+        loop {
+            let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id(),
+                    &mut status,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            } == 0
+            {
+                return Ok(unsafe { status.si_pid() } != 0);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    /// Single cleanup for normal exit, timeout, observation failure, and drop.
+    fn finish(&mut self) -> io::Result<ExitStatus> {
+        self.exited()?;
+        let mut child = self.0.take().expect("verified owned child");
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.kill();
+        child.wait()
+    }
+}
 
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            if pid > 0 {
-                // Terminate ONLY the child's private process group.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
+        if self.0.is_some() {
+            let _ = self.finish();
         }
     }
 }
@@ -199,7 +232,7 @@ fn run_shell_command(script: &str, cwd: &Path, timeout_ms: u64, shell: &Path) ->
         .stderr(Stdio::piped())
         .process_group(0);
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => {
             return json!({
@@ -211,15 +244,15 @@ fn run_shell_command(script: &str, cwd: &Path, timeout_ms: u64, shell: &Path) ->
     };
 
     let pid = child.id() as i32;
-    let group = ProcessGroupGuard((pid > 0).then_some(pid));
+    let mut group = ProcessGroupGuard(Some(child));
+    let child = group.0.as_mut().expect("owned child");
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     if StreamCapture::set_nonblocking(&stdout)
         .and_then(|()| StreamCapture::set_nonblocking(&stderr))
         .is_err()
     {
-        drop(group);
-        let _ = child.wait();
+        let _ = group.finish();
         return json!({"state":"delivery_unknown","executed":true,"error":"termux_shell_capture_failed"});
     }
     let stop = Arc::new(OnceLock::new());
@@ -228,37 +261,32 @@ fn run_shell_command(script: &str, cwd: &Path, timeout_ms: u64, shell: &Path) ->
 
     let started = Instant::now();
     let deadline = started + Duration::from_millis(timeout_ms);
-    let (exit_code, signal, timed_out) = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break (status.code(), status.signal(), false),
-            Ok(None) => {
+    let observed = loop {
+        match group.exited() {
+            Ok(true) => break Ok(false),
+            Ok(false) => {
                 if Instant::now() >= deadline {
-                    if pid > 0 {
-                        unsafe {
-                            libc::kill(-pid, libc::SIGKILL);
-                        }
-                    }
-                    let _ = child.wait();
-                    break (None, Some(libc::SIGKILL), true);
+                    break Ok(true);
                 }
                 thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => {
-                drop(group);
-                let _ = child.wait();
-                return json!({
-                    "state": "delivery_unknown",
-                    "executed": true,
-                    "error": "termux_shell_wait_failed"
-                });
-            }
+            Err(error) => break Err(error),
         }
     };
 
-    // Terminate ordinary surviving process-group descendants on command exit,
-    // then signal both readers concurrently before joining so detached writers
-    // share one grace window.
-    drop(group);
+    // Stop remaining group members while the leader still reserves its PID,
+    // then reap once and drain both pipes concurrently.
+    let status = group.finish();
+    let (timed_out, status) = match (observed, status) {
+        (Ok(timed_out), Ok(status)) => (timed_out, status),
+        _ => {
+            return json!({
+                "state": "delivery_unknown",
+                "executed": true,
+                "error": "termux_shell_wait_failed"
+            });
+        }
+    };
     stdout.request_stop();
     let (out, out_truncated) = stdout.collect();
     let (err, err_truncated) = stderr.collect();
@@ -267,8 +295,8 @@ fn run_shell_command(script: &str, cwd: &Path, timeout_ms: u64, shell: &Path) ->
         "state": if timed_out { "timed_out" } else { "exited" },
         "executed": true,
         "pid": pid,
-        "exit_code": exit_code,
-        "signal": signal,
+        "exit_code": status.code(),
+        "signal": status.signal(),
         "timed_out": timed_out,
         "duration_ms": started.elapsed().as_millis() as u64,
         "stdout": String::from_utf8_lossy(&out),

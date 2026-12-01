@@ -78,6 +78,7 @@ fn static_tools() -> Vec<ToolDef> {
                     "cwd": { "type": "string", "description": "Optional absolute working directory for new thread or turn" },
                     "model": { "type": "string" },
                     "model_provider": { "type": "string" },
+                    "reasoning_effort": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "approval_policy": { "type": "string", "enum": ["untrusted", "on-failure", "on-request", "never"] },
                     "expected_turn_id": { "type": "string", "description": "Optional active turn ID for steer (auto-resolved if omitted)" },
                     "turn_id": { "type": "string", "description": "Optional active turn ID for interrupt (auto-resolved if omitted)" },
@@ -831,7 +832,7 @@ impl CodexMcpServer {
     fn poll_turn_completion(
         client: &mut DaemonClient,
         thread_id: &str,
-        turn_id: Option<&str>,
+        turn_id: &str,
         wait_ms: u64,
     ) -> Value {
         let started = Instant::now();
@@ -854,14 +855,7 @@ impl CodexMcpServer {
                         break;
                     }
                     let thread = raw.get("thread").unwrap_or(&raw);
-                    let target_turn = match turn_id {
-                        Some(tid) => find_turn_by_id(thread, tid),
-                        None => thread
-                            .get("turns")
-                            .and_then(Value::as_array)
-                            .and_then(|a| a.last()),
-                    };
-                    if let Some(turn) = target_turn {
+                    if let Some(turn) = find_turn_by_id(thread, turn_id) {
                         let st = turn
                             .get("status")
                             .and_then(Value::as_str)
@@ -930,6 +924,7 @@ impl CodexMcpServer {
                 "cwd",
                 "model",
                 "model_provider",
+                "reasoning_effort",
                 "approval_policy",
                 "expected_turn_id",
                 "turn_id",
@@ -1006,6 +1001,17 @@ impl CodexMcpServer {
             Ok(v) => v,
             Err(e) => return reject_payload("codex_turn_arguments_invalid", e),
         };
+        let reasoning_effort_arg = match optional_nonempty_str(obj, "reasoning_effort") {
+            Ok(Some(eff)) if eff.len() <= 64 => Some(eff),
+            Ok(Some(_)) => {
+                return reject_payload(
+                    "codex_turn_arguments_invalid",
+                    "reasoning_effort must be <= 64 bytes",
+                )
+            }
+            Ok(None) => None,
+            Err(e) => return reject_payload("codex_turn_arguments_invalid", e),
+        };
         let approval_policy_arg = match optional_nonempty_str(obj, "approval_policy") {
             Ok(Some(ap))
                 if matches!(ap, "untrusted" | "on-failure" | "on-request" | "never") =>
@@ -1049,24 +1055,24 @@ impl CodexMcpServer {
             Ok(s) => s,
             Err(e) => return reject_payload(e, "receipt store unavailable"),
         };
-        let fp = sha256_hex(
-            json!([
-                "termux-codex-turn",
-                codex_home.display().to_string(),
-                action,
-                profile,
-                thread_id_arg,
-                prompt,
-                cwd_arg,
-                model_arg,
-                model_provider_arg,
-                approval_policy_arg,
-                expected_turn_id_arg,
-                turn_id_arg,
-            ])
-            .to_string()
-            .as_bytes(),
-        );
+        let mut fp_items = vec![
+            json!("termux-codex-turn"),
+            json!(codex_home.display().to_string()),
+            json!(action),
+            json!(profile),
+            json!(thread_id_arg),
+            json!(prompt),
+            json!(cwd_arg),
+            json!(model_arg),
+            json!(model_provider_arg),
+            json!(approval_policy_arg),
+            json!(expected_turn_id_arg),
+            json!(turn_id_arg),
+        ];
+        if let Some(eff) = reasoning_effort_arg {
+            fp_items.push(json!(["reasoning_effort", eff]));
+        }
+        let fp = sha256_hex(Value::Array(fp_items).to_string().as_bytes());
 
         // 1) Inspect existing receipt first so replays/conflicts succeed even if daemon is down.
         let inspected = store.inspect(call_id, &[&fp]);
@@ -1163,133 +1169,96 @@ impl CodexMcpServer {
 
         let mut outcome = match action {
             "start" => {
-                let thread_id = if let Some(tid) = thread_id_arg {
-                    let loaded = client.loaded_threads().unwrap_or_default();
-                    if !loaded.iter().any(|x| x == tid) {
-                        if let Err(err) = client.call("thread/resume", json!({ "threadId": tid })) {
-                            client.close();
-                            // `thread/resume` failed before `turn/start` was dispatched:
-                            // release the freshly claimed intent so the caller's call_id is not poisoned.
-                            let _ = store.release_intent(&receipt_path);
-                            let out = json!({
+                let default_cwd = self.home.display().to_string();
+                let req = codex_daemon_client::DispatchTurnRequest {
+                    thread_id: thread_id_arg,
+                    default_cwd: &default_cwd,
+                    cwd: cwd_arg,
+                    prompt: prompt.unwrap(),
+                    model: model_arg,
+                    model_provider: model_provider_arg,
+                    reasoning_effort: reasoning_effort_arg,
+                    approval_policy: approval_policy_arg,
+                    config: None,
+                };
+                match client.dispatch_turn(&req, |_| Ok(())) {
+                    Ok(dispatched) => Self::poll_turn_completion(
+                        &mut client,
+                        &dispatched.thread_id,
+                        &dispatched.turn_id,
+                        wait_ms,
+                    ),
+                    Err(codex_daemon_client::DispatchTurnError::PreDispatch { code, detail }) => {
+                        client.close();
+                        let _ = store.release_intent(&receipt_path);
+                        return (
+                            json!({
                                 "state": "error",
                                 "executed": false,
-                                "error": "codex_thread_resume_failed",
-                                "detail": err.to_string()
-                            });
-                            return (out, true);
-                        }
+                                "error": code,
+                                "detail": detail
+                            }),
+                            true,
+                        );
                     }
-                    tid.to_owned()
-                } else {
-                    // 1-shot new thread creation!
-                    let cwd_str = cwd_arg
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| self.home.display().to_string());
-                    let mut sp = json!({ "cwd": cwd_str });
-                    if let Some(m) = model_arg {
-                        sp["model"] = json!(m);
+                    Err(codex_daemon_client::DispatchTurnError::ThreadStartRpcFailed(detail)) => {
+                        client.close();
+                        let out = json!({
+                            "state": "error",
+                            "executed": false,
+                            "error": "codex_thread_start_failed",
+                            "detail": detail,
+                            "replay_safe": true
+                        });
+                        let _ = store.commit(&receipt_path, &fp, &out);
+                        return (out, true);
                     }
-                    if let Some(mp) = model_provider_arg {
-                        sp["modelProvider"] = json!(mp);
-                    }
-                    if let Some(ap) = approval_policy_arg {
-                        sp["approvalPolicy"] = json!(ap);
-                    }
-                    match client.call("thread/start", sp) {
-                        Ok(res) => match res
-                            .get("thread")
-                            .and_then(|t| t.get("id"))
-                            .and_then(Value::as_str)
-                        {
-                            Some(id) => id.to_owned(),
-                            None => {
-                                client.close();
-                                // Leave `started` receipt unsettled because thread/start may have committed server-side.
-                                let out = json!({
-                                    "state": "delivery_unknown",
-                                    "executed": "unknown",
-                                    "error": "codex_thread_start_malformed"
-                                });
-                                return (out, true);
-                            }
-                        },
-                        Err(err) => {
-                            client.close();
-                            if matches!(err, DaemonError::Rpc { .. }) {
-                                let out = json!({
-                                    "state": "error",
-                                    "executed": false,
-                                    "error": "codex_thread_start_failed",
-                                    "detail": err.to_string(),
-                                    "replay_safe": true
-                                });
-                                let _ = store.commit(&receipt_path, &fp, &out);
-                                return (out, true);
-                            }
-                            // Mid-flight transport loss: leave `started` receipt unsettled!
-                            return (
-                                json!({
-                                    "state": "delivery_unknown",
-                                    "executed": "unknown",
-                                    "error": "codex_daemon_transport_lost",
-                                    "detail": err.to_string()
-                                }),
-                                true,
-                            );
-                        }
-                    }
-                };
-
-                let mut tp = json!({
-                    "threadId": thread_id,
-                    "input": [{ "type": "text", "text": prompt.unwrap() }]
-                });
-                if let Some(c) = cwd_arg {
-                    tp["cwd"] = json!(c);
-                }
-                if let Some(m) = model_arg {
-                    tp["model"] = json!(m);
-                }
-                if let Some(ap) = approval_policy_arg {
-                    tp["approvalPolicy"] = json!(ap);
-                }
-                match client.call("turn/start", tp) {
-                    Ok(res) => {
-                        let turn_id = res
-                            .get("turn")
-                            .and_then(|t| t.get("id"))
-                            .or_else(|| res.get("turnId"))
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned);
-                        Self::poll_turn_completion(
-                            &mut client,
-                            &thread_id,
-                            turn_id.as_deref(),
-                            wait_ms,
-                        )
-                    }
-                    Err(err) => {
-                        if !matches!(err, DaemonError::Rpc { .. }) {
-                            client.close();
-                            return (
-                                json!({
-                                    "state": "delivery_unknown",
-                                    "executed": "unknown",
-                                    "thread_id": thread_id,
-                                    "error": "codex_daemon_transport_lost",
-                                    "detail": err.to_string()
-                                }),
-                                true,
-                            );
-                        }
+                    Err(codex_daemon_client::DispatchTurnError::TurnStartRpcFailed {
+                        thread_id,
+                        detail,
+                    }) => {
                         json!({
                             "state": "error",
                             "executed": false,
                             "thread_id": thread_id,
                             "error": "codex_turn_start_failed",
-                            "detail": err.to_string()
+                            "detail": detail
                         })
+                    }
+                    Err(
+                        codex_daemon_client::DispatchTurnError::Uncertain {
+                            thread_id,
+                            code,
+                            detail,
+                        },
+                    ) => {
+                        client.close();
+                        let mut out = json!({
+                            "state": "delivery_unknown",
+                            "executed": "unknown",
+                            "error": code,
+                            "detail": detail
+                        });
+                        if let Some(tid) = thread_id {
+                            out["thread_id"] = json!(tid);
+                        }
+                        return (out, true);
+                    }
+                    Err(codex_daemon_client::DispatchTurnError::BeforeTurnFailed {
+                        thread_id,
+                        detail,
+                    }) => {
+                        client.close();
+                        return (
+                            json!({
+                                "state": "error",
+                                "executed": false,
+                                "thread_id": thread_id,
+                                "error": "codex_before_turn_failed",
+                                "detail": detail
+                            }),
+                            true,
+                        );
                     }
                 }
             }
@@ -1307,7 +1276,7 @@ impl CodexMcpServer {
                     Ok(_) => Self::poll_turn_completion(
                         &mut client,
                         tid,
-                        Some(&expected_turn_id),
+                        &expected_turn_id,
                         wait_ms,
                     ),
                     Err(err) => {

@@ -5,6 +5,7 @@ on:
     branches:
       - main
     paths:
+      - 'crates/loopback_http.rs'
       - 'crates/codex-daemon-client/**'
       - 'crates/codex-ext/**'
       - '.github/workflows/codex-ext.yml'
@@ -15,6 +16,7 @@ on:
     branches:
       - main
     paths:
+      - 'crates/loopback_http.rs'
       - 'crates/codex-daemon-client/**'
       - 'crates/codex-ext/**'
       - '.github/workflows/codex-ext.yml'

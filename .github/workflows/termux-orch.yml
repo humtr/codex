@@ -5,6 +5,7 @@ on:
     branches:
       - main
     paths:
+      - 'crates/loopback_http.rs'
       - 'crates/mcp-kit/**'
       - 'crates/codex-daemon-client/**'
       - 'mcp/termux-orch/**'
@@ -16,6 +17,7 @@ on:
     branches:
       - main
     paths:
+      - 'crates/loopback_http.rs'
       - 'crates/mcp-kit/**'
       - 'crates/codex-daemon-client/**'
       - 'mcp/termux-orch/**'

@@ -1,10 +1,11 @@
+#![allow(dead_code)]
 //! Minimal loopback-only HTTP/1.1 client for `chatgpt-provider`'s local `/control/*` plane.
 //!
 //! Zero async runtime or TLS dependency: enforces literal loopback addresses (`127.0.0.0/8`,
 //! `::1`, or `localhost` without external DNS), reads `<state_dir>/control.token` with
 //! `O_NOFOLLOW` + parent symlink/UID check + `0600` mode verification, handles `Content-Length`
-//! and incremental `Transfer-Encoding: chunked` strictly per RFC 9112, retries `EINTR`, and
-//! caps response bodies at 512 KiB.
+//! and incremental `Transfer-Encoding: chunked` strictly per RFC 9112, retries `EINTR`, enforces
+//! a single overall read deadline, and caps response bodies at 512 KiB.
 
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
@@ -12,7 +13,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
@@ -260,8 +261,20 @@ pub fn request_json(
             ),
         )
     })?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_read_timeout(Some(read_timeout));
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| {
+            HttpClientError::Unavailable(
+                "chatgpt_socket_timeout_failed",
+                format!("cannot set write timeout: {e}"),
+            )
+        })?;
+    stream.set_read_timeout(Some(read_timeout)).map_err(|e| {
+        HttpClientError::Unavailable(
+            "chatgpt_socket_timeout_failed",
+            format!("cannot set read timeout: {e}"),
+        )
+    })?;
 
     let body_bytes = match body {
         Some(v) => v.to_string().into_bytes(),
@@ -296,11 +309,38 @@ pub fn request_json(
             HttpClientError::TransportLost(format!("failed sending request to provider: {e}"))
         })?;
 
-    read_http_response(&mut stream)
+    let deadline = Instant::now() + read_timeout;
+    let mut bounded = DeadlineStream {
+        stream: &mut stream,
+        deadline,
+    };
+    read_http_response(&mut bounded)
+}
+
+struct DeadlineStream<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "overall HTTP response deadline exceeded",
+            ));
+        }
+        let rem = self
+            .deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        self.stream.set_read_timeout(Some(rem))?;
+        self.stream.read(buf)
+    }
 }
 
 /// Lightweight reachability check (`GET /healthz`) safe to run before claiming a new `call_id`.
-#[allow(dead_code)]
 pub fn check_healthz(endpoint: &LoopbackEndpoint) -> Result<Value, HttpClientError> {
     let resp = request_json(
         endpoint,

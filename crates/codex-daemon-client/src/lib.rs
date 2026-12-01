@@ -239,6 +239,47 @@ pub struct ThreadListPage {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DispatchTurnRequest<'a> {
+    pub thread_id: Option<&'a str>,
+    pub default_cwd: &'a str,
+    pub cwd: Option<&'a str>,
+    pub prompt: &'a str,
+    pub model: Option<&'a str>,
+    pub model_provider: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
+    pub approval_policy: Option<&'a str>,
+    pub config: Option<&'a Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DispatchTurnOutcome {
+    pub thread_id: String,
+    pub turn_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum DispatchTurnError {
+    PreDispatch {
+        code: &'static str,
+        detail: String,
+    },
+    ThreadStartRpcFailed(String),
+    BeforeTurnFailed {
+        thread_id: String,
+        detail: String,
+    },
+    TurnStartRpcFailed {
+        thread_id: String,
+        detail: String,
+    },
+    Uncertain {
+        thread_id: Option<String>,
+        code: &'static str,
+        detail: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonVersionInfo {
@@ -629,6 +670,147 @@ impl DaemonClient {
 
     pub fn list_model_providers(&mut self) -> Result<Value> {
         self.call("modelProvider/list", json!({}))
+    }
+
+    /// Unified thread start/resume -> `before_turn(thread_id)` -> `turn/start` sequence
+    /// shared by `@TermuxCodex`, `@TermuxOrch`, and `cdx chat`.
+    pub fn dispatch_turn<F>(
+        &mut self,
+        req: &DispatchTurnRequest<'_>,
+        before_turn: F,
+    ) -> std::result::Result<DispatchTurnOutcome, DispatchTurnError>
+    where
+        F: FnOnce(&str) -> std::result::Result<(), String>,
+    {
+        let thread_id = if let Some(tid) = req.thread_id {
+            if let Some(wanted_mp) = req.model_provider {
+                let raw = self.read_thread_raw(tid, false).map_err(|err| {
+                    DispatchTurnError::PreDispatch {
+                        code: "codex_thread_read_failed",
+                        detail: err.to_string(),
+                    }
+                })?;
+                let actual_mp = raw
+                    .get("thread")
+                    .unwrap_or(&raw)
+                    .get("modelProvider")
+                    .or_else(|| raw.get("thread").unwrap_or(&raw).get("model_provider"))
+                    .and_then(Value::as_str);
+                if let Some(actual) = actual_mp {
+                    if actual != wanted_mp {
+                        return Err(DispatchTurnError::PreDispatch {
+                            code: "codex_model_provider_conflict",
+                            detail: format!(
+                                "thread {tid} uses model_provider '{actual}', not '{wanted_mp}'"
+                            ),
+                        });
+                    }
+                }
+            }
+            let loaded = self.loaded_threads().unwrap_or_default();
+            if !loaded.iter().any(|x| x == tid) {
+                if let Err(err) = self.call("thread/resume", json!({ "threadId": tid })) {
+                    return Err(DispatchTurnError::PreDispatch {
+                        code: "codex_thread_resume_failed",
+                        detail: err.to_string(),
+                    });
+                }
+            }
+            tid.to_owned()
+        } else {
+            let mut sp = json!({ "cwd": req.default_cwd });
+            if let Some(c) = req.cwd {
+                sp["cwd"] = json!(c);
+            }
+            if let Some(m) = req.model {
+                sp["model"] = json!(m);
+            }
+            if let Some(mp) = req.model_provider {
+                sp["modelProvider"] = json!(mp);
+            }
+            if let Some(ap) = req.approval_policy {
+                sp["approvalPolicy"] = json!(ap);
+            }
+            if let Some(cfg) = req.config {
+                sp["config"] = cfg.clone();
+            }
+            match self.call("thread/start", sp) {
+                Ok(res) => match res
+                    .get("thread")
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(id) => id.to_owned(),
+                    None => {
+                        return Err(DispatchTurnError::Uncertain {
+                            thread_id: None,
+                            code: "codex_thread_start_malformed",
+                            detail: "thread/start response missing thread.id".to_owned(),
+                        });
+                    }
+                },
+                Err(err @ DaemonError::Rpc { .. }) => {
+                    return Err(DispatchTurnError::ThreadStartRpcFailed(err.to_string()));
+                }
+                Err(err) => {
+                    return Err(DispatchTurnError::Uncertain {
+                        thread_id: None,
+                        code: "codex_daemon_transport_lost",
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        };
+
+        if let Err(detail) = before_turn(&thread_id) {
+            return Err(DispatchTurnError::BeforeTurnFailed { thread_id, detail });
+        }
+
+        let mut tp = json!({
+            "threadId": thread_id,
+            "input": [{ "type": "text", "text": req.prompt }]
+        });
+        if let Some(c) = req.cwd {
+            tp["cwd"] = json!(c);
+        }
+        if let Some(m) = req.model {
+            tp["model"] = json!(m);
+        }
+        if let Some(eff) = req.reasoning_effort {
+            tp["effort"] = json!(eff);
+        }
+        if let Some(ap) = req.approval_policy {
+            tp["approvalPolicy"] = json!(ap);
+        }
+        match self.call("turn/start", tp) {
+            Ok(res) => match res
+                .get("turn")
+                .and_then(|t| t.get("id"))
+                .or_else(|| res.get("turnId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(turn_id) => Ok(DispatchTurnOutcome {
+                    thread_id,
+                    turn_id: turn_id.to_owned(),
+                }),
+                None => Err(DispatchTurnError::Uncertain {
+                    thread_id: Some(thread_id),
+                    code: "codex_turn_start_malformed",
+                    detail: "turn/start response missing turn id".to_owned(),
+                }),
+            },
+            Err(err @ DaemonError::Rpc { .. }) => Err(DispatchTurnError::TurnStartRpcFailed {
+                thread_id,
+                detail: err.to_string(),
+            }),
+            Err(err) => Err(DispatchTurnError::Uncertain {
+                thread_id: Some(thread_id),
+                code: "codex_daemon_transport_lost",
+                detail: err.to_string(),
+            }),
+        }
     }
 
     pub fn close(&mut self) {

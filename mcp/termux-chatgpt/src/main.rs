@@ -5,6 +5,7 @@
 //! slots). Owns zero local code execution privilege, zero shadow task DB, zero CDP connection,
 //! and zero `crates/wrapper` coupling.
 
+#[path = "../../../crates/loopback_http.rs"]
 mod http_client;
 
 use http_client::{
@@ -92,10 +93,12 @@ fn static_tools() -> Vec<ToolDef> {
                     "action": { "type": "string", "enum": ["send", "observe", "stop"] },
                     "call_id": { "type": "string", "minLength": 1, "maxLength": 160, "description": "Required for action=send; resend identical args after uncertain delivery to retrieve original receipt" },
                     "chat_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Target conversation ID (optional for send/observe/stop)" },
+                    "lane_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Optional lane ID to observe or stop an in-flight turn" },
+                    "expected_head": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Optional expected conversation current_node guard for action=send" },
                     "project_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Target project ID when creating a new chat inside a project (action=send)" },
                     "prompt": { "type": "string", "minLength": 1, "maxLength": 65536, "description": "Required for action=send" },
                     "model": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Optional model slug (e.g. gpt-6-sol-wm, gpt-5-6-thinking, auto)" },
-                    "reasoning_effort": { "type": "string", "enum": ["none", "zero", "minimal", "min", "low", "medium", "standard", "high", "extended", "xhigh", "max", "ultra"] },
+                    "reasoning_effort": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Optional reasoning effort forwarded to chatgpt-provider" },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Bounded wait for response settlement on action=send (default 30000ms, max 300000ms)" }
                 },
                 "required": ["action"],
@@ -624,6 +627,8 @@ impl TermuxChatGptServer {
                 "action",
                 "call_id",
                 "chat_id",
+                "lane_id",
+                "expected_head",
                 "project_id",
                 "prompt",
                 "model",
@@ -651,6 +656,7 @@ impl TermuxChatGptServer {
                 for forbidden in [
                     "prompt",
                     "project_id",
+                    "expected_head",
                     "model",
                     "reasoning_effort",
                     "wait_ms",
@@ -666,7 +672,14 @@ impl TermuxChatGptServer {
                     Ok(v) => v,
                     Err(e) => return fail("invalid_arguments", e),
                 };
-                let body = json!({ "chat_id": chat_id });
+                let lane_id = match validate_safe_id(obj, "lane_id", false) {
+                    Ok(v) => v,
+                    Err(e) => return fail("invalid_arguments", e),
+                };
+                let mut body = json!({ "chat_id": chat_id });
+                if let Some(lid) = lane_id {
+                    body["lane_id"] = json!(lid);
+                }
                 self.finish_control(self.control_call(
                     "POST",
                     "/control/observe",
@@ -683,6 +696,7 @@ impl TermuxChatGptServer {
                 }
                 for forbidden in [
                     "project_id",
+                    "expected_head",
                     "prompt",
                     "model",
                     "reasoning_effort",
@@ -699,7 +713,14 @@ impl TermuxChatGptServer {
                     Ok(v) => v,
                     Err(e) => return fail("invalid_arguments", e),
                 };
-                let body = json!({ "chat_id": chat_id });
+                let lane_id = match validate_safe_id(obj, "lane_id", false) {
+                    Ok(v) => v,
+                    Err(e) => return fail("invalid_arguments", e),
+                };
+                let mut body = json!({ "chat_id": chat_id });
+                if let Some(lid) = lane_id {
+                    body["lane_id"] = json!(lid);
+                }
                 self.finish_control(self.control_call(
                     "POST",
                     "/control/stop",
@@ -744,24 +765,23 @@ impl TermuxChatGptServer {
                 "specify either 'chat_id' (continue existing chat) or 'project_id' (new chat in project), not both",
             );
         }
+        if obj.contains_key("lane_id") {
+            return fail(
+                "invalid_arguments",
+                "'lane_id' is derived deterministically from call_id on action=send",
+            );
+        }
+        let expected_head = match validate_safe_id(obj, "expected_head", false) {
+            Ok(v) => v,
+            Err(e) => return fail("invalid_arguments", e),
+        };
         let model = match optional_nonempty_str(obj, "model", 128) {
             Ok(v) => v,
             Err(e) => return fail("invalid_arguments", e),
         };
-        let reasoning_effort = match obj.get("reasoning_effort") {
-            None => None,
-            Some(v) => match v.as_str() {
-                Some(
-                    eff @ ("none" | "zero" | "minimal" | "min" | "low" | "medium" | "standard"
-                    | "high" | "extended" | "xhigh" | "max" | "ultra"),
-                ) => Some(eff),
-                _ => {
-                    return fail(
-                        "invalid_arguments",
-                        "reasoning_effort must be one of none|zero|minimal|min|low|medium|standard|high|extended|xhigh|max|ultra",
-                    )
-                }
-            },
+        let reasoning_effort = match optional_nonempty_str(obj, "reasoning_effort", 64) {
+            Ok(v) => v,
+            Err(e) => return fail("invalid_arguments", e),
         };
         let wait_ms = match optional_bounded_u64(obj, "wait_ms", 0, MAX_WAIT_MS) {
             Ok(v) => v.unwrap_or(DEFAULT_WAIT_MS),
@@ -779,18 +799,22 @@ impl TermuxChatGptServer {
 
         // Exclude `wait_ms` from the payload fingerprint (matching `@TermuxCodex`) so retrying
         // the identical turn with a different wait budget replays the receipt cleanly.
-        let fp = sha256_hex(
-            json!([
-                "chatgpt-send",
-                endpoint.canonical_url,
-                chat_id,
-                project_id,
-                prompt,
-                model,
-                reasoning_effort
-            ])
-            .to_string()
-            .as_bytes(),
+        let mut fp_items = vec![
+            json!("chatgpt-send"),
+            json!(endpoint.canonical_url),
+            json!(chat_id),
+            json!(project_id),
+            json!(prompt),
+            json!(model),
+            json!(reasoning_effort),
+        ];
+        if let Some(eh) = expected_head {
+            fp_items.push(json!(["expected_head", eh]));
+        }
+        let fp = sha256_hex(Value::Array(fp_items).to_string().as_bytes());
+        let lane_id = format!(
+            "mcp-{}",
+            &sha256_hex(format!("chatgpt-lane\0{call_id}").as_bytes())[..24]
         );
 
         // 1. Inspect existing receipt FIRST so replays and payload conflicts work even while provider is down.
@@ -834,7 +858,8 @@ impl TermuxChatGptServer {
             }
         };
 
-        let payload = json!({
+        let mut payload = json!({
+            "lane_id": lane_id,
             "chat_id": chat_id,
             "project_id": project_id,
             "prompt": prompt,
@@ -842,6 +867,9 @@ impl TermuxChatGptServer {
             "reasoning_effort": reasoning_effort,
             "wait_ms": wait_ms
         });
+        if let Some(eh) = expected_head {
+            payload["expected_head"] = json!(eh);
+        }
         // Exceed CdpDriver worst-case cold boot (45s) + sendMessage (wait_ms + 45s) with headroom.
         let timeout = Duration::from_millis(wait_ms.saturating_add(105_000));
         match request_json(
@@ -885,29 +913,12 @@ impl TermuxChatGptServer {
                     })
                 };
 
-                // Guaranteed pre-dispatch rejections (nothing was sent to ChatGPT backend):
-                // release the freshly claimed intent so the caller can safely retry with the
-                // same call_id after resolving auth/token/host/busy state.
-                let err_code = outcome.get("error").and_then(Value::as_str).unwrap_or("");
-                let is_pre_dispatch_rejection = matches!(resp.status, 400 | 401 | 403)
-                    || matches!(
-                        err_code,
-                        "login_required"
-                            | "generation_already_active"
-                            | "completion_client_unavailable"
-                            | "host_rootfs_not_found"
-                            | "official_app_rootfs_required"
-                            | "host_profile_busy"
-                            | "prompt_required"
-                            | "prompt_invalid"
-                            | "invalid_chat_id"
-                            | "invalid_project_id"
-                            | "control_auth_required"
-                            | "control_auth_invalid"
-                            | "control_auth_rejected"
-                            | "chatgpt_control_unauthorized"
-                            | "chatgpt_control_bad_request"
-                    );
+                // Only release the claimed intent when the provider explicitly proves
+                // pre-dispatch non-execution (`executed: false`) or rejects control-plane auth
+                // before entering the send handler. Never infer non-execution from generic HTTP codes.
+                let is_pre_dispatch_rejection = outcome.get("executed").and_then(Value::as_bool)
+                    == Some(false)
+                    || matches!(resp.status, 401 | 403);
                 if is_pre_dispatch_rejection {
                     let _ = store.release_intent(&receipt_path);
                     if let Some(o) = outcome.as_object_mut() {
@@ -935,6 +946,7 @@ impl TermuxChatGptServer {
                 json!({
                     "state": "delivery_unknown",
                     "executed": "unknown",
+                    "lane_id": lane_id,
                     "error": "chatgpt_provider_transport_lost",
                     "detail": detail
                 })
