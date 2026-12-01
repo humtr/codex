@@ -11,36 +11,210 @@ superseded tests.
 
 ## 1. Current development priority
 
-1. **Presentation follow-up.** Ordinary Answer streaming and static
-   projection are deployed and live-qualified for the cases in CURRENT.
-   Verify remaining rendering and recovery boundaries without conflating
-   remote settlement and local output.
-   Preserve information, ordinary Markdown, code, literal examples, source
-   links and numbers; handle unsupported display constructs explicitly and
-   do not execute model script. Preserve exact structured/utility/compaction
-   paths. A local projection difference must not imply remote failure or
-   redispatch. See [presentation follow-up](#11-deferred-codex-presentation-improvements).
-2. **Provider continuity and actual-client acceptance.** Verify exact current
-   candidate in official CLI/TUI/app-server, multiple ordinary turns, both
-   entry directions, long output, real MCP calls, compaction, concurrent
-   independent lanes, disconnect and original-effect recovery. Include
-   local-output failure after remote settlement and pending-send fencing.
-   Investigate whether corrupt rows can be isolated further without allowing
-   conflicting bindings; do not weaken uniqueness or invent legacy migration.
-3. **Selection intent.** Verify explicit model and reasoning effort, existing
-   session selection, latest eligible reasoning model when genuinely omitted,
-   and preservation through direct/control/Responses/daemon/delegated paths.
-   Requested slug is not actual picker/engine proof. Resolve through the
-   existing owner, not a parallel selection ledger.
-4. **Orchestration.** Verify actual connector entry, attachment, Wait-Set,
-   automatic wake/continuation, typed settlement, bounded parallel roles,
-   service restart and owner reconciliation with no repeated effect. Older
-   continuity repairs are not proof of equivalent current behavior.
-5. **Release and operations.** Source/test/CI, isolated authenticated
-   acceptance, exact signed publication, safe activation and rollback are
-   distinct boundaries. No automatic deployment follows this backlog.
-   A read-only monitor can compose existing status interfaces later without
-   gaining execution or state ownership.
+Reordered 2026-12-02 after the fresh-session admission, stream/presentation,
+public-progress and AppHost lifecycle audits. Priority is **continuity and
+effect correctness before latency or presentation**. The user's requirement
+is real-time public commentary, public reasoning summaries and observed tool
+activity, not live mutable final-answer text. Intermediate display groups may
+close, reopen and merge within a single remote turn. Display labels such as
+`Worked` or `Stopped thinking` are not a completion or cancellation signal;
+the exact Android label and any internal server agent topology remain
+unverified.
+
+The following is a proposed work sequence, not evidence of implementation or
+authority to deploy. Implement in an isolated worktree from the current
+maintained lineage, with coherent dependency-closed checkpoints. Preserve
+official Codex, existing protected state and independently functioning
+companions. Do not revive the abandoned refactoring or retired local-tool
+route. Prefer deletion and simplification of existing responsibilities to
+new services, managers, ledgers or compatibility layers.
+
+### 0. Contract and baseline (prerequisite)
+
+- Read SPEC, AGENTS and affected annexes; trace actual producers, owners and
+  consumers, including Provider control, Responses, TermuxChatGPT and Orch.
+  Record exact source/live generation and retain independent baseline and
+  counterexample fixtures. Map remote execution, transport, public output,
+  identity binding and presentation separately.
+- Before changing behavior, revise the relevant normative annexes. In
+  particular, the current disconnect-cancels contract and live-answer
+  contract cannot silently be changed by a code patch. Qualify actual
+  native Ctrl+C/cancel and transport-loss signals; preserve explicit
+  cancellation, never confuse presentation/backpressure with user intent,
+  and do not claim a remote stop on a local disconnect. If the native
+  interface cannot distinguish two intents, document that limitation and
+  resolve the behavior contract before implementation.
+- Keep one owner per semantic decision. The Page Driver adapts the native
+  AppHost contract, the mailbox transports, the assembly reduces normalized
+  output, the encoder serializes, and presentation only projects. Remove
+  overlapping reducers/policies; distinguish source identity/state from
+  the encoder's emitted-prefix bookkeeping. Do not build another execution
+  controller or a second durable store. Keep ordinary upstream Wrapper launch
+  unchanged. Assess production size, state owners, execution paths, requests
+  and failure boundaries before/after; explain necessary additions rather
+  than optimizing line count at the expense of correctness.
+
+### 1. Remote turn lifecycle and original-effect recovery (highest)
+
+- Separate verified remote outcome (running/completed/stopped/failed or
+  unresolved after possible dispatch) from transport attachment and
+  cancellation intent. Fix rejected/in-flight stop races: continue
+  consuming valid callbacks until authoritative outcome; never select an
+  implicit latest lane to stop another operation. Verify the native
+  completion callback contract; neither message completion, partial final,
+  recap, UI grouping, lack of events nor a generic transport error alone
+  establishes terminal execution. No routine remote polling or new timer
+  controller merely to reproduce the app UI.
+- Make observation and settlement one owner-level contract across
+  Responses, control, MCP and Orch. Inactive conversation stream status
+  alone is not proof of completion of the requested operation. Bind to
+  account, chat, original submitted user/parent/lane identity and the
+  authoritative remote graph/head when available; never substitute the
+  last visible assistant message or a previous turn. Distinguish a
+  confirmed completed operation with unavailable output from unresolved
+  execution. Fail closed when evidence conflicts or is insufficient.
+- Preserve existing PendingSend/atomic binding ownership. Resolve original
+  effects after disconnect, stream failure, rejected stop, AppHost or
+  Provider restart via exact native receipt/graph evidence; retain an
+  unresolved pending marker when identity or outcome cannot be proved.
+  Persist proven completion before final publication. No automatic replay,
+  new chat, rebind or regeneration to mask uncertainty. Preserve verified
+  continuation, compaction and independent session boundaries; do not
+  weaken corrupt-row uniqueness. Consume the same owner result in Orch
+  settlement/cancellation/wake paths, including transport errors versus
+  proven terminal failures.
+
+### 2. Admission, identity and selection (highest)
+
+- Remove nonessential connector discovery from ordinary model admission;
+  do not require management-plane success for a model request. Retain
+  actual connector capability and optional concise guidance without
+  per-turn connector schemas/tunnel enumeration. Eliminate obsolete
+  connector-name cache/fallback policy as appropriate.
+- One Provider account/project-resolution and creation authority for
+  Responses/control and Orch; no duplicated page limits, case matching,
+  creation locks or competing account caches. Reuse a verified bound
+  account/project ID; resolve an unresolved name completely and safely,
+  preserving exact-case preference, ambiguity and error propagation.
+  Do not silently fall back to an unprojected chat. Define freshness and
+  scope at the source rather than add a generic cache or stale fallback.
+- Preserve explicit model/effort, existing-session intent and latest
+  eligible reasoning choice only when genuinely omitted across direct,
+  Responses, daemon and delegated paths. Request slug is not actual
+  picker/engine proof. After eliminating avoidable calls, qualify actual
+  read/send admission under burst/concurrency, full refill, shared
+  Retry-After and account changes. Fix necessary scheduling at the
+  existing transport gate; do not simply increase quotas/timeouts.
+  Compare actual new-session and resume request counts and latency against
+  the sequence-90 evidence (10 paced reads, 42.403 s in one fresh trial);
+  no universal wall-clock target from that one observation.
+
+### 3. Progress-first native streaming (high)
+
+- Feed decoded and update callbacks through one semantic normalization
+  boundary; deduplicate equivalent observations by source identity and
+  revision, not callback choice or text equality. Preserve independent
+  repeated calls/messages, source order and known revisions. A usage-only
+  or unknown event must not suppress recognized later events. Only
+  explicitly user-public commentary and public reasoning summaries/titles
+  are eligible; no raw/private reasoning, hidden content, tool arguments
+  or synthetic reasoning.
+- Publish observed public progress as soon as the native client permits,
+  without waiting for a long mutable item or final draft to complete.
+  Use sequential native commentary and reasoning-summary presentation
+  units; qualify corrections and revisions within the native item's
+  lifetime, not unsupported interleaving of concurrently open items.
+  Retain distinct call/result identities and observed request, success,
+  failure or unknown semantics; no invented running/completed status and
+  no local function-call execution for already-remote tool observations.
+- Coalesce only superseded mutable snapshots within safe ordering
+  boundaries; do not let committed events overtake earlier meaningful
+  events or silently drop committed/terminal effects. Bound memory,
+  backpressure and idle accounting without treating local keepalive or
+  display failure as proof of remote progress/failure. Use native
+  detailed history rather than a separate transcript ledger.
+- Buffer mutable final candidates until genuine remote settlement; emit
+  the authoritative final answer once. Remove live aggregate-answer
+  publication, forced provisional completion, correction notices,
+  string-based cross-message stripping and summary-as-answer fallback.
+  Preserve deliberate repeated content and server-confirmed multi-part
+  final text. An explicitly delivered interim public report is progress;
+  a still-mutable final candidate is not. Never synthesize a final answer
+  from a public reasoning summary. Preserve exact structured/utility/
+  compaction output and the emitted native continuation contract.
+
+### 4. Native-first presentation (high)
+
+Repair the existing projection's grammar/context and local failure boundary,
+not its tag list alone. See [presentation follow-up](#11-deferred-codex-presentation-improvements).
+This layer must be pure and bounded, keep code and ordinary Markdown literal
+where appropriate, retain values/labels/links/order, and not block following
+prose or change remote outcome. Use official Codex's existing supported
+Markdown, tables, lists, code, math and diagram rendering after verification
+of the actual native version. No new renderer service, arbitrary script,
+or changes to official client files.
+
+### 5. MCP request isolation and measured concurrency (conditional high)
+
+The observed long synchronous Shell request blocked another request in the
+same MCP path. Separately, the AppHost work-group transitions reproduced with
+an independent observer and sequential, successful tool calls; therefore
+do not attribute that UI behavior to MCP serialization. Trace and measure
+tunnel ingress, stdio dispatch, effect owner and receipt before any change.
+Remove only unnecessary transport serialization for independent requests;
+retain bounded admission, complete single-writer JSON-RPC frames, stable
+call-ID deduplication and owner-specific effect serialization. No task DB,
+second scheduler or blanket async rewrite. If the upstream tunnel is the
+actual limit, report that boundary rather than adding ineffective parallel
+machinery. Qualify duplicate/unknown delivery, long-plus-short independent
+requests, same-owner conflicts, timeout, restart and isolation across MCPs.
+
+### 6. Integrated acceptance (required before publication)
+
+- Independently review each dependency closure against actual source and
+  counterexamples, then the combined candidate. Verify source/lint, bounded
+  synthetic fault tests and native consumer behavior. Preserve unchanged
+  admitted evidence; no PASS based solely on test counters or mock
+  acknowledgement. Include before/after architecture and request metrics,
+  not only net lines. Remove obsolete code/tests/docs together.
+- Real authenticated official CLI/TUI/app-server: new and resumed ordinary
+  sessions, both entry directions, explicit selection, multiple turns,
+  long/mixed output, compaction, repeated and failed MCP calls, independent
+  concurrent lanes, exact utility/JSON output and corrupt-row isolation.
+  A long (at least ten-minute) multi-call public-progress trial with interim
+  reports must show all observed events in order, no early terminal,
+  no duplicate remote dispatch or final answer, and an exact final native
+  transcript/`-o` result. Compare native AppHost public screen and receipt
+  timeline without blocking the MCP being measured. Verify normal screen
+  and Ctrl+T detailed history; physical pixels/clipboard remain separate
+  from tmux evidence.
+- Test stop acceptance/rejection/race, downstream disconnect/backpressure,
+  missing/reordered callbacks, unknown server status, original-effect
+  recovery after restart, and remote settlement with local output failure.
+  Verify real continuation identity, pending resolution, no repeat effect
+  and untouched unrelated rows/processes. Loaded Orch owner-result consumers
+  affected by this change must pass before their release; full separate
+  orchestration qualification remains below.
+
+### 7. Release and operations (separate final gate)
+
+Exact-subject source/CI/Bionic, authenticated acceptance, signed public asset
+readback, authorized idle activation, operating smoke tests and actual
+compatible rollback/return are separate boundaries. Do not publish or
+activate from this plan alone, or deploy every intermediate checkpoint.
+Use one integrated qualified candidate and only affected components;
+preserve Wrapper bytes, upstream selections, protected accounts/sessions
+and unrelated services. Update ARCHITECTURE/README when behavior changes
+and CURRENT only when exact evidence is acquired.
+
+### 8. Subsequent work
+
+Full authenticated orchestration (connector attachment, Wait-Set, automatic
+wake/continuation, typed results, bounded parallel roles, restart and
+owner reconciliation), concurrent upstream session handoff, external
+clients/physical-device checks and remaining upstream qualification retain
+their earlier criteria below. A read-only monitor can later compose
+existing status interfaces without execution or state ownership.
 
 ## 3. Phase 2.6 — Read-only Upstream Discovery and Qualification
 
@@ -76,7 +250,7 @@ guessed metadata. [Detailed historical criteria](https://github.com/humtr/codex/
 
 Natural-language delegation with trusted caller-chat attribution; ordinary
 Codex ChatGPT tool selection across models; intermittent pinned account
-unavailable; public reasoning-summary and summary-only turns; repeated
+unavailable; public reasoning-summary and missing-final-output turns (never synthesize an answer); repeated
 input-too-large handling and bounded fresh-chat handoff; same-ledger
 MCP/relay upgrade and restart without repeated effects. Preserve original
 uncertain outcomes; no requirement to implement compatibility with retired
@@ -93,23 +267,39 @@ Native-only thresholds prove the active MCP path.
 
 ## 11. Deferred Codex presentation improvements
 
-Phase 1 was previously implemented and qualified at its specific subject.
-The 2026-12-02 user observed remaining unconverted rendering and requested
-real-time Answer streaming. Provider `87a4dac8` (signed sequence 89) restores streaming of visible
-answer snapshots, immutable local corrections, immediate late progress with
-final-item ordering, and bounded static literal iteration and integer grouping.
-Authenticated AppHost/official CLI long output and same-session TUI resume
-passed, including real terminal captures; see [CURRENT](../CURRENT.md).
-Physical device display/clipboard and additional recovery cases remain open. Preserve single adapter ownership
-(Page Driver -> LaneMailbox -> TurnAssembly -> ResponsesEncoder), static
-GFM projection and literal/code preservation. Investigate actual stream
-snapshots, revisions and channel transitions; do not treat a display mismatch
-as a remote execution failure. Test append, rewrite, removal, reclassification,
-multi-part answers, malformed markup, disconnect, exact structured output,
-SSE/JSON settlement and resume using the committed local transcript.
-Physical device display/clipboard and additional authenticated client
-entrypoints remain separate gates. An optional browser viewer or richer external UI is deferred,
-not a prerequisite or authorization to add a second renderer/executor.
+Sequence 89 restored live final-answer snapshots and late-progress
+interruption and passed its specific authenticated CLI/TUI cases (CURRENT).
+The user subsequently clarified that public work progress, not mutable final
+text, must be live. The forced provisional final and re-output are therefore
+superseded as a planned behavior, not yet a changed runtime. Keep the
+qualification evidence historical; see stages 1, 3 and 4 above.
+
+The real 10,518-character report remained entirely unconverted; an indented
+nested card reproduced the same failure, and equivalent unindented input
+converted. The previous renderer/fixtures from the abandoned refactoring
+did not solve this counterexample. The intended repair is context-aware
+recognition and construct-local recovery: malformed/incomplete or unsupported
+display constructs must not expose internal display source or swallow
+unrelated following text. Preserve intentional literal tags inside code and
+ordinary unknown non-display markup. Use one deterministic, bounded static
+projection, with exact-output bypass and no execution of model code.
+
+Build a comprehensive gallery at the actual producer/consumer boundary:
+text, titles, captions, badges, rows/boxes/cards/grid, dividers/spacers,
+nested blocks/loops/conditionals, tables, lists/checks, values/links,
+charts/SVG/math/diagrams, media/static controls, unknown expressions,
+malformed/incomplete elements and mixed Markdown/code. Include the exact
+failed report and variants of indentation, revisions, escape boundaries
+and output bounds. Preserve all supplied semantic data and explicit
+unsupported/unresolved fallbacks. Check the official installed client's
+native features first (including verified message consolidation if
+needed for genuine progress revisions); do not restore a provisional
+final-answer path merely because it is possible. Test real native
+rendering, not merely absence of tag strings. Use static fixture
+reproduction and authenticated mixed output, exact settlement and
+resume with the committed local transcript. Physical display/clipboard
+and richer external UI are separate; no second renderer/executor.
+
 [Historical Phase 1/2 criteria](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/docs/ROADMAP.md#11-deferred-codex-presentation-improvements).
 
 ## 12. Codex oai-mem-citation leak and cross-entrypoint memory boundary
