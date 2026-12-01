@@ -469,11 +469,13 @@ impl OrchMcpHandler {
                     .and_then(Value::as_u64)
                     .unwrap_or(20)
                     .clamp(1, 100) as usize;
-                let works = match self.ledger.list_works() {
-                    Ok(w) => w,
+                let partial = match self.ledger.list_works_partial() {
+                    Ok(p) => p,
                     Err(e) => return fail("ledger_read_failed", e.to_string()),
                 };
-                let items: Vec<Value> = works
+                let unreadable = partial.unreadable_ids();
+                let items: Vec<Value> = partial
+                    .works
                     .into_iter()
                     .filter(|w| include_terminal || !w.is_terminal())
                     .take(limit)
@@ -511,6 +513,8 @@ impl OrchMcpHandler {
                     .collect();
                 json!({
                     "state": "ok",
+                    "partial": !unreadable.is_empty(),
+                    "unreadable_work_ids": unreadable,
                     "count": items.len(),
                     "works": items
                 })

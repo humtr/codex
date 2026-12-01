@@ -352,10 +352,32 @@ impl OrchMcpHandler {
                 );
             }
             let cap = self.owners.max_concurrent_chatgpt();
-            let active_chatgpt: usize = self
-                .ledger
-                .list_works()
-                .unwrap_or_default()
+            let partial = match self.ledger.list_works_partial() {
+                Ok(p) if p.unreadable.is_empty() => p,
+                Ok(p) => {
+                    return (
+                        fail(
+                            "chatgpt_concurrency_unverifiable",
+                            format!(
+                                "cannot verify ChatGPT concurrency cap while unreadable Work(s) exist: {}",
+                                p.unreadable_ids().join(", ")
+                            ),
+                        ),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    return (
+                        fail(
+                            "chatgpt_concurrency_unverifiable",
+                            format!("cannot verify ChatGPT concurrency cap: {err}"),
+                        ),
+                        false,
+                    );
+                }
+            };
+            let active_chatgpt: usize = partial
+                .works
                 .iter()
                 .filter(|w| !w.is_terminal() && w.account_id == work.account_id)
                 .map(|w| {

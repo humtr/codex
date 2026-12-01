@@ -817,58 +817,28 @@ impl OwnerClient {
             .map_err(|e| format!("codex_preflight_failed: {e}"))?;
         Self::check_codex_account(&mut client)
             .map_err(|e| format!("codex_preflight_failed: {e}"))?;
-        let tid = if let Some(existing) = thread_id {
-            let _ = client
-                .call("thread/resume", json!({ "threadId": existing }))
-                .map_err(|e| e.to_string())?;
-            existing.to_owned()
-        } else {
-            let mut start_params = json!({});
-            if let Some(dir) = cwd {
-                start_params["cwd"] = json!(dir);
-            }
-            if let Some(m) = model {
-                start_params["model"] = json!(m);
-            }
-            if let Some(mp) = model_provider {
-                start_params["modelProvider"] = json!(mp);
-            }
-            if let Some(ap) = approval_policy {
-                start_params["approvalPolicy"] = json!(ap);
-            }
-            let started = client
-                .call("thread/start", start_params)
-                .map_err(|e| e.to_string())?;
-            started
-                .get("thread")
-                .and_then(|t| t.get("id"))
-                .or_else(|| started.get("threadId"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| "codex thread/start missing thread id".to_owned())?
-                .to_owned()
-        };
-
-        before_turn(&tid)?;
-
-        let turn_params = build_codex_turn_start_params(
-            &tid,
+        let default_cwd = self.cfg.home.display().to_string();
+        let req = codex_daemon_client::DispatchTurnRequest {
+            thread_id,
+            default_cwd: &default_cwd,
             cwd,
             prompt,
             model,
+            model_provider,
             reasoning_effort,
             approval_policy,
-        );
-        let turn_res = client
-            .call("turn/start", turn_params)
-            .map_err(|e| e.to_string())?;
+            config: None,
+        };
+        let res = client.dispatch_turn(&req, before_turn);
         client.close();
-        let turn_id = turn_res
-            .get("turn")
-            .and_then(|t| t.get("id"))
-            .or_else(|| turn_res.get("turnId"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        Ok((tid, turn_id))
+        match res {
+            Ok(out) => Ok((out.thread_id, Some(out.turn_id))),
+            Err(codex_daemon_client::DispatchTurnError::PreDispatch { detail, .. })
+            | Err(codex_daemon_client::DispatchTurnError::ThreadStartRpcFailed(detail))
+            | Err(codex_daemon_client::DispatchTurnError::BeforeTurnFailed { detail, .. })
+            | Err(codex_daemon_client::DispatchTurnError::TurnStartRpcFailed { detail, .. })
+            | Err(codex_daemon_client::DispatchTurnError::Uncertain { detail, .. }) => Err(detail),
+        }
     }
 
     /// Best-effort Android Termux notification (bounded 5s, non-fatal if absent).
@@ -932,7 +902,7 @@ pub fn has_user_marker(chat: &Value, marker: &str) -> bool {
 fn codex_turn_evidence(thread: &Value, turn_id: Option<&str>) -> (Option<String>, String) {
     let turn = thread["turns"].as_array().and_then(|turns| match turn_id {
         Some(id) => turns.iter().find(|turn| turn["id"] == id),
-        None => turns.last(),
+        None => None,
     });
     let Some(turn) = turn else {
         return (None, String::new());
@@ -956,53 +926,9 @@ fn codex_turn_evidence(thread: &Value, turn_id: Option<&str>) -> (Option<String>
     (status, result)
 }
 
-fn build_codex_turn_start_params(
-    thread_id: &str,
-    cwd: Option<&str>,
-    prompt: &str,
-    model: Option<&str>,
-    reasoning_effort: Option<&str>,
-    approval_policy: Option<&str>,
-) -> Value {
-    let mut turn_params = json!({
-        "threadId": thread_id,
-        "input": [{ "type": "text", "text": prompt }]
-    });
-    if let Some(dir) = cwd {
-        turn_params["cwd"] = json!(dir);
-    }
-    if let Some(m) = model {
-        turn_params["model"] = json!(m);
-    }
-    if let Some(eff) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
-        turn_params["effort"] = json!(eff);
-    }
-    if let Some(ap) = approval_policy {
-        turn_params["approvalPolicy"] = json!(ap);
-    }
-    turn_params
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn codex_turn_start_params_forward_effort_without_hardcoded_models() {
-        let params = build_codex_turn_start_params(
-            "thread-1",
-            Some("/tmp/work"),
-            "check status",
-            None,
-            Some("high"),
-            Some("never"),
-        );
-        assert_eq!(params["threadId"], "thread-1");
-        assert_eq!(params["cwd"], "/tmp/work");
-        assert_eq!(params["effort"], "high");
-        assert_eq!(params["approvalPolicy"], "never");
-        assert!(params.get("model").is_none());
-    }
 
     #[test]
     fn codex_turn_evidence_uses_last_nonblank_agent_item_and_character_limit() {
@@ -1034,7 +960,7 @@ mod tests {
         );
         assert_eq!(
             codex_turn_evidence(&thread, None),
-            (Some("completed".into()), "new result".into())
+            (None, String::new())
         );
         assert_eq!(codex_turn_evidence(&json!({}), None), (None, String::new()));
     }

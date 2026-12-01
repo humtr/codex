@@ -105,6 +105,9 @@ impl OrchMcpHandler {
         {
             return Err("project_scope is already bound to another project_id".to_owned());
         }
+        if let (Some(bound), Some(bound_id)) = (previous.as_ref(), previous_id) {
+            return Ok((account, bound_id.to_owned(), bound.name.clone()));
+        }
         let name = previous
             .as_ref()
             .map(|b| b.name.as_str())

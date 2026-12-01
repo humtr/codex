@@ -211,19 +211,33 @@ impl Requests {
         Ok(json!({"state":"not_found","operation_id":id}))
     }
 
-    fn pending_paths(&self) -> io::Result<Vec<(String, Operation)>> {
+    fn pending_paths(&self) -> io::Result<(Vec<(String, Operation)>, usize)> {
         let mut rows = Vec::new();
+        let mut corrupt = 0usize;
         for entry in fs::read_dir(self.root.join("pending"))? {
             let entry = entry?;
             let id = entry.file_name().to_string_lossy().into_owned();
             if valid_id(&id) {
-                if let Some(record) = read_record(&entry.path())? {
-                    rows.push((id, record));
+                match read_record(&entry.path()) {
+                    Ok(Some(record)) => rows.push((id, record)),
+                    Ok(None) => {}
+                    Err(err) => {
+                        corrupt += 1;
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "component": "termux-orch-relay",
+                                "event": "pending_request_corrupt_isolated",
+                                "operation_id": id,
+                                "error": err.to_string()
+                            })
+                        );
+                    }
                 }
             }
         }
         rows.sort_unstable_by_key(|(id, record)| (record.submitted_at, id.clone()));
-        Ok(rows)
+        Ok((rows, corrupt))
     }
 
     /// The caller holds the relay execution lock. No queue lock spans an owner call.
@@ -231,55 +245,84 @@ impl Requests {
         &self,
         mut execute: impl FnMut(&str, &Value, bool) -> Option<Value>,
     ) -> io::Result<()> {
-        for (id, mut record) in self.pending_paths()?.into_iter().take(8) {
+        let (rows, mut failures) = self.pending_paths()?;
+        let mut processed = 0usize;
+        let mut last_error: Option<io::Error> = None;
+        for (id, mut record) in rows {
+            if processed >= 8 {
+                break;
+            }
             let path = self.pending(&id);
-            if record.result.is_none() {
-                let interrupted = record.started;
-                if !interrupted {
-                    record.started = true;
+            let step = (|| -> io::Result<()> {
+                if record.result.is_none() {
+                    let (tool, arguments) = {
+                        let request = record
+                            .request
+                            .as_ref()
+                            .filter(|request| VALID_TOOLS.contains(&request.tool.as_str()))
+                            .ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::InvalidData, "invalid owner request")
+                            })?;
+                        (request.tool.clone(), request.arguments.clone())
+                    };
+                    let interrupted = record.started;
+                    if !interrupted {
+                        record.started = true;
+                        write_record(&path, &record)?;
+                    }
+                    let result = execute(&tool, &arguments, interrupted)
+                        .unwrap_or_else(|| {
+                            let mut outcome = json!({"state":"delivery_unknown","executed":"unknown",
+                            "error":"original_effect_unsettled_check_before_new_call"});
+                            if tool == "orch_work" && arguments["action"] == "create" {
+                                outcome["work_id"] = json!(format!("work_{}", &id[..32]));
+                            }
+                            outcome
+                        });
+                    record.result = Some(result);
+                    record.request = None;
                     write_record(&path, &record)?;
                 }
-                let request = record
-                    .request
-                    .as_ref()
-                    .filter(|request| VALID_TOOLS.contains(&request.tool.as_str()))
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "invalid owner request")
-                    })?;
-                let result = execute(&request.tool, &request.arguments, interrupted)
-                    .unwrap_or_else(|| {
-                        let mut outcome = json!({"state":"delivery_unknown","executed":"unknown",
-                        "error":"original_effect_unsettled_check_before_new_call"});
-                        if request.tool == "orch_work" && request.arguments["action"] == "create" {
-                            outcome["work_id"] = json!(format!("work_{}", &id[..32]));
+                let _lock = self.admission_lock()?;
+                fs::rename(&path, self.finished(&id))?;
+                fs::File::open(self.root.join("finished"))?.sync_all()?;
+                fs::File::open(self.root.join("pending"))?.sync_all()?;
+                Ok(())
+            })();
+            match step {
+                Ok(()) => {
+                    processed += 1;
+                    let completed = COMPLETIONS_SINCE_PRUNE.fetch_add(1, Ordering::AcqRel);
+                    if completed.is_multiple_of(PRUNE_BATCH) {
+                        if let Err(error) = self.prune_finished_locked(
+                            MAX_FINISHED_RECORDS,
+                            MAX_FINISHED_RECORDS + PRUNE_BATCH,
+                            MAX_RECORD_BYTES,
+                        ) {
+                            eprintln!(
+                                "{}",
+                                json!({
+                                    "component": "termux-orch-relay",
+                                    "event": "requests_finished_prune_failed",
+                                    "error": error.to_string()
+                                })
+                            );
                         }
-                        outcome
-                    });
-                record.result = Some(result);
-                record.request = None;
-                write_record(&path, &record)?;
-            }
-            let _lock = self.admission_lock()?;
-            fs::rename(&path, self.finished(&id))?;
-            fs::File::open(self.root.join("finished"))?.sync_all()?;
-            fs::File::open(self.root.join("pending"))?.sync_all()?;
-            let completed = COMPLETIONS_SINCE_PRUNE.fetch_add(1, Ordering::AcqRel);
-            if completed.is_multiple_of(PRUNE_BATCH) {
-                if let Err(error) = self.prune_finished_locked(
-                    MAX_FINISHED_RECORDS,
-                    MAX_FINISHED_RECORDS + PRUNE_BATCH,
-                    MAX_RECORD_BYTES,
-                ) {
-                    eprintln!(
-                        "{}",
-                        json!({
-                            "component": "termux-orch-relay",
-                            "event": "requests_finished_prune_failed",
-                            "error": error.to_string()
-                        })
-                    );
+                    }
+                }
+                Err(err) => {
+                    failures += 1;
+                    last_error = Some(err);
                 }
             }
+        }
+        if failures > 0 {
+            return Err(last_error.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{failures} pending request row(s) failed or were corrupt"),
+                )
+            }));
         }
         Ok(())
     }

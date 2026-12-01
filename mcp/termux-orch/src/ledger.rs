@@ -658,6 +658,18 @@ pub struct InboxEvent {
     pub data: Value,
 }
 
+#[derive(Debug, Default)]
+pub struct WorkListPartial {
+    pub works: Vec<WorkRecord>,
+    pub unreadable: Vec<(String, String)>,
+}
+
+impl WorkListPartial {
+    pub fn unreadable_ids(&self) -> Vec<String> {
+        self.unreadable.iter().map(|(id, _)| id.clone()).collect()
+    }
+}
+
 pub struct WorkLock {
     _file: File,
 }
@@ -716,8 +728,8 @@ impl Ledger {
     }
 
     pub fn writer_busy(&self, workspace: &Path) -> io::Result<bool> {
-        for id in self.list_work_ids()? {
-            let work = self.load_work(&id)?;
+        let partial = self.list_works_partial()?;
+        for work in &partial.works {
             if work.participants.iter().any(|p| {
                 !p.is_terminal()
                     && p.write_workspace
@@ -726,6 +738,15 @@ impl Ledger {
             }) {
                 return Ok(true);
             }
+        }
+        if !partial.unreadable.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cannot verify writer exclusivity with unreadable Work(s): {}",
+                    partial.unreadable_ids().join(", ")
+                ),
+            ));
         }
         Ok(false)
     }
@@ -821,20 +842,33 @@ impl Ledger {
         Ok(ids)
     }
 
-    pub fn list_works(&self) -> io::Result<Vec<WorkRecord>> {
-        let mut out = Vec::new();
+    pub fn list_works_partial(&self) -> io::Result<WorkListPartial> {
+        let mut works = Vec::new();
+        let mut unreadable = Vec::new();
         for id in self.list_work_ids()? {
-            let rec = self.load_work(&id).map_err(|err| {
-                io::Error::new(err.kind(), format!("cannot read Work {id}: {err}"))
-            })?;
-            out.push(rec);
+            match self.load_work(&id) {
+                Ok(rec) => works.push(rec),
+                Err(err) => unreadable.push((id, err.to_string())),
+            }
         }
-        out.sort_by(|a, b| {
+        works.sort_by(|a, b| {
             b.updated_at_unix
                 .cmp(&a.updated_at_unix)
                 .then_with(|| a.work_id.cmp(&b.work_id))
         });
-        Ok(out)
+        Ok(WorkListPartial { works, unreadable })
+    }
+
+    #[allow(dead_code)]
+    pub fn list_works(&self) -> io::Result<Vec<WorkRecord>> {
+        let partial = self.list_works_partial()?;
+        if let Some((first, err)) = partial.unreadable.first() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot read Work {first}: {err}"),
+            ));
+        }
+        Ok(partial.works)
     }
 
     pub fn write_checkpoint(&self, work_id: &str, markdown: &str) -> io::Result<()> {

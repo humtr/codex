@@ -35,10 +35,12 @@ impl OrchMcpHandler {
                     .unwrap_or_else(|error| fail("operation_status_failed", error.to_string()))
             }
             "relay_status" => {
-                let works = match self.ledger.list_works() {
-                    Ok(works) => works,
+                let partial = match self.ledger.list_works_partial() {
+                    Ok(p) => p,
                     Err(err) => return fail("ledger_read_failed", err.to_string()),
                 };
+                let unreadable = partial.unreadable_ids();
+                let works = partial.works;
                 let active = works.iter().filter(|w| !w.is_terminal()).count();
                 let active_chatgpt: usize = works
                     .iter()
@@ -55,6 +57,8 @@ impl OrchMcpHandler {
                 json!({
                     "state": "ok",
                     "state_root": self.ledger.root().display().to_string(),
+                    "partial": !unreadable.is_empty(),
+                    "unreadable_work_ids": unreadable,
                     "total_works": works.len(),
                     "active_works": active,
                     "active_chatgpt_workers": active_chatgpt,

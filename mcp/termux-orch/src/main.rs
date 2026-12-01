@@ -198,20 +198,23 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let works = match ledger.list_works() {
-                Ok(works) => works,
+            let partial = match ledger.list_works_partial() {
+                Ok(p) => p,
                 Err(err) => {
                     eprintln!("termux-orch status: {err}");
                     std::process::exit(1);
                 }
             };
-            let active = works.iter().filter(|w| !w.is_terminal()).count();
+            let unreadable = partial.unreadable_ids();
+            let active = partial.works.iter().filter(|w| !w.is_terminal()).count();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "state_root": root.display().to_string(),
-                    "total_works": works.len(),
+                    "partial": !unreadable.is_empty(),
+                    "unreadable_work_ids": unreadable,
+                    "total_works": partial.works.len(),
                     "active_works": active
                 }))
                 .unwrap()
