@@ -2816,22 +2816,15 @@
     const committedMsgText = new Map();
     const activeExtItemId = new Map();
     const activeExtFullText = new Map();
-    const committedCommentaryTexts = new Set();
-    let lastCommittedCommentary = "";
     let suffixSeq = 0;
 
-    const noteCommittedCommentary = (text) => {
-      const norm = typeof text === "string" ? text.trim() : "";
-      if (norm) {
-        committedCommentaryTexts.add(norm);
-        lastCommittedCommentary = norm;
-      }
+    const publishText = (item) => {
+      if (!item.text) return;
+      emitStream({
+        kind: "item_upsert", item_id: item.id, item_kind: item.kind,
+        text: item.text, committed: item.committed, streamable: Boolean(item.streamable),
+      });
     };
-
-    const publishText = (item) => emitStream({
-      kind: "item_upsert", item_id: item.id, item_kind: item.kind,
-      text: item.text, committed: item.committed, streamable: Boolean(item.streamable),
-    });
     const commitText = (item) => {
       item.committed = true;
       if (item.kind === "reasoning_summary") noteCommittedReasoning(item.text);
@@ -2848,7 +2841,6 @@
             committedMsgText.set(item.msgKey, item.text);
           }
         }
-        noteCommittedCommentary(item.text);
       }
       publishText(item);
     };
@@ -2873,21 +2865,19 @@
           // promoted to append-only, its published phase cannot change.
           turn.items.delete(item.id);
           emitStream({kind:"item_remove",item_id:item.id});
-          if (turn.messageId === item.msgKey) turn.messageId = null;
           item.kind = "commentary";
           item.id = `commentary:${item.msgKey}`;
           changedAnswer = true;
           if (turn.items.has(item.id)) continue;
           turn.items.set(item.id,item);
         }
-        if (item.kind === "commentary" && committedCommentaryTexts.has(item.text.trim())) removeDraft(item);
-        else commitText(item);
+        commitText(item);
       }
       if (changedAnswer) syncDerivedAssistantText();
     };
 
     const upsertTextItem = (itemId, itemKind, rawText, committed, msgKey = null,
-      promoteInterimAnswer = false, eligible = false) => {
+      promoteInterimAnswer = false, eligible = false, messageId = null) => {
       if (candidate && typeof rawText === "string" && rawText.length > MAX_TEXT_CHARS) {
         turn.error = { code: "native_content_bound", detail: "candidate output exceeds supported item length" };
         return;
@@ -2895,30 +2885,25 @@
       const text = truncate(rawText);
       const existing = turn.items.get(itemId);
       if (existing?.committed) return;
-      if (!text) { removeDraft(existing); return; }
+      if (!text && itemKind !== "answer") { removeDraft(existing); return; }
       if (msgKey !== null) commitPriorItemsForNewMessage(msgKey, promoteInterimAnswer);
       if (itemKind === "reasoning_summary" && !existing && isDuplicateReasoning(text)) return;
-      if (itemKind === "commentary" && committed && committedCommentaryTexts.has(text.trim())) {
-        removeDraft(existing);
-        return;
-      }
       const extendsPrior = existing?.kind === itemKind && text.startsWith(existing.text);
       const revised = existing?.streamable && (!extendsPrior || (!eligible && !committed));
       if (revised && itemKind !== "answer") {
         removeDraft(existing);
         return;
       }
-      // Retain the latest raw answer and its already-published phase. Rust
-      // holds non-append revisions until settlement and checks the projection.
-      // A native message can finish before the turn, then receive a fuller
-      // snapshot. Answers stay one append-only stream until onComplete;
-      // only the turn owner commits them. Commentary/summaries retain their
+      // Answers retain their latest raw snapshot until onComplete. A finished
+      // native message is not turn completion; Responses buffers these answer
+      // snapshots until final publication. Commentary and summaries keep their
       // existing per-message completion contract.
       const finalCommit = committed && itemKind !== "answer";
-      const streamable = Boolean(existing?.streamable || (!finalCommit && eligible &&
+      const streamable = Boolean(existing?.streamable || (text && !finalCommit && eligible &&
         (committed || (extendsPrior && text.length > existing.text.length))));
       if (existing && existing.kind === itemKind && existing.text === text && !committed && existing.streamable === streamable) return;
-      const item = { id: itemId, kind: itemKind, text, committed: Boolean(finalCommit), msgKey, streamable };
+      const item = { id: itemId, kind: itemKind, text, committed: Boolean(finalCommit), msgKey, streamable,
+        ...(itemKind === "answer" ? {messageId:modelToken(messageId) || existing?.messageId || null} : {}) };
       turn.items.set(itemId, item);
       if (finalCommit) commitText(item);
       else publishText(item);
@@ -2926,9 +2911,16 @@
 
     const syncDerivedAssistantText = () => {
       const answers = [];
+      let messageId = null;
       for (const item of turn.items.values()) {
-        if (item.kind === "answer" && item.text) answers.push(item.text);
+        if (item.kind !== "answer") continue;
+        if (item.text) answers.push(item.text);
+        if (item.messageId) messageId = item.messageId;
       }
+      // The accepted answer item owns both its bytes and public identity.
+      // A qualified empty final can retain its ID for exact readback; a
+      // rejected/private snapshot never creates a second recovery candidate.
+      turn.messageId = messageId;
       turn.assistantText = truncate(answers.join("\n\n"));
     };
 
@@ -2949,10 +2941,6 @@
       const msgKey = String(msg.id || turn.messageId || `anon_${turn.items.size}`);
       const msgCommitted = isMessageCommitted(msg);
       const projection = publicMessageKind(msg);
-      const answer=completedPublicAnswer(msg);
-      if (answer && !turn.publicOutputUnavailable && !turn.error) {
-        turn.messageId = answer.message_id;
-      }
       if (!projection || projection.kind === "user") {
         // A later hidden or internal snapshot must not be promoted by the
         // generic draft/settlement path. Published visibility contradictions
@@ -2968,12 +2956,7 @@
             }
             turn.items.delete(item.id);
           }
-          if (turn.publicOutputUnavailable) {
-            turn.items.clear();
-            turn.messageId = null;
-          } else if (turn.messageId === msg.id) {
-            turn.messageId = null;
-          }
+          if (turn.publicOutputUnavailable) turn.items.clear();
           syncDerivedAssistantText();
         }
         return;
@@ -3043,18 +3026,18 @@
           upsertTextItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], titleCommitted, msgKey, false, true);
         }
       }
-      const raw = extractRawPartsText(msg);
+      const raw = extractRawPartsText(msg) ??
+        (kind === "answer" && completedPublicAnswer(msg) ? "" : null);
       if (raw === null) return;
       if (candidate && raw.length > MAX_TEXT_CHARS) {
         turn.error = { code: "native_content_bound", detail: "candidate answer exceeds supported item length" };
         return;
       }
-      if (msg.id && kind === "answer") turn.messageId = msg.id;
       if (kind === "answer") {
         // One answer identity owns every complete snapshot. Earlier public
         // commentary is a separate phase, never a prefix to subtract here.
         upsertTextItem(`answer:${msgKey}`,kind,raw,msgCommitted,msgKey,true,
-          msgCommitted || msg.channel === "final");
+          msgCommitted || msg.channel === "final", msg.id);
         syncDerivedAssistantText();
         return;
       }
@@ -3062,7 +3045,6 @@
       // Commentary already delivered before more work is append-only. Its
       // incremental extensions do not own or truncate a later final answer.
       removeDraft(turn.items.get(`answer:${msgKey}`));
-      if (turn.messageId === msgKey) turn.messageId = null;
       syncDerivedAssistantText();
       const priorCommitted = committedMsgText.get(msgKey);
       if (priorCommitted !== undefined) {
@@ -3153,10 +3135,11 @@
 
     const settleItems = () => {
       const pending = Array.from(turn.items.values());
-      for (const item of pending) {
-        if (!item.committed) {
-          commitText(item);
-        }
+      // Progress belongs before the final answer even when both settle in
+      // this callback. The one turn boundary commits answers after progress.
+      for (const item of [...pending.filter(i => i.kind !== "answer"),
+                          ...pending.filter(i => i.kind === "answer")]) {
+        if (!item.committed) commitText(item);
       }
       emitStream({
         kind: "turn_completed",
@@ -3383,7 +3366,8 @@
         ? await observeHistoricalNative(turn.settlement,null,laneId,turn.chatId,false) : null;
       if (rd?.output_unavailable === false && typeof rd.assistant_text === "string" && rd.assistant_text.trim()) {
         const fid = `answer:${turn.settlement.message_id}`;
-        turn.items.set(fid, {id:fid,kind:"answer",text:rd.assistant_text,committed:true});
+        turn.items.set(fid, {id:fid,kind:"answer",text:rd.assistant_text,committed:true,
+          msgKey:turn.settlement.message_id,messageId:turn.settlement.message_id});
         syncDerivedAssistantText();
       } else {
         // A native receipt proves cessation, not a successful blank reply.

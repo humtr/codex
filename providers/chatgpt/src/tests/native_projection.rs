@@ -145,6 +145,19 @@ async fn full_native_answer_survives_tools_and_private_completion_in_json_and_ss
         assert_eq!(response["status"], "completed");
         assert_eq!(answer(&response), fixture["expected"].as_str().unwrap());
         if stream {
+            let last_message = frames
+                .iter()
+                .rev()
+                .find(|frame| {
+                    frame["type"] == "response.output_item.done"
+                        && frame["item"]["type"] == "message"
+                })
+                .unwrap();
+            assert_eq!(last_message["item"]["phase"], "final_answer");
+            assert_eq!(
+                last_message["item"]["content"][0]["text"],
+                fixture["expected"]
+            );
             assert!(frames
                 .iter()
                 .any(|frame| frame["type"] == "response.output_text.delta"
@@ -154,24 +167,17 @@ async fn full_native_answer_survives_tools_and_private_completion_in_json_and_ss
 }
 
 #[tokio::test]
-async fn published_native_answer_rewrite_reports_failure_and_never_repeats_effect() {
+async fn native_answer_revisions_are_not_published_before_turn_completion() {
     let fixture = native_fixture("rewritten_answer");
-    let (response, frames) = run_response(&fixture, true, false).await;
-    assert_eq!(response["status"], "failed");
-    assert_eq!(
-        response["error"]["code"],
-        "chatgpt_output_prefix_inconsistent"
-    );
-    assert!(frames
-        .iter()
-        .any(|frame| frame["delta"] == fixture["initial"]));
-    assert!(!frames
-        .iter()
-        .any(|frame| frame["type"] == "response.completed"));
-    // A buffered JSON response has no published prefix to contradict.
-    let (response, _) = run_response(&fixture, false, false).await;
-    assert_eq!(response["status"], "completed");
-    assert_eq!(answer(&response), fixture["expected"].as_str().unwrap());
+    for stream in [false, true] {
+        let (response, frames) = run_response(&fixture, stream, false).await;
+        assert_eq!(response["status"], "completed");
+        assert_eq!(answer(&response), fixture["expected"].as_str().unwrap());
+        assert!(!frames
+            .iter()
+            .any(|frame| frame["type"] == "response.output_text.delta"
+                && frame["delta"] == fixture["initial"]));
+    }
 }
 
 #[tokio::test]

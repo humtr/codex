@@ -1135,6 +1135,93 @@ mod tests {
     }
 
     #[test]
+    fn progress_streams_while_final_answer_waits_for_settlement() {
+        let mut assembly = TurnAssembly::default();
+        let mut enc = ResponsesEncoder::new("resp_interleaved".into(), "fixture".into());
+        let mut frames = enc.start();
+        let heading = "검토 결과";
+        let answer = "검토 결과\n첫 번째 구현을 실제로 확인했습니다.";
+        assembly.upsert_text(
+            "intro".into(),
+            StreamItemKind::Commentary,
+            heading.into(),
+            ContentState::Committed,
+        );
+        frames.extend(enc.flush_ready(&mut assembly).unwrap());
+        assembly.upsert_text(
+            "answer".into(),
+            StreamItemKind::Answer,
+            heading.into(),
+            ContentState::Streaming,
+        );
+        let prefix = enc.flush_ready(&mut assembly).unwrap();
+        assert!(
+            prefix.is_empty(),
+            "A revisable answer has no published prefix"
+        );
+        frames.extend(prefix);
+        assembly.upsert_text(
+            "answer".into(),
+            StreamItemKind::Answer,
+            answer.into(),
+            ContentState::Committed,
+        );
+        let immutable = enc.flush_ready(&mut assembly).unwrap();
+        assert!(
+            immutable.is_empty(),
+            "No Answer frames before turn settlement"
+        );
+        frames.extend(immutable);
+        // A later callback must be delivered without taking ownership of the
+        // buffered answer or becoming Core's final stored message.
+        assembly.upsert_text(
+            "late-progress".into(),
+            StreamItemKind::Commentary,
+            "후속 검증 중".into(),
+            ContentState::Committed,
+        );
+        let progress = enc.flush_ready(&mut assembly).unwrap();
+        assert!(progress
+            .iter()
+            .any(|frame| frame["type"] == "response.output_item.done"
+                && frame["item"]["phase"] == "commentary"));
+        frames.extend(progress);
+        assert!(enc.flush_ready(&mut assembly).unwrap().is_empty());
+        let (final_frames, response) = enc
+            .finish(&mut assembly, &json!({}), &OutputFormat::Text)
+            .unwrap();
+        frames.extend(final_frames);
+        let completed: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["type"] == "response.output_item.done")
+            .collect();
+        assert_eq!(completed.len(), 3);
+        assert_eq!(completed.last().unwrap()["item"]["phase"], "final_answer");
+        assert_eq!(
+            completed.last().unwrap()["item"]["content"][0]["text"],
+            answer
+        );
+        for frame in completed {
+            let index = frame["output_index"].as_u64().unwrap() as usize;
+            assert_eq!(frame["item"], response["output"][index]);
+        }
+        let replay = crate::stream::replay_public_response(&response).unwrap();
+        let replay_frames: Vec<Value> = replay
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let replay_last = replay_frames
+            .iter()
+            .rev()
+            .find(|frame| frame["type"] == "response.output_item.done")
+            .unwrap();
+        assert_eq!(replay_last["item"]["phase"], "final_answer");
+        assert_eq!(replay_last["item"]["content"][0]["text"], answer);
+        assert_eq!(replay_frames.last().unwrap()["response"], response);
+    }
+
+    #[test]
     fn presentation_deltas_match_all_settled_frames_and_json() {
         let raw = "Start 한국어 ✅ <badge color=\"success\">Ready</badge> and `Vec<T>` end.";
         let expected = crate::presentation::render_for_codex_tui(raw);
@@ -1198,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settlement_keeps_unpublished_strict_answer_suffix() {
+    fn legacy_settlement_publishes_the_complete_answer_once() {
         let mut enc = ResponsesEncoder::new("resp_legacy".into(), "gpt-6-2".into());
         let mut assembly = TurnAssembly::default();
         assembly.upsert_text(
@@ -1207,14 +1294,18 @@ mod tests {
             "Start".into(),
             ContentState::Streaming,
         );
-        let frames = enc.flush_ready(&mut assembly).unwrap();
-        assert!(frames.iter().any(|f| f["delta"] == "Start"));
+        assert!(enc.flush_ready(&mut assembly).unwrap().is_empty());
         let settled = json!({"state": "settled", "assistant_text": "Start and finish."});
         assembly.reconcile_settled(&settled).unwrap();
         let (frames, response) = enc
             .finish(&mut assembly, &settled, &OutputFormat::Text)
             .unwrap();
-        assert!(frames.iter().any(|f| f["delta"] == " and finish."));
+        let deltas: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["type"] == "response.output_text.delta")
+            .collect();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0]["delta"], "Start and finish.");
         assert_eq!(
             response["output"][0]["content"][0]["text"],
             "Start and finish."
@@ -1222,11 +1313,11 @@ mod tests {
     }
 
     #[test]
-    fn settled_answer_revision_checks_the_published_projection() {
-        for (raw, settled_text, succeeds) in [
-            ("Start <badge", "Start <bold>Done</bold>", true),
-            ("Original", "Revised", false),
-            ("Original", "", false),
+    fn settled_answer_revisions_replace_only_unpublished_drafts() {
+        for (raw, settled_text, expected) in [
+            ("Start <badge", "Start <bold>Done</bold>", "Start **Done**"),
+            ("Original", "Revised", "Revised"),
+            ("Original", "", ""),
         ] {
             let mut enc = ResponsesEncoder::new("resp_revised".into(), "gpt-6-2".into());
             let mut assembly = TurnAssembly::default();
@@ -1236,11 +1327,7 @@ mod tests {
                 raw.into(),
                 ContentState::Streaming,
             );
-            let frames = enc.flush_ready(&mut assembly).unwrap();
-            assert!(frames
-                .iter()
-                .any(|f| f["type"] == "response.output_text.delta"));
-            // Mutable rewrite must not commit the old raw draft.
+            assert!(enc.flush_ready(&mut assembly).unwrap().is_empty());
             assembly.upsert_text(
                 "a".into(),
                 StreamItemKind::Answer,
@@ -1255,19 +1342,19 @@ mod tests {
             };
             let settled = json!({"state":"settled","items":items});
             assembly.reconcile_settled(&settled).unwrap();
-            let result = enc.finish(&mut assembly, &settled, &OutputFormat::Text);
-            if succeeds {
-                let (_, response) = result.unwrap();
-                assert_eq!(
-                    response["output"][0]["content"][0]["text"],
-                    "Start **Done**"
-                );
-            } else {
-                assert_eq!(
-                    result.unwrap_err().code,
-                    "chatgpt_output_prefix_inconsistent"
-                );
-            }
+            let (frames, response) = enc
+                .finish(&mut assembly, &settled, &OutputFormat::Text)
+                .unwrap();
+            assert_eq!(response["output"].as_array().unwrap().len(), 1);
+            assert_eq!(response["output"][0]["phase"], "final_answer");
+            assert_eq!(response["output"][0]["content"][0]["text"], expected);
+            let text: String = frames
+                .iter()
+                .filter(|frame| frame["type"] == "response.output_text.delta")
+                .map(|frame| frame["delta"].as_str().unwrap())
+                .collect();
+            assert_eq!(text, expected);
+            assert_eq!(frames.last().unwrap()["response"], response);
         }
     }
 

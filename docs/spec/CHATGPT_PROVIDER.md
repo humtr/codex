@@ -340,21 +340,19 @@ product's final normal-delivery path.
     messages through `onDecodedEvent` as the single authoritative stream path
     (with an `onUpdate` fallback only when `onDecodedEvent` has not fired).
   - Messages are normalized per item ID and semantic channel (`reasoning_summary`,
-    `commentary`, and `answer`), distinguishing uncommitted `Mutable` snapshots
-    (`in_progress`) from append-only `Streaming` prefixes and `Committed`
-    outputs. Public answers commit once at successful turn completion;
-    a finished native message is a stable prefix, not a second turn boundary.
-    Later snapshots of the same answer update that one item with exact bytes,
-    including across intervening commentary and private messages. A prior
-    pre-tool draft may become commentary while unpublished; a later answer
-    of that native identity still owns its complete text. Commentary suffix
-    bookkeeping never truncates or rewrites the answer. With the current
-    ordered Responses encoder, later progress may queue behind an open answer;
-    activity signals continue and all public items retain their order.
-    Commentary
-    and summaries retain per-message completion (finished status, `end_turn`,
-    finished `thoughts` entries, or turn settlement). Uncommitted snapshot revisions,
-    insertions, or deletions update in-place without failing settled streams.
+    `commentary`, and `answer`). Public summaries may expose an append-only
+    `Streaming` prefix. Commentary commits per message (finished status,
+    `end_turn`, or turn settlement). An answer's Native snapshots remain
+    revisable until the whole Native turn completes; a finished message is not
+    a second turn boundary. The Responses assembly buffers every answer,
+    including an early committed snapshot, until final Native availability and
+    output-format validation. Later snapshots replace the same unpublished
+    answer with exact bytes, including across intervening commentary or private
+    messages. A prior pre-tool draft may become commentary while unpublished;
+    a later answer of that Native identity still owns its complete text.
+    Commentary suffix bookkeeping never truncates or rewrites the answer.
+    Public progress continues while the answer is buffered. Native completion
+    commits remaining progress before answers and ignores later callbacks.
   - Simultaneous `commentary` + `reasoning` + MCP progress passthrough:
     - Public interim progress messages (`channel === "commentary"`,
       `is_thinking_preamble_message === true`, `status === "finished_partial_completion"`,
@@ -362,17 +360,18 @@ product's final normal-delivery path.
       so Codex TUI displays step-by-step progress inline.
       Each ChatGPT message `msgKey` owns at most one canonical text item ID so
       late status updates never duplicate an already-committed message (only
-      genuine strict-suffix extensions emit incremental follow-up items), and
-      `TurnAssembly` suppresses exact duplicate commentary items and repeated
-      commentary prefixes in `final_answer` without discarding unique content.
+      genuine strict-suffix extensions emit incremental follow-up items).
+      `TurnAssembly` respects that identity and does not deduplicate distinct
+      messages by text or strip a commentary prefix from a final answer. A
+      repeated heading or sentence in a different phase remains intact.
     - Remote MCP tool calls and completions observed in the `onDecodedEvent`
       stream (`author.role === "tool"` or assistant calls targeting a remote
       MCP recipient) emit concise live progress summaries (`reasoning_summary`)
       and reset the upstream idle timer (`activity`) so long single-turn
       builds/tests remain visibly active in Codex TUI.
     - Native-first DIL-to-GFM presentation projection (`presentation.rs`):
-      user-visible `commentary` and `final_answer` text uses one source-aware
-      semantic projection for stable streaming prefixes and settled responses.
+      user-visible committed `commentary` and final `answer` text uses one
+      source-aware semantic projection of each complete text item.
       Ordinary Markdown, code, literal and unknown ordinary markup remain
       intact except terminal control characters removed at the display
       projection boundary (line feeds and tabs retained). Recognized display components retain supplied labels, values,
@@ -403,7 +402,12 @@ product's final normal-delivery path.
       identities: an unrelated private node cannot erase a public answer or
       public progress. Only reclassification of the same already published
       message is a visibility contradiction. Retain the public answer's exact
-      identity separately from the terminal native head. Original recovery
+      identity separately from the terminal native head. That identity derives
+      only from the accepted public answer item after the same visibility gate
+      as its text; observing a final-shaped hidden message cannot grant a public
+      recovery ID. An explicitly qualified empty public final may retain its
+      exact ID for authenticated original-message recovery without emitting an
+      empty live text item. Original recovery
       follows that recorded head back to the recorded public message without
       crossing another user/developer input; it never starts at a newer head
       or substitutes another answer. Prepared recovery proves the original
@@ -414,19 +418,20 @@ product's final normal-delivery path.
     non-blocking `LaneMailbox` that coalesces rapid mutable snapshots per item
     without stalling sibling lanes and queues committed/terminal events
     losslessly.
-  - `stream.rs` maintains one authoritative `TurnAssembly` (`Mutable`,
-    `Streaming`, `Committed`) and one `ResponsesEncoder` that emits immutable
-    Responses frames for committed items and explicitly stable append-only
-    prefixes. Arbitrary mutable snapshots remain buffered. The page driver
-    retains the authoritative visible answer through raw revisions; Rust
-    does not commit a stale answer when a mutable rewrite is received. The
-    already published projection, rather than the raw draft, governs final
-    prefix consistency. The existing reasoning-summary freeze is unchanged.
-    For presentation, buffer only incomplete render units; subsequent
-    ordinary prose must stream once ambiguity is resolved. A settled strict
-    extension must retain every projected byte already emitted and add the
-    remaining suffix. A projection inconsistency at settlement fails explicitly
-    instead of silently committing truncated output. If a remote turn settles
+  - `stream.rs` maintains one authoritative `TurnAssembly` and one
+    `ResponsesEncoder` with one open output item, matching the Core consumer.
+    Public reasoning prefixes and committed commentary can stream immediately;
+    answers publish only after Native completion and final validation, after
+    all progress items. This deliberately delays the first final-answer text
+    until turn completion. It prevents late progress from becoming Core's
+    final stored message or output file and permits unpublished answer revisions
+    without an artificial published-prefix failure. SSE item announcement,
+    completion, stored `response.output`, exact replay and the next input prefix
+    share one order. Historical responses retain their recorded order; replay
+    does not rewrite an old receipt to adopt a new presentation policy.
+    The existing append-only reasoning-summary freeze remains in force. A
+    genuine inconsistency in already-published output fails explicitly instead
+    of silently committing truncated output. If a remote turn settles
     but publication fails, the existing thread binding persists its account,
     project, admitted selection evidence, remote head and submitted input digest
     with output_unavailable,
@@ -436,8 +441,8 @@ product's final normal-delivery path.
     can continue on the recorded remote head. Background utility text
     (including the upstream `thread_title` source), explicit compaction
     summaries (the same normalized metadata fields used for utility
-    classification), and JSON-format responses bypass presentation and visible-text
-    deduplication across distinct message items. Compaction and
+    classification), and JSON-format responses bypass presentation. All modes
+    preserve content across distinct message items. Compaction and
     ordinary structured requests retain their existing session routing and
     persistence. `text.format` supports `text`, `json_object`, and `json_schema`.
     The format is bounded to 64 KiB and validated before native or project

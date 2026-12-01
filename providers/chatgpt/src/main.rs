@@ -2371,19 +2371,28 @@ db.close()
             "state": "settled",
             "reasoning_summary": "Visible summary",
             "assistant_text": "Final answer",
-            "items": [{"id":"r","kind":"reasoning_summary","text":"Visible summary"}, {"id":"a","kind":"answer","text":"Final answer"}],
+            "items": [
+                {"id":"r","kind":"reasoning_summary","text":"Visible summary"},
+                {"id":"c","kind":"commentary","text":"Checking files"},
+                {"id":"a","kind":"answer","text":"Final answer"},
+                {"id":"late","kind":"commentary","text":"Checking final result"}
+            ],
             "test_snapshots": [
                 {"item_id":"r","kind":"reasoning","text":"Visible","committed":false,"streamable":true,"delay_ms":1000},
                 {"item_id":"r","kind":"reasoning","text":"Visible summary","committed":false,"streamable":true,"delay_ms":1000},
                 {"item_id":"r","kind":"reasoning","text":"Visible summary","committed":true,"delay_ms":1000},
+                {"item_id":"c","kind":"commentary","text":"Checking files","committed":true,"delay_ms":1000},
                 {"item_id":"a","kind":"answer","text":"Final","committed":false,"streamable":true,"delay_ms":1000},
-                {"item_id":"a","kind":"answer","text":"Final answer","committed":false,"streamable":true,"delay_ms":1000},
-                {"item_id":"a","kind":"answer","text":"Final answer","committed":true,"delay_ms":250000}
+                {"item_id":"a","kind":"answer","text":"Final answer","committed":true,"delay_ms":1000},
+                {"item_id":"late","kind":"commentary","text":"Checking final result","committed":true,"delay_ms":250000}
             ]
         }));
+        // MockDriver emits each snapshot before its delay and returns the
+        // native result only after all delays: the reply settles at 256 s.
+        let settled_at = Duration::from_secs(256);
         let start = tokio::time::Instant::now();
         let response = crate::responses::handle_responses(
-            driver,
+            driver.clone(),
             &Default::default(),
             &Default::default(),
             Arc::new(Default::default()),
@@ -2409,17 +2418,63 @@ db.close()
                 .unwrap()
                 .0
         };
-        assert!(time("response.reasoning_summary_text.delta") < time("response.output_text.delta"));
-        assert!(time("response.output_text.delta") < time("response.completed"));
-        assert!(time("response.completed") >= Duration::from_secs(250));
-        for kind in [
-            "response.reasoning_summary_text.delta",
-            "response.output_text.delta",
+        let summaries: Vec<_> = observed
+            .iter()
+            .filter(|(_, event)| event["type"] == "response.reasoning_summary_text.delta")
+            .collect();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].1["delta"], "Visible");
+        assert_eq!(summaries[1].1["delta"], " summary");
+        assert!(summaries[0].0 < Duration::from_secs(1));
+        assert!(summaries[1].0 >= Duration::from_secs(1));
+        assert!(summaries[1].0 < Duration::from_secs(2));
+        for (text, scheduled_at) in [
+            ("Checking files", Duration::from_secs(3)),
+            ("Checking final result", Duration::from_secs(6)),
         ] {
-            let deltas: Vec<_> = observed.iter().filter(|(_, e)| e["type"] == kind).collect();
-            assert_eq!(deltas.len(), 2);
-            assert!(deltas[1].0 < time("response.completed"));
+            let (at, event) = observed
+                .iter()
+                .find(|(_, event)| {
+                    event["type"] == "response.output_item.done"
+                        && event["item"]["phase"] == "commentary"
+                        && event["item"]["content"][0]["text"] == text
+                })
+                .unwrap();
+            assert!(*at >= scheduled_at);
+            assert!(*at < scheduled_at + Duration::from_secs(1));
+            assert!(*at < settled_at);
+            assert_eq!(event["item"]["status"], "completed");
         }
+        let answers: Vec<_> = observed
+            .iter()
+            .filter(|(_, event)| {
+                event["type"] == "response.output_item.added"
+                    && event["item"]["phase"] == "final_answer"
+            })
+            .collect();
+        assert_eq!(answers.len(), 1);
+        assert!(answers[0].0 >= settled_at);
+        let answer_id = &answers[0].1["item"]["id"];
+        let answer_deltas: Vec<_> = observed
+            .iter()
+            .filter(|(_, event)| {
+                event["type"] == "response.output_text.delta" && &event["item_id"] == answer_id
+            })
+            .collect();
+        assert_eq!(answer_deltas.len(), 1);
+        assert_eq!(answer_deltas[0].1["delta"], "Final answer");
+        assert!(answer_deltas[0].0 >= settled_at);
+        assert!(time("response.completed") >= answer_deltas[0].0);
+        let last_message = observed
+            .iter()
+            .rev()
+            .find(|(_, event)| {
+                event["type"] == "response.output_item.done" && event["item"]["type"] == "message"
+            })
+            .unwrap();
+        assert_eq!(last_message.1["item"]["phase"], "final_answer");
+        assert_eq!(last_message.1["item"]["content"][0]["text"], "Final answer");
+        assert_eq!(observed.last().unwrap().1["type"], "response.completed");
         let response = &observed.last().unwrap().1["response"];
         assert!(response["usage"]["input_tokens"].as_u64().unwrap() > 0);
         assert!(response["usage"]["output_tokens"].as_u64().unwrap() > 0);
@@ -2427,6 +2482,12 @@ db.close()
         for (index, (_, event)) in observed.iter().enumerate() {
             assert_eq!(event["sequence_number"], index);
         }
+        assert_eq!(
+            driver
+                .fixture_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     #[tokio::test]
@@ -2656,11 +2717,18 @@ env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }
         let driver = MockDriver::new(json!({
             "state":"settled", "reasoning_summary":"VISIBLE_FIXTURE_SUMMARY",
             "assistant_text":raw, "test_delay_ms":450,
-            "test_snapshots":[{"kind":"reasoning","text":"VISIBLE_FIXTURE_SUMMARY"},
-                              {"kind":"answer","text":raw}]
+            "items":[{"id":"r","kind":"reasoning_summary","text":"VISIBLE_FIXTURE_SUMMARY"},
+                     {"id":"a","kind":"answer","text":raw},
+                     {"id":"c","kind":"commentary","text":"PROGRESS_IS_NOT_THE_FINAL_ANSWER"}],
+            "test_snapshots":[
+                {"item_id":"r","kind":"reasoning","text":"VISIBLE_FIXTURE_SUMMARY"},
+                {"item_id":"a","kind":"answer","text":"VISIBLE_FIXTURE_ANSWER ","committed":false,"streamable":true},
+                {"item_id":"a","kind":"answer","text":raw,"committed":true},
+                {"item_id":"c","kind":"commentary","text":"PROGRESS_IS_NOT_THE_FINAL_ANSWER","committed":true}]
         }));
         let router = original_fixture_router(store.clone(), driver.clone(), history);
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let answer_file = root.join("answer.md");
         let output = tokio::time::timeout(
             Duration::from_secs(24),
             core_command()
@@ -2671,8 +2739,10 @@ env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }
                     "--skip-git-repo-check",
                     "-s",
                     "danger-full-access",
-                    "Run the streaming fixture",
                 ])
+                .arg("-o")
+                .arg(&answer_file)
+                .arg("Run the streaming fixture")
                 .output(),
         )
         .await
@@ -2707,6 +2777,18 @@ env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }
                 })),
             "{stdout}"
         );
+        let expected = crate::presentation::render_for_codex_tui(raw);
+        assert_eq!(std::fs::read_to_string(&answer_file).unwrap(), expected);
+        let messages: Vec<_> = items
+            .iter()
+            .filter(|item| {
+                item["type"] == "item.completed" && item["item"]["type"] == "agent_message"
+            })
+            .collect();
+        assert!(messages
+            .iter()
+            .any(|item| item["item"]["text"] == "PROGRESS_IS_NOT_THE_FINAL_ANSWER"));
+        assert_eq!(messages.last().unwrap()["item"]["text"], expected);
         let sessions = std::process::Command::new("rg")
             .args(["-l", "VISIBLE_FIXTURE_SUMMARY"])
             .arg(home.join("sessions"))
@@ -5056,13 +5138,15 @@ env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let threads = Arc::new(crate::responses::ResponseThreadMap::open(&dir).unwrap());
+        // Native visibility can contradict a public summary that already
+        // streamed. Native completion still stands when publication is refused.
         let driver = MockDriver::new(json!({
             "state":"settled", "chat_id":"conv-revised", "account_id":"acct-revised",
-            "remote_head":"head-revised",
+            "remote_head":"head-revised", "output_unavailable":true,
             "items":[{"id":"a","kind":"answer","text":"Revised"}],
             "test_delay_ms":5,
             "test_snapshots":[
-                {"item_id":"a","kind":"answer","text":"Original","committed":false,"streamable":true},
+                {"item_id":"r","kind":"reasoning_summary","text":"Original","committed":false,"streamable":true},
                 {"item_id":"a","kind":"answer","text":"Revised","committed":true}
             ]
         }));
@@ -5088,7 +5172,9 @@ env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }
             .filter_map(|line| line.strip_prefix("data: "))
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert!(events.iter().any(|e| e["delta"] == "Original"));
+        assert!(events.iter().any(|e| {
+            e["type"] == "response.reasoning_summary_text.delta" && e["delta"] == "Original"
+        }));
         assert!(!events.iter().any(|e| e["type"] == "response.completed"));
         let failed: Vec<_> = events
             .iter()
@@ -5097,7 +5183,7 @@ env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }
         assert_eq!(failed.len(), 1);
         assert_eq!(
             failed[0]["response"]["error"]["code"],
-            "chatgpt_output_prefix_inconsistent"
+            "original_output_unavailable"
         );
         let failed_id = failed[0]["response"]["id"].as_str().unwrap();
         let entry = threads.get("session:projection-fixture").unwrap();
@@ -5145,6 +5231,24 @@ env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }
             assert_eq!(err.code, code);
             assert!(driver.last_send.lock().unwrap().is_none());
         }
+        assert_eq!(
+            driver
+                .fixture_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            driver
+                .fixture_stops
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        // A distinct authorized turn has visible output. Keep the same mock
+        // result and native identity, clearing only this turn's visibility
+        // refusal. The persisted failed binding still authorizes continuation.
+        let mut next_reply = driver.reply.clone();
+        next_reply["output_unavailable"] = json!(false);
+        let next_driver = MockDriver::new(next_reply);
         let mut next = body;
         next["stream"] = json!(false);
         next["input"]
@@ -5152,7 +5256,7 @@ env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }
             .unwrap()
             .push(json!({"role":"user","content":"Continue after inspecting remote turn"}));
         let response = crate::responses::handle_responses(
-            driver.clone(),
+            next_driver.clone(),
             &Default::default(),
             &history,
             threads.clone(),
@@ -5162,7 +5266,7 @@ env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }
         .await
         .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let sent = driver.last_send.lock().unwrap().clone().unwrap();
+        let sent = next_driver.last_send.lock().unwrap().clone().unwrap();
         assert_eq!(sent["chat_id"], "conv-revised");
         assert_eq!(sent["expected_account_id"], "acct-revised");
         assert_eq!(sent["project_id"], "g-p-revised");
@@ -5181,6 +5285,18 @@ env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }
                 .native
                 .unwrap()
                 .output_unavailable
+        );
+        assert_eq!(
+            next_driver
+                .fixture_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            driver
+                .fixture_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
         drop(threads);
         std::fs::remove_dir_all(dir).unwrap();
@@ -5605,7 +5721,7 @@ env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }
     }
 
     #[tokio::test]
-    async fn responses_dedup_commentary_and_render_dil_equivalently_across_stream_and_json() {
+    async fn responses_preserve_distinct_phase_text_and_render_equivalently() {
         let dil_commentary = "## 저장소 상태\n\n<row align=\"center\" gap={2}>\n  <badge color=\"success\">정상</badge>\n  <text color=\"secondary\" size=\"sm\">실제 조회 기준</text>\n</row>";
         let dup_answer = format!(
             "{dil_commentary}\n\nGitHub: <Link url=\"https://github.com/humtr/codex\" title=\"humtr/codex\"/>"
@@ -5676,20 +5792,23 @@ env_http_headers = {{ x-codex-producer-token = "PROVIDER_NATIVE_FIXTURE_TOKEN" }
 
         let stream_out = completed_data["response"]["output"].as_array().unwrap();
         let json_out = json_val["output"].as_array().unwrap();
-        assert_eq!(stream_out.len(), 2);
-        assert_eq!(json_out.len(), 2);
+        assert_eq!(stream_out.len(), 3);
+        assert_eq!(json_out.len(), 3);
         assert_eq!(stream_out[0]["phase"], "commentary");
-        assert_eq!(stream_out[1]["phase"], "final_answer");
+        assert_eq!(stream_out[1]["phase"], "commentary");
+        assert_eq!(stream_out[2]["phase"], "final_answer");
         let c_text = stream_out[0]["content"][0]["text"].as_str().unwrap();
-        let a_text = stream_out[1]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(stream_out[1]["content"][0]["text"], c_text);
+        let a_text = stream_out[2]["content"][0]["text"].as_str().unwrap();
         assert!(c_text.contains("**[✓ 정상]** · *실제 조회 기준*"));
         assert!(!c_text.contains("<row"));
         assert_eq!(
             a_text,
-            "GitHub: [humtr/codex](https://github.com/humtr/codex)"
+            format!("{c_text}\n\nGitHub: [humtr/codex](https://github.com/humtr/codex)")
         );
         assert_eq!(json_out[0]["content"][0]["text"].as_str().unwrap(), c_text);
-        assert_eq!(json_out[1]["content"][0]["text"].as_str().unwrap(), a_text);
+        assert_eq!(json_out[1]["content"][0]["text"].as_str().unwrap(), c_text);
+        assert_eq!(json_out[2]["content"][0]["text"].as_str().unwrap(), a_text);
     }
 
     #[tokio::test]

@@ -33,7 +33,6 @@ fn main() {
     let mut failures = 0;
     for (name, input) in cases {
         let final_text = presentation::render_for_codex_tui(input);
-        let live = presentation::render_stream_prefix(input);
         let lower = final_text.to_ascii_lowercase();
         // Test semantic outcomes independently of the existing implementation.
         // Explicit English "unknown"/"unavailable"/"static" markers are the
@@ -97,40 +96,13 @@ fn main() {
             }
             _ => unreachable!(),
         };
-        // Check each UTF-8 snapshot, not just the final render. Every public
-        // prefix must extend the previous one AND be a prefix of settled text.
-        let mut previous = String::new();
-        let unstable = input
-            .char_indices()
-            .map(|(i, _)| i)
-            .chain(std::iter::once(input.len()))
-            .find(|&i| {
-                let rendered = presentation::render_stream_prefix(&input[..i]);
-                let bad = !rendered.starts_with(&previous) || !final_text.starts_with(&rendered);
-                previous = rendered;
-                bad
-            });
-        // Once a complete ordinary Markdown construct has arrived, subsequent
-        // prose must not wait for upstream settlement. No forced immediate
-        // publication of unresolved DIL is required.
-        let live_required = matches!(
-            name,
-            "ordinary_markdown"
-                | "fenced_code"
-                | "inline_code_then_text"
-                | "ordinary_comparison"
-                | "literal_braces"
-                | "nested_fence"
-        );
-        let passed = semantics && unstable.is_none() && (!live_required || live == final_text);
-        failures += usize::from(!passed);
+        failures += usize::from(!semantics);
         println!(
-            "{} {name}: semantics={semantics}, unstable_at={unstable:?}, live_complete={}",
-            if passed { "PASS" } else { "FAIL" },
-            live == final_text
+            "{} {name}: semantics={semantics}",
+            if semantics { "PASS" } else { "FAIL" }
         );
-        if !passed {
-            println!("  settled={final_text:?}\n  live={live:?}");
+        if !semantics {
+            println!("  settled={final_text:?}");
         }
     }
     println!("{} / {} cases passed", cases.len() - failures, cases.len());

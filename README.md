@@ -60,6 +60,13 @@ the existing picker cannot be established. Never infer selection from an
 assistant reply or replay an uncertain send. See [open gaps](docs/ROADMAP.md)
 and [Orch delivery](docs/spec/ORCHESTRATION.md).
 
+With `codex -p chatgpt`, public progress messages and reasoning summaries can
+appear while the Native turn is running. The Provider holds the final answer
+until Native completion and validation, then sends it last so the CLI's final
+message and `-o` output file contain the answer. This means the first final-answer
+text appears later than progress. Content repeated across a progress message
+and the final answer is retained.
+
 For a project that routinely needs background execution, add a short routing
 rule to its local Codex instructions. Have the model use the registered
 `termux-orch` MCP when the user asks for work to continue after the session

@@ -1903,14 +1903,15 @@ test("prepared and ordinary completions recover only their exact public head wit
       ...(candidate ? {native_candidate:{parent_message_id:"original-parent",
         messages:[{id:"original-input",role:"user",parts:["Owned mock input"]}]}} : {prompt:"Owned mock input"})});
     await started;
-    // An earlier unprojectable snapshot does not make its private bytes public.
-    // The conservative live classifier keeps them out; recovery must consult
-    // the exact authenticated saved head rather than relaxing that classifier.
+    // A private snapshot cannot itself grant a readback identity. The later
+    // explicitly public empty final owns that identity; only its exact saved
+    // body can fill the missing content under the original account and branch.
     callbacks.onDecodedEvent({update:{type:"message",conversationId:"original-chat",
       message:{...final,channel:"analysis",status:"in_progress",end_turn:false,
         content:{content_type:"text",parts:["PRIVATE_MUST_NOT_LEAK"]}}}});
     callbacks.onDecodedEvent({update:{type:"message",conversationId:"original-chat",
-      message:{...final,...(scenario === "private_terminal" ? {metadata:{is_visually_hidden_from_conversation:true}} : {})}}});
+      message:{...final,content:{content_type:"text",parts:[""]},
+        metadata:scenario === "private_terminal" ? {is_visually_hidden_from_conversation:true} : {is_user_visible:true}}}});
     if (tail) callbacks.onDecodedEvent({update:{type:"message",conversationId:"original-chat",
       message:{...final,id:"private-tail",channel:"analysis",content:{content_type:"text",parts:["PRIVATE_TAIL"]}}}});
     readingFinal = true;
@@ -1941,6 +1942,118 @@ test("prepared and ordinary completions recover only their exact public head wit
       assert.ok(!JSON.stringify(result).includes(marker),scenario);
       assert.ok(!JSON.stringify(env.streamUpdates).includes(marker),scenario);
     }
+  }
+});
+
+test("a denied public identity cannot authorize live or historical fallback when metadata disappears",async()=>{
+  for (const candidate of [false,true]) for (const metadata of [
+    {is_visually_hidden_from_conversation:true},
+    {is_user_visible:false},
+    {summary_type:"raw_cot"},
+  ]) for (const successor of [false,true]) {
+    let reads=0;
+    const hidden={id:"denied-answer",author:{role:"assistant"},recipient:"all",channel:"final",
+      status:"finished_successfully",end_turn:true,
+      content:{content_type:"text",parts:["SYNTHETIC_PRIVATE_MUST_STAY_PRIVATE"]}};
+    const visible={...hidden,id:"public-successor",content:{content_type:"text",parts:["Independent public answer"]}};
+    const apiMap={"GET /backend-api/me":{status:200,body:{id:"owner-user",account_id:"owner-account"}},
+      "GET /backend-api/conversation/privacy-chat":{status:200,body:()=>{
+        reads++;
+        return {conversation_id:"privacy-chat",current_node:successor?visible.id:hidden.id,gizmo_id:null,
+          mapping:{[hidden.id]:{parent:null,message:hidden},[visible.id]:{parent:hidden.id,message:visible}}};
+      }}};
+    const env=createMockEnv({apiMap,completionBehavior(args){
+      queueMicrotask(()=>{
+        const emit=message=>args.onDecodedEvent({update:{type:"message",conversationId:"privacy-chat",message}});
+        emit({...hidden,status:"in_progress",end_turn:false,metadata});
+        emit(hidden); // Omitted metadata is not a new public declaration.
+        if(successor)emit(visible);
+        args.onComplete({reason:"done"});
+      });
+      return {streamRequestId:"privacy-fixture"};
+    }});
+    const live=await env.driver.sendMessage({lane_id:"privacy-lane",owner_receipt_nonce:"privacy-nonce",push_events:true,
+      ...(candidate ? {native_candidate:{parent_message_id:"privacy-parent",messages:[{id:"privacy-input",role:"user",parts:["Task"]}]}} : {prompt:"Task"})});
+    assert.equal(live.native_completed,true);
+    assert.equal(live.native_settlement.message_id,successor?visible.id:null);
+    assert.equal(live.output_unavailable,!successor);
+    assert.equal(live.assistant_text,successor?"Independent public answer":"");
+    assert.equal(reads,0,"a denied identity cannot trigger readback to promote itself");
+    assert.ok(!JSON.stringify(live).includes("SYNTHETIC_PRIVATE_MUST_STAY_PRIVATE"));
+    assert.ok(!JSON.stringify(env.streamUpdates).includes("SYNTHETIC_PRIVATE_MUST_STAY_PRIVATE"));
+    const restored=createMockEnv({apiMap});
+    const cold=await restored.driver.observeChat({lane_id:"privacy-lane",chat_id:"privacy-chat",durable_lane:live.native_settlement});
+    assert.equal(cold.output_unavailable,!successor);
+    assert.equal(cold.assistant_text,successor?"Independent public answer":undefined);
+    assert.equal(reads,successor?1:0);
+    assert.equal(env.startCalls.length,1);
+    assert.equal(restored.startCalls.length,0);
+  }
+});
+
+test("turn completion commits pending public progress before its final answer and ignores later messages",async()=>{
+  let callbacks;
+  const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"owner"}}},
+    completionBehavior(args){
+      callbacks=args;
+      queueMicrotask(()=>{
+        const emit=(id,text,channel,status,end_turn)=>args.onDecodedEvent({update:{type:"message",conversationId:"ordered-chat",
+          message:{id,author:{role:"assistant"},recipient:"all",channel,status,end_turn,content:{content_type:"text",parts:[text]}}}});
+        emit("answer","Complete final answer","final","finished_successfully",true);
+        emit("progress","Pending progress","commentary","in_progress",false);
+        args.onComplete({reason:"done"});
+        emit("late","Must not replace completed answer","final","finished_successfully",true);
+      });
+      return {streamRequestId:"ordered-fixture"};
+    }});
+  const result=await env.driver.sendMessage({prompt:"Task",lane_id:"ordered-lane",push_events:true});
+  const commits=env.streamUpdates.filter(e=>e.kind==="item_upsert" && e.committed);
+  assert.deepEqual(commits.map(e=>[e.item_kind,e.text]),[
+    ["commentary","Pending progress"],["answer","Complete final answer"]]);
+  assert.equal(result.assistant_text,"Complete final answer");
+  assert.equal(result.message_id,"answer");
+  assert.equal(result.native_settlement.message_id,"answer");
+  assert.ok(!JSON.stringify(env.streamUpdates).includes("Must not replace completed answer"));
+  assert.equal(env.streamUpdates.filter(e=>e.kind==="turn_completed").length,1);
+});
+
+test("commentary identity preserves distinct messages and suppresses only repeated snapshots",async()=>{
+  for (const push_events of [false,true]) {
+    const heading="## 반복 검증\n결과를 확인합니다.";
+    const extension="추가 증거";
+    const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"owner"}}},
+      completionBehavior(args){
+        queueMicrotask(()=>{
+          const emit=(id,text,status="finished_successfully",channel="commentary")=>
+            args.onDecodedEvent({update:{type:"message",conversationId:"commentary-chat",
+              message:{id,author:{role:"assistant"},recipient:"all",channel,status,end_turn:channel==="final",
+                content:{content_type:"text",parts:[text]}}}});
+          emit("first",heading);
+          emit("first",heading);
+          emit("second",heading);
+          emit("second",heading);
+          emit("pending",heading,"in_progress");
+          emit("pending",heading,"in_progress");
+          emit("first",`${heading}\n\n${extension}`);
+          emit("first",`${heading}\n\n${extension}`);
+          emit("answer","Complete final answer","finished_successfully","final");
+          args.onComplete({reason:"done"});
+        });
+        return {streamRequestId:"commentary-fixture"};
+      }});
+    const result=await env.driver.sendMessage({prompt:"Task",lane_id:"commentary-lane",push_events});
+    const expected=[
+      ["commentary:first",heading],
+      ["commentary:second",heading],
+      ["commentary:pending",heading],
+      ["commentary:first:ext:1",extension],
+    ];
+    assert.deepEqual(Array.from(result.items.filter(i=>i.kind==="commentary"),i=>[i.id,i.text]),expected);
+    const commits=env.streamUpdates.filter(e=>e.kind==="item_upsert" && e.item_kind==="commentary" && e.committed);
+    assert.deepEqual(commits.map(e=>[e.item_id,e.text]),push_events?expected:[]);
+    assert.equal(result.assistant_text,"Complete final answer");
+    assert.equal(result.native_settlement.message_id,"answer");
+    assert.equal(env.startCalls.length,1);
   }
 });
 

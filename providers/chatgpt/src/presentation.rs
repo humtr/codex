@@ -35,13 +35,6 @@ fn append_nodes(out: &mut Vec<Node>, nodes: Vec<Node>) {
 type Locals = Vec<(String, Value)>;
 
 pub fn render_for_codex_tui(input: &str) -> String {
-    project(input, false)
-}
-pub fn render_stream_prefix(input: &str) -> String {
-    project(input, true)
-}
-
-fn project(input: &str, streaming: bool) -> String {
     let mut parser = Parser {
         source: input,
         pos: 0,
@@ -60,9 +53,7 @@ fn project(input: &str, streaming: bool) -> String {
                 }
             }
             None => {
-                if !streaming {
-                    out.push_str(&input[start..]);
-                }
+                out.push_str(&input[start..]);
                 break;
             }
         }
@@ -1112,30 +1103,15 @@ fn markdown_body(mut line: &str) -> &str {
 mod parser_tests {
     use super::*;
     #[test]
-    fn protected_and_monotonic() {
-        for s in [
+    fn protected_source_regions_remain_literal() {
+        for raw in [
             "Use `Vec<T>` and continue.",
             "x < 5. {name} done",
             "> Example:\n> ```html\n> <badge>literal</badge>\n> ```\nAfter.",
             "Example:\n\n    <badge>literal</badge>\n    {obj.value}\n",
             "Unicode 한국어 ✅ \\<badge>literal",
-            "{#if true}Ready{:else}Not ready{/if} done",
-            "{#if ready}Ready{:else}Not ready{/if} done",
         ] {
-            let full = render_for_codex_tui(s);
-            let mut previous = String::new();
-            for i in s
-                .char_indices()
-                .map(|(i, _)| i)
-                .chain(std::iter::once(s.len()))
-            {
-                let next = render_stream_prefix(&s[..i]);
-                assert!(
-                    next.starts_with(&previous) && full.starts_with(&next),
-                    "{s:?} at {i}: {previous:?} -> {next:?}, full={full:?}"
-                );
-                previous = next;
-            }
+            assert_eq!(render_for_codex_tui(raw), raw);
         }
     }
     #[test]
@@ -1163,12 +1139,9 @@ mod parser_tests {
             out.contains(code) && out.contains("Ready") && out.ends_with(" end"),
             "{out:?}"
         );
-        for (i, _) in raw.char_indices() {
-            assert!(out.starts_with(&render_stream_prefix(&raw[..i])), "{i}");
-        }
     }
     #[test]
-    fn corrective_semantics_and_prefixes() {
+    fn corrective_semantics() {
         let cases = [
             (
                 "ordinary $5 and <bold>later</bold>",
@@ -1196,20 +1169,6 @@ mod parser_tests {
         ];
         for (raw, expected) in cases {
             assert_eq!(render_for_codex_tui(raw), expected, "{raw:?}");
-            assert_eq!(render_stream_prefix(raw), expected, "{raw:?}");
-            let mut previous = String::new();
-            for i in raw
-                .char_indices()
-                .map(|(i, _)| i)
-                .chain(std::iter::once(raw.len()))
-            {
-                let next = render_stream_prefix(&raw[..i]);
-                assert!(
-                    next.starts_with(&previous) && expected.starts_with(&next),
-                    "{raw:?} at {i}"
-                );
-                previous = next;
-            }
         }
         let raw = "<box>\n\n    <bold>literal</bold>\n    <text>also literal</text>\n</box>";
         let out = render_for_codex_tui(raw);
@@ -1217,9 +1176,6 @@ mod parser_tests {
             out.contains("    <bold>literal</bold>\n    <text>also literal</text>"),
             "{out:?}"
         );
-        for (i, _) in raw.char_indices() {
-            assert!(out.starts_with(&render_stream_prefix(&raw[..i])));
-        }
         let locals = vec![];
         for raw in ["[1,,3]", "{x:1,x:2}", "01", "+1", "1.", "String.raw`a${x}`"] {
             assert!(
@@ -1251,7 +1207,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cleans_template_placeholders_and_holds_incomplete_markup() {
+    fn discloses_unavailable_bindings_and_preserves_code_literals() {
         let raw = "Hello 한국어 <list connector=\"solid\">{#each items as item}<list-item>{item.label}</list-item><list-item>Visible</list-item>{/each}</list> *{Object.values(checked).length}* {p.n} done";
         let rendered = render_for_codex_tui(raw);
         assert!(rendered.contains("- Visible"));
@@ -1261,12 +1217,6 @@ mod tests {
         assert!(rendered.contains("[Unavailable: Object.values(checked).length]"));
         assert!(!rendered.contains("<list"));
         assert!(!rendered.contains("{#each"));
-        for (i, _) in raw.char_indices() {
-            assert!(
-                rendered.starts_with(&render_stream_prefix(&raw[..i])),
-                "prefix at {i}"
-            );
-        }
         assert_eq!(
             render_for_codex_tui("`{item.label}` {name}\n```js\n{p.n}\n```"),
             "`{item.label}` {name}\n```js\n{p.n}\n```"

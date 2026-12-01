@@ -170,8 +170,6 @@ pub struct AssembledItem {
 pub struct TurnAssembly {
     pub items: Vec<AssembledItem>,
     preserve_text: bool,
-    committed_commentaries: HashSet<String>,
-    last_committed_commentary: Option<String>,
     lane_overflowed: bool,
 }
 
@@ -183,31 +181,20 @@ impl TurnAssembly {
         }
     }
 
-    fn strip_duplicate_commentary_prefix(&self, text: &str) -> Option<String> {
-        let prev = self.last_committed_commentary.as_deref()?;
-        if prev.is_empty() {
-            return None;
-        }
-        let trimmed = text.trim_start();
-        let rest = trimmed.strip_prefix(prev)?;
-        if !rest.is_empty() && !rest.starts_with('\n') {
-            return None;
-        }
-        let remainder = rest.trim_start_matches(['\r', '\n']);
-        if remainder.is_empty() {
-            None
-        } else {
-            Some(remainder.to_owned())
-        }
-    }
-
     pub fn upsert_text(
         &mut self,
         id: String,
         kind: StreamItemKind,
-        mut text: String,
+        text: String,
         state: ContentState,
     ) {
+        // Native answer snapshots may be revised until the whole turn ends.
+        // Only public reasoning summaries promise an append-only live prefix.
+        let state = if kind == StreamItemKind::Answer && state == ContentState::Streaming {
+            ContentState::Mutable
+        } else {
+            state
+        };
         let committed = state == ContentState::Committed;
         if text.is_empty() && !committed {
             self.remove_mutable(&id);
@@ -219,31 +206,6 @@ impl TurnAssembly {
             .any(|item| item.id == id && item.state == ContentState::Committed)
         {
             return;
-        }
-        if !self.preserve_text && state != ContentState::Mutable {
-            match kind {
-                StreamItemKind::Commentary if committed => {
-                    let norm = text.trim().to_owned();
-                    if norm.is_empty() || !self.committed_commentaries.insert(norm.clone()) {
-                        self.remove_mutable(&id);
-                        return;
-                    }
-                    self.last_committed_commentary = Some(norm);
-                }
-                StreamItemKind::Answer => {
-                    if !committed
-                        && self.last_committed_commentary.as_ref().is_some_and(|prev| {
-                            prev.starts_with(text.trim_start()) || text.trim_start() == prev
-                        })
-                    {
-                        return;
-                    }
-                    if let Some(trimmed_answer) = self.strip_duplicate_commentary_prefix(&text) {
-                        text = trimmed_answer;
-                    }
-                }
-                _ => {}
-            }
         }
         let next_content = match kind {
             StreamItemKind::ReasoningSummary => AssembledContent::ReasoningSummary(text),
@@ -263,24 +225,10 @@ impl TurnAssembly {
             }
             let existing = &mut self.items[index];
             if existing.state == ContentState::Streaming {
-                let extends = match (&existing.content, &next_content) {
-                    (
-                        AssembledContent::ReasoningSummary(old),
-                        AssembledContent::ReasoningSummary(new),
-                    )
-                    | (AssembledContent::Answer(old), AssembledContent::Answer(new)) => {
-                        new.starts_with(old)
-                    }
-                    _ => false,
-                };
-                if matches!(&existing.content, AssembledContent::Answer(_)) {
-                    // Ignore mutable revisions until settlement. A raw rewrite
-                    // can still extend the projected prefix; only the encoder
-                    // knows which bytes actually reached the consumer.
-                    if !committed && (!extends || state == ContentState::Mutable) {
-                        return;
-                    }
-                } else if !extends || state == ContentState::Mutable {
+                let extends = matches!((&existing.content, &next_content),
+                    (AssembledContent::ReasoningSummary(old), AssembledContent::ReasoningSummary(new))
+                        if new.starts_with(old));
+                if !extends || state == ContentState::Mutable {
                     eprintln!("provider: append-only item revised; preserving published prefix");
                     existing.state = ContentState::Committed;
                     return;
@@ -300,10 +248,7 @@ impl TurnAssembly {
 
     pub fn remove_mutable(&mut self, id: &str) {
         for item in &mut self.items {
-            if item.id == id
-                && item.state == ContentState::Streaming
-                && !matches!(&item.content, AssembledContent::Answer(_))
-            {
+            if item.id == id && item.state == ContentState::Streaming {
                 eprintln!("provider: append-only item removed; preserving published prefix");
                 item.state = ContentState::Committed;
             }
@@ -366,7 +311,6 @@ impl TurnAssembly {
             .collect();
 
         if let Some(items) = driver_res.get("items").and_then(Value::as_array) {
-            let mut settled_answer_ids = HashSet::new();
             for entry in items {
                 let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
                 let text = entry.get("text").and_then(Value::as_str).unwrap_or("");
@@ -376,9 +320,6 @@ impl TurnAssembly {
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("{kind}_{}", self.items.len()));
-                if kind == "answer" {
-                    settled_answer_ids.insert(item_id.clone());
-                }
                 if committed_ids.contains(&item_id) || (text.is_empty() && kind != "answer") {
                     continue;
                 }
@@ -394,16 +335,6 @@ impl TurnAssembly {
                     text.to_owned(),
                     ContentState::Committed,
                 );
-            }
-            // The authoritative items array may omit a removed answer. Do
-            // not promote its previously published raw draft into success.
-            for item in &mut self.items {
-                if item.state == ContentState::Streaming
-                    && matches!(&item.content, AssembledContent::Answer(_))
-                    && !settled_answer_ids.contains(&item.id)
-                {
-                    item.content = AssembledContent::Answer(String::new());
-                }
             }
         } else {
             let summary = driver_res
@@ -434,9 +365,6 @@ impl TurnAssembly {
                     .filter(|item| matches!(item.content, AssembledContent::Answer(_)));
                 let id = match (answers.next(), answers.next()) {
                     (None, _) => Some("settled_answer".to_owned()),
-                    (Some(item), None) if item.state == ContentState::Streaming => {
-                        Some(item.id.clone())
-                    }
                     _ => None,
                 };
                 if let Some(id) = id {
@@ -682,9 +610,20 @@ impl ResponsesEncoder {
     }
 
     pub fn flush_ready(&mut self, assembly: &mut TurnAssembly) -> Result<Vec<Value>> {
+        self.flush_items(assembly, false)
+    }
+
+    fn flush_items(
+        &mut self,
+        assembly: &mut TurnAssembly,
+        finish_answers: bool,
+    ) -> Result<Vec<Value>> {
         let mut frames = vec![];
         for item in &mut assembly.items {
-            if item.emitted || item.state == ContentState::Mutable {
+            if item.emitted
+                || item.state == ContentState::Mutable
+                || (!finish_answers && matches!(item.content, AssembledContent::Answer(_)))
+            {
                 continue;
             }
             if self
@@ -703,10 +642,8 @@ impl ResponsesEncoder {
             let committed = item.state == ContentState::Committed;
             let rendered = if reasoning || assembly.preserve_text {
                 text.clone()
-            } else if committed {
-                crate::presentation::render_for_codex_tui(text)
             } else {
-                crate::presentation::render_stream_prefix(text)
+                crate::presentation::render_for_codex_tui(text)
             };
             if rendered.is_empty() && !committed {
                 break;
@@ -820,7 +757,13 @@ impl ResponsesEncoder {
                 None
             }
         }))?;
-        let mut frames = self.flush_ready(assembly)?;
+        // Core consumes one active output item. Finish every public progress
+        // item before announcing the final answer; stored output, SSE, exact
+        // replay and the next input prefix then share the same order.
+        assembly
+            .items
+            .sort_by_key(|item| matches!(item.content, AssembledContent::Answer(_)));
+        let mut frames = self.flush_items(assembly, true)?;
         let mut closing = vec![];
         self.close_open(&mut closing);
         let usage = &settled["usage"];
