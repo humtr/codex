@@ -47,25 +47,37 @@ Owner operations return `state: queued` with an `operation_id`. Use
 Work or participant IDs. Retry an interrupted connection with the original
 `call_id` and payload.
 
-ChatGPT model and effort selection is intended to follow one
-[Provider contract](docs/spec/CHATGPT_PROVIDER.md#21-model-and-effort-selection-authority):
-preserve explicit choices and existing sessions; new independent sessions
-follow the latest eligible full non-Pro reasoning model and its highest
-supported effort unless deliberately pinned. **This unified behavior is not
-yet qualified.** The inherited development candidate has a provisional
-explicit managed-send path, which proves only wire intent. Until normal
-delivery is verified, use authorized explicit model/effort for new tasks
-where supported, and notification-only for automated Front reports where
-the existing picker cannot be established. Never infer selection from an
-assistant reply or replay an uncertain send. See [open gaps](docs/ROADMAP.md)
-and [Orch delivery](docs/spec/ORCHESTRATION.md).
+ChatGPT sends use one account-scoped model/effort resolver under the
+[Provider contract](docs/spec/CHATGPT_PROVIDER.md#21-model-and-effort-selection-authority).
+It preserves explicit choices and existing sessions; new independent sessions
+follow the latest eligible full non-Pro reasoning model and highest supported
+effort unless deliberately pinned. The implementation and its scoped wire
+checks are present. Actual picker/engine selection, automatic Front delivery
+and broader cross-entrypoint behavior retain separate qualification limits.
+Use an authorized explicit model/effort where supported; use notification-only
+Front reporting when the existing picker cannot be established. Never infer
+selection from reply text or replay an uncertain send. See [current evidence](CURRENT.md),
+[open boundaries](docs/ROADMAP.md) and [Orch delivery](docs/spec/ORCHESTRATION.md).
 
 With `codex -p chatgpt`, public progress messages and reasoning summaries can
 appear while the Native turn is running. The Provider holds the final answer
 until Native completion and validation, then sends it last so the CLI's final
 message and `-o` output file contain the answer. This means the first final-answer
 text appears later than progress. Content repeated across a progress message
-and the final answer is retained.
+and the final answer is retained. This describes the implemented delivery
+order. The current producer also classifies each complete Native snapshot once,
+replaces an unpublished Answer when its content or kind changes, and exposes
+only released text/identity through direct send, observe and stop. The earlier
+C84 intermediate failed its first ordinary long-task gate despite successful
+activation and HTTP readiness. The source repair is now active in the signed
+C85 runtime. Its first actual long task passed exact Native-body→settled renderer→
+Core final/last/task_complete/`-o` equality. Actual C85→R83→C85 transitions
+and both exact historical cold recoveries also passed. A distinct next user
+in the same conversation then passed exact 11,158-byte delivery and the
+specific parent/input/turn chain. This scoped result does not qualify general
+head identity, multiple-Answer cold recovery or original complete Responses
+JSON/SSE replay after cache omission. See the exact evidence and retained
+limits in [CURRENT](CURRENT.md#current-live-operating-snapshot).
 
 For a project that routinely needs background execution, add a short routing
 rule to its local Codex instructions. Have the model use the registered
@@ -85,8 +97,8 @@ the matching `chatgpt-provider` build. Use
 `manager.py probe --provider-bin /path/to/chatgpt-provider` to test a local build
 with a temporary profile. See the [AppHost contract](docs/spec/CHATGPT_PROVIDER.md).
 
-The unreleased Provider candidate requires an explicitly configured producer
-route and an admitted cohort. `provision-producer-cohort --attest-unused-corpus`
+The implemented Provider Responses route requires an explicitly configured
+producer route and an admitted cohort. `provision-producer-cohort --attest-unused-corpus`
 is only for a positively unused corpus. For a named existing thread,
 `adopt-producer-context --attest-context-only` captures an exact saved terminal
 frontier in the same state owner; it does not mark historical remote work as
@@ -108,11 +120,19 @@ trust local callers, not proof of their process identity. Detached utilities
 remain credential-required. Core is the sole source-index owner; the Provider
 reads exact saved metadata through its existing daemon and verifies the
 contained rollout. Historical SQLite route fields remain readable, but direct
-index access is unsupported after an actual clean-WAL write defect. Signed
-Provider migration, full session continuity and the actual model/effort
-consumer still require qualification. New restricted Title/Guardian/Review/consolidation effects
-are refused until equivalent Native tool and permission enforcement is proven;
-historical Original delivery and reconciliation retain their own lifecycle.
+index access is unsupported after an actual clean-WAL write defect. The
+historical signed schema migration and selected continuity cases have actual
+receipts; each new candidate, signed rollback pair and consumer still needs
+its own qualification. A bound continuation reuses its verified project while
+Native preparation freshly checks the account, chat, project and head. A
+definitely pre-Native existing-project failure with a settled anchor can be
+quoted as context for a genuinely new user input without replaying the old
+operation. Unknown Native effects, uncertain project creation and missing
+anchors retain their existing fences. New restricted Title/Guardian/Review/
+consolidation effects are refused until equivalent Native tool and permission
+enforcement is proven; historical Original delivery and reconciliation retain
+their own lifecycle. Exact scope and remaining limits are in [CURRENT](CURRENT.md)
+and the [audit](docs/history/WRAPPER_REFACTOR_AUDIT_20261201.ko.md).
 
 ## Requirements on Termux
 

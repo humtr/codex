@@ -12,121 +12,71 @@ are not instructions to reintroduce retired architecture.
 
 ## 0. Independent whole-Wrapper integration
 
-The actual C80 long-task failure recorded in CURRENT reopens the public-output
-qualification. The fresh rework branch first removes cross-message output
-poisoning and premature answer commitment, and absorbs replay dispatch state
-into the existing LeadRound. Verify substantive long tool-using work through the
-ordinary `codex -p chatgpt` consumer after signed deployment; short marker replies
-cannot close that boundary. Compare each responsibility with baseline 97831be,
-retain useful old behavior and independently justified new ownership, and
-remove superseded writers as their replacement is qualified.
+Exact deployed C85 source is 5508459b: 63 mainline commits after 97831be,
+comprising the inherited 54 and nine follow-ups. The earlier C84 05ab retains
+its historical count 62 and failed first ordinary CLI acceptance. C85 source,
+affected synthetic integration, signed publication/staging and actual
+activation/readback have passed their separate gates. The first genuine new
+ordinary request has passed exact Native-body-to-Core delivery. The actual
+C85→R83→C85 roundtrip and both historical cold-body recoveries passed;
+the later distinct same-session user also passed exact Native-body delivery
+and separate parent/input/turn verification. This documentation closeout
+is separate from the product source counts. The final file/proc readback passes
+ten pinned product checks while retaining strict unrelated preservation=false:
+44/45 protected files exact and four current unrelated Core processes versus
+seven at the transition baseline; the cause is unknown. The [full audit](history/WRAPPER_REFACTOR_AUDIT_20261201.ko.md)
+reconciles all 102 original file items, additional/renamed paths and every
+inherited commit. Byte-identical items reuse prior evidence; unchanged does
+not mean independently established incomplete implementation.
 
-The 2026-11-30 mandate replaces the earlier P0-then-Cycle-2 execution order.
-The primary developer independently owns the preserved source, integration,
-release and authorized operational application. An earlier Work, Lead,
-verification round or failed remote settlement is evidence, not a required
-execution owner. Preserve unknown effects and isolate their original claims;
-never revive a terminated Work or replay an uncertain operation to proceed.
+Implemented source units are LeadRound-owned Replay/Launch/Bootstrap,
+single-open Answer-last delivery, common pre-Native/rejected context,
+stored-state versus derived-quiescence comparison, verified bound-project
+reuse, app-owned HTTP transport, and current-snapshot classification with one
+producer release boundary for CDP/direct send/observe/stop. They retain existing owners and
+formats: Provider schema 9 and Orch v2.
+Wake already used LeadRound; Front delivery remains a distinct effect.
+Current CI/publication/activation and actual consumers are recorded separately
+in [CURRENT](../CURRENT.md), which retains C80/C81/C82/C84 failures. C85 repairs
+the independently reproduced JS publication/freeze and same-identity replacement
+defects in source. Synthetic success does not establish their actual consumer
+acceptance or the direct callback cause of the historical C84 failure.
 
-The inherited branch already implements a common identity-preserving
-ReceiptStore, shared daemon binding and selection propagation, one
-account-scoped Provider model/effort resolver, native original-operation
-receipts, and Work-owned execution rounds and claim derivation. Do not
-reimplement those capabilities because an older roadmap described them as
-missing. Inspect their actual owners, meaningful counterexamples and exact
-current tests. [ARCHITECTURE](ARCHITECTURE.md) maps implemented routes;
-[CURRENT](../CURRENT.md) records qualification separately.
+| Priority | Remaining work | Acceptance boundary |
+| --- | --- | --- |
+| P1 | Attribute the late manager-profile auth.json digest and unrelated Core identity changes | The final readback confirms 44/45 protected files and a four-process current cohort versus the earlier seven. Preserve this unknown-cause observation; no automatic reset/repair or retroactive all-pass claim. Product-state acceptance is separate. |
+| P1 | Native head identity, multiple-Answer cold recovery and progress-only ordinary completion | Retain the old C81 mismatch and C84 progress-only counterexample. The accepted concrete next-user chain does not prove universal graph-node/message identity or all completion shapes. Investigate the existing owner with actual same-branch evidence; no latest-head adoption, old-operation replay, broad text concatenation or role-specific workaround. |
+| P1 | State/public Responses cache retention, complete Responses replay and first-request no-anchor context | Measure the 4,096 Original/binding, 32 MiB whole-state, 32 KiB-per-Original serialized public Responses cache (at most 128 Originals) and 8-attempt boundaries. The accepted cacheless Native public-body recovery does not restore the original complete Responses JSON/SSE; OriginalResult::response can still return original_output_unavailable without that cache. Preserve unknown/identity and keep AuthorizedCreate/unknown POST fenced. |
+| P2 | Restricted Native utilities and automatic Front delivery | Establish actual approval/tool/picker authority; typed refusal, wire-only and notification-only are not normal-function completion. |
+| Separate historical verification | Reproduce the historical db1 raw/canonical cutoff digest when its exact source/recipe is established | Current saved producer_cohorts equality and 421 prior-thread entries are verified; the separate external raw manifest digest was not reproduced. This is not evidence of a cutoff change. |
+| Follow-up design | Event/RPC settlement, binding assembly, source/history and publisher/receipt/supervisor consolidation proposals | Confirm a current duplicate before implementing. Reuse its existing owner; no new framework or extra normative text merely to mirror an audit. |
 
-Completed source units on the direct branch include whole-profile atomic
-publication, common JSON/SSE finalization independent of native cessation,
-exact original-output recovery, local Work scheduling revocation, a
-Core-owned source metadata route into the same persisted producer lifecycle,
-shared HTTP transport, absolute transport deadlines, non-reused receipt capabilities,
-shell child/group ownership, shared-HOME signed component admission,
-structured JSON/SSE delivery validation, explicit named context frontiers,
-local stock ingress and positive legacy-binding adoption. They require the
-applicable full CI, Android, authenticated, signed publication
-and activation gates; source completion alone closes none of those gates.
+Preserve the immutable 421-ID cutoff, all prior Original outcomes and scopes.
+The old C81 stored head differs from backend current_node; its raw terminal
+node association is unproved and the old thread has not been resumed by
+rewriting/adopting that head. Source head-tracking restrictions partly predate
+the refactor and are not automatically the cause of that observed mismatch.
 
-Copied, referenced and moved fork/history ownership use the common source
-view. The immutable existing-corpus cutoff is integrated into the original
-activation owner; its signed Android pair, fixed-boundary crash recovery and
-actual schema-3 to schema-9 cutover are recorded in [CURRENT](../CURRENT.md).
-Do not repeat that cutoff or widen its frozen prior-ID set during compatible
-upgrades. Authenticated cross-entrypoint, fork/move and reconciliation cases
-retain their own acceptance boundaries.
+The 05ab HTTP-owner change removes a parallel pre-existing RPC client. C82
+authenticated readiness recovered before deployment of that change, so it is
+not evidence that this refactor fixed the earlier timeout. Actual C84
+authenticated HTTP readiness passed, but the later ordinary output gate failed.
+C85 activation likewise passed authenticated HTTP readiness with the same
+app-owned transport; final-answer acceptance is still a separate gate.
 
-Restricted Native execution policy remains unresolved for Title, Guardian,
-Review and phase-two consolidation: the inspected installed Native interface
-cannot enforce their complete approval/tool restrictions. Preserve the typed
-`native_execution_policy_unavailable` refusal; ordinary successful inference,
-prompt instructions or disabled web alone do not qualify these utilities.
-Structured output is implemented at the common final-delivery boundary.
-Prepared-response public-output recovery was corrected after an authenticated
-Core consumer exposed an empty answer despite a nonempty saved Native message;
-source, signed pair and actual consumer results remain separately indexed in
-[CURRENT](../CURRENT.md). An actual fork then exposed the pinned Core cold-fork
-versus cold-resume window distinction. Its accepted common source resolver
-derives only finite validated leaf/source candidates and preserves all prefix,
-Original and Native-head gates. Exact signed candidate/rollback and actual
-same-child fork/resume acceptance remain separately recorded; source tests
-alone do not qualify those consumers. C76 fork and R75 same-child continuation
-passed. The subsequent C76 turn and the first C78 recovery each ended in a
-positive pre-dispatch `local_rate_limit` rejection. The common rejected-context
-correction passed source review and signed R77/C78 private compatibility;
-the actual C78 consumer reached that new admission path but remained failed.
-A separate unchanged-source fixture then demonstrated that cold scoped
-account/project and final readiness reads can exhaust the five-token burst
-before a full two-second refill fits the old 1500 ms pacing window. The
-bounded read-only pacing correction preserves all bucket capacities, refill
-rates, minute limits, waiter limits and current account/head/selection/ACK
-gates. Exact main and rollback source, all eight candidate CI workflows,
-signed R79/C80 admission and both-mask private compatibility passed. The actual
-C78-to-C80-to-R79-to-C80 transitions then passed independent review. Three new
-ordinary Core requests on the same existing child each completed and passed
-file-lineage and authenticated Native checks: initial C80 recovery, R79
-continuation and final C80 continuation. Existing Originals grew from six to
-nine solely through those three new requests; both failed Originals, the full
-failed source prefix, parent and fixed 421-ID cutoff remain intact. This
-closes the named rejected-context/pacing and compatible rollback consumer
-qualification. It does not establish the separate default-daemon, delegated,
-restricted Native policy or full MCP migration boundaries. Preserve both
-failed requests as history; do not retry their ended Core turns or treat a
-fresh child as proof of this same-child path. Exact evidence is in
-[CURRENT](../CURRENT.md#2026-11-30--actual-c80r79-roundtrip-and-same-child-recovery).
-Actual picker labels and wire effort IDs must still be linked by authoritative
-evidence, not an assumed label mapping.
+Normal scoped stop/restart has already migrated the four MCP services to
+S23. The former need to preserve a legacy embedded Core stdin owner forever
+is not the current blocker. The four Go owners have now also been restarted on S24; their exact controller
+receipts are retained separately from selection. The independent aggregate
+readback passed.
+Use the canonical supervisor transaction and retain unknown effects; never
+repeat a possibly executed activation or request because an observer timed out.
 
-The signed S23 runner disables automatic admin-UI Core ownership for enrolled
-MCP services and passed the real Go/private-runit retirement matrix. On
-2026-12-01 the user authorized scoped normal shutdown and restart. The existing
-normal supervisor lifecycle can close a legacy Go/MCP/Core tree; its private
-actual S19/C16/Core 0.172 shutdown proof removes the need for hot stdin-owner
-adoption. Do not broaden the separate single-child idle-retirement gate. Drain
-real work, preserve persistent state and unrelated owners, update enrollment
-arguments with the tunnel generation, and retain the matching old arguments
-for rollback. Actual signed MCP/relay replacement remains to be performed. Reconcile source documentation and
-independently review the final integrated subject. Use meaningful commits and
-preserve existing history. No new manager, model selector, source index or
-effect ledger is justified when the rightful owner can enforce the invariant.
-
-Operational acceptance must establish actual old-owner quiescence, current
-account/profile and process identities, signed candidate and compatible
-rollback generations, and the effective model/effort at the real consumer.
-Do not infer picker evidence from requested fields or wire receipts. For
-Provider format migration, use the same state decoder, activation fence and
-compatible-pair transaction described in [SUPERVISION](spec/SUPERVISION.md),
-including real writes and continuation in both directions on disposable
-state before live cutover. The original schema-3 to schema-9 cutover has
-already established the immutable 421-ID prior-thread cohort under the shared
-Core coordinator, after old-owner and AppHost-profile lease clearance. Every
-compatible upgrade and rollback must preserve that same cohort, activation
-cutoff and state identity; interruption does not authorize a rescan or wider
-eligibility. Missing admission records in historical legacy data still do
-not prove nonexecution, and a momentary idle status is not an atomic drain.
-No separate source index or effect ledger is required. Preserve protected
-upstream generations and profiles. Local source tests, CI, publication and
-activation remain separate outcomes.
+The [exact prior section 0](https://github.com/humtr/codex/blob/05ab5dcbed46fd4809b57d176d69407480eb7c58/docs/ROADMAP.md#0-independent-whole-wrapper-integration)
+preserves the completed execution sequence and earlier qualification details.
+The rest of this roadmap retains distinct product/physical boundaries; it
+does not reopen completed source units solely because historical prose was
+written before their implementation.
 
 ## 1. Ground Rules & Non-Negotiable Constraints
 
