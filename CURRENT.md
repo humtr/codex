@@ -11,16 +11,16 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-**Observed 2026-12-02 KST, after signed Provider project-admission repair.**
-Provider source is `b0080575eaca1e88f3e935aafd5c84871aa3ff8f`; unchanged
+**Observed 2026-12-02 KST, after signed Provider manual compaction activation.**
+Provider source is `eb85b41ce4dabf56bbc9d6afffe60e323b2575bf`;
 companions retain their earlier generations. The local canonical checkout
-is `~/prj/codex`. This document change is not a new binary release.
+is `~/prj/codex`. This document records the already published binary.
 
 | Component | Selected / running observation | Installed sequence |
 | --- | --- | ---: |
 | Standalone Wrapper | `$PREFIX/bin/codex`, SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a` | 161 (local receipt) |
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
-| ChatGPT Provider | `0.1.0-b0080575` selected/running; previous `87a4dac8` | 90 |
+| ChatGPT Provider | `0.1.0-eb85b41c` selected/running; previous `b0080575` | 91 |
 | codex-ext / cdx | `0.1.0-e99f1fe8` selected; previous `97dbb049` | 27 |
 | TermuxShell MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 20 |
 | TermuxCodex MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 15 |
@@ -38,16 +38,16 @@ were zero. This is not a loaded orchestration trial or a fresh inference.
 The running executable paths of Provider and the four MCP workers and relay
 were checked through /proc. Selected generations and locally observed hashes
 do not independently prove public signature/asset identity. The prior signed cutover is reported in the pinned evidence above.
-For Provider sequence 90, the exact signed public asset and running
+For Provider sequence 91, the exact signed public asset and running
 executable digest were verified; post-acceptance authentication is ready,
 no generation is active, and all preexisting binding rows and unrelated process identities match
-the pre-cutover observations.
+the pre-cutover observations. One synthetic acceptance binding was added.
 
 ### Selected companion executable SHA-256 (read-only observation)
 
 | Component | SHA-256 |
 | --- | --- |
-| Provider | `ad9179305d067e30ca0ebfac59e18e60d8203c679843b4f333c40de55b42922a` |
+| Provider | `bd425703a8a0aece5ec1447e4ad6b0c0510b594cb6fbf4d6bc8d6e43eb801869` |
 | Shell | `cb695d8681987cae98829b9a299c33f704da60e66c3f23a0b36e78c0c82d8f06` |
 | Codex MCP | `421df5f6d637d091810efc8970f5d21ded8a3d866c82a83fd2ebc695736297fd` |
 | ChatGPT MCP | `b1c991f694626800e1eb745f064f34aa1baf321a13763ad1ec0ef3bdbae0ae6c` |
@@ -67,6 +67,26 @@ an actual rollback and return on the new state was not performed. No legacy beha
 old gate.
 
 ## Recent Verified Evidence (Newest-First)
+
+- **2026-12-02 — Signed Provider manual compaction deployment.** The
+  release backports the Core handoff onto the production Provider contract,
+  preserving the existing MCP and Orch interfaces. The
+  [release run](https://github.com/humtr/codex/actions/runs/46849597635)
+  passed tests, Android packaging, and signed publication. The device
+  verified the signature and asset bytes, then matched the running image
+  to sequence 91. The existing `szob` daemon runs the independent
+  `gpt-6.2-sol` summary at low effort. The official TUI persisted trust
+  for the generated manual `PostCompact` hook in the named profile.
+  On the live signed binary the original chat gained zero messages,
+  the new chat's first user message exactly matched the saved summary,
+  replay left one message, and the same Core thread's next prompt
+  reached that chat. Forced reply loss passed on the isolated release
+  source build. Previous and new installed binaries opened copied
+  handoff rows in both directions. All preexisting live binding bytes,
+  including one unresolved unobservable lane, were preserved.
+  The existing ChatGPT MCP status and all enrolled tunnel/relay
+  readiness probes passed. Evidence is in
+  `~/.local/state/codex/verification/core-compaction-release-device.SrH3wqWK/`.
 
 - **2026-12-02 — Stage 1 design qualification (no product change).**
   Inspected maintained source `03dcb58f` and installed AppHost completion
