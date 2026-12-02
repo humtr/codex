@@ -164,15 +164,58 @@ Initial harness failures (raw CLI launch without Termux runtime descriptors,
 incorrect observer path, and a missed interruption window) are retained;
 they are not reported as native execution failures or successful stops.
 
-This is a positive actual scenario, not independent acceptance or complete
-fault coverage. In particular, forced process/transport loss during the
-admission/ACK boundary has not been qualified against an authenticated
-remote operation; the restart above followed a proved stop. Finish 1A–1D
-independent review/acceptance on the exact source, without 1E or sections
-2–5. The scenario does not qualify progress/final-output or presentation
-behavior. Leave earlier consumer changes unaccepted. Preserve protected
-sessions and the operating main/Provider. No merge, activation or signed
-release is authorized here.
+**Stage 1 acceptance review — REPAIR_REQUIRED, 2026-12-02.**
+The exact unchanged product subject is `bc1f58c1`. Authenticated loss
+recovery additionally passed: an owned isolated Provider was killed
+after its original user anchor appeared remotely while its lane was
+active (24.836s); the admitted pending row survived byte-identically
+and both owner leases released. After restart the first observe returned
+503 (body not retained), then exact original graph recovery returned
+settled. Official CLI resumed in 8.812s with the exact lost-answer marker;
+the same remote conversation held six original user anchors once, in
+order, in the same account/Project and model/effort. This does not qualify
+loss during the earlier fsync/ACK window or all native event sequences.
+
+A separate actual GPT-6.2 Thinking/max session reviewed the cumulative
+production diff, current source excerpts and evidence. Its final verdict
+was REPAIR_REQUIRED (P0/P1/P2 = 0/9/4). Further local probes reproduced
+ten findings (one real pre-invocation binary failure, seven P1 and two
+P2 fixture counterexamples). Group the next bounded repair by existing
+owner rather than patching every review label independently:
+
+- Native owner: callback-wide suppression and last-assistant evidence
+  overwrite can falsely settle; a delayed chat ID loses stop intent.
+  Verify native event semantics before choosing the smallest state model.
+- Admission: a known missing-rootfs failure returns 503 yet leaves an
+  unadmitted intent, fencing the next request with 409. Distinguish proved
+  nonexecution from uncertain ACK/effect; do not clear a possible effect.
+- Binding: reconciliation discards a consistent newly observed chat ID
+  and Retry-After; a simulated 257-row crash image silently excludes a
+  protected binding by filename order. Reuse the existing row owner.
+- Continuation: a recorded authoritative head is ignored when an original
+  anchor exists (sibling branch accepted); a cycle at the anchor boundary
+  is accepted; a compaction suffix containing only a machine abort can
+  authorize retransmission of old human input. Fix the existing graph and
+  successor proof, not a new resume engine.
+
+Do not promote the review's proposed mandatory stream-status read without
+qualifying the native concurrent-execution admission contract. Account
+user-ID alias and direct-control validation concerns have no demonstrated
+primary Responses failure; defer their broader policy/interface work.
+Fixture results are not proof that every sequence occurs on actual AppHost.
+The independent reviewer received source excerpts, not repository access.
+No product edits, acceptance, deployment, consumer extension, or stages
+2–5 work occurred in this verification. Preserve the confirmed normal,
+stop, restart and crash scenarios. Repair only the demonstrated core
+invariants, rerun their inverse counterexamples and affected gates, and
+independently re-review before accepting 1A–1D.
+
+Private evidence:
+`~/.local/state/codex/verification/provider-authenticated-stage1-20261202/stage1-acceptance/`
+(`stage1-acceptance-result.json`, `STAGE1-ACCEPTANCE-SHA256SUMS`).
+Operating rows, activation, protected process identities and main were
+unchanged; the isolated instance was gracefully shut down after review,
+preserving its login profile and Core history.
 
 **1A — One owner outcome (Page Driver → typed driver result).**
 The existing `activeTurns` entry owns the original native execution and its
