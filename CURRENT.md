@@ -11,18 +11,18 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-**Observed 2026-12-03 KST, after signed supervisor installation and Provider staging.**
-The maintained source and both new signed releases are from
-`cd3cb1e6b16242eddbb000c394b5a0820602379b`. The live Provider is still
-`eb85b41ce4dabf56bbc9d6afffe60e323b2575bf` (sequence 91). Sequence 92 is
-published, signature-verified and installed as an immutable generation,
-not selected or running. The local canonical checkout is `~/prj/codex`.
+**Observed 2026-12-03 06:59 KST, after guarded Provider activation and live smoke.**
+The accepted source and both new signed releases are from
+`cd3cb1e6b16242eddbb000c394b5a0820602379b`. Provider sequence 92 is
+published, signature-verified, selected and running with binding reader
+level 1. Sequence 91 (`eb85b41c`) is retained but is not a compatible
+rollback target. The local canonical checkout is `~/prj/codex`.
 
 | Component | Selected / running observation | Installed sequence |
 | --- | --- | ---: |
 | Standalone Wrapper | `$PREFIX/bin/codex`, SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a` | 161 (local receipt) |
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
-| ChatGPT Provider | `0.1.0-eb85b41c` selected/running (91); previous `b0080575`; `0.1.0-cd3cb1e6` staged | 92 |
+| ChatGPT Provider | `0.1.0-cd3cb1e6` selected/running; previous `eb85b41c` (incompatible lower reader) | 92 |
 | codex-ext / cdx | `0.1.0-e99f1fe8` selected; previous `97dbb049` | 27 |
 | TermuxShell MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 20 |
 | TermuxCodex MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 15 |
@@ -40,23 +40,24 @@ were zero. This is not a loaded orchestration trial or a fresh inference.
 The running executable paths of Provider and the four MCP workers and relay
 were checked through /proc. Selected generations and locally observed hashes
 do not independently prove public signature/asset identity. The prior signed cutover is reported in the pinned evidence above.
-For Provider sequence 91, the exact signed public asset and running
-executable digest were verified at that cutover; one synthetic acceptance
-binding was added. On 2026-12-03 the read-only live status is HTTP 200,
-authenticated, host running, completion ready, but generating with one active
-turn and one pending binding. One intermediate status sample returned
-`auth_state=loading`; the final readback returned `authenticated`. No live
-Provider restart or activation occurred.
-All 13 observed binding rows, 20 protected process identities, unrelated
-component selections, Wrapper bytes, trust key and Core selections were
-preserved across supervisor installation and Provider staging.
+Sequence 91 was qualified at its earlier cutover. On 2026-12-03 the
+sequence-92 guarded activation returned `active`; the selected and running
+executable digests match the signed public asset. The AppHost starts lazily
+on the first operation; the final authenticated status is HTTP 200,
+completion ready, host running, zero active turns. All 13 preexisting binding
+rows are byte-identical, including one preexisting unresolved schema-4 row;
+one isolated native Core smoke binding was added. All 18 unrelated protected
+process identities, unrelated selections and Wrapper bytes were preserved
+across activation. The two prior Provider process identities were replaced
+by the expected new Provider generation. The supervisor staging evidence
+retains its own earlier protection observations.
 
 ### Selected companion executable SHA-256 (read-only observation)
 
 | Component | SHA-256 |
 | --- | --- |
-| Provider (selected/running, sequence 91) | `bd425703a8a0aece5ec1447e4ad6b0c0510b594cb6fbf4d6bc8d6e43eb801869` |
-| Provider (staged, sequence 92) | `874c538c40afdd6018b8c0bd6c48d4b2db64658343433def25c0d8114d44180e` |
+| Provider (selected/running, sequence 92) | `874c538c40afdd6018b8c0bd6c48d4b2db64658343433def25c0d8114d44180e` |
+| Provider (retained, sequence 91; lower reader forbidden) | `bd425703a8a0aece5ec1447e4ad6b0c0510b594cb6fbf4d6bc8d6e43eb801869` |
 | Installed supervisor (tunnel sequence 25) | `3857e11cb82ffd4afad2a825448136d5eb24f7aa5930b8de43340ff00f777bdb` |
 | Shell | `cb695d8681987cae98829b9a299c33f704da60e66c3f23a0b36e78c0c82d8f06` |
 | Codex MCP | `421df5f6d637d091810efc8970f5d21ded8a3d866c82a83fd2ebc695736297fd` |
@@ -68,17 +69,45 @@ preserved across supervisor installation and Provider staging.
 ### Unverified / Remaining Boundaries
 
 See [ROADMAP](docs/ROADMAP.md). Previous authenticated, physical, synthetic,
-CI and activation evidence retains its original subject. In particular
-ordinary authenticated CLI/TUI streaming and presentation are qualified
-for the deployed Provider and tested cases below. Physical device pixels,
-clipboard, other entrypoints/model-effort paths, and loaded multi-role
-orchestration remain unqualified. The prior signed Provider is retained. For the first level-0 to level-1
-transition the user authorized forward-only recovery without a preinstalled
-compatible fallback. Lower-reader rollback remains forbidden; actual live
-activation and post-activation Core/Control smoke are still pending idle.
-No legacy behavior is restored merely to satisfy an old gate.
+CI and activation evidence retains its original subject. The accepted
+sequence-92 source has isolated authenticated native integration evidence;
+the exact signed running binary passed direct Control and official Core CLI
+smoke. Broader progress/presentation qualification, physical pixels,
+clipboard, other entrypoints/model-effort paths and loaded multi-role
+orchestration remain separate. For the first level-0 to level-1 transition
+the user authorized forward-only recovery without a preinstalled compatible
+fallback. Lower-reader rollback remains forbidden; no live downgrade was
+attempted. No legacy behavior is restored merely to satisfy an old gate.
 
 ## Recent Verified Evidence (Newest-First)
+
+- **2026-12-03 06:59 KST — Provider sequence 92 activated and verified.**
+  The previously signed and staged exact subject `cd3cb1e6` was activated
+  through the installed sequence-25 supervisor with the reader guard and a
+  fresh busy check. The previous blanket pending-row criterion was narrowed
+  to preserve the one exact, byte-identical schema-4 unresolved row dating
+  from before qualification: no admitted flag, chat or Core thread binding,
+  local-only original lane observation `not_found`, zero active turns and
+  no other pending rows. It was not cleared, replayed or settled. The
+  protected state was unchanged at cutover. The selected and actual running
+  `/proc/<pid>/exe` SHA-256 match the signed sequence-92 binary
+  `874c538c40afdd6018b8c0bd6c48d4b2db64658343433def25c0d8114d44180e`.
+  The post-restart AppHost was initially stopped (normal lazy startup).
+  The older isolated test project returned HTTP 403 and its chat HTTP 404
+  in the live account; no send was attempted there. In a new synthetic
+  project the actual signed binary passed Control status/read/send, exact
+  new and resumed replies, two distinct remote user inputs each exactly
+  once, unchanged account/chat/project, and explicit `gpt-6-2-thinking` /
+  `max`. A separate isolated `CODEX_HOME` and native official CLI produced
+  the exact marker, exit 0, one exact remote user input and a settled new
+  Core binding in that project. All 13 preexisting rows and 18 unrelated
+  process identities remained unchanged, one synthetic binding was added,
+  and final health/auth/completion/idle status passed. The existing
+  signed reader fence qualification applies; no incompatible live rollback
+  was attempted. Four byte-identical tunnel runners remain at their previous
+  paths. Decision `QUALIFIED_AND_ACTIVATED` and sealed evidence:
+  `~/.local/state/codex/verification/provider-activation-cd3cb1e6-20261203/`
+  (`activation-decision.json`, `ACTIVATION-SHA256SUMS`).
 
 - **2026-12-03 — Provider first reader-level transition, published and staged.**
   Exact accepted subject `cd3cb1e6b16242eddbb000c394b5a0820602379b`, tree
@@ -121,15 +150,13 @@ No legacy behavior is restored merely to satisfy an old gate.
   links and row digest were preserved on refusals. No live downgrade was
   attempted.
 
-  Activation is **pending idle**: status shows one active turn and one
-  pending binding. Do not stop this turn, replay an uncertain effect, or
-  schedule an unverified detached switch. On a confirmed idle independent
-  maintenance boundary use the installed guarded supervisor and busy check;
-  if level-1 readiness fails, keep the protected state and level-1 selection
-  with the attempted service stopped, and recover only through a properly
-  signed compatible same/higher reader. No compatible fallback is claimed.
-  Actual post-activation executable/readiness and Core/Control smoke remain
-  unverified. New decision, release, staging, protection and fence evidence:
+  At the staging observation activation was pending idle (one active turn
+  and one pending binding). The later independent maintenance activation
+  and exact post-activation smoke are recorded above. The forward-only policy
+  retains protected state and level-1 selection after readiness failure;
+  recovery is via a properly signed same/higher reader. No compatible
+  fallback is claimed. Original decision, release, staging, protection and
+  fence evidence:
   `~/.local/state/codex/verification/provider-forward-cd3cb1e6-20261203/`.
 
 - **2026-12-02 — P1-3 original-lane receipt recovery candidate.**
