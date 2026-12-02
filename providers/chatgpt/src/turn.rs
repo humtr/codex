@@ -3,9 +3,7 @@
 
 use crate::config::McpConfig;
 use crate::error::{ProviderError, Result};
-use crate::session::{
-    prefix_extend, sha256_bytes, wire_uuid, ResponseThreadMap, ThreadBinding, ThreadEntry,
-};
+use crate::session::{prefix_extend, wire_uuid, ResponseThreadMap, ThreadBinding, ThreadEntry};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -485,23 +483,6 @@ pub fn format_mcp_bridge_directive(
     Some(lines.join("\n"))
 }
 
-pub fn compaction_summary_digest(text: &str) -> [u8; 32] {
-    sha256_bytes(text.trim().as_bytes())
-}
-
-fn canonical_item_matches_digest(item: &Value, expected: [u8; 32]) -> bool {
-    item.get("parts")
-        .and_then(Value::as_array)
-        .is_some_and(|parts| {
-            let joined = parts
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join("\n");
-            !joined.trim().is_empty() && compaction_summary_digest(&joined) == expected
-        })
-}
-
 impl TurnPlan {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
@@ -512,7 +493,7 @@ impl TurnPlan {
         cwd: Option<&str>,
         active_connectors: &[String],
         mcp_cfg: &McpConfig,
-        turn_metadata: Option<&Value>,
+        _turn_metadata: Option<&Value>,
     ) -> Result<Self> {
         let instructions = match body.get("instructions") {
             None | Some(Value::Null) => None,
@@ -579,28 +560,6 @@ impl TurnPlan {
                             && matches!(item["role"].as_str(), Some("developer" | "user"))
                     })
                     && canonical.iter().any(|item| item["role"] == "user");
-                let explicit_fresh_reset = explicit_previous.is_none()
-                    && !state.response_id.is_empty()
-                    && turn_metadata
-                        .and_then(|m| m.get("fresh_chat_after_response_id"))
-                        .and_then(Value::as_str)
-                        == Some(state.response_id.as_str());
-                let verified_compaction_handoff = explicit_previous.is_none()
-                    && state.compact_summary_sha256.is_some_and(|digest| {
-                        canonical
-                            .iter()
-                            .position(|item| canonical_item_matches_digest(item, digest))
-                            .is_some_and(|idx| {
-                                canonical[idx + 1..]
-                                    .iter()
-                                    .any(|item| item["type"] == "message" && item["role"] == "user")
-                            })
-                    });
-                let is_compacted_fresh = (explicit_fresh_reset || verified_compaction_handoff)
-                    && !canonical.is_empty()
-                    && canonical
-                        .iter()
-                        .any(|item| item["type"] == "message" && item["role"] == "user");
                 if matches_prefix && has_head {
                     (
                         entry.input_len,
@@ -622,13 +581,10 @@ impl TurnPlan {
                         canonical.as_slice(),
                         state.remote_head.clone().expect("has_head"),
                     )
-                } else if is_compacted_fresh {
-                    fresh_handoff = true;
-                    (0, [0; 32], canonical.as_slice(), wire_uuid()?)
                 } else {
                     let mut err = ProviderError::bad_request(
                         "native_context_mismatch",
-                        "committed input/output prefix changed; verified compaction summary or explicit fresh_chat_after_response_id required",
+                        "committed input/output prefix changed; complete the explicit Core handoff first",
                     );
                     err.status = axum::http::StatusCode::CONFLICT;
                     return Err(err);
@@ -763,7 +719,6 @@ impl TurnPlan {
         output: Option<&Value>,
         effective_project_id: Option<String>,
         core_thread_id: Option<String>,
-        compact_summary_sha256: Option<[u8; 32]>,
     ) -> Result<()> {
         let Some(chat_id) = settled["chat_id"]
             .as_str()
@@ -814,9 +769,9 @@ impl TurnPlan {
                 request_input_len: self.input_len,
                 request_input_sha256: self.input_digest,
                 output_unavailable: output.is_none(),
-                compact_summary_sha256,
             }),
             sending: None,
+            handoff: prev.and_then(|p| p.handoff),
         };
         threads.record([(key, entry)])
     }

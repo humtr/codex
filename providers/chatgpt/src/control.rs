@@ -68,6 +68,7 @@ pub fn control_router(state: ControlState) -> Router {
         .route("/control/projects", get(list_projects).post(create_project))
         .route("/control/projects/{id}", get(read_project))
         .route("/control/send", post(send_message))
+        .route("/control/handoff", post(handoff))
         .route("/control/observe", post(observe_chat))
         .route("/control/stop", post(stop_generation))
         .route("/control/viewer", get(get_viewer))
@@ -156,7 +157,7 @@ async fn list_chats(
     ))
 }
 
-fn is_safe_control_id(id: &str) -> bool {
+pub(crate) fn is_safe_control_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id != "."
@@ -496,6 +497,23 @@ async fn send_message(
     }
     let res = st.driver.send_message(payload).await?;
     Ok((StatusCode::OK, Json(res)))
+}
+
+async fn handoff(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Json(request): Json<crate::compaction::Handoff>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    if st.model_cfg.compaction.is_none() {
+        return Err(ProviderError::unavailable(
+            "compact_model_unconfigured",
+            "manual handoff is not configured",
+        ));
+    }
+    Ok(Json(
+        crate::responses::handoff(st.driver, st.threads, &st.model_cfg, request).await?,
+    ))
 }
 
 async fn observe_chat(

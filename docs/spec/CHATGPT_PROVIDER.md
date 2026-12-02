@@ -230,8 +230,9 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     activity; local bounds do not prove remote termination. Completed
     Responses carry explicitly reported usage or an identified estimate
     (logical UTF-8 input/instructions/output JSON bytes divided by four,
-    rounded up); not billing or backend context proof. Keep the existing
-    1M catalog context, 95% effective window and 800k auto-compact baseline.
+    rounded up); not billing or backend context proof. Omit advertised context
+    and automatic compaction limits that the Provider cannot verify.
+    The loopback Responses body limit is 8 MiB. The summarizer has its own limits.
   - **Shared transport admission:** One existing transport gate owns
     bounded read/send admission and server `429`/`Retry-After` deadlines
     (60s default cooldown if omitted); callers propagate real errors and
@@ -246,11 +247,15 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     conversation; unreachable branches or conversation GET failures fail closed
     with `executed: false`.
     An incompatible Codex input prefix without `previous_response_id` fails
-    closed (`409 native_context_mismatch`) unless authorized by a verified
-    compaction summary digest (`compact_summary_sha256`) or explicit
-    `turn_metadata.fresh_chat_after_response_id` matching the current response
-    ID, in which case a fresh ChatGPT chat inherits the bound account and
-    project. Unknown `reasoning.effort` values — and contradictory thinking
+    closed (`409 native_context_mismatch`). Manual `/compact` summarizes the
+    Core input through an explicitly configured independent Codex daemon.
+    The trusted native completion hook submits only the saved summary to
+    `/control/handoff` for a fresh chat in the original account and project.
+    The existing binding and pending operation track its exact user and chat
+    identities and the replacement prefix across response loss. Verified
+    settlement advances the same Core binding. Unknown effects remain pending.
+    Automatic compaction requests are rejected before native dispatch.
+    Unknown `reasoning.effort` values — and contradictory thinking
     efforts supplied with an explicit `-instant` model — are rejected before
     dispatch (`400 invalid_reasoning_effort`, `executed: false`).
 - **Single-Turn MCP Execution & Context Bridge (`turn.rs` + `session.rs`):**

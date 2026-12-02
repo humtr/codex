@@ -1,5 +1,5 @@
 //! ChatGPT Desktop model catalog normalization, Codex `model-catalog.json`
-//! generation (`1M` context / `95%` effective / `800k` auto-compact), and
+//! generation with server-owned context, and
 //! reasoning-effort variant routing.
 
 use crate::config::{ensure_private_dir, random_hex, ModelConfig};
@@ -12,9 +12,6 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 pub type LiveModelSet = Arc<RwLock<HashSet<String>>>;
-
-const DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
-const AUTO_COMPACT_WINDOW_PERCENT: u64 = 80;
 
 pub fn new_live_model_set<I>(initial: I, catalog_path: Option<&Path>) -> LiveModelSet
 where
@@ -67,7 +64,6 @@ pub struct CatalogModel {
     pub slug: String,
     pub title: Option<String>,
     pub description: Option<String>,
-    pub max_tokens: Option<u64>,
     pub tags: Vec<String>,
 }
 
@@ -96,10 +92,6 @@ pub fn catalog_models_from_status(st: &Value) -> Vec<CatalogModel> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let max_tokens = m
-                .get("max_tokens")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0);
             let tags = m
                 .get("tags")
                 .and_then(Value::as_array)
@@ -116,7 +108,6 @@ pub fn catalog_models_from_status(st: &Value) -> Vec<CatalogModel> {
                 slug: slug.to_owned(),
                 title,
                 description,
-                max_tokens,
                 tags,
             });
         }
@@ -138,7 +129,6 @@ pub fn fallback_catalog_models(model_cfg: &ModelConfig) -> Vec<CatalogModel> {
             slug: trimmed.to_owned(),
             title: None,
             description: None,
-            max_tokens: None,
             tags: Vec::new(),
         });
     }
@@ -341,12 +331,9 @@ struct CatalogEntrySpec<'a> {
     supported_efforts: Value,
     visibility: &'a str,
     priority: i64,
-    max_tokens: Option<u64>,
 }
 
 fn make_catalog_entry(spec: CatalogEntrySpec<'_>) -> Value {
-    let context_window = spec.max_tokens.unwrap_or(0).max(DEFAULT_CONTEXT_WINDOW);
-    let auto_compact_token_limit = context_window * AUTO_COMPACT_WINDOW_PERCENT / 100;
     json!({
         "slug": spec.slug,
         "display_name": spec.display_name,
@@ -363,9 +350,6 @@ fn make_catalog_entry(spec: CatalogEntrySpec<'_>) -> Value {
         "default_reasoning_summary": "auto",
         "support_verbosity": false,
         "truncation_policy": { "mode": "tokens", "limit": 10000 },
-        "context_window": context_window,
-        "effective_context_window_percent": 95,
-        "auto_compact_token_limit": auto_compact_token_limit,
         "input_modalities": ["text", "image"],
         "experimental_supported_tools": []
     })
@@ -489,7 +473,6 @@ pub fn build_codex_model_catalog(
     struct FamilyGroup {
         title: Option<String>,
         description: Option<String>,
-        max_tokens: Option<u64>,
         has_non_instant: bool,
         has_bare_or_base: bool,
     }
@@ -507,7 +490,6 @@ pub fn build_codex_model_catalog(
             slug: slug.to_owned(),
             title: m.title.clone(),
             description: m.description.clone(),
-            max_tokens: m.max_tokens,
             tags: m.tags.clone(),
         });
 
@@ -521,7 +503,6 @@ pub fn build_codex_model_catalog(
             .or_insert_with(|| FamilyGroup {
                 title: m.title.clone(),
                 description: m.description.clone(),
-                max_tokens: m.max_tokens,
                 has_non_instant: non_instant,
                 has_bare_or_base: slug.eq_ignore_ascii_case(&family),
             });
@@ -531,10 +512,6 @@ pub fn build_codex_model_catalog(
         if group.description.is_none() && m.description.is_some() {
             group.description = m.description.clone();
         }
-        group.max_tokens = match (group.max_tokens, m.max_tokens) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
         group.has_non_instant |= non_instant;
         if slug.eq_ignore_ascii_case(&family) {
             group.has_bare_or_base = true;
@@ -583,7 +560,6 @@ pub fn build_codex_model_catalog(
             supported_efforts,
             visibility: "list",
             priority,
-            max_tokens: group.max_tokens,
         }));
     }
 
@@ -625,18 +601,25 @@ pub fn build_codex_model_catalog(
             supported_efforts,
             visibility: "hide",
             priority: 100 + hidden_idx,
-            max_tokens: m.max_tokens,
         }));
     }
 
     let mut catalog = json!({ "models": entries });
-    set_catalog_parallel_tool_calls(&mut catalog, parallel_tool_calls);
+    normalize_catalog(&mut catalog, parallel_tool_calls);
     catalog
 }
 
-pub fn set_catalog_parallel_tool_calls(catalog: &mut Value, supported: bool) {
+pub fn normalize_catalog(catalog: &mut Value, supported: bool) {
     if let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) {
         for model in models.iter_mut().filter_map(Value::as_object_mut) {
+            for key in [
+                "context_window",
+                "max_context_window",
+                "auto_compact_token_limit",
+                "effective_context_window_percent",
+            ] {
+                model.remove(key);
+            }
             model.insert("supports_parallel_tool_calls".into(), json!(supported));
         }
     }

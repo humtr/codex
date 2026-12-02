@@ -36,6 +36,15 @@ pub struct PendingSend {
     pub input_len: usize,
     #[serde(default)]
     pub input_sha256: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_window: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffResult {
+    pub window: u64,
+    pub lane: String,
+    pub chat_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,8 +58,6 @@ pub struct ThreadBinding {
     pub request_input_sha256: [u8; 32],
     #[serde(default)]
     pub output_unavailable: bool,
-    #[serde(default)]
-    pub compact_summary_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -70,6 +77,8 @@ pub struct ThreadEntry {
     pub native: Option<ThreadBinding>,
     #[serde(default)]
     pub sending: Option<PendingSend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffResult>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -360,6 +369,15 @@ impl ResponseThreadMap {
             .map(|(_, entry)| entry.clone())
     }
 
+    pub fn core_key(&self, core: &str) -> Option<String> {
+        self.entries
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(_, row)| row.core_thread_id.as_deref() == Some(core))
+            .map(|(key, _)| key.clone())
+    }
+
     pub fn current_response_key(&self, response_id: &str) -> Option<String> {
         let guard = self.entries.lock().ok()?;
         guard
@@ -501,7 +519,6 @@ impl ResponseThreadMap {
                 request_input_len: 0,
                 request_input_sha256: [0; 32],
                 output_unavailable: false,
-                compact_summary_sha256: None,
             });
         }
         self.persist_locked(&mut guard, &key, Some(next.clone()), |path| {

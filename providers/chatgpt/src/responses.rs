@@ -8,17 +8,20 @@
 #[cfg(test)]
 use crate::catalog::CatalogModel;
 pub use crate::catalog::{
-    build_codex_model_catalog, fallback_catalog_models, new_live_model_set,
-    resolve_dispatch_model_and_effort, set_catalog_parallel_tool_calls, sync_catalog_from_status,
-    sync_model_catalog_file, validate_reasoning_effort, LiveModelSet,
+    build_codex_model_catalog, fallback_catalog_models, new_live_model_set, normalize_catalog,
+    resolve_dispatch_model_and_effort, sync_catalog_from_status, sync_model_catalog_file,
+    validate_reasoning_effort, LiveModelSet,
 };
 pub use crate::session::ResponseThreadMap;
 
 use crate::cdp::lane_channel;
+use crate::compaction::{self, Handoff};
 use crate::config::{random_hex, HistoryConfig, McpConfig, ModelConfig};
 use crate::driver::DriverBackend;
-use crate::error::Result;
-use crate::session::{wire_uuid, PendingSend, ThreadBinding, ThreadEntry, ThreadLease};
+use crate::error::{ProviderError, Result};
+use crate::session::{
+    wire_uuid, HandoffResult, PendingSend, ThreadBinding, ThreadEntry, ThreadLease,
+};
 #[cfg(test)]
 use crate::stream::SSE_IDLE;
 use crate::stream::{
@@ -27,9 +30,8 @@ use crate::stream::{
     SSE_KEEPALIVE_INTERVAL, SSE_LIMIT,
 };
 use crate::turn::{
-    build_utility_wire_messages, compaction_summary_digest, derive_auto_project_name,
-    extract_workspace_cwd, is_background_utility_request, is_compaction_request, TurnPlan,
-    TurnStrategy,
+    build_utility_wire_messages, derive_auto_project_name, extract_workspace_cwd,
+    is_background_utility_request, is_compaction_request, TurnPlan, TurnStrategy,
 };
 use axum::{
     http::{header, StatusCode},
@@ -151,6 +153,50 @@ pub async fn handle_responses_with_metadata(
                 .filter(|s| !s.is_empty())
                 .collect()
         });
+    if is_compaction_request(turn_metadata.as_ref()) {
+        let metadata = turn_metadata.as_ref().expect("validated Core metadata");
+        if metadata["request_kind"] != "compaction"
+            || metadata["compaction"]["trigger"] != "manual"
+            || metadata["compaction"]["phase"] != "standalone_turn"
+        {
+            return Err(ProviderError::bad_request(
+                "manual_compaction_required",
+                "only explicit Core /compact can prepare a ChatGPT handoff",
+            ));
+        }
+        let turn = metadata["turn_id"]
+            .as_str()
+            .filter(|id| crate::control::is_safe_control_id(id))
+            .ok_or_else(|| {
+                ProviderError::bad_request(
+                    "compact_input_invalid",
+                    "manual compaction has no Core turn ID",
+                )
+            })?;
+        let model = model_cfg.compaction.as_ref().ok_or_else(|| {
+            ProviderError::unavailable(
+                "compact_model_unconfigured",
+                "configure model.compaction to use an independent Codex model",
+            )
+        })?;
+        let summary = compaction::summarize(model, &body).await?;
+        let id = compaction::local_response_id(turn, &summary);
+        let mut encoder = ResponsesEncoder::new(id, requested_model);
+        let mut assembly = TurnAssembly::new(true);
+        let result = json!({"state":"settled","assistant_text":summary});
+        assembly.reconcile_settled(&result)?;
+        let mut frames = encoder.start();
+        let (closing, response) = encoder.finish(&mut assembly, &result)?;
+        frames.extend(closing);
+        if body["stream"].as_bool().unwrap_or(true) {
+            return Ok((
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                frames.iter().map(format_sse_frame).collect::<String>(),
+            )
+                .into_response());
+        }
+        return Ok(Json(response).into_response());
+    }
     let utility = is_background_utility_request(turn_metadata.as_ref(), &body);
     let (mut model, mut effort) = resolve_dispatch_model_and_effort(
         &requested_model,
@@ -177,12 +223,7 @@ pub async fn handle_responses_with_metadata(
     let resp_id = format!("resp_{}", random_hex(8)?);
     let lane_id = resp_id.clone();
 
-    // Local compaction consumes its assistant summary as future context;
-    // structured output is parsed by the caller, not displayed as Markdown.
-    // Neither condition changes the existing conversation routing.
-    let is_compaction = is_compaction_request(turn_metadata.as_ref());
     let preserve_text = utility
-        || is_compaction
         || matches!(
             body["text"]["format"]["type"].as_str(),
             Some("json_schema" | "json_object")
@@ -241,7 +282,6 @@ pub async fn handle_responses_with_metadata(
             None,
             None,
             None,
-            false,
             send_payload,
             lane_id,
             assembly,
@@ -376,6 +416,7 @@ pub async fn handle_responses_with_metadata(
                     .filter(|s| !s.is_empty()),
                 input_len: plan.input_len,
                 input_sha256: plan.input_digest,
+                handoff_window: None,
             },
         )?;
     }
@@ -406,7 +447,6 @@ pub async fn handle_responses_with_metadata(
         Some(plan),
         effective_project_id,
         core_thread_id,
-        is_compaction,
         send_payload,
         lane_id,
         assembly,
@@ -417,6 +457,134 @@ pub async fn handle_responses_with_metadata(
     .await
 }
 
+pub async fn handoff(
+    driver: Arc<dyn DriverBackend>,
+    threads: Arc<ResponseThreadMap>,
+    model_cfg: &ModelConfig,
+    request: Handoff,
+) -> Result<Value> {
+    let invalid = || {
+        ProviderError::bad_request(
+            "handoff_source_invalid",
+            "handoff must name a saved Core compaction",
+        )
+    };
+    if !crate::control::is_safe_control_id(&request.thread_id)
+        || !crate::control::is_safe_control_id(&request.turn_id)
+        || request.window == 0
+        || request.input_len == 0
+        || request.model.trim().is_empty()
+        || request.summary.trim().is_empty()
+        || request.summary.len() > compaction::MAX_SUMMARY_BYTES
+        || request.response_id != compaction::local_response_id(&request.turn_id, &request.summary)
+    {
+        return Err(invalid());
+    }
+    let key = threads.core_key(&request.thread_id).ok_or_else(|| {
+        ProviderError::bad_request(
+            "handoff_binding_missing",
+            "Core has no bound ChatGPT conversation",
+        )
+    })?;
+    let lease = threads.lease(&key)?;
+    threads.check_key_health(&key)?;
+    let lane = request.lane();
+    let mut prior = threads.get(&key).ok_or_else(invalid)?;
+    if let Some(pending) = &prior.sending {
+        prior = reconcile_pending_send(&driver, &threads, &key, pending, &prior).await?;
+    }
+    if let Some(receipt) = prior
+        .handoff
+        .as_ref()
+        .filter(|r| r.window >= request.window)
+    {
+        return if receipt.window == request.window && receipt.lane == lane {
+            Ok(json!({"state":"settled","lane_id":lane,"chat_id":receipt.chat_id}))
+        } else {
+            Err(invalid())
+        };
+    }
+    let account = prior.account_id.as_deref().ok_or_else(|| {
+        ProviderError::bad_request(
+            "handoff_account_unknown",
+            "source ChatGPT account has not been verified",
+        )
+    })?;
+    let user = wire_uuid()?;
+    let parent = wire_uuid()?;
+    let effort = validate_reasoning_effort(request.reasoning_effort.as_deref())?;
+    let (model, effort) = resolve_dispatch_model_and_effort(
+        &request.model,
+        effort.as_deref(),
+        &model_cfg.available.iter().cloned().collect(),
+    );
+    let mut pending = PendingSend {
+        lane_id: lane.clone(),
+        user_message_id: Some(user.clone()),
+        parent: Some(parent.clone()),
+        chat_id: None,
+        input_len: request.input_len,
+        input_sha256: request.input_sha256,
+        handoff_window: Some(request.window),
+    };
+    threads.mark_sending(&key, pending.clone())?;
+    let payload = json!({
+        "lane_id":lane,"handoff":true,"expected_account_id":account,"project_id":prior.project_id,
+        "model":model,"reasoning_effort":effort,
+        "native_candidate":{"messages":[{"id":user,"role":"user","parts":[request.summary]}],
+                            "parent_message_id":parent}
+    });
+    tokio::spawn(async move {
+        let _lease = lease;
+        let (events, mut receiver) = lane_channel();
+        let mut owner = driver.stream_message(payload, events);
+        let mut events_open = true;
+        let result = loop {
+            let event = tokio::select! {
+                event = receiver.recv(), if events_open => event,
+                result = &mut owner => break result,
+            };
+            match event {
+                Some(crate::cdp::StreamEvent::ChatIdentified { chat_id })
+                    if pending.chat_id.is_none() =>
+                {
+                    pending.chat_id = Some(chat_id);
+                    threads.mark_sending(&key, pending.clone())?;
+                }
+                Some(_) => {}
+                None => events_open = false,
+            }
+        };
+        if let Ok(reply) = result {
+            if reply["executed"] == false && pending.chat_id.is_none() {
+                threads.clear_sending(&key, &lane)?;
+                return Err(crate::stream::classify_driver_error(
+                    reply["error"].as_str().unwrap_or("handoff_rejected"),
+                    reply["detail"]
+                        .as_str()
+                        .unwrap_or("handoff was rejected before dispatch"),
+                    reply["retry_after"].as_str().map(ToOwned::to_owned),
+                ));
+            }
+            if pending.chat_id.is_none() && reply["lane_id"] == lane {
+                if let Some(chat_id) = reply["chat_id"].as_str() {
+                    pending.chat_id = Some(chat_id.to_owned());
+                    threads.mark_sending(&key, pending.clone())?;
+                }
+            }
+        }
+        let final_entry = reconcile_pending_send(&driver, &threads, &key, &pending, &prior).await?;
+        Ok(json!({"state":"settled","lane_id":lane,"chat_id":final_entry.chat_id}))
+    })
+    .await
+    .map_err(|_| {
+        ProviderError::unavailable(
+            "handoff_unresolved",
+            "original handoff outcome could not be read",
+        )
+    })?
+}
+
 async fn reconcile_pending_send(
     driver: &Arc<dyn DriverBackend>,
     threads: &ResponseThreadMap,
@@ -424,6 +592,57 @@ async fn reconcile_pending_send(
     pending: &PendingSend,
     prior: &ThreadEntry,
 ) -> Result<ThreadEntry> {
+    if let (Some(window), Some(user), Some(account)) = (
+        pending.handoff_window,
+        pending.user_message_id.as_deref(),
+        prior.account_id.as_deref(),
+    ) {
+        let observation = driver
+            .observe_chat(json!({
+                "lane_id":pending.lane_id,"chat_id":pending.chat_id,"handoff_user_id":user,
+                "expected_account_id":account,"project_id":prior.project_id
+            }))
+            .await?;
+        if observation["state"] == "settled" && observation["lane_id"] == pending.lane_id {
+            let chat = observation["chat_id"].as_str().filter(|x| {
+                *x != prior.chat_id
+                    && crate::control::is_safe_control_id(x)
+                    && pending
+                        .chat_id
+                        .as_deref()
+                        .is_none_or(|expected| expected == *x)
+            });
+            let head = observation["remote_head"]
+                .as_str()
+                .filter(|x| crate::control::is_safe_control_id(x));
+            if let (Some(chat), Some(head)) = (chat, head) {
+                let mut next = prior.clone();
+                next.chat_id = chat.to_owned();
+                next.input_len = pending.input_len;
+                next.prefix_sha256 = pending.input_sha256;
+                next.native = Some(ThreadBinding {
+                    response_id: pending.lane_id.clone(),
+                    remote_head: Some(head.to_owned()),
+                    request_input_len: pending.input_len,
+                    request_input_sha256: pending.input_sha256,
+                    output_unavailable: false,
+                });
+                next.handoff = Some(HandoffResult {
+                    window,
+                    lane: pending.lane_id.clone(),
+                    chat_id: chat.to_owned(),
+                });
+                next.sending = None;
+                threads.record([(key.to_owned(), next.clone())])?;
+                return Ok(next);
+            }
+        }
+        return Err(ProviderError::unavailable(
+            "response_pending_unknown",
+            "original handoff is awaiting exact settlement proof",
+        )
+        .with_retry_after(observation["retry_after"].as_str().map(ToOwned::to_owned)));
+    }
     let target_chat = pending
         .chat_id
         .as_deref()
@@ -463,9 +682,9 @@ async fn reconcile_pending_send(
                         request_input_len: pending.input_len,
                         request_input_sha256: pending.input_sha256,
                         output_unavailable: true,
-                        compact_summary_sha256: None,
                     }),
                     sending: None,
+                    handoff: prior.handoff.clone(),
                 };
                 threads.record([(key.to_owned(), recovered.clone())])?;
                 return Ok(recovered);
@@ -496,7 +715,6 @@ fn settle_and_commit(
     lane_id: &str,
     effective_project_id: Option<String>,
     core_thread_id: Option<String>,
-    is_compaction: bool,
     cancel_guard: &mut CancelTurnGuard,
 ) -> Result<(Vec<Value>, Value)> {
     let remote_settled = driver_res.get("state").and_then(Value::as_str) == Some("settled")
@@ -524,16 +742,6 @@ fn settle_and_commit(
     };
     if remote_settled {
         if let Some(plan) = plan {
-            let compact_digest = is_compaction
-                .then(|| {
-                    driver_res
-                        .get("assistant_text")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(compaction_summary_digest)
-                })
-                .flatten();
             plan.commit(
                 threads,
                 session_key,
@@ -544,7 +752,6 @@ fn settle_and_commit(
                     .map(|(_, response)| &response["output"]),
                 effective_project_id,
                 core_thread_id,
-                compact_digest,
             )?;
         }
     }
@@ -561,7 +768,6 @@ async fn dispatch_responses_turn(
     plan: Option<TurnPlan>,
     effective_project_id: Option<String>,
     core_thread_id: Option<String>,
-    is_compaction: bool,
     send_payload: Value,
     lane_id: String,
     mut assembly: TurnAssembly,
@@ -584,7 +790,6 @@ async fn dispatch_responses_turn(
             &lane_id,
             effective_project_id,
             core_thread_id,
-            is_compaction,
             &mut cancel_guard,
         )?;
         return Ok((StatusCode::OK, Json(final_resp)).into_response());
@@ -673,7 +878,6 @@ async fn dispatch_responses_turn(
                 &lane_id,
                 effective_project_id,
                 core_thread_id,
-                is_compaction,
                 &mut cancel,
             )
             .map(|(frames, _)| frames)
@@ -707,27 +911,27 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn model_catalog_sets_1m_context_and_800k_auto_compact() {
+    fn model_catalog_omits_unverified_context_and_compaction_limits() {
         let models = vec![
             CatalogModel {
                 slug: "gpt-6-2".into(),
                 title: Some("GPT-6.2".into()),
                 description: Some("Flagship".into()),
-                max_tokens: Some(52_815),
+
                 tags: vec![],
             },
             CatalogModel {
                 slug: "gpt-6-2-thinking".into(),
                 title: Some("GPT-6.2".into()),
                 description: None,
-                max_tokens: Some(262_144),
+
                 tags: vec![],
             },
             CatalogModel {
                 slug: "gpt-6.2-sol-wm".into(),
                 title: Some("GPT-6.2 Sol".into()),
                 description: None,
-                max_tokens: Some(262_144),
+
                 tags: vec![],
             },
         ];
@@ -735,9 +939,9 @@ mod tests {
         let list = catalog["models"].as_array().unwrap();
         let entry = list.iter().find(|m| m["slug"] == "gpt-6-2").unwrap();
         assert_eq!(entry["visibility"], "list");
-        assert_eq!(entry["context_window"], 1_000_000);
-        assert_eq!(entry["effective_context_window_percent"], 95);
-        assert_eq!(entry["auto_compact_token_limit"], 800_000);
+        assert!(entry.get("context_window").is_none());
+        assert!(entry.get("effective_context_window_percent").is_none());
+        assert!(entry.get("auto_compact_token_limit").is_none());
         assert_eq!(entry["supports_parallel_tool_calls"], false);
         assert_eq!(entry["supports_reasoning_summary_parameter"], true);
         let wm = list.iter().find(|m| m["slug"] == "gpt-6.2-sol-wm").unwrap();
@@ -1196,7 +1400,6 @@ mod tests {
                 request_input_len: 1,
                 request_input_sha256: [1u8; 32],
                 output_unavailable: false,
-                compact_summary_sha256: None,
             }),
             ..ThreadEntry::default()
         };
@@ -1211,6 +1414,7 @@ mod tests {
                     chat_id: Some("chat-p".into()),
                     input_len: 1,
                     input_sha256: [2u8; 32],
+                    handoff_window: None,
                 },
             )
             .unwrap();

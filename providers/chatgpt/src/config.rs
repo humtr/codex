@@ -88,6 +88,14 @@ pub struct ModelConfig {
     pub reasoning_effort: String,
     #[serde(default = "default_models")]
     pub available: Vec<String>,
+    pub compaction: Option<CompactionModel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionModel {
+    pub codex_home: PathBuf,
+    pub model: String,
+    pub reasoning_effort: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +181,7 @@ impl Default for ModelConfig {
             default: default_model(),
             reasoning_effort: default_reasoning_effort(),
             available: default_models(),
+            compaction: None,
         }
     }
 }
@@ -207,6 +216,19 @@ impl ProviderConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(compaction) = &self.model.compaction {
+            if !compaction.codex_home.is_absolute()
+                || compaction.model.trim().is_empty()
+                || compaction.reasoning_effort.trim().is_empty()
+            {
+                return Err(ProviderError::bad_request(
+                    "invalid_compaction_model",
+                    "manual compaction requires an absolute Codex home and an explicit model and effort",
+                ));
+            }
+            crate::catalog::validate_reasoning_effort(Some(&compaction.reasoning_effort))?;
+        }
+
         let addr: std::net::SocketAddr = self.server.bind.parse().map_err(|e| {
             ProviderError::bad_request(
                 "invalid_bind_address",

@@ -564,6 +564,23 @@ impl DaemonClient {
         std::mem::take(&mut self.notifications)
     }
 
+    /// Read the next application event on a subscribed connection.
+    pub fn next_notification(&mut self, timeout: Duration) -> Result<Value> {
+        self.ensure_usable()?;
+        if !self.notifications.is_empty() {
+            return Ok(self.notifications.remove(0));
+        }
+        let previous = self.reader.get_ref().read_timeout()?;
+        self.reader.get_ref().set_read_timeout(Some(timeout))?;
+        let frame = self.read_ws_text();
+        self.reader.get_ref().set_read_timeout(previous)?;
+        let event = frame.and_then(|text| {
+            serde_json::from_str(&text).map_err(|err| DaemonError::Protocol(err.to_string()))
+        });
+        self.poisoned = event.is_err();
+        event
+    }
+
     pub fn loaded_threads(&mut self) -> Result<Vec<String>> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;

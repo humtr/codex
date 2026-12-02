@@ -1238,6 +1238,38 @@
         ? turn
         : null;
 
+    if (opts.handoff_user_id) {
+      const chatId = requestedChatId || matchedTurn?.chatId;
+      if (!chatId || matchedTurn?.generating) return { state: "unknown", chat_id: chatId };
+      const accountId = opts.expected_account_id;
+      const response = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`, {
+        headers: { "X-OpenAI-Expected-Account-Id": accountId },
+      });
+      const graph = response.json;
+      if (!response.ok || (graph?.gizmo_id || null) !== (opts.project_id || null)) {
+        return { state: "unknown", chat_id: chatId };
+      }
+      const head = graph?.current_node;
+      let node = head;
+      let terminal = false;
+      const visited = new Set();
+      while (node && visited.size < 512 && !visited.has(node)) {
+        visited.add(node);
+        const entry = graph?.mapping?.[node];
+        if (!entry) break;
+        const msg = entry.message;
+        if (msg?.author?.role === "user") {
+          if (node !== opts.handoff_user_id || !terminal) break;
+          return { state: "settled", lane_id: requestedLaneId, chat_id: chatId, remote_head: head };
+        }
+        if (msg?.status === "in_progress") break;
+        if (msg?.author?.role === "assistant" && msg.status === "finished_successfully"
+            && msg.end_turn === true) terminal = true;
+        node = entry.parent;
+      }
+      return { state: "unknown", chat_id: chatId };
+    }
+
     if (opts.local_only && !matchedTurn) {
       return { state: "not_found", generating: false };
     }
@@ -2057,6 +2089,9 @@
         if (candidate && turn.chatId && turn.chatId !== cid) {
           turn.error = { code: "native_chat_changed", detail: "stream changed its original conversation identity" };
           return;
+        }
+        if (opts.handoff === true && !turn.chatId) {
+          emitStream({ kind: "chat_identified", chat_id: cid });
         }
         turn.chatId = cid;
       }

@@ -313,6 +313,19 @@ cdx notify set --enable --events Stop    # configure Termux:API notifications (c
 !cdx provider chatgpt                    # waits for its own shell turn, then opens a new ChatGPT thread in this window
 ```
 
+For manual handoff from a persistent ChatGPT-backed Codex thread, configure
+`[model.compaction]` in the Provider TOML with the absolute `codex_home` of
+an already running, authenticated OpenAI Codex daemon and its explicit
+`model` and `reasoning_effort`. Generate `chatgpt.config.toml` for the
+selected Codex home with `chatgpt-provider print-codex-profile`.
+Codex 0.172 rejects a legacy `[profiles.chatgpt]` alongside the named
+profile file. Move those settings into the named file if present.
+Approve the generated `PostCompact` hook through Codex's usual trust flow.
+In the bound thread, `/compact` summarizes the Core transcript through that
+independent daemon, then the hook sends the saved summary as the first
+message in a fresh ChatGPT chat. The same Core thread continues on the new
+binding after verified settlement.
+
 Per-account V2 config (`-p <name>`) reads `<name>.config.toml` from the selected
 account's `$CODEX_HOME`. With `CODEX_SHARED_HOME`, `installation_id` and
 `config.toml` are shared by default; `codex-ext` automatically includes

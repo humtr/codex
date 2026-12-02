@@ -6,6 +6,7 @@
 
 mod catalog;
 mod cdp;
+mod compaction;
 mod config;
 mod control;
 mod driver;
@@ -43,7 +44,7 @@ fn print_help() {
          Usage:\n\
          \x20 chatgpt-provider serve [--config <path>] [--bind 127.0.0.1:<port>] [--state <dir>] [--rootfs <dir>] [--eager-host]\n\
          \x20 chatgpt-provider status [--config <path>]\n\
-         \x20 chatgpt-provider print-codex-profile [--config <path>] [--state <dir>] [--bind 127.0.0.1:4319] [--model auto] [--standalone]\n\
+         \x20 chatgpt-provider print-codex-profile [--config <path>] [--state <dir>] [--bind 127.0.0.1:4319] [--model auto]\n\
          \x20 chatgpt-provider --version | --help",
         env!("CARGO_PKG_VERSION")
     );
@@ -85,7 +86,6 @@ async fn run() -> Result<()> {
             let mut state_override: Option<PathBuf> = None;
             let mut bind = "127.0.0.1:4319".to_owned();
             let mut model = "auto".to_owned();
-            let mut standalone = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -105,28 +105,46 @@ async fn run() -> Result<()> {
                         model = args[i + 1].clone();
                         i += 2;
                     }
-                    "--standalone" => {
-                        standalone = true;
-                        i += 1;
-                    }
+                    // Existing installers already pass this option.
+                    "--standalone" => i += 1,
                     other => {
                         eprintln!("chatgpt-provider: unknown flag '{other}'");
                         std::process::exit(2);
                     }
                 }
             }
-            let state_dir = match state_override {
-                Some(dir) => dir,
-                None => {
-                    ProviderConfig::load_or_default(cfg_path.as_deref(), &home)?.state_dir(&home)
-                }
-            };
+            let cfg = ProviderConfig::load_or_default(cfg_path.as_deref(), &home)?;
+            let state_dir = state_override.unwrap_or_else(|| cfg.state_dir(&home));
             let catalog_path = state_dir.join("model-catalog.json");
-            print!(
-                "{}",
-                format_codex_profile(&bind, &model, &catalog_path, standalone)
-            );
+            print!("{}", format_codex_profile(&bind, &model, &catalog_path));
+            if cfg.model.compaction.is_some() {
+                let key = "hooks";
+                let executable = std::env::var("PREFIX")
+                    .map(|prefix| format!("{prefix}/bin/chatgpt-provider"))
+                    .unwrap_or_else(|_| "chatgpt-provider".to_owned());
+                let config_path = cfg_path.unwrap_or_else(|| ProviderConfig::default_path(&home));
+                let quote = |arg: &str| format!("'{}'", arg.replace('\'', "'\\''"));
+                let command = format!(
+                    "{} post-compact --config {} --state {} --bind {}",
+                    quote(&executable),
+                    quote(&config_path.to_string_lossy()),
+                    quote(&state_dir.to_string_lossy()),
+                    quote(&bind)
+                );
+                println!("\n[[{key}.PostCompact]]\nmatcher = \"manual\"\n[[{key}.PostCompact.hooks]]\ntype = \"command\"\ntimeout = 160\ncommand = {}", json!(command));
+            }
             Ok(())
+        }
+        Some("post-compact") => {
+            let home = user_home()?;
+            let rest = &args[1..];
+            let path = parse_opt_path(rest, "--config");
+            let mut cfg = ProviderConfig::load_or_default(path.as_deref(), &home)?;
+            if let Some(bind) = rest.windows(2).find(|pair| pair[0] == "--bind") {
+                cfg.server.bind = bind[1].clone();
+            }
+            let state = parse_opt_path(rest, "--state").unwrap_or_else(|| cfg.state_dir(&home));
+            compaction::post_compact(&cfg, &state)
         }
         Some("status") => {
             let home = user_home()?;
@@ -223,10 +241,7 @@ async fn run() -> Result<()> {
             } else if let Ok(mut catalog) = std::fs::read(&catalog_path).and_then(|bytes| {
                 serde_json::from_slice::<serde_json::Value>(&bytes).map_err(std::io::Error::other)
             }) {
-                crate::responses::set_catalog_parallel_tool_calls(
-                    &mut catalog,
-                    parallel_tool_calls,
-                );
+                crate::responses::normalize_catalog(&mut catalog, parallel_tool_calls);
                 if let Err(err) = crate::responses::sync_model_catalog_file(&catalog_path, &catalog)
                 {
                     eprintln!(
@@ -365,48 +380,25 @@ fn parse_opt_path(args: &[String], flag: &str) -> Option<PathBuf> {
     None
 }
 
-fn format_codex_profile(bind: &str, model: &str, catalog_path: &Path, standalone: bool) -> String {
-    let cat = serde_json::to_string(&catalog_path.display().to_string())
-        .unwrap_or_else(|_| format!("\"{}\"", catalog_path.display()));
-    if standalone {
-        format!(
-            "# Standalone Codex provider config (`~/.codex/chatgpt.config.toml`) for `!cdx provider chatgpt`\n\
-             model = \"{model}\"\n\
-             model_provider = \"chatgpt_desktop\"\n\
-             model_catalog_json = {cat}\n\
-             model_reasoning_summary = \"auto\"\n\n\
-             [model_providers.chatgpt_desktop]\n\
-             name = \"ChatGPT Desktop\"\n\
-             base_url = \"http://{bind}/v1\"\n\
-             wire_api = \"responses\"\n\
-             requires_openai_auth = false\n\
-             supports_websockets = false\n\
-             request_max_retries = 0\n\
-             stream_max_retries = 0\n\n\
-             [model_providers.chatgpt_desktop.capabilities]\n\
-             remote_compaction = \"unsupported\"\n"
-        )
-    } else {
-        format!(
-            "# Opt-in Codex CLI profile (`codex -p chatgpt` in `~/.codex/config.toml`) — zero Wrapper coupling\n\
-             # (Or pass `--standalone` to generate `~/.codex/chatgpt.config.toml`)\n\
-             [profiles.chatgpt]\n\
-             model = \"{model}\"\n\
-             model_provider = \"chatgpt_desktop\"\n\
-             model_catalog_json = {cat}\n\
-             model_reasoning_summary = \"auto\"\n\n\
-             [model_providers.chatgpt_desktop]\n\
-             name = \"ChatGPT Desktop\"\n\
-             base_url = \"http://{bind}/v1\"\n\
-             wire_api = \"responses\"\n\
-             requires_openai_auth = false\n\
-             supports_websockets = false\n\
-             request_max_retries = 0\n\
-             stream_max_retries = 0\n\n\
-             [model_providers.chatgpt_desktop.capabilities]\n\
-             remote_compaction = \"unsupported\"\n"
-        )
-    }
+fn format_codex_profile(bind: &str, model: &str, catalog_path: &Path) -> String {
+    let cat = json!(catalog_path.to_string_lossy());
+    format!(
+        "# Standalone Codex provider config (`~/.codex/chatgpt.config.toml`) for `!cdx provider chatgpt`\n\
+         model = \"{model}\"\n\
+         model_provider = \"chatgpt_desktop\"\n\
+         model_catalog_json = {cat}\n\
+         model_reasoning_summary = \"auto\"\n\n\
+         [model_providers.chatgpt_desktop]\n\
+         name = \"ChatGPT Desktop\"\n\
+         base_url = \"http://{bind}/v1\"\n\
+         wire_api = \"responses\"\n\
+         requires_openai_auth = false\n\
+         supports_websockets = false\n\
+         request_max_retries = 0\n\
+         stream_max_retries = 0\n\n\
+         [model_providers.chatgpt_desktop.capabilities]\n\
+         remote_compaction = \"unsupported\"\n"
+    )
 }
 
 #[cfg(test)]
@@ -903,13 +895,7 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        let resp2_id = sse2
-            .lines()
-            .filter_map(|l| l.strip_prefix("data: "))
-            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
-            .find(|v| v["type"] == "response.completed")
-            .and_then(|v| v["response"]["id"].as_str().map(str::to_owned))
-            .unwrap();
+        assert!(sse2.contains("response.completed"));
         let sent2 = driver.last_send.lock().unwrap().take().unwrap();
         assert_eq!(sent2["chat_id"], "conv-orch-1");
         let msgs2 = sent2["native_candidate"]["messages"].as_array().unwrap();
@@ -944,76 +930,30 @@ mod tests {
         assert_eq!(resp3_err.status(), StatusCode::CONFLICT);
         assert!(driver.last_send.lock().unwrap().is_none());
 
-        // Explicit reset via turn metadata `fresh_chat_after_response_id` matching current response ID starts a fresh chat inheriting project_id.
-        let resp3 = oneshot(
-            router.clone(),
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("thread-id", "thread-orch-1")
-                .header(
-                    "x-codex-turn-metadata",
-                    json!({"fresh_chat_after_response_id": resp2_id}).to_string(),
-                )
-                .body(Body::from(r3_unverified.to_string()))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp3.status(), StatusCode::OK);
-        let sent3 = driver.last_send.lock().unwrap().take().unwrap();
-        assert!(sent3["chat_id"].is_null());
-        assert_eq!(sent3["project_id"], "g-p-test-proj");
-
-        // Verified compaction turn -> summary digest handoff starts a fresh chat cleanly.
-        let mut compact_body = r3_unverified.clone();
-        compact_body["input"].as_array_mut().unwrap().push(json!({
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "Summarize for compaction"}]
-        }));
-        let resp_compact = oneshot(
-            router.clone(),
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("thread-id", "thread-orch-1")
-                .header("x-codex-turn-metadata", r#"{"request_kind":"compact"}"#)
-                .body(Body::from(compact_body.to_string()))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp_compact.status(), StatusCode::OK);
-        let _ = to_bytes(resp_compact.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let _ = driver.last_send.lock().unwrap().take();
-
-        let verified_handoff_body = json!({
-            "model": "gpt-6-2",
-            "stream": true,
-            "prompt_cache_key": "sess-orch-1",
-            "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "All host commands completed in one turn via TermuxShell."}]},
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Resume with verified summary"}]}
-            ]
-        });
-        let resp_handoff = oneshot(
-            router.clone(),
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("thread-id", "thread-orch-1")
-                .body(Body::from(verified_handoff_body.to_string()))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp_handoff.status(), StatusCode::OK);
-        let sent_handoff = driver.last_send.lock().unwrap().take().unwrap();
-        assert!(sent_handoff["chat_id"].is_null());
-        assert_eq!(sent_handoff["project_id"], "g-p-test-proj");
+        for (trigger, expected) in [
+            ("auto", StatusCode::BAD_REQUEST),
+            ("manual", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let response = oneshot(
+                router.clone(),
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header("content-type", "application/json")
+                    .header("thread-id", "thread-orch-1")
+                    .header(
+                        "x-codex-turn-metadata",
+                        json!({"request_kind":"compaction","turn_id":"fixture-compact",
+                    "compaction":{"trigger":trigger,"phase":"standalone_turn"}})
+                        .to_string(),
+                    )
+                    .body(Body::from(r3_unverified.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), expected);
+            assert!(driver.last_send.lock().unwrap().is_none());
+        }
 
         // Invalid reasoning.effort is rejected cleanly before dispatch.
         let bad_effort = oneshot(
@@ -1156,10 +1096,9 @@ mod tests {
             .push(json!({"role":"user","content":"Second"}));
         let mut compacted = second.clone();
         compacted["input"][0]["content"] = json!("Compressed history");
-        let mut round1_resp_id = String::new();
         for (round, body) in [first, second.clone(), compacted].into_iter().enumerate() {
             let map = Arc::new(crate::responses::ResponseThreadMap::open(&state).unwrap());
-            let meta = if round == 2 {
+            if round == 2 {
                 // Unverified prefix change without metadata must be rejected (409).
                 let unverified = crate::responses::handle_responses(
                     driver.clone(),
@@ -1173,10 +1112,8 @@ mod tests {
                 .await
                 .unwrap_err();
                 assert_eq!(unverified.code, "native_context_mismatch");
-                Some(json!({"fresh_chat_after_response_id": round1_resp_id}))
-            } else {
-                None
-            };
+                break;
+            }
             let response = crate::responses::handle_responses_with_metadata(
                 driver.clone(),
                 &Default::default(),
@@ -1184,7 +1121,7 @@ mod tests {
                 &Default::default(),
                 Arc::clone(&map),
                 Some("test-session".to_owned()),
-                meta,
+                None,
                 None,
                 crate::stream::SSE_IDLE,
                 body,
@@ -1197,15 +1134,6 @@ mod tests {
             assert!(sse.contains("Only summary"));
             assert!(sse.contains("response.reasoning_summary_text.delta"));
             assert!(sse.contains("response.output_text.delta"));
-            if round == 1 {
-                round1_resp_id = sse
-                    .lines()
-                    .filter_map(|l| l.strip_prefix("data: "))
-                    .filter_map(|d| serde_json::from_str::<Value>(d).ok())
-                    .find(|v| v["type"] == "response.completed")
-                    .and_then(|v| v["response"]["id"].as_str().map(str::to_owned))
-                    .unwrap();
-            }
             let sent = driver.last_send.lock().unwrap().clone();
             if round == 0 {
                 assert!(sent.as_ref().unwrap()["chat_id"].is_null());
@@ -1780,9 +1708,9 @@ wire_api = "responses"
             ]
         );
         assert_eq!(visible[0]["default_reasoning_level"], "xhigh");
-        assert_eq!(visible[0]["context_window"], 1_000_000);
-        assert_eq!(visible[0]["auto_compact_token_limit"], 800_000);
-        assert_eq!(visible[0]["effective_context_window_percent"], 95);
+        assert!(visible[0].get("context_window").is_none());
+        assert!(visible[0].get("auto_compact_token_limit").is_none());
+        assert!(visible[0].get("effective_context_window_percent").is_none());
         assert_eq!(visible[0]["supports_reasoning_summaries"], json!(true));
         assert_eq!(
             visible[0]["supports_reasoning_summary_parameter"],
@@ -1847,12 +1775,12 @@ wire_api = "responses"
         assert!(live_set.read().unwrap().contains("gpt-6-2-thinking"));
 
         // print-codex-profile emits model_catalog_json and model_reasoning_summary in both modes.
-        let standalone = format_codex_profile("127.0.0.1:4319", "gpt-6-2", &catalog_path, true);
+        let standalone = format_codex_profile("127.0.0.1:4319", "gpt-6-2", &catalog_path);
         assert!(standalone.contains("model_catalog_json = "));
         assert!(standalone.contains("model-catalog.json"));
         assert!(standalone.contains("model_reasoning_summary = \"auto\""));
-        let profile = format_codex_profile("127.0.0.1:4319", "gpt-6-2", &catalog_path, false);
-        assert!(profile.contains("[profiles.chatgpt]"));
+        let profile = format_codex_profile("127.0.0.1:4319", "gpt-6-2", &catalog_path);
+        assert!(!profile.contains("[profiles.chatgpt]"));
         assert!(profile.contains("model_catalog_json = "));
         assert!(profile.contains("model_reasoning_summary = \"auto\""));
 
@@ -2525,12 +2453,6 @@ wire_api = "responses"
             ..Default::default()
         };
         for (metadata, format) in [
-            (json!({"request_kind":"compaction"}), Value::Null),
-            (
-                json!({"request_kind":"turn","thread_source":" Compaction "}),
-                Value::Null,
-            ),
-            (json!({"turn_trigger":"context_compaction"}), Value::Null),
             (
                 json!({"request_kind":"turn"}),
                 json!({"type":"json_schema","name":"fixture","schema":{"type":"object"}}),

@@ -14,7 +14,7 @@ use crate::responses::{
 };
 use crate::viewer::{viewer_router, ViewerSlot};
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::HeaderMap,
     response::Response,
     routing::{get, post},
@@ -88,7 +88,12 @@ pub fn build_router_with_threads(
     let v1_router = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/models", get(v1_models))
-        .route("/v1/responses", post(v1_responses))
+        .route(
+            "/v1/responses",
+            post(v1_responses).layer(DefaultBodyLimit::max(
+                crate::compaction::MAX_COMPACTION_BODY,
+            )),
+        )
         .with_state(app_state);
 
     let ctrl_router = control_router(ControlState {

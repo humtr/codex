@@ -60,6 +60,9 @@ pub enum StreamEvent {
         #[serde(default)]
         native_recipient: Option<String>,
     },
+    ChatIdentified {
+        chat_id: String,
+    },
     TurnCompleted {
         #[serde(default)]
         chat_id: Option<String>,
@@ -227,7 +230,9 @@ impl LaneSender {
                 q.committed_bytes += event_bytes;
                 q.committed.push_back(event);
             }
-            StreamEvent::ToolCall { .. } | StreamEvent::TurnCompleted { .. } => {
+            StreamEvent::ToolCall { .. }
+            | StreamEvent::TurnCompleted { .. }
+            | StreamEvent::ChatIdentified { .. } => {
                 let event_bytes =
                     serde_json::to_vec(&event).map_or(usize::MAX, |bytes| bytes.len());
                 if q.committed.len() >= MAX_LANE_COMMITTED_EVENTS

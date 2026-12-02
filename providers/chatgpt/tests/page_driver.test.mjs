@@ -806,6 +806,39 @@ test("page_driver observeChat inspects server stream_status for remote mobile/we
   assert.equal(settled.assistant_text, "Done!");
 });
 
+test("handoff recovery uses the original user on the selected completed branch", async () => {
+  const make = (head, status = "finished_successfully") => ({
+    gizmo_id: "project-original",
+    current_node: head,
+    mapping: {
+      user: { parent: "root", message: { author: { role: "user" } } },
+      answer: { parent: "user", message: { author: { role: "assistant" }, status, end_turn: true } },
+      unrelated: { parent: "root", message: { author: { role: "user" } } },
+      newer: { parent: "answer", message: { author: { role: "user" } } },
+    },
+  });
+  let graph = make("answer");
+  const { driver, startCalls } = createMockEnv({
+    apiMap: {
+      "GET /backend-api/conversation/handoff-chat": { status: 200, body: () => graph },
+    },
+  });
+  const original = { chat_id: "handoff-chat", lane_id: "original", handoff_user_id: "user",
+    expected_account_id: "account", project_id: "project-original" };
+  const settled = await driver.observeChat(original);
+  assert.equal(settled.state, "settled");
+  assert.equal(settled.lane_id, "original");
+  assert.equal(settled.remote_head, "answer");
+  assert.equal((await driver.observeChat({ ...original, project_id: "other" })).state, "unknown");
+  graph = make("answer", "in_progress");
+  assert.equal((await driver.observeChat(original)).state, "unknown");
+  graph = make("unrelated");
+  assert.equal((await driver.observeChat(original)).state, "unknown");
+  graph = make("newer");
+  assert.equal((await driver.observeChat(original)).state, "unknown");
+  assert.equal(startCalls.length, 0);
+});
+
 test("pinned send verifies the live account and the continued chat's project before dispatch", async () => {
   let account = "acct-original";
   const { driver, startCalls } = createMockEnv({
