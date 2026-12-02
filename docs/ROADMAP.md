@@ -265,6 +265,33 @@ Private evidence:
 (`repair-result.json`, `REPAIR-SHA256SUMS`, exact candidate diff, logs and
 independent review answers).
 
+**Stage 1 reacceptance — REPAIR_REQUIRED, 2026-12-02.**
+Exact product subject `3ecf347c`, rebuilt from its Git tree. Rust 119
+under each umask 022/077, JS 37, fmt, strict clippy, official CLI fixture,
+build and document checks passed. Authenticated fresh/continued Core,
+pre-admission SSE close, CLI SIGINT, AppHost/Provider restart, post-submission
+SIGKILL/reconciliation, JSON detach, identical-input refusal, native
+app-server interrupt, managed-daemon TUI Escape and exact resume passed
+on that binary. Actual Core compaction completed, but the next user turn
+failed 409 `native_context_mismatch`: native 0.172.0 wraps the raw summary
+in a verified 400-byte handoff preamble; only the summary body matches the
+stored digest. Captured-rollout planning counterexample and raw-body
+positive control reproduce the cause (P1, 1C). Independent bounded source
+review also identified the outer two-hour delivery limit dropping the
+native owner before accepted identity drainage; a deterministic
+accelerated-clock CDP fixture reproduces loss of a queued conversation ID
+(P1, 1B/1D; not a live two-hour failure). Repair these existing owner
+boundaries, not a new ledger/controller or arbitrary summary substring
+match. Preserve historical context without authorizing historical user
+effects as new ones. Full-source reviewer exceeded native message length;
+its admitted unknown row remains fenced, with no replay/clear. The
+bounded reviewer completed REPAIR_REQUIRED. Mid-ACK fault windows remain
+synthetic-qualified. Exact evidence:
+`~/.local/state/codex/verification/provider-authenticated-stage1-20261202/stage1-reaccept-3ecf347c/`
+(`stage1-reaccept-result.json`, `REACCEPT-SHA256SUMS`). Product source
+and protected operations unchanged; owned daemon/Provider stopped.
+No stage acceptance, deployment, 1E or later-stage work.
+
 **1A — One owner outcome (Page Driver → typed driver result).**
 The existing `activeTurns` entry owns the original native execution and its
 observations. Use one outcome discriminant: `rejected` (proven no initial
