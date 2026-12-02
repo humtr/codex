@@ -11,25 +11,27 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-**Observed 2026-12-02 KST, after signed Provider manual compaction activation.**
-Provider source is `eb85b41ce4dabf56bbc9d6afffe60e323b2575bf`;
-companions retain their earlier generations. The local canonical checkout
-is `~/prj/codex`. This document records the already published binary.
+**Observed 2026-12-03 KST, after signed supervisor installation and Provider staging.**
+The maintained source and both new signed releases are from
+`cd3cb1e6b16242eddbb000c394b5a0820602379b`. The live Provider is still
+`eb85b41ce4dabf56bbc9d6afffe60e323b2575bf` (sequence 91). Sequence 92 is
+published, signature-verified and installed as an immutable generation,
+not selected or running. The local canonical checkout is `~/prj/codex`.
 
 | Component | Selected / running observation | Installed sequence |
 | --- | --- | ---: |
 | Standalone Wrapper | `$PREFIX/bin/codex`, SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a` | 161 (local receipt) |
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
-| ChatGPT Provider | `0.1.0-eb85b41c` selected/running; previous `b0080575` | 91 |
+| ChatGPT Provider | `0.1.0-eb85b41c` selected/running (91); previous `b0080575`; `0.1.0-cd3cb1e6` staged | 92 |
 | codex-ext / cdx | `0.1.0-e99f1fe8` selected; previous `97dbb049` | 27 |
 | TermuxShell MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 20 |
 | TermuxCodex MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 15 |
 | TermuxChatGPT MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 12 |
 | TermuxOrch relay and MCP | Both `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 55 |
-| Tunnel Client | `v0.0.21-f0d0776d` selected/running; previous `47844f60` | 24 |
+| Tunnel Client | `v0.0.21-cd3cb1e6` selected; four live MCP tunnels still run `f0d0776d` (identical binary bytes); previous `f0d0776d` | 25 |
 | ChatGPT AppHost | `26.1120.50957` selected; Electron processes observed | upstream package |
 
-Before the Provider cutover: `codex doctor --json` healthy; `codex wrapper status --verify
+Historical observations before the sequence-91 Provider cutover: `codex doctor --json` healthy; `codex wrapper status --verify
 --json` active/qualified; all four MCP tunnel readiness and Orch relay
 readiness HTTP 200. Authenticated Provider status HTTP 200, authenticated,
 host running and completion ready. Relay health OK, 2143 ticks, no rate-limit
@@ -39,15 +41,23 @@ The running executable paths of Provider and the four MCP workers and relay
 were checked through /proc. Selected generations and locally observed hashes
 do not independently prove public signature/asset identity. The prior signed cutover is reported in the pinned evidence above.
 For Provider sequence 91, the exact signed public asset and running
-executable digest were verified; post-acceptance authentication is ready,
-no generation is active, and all preexisting binding rows and unrelated process identities match
-the pre-cutover observations. One synthetic acceptance binding was added.
+executable digest were verified at that cutover; one synthetic acceptance
+binding was added. On 2026-12-03 the read-only live status is HTTP 200,
+authenticated, host running, completion ready, but generating with one active
+turn and one pending binding. One intermediate status sample returned
+`auth_state=loading`; the final readback returned `authenticated`. No live
+Provider restart or activation occurred.
+All 13 observed binding rows, 20 protected process identities, unrelated
+component selections, Wrapper bytes, trust key and Core selections were
+preserved across supervisor installation and Provider staging.
 
 ### Selected companion executable SHA-256 (read-only observation)
 
 | Component | SHA-256 |
 | --- | --- |
-| Provider | `bd425703a8a0aece5ec1447e4ad6b0c0510b594cb6fbf4d6bc8d6e43eb801869` |
+| Provider (selected/running, sequence 91) | `bd425703a8a0aece5ec1447e4ad6b0c0510b594cb6fbf4d6bc8d6e43eb801869` |
+| Provider (staged, sequence 92) | `874c538c40afdd6018b8c0bd6c48d4b2db64658343433def25c0d8114d44180e` |
+| Installed supervisor (tunnel sequence 25) | `3857e11cb82ffd4afad2a825448136d5eb24f7aa5930b8de43340ff00f777bdb` |
 | Shell | `cb695d8681987cae98829b9a299c33f704da60e66c3f23a0b36e78c0c82d8f06` |
 | Codex MCP | `421df5f6d637d091810efc8970f5d21ded8a3d866c82a83fd2ebc695736297fd` |
 | ChatGPT MCP | `b1c991f694626800e1eb745f064f34aa1baf321a13763ad1ec0ef3bdbae0ae6c` |
@@ -62,11 +72,65 @@ CI and activation evidence retains its original subject. In particular
 ordinary authenticated CLI/TUI streaming and presentation are qualified
 for the deployed Provider and tested cases below. Physical device pixels,
 clipboard, other entrypoints/model-effort paths, and loaded multi-role
-orchestration remain unqualified. The prior signed Provider is retained;
-an actual rollback and return on the new state was not performed. No legacy behavior is restored merely to satisfy an
-old gate.
+orchestration remain unqualified. The prior signed Provider is retained. For the first level-0 to level-1
+transition the user authorized forward-only recovery without a preinstalled
+compatible fallback. Lower-reader rollback remains forbidden; actual live
+activation and post-activation Core/Control smoke are still pending idle.
+No legacy behavior is restored merely to satisfy an old gate.
 
 ## Recent Verified Evidence (Newest-First)
+
+- **2026-12-03 — Provider first reader-level transition, published and staged.**
+  Exact accepted subject `cd3cb1e6b16242eddbb000c394b5a0820602379b`, tree
+  `08c63929112a7b9615911f64ba3fcac8ac3a57a9`; main fast-forwarded to this
+  subject without code changes. The existing source and authenticated Core,
+  AppHost, compaction, direct Control/MCP and original-operation recovery
+  evidence is retained in
+  `~/.local/state/codex/verification/provider-qual-cd3cb1e6-20261202/`.
+  The prior BLOCKED release-precondition decision was preserved. The user
+  accepted the functionality and source and explicitly waived only the
+  compatible-fallback prerequisite for this first transition. Standalone
+  mcp-kit lint, cross-Provider receipt sharing, Orch external-Core cold
+  recovery and later progress/presentation qualification remain deferred.
+
+  The [tunnel supervisor release CI](https://github.com/humtr/codex/actions/runs/46975980994)
+  published sequence 25 for the same source. The signed public archive SHA-256
+  is `7f879e4db87119b1949902e302208a962f27d3dcdd8bb06cd283c86e1727bd76`.
+  The installed supervisor matches the source and signed bundle byte for
+  byte. The tunnel executable digest is unchanged; the four MCP tunnels
+  were not restarted and report `pending_activation` because the selected
+  runner path differs from the running path. Their component selections
+  and processes are unchanged. The official installer used a copy of the
+  same Wrapper bytes with `--skip-upstream --no-services --no-setup`.
+
+  The [Provider release CI](https://github.com/humtr/codex/actions/runs/46976877524)
+  passed format, clippy, tests, Android packaging and signed publication.
+  Public sequence 92 archive SHA-256
+  `e73b5b6dd297df67c849e9c79bf51aa602bd44982991213303f89bc72593fa57`
+  and binary SHA-256
+  `874c538c40afdd6018b8c0bd6c48d4b2db64658343433def25c0d8114d44180e`
+  match the earlier [qualification CI](https://github.com/humtr/codex/actions/runs/46921596550)
+  archive and binary exactly; local authenticated debug builds have distinct
+  digests and retain their own evidence. Public tag, signed source, sequence,
+  component, archive/internal checksums and Android 24/AArch64/16 KiB ELF
+  execution were independently read back. The official installer staged
+  sequence 92 without changing the live Provider selection. The installed
+  signed supervisor accepted 0-to-1 selection and refused both 1-to-0
+  rollback and named activation in a disposable fixture containing copies
+  of the actual official signed generations and a synthetic pending row;
+  links and row digest were preserved on refusals. No live downgrade was
+  attempted.
+
+  Activation is **pending idle**: status shows one active turn and one
+  pending binding. Do not stop this turn, replay an uncertain effect, or
+  schedule an unverified detached switch. On a confirmed idle independent
+  maintenance boundary use the installed guarded supervisor and busy check;
+  if level-1 readiness fails, keep the protected state and level-1 selection
+  with the attempted service stopped, and recover only through a properly
+  signed compatible same/higher reader. No compatible fallback is claimed.
+  Actual post-activation executable/readiness and Core/Control smoke remain
+  unverified. New decision, release, staging, protection and fence evidence:
+  `~/.local/state/codex/verification/provider-forward-cd3cb1e6-20261203/`.
 
 - **2026-12-02 — P1-3 original-lane receipt recovery candidate.**
   Based on `4e822298094d1711dab6e046be9fafd8ed86e714`. The compiled MCP
@@ -81,8 +145,9 @@ old gate.
   Fresh local verification and inherited authenticated evidence are
   distinguished in
   `~/.local/state/codex/verification/provider-p1-3-20261202/review.md`.
-  Independent review, fresh authenticated qualification, publication and
-  activation of this candidate remain pending. The selected release is unchanged.
+  At this historical checkpoint independent review, fresh authenticated
+  qualification, publication and activation remained pending; see the
+  subsequent 2026-12-03 entry for the accepted and staged subject.
 
 - **2026-12-02 — Repaired Provider lifecycle integration candidate.**
   The authenticated Android Provider build SHA-256 is
