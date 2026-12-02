@@ -217,6 +217,54 @@ Operating rows, activation, protected process identities and main were
 unchanged; the isolated instance was gracefully shut down after review,
 preserving its login profile and Core history.
 
+**Core repair checkpoint — scoped repair PASS, 2026-12-02 (not stage acceptance).**
+Starting from `a1e27c88` / product `bc1f58c1`, repair the ten reproduced
+findings in the existing owners. Live and recovered completion share
+ordered metadata evidence, including independent callback updates and
+unchanged repeated snapshots; keep a delayed scoped stop until its native
+identity arrives. Proven pre-invocation refusal and a visited unacknowledged
+gate clear only the original intent; unknown ACK/effect stays fenced.
+Close and drain accepted identity events at the native result/shutdown
+boundary. Refine consistent observed identity and preserve actual retry
+hints in the existing binding. Durably evict only disposable rows before
+insertion at capacity; fail closed on conflicting/oversized storage and
+failed directory sync. Prove recorded-head ancestry through the root,
+reject sibling/cyclic/intervening branches, and require a genuine new user
+after the latest matching compaction summary.
+
+Three successive independent source-excerpt re-reviews returned
+REPAIR_REQUIRED with 6, 3 and 2 concrete P1 findings respectively.
+The last focused re-review returned PASS on the two remaining
+counterexamples and identified no directly introduced regression.
+All findings have inverse fixture coverage. The final exact isolated
+candidate passed 119 Rust tests under each umask 022/077, 37 JS tests,
+fmt, strict clippy, official CLI fixture and build. Earlier repair
+revisions passed authenticated missing-rootfs refusal, stop, restart,
+same-Core/chat/Project resume and actual post-submission SIGKILL recovery.
+The immediately preceding revision repeated authenticated stop and
+graceful Provider restart/resume, with exact markers and original/successor
+anchors once in a 15-user-turn remote conversation. The final revision
+completed the authenticated independent review turn; stop/restart and
+SIGKILL were not repeated on that exact binary. Source reviewers did not
+independently inspect the repository or verify test hashes. Their scoped
+PASS does not replace the complete 1A–1D acceptance gate.
+
+Using the same tracked src Rust/JS line-count method (before trailing Rust
+test modules), stage-0 baseline / prior candidate / repaired candidate are
+13,552 / 13,725 / 13,937 lines, all 19 files. The repair adds 212 lines
+relative to the rejected candidate; no new persistent schema, state file,
+service, execution controller, backend read, or optional-consumer change.
+Preserve the conservative unknown result when native gate execution or
+terminal outcome is unproved. Full core acceptance is still required before
+1E or stages 2–5. No deployment, merge or activation. Protected operating
+rows, activation, process identities and main remained unchanged; the
+owned test instance was shut down gracefully.
+
+Private evidence:
+`~/.local/state/codex/verification/provider-authenticated-stage1-20261202/stage1-repair/`
+(`repair-result.json`, `REPAIR-SHA256SUMS`, exact candidate diff, logs and
+independent review answers).
+
 **1A — One owner outcome (Page Driver → typed driver result).**
 The existing `activeTurns` entry owns the original native execution and its
 observations. Use one outcome discriminant: `rejected` (proven no initial

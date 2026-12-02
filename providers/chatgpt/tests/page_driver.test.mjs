@@ -11,7 +11,7 @@ const DRIVER_SRC = fs.readFileSync(
   "utf8"
 );
 
-function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, afterBackendCall = () => {}, admissionBehavior, ignoreAdmission = false } = {}) {
+function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, afterBackendCall = () => {}, admissionBehavior, startupBehavior, ignoreAdmission = false } = {}) {
   const startCalls = [];
   const cancelCalls = [];
   const stopCalls = [];
@@ -21,6 +21,7 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
   const mockCompletionClient = {
     scope: { get: () => mockCompletionClient },
     async startCompletionStream(args) {
+      if (startupBehavior) await startupBehavior(args);
       if (!ignoreAdmission) await args.beforeFirstDispatch();
       args.startupSignal.throwIfAborted();
       startCalls.push(args);
@@ -34,6 +35,7 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
           message: {
             id: "msg-thought",
             author: { role: "assistant" },
+            status: "finished_successfully",
             content: { content_type: "thoughts", parts: ["PRIVATE_THOUGHT_MUST_NOT_LEAK"] },
           },
         });
@@ -889,13 +891,14 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   });
   await started;
   const message = (id, content, metadata, extra = {}) => ({
-    id, author: { role: "assistant" }, content, metadata, ...extra,
+    id, author: { role: "assistant" }, content, metadata, status: "finished_successfully", ...extra,
   });
-  const decoded = (msg, isInputMessage = false) =>
-    callbacks.onDecodedEvent({
-      isInputMessage,
-      update: { type: "message", conversationId: "conv-test", message: msg },
-    });
+  const decoded = (msg, isInputMessage = false) => {
+    const update = { type: "message", conversationId: "conv-test", message: msg };
+    callbacks.onDecodedEvent({ isInputMessage, update });
+    // Installed native decoder delivers the very same object, synchronously.
+    callbacks.onUpdate(update);
+  };
   const thought = (summary, finished = false) => ({
     summary, content: "PRIVATE_THOUGHT_BODY", finished,
   });
@@ -912,20 +915,17 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   decoded({ ...message("analysis", { content_type: "text", parts: ["Full analysis reasoning"] },
     undefined, { status: "finished_successfully" }), channel: "analysis" });
 
-  // 2. Multi-step thoughts with full content: mutable update -> finish, fallback update after onDecodedEvent ignored.
+  // 2. Multi-step thoughts: mutable update -> finish. The paired callback
+  // receives the same object; an independent update must not be suppressed.
   decoded(message("think", {
     content_type: "thoughts",
     thoughts: [thought("Step 1 heading"), thought("Checking")],
-  }, { is_visually_hidden_from_conversation: true }));
-  callbacks.onUpdate({
-    type: "message",
-    conversationId: "conv-test",
-    message: message("think", { content_type: "thoughts", thoughts: [thought("DUPLICATE_ON_UPDATE", true)] }),
-  });
-  decoded(message("think", {
-    content_type: "thoughts",
-    thoughts: [thought("Step 1 heading"), thought("Checking files", true)],
-  }));
+  }, { is_visually_hidden_from_conversation: true }, { status: "in_progress" }));
+  callbacks.onUpdate({ type: "message", conversationId: "conv-test",
+    message: message("think", { content_type: "thoughts",
+      thoughts: [thought("Step 1 heading"), thought("Checking files", true)] },
+      undefined, { status: "in_progress" }) });
+
   decoded(message("think", {
     content_type: "thoughts",
     thoughts: [
@@ -1463,6 +1463,7 @@ test("continuation syncs advanced ChatGPT App current_node and surfaces missed t
           current_node: "app-asst-3",
           gizmo_id: "g-p-codex",
           mapping: {
+            root: { id: "root", parent: null, message: null },
             "codex-asst-2": {
               id: "codex-asst-2",
               parent: "root",
@@ -1768,7 +1769,9 @@ test("historical send admission and async 429 are lane outcomes, not chat readin
     completionBehavior(args) {
       callback = args;
       if (!hold) {
-        args.onUpdate({ conversationId: args.request.conversation_id || `fresh-${startCalls.length}` });
+        args.onUpdate({ type:"message", conversationId: args.request.conversation_id || `fresh-${startCalls.length}`,
+          message:{id:"completed-empty",author:{role:"assistant"},status:"finished_successfully",
+            end_turn:true,channel:"final",content:{content_type:"text",parts:[""]}} });
         args.onComplete({ reason: "done" });
       }
       return { streamRequestId: "stream-history" };
@@ -2393,7 +2396,7 @@ test("native admission waits for its exact single ACK and rejects missing, cance
       }
     }
     const result = await pending;
-    assert.equal(result.state,mode === "accept" ? "settled" : mode === "cancel" ? "rejected" : "unknown",mode);
+    assert.equal(result.state,mode === "accept" ? "settled" : mode === "ignore" ? "unknown" : "rejected",mode);
     assert.equal(env.startCalls.length,mode === "accept" || mode === "ignore" ? 1 : 0,mode);
     if (mode === "accept") {
       assert.deepEqual(env.identityUpdates.map(e=>e.kind),["reserved","admission","conversation_identity"]);
@@ -2401,10 +2404,13 @@ test("native admission waits for its exact single ACK and rejects missing, cance
       assert.equal(identity.user_message_id,env.startCalls[0].request.messages[0].id);
       assert.equal(identity.parent_message_id,env.startCalls[0].request.parent_message_id);
       assert.equal(env.identityUpdates[2].chat_id,result.chat_id);
-    } else if (mode !== "cancel") {
+    } else if (mode === "ignore") {
       assert.equal(result.state,"unknown");
       const replay=await env.driver.sendMessage({lane_id:"gate-lane",prompt:"no replay"});
       assert.equal(replay.error,"original_lane_exists");
+    } else {
+      assert.equal(result.executed,false);
+      if (mode === "timeout") assert.equal(result.error,"dispatch_admission_timeout");
     }
   }
 });
@@ -2444,7 +2450,7 @@ test("restart graph recovery proves original segment and uses the actual selecte
     }};
   }
   const origin={lane_id:"original",chat_id:"chat",account_id:"account",project_id:"project",user_message_id:"u",parent_message_id:"root"};
-  for (const mode of ["valid","later","wrong_account","wrong_project","wrong_parent","wrong_anchor","cycle","partial","unknown_intermediate","unknown_later","wrong_chat","error","active","stopped","private"]) {
+  for (const mode of ["valid","later","wrong_account","wrong_project","wrong_parent","wrong_anchor","cycle","cycle_at_parent","missing_parent","intervening_turn","partial","unknown_intermediate","unknown_later","wrong_chat","error","active","stopped","private"]) {
     const graph=makeGraph(); const input={...origin};
     if (mode === "later" || mode === "unknown_later") {
       graph.mapping.u2={parent:"hidden",message:{...graph.mapping.u.message,id:"u2",content:{content_type:"text",parts:["LATER_USER"]}}};
@@ -2457,6 +2463,12 @@ test("restart graph recovery proves original segment and uses the actual selecte
     if (mode === "wrong_parent") input.parent_message_id="other";
     if (mode === "wrong_anchor") input.user_message_id="other";
     if (mode === "cycle") graph.mapping.u.parent="hidden";
+    if (mode === "cycle_at_parent") graph.mapping.root.parent="u";
+    if (mode === "missing_parent") delete graph.mapping.root.parent;
+    if (mode === "intervening_turn") {
+      graph.mapping.prior={parent:"root",message:{...graph.mapping.a.message,id:"prior",content:{content_type:"text",parts:["OTHER"]}}};
+      graph.mapping.u.parent="prior";
+    }
     if (mode === "partial") graph.mapping.a.message.status="finished_partial_completion";
     if (mode === "unknown_intermediate") graph.mapping.c.message.status="future_status";
     if (mode === "wrong_chat") graph.conversation_id="unrelated-chat";
@@ -2510,4 +2522,115 @@ test("restart graph recovery proves original segment and uses the actual selecte
       assert.equal(env.startCalls.length,0);
     }
   }
+});
+
+test("native callback pairs preserve independent updates and all original terminal evidence", async () => {
+  const account={"GET /backend-api/me":{status:200,body:{account_id:"account"}}};
+  const message=(id,status="finished_successfully",extra={})=>({id,author:{role:"assistant"},channel:"final",
+    status,end_turn:status==="finished_successfully",content:{content_type:"text",parts:["ANSWER_"+id]},...extra});
+  for (const mode of ["usage_only","earlier_active","stopped_then_bookkeeping","active_then_stopped","completed_then_stopped","visible_after_stopped","repeated_stopped_after_visible","empty_done","empty_finished"]) {
+    const env=createMockEnv({apiMap:account,completionBehavior(a){
+      const update=(msg)=>({type:"message",conversationId:"chat",message:msg});
+      const paired=(msg)=>{
+        const u=update(msg);
+        a.onDecodedEvent({update:u});
+        a.onUpdate(u);
+      };
+      a.onEarlyStreamHandoff("chat");
+      if (mode==="usage_only") {
+        a.onDecodedEvent({payload:{usage:{input_tokens:1,output_tokens:1}}});
+        a.onUpdate(update(message("partial","in_progress")));
+      } else if (mode==="earlier_active") {
+        paired(message("active","in_progress",{channel:"commentary",end_turn:false}));
+        paired(message("complete"));
+      } else if (["stopped_then_bookkeeping","active_then_stopped","completed_then_stopped","visible_after_stopped","repeated_stopped_after_visible"].includes(mode)) {
+        if(mode==="active_then_stopped") paired(message("active","in_progress",{end_turn:false}));
+        if(mode==="completed_then_stopped") paired(message("completed"));
+        paired(message("stopped","finished_partial_completion",{end_turn:true,metadata:{finish_details:{type:"interrupted",reason:"client_stopped"}}}));
+        if(mode==="stopped_then_bookkeeping") paired(message("bookkeeping","finished_successfully",{channel:"commentary",end_turn:false,metadata:{is_visually_hidden_from_conversation:true}}));
+        if(["visible_after_stopped","repeated_stopped_after_visible"].includes(mode)) paired(message("visible","finished_successfully",{channel:"commentary",end_turn:false}));
+        if(mode==="repeated_stopped_after_visible") paired(message("stopped","finished_partial_completion",{end_turn:true,metadata:{finish_details:{type:"interrupted",reason:"client_stopped"}}}));
+      } else if (mode==="empty_finished") {
+        paired(message("empty","finished_successfully",{content:{content_type:"text",parts:[""]}}));
+      }
+      a.onComplete({reason:"done"});
+      return {streamRequestId:"stream"};
+    }});
+    const r=await env.driver.sendMessage({lane_id:mode,prompt:"probe",push_events:true});
+    assert.equal(r.state,mode==="stopped_then_bookkeeping"?"stopped":mode==="empty_finished"?"settled":"unknown",mode);
+    if (mode==="empty_finished") assert.equal(r.output_unavailable,true);
+    assert.equal(env.startCalls.length,1);
+  }
+});
+
+test("late original chat identity both consumes scoped stop and survives unsuccessful reconciliation", async () => {
+  const account={"GET /backend-api/me":{status:200,body:{account_id:"account"}},
+    "GET /backend-api/conversation/chat/stream_status":{status:503,body:{error:"unavailable"}}};
+  for (const order of ["handle_first","chat_first","error_before_chat"]) {
+    let callbacks,releaseHandle,started;
+    const ready=new Promise(r=>{started=r;});
+    const handle=new Promise(r=>{releaseHandle=r;});
+    const env=createMockEnv({apiMap:account,async completionBehavior(a){
+      callbacks=a;started();
+      if(order==="chat_first") await handle;
+      return {streamRequestId:"stream"};
+    }});
+    const sending=env.driver.sendMessage({lane_id:"late",prompt:"probe",wait_ms:0});
+    await ready;
+    if(order!=="chat_first") await sending;
+    const stopped=await env.driver.stopGeneration({lane_id:"late"});
+    assert.equal(stopped.state,"in_progress");
+    assert.equal(env.stopCalls.length,0);
+    if(order==="error_before_chat") callbacks.onError({responseStatus:503,message:"transport interrupted"});
+    callbacks.onEarlyStreamHandoff("chat");
+    releaseHandle();
+    await sending;
+    await new Promise(r=>setTimeout(r,5));
+    assert.equal(env.stopCalls.length,1,order);
+    assert.equal(env.stopCalls[0].body.conversation_id,"chat");
+    callbacks.onError({responseStatus:503,message:"transport interrupted"});
+    const obs=await env.driver.observeChat({lane_id:"late",chat_id:"chat"});
+    assert.equal(obs.state,"unknown");
+    assert.equal(obs.chat_id,"chat");
+    assert.equal(obs.account_id,"account");
+    assert.equal(obs.user_message_id,env.startCalls[0].request.messages[0].id);
+    assert.equal(obs.parent_message_id,env.startCalls[0].request.parent_message_id);
+  }
+});
+
+test("a proved authoritative head cannot be replaced by an original-user sibling", async () => {
+  const msg=(id,role,status)=>({id,author:{role},status,end_turn:role==="assistant",
+    channel:role==="assistant"?"final":undefined,content:{content_type:"text",parts:[id]}});
+  const graph={conversation_id:"chat",gizmo_id:"project",current_node:"b",mapping:{
+    root:{id:"root",parent:null,message:null},
+    u:{id:"u",parent:"root",message:msg("u","user","finished_successfully")},
+    a:{id:"a",parent:"u",message:msg("a","assistant","finished_successfully")},
+    b:{id:"b",parent:"u",message:msg("b","assistant","finished_successfully")}
+  }};
+  const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"account"}},
+    "GET /backend-api/conversation/chat":{status:200,body:graph}}});
+  const r=await env.driver.sendMessage({lane_id:"next",chat_id:"chat",project_id:"project",expected_account_id:"account",
+    native_candidate:{parent_message_id:"a",previous_origin:{user_message_id:"u",parent_message_id:"root"},
+      messages:[{id:"new-user",role:"user",parts:["next"]}]}});
+  assert.equal(r.state,"rejected");
+  assert.equal(r.error,"stale_conversation_branch");
+  assert.equal(env.startCalls.length,0);
+});
+
+test("native startup signal rejection before the admission hook is nonexecution", async () => {
+  let ready;
+  const started=new Promise(r=>{ready=r;});
+  const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"account"}}},
+    startupBehavior: async a=>{
+      ready();
+      if (!a.startupSignal.aborted) await new Promise(r=>a.startupSignal.addEventListener("abort",r,{once:true}));
+      a.startupSignal.throwIfAborted();
+    }});
+  const sending=env.driver.sendMessage({lane_id:"startup",prompt:"probe",wait_ms:0});
+  await started;
+  await env.driver.stopGeneration({lane_id:"startup"});
+  const r=await sending;
+  assert.equal(r.state,"rejected");
+  assert.equal(r.executed,false);
+  assert.equal(env.startCalls.length,0);
 });

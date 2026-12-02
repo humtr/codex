@@ -249,7 +249,13 @@ impl ThreadLease {
     }
 
     /// Clear a pending-send marker ONLY when pre-dispatch rejection is proven for the same lane.
-    pub fn clear_sending(&self, lane_id: &str) -> Result<()> {
+    pub fn reject_pending(&self, lane_id: &str, result: &Value) -> Result<()> {
+        if TurnOutcome::parse(result) != Ok(TurnOutcome::Rejected) || result["lane_id"] != lane_id {
+            return Err(conflict(
+                "response_pending_unknown",
+                "no exact nonexecution proof",
+            ));
+        }
         let Self(store, key) = self;
         store.update_key(
             key,
@@ -260,14 +266,15 @@ impl ThreadLease {
                         "original pending row missing",
                     ));
                 };
-                if !entry
-                    .sending
-                    .as_ref()
-                    .is_some_and(|p| p.lane_id == lane_id && !p.admitted)
-                {
+                if !entry.sending.as_ref().is_some_and(|p| {
+                    p.lane_id == lane_id
+                        && (!p.admitted
+                            || DispatchIdentity::from_result(result, lane_id)
+                                .is_some_and(|id| p.accepts_identity(&id, &entry.chat_id)))
+                }) {
                     return Err(conflict(
                         "response_pending_unknown",
-                        "no matching unadmitted intent to clear",
+                        "rejection contradicts original intent",
                     ));
                 }
                 entry.sending = None;
@@ -505,12 +512,7 @@ fn check_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn write_row_atomic(
-    bindings_dir: &Path,
-    key: &str,
-    entry: &ThreadEntry,
-    sync_directory: impl FnOnce(&Path) -> io::Result<()>,
-) -> Result<()> {
+fn write_row_atomic(bindings_dir: &Path, key: &str, entry: &ThreadEntry) -> Result<()> {
     let bytes = serde_json::to_vec(&RowFile {
         schema_version: THREAD_SCHEMA_VERSION,
         key: key.to_owned(),
@@ -546,8 +548,7 @@ fn write_row_atomic(
             err.to_string(),
         ));
     }
-    sync_directory(bindings_dir)
-        .map_err(|err| ProviderError::internal("response_thread_map_sync", err.to_string()))
+    Ok(())
 }
 
 fn conflict(code: &'static str, detail: impl Into<String>) -> ProviderError {
@@ -566,25 +567,28 @@ fn serialized_row_size(key: &str, entry: &ThreadEntry) -> usize {
     .unwrap_or(MAX_ROW_BYTES + 1)
 }
 
-fn total_row_bytes(bindings_dir: &Path, exclude_key: Option<&str>) -> usize {
-    let exclude_name = exclude_key.map(|k| format!("{}.json", sha256_hex(k.as_bytes())));
-    fs::read_dir(bindings_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|de| {
-            de.file_name().to_str().is_some_and(|n| {
-                !n.starts_with('.') && n.ends_with(".json") && exclude_name.as_deref() != Some(n)
-            })
-        })
-        .filter_map(|de| de.metadata().ok().map(|m| m.len() as usize))
-        .sum()
+fn row_usage(bindings_dir: &Path, exclude_key: &str) -> io::Result<(usize, usize)> {
+    let exclude_name = format!("{}.json", sha256_hex(exclude_key.as_bytes()));
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for de in fs::read_dir(bindings_dir)? {
+        let de = de?;
+        if de
+            .file_name()
+            .to_str()
+            .is_some_and(|n| !n.starts_with('.') && n.ends_with(".json") && n != exclude_name)
+        {
+            count += 1;
+            bytes = bytes.saturating_add(de.metadata()?.len() as usize);
+        }
+    }
+    Ok((count, bytes))
 }
 
-fn remove_row_file(bindings_dir: &Path, key: &str) {
+fn remove_row_file(bindings_dir: &Path, key: &str) -> Result<()> {
     let path = bindings_dir.join(format!("{}.json", sha256_hex(key.as_bytes())));
-    let _ = fs::remove_file(path);
+    fs::remove_file(path)
+        .map_err(|err| ProviderError::internal("response_thread_map_write", err.to_string()))
 }
 
 impl ResponseThreadMap {
@@ -851,7 +855,8 @@ impl ResponseThreadMap {
             let mut total_bytes = 0usize;
 
             let mut files: Vec<_> = fs::read_dir(&bindings_dir)?
-                .filter_map(|res| res.ok())
+                .collect::<io::Result<Vec<_>>>()?
+                .into_iter()
                 .filter(|de| {
                     de.file_name()
                         .to_str()
@@ -859,6 +864,19 @@ impl ResponseThreadMap {
                 })
                 .collect();
             files.sort_by_key(|de| de.file_name());
+            if files.len() > MAX_RESPONSE_THREADS {
+                return Err(io::Error::other(
+                    "binding directory exceeds row capacity; no rows discarded",
+                ));
+            }
+            if files.iter().try_fold(0u64, |sum, de| {
+                de.metadata().map(|m| sum.saturating_add(m.len()))
+            })? > MAX_TOTAL_BYTES as u64
+            {
+                return Err(io::Error::other(
+                    "binding directory exceeds byte capacity; no rows discarded",
+                ));
+            }
 
             for de in files {
                 let path = de.path();
@@ -891,9 +909,14 @@ impl ResponseThreadMap {
                 };
                 match load_row() {
                     Ok(row) => {
-                        if (!row.entry.chat_id.is_empty() || row.entry.sending.is_some())
-                            && entries.len() < MAX_RESPONSE_THREADS
-                        {
+                        if !row.entry.chat_id.is_empty() || row.entry.sending.is_some() {
+                            if entries.iter().any(|(_, entry): &(String, ThreadEntry)| {
+                                row.entry.conflicts_with(entry)
+                            }) {
+                                return Err(io::Error::other(
+                                    "conflicting stored chat/Core bindings",
+                                ));
+                            }
                             entries.push_back((row.key, row.entry));
                         }
                     }
@@ -1064,12 +1087,13 @@ impl ResponseThreadMap {
         &self,
         key: &str,
         change: impl FnOnce(Option<&ThreadEntry>) -> Result<Option<ThreadEntry>>,
-        sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+        sync_directory: impl Fn(&Path) -> io::Result<()>,
     ) -> Result<()> {
         self.check_key_health(key)?;
         let mut guard = self.entries.lock().map_err(|_| {
             ProviderError::internal("response_thread_map_write", "thread map lock poisoned")
         })?;
+        self.check_key_health(key)?;
         let existing_pos = guard.iter().position(|(k, _)| k == key);
         let existing = existing_pos.map(|i| &guard[i].1);
         let next_entry = change(existing)?;
@@ -1084,8 +1108,9 @@ impl ResponseThreadMap {
         guard: &mut VecDeque<(String, ThreadEntry)>,
         key: &str,
         next_entry: Option<ThreadEntry>,
-        sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+        sync_directory: impl Fn(&Path) -> io::Result<()>,
     ) -> Result<()> {
+        self.check_key_health(key)?;
         let existing_pos = guard.iter().position(|(k, _)| k == key);
         if next_entry.as_ref().is_some_and(|next| {
             guard
@@ -1098,11 +1123,18 @@ impl ResponseThreadMap {
             ));
         }
         // Evict oldest settled non-pending, non-active one-shot (`response:`) entry if at capacity.
+        let (other_rows, mut other_bytes) = match &self.store {
+            Some(store) => row_usage(&store.bindings_dir, key).map_err(|err| {
+                ProviderError::internal("response_thread_map_write", err.to_string())
+            })?,
+            None => (guard.len() - usize::from(existing_pos.is_some()), 0),
+        };
         let mut evict_pos: Option<usize> = None;
-        if existing_pos.is_none() && next_entry.is_some() && guard.len() >= MAX_RESPONSE_THREADS {
+        if next_entry.is_some() && other_rows >= MAX_RESPONSE_THREADS {
             let active = self.active.lock().ok();
             let pos = guard.iter().position(|(k, e)| {
-                e.sending.is_none()
+                k != key
+                    && e.sending.is_none()
                     && e.core_thread_id.is_none()
                     && !active.as_ref().is_some_and(|a| a.contains(k))
                     && k.starts_with("response:")
@@ -1116,37 +1148,70 @@ impl ResponseThreadMap {
             evict_pos = Some(pos);
         }
 
+        // Evict only a disposable row, durably BEFORE adding a new row.
+        // A crash may leave one fewer disposable binding, never 257 rows
+        // from which the loader might silently choose the wrong 256.
+        if let Some(pos) = evict_pos {
+            if let Some(store) = &self.store {
+                remove_row_file(&store.bindings_dir, &guard[pos].0)?;
+            }
+            guard.remove(pos);
+            if let Some(store) = &self.store {
+                sync_directory(&store.bindings_dir).map_err(|err| {
+                    ProviderError::internal("response_thread_map_sync", err.to_string())
+                })?;
+                let (count, bytes) = row_usage(&store.bindings_dir, key).map_err(|err| {
+                    ProviderError::internal("response_thread_map_write", err.to_string())
+                })?;
+                if count >= MAX_RESPONSE_THREADS {
+                    return Err(ProviderError::unavailable(
+                        "response_thread_map_full",
+                        "binding directory exceeds row budget",
+                    ));
+                }
+                other_bytes = bytes;
+            }
+        }
+
         if let Some(store) = &self.store {
             if let Some(entry) = &next_entry {
-                if total_row_bytes(&store.bindings_dir, Some(key)) + serialized_row_size(key, entry)
-                    > MAX_TOTAL_BYTES
-                {
+                if other_bytes.saturating_add(serialized_row_size(key, entry)) > MAX_TOTAL_BYTES {
                     return Err(ProviderError::unavailable(
                         "response_thread_map_full",
                         "binding directory exceeds 1 MiB budget",
                     ));
                 }
-                write_row_atomic(&store.bindings_dir, key, entry, sync_directory)?;
+                write_row_atomic(&store.bindings_dir, key, entry)?;
             } else {
-                remove_row_file(&store.bindings_dir, key);
-                sync_directory(&store.bindings_dir).map_err(|err| {
-                    ProviderError::internal("response_thread_map_sync", err.to_string())
-                })?;
-            }
-            if let Some(pos) = evict_pos {
-                let evicted_key = guard[pos].0.clone();
-                remove_row_file(&store.bindings_dir, &evicted_key);
+                remove_row_file(&store.bindings_dir, key)?;
             }
         }
 
-        if let Some(pos) = evict_pos {
-            guard.remove(pos);
-        }
         if let Some(pos) = guard.iter().position(|(k, _)| k == key) {
             guard.remove(pos);
         }
         if let Some(entry) = next_entry {
             guard.push_back((key.to_owned(), entry));
+        }
+        if let Some(store) = &self.store {
+            if let Err(err) = sync_directory(&store.bindings_dir) {
+                // The rename/removal already occurred. Reflect that state
+                // but fence this key with the existing unhealthy-row set;
+                // an identical retry must not bypass the failed fsync.
+                self.corrupt_hashes
+                    .lock()
+                    .map_err(|_| {
+                        ProviderError::internal(
+                            "response_thread_map_lock",
+                            "row health lock poisoned",
+                        )
+                    })?
+                    .insert(sha256_hex(key.as_bytes()));
+                return Err(ProviderError::internal(
+                    "response_thread_map_sync",
+                    err.to_string(),
+                ));
+            }
         }
         Ok(())
     }
@@ -1294,6 +1359,76 @@ mod tests {
         assert!(store.get("response:0").is_some());
         assert!(store.get("response:1").is_none());
         assert!(lease.entry().unwrap().sending.is_some());
+    }
+
+    #[test]
+    fn persistent_capacity_removes_only_disposable_row_before_insert_and_refuses_oversize_image() {
+        let root = std::env::temp_dir().join(format!("cgp-capacity-{}", random_hex(8).unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let store = ResponseThreadMap::open(&root).unwrap();
+        let dir = root.join("bindings");
+        let keys = (0..MAX_RESPONSE_THREADS)
+            .map(|n| format!("response:slot-{n}"))
+            .collect::<Vec<_>>();
+        for (n, key) in keys.iter().enumerate() {
+            store
+                .record([(
+                    key.clone(),
+                    ThreadEntry {
+                        chat_id: format!("chat-{n}"),
+                        core_thread_id: (n != 1).then(|| format!("core-{n}")),
+                        ..Default::default()
+                    },
+                )])
+                .unwrap();
+        }
+        let new = ThreadEntry {
+            chat_id: "new-chat".into(),
+            core_thread_id: Some("new-core".into()),
+            ..Default::default()
+        };
+        let syncs = std::cell::Cell::new(0);
+        store
+            .update_key(
+                "session:new",
+                |_| Ok(Some(new.clone())),
+                |path| {
+                    let n = syncs.get();
+                    syncs.set(n + 1);
+                    let (count, _) = row_usage(path, "").unwrap();
+                    assert_eq!(
+                        count,
+                        if n == 0 {
+                            MAX_RESPONSE_THREADS - 1
+                        } else {
+                            MAX_RESPONSE_THREADS
+                        }
+                    );
+                    File::open(path)?.sync_all()
+                },
+            )
+            .unwrap();
+        assert_eq!(syncs.get(), 2);
+        assert!(store.get(&keys[1]).is_none());
+        assert_eq!(store.core_key("core-0").as_deref(), Some(keys[0].as_str()));
+        drop(store);
+        let store = ResponseThreadMap::open(&root).unwrap();
+        assert_eq!(store.core_key("new-core").as_deref(), Some("session:new"));
+        assert_eq!(store.entries.lock().unwrap().len(), MAX_RESPONSE_THREADS);
+        drop(store);
+        // Reproduce the old crash image: it must not silently discard any row.
+        write_row_atomic(
+            &dir,
+            "response:extra",
+            &ThreadEntry {
+                chat_id: "extra-chat".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ResponseThreadMap::open(&root).is_err());
+        assert_eq!(row_usage(&dir, "").unwrap().0, MAX_RESPONSE_THREADS + 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

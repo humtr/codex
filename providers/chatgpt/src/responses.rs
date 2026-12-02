@@ -18,7 +18,7 @@ use crate::cdp::lane_channel;
 use crate::config::{random_hex, HistoryConfig, McpConfig, ModelConfig};
 use crate::driver::{parse_turn_outcome, DriverBackend, TurnOutcome};
 use crate::error::{ProviderError, Result};
-use crate::session::{wire_uuid, PendingSend, ThreadEntry, ThreadLease};
+use crate::session::{wire_uuid, DispatchIdentity, PendingSend, ThreadEntry, ThreadLease};
 #[cfg(test)]
 use crate::stream::SSE_IDLE;
 use crate::stream::{
@@ -353,6 +353,7 @@ pub async fn handle_responses_with_metadata(
     let previous_origin = prior
         .as_ref()
         .and_then(|entry| entry.native.as_ref())
+        .filter(|binding| binding.remote_head.as_deref().is_none_or(str::is_empty))
         .and_then(|binding| {
             Some(
                 json!({ "user_message_id": binding.user_message_id.as_ref()?,
@@ -404,32 +405,46 @@ async fn reconcile_pending_send(
         query["user_message_id"] = json!(pending.user_message_id);
         query["parent_message_id"] = json!(pending.parent);
     }
-    if let Ok(obs) = driver.observe_chat(query).await {
-        if obs["lane_id"] == pending.lane_id {
+    let (reason, retry_after) = match driver.observe_chat(query).await {
+        Ok(obs) if obs["lane_id"] == pending.lane_id => {
             match TurnOutcome::parse(&obs) {
                 Ok(TurnOutcome::Rejected) if !pending.admitted => {
-                    lease.clear_sending(&pending.lane_id)?;
+                    lease.reject_pending(&pending.lane_id, &obs)?;
                     return Ok(lease.entry());
                 }
-                Ok(TurnOutcome::Settled | TurnOutcome::Stopped | TurnOutcome::Failed)
-                    if pending.admitted =>
-                {
-                    return lease
-                        .commit_pending(&pending.lane_id, &obs, None, None)
-                        .map(Some);
+                // Once the gate identity is durable, only its original live
+                // ACK exchange can qualify a refusal as nonexecution. A later
+                // rejected snapshot alone cannot undo a possible ACK/effect.
+                Ok(TurnOutcome::Rejected) => {}
+                Ok(outcome) if pending.admitted => {
+                    if outcome.terminal() {
+                        return lease
+                            .commit_pending(&pending.lane_id, &obs, None, None)
+                            .map(Some);
+                    }
+                    if let Some(identity) = DispatchIdentity::from_result(&obs, &pending.lane_id) {
+                        lease.refine_identity(&pending.lane_id, &identity)?;
+                    }
                 }
                 _ => {}
             }
+            (
+                obs["error"].as_str().map(ToOwned::to_owned),
+                obs["retry_after"].as_str().map(ToOwned::to_owned),
+            )
         }
-    }
+        Err(err) => (Some(err.code.to_owned()), err.retry_after),
+        _ => (None, None),
+    };
     let mut err = crate::error::ProviderError::bad_request(
         "response_pending_unknown",
         format!(
-            "previous transmission on this session is unresolved (lane_id={}, chat_id={}); observe remote chat before sending again",
+            "previous transmission on this session is unresolved (lane_id={}, chat_id={}, cause={}); observe remote chat before sending again",
             pending.lane_id,
-            target_chat.unwrap_or("unknown")
+            lease.entry().and_then(|e| e.sending).and_then(|p| p.chat_id).as_deref().unwrap_or("unknown"),
+            reason.as_deref().unwrap_or("unproved_outcome")
         ),
-    );
+    ).with_retry_after(retry_after);
     err.status = StatusCode::CONFLICT;
     Err(err)
 }
@@ -449,7 +464,7 @@ fn settle_and_commit(
     let outcome = parse_turn_outcome(driver_res)?;
     if outcome == TurnOutcome::Rejected {
         if let Some(lease) = lease {
-            lease.clear_sending(lane_id)?;
+            lease.reject_pending(lane_id, driver_res)?;
         }
     }
     let owner_error = || {
@@ -1209,7 +1224,12 @@ mod tests {
         wrong = learned.clone();
         wrong.parent_message_id = "other-parent".into();
         assert!(lease.refine_identity("lane", &wrong).is_err());
-        assert!(lease.clear_sending("lane").is_err());
+        assert!(lease
+            .reject_pending(
+                "lane",
+                &json!({"state":"rejected","executed":false,"lane_id":"lane"})
+            )
+            .is_err());
         assert!(store
             .bind_chat_conditional(
                 "new-chat",
@@ -1378,7 +1398,8 @@ mod tests {
         let p = reopened.get("session:s_pending").unwrap();
         assert_eq!(p.sending.unwrap().lane_id, "resp_p1");
 
-        // Directory fsync failure must propagate without mutating in-memory map.
+        // A renamed row whose directory fsync fails must remain visible
+        // to the owner, but cannot be used to admit a subsequent operation.
         let err = reopened.update_key(
             "session:s_b",
             |_| {
@@ -1390,7 +1411,11 @@ mod tests {
             |_| Err(std::io::Error::other("injected fsync failure")),
         );
         assert!(err.is_err());
-        assert_eq!(reopened.get("session:s_b").unwrap().chat_id, "chat-b");
+        assert_eq!(reopened.get("session:s_b").unwrap().chat_id, "chat-b-new");
+        assert!(reopened.check_key_health("session:s_b").is_err());
+        assert!(reopened
+            .update_key("session:s_b", |e| Ok(e.cloned()), |_| Ok(()))
+            .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1409,5 +1434,174 @@ mod tests {
         assert!(guide.contains("TermuxCodex"));
         assert!(guide.contains("not an availability claim"));
         assert!(!guide.contains("Active MCP connectors"));
+    }
+
+    use crate::driver::BoxFuture;
+
+    struct ObserveOnly(Value);
+    macro_rules! no_args {
+        ($($name:ident),*) => {$(
+            fn $name(&self) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { panic!("unexpected non-observation operation") })
+            }
+        )*}
+    }
+    macro_rules! with_args {
+        ($($name:ident),*) => {$(
+            fn $name(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { panic!("unexpected non-observation operation") })
+            }
+        )*}
+    }
+    impl DriverBackend for ObserveOnly {
+        fn host_running(&self) -> BoxFuture<'_, bool> {
+            Box::pin(async { true })
+        }
+        no_args!(status, viewer_info, restart_host);
+        with_args!(
+            list_chats,
+            read_chat,
+            rename_chat,
+            list_projects,
+            read_project,
+            create_project,
+            stop_generation,
+            list_connectors,
+            register_connector,
+            refresh_connector
+        );
+        fn send_message<'a>(
+            &'a self,
+            _: Value,
+            _: Option<crate::cdp::LaneSender>,
+            _: Option<&'a ThreadLease>,
+            _: Option<tokio::sync::watch::Receiver<bool>>,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async { panic!("must never dispatch") })
+        }
+        fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+            let v = self.0.clone();
+            Box::pin(async move { Ok(v) })
+        }
+    }
+    #[tokio::test]
+    async fn reconciliation_preserves_learned_identity_and_retry_after() {
+        let store = Arc::new(ResponseThreadMap::default());
+        let lease = store.lease("session:probe").unwrap();
+        lease
+            .mark_sending(PendingSend {
+                lane_id: "lane".into(),
+                user_message_id: Some("user".into()),
+                project_id: Some("project".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        lease
+            .refine_identity(
+                "lane",
+                &DispatchIdentity {
+                    account_id: "account".into(),
+                    project_id: Some("project".into()),
+                    chat_id: None,
+                    user_message_id: "user".into(),
+                    parent_message_id: "parent".into(),
+                },
+            )
+            .unwrap();
+        let pending = lease.entry().unwrap().sending.unwrap();
+        let observe: Arc<dyn DriverBackend> = Arc::new(ObserveOnly(json!({
+            "state":"in_progress","lane_id":"lane","chat_id":"new-chat","account_id":"account",
+            "project_id":"project","user_message_id":"user","parent_message_id":"parent","generating":true
+        })));
+        let err = reconcile_pending_send(&observe, &lease, &pending)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "response_pending_unknown");
+        let pending = lease.entry().unwrap().sending.unwrap();
+        assert_eq!(pending.chat_id.as_deref(), Some("new-chat"));
+        assert!(pending.admitted);
+        assert!(err.detail.contains("new-chat"));
+        let throttle: Arc<dyn DriverBackend> = Arc::new(ObserveOnly(json!({
+            "state":"unknown","lane_id":"lane","error":"backend_http_429","retry_after":"45"
+        })));
+        let err = reconcile_pending_send(&throttle, &lease, &pending)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "response_pending_unknown");
+        assert_eq!(err.retry_after.as_deref(), Some("45"));
+        assert!(err.detail.contains("backend_http_429"));
+        assert_eq!(lease.entry().unwrap().sending.unwrap(), pending);
+        let mut rejected = json!({"state":"rejected","executed":false,"lane_id":"lane","chat_id":"new-chat",
+            "account_id":"account","project_id":"project","user_message_id":"different-user","parent_message_id":"parent"});
+        let wrong: Arc<dyn DriverBackend> = Arc::new(ObserveOnly(rejected.clone()));
+        assert!(reconcile_pending_send(&wrong, &lease, &pending)
+            .await
+            .is_err());
+        assert_eq!(lease.entry().unwrap().sending.unwrap(), pending);
+        rejected["user_message_id"] = json!("user");
+        let refused: Arc<dyn DriverBackend> = Arc::new(ObserveOnly(rejected));
+        assert!(reconcile_pending_send(&refused, &lease, &pending)
+            .await
+            .is_err());
+        assert_eq!(lease.entry().unwrap().sending.unwrap(), pending);
+    }
+
+    #[test]
+    fn compaction_requires_genuine_user_after_verified_summary() {
+        use crate::session::ThreadBinding;
+        let summary = "Verified previous compaction summary";
+        let previous = ThreadEntry {
+            chat_id: "prior-chat".into(),
+            input_len: 1,
+            prefix_sha256: [17; 32],
+            native: Some(ThreadBinding {
+                response_id: "prior-response".into(),
+                remote_head: Some("prior-head".into()),
+                user_message_id: Some("prior-user".into()),
+                parent_message_id: Some("prior-parent".into()),
+                request_input_len: 1,
+                request_input_sha256: [18; 32],
+                output_unavailable: false,
+                compact_summary_sha256: Some(compaction_summary_digest(summary)),
+            }),
+            ..Default::default()
+        };
+        let mut body = json!({"input":[
+            {"role":"user","content":"Previously executed real user request"},
+            {"role":"assistant","content":summary},
+            {"role":"user","content":"<turn_aborted>Machine preamble only"}
+        ]});
+        let cfg = McpConfig {
+            bridge_guidance: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            TurnPlan::prepare(&body, Some(&previous), None, &cfg, None)
+                .err()
+                .unwrap()
+                .code,
+            "native_context_mismatch"
+        );
+        // The same summary text in earlier history is not its boundary.
+        body["input"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"role":"user","content":summary}));
+        assert_eq!(
+            TurnPlan::prepare(&body, Some(&previous), None, &cfg, None)
+                .err()
+                .unwrap()
+                .code,
+            "native_context_mismatch"
+        );
+        body["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"Actual new user request"}));
+        let plan = TurnPlan::prepare(&body, Some(&previous), None, &cfg, None).unwrap();
+        assert!(plan.fresh_handoff);
+        assert!(plan.messages.iter().any(|m| m["role"] == "user"
+            && m["hidden"] != true
+            && m["parts"][0] == "Actual new user request"));
     }
 }

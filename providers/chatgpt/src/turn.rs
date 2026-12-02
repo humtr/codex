@@ -128,8 +128,12 @@ pub fn is_background_utility_request(turn_meta: Option<&Value>, body: &Value) ->
 /// Detect Codex's automatic machine-generated `role: "user"` preambles.
 /// Kept as `role: "user"` (zero privilege escalation) and marked `hidden: true`
 /// so ChatGPT UI displays only genuine human prompts.
-pub fn is_codex_machine_user_preamble(parts: &[String]) -> bool {
-    let Some(first) = parts.first().map(|s| s.trim_start()) else {
+fn is_codex_machine_user_preamble(item: &Value) -> bool {
+    let Some(first) = item["parts"]
+        .get(0)
+        .and_then(Value::as_str)
+        .map(str::trim_start)
+    else {
         return false;
     };
     first.starts_with("# AGENTS.md instructions")
@@ -137,6 +141,10 @@ pub fn is_codex_machine_user_preamble(parts: &[String]) -> bool {
         || first.starts_with("<collaboration_mode>")
         || first.starts_with("<turn_aborted>")
         || first.starts_with("<subagent_notification>")
+}
+
+fn is_genuine_user(item: &Value) -> bool {
+    item["type"] == "message" && item["role"] == "user" && !is_codex_machine_user_preamble(item)
 }
 
 /// Extract workspace `cwd` from turn metadata or Codex's `<environment_context>`.
@@ -572,18 +580,11 @@ impl TurnPlan {
                     && state.compact_summary_sha256.is_some_and(|digest| {
                         canonical
                             .iter()
-                            .position(|item| canonical_item_matches_digest(item, digest))
-                            .is_some_and(|idx| {
-                                canonical[idx + 1..]
-                                    .iter()
-                                    .any(|item| item["type"] == "message" && item["role"] == "user")
-                            })
+                            .rposition(|item| canonical_item_matches_digest(item, digest))
+                            .is_some_and(|idx| canonical[idx + 1..].iter().any(is_genuine_user))
                     });
-                let is_compacted_fresh = (explicit_fresh_reset || verified_compaction_handoff)
-                    && !canonical.is_empty()
-                    && canonical
-                        .iter()
-                        .any(|item| item["type"] == "message" && item["role"] == "user");
+                let is_compacted_fresh = verified_compaction_handoff
+                    || (explicit_fresh_reset && canonical.iter().any(is_genuine_user));
                 if matches_prefix && has_head {
                     (
                         entry.input_len,
@@ -654,15 +655,7 @@ impl TurnPlan {
             match item["type"].as_str() {
                 Some("message") if item["role"] == "developer" || item["role"] == "user" => {
                     let role = item["role"].as_str().unwrap_or("user");
-                    let parts_vec: Vec<String> = item["parts"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let hidden = role == "user" && is_codex_machine_user_preamble(&parts_vec);
+                    let hidden = role == "user" && !is_genuine_user(item);
                     let mut msg = json!({
                         "id": wire_uuid()?,
                         "role": role,

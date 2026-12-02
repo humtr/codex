@@ -110,6 +110,14 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     native completion reason `done` supplies exact-stream end evidence;
     `eof`/`aborted` or an unrecognized reason alone does not. Require consistent
     original identity and positive terminal evidence, not a callback name.
+    Use one ordered completion-evidence predicate for live and recovered
+    outcomes. Track bounded metadata by message ID in the original lane;
+    changed completion evidence takes its latest position, unchanged
+    repeated evidence cannot reorder it, and distinct unresolved evidence
+    cannot be overwritten. Reject visible evidence after a terminal and
+    contradictory terminals. Exact native done may supply the end evidence;
+    a recovered graph requires an explicit terminal. Both callbacks
+    contribute, suppressing only duplicate delivery of the same update object.
     Unknown results preserve actual errors and Retry-After without
     fabricating admission identity. No separate terminal notification or
     stored outcome is needed to duplicate that evidence.
@@ -141,7 +149,9 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     proven settled operation. Pending/rejected stop must not silence later
     authoritative events; observe the same original operation until terminal
     proof or an explicit unresolved result. Native stop acknowledgement is
-    not terminal proof; local stream disposal is not a remote stop. No
+    not terminal proof; local stream disposal is not a remote stop.
+    If a scoped stop waits for the native handle or conversation ID,
+    deliver the retained intent once those identities are available. No
     fabricated stop receipt.
   - **Public progress:** Both `onDecodedEvent` and `onUpdate` contribute
     recognized observations through one identity/revision-based normalization
@@ -208,7 +218,20 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     required durable acknowledgement on a qualified native path; missing
     or violated hooks leave effects unresolved, never authorize replay.
     A lost ACK reply preserves observation of that original operation,
-    not another ACK or send. No second prepared-operation store. Control callers retain their own
+    not another ACK or send. Explicit ACK refusal is not a lost reply;
+    contradictory execution results cannot settle through that exchange.
+    Clear the matching intent on proven failure before native invocation
+    or an exact native rejection qualified by the original gate exchange.
+    A durable gate identity may be cleared in that exchange if its initial
+    ACK was never granted; a later rejected snapshot alone cannot undo
+    possible admission. A validated visited gate proves nonexecution when
+    canceled before any ACK attempt. On shutdown or native result, close
+    identity ingress and drain all accepted events before returning; never
+    ACK after the selected end. A drained validated unacknowledged gate
+    proves nonexecution even if native evaluation failed first. Absence
+    of a gate observation after invocation
+    does not qualify an unverified native hook. Uncertain execution retains
+    its intent. No second prepared-operation store. Control callers retain their own
     existing receipt/dispatch intent, not another Provider ledger. Existing
     `bindings/<sha256(key)>.json` storage (0600, bounded 16 KiB/row,
     256 rows/1 MiB total, process-lifetime `response_threads.lock`) is the
@@ -216,18 +239,29 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     boundary enforces committed and pending chat/Core uniqueness; no
     separate chat lease or reservation namespace. Preserve protected
     bindings, including attached one-shot rows, and proven
-    pre-dispatch-only clearing.
+    pre-dispatch-only clearing. Durably remove a disposable row before
+    inserting at capacity; refuse an oversized or conflicting stored set
+    instead of silently omitting a protected binding. Reflect completed
+    file replacement/removal in the row map, but fence that key after a
+    directory fsync failure; an identical write cannot bypass that failure.
     Reconcile original identity/outcome on detach, loss, restart or error,
-    including exact remote graph evidence when available. Persist confirmed
-    settlement and output availability before final delivery; if identity
+    including exact remote graph evidence when available. Refine a consistent
+    newly observed identity in the same pending row even before terminal
+    evidence arrives, and preserve observation errors and Retry-After.
+    Persist confirmed settlement and output availability before final delivery; if identity
     or outcome remains unproved, retain pending and return
     `response_pending_unknown` instead of redispatching. No speculative
     migration of retired experimental state or duplicate execution journal.
     A proven terminal operation may lack an authoritative head: preserve its
     original anchor and resolve the head in the existing next-continuation
-    graph read, never substitute a visible answer ID. Recorded-head and
-    original-anchor continuations use the same later-turn proof and sync. Preserve verified
-    continuation and compaction; local output failure must not strand a
+    graph read, never substitute a visible answer ID. Prefer the recorded
+    authoritative head whenever known; original-anchor recovery is only
+    its unresolved alternative. Validate the bounded selected ancestry
+    through its root, rejecting cycles and intervening completed operations.
+    Both continuations use the same later-turn proof and sync. A compaction
+    handoff requires a genuine user message after the latest exact summary
+    match, not an earlier identical string or only a machine abort. Preserve verified continuation and compaction;
+    local output failure must not strand a
     proven completed remote operation. Commit before output and release
     the session lease before final HTTP delivery, not as proof of client
     consumption; reconcile the actual native transcript without

@@ -836,8 +836,9 @@
         messageIds.add(node.message.id);
       }
       nodes.push({ id: nodeId, message: node.message });
-      if (nodeId === ancestor || (ancestor === null && node.parent == null)) {
-        return { reached: true, nodes: nodes.reverse() };
+      if (node.parent === null) {
+        const boundary = ancestor === null ? nodes.length - 1 : nodes.findIndex(n => n.id === ancestor);
+        return { reached: boundary >= 0, nodes: (boundary >= 0 ? nodes.slice(0, boundary + 1) : nodes).reverse() };
       }
       nodeId = node.parent;
     }
@@ -862,31 +863,49 @@
   }
 
   function terminalMessage(msg) {
-    if (msg?.author?.role !== "assistant" || msg.end_turn !== true) return null;
+    if (msg?.author?.role !== "assistant" || msg.end_turn !== true || msg.metadata?.is_error === true) return null;
     const finish = msg.metadata?.finish_details;
     // Native AppHost recognizes this explicit interrupted/client_stopped marker.
     if (["finished_successfully", "finished_partial_completion"].includes(msg.status) &&
         finish?.type === "interrupted" && finish.reason === "client_stopped") return "stopped";
-    if (msg.status !== "finished_successfully" || finish?.type === "interrupted" ||
-        msg.metadata?.is_error === true) return null;
+    if (msg.status !== "finished_successfully" || finish?.type === "interrupted") return null;
     return "settled";
   }
 
   function incompleteMessage(msg) {
     return msg?.metadata?.is_error === true ||
-      (msg?.author?.role === "assistant" ? msg.status !== "finished_successfully"
+      (msg?.author?.role === "assistant"
+        ? msg.status !== "finished_successfully" || msg.metadata?.finish_details?.type === "interrupted"
         : ["in_progress", "finished_partial_completion"].includes(msg?.status));
   }
 
+  // One ordered evidence predicate for live completion and graph recovery.
+  // Retain metadata only, never message content or private reasoning.
+  function completionEvidence(msg) {
+    return { terminal: terminalMessage(msg), incomplete: incompleteMessage(msg),
+      hidden: !msg || msg.metadata?.is_visually_hidden_from_conversation === true,
+      assistant: msg?.author?.role === "assistant" };
+  }
+
+  function consistentCompletion(evidence, nativeDone = false) {
+    let index = -1;
+    for (let i = 0; i < evidence.length; i++) {
+      const e = evidence[i];
+      if (index >= 0 && (!e.hidden || e.terminal)) return null;
+      if (e.terminal) index = i;
+      else if (e.incomplete) return null;
+    }
+    if (index >= 0) return { state: evidence[index].terminal, index };
+    // Exact native done supplies end evidence even when the native
+    // message omits end_turn. A recovered graph alone cannot do this.
+    return nativeDone && evidence.some(e => e.assistant) ? { state: "settled", index } : null;
+  }
+
   function segmentOutcome(nodes) {
-    if (nodes.some(n => n.message?.metadata?.is_error === true)) return null;
-    const terminals = nodes.filter(n => terminalMessage(n.message));
-    if (terminals.length !== 1) return null;
-    const terminal = terminals[0];
-    const state = terminalMessage(terminal.message);
-    const after = nodes.slice(nodes.indexOf(terminal) + 1);
-    if (nodes.some(n => n !== terminal && incompleteMessage(n.message)) ||
-        after.some(n => n.message && !n.message.metadata?.is_visually_hidden_from_conversation)) return null;
+    const proof = consistentCompletion(nodes.map(n => completionEvidence(n.message)));
+    if (!proof) return null;
+    const { state, index } = proof;
+    const terminal = nodes[index];
     const text = state === "settled" && isVisibleAssistantMessage(terminal.message) &&
       !["analysis", "commentary"].includes(terminal.message.channel) &&
       terminal.message.content?.content_type === "text"
@@ -899,7 +918,7 @@
     const branch = selectedBranch(conv, origin.parent_message_id);
     if (!branch.reached) return null;
     const index = branch.nodes.findIndex(n => n.message?.id === origin.user_message_id && isPublicUser(n.message));
-    if (index < 1) return null;
+    if (index < 1 || branch.nodes.slice(1, index).some(n => terminalMessage(n.message))) return null;
     const remaining = branch.nodes.slice(index + 1);
     const nextUser = remaining.findIndex(n => isPublicUser(n.message));
     const segment = nextUser < 0 ? remaining : remaining.slice(0, nextUser);
@@ -1307,8 +1326,8 @@
       chat_id: turn.chatId,
       account_id: turn.accountId,
       project_id: turn.projectId,
-      user_message_id: turn.admissionGranted ? turn.userMessageId : null,
-      parent_message_id: turn.admissionGranted ? turn.parentMessageId : null,
+      user_message_id: turn.admissionGranted || turn.state === "rejected" ? turn.userMessageId : null,
+      parent_message_id: turn.admissionGranted || turn.state === "rejected" ? turn.parentMessageId : null,
       message_id: turn.messageId,
       ...(turn.remoteHead ? { remote_head: turn.remoteHead } : {}),
       generating: turn.state === "in_progress",
@@ -1368,17 +1387,18 @@
         return local || { state: "not_found", lane_id: laneId, chat_id: chatId };
       }
       const account = await resolveNativeAccount(origin.account_id);
-      if (account.id !== origin.account_id) return { state: "unknown", lane_id: laneId,
-        error: account.error || "pinned_account_mismatch", ...(account.retry_after ? { retry_after: account.retry_after } : {}) };
+      const unknown = (error, retry_after) => ({ ...local, state: "unknown", lane_id: laneId, chat_id: origin.chat_id,
+        error, ...(retry_after ? { retry_after } : {}) });
+      if (account.id !== origin.account_id) return unknown(account.error || "pinned_account_mismatch", account.retry_after);
       const rd = await readyGraph(origin.chat_id, account.id);
-      const unknown = { state: "unknown", lane_id: laneId, chat_id: origin.chat_id,
-        error: rd.error || "response_pending_unknown", ...(rd.retry_after ? { retry_after: rd.retry_after } : {}) };
       if (turn && isTerminalTurn(turn)) return turnSnapshot(turn);
       if (rd.state !== "ready" || (rd.graph.gizmo_id || null) !== (origin.project_id || null) ||
           (rd.graph.conversation_id && rd.graph.conversation_id !== origin.chat_id) ||
-          [...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t))) return unknown;
+          [...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t))) {
+        return unknown(rd.error || "response_pending_unknown", rd.retry_after);
+      }
       const proof = originalSegment(rd.graph, origin);
-      if (!proof) return unknown;
+      if (!proof) return unknown("response_pending_unknown");
       const result = { state: proof.state, lane_id: laneId, chat_id: origin.chat_id,
         account_id: account.id, project_id: origin.project_id || null,
         user_message_id: origin.user_message_id, parent_message_id: origin.parent_message_id,
@@ -1413,7 +1433,9 @@
   }
 
   async function stopSingleTurn(turn, client) {
-    if (activeTurns.get(turn.laneId) !== turn || turn.state !== "in_progress") return;
+    if (activeTurns.get(turn.laneId) !== turn || isTerminalTurn(turn) ||
+        turn.error?.code === "native_chat_changed" ||
+        (turn.state !== "in_progress" && !(turn.admissionGranted && turn.stopRequest === "requested"))) return;
     if (!turn.dispatched) {
       turn.stopRequest = "requested";
       turn.startup.abort();
@@ -1572,7 +1594,7 @@
       state: "in_progress", stopRequest: null, error: null,
       startup: new AbortController(),
       admissionAck: null, admissionGranted: false,
-      messageId: null, lastAssistant: null,
+      messageId: null,
       items: new Map(), donePromise,
       finish: (state, error = null) => {
         if (isTerminalTurn(turn)) return;
@@ -1676,7 +1698,7 @@
         }
       } else {
         let later;
-        if (candidate.previous_origin) {
+        if (candidate.previous_origin && parentMessageId === candidate.previous_origin.user_message_id) {
           const original = originalSegment(convRes.json, candidate.previous_origin);
           if (!original) {
             return preErr({ error: "native_reconciliation_required", detail: "original operation is not confirmed" });
@@ -1774,22 +1796,27 @@
     }));
     let gateInvoked = false;
     const beforeFirstDispatch = () => {
-      if (gateInvoked || turn.startup.signal.aborted || isTerminalTurn(turn)) {
+      if (gateInvoked || isTerminalTurn(turn)) {
         throw new Error("native initial dispatch gate is closed");
       }
       gateInvoked = true;
+      if (turn.startup.signal.aborted) {
+        turn.finish("rejected", { code: "chatgpt_generation_stopped", detail: "stopped before native admission" });
+        throw turn.startup.signal.reason;
+      }
       return new Promise((resolve, reject) => {
         const cleanup = () => {
           clearTimeout(timer);
           turn.startup.signal.removeEventListener("abort", abort);
           turn.admissionAck = null;
         };
-        const abort = () => {
+        const refuse = (code, detail) => {
           cleanup();
-          turn.finish("rejected", { code: "chatgpt_generation_stopped", detail: "stopped before native admission" });
-          reject(new Error("native admission cancelled"));
+          turn.finish("rejected", { code, detail });
+          reject(new Error(detail));
         };
-        const timer = setTimeout(() => { cleanup(); reject(new Error("native admission timed out")); }, 15000);
+        const abort = () => refuse("chatgpt_generation_stopped", "stopped before native admission");
+        const timer = setTimeout(() => refuse("dispatch_admission_timeout", "native admission timed out before ACK"), 15000);
         turn.startup.signal.addEventListener("abort", abort, { once: true });
         turn.admissionAck = () => {
           cleanup();
@@ -1852,6 +1879,7 @@
     const preserveText = opts.preserve_text === true;
     const utf8Bytes = (str) => new TextEncoder().encode(str).byteLength;
     const latestAnswers = new Map(); // msgKey -> { id, msgKey, text }
+    const messageEvidence = new Map(); // message ID -> ordered, latest native outcome evidence
     const joinedAnswer = (liveOnly = false) => Array.from(new Set(
       Array.from(latestAnswers.values()).filter((a) => !liveOnly || a.visibleFinal).map((a) => a.text)
     )).join("\n\n");
@@ -1934,9 +1962,20 @@
 
     const recordMessage = (msg) => {
       if (!msg || typeof msg !== "object" || isTerminalTurn(turn)) return;
-      if (msg.author?.role === "assistant") {
-        turn.lastAssistant = { status: msg.status, terminal: terminalMessage(msg),
-          error: msg.metadata?.is_error === true || (msg.metadata?.finish_details?.type === "interrupted" && !terminalMessage(msg)) };
+      const id = typeof msg.id === "string" && msg.id ? msg.id : null;
+      if (!id || (!messageEvidence.has(id) && messageEvidence.size >= 4096)) {
+        messageEvidence.set(null, { incomplete: true });
+      } else {
+        const evidence = completionEvidence(msg);
+        const previous = messageEvidence.get(id);
+        // Changed completion evidence can finish a resumed message after
+        // intervening commentary. Repeated evidence cannot reorder it.
+        if (!previous || previous.terminal !== evidence.terminal ||
+            previous.incomplete !== evidence.incomplete || previous.hidden !== evidence.hidden ||
+            previous.assistant !== evidence.assistant) {
+          messageEvidence.delete(id);
+          messageEvidence.set(id, evidence);
+        }
       }
       const content = msg.content;
       const contentType = content?.content_type;
@@ -2041,12 +2080,13 @@
       latestAnswers.set(msgKey, {
         id: `answer:${msgKey}`, msgKey, text: raw,
         visibleFinal: msg.channel === "final" || msgCommitted,
-        status: msg.status,
       });
       if (!msgCommitted || lastLiveAnswer) publishAnswerSnapshot();
     };
 
-    let sawDecodedEvent = false;
+    // Native createCompletionStreamHandlers calls decoded(e) and update(e.update)
+    // consecutively with the SAME update object. Ignore just that second delivery.
+    let decodedUpdate = null;
     const handleStreamPayload = (cid, msg, isInput) => {
       if (isTerminalTurn(turn) || turn.error?.code === "native_chat_changed") return;
       if (typeof cid === "string" && cid) {
@@ -2057,6 +2097,7 @@
         if (!turn.chatId) {
           turn.chatId = cid;
           if (turn.admissionGranted) emitIdentity({ kind: "conversation_identity", chat_id: cid });
+          if (turn.stopRequest === "requested") void stopSingleTurn(turn, client);
         }
       }
       if (!isInput && msg) {
@@ -2083,8 +2124,8 @@
     const observeCompletion = {
       onDecodedEvent: (ev) => {
         if (isTerminalTurn(turn)) return;
-        sawDecodedEvent = true;
         if (!ev || typeof ev !== "object") return;
+        decodedUpdate = ev.update || null;
         activity();
         observeUsage(ev.payload?.usage || ev.update?.usage);
         const cid = ev?.update?.conversationId || ev?.payload?.conversation_id;
@@ -2092,7 +2133,9 @@
         handleStreamPayload(cid, msg, ev?.isInputMessage === true);
       },
       onUpdate: (update) => {
-        if (isTerminalTurn(turn) || sawDecodedEvent || !update || typeof update !== "object") return;
+        if (isTerminalTurn(turn) || !update || typeof update !== "object") return;
+        if (update === decodedUpdate) { decodedUpdate = null; return; }
+        decodedUpdate = null;
         activity();
         observeUsage(update.usage);
         if (update.type === "message" && update.message) {
@@ -2185,16 +2228,13 @@
         onComplete: (result) => {
           if (isTerminalTurn(turn) || turn.error?.code === "native_chat_changed") return;
           const exactEnd = turn.admissionGranted && result?.reason === "done" && turn.chatId;
-          const terminal = turn.lastAssistant?.terminal;
-          if (exactEnd && terminal === "stopped") {
-            turn.finish(terminal);
+          const proof = exactEnd && consistentCompletion([...messageEvidence.values()], true);
+          if (!proof) {
+            turn.finish("unknown", turn.error || { code: "completion_outcome_unknown", detail: "native completion lacks consistent terminal evidence" });
             return;
           }
-          if (!exactEnd || turn.lastAssistant?.error ||
-              [...latestAnswers.values()].some(a => a.status !== "finished_successfully") ||
-              (turn.lastAssistant?.status != null && turn.lastAssistant.status !== "finished_successfully") ||
-              (turn.stopRequest && !latestAnswers.size)) {
-            turn.finish("unknown", turn.error || { code: "completion_outcome_unknown", detail: "native completion lacks consistent terminal evidence" });
+          if (proof.state === "stopped") {
+            turn.finish("stopped");
             return;
           }
           turn.error = null;
@@ -2215,7 +2255,13 @@
         if (turn.stopRequest === "requested") await stopSingleTurn(turn, client);
       }
     } catch (err) {
-      transportFailure(err);
+      // The qualified native startup checks throw this exact signal reason
+      // before initial fetch. A generic transport error is not such proof.
+      if (!turn.admissionGranted && turn.startup.signal.aborted && err === turn.startup.signal.reason) {
+        rejectTurn({ code: "chatgpt_generation_stopped", detail: "native startup cancelled before admission" });
+      } else {
+        transportFailure(err);
+      }
     }
 
     const waitMs = Math.max(0, Math.min(300000, Number(opts.wait_ms ?? 30000)));
