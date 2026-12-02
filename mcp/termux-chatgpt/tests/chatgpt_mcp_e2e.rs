@@ -81,7 +81,7 @@ fn tool_payload(resp: &Value) -> (Value, bool) {
 fn start_mock_provider(
     expected_token: String,
     send_counter: Arc<AtomicUsize>,
-    drop_send: bool,
+    lost_send_observation: Option<Arc<AtomicUsize>>,
 ) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -147,7 +147,7 @@ fn start_mock_provider(
                 continue;
             }
 
-            if method == "POST" && path == "/control/send" && drop_send {
+            if method == "POST" && path == "/control/send" && lost_send_observation.is_some() {
                 // Simulate mid-flight transport disconnect right after accepting request.
                 send_counter.fetch_add(1, Ordering::SeqCst);
                 drop(stream);
@@ -204,6 +204,23 @@ fn start_mock_provider(
                         "chat_id": body_json["chat_id"].as_str().unwrap_or("c-new"),
                         "assistant_text": format!("REPLY_{count}"),
                         "generating": false
+                    })
+                }
+                ("POST", "/control/observe")
+                    if lost_send_observation
+                        .as_ref()
+                        .is_some_and(|mode| mode.load(Ordering::SeqCst) != 0) =>
+                {
+                    let mode = lost_send_observation
+                        .as_ref()
+                        .unwrap()
+                        .load(Ordering::SeqCst);
+                    json!({
+                        "state": if mode == 4 {"settled"} else {"in_progress"},
+                        "lane_id": body_json["lane_id"], "account_id":"fixture-account", "project_id":null,
+                        "user_message_id":"fixture-user", "parent_message_id":"fixture-parent",
+                        "chat_id": match mode { 2 => Value::Null, 3 => json!("wrong-chat"), _ => json!("recovered-chat") },
+                        "assistant_text": if mode == 4 {"ORIGINAL_RESULT"} else {""}
                     })
                 }
                 ("POST", "/control/observe") => json!({
@@ -299,7 +316,7 @@ fn cli_flags_and_provider_down_non_poisoning_retry_and_transport_lost() {
 
     // 2. Now start a live mock provider -> the EXACT SAME call_id must succeed cleanly!
     let sends = Arc::new(AtomicUsize::new(0));
-    let (live_url, h) = start_mock_provider(token.to_owned(), Arc::clone(&sends), false);
+    let (live_url, h) = start_mock_provider(token.to_owned(), Arc::clone(&sends), None);
     let resps2 = run_mcp_session(
         &live_url,
         &tok_path,
@@ -329,7 +346,12 @@ fn cli_flags_and_provider_down_non_poisoning_retry_and_transport_lost() {
 
     // 3. Mid-flight transport drop -> delivery_unknown, and exact retry NEVER re-executes!
     let drop_sends = Arc::new(AtomicUsize::new(0));
-    let (drop_url, h2) = start_mock_provider(token.to_owned(), Arc::clone(&drop_sends), true);
+    let observation = Arc::new(AtomicUsize::new(0));
+    let (drop_url, h2) = start_mock_provider(
+        token.to_owned(),
+        Arc::clone(&drop_sends),
+        Some(Arc::clone(&observation)),
+    );
     let resps3 = run_mcp_session(
         &drop_url,
         &tok_path,
@@ -339,14 +361,50 @@ fn cli_flags_and_provider_down_non_poisoning_retry_and_transport_lost() {
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"chatgpt_send","arguments":{"action":"send","call_id":"drop-1","prompt":"uncertain"}}}),
         ],
     );
-    stop_mock_provider(&drop_url, h2);
-
     let (d1, de1) = tool_payload(&resps3[0]);
     assert!(de1);
     assert_eq!(d1["state"], "delivery_unknown");
     let (d2, de2) = tool_payload(&resps3[1]);
     assert!(de2);
     assert_eq!(d2["state"], "delivery_unknown");
+
+    let request = |action| {
+        let arguments = if action == "send" {
+            json!({"action":"send","call_id":"drop-1","prompt":"uncertain"})
+        } else {
+            json!({"action":"observe","call_id":"drop-1"})
+        };
+        let replies = run_mcp_session(
+            &drop_url,
+            &tok_path,
+            &rcpt,
+            &[json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chatgpt_send","arguments":arguments}
+            })],
+        );
+        tool_payload(&replies[0]).0
+    };
+    let record = || {
+        let path = rcpt.join(format!("{}.json", mcp_kit::sha256_hex(b"drop-1")));
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()
+    };
+    observation.store(1, Ordering::SeqCst);
+    assert_eq!(request("observe")["state"], "in_progress");
+    let active = record();
+    assert_eq!(active["state"], "started");
+    assert_eq!(active["outcome"]["chat_id"], "recovered-chat");
+    for mode in [2, 3] {
+        observation.store(mode, Ordering::SeqCst);
+        assert_eq!(request("observe")["state"], "unknown");
+        assert_eq!(record(), active);
+    }
+    observation.store(4, Ordering::SeqCst);
+    assert_eq!(request("observe")["state"], "settled");
+    assert_eq!(record()["state"], "settled");
+    observation.store(0, Ordering::SeqCst);
+    assert_eq!(request("send")["assistant_text"], "ORIGINAL_RESULT");
+    assert_eq!(request("observe")["assistant_text"], "ORIGINAL_RESULT");
+    stop_mock_provider(&drop_url, h2);
     assert_eq!(drop_sends.load(Ordering::SeqCst), 1);
 
     let _ = fs::remove_dir_all(&root);
@@ -359,7 +417,7 @@ fn end_to_end_stdio_bridge_covers_all_six_tools_and_all_five_extensions() {
     let tok_path = write_private_token(&root, token);
     let rcpt = root.join("receipts");
     let sends = Arc::new(AtomicUsize::new(0));
-    let (url, h) = start_mock_provider(token.to_owned(), Arc::clone(&sends), false);
+    let (url, h) = start_mock_provider(token.to_owned(), Arc::clone(&sends), None);
 
     let resps = run_mcp_session(
         &url,
@@ -421,7 +479,7 @@ fn missing_token_on_running_provider_and_401_do_not_misreport_or_poison_call_id(
     let valid_tok_path = write_private_token(&root, valid_token);
     let rcpt = root.join("receipts");
     let sends = Arc::new(AtomicUsize::new(0));
-    let (url, h) = start_mock_provider(valid_token.to_owned(), Arc::clone(&sends), false);
+    let (url, h) = start_mock_provider(valid_token.to_owned(), Arc::clone(&sends), None);
 
     // 1. Running provider + missing control.token -> isError=true, provider_reachable=true (NOT provider_stopped!)
     let r_missing = run_mcp_session(

@@ -17,6 +17,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub const MAX_RESPONSE_THREADS: usize = 256;
 pub const THREAD_SCHEMA_VERSION: u32 = 4;
+// First reader that understands terminal handoff failures and checked admission.
+pub const BINDING_READER_LEVEL: u32 = 1;
 const MAX_ROW_BYTES: usize = 16 * 1024;
 const MAX_TOTAL_BYTES: usize = 1_048_576;
 
@@ -91,9 +93,8 @@ pub struct ThreadBinding {
 pub struct HandoffResult {
     pub window: u64,
     pub lane: String,
-    // An empty destination records a terminal unsuccessful handoff. Schema 4
-    // stores a string here so release 91 can still open the binding on rollback.
-    pub chat_id: String,
+    /// A terminal handoff has a destination only on verified settlement.
+    pub chat_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,7 +362,7 @@ impl ThreadLease {
             .map(|window| HandoffResult {
                 window,
                 lane: lane.to_owned(),
-                chat_id: if settled { chat.clone() } else { String::new() },
+                chat_id: settled.then(|| chat.clone()),
             })
             .or_else(|| entry.handoff.clone());
         if p.handoff_window.is_some() && !settled {
@@ -1256,7 +1257,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unsuccessful_handoff_preserves_binding_in_release_91_format() {
+    fn unsuccessful_handoff_preserves_binding_without_a_destination() {
         for outcome in ["stopped", "failed"] {
             let store = Arc::new(ResponseThreadMap::default());
             store
@@ -1302,7 +1303,10 @@ mod tests {
             let receipt = after.handoff.take().unwrap();
             assert_eq!(receipt.lane, "handoff");
             assert_eq!(receipt.window, 1);
-            assert_eq!(serde_json::to_value(receipt).unwrap()["chat_id"], "");
+            assert_eq!(
+                serde_json::to_value(receipt).unwrap()["chat_id"],
+                Value::Null
+            );
             assert_eq!(after, old);
         }
     }

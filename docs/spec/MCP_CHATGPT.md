@@ -57,8 +57,11 @@ authenticated `/control/*` plane of
 - An `in_progress` or unresolved receipt remains `started`, with the
   original lane and confirmed admission identity when available. It is not
   eligible for settled-receipt pruning. Retrying the same call and payload
-  reads the original operation rather than sending again; a proved terminal
-  result may settle the existing receipt. Explicit `observe` accepts the
+  reads the original operation rather than sending again. An exact retry
+  and explicit `observe` by original call ID both retain new admission
+  identity and settle the existing receipt on proved termination. The
+  receipt update compares the latest identity before writing and keeps an
+  already settled result. Explicit `observe` accepts the
   original `call_id` or `lane_id` and, where available, the original
   account/project/chat/user/parent identity. A chat-only observation is
   readiness, not a turn result. Stop requires an explicit original lane,

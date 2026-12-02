@@ -81,6 +81,10 @@ async fn run() -> Result<()> {
             println!("chatgpt-provider {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Some("binding-reader-level") => {
+            println!("{}", session::BINDING_READER_LEVEL);
+            Ok(())
+        }
         Some("print-codex-profile") => {
             let home = user_home()?;
             let mut cfg_path: Option<PathBuf> = None;

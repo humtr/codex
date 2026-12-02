@@ -66,6 +66,7 @@ KNOWN_CLI_FLAGS = frozenset(
         "--home",
         "--prefix",
         "--readiness-cmd",
+        "--require-provider-reader-guard",
         "--busy-check-cmd",
         "--timeout",
         "--arg",
@@ -797,11 +798,37 @@ class ServiceSupervisor:
             return self._activate(version, normalize_command(busy_check_cmd),
                                   normalize_command(readiness_cmd), restart_timeout)
 
+    def _check_provider_transition(self, current: str | None, target: dict) -> None:
+        if self.component != "providers/chatgpt" or current is None or current == target["version"]:
+            return
+
+        def level(generation: dict) -> int:
+            if not generation["valid"]:
+                raise SupervisionError("cannot verify Provider binding reader")
+            try:
+                result = subprocess.run(
+                    [generation["binary_path"], "binding-reader-level"],
+                    capture_output=True, timeout=5,
+                )
+            except (OSError, subprocess.TimeoutExpired) as err:
+                raise SupervisionError("cannot verify Provider binding reader") from err
+            if result.returncode == 0 and re.fullmatch(rb"[1-9][0-9]{0,8}\n", result.stdout):
+                return int(result.stdout)
+            if (result.returncode == 2 and not result.stdout and result.stderr ==
+                    b"chatgpt-provider: unknown subcommand 'binding-reader-level' (try --help)\n"):
+                return 0
+            raise SupervisionError("cannot verify Provider binding reader")
+
+        if level(target) < level(self._component_generation(current)):
+            raise SupervisionError("Provider transition to a lower binding reader level refused")
+
     def _activate(self, version: str, busy: list[str] | None,
                   readiness: list[str] | None, timeout: float) -> dict:
         candidate = self._component_generation(version)
         if not candidate["valid"]:
             raise SupervisionError(f"generation missing or invalid: {candidate['binary_path']}")
+        current = self._read_link_version(self.current_link)
+        self._check_provider_transition(current, candidate)
         target_exe = candidate["binary_path"]
         runner = self.selected_runner_generation()
         if self.has_runner and (runner is None or not runner["valid"]):
@@ -832,7 +859,6 @@ class ServiceSupervisor:
                 observation["component_children"] = service._child_exes_for(observation)
             running.append((service, observation))
 
-        current = self._read_link_version(self.current_link)
         previous = self._read_link_version(self.previous_link)
         selection_changed = current != version
         expected_primary = runner["binary_path"] if runner else target_exe
@@ -881,6 +907,8 @@ class ServiceSupervisor:
                 observed_versions.add(observed)
         if len(observed_versions) > 1:
             raise SupervisionError("cannot restart with mixed running component generations")
+        if observed_versions and current not in observed_versions:
+            self._check_provider_transition(next(iter(observed_versions)), candidate)
         prior = current if selection_changed else next(iter(observed_versions), current)
         prior_previous = previous if prior == current and previous != prior else None
         if prior is None or not self._component_generation(prior)["valid"]:
@@ -927,6 +955,7 @@ class ServiceSupervisor:
         restored = self._component_generation(prior)
         if not restored["valid"]:
             raise SupervisionError("rollback generation is no longer valid")
+        self._check_provider_transition(self._read_link_version(self.current_link), restored)
         self._select(prior, previous)
         self._start_group(running, restored["binary_path"], runner, readiness, timeout)
 
@@ -1126,6 +1155,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_act = sub.add_parser("activate", help="select generation and safely rebind enrolled service")
     p_act.add_argument("version")
+    p_act.add_argument("--require-provider-reader-guard", action="store_true",
+                       help="require the Provider binding-transition contract")
     p_rb = sub.add_parser("rollback", help="roll back to previous generation")
     for command in (p_act, p_rb):
         command.add_argument("--busy-check-cmd", default=None)
@@ -1134,6 +1165,8 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(norm_argv)
     try:
+        if getattr(args, "require_provider_reader_guard", False) and args.component != "providers/chatgpt":
+            raise SupervisionError("the binding reader guard requires the ChatGPT Provider")
         sup = ServiceSupervisor(
             component=args.component,
             binary_name=args.binary,

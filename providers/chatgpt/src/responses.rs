@@ -465,14 +465,14 @@ pub async fn handoff(
         if last.window != request.window || last.lane != lane {
             return Err(invalid());
         }
-        if last.chat_id.is_empty() {
+        let Some(chat_id) = last.chat_id.as_deref().filter(|id| !id.is_empty()) else {
             return Err(ProviderError::unavailable(
                 "handoff_terminal_failure",
                 "original handoff ended without a successful transfer",
             ));
-        }
+        };
         Ok(Some(
-            json!({"state":"settled","chat_id":last.chat_id,"lane_id":lane}),
+            json!({"state":"settled","chat_id":chat_id,"lane_id":lane}),
         ))
     };
     let lease = threads.lease(&key)?;

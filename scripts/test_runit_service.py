@@ -70,6 +70,13 @@ class RunitSupervisionTests(unittest.TestCase):
         self._sign_test_generation(gdir, b)
         return b
 
+    def _write_provider_reader(self, binary, level=None):
+        reply = (f"print({level})\n" if level is not None else
+                 "print(\"chatgpt-provider: unknown subcommand 'binding-reader-level' (try --help)\", file=sys.stderr)\n"
+                 "sys.exit(2)\n")
+        binary.write_text(f"#!{sys.executable}\nimport sys\n"
+                          "assert sys.argv[1:] == ['binding-reader-level']\n" + reply)
+
     def _sign_test_generation(self, gdir: Path, binary: Path, *, direct=False):
         signed = gdir / "signed"
         signed.mkdir(exist_ok=True)
@@ -230,6 +237,49 @@ class RunitSupervisionTests(unittest.TestCase):
                     if failure == "missing-trusted-key":
                         (self.root / "saved-key.pem").rename(self.test_public_key)
 
+    def test_provider_reader_fences_both_explicit_and_automatic_downgrade(self):
+        sup = ServiceSupervisor(
+            component="providers/chatgpt", binary_name="chatgpt-provider",
+            service_name="chatgpt-provider", home=self.home, prefix=self.prefix,
+            sv_bin=str(self.sv_bin), proc_reader=self._proc_reader,
+        )
+        old, new, compatible = "legacy-reader", "new-reader", "same-reader"
+        for version, level in [(old, None), (new, 1), (compatible, 1)]:
+            path = sup.generation_binary(version)
+            path.parent.mkdir(parents=True)
+            self._write_provider_reader(path, level)
+            path.chmod(0o755)
+            self._sign_test_generation(path.parent, path)
+        sup.activate(old)
+        sup.enroll(exec_args=["serve"])
+        running = {"state":"running", "pid":1001, "start_ticks":500,
+                   "exe":str(sup.generation_binary(old))}
+        with (mock.patch.object(sup, "_wait_past_finish", return_value=running),
+              mock.patch.object(sup, "_stop_service") as stop,
+              mock.patch.object(sup, "_start_group", side_effect=SupervisionError("readiness failed")) as start):
+            with self.assertRaisesRegex(SupervisionError, "recovery incomplete: .*lower binding reader"):
+                sup.activate(new, busy_check_cmd=["true"])
+            self.assertEqual(stop.call_count, 2)
+            start.assert_called_once()
+        self.assertEqual(sup.selected_generation()["version"], new)
+        with mock.patch.object(sup, "_wait_past_finish") as inspect:
+            with self.assertRaisesRegex(SupervisionError, "lower binding reader"):
+                sup.rollback(busy_check_cmd=["true"])
+            with self.assertRaisesRegex(SupervisionError, "lower binding reader"):
+                sup.activate(old, busy_check_cmd=["true"])
+            inspect.assert_not_called()
+        self.assertEqual(sup.selected_generation()["version"], new)
+        self.assertEqual(sup.selected_generation()["previous_version"], old)
+        self.assertEqual(sup.activate(compatible)["selected_generation"]["version"], compatible)
+        self.assertEqual(sup.rollback()["selected_generation"]["version"], new)
+        sup._select(old, new)
+        running["exe"] = str(sup.generation_binary(new))
+        with (mock.patch.object(sup, "_wait_past_finish", return_value=running),
+              mock.patch.object(sup, "_stop_service") as stop):
+            with self.assertRaisesRegex(SupervisionError, "lower binding reader"):
+                sup.activate(old, busy_check_cmd=["true"])
+            stop.assert_not_called()
+
     def test_all_installer_component_names_and_generation_paths(self):
         components = (
             ("providers/chatgpt", "chatgpt-provider"),
@@ -254,7 +304,10 @@ class RunitSupervisionTests(unittest.TestCase):
                 for version in ("0.1.0-aaaaaaaa", "0.1.0-bbbbbbbb"):
                     binary = sup.generation_binary(version)
                     binary.parent.mkdir(parents=True)
-                    binary.write_bytes(version.encode())
+                    if component == "providers/chatgpt":
+                        self._write_provider_reader(binary)
+                    else:
+                        binary.write_bytes(version.encode())
                     binary.chmod(0o755)
                     self._sign_test_generation(binary.parent, binary)
                     self.assertTrue(sup.activate(version)["selected_generation"]["valid"])

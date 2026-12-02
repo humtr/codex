@@ -217,6 +217,8 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     exact-generation/lane acknowledgement. No initial fetch before the
     required durable acknowledgement on a qualified native path; missing
     or violated hooks leave effects unresolved, never authorize replay.
+    Account status and native dispatch use the same verified account
+    resolver. A display user ID or an ambiguous membership cannot supply a pin.
     A lost ACK reply preserves observation of that original operation,
     not another ACK or send. Explicit ACK refusal is not a lost reply;
     contradictory execution results cannot settle through that exchange.
@@ -258,7 +260,8 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     authoritative head whenever known; original-anchor recovery is only
     its unresolved alternative. Validate the bounded selected ancestry
     through its root, rejecting cycles and intervening completed or
-    incomplete operations between the original parent and user anchor.
+    intervening execution between the original parent and user anchor.
+    Only submitted user/developer messages may appear in that input span.
     Both continuations use the same later-turn proof and sync. The first
     continuation after a compaction handoff requires a genuine user message
     beyond the exact saved replacement prefix. A machine abort alone does
@@ -304,11 +307,11 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     suppression and original-effect recovery. Persist the new binding
     only at verified settlement. Retain the latest handoff window and
     operation identity in that same row for duplicate suppression. A failed
-    or stopped handoff records a terminal receipt with an empty destination
-    string in schema 4, preserving the original binding and compatibility
-    with the previous reader. A rollback to a reader with weaker evidence
-    checks requires a quiescent boundary with no unresolved operation that
-    the previous reader could incorrectly settle.
+    or stopped handoff records a terminal receipt with a null destination in
+    schema 4 and preserves the original binding. Release 91 interprets an
+    empty string as a successful destination and is below the required
+    binding reader level. The [supervisor](SUPERVISION.md) rejects generation
+    transitions to a lower reader level, even when the service is idle.
     Missing proof never creates a replacement
     chat. Unknown `reasoning.effort` values — and contradictory thinking
     efforts supplied with an explicit `-instant` model — are rejected before

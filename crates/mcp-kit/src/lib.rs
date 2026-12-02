@@ -10,7 +10,7 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -236,6 +236,15 @@ impl ReceiptStore {
 
     /// Inspect an existing receipt without creating a new intent.
     pub fn inspect(&self, call_id: &str, expected_fingerprints: &[&str]) -> Value {
+        self.inspect_with_fingerprint(call_id, expected_fingerprints)
+            .0
+    }
+
+    pub fn inspect_with_fingerprint(
+        &self,
+        call_id: &str,
+        expected_fingerprints: &[&str],
+    ) -> (Value, Option<String>) {
         let path = self.receipt_path(call_id);
         match self.read_record(&path) {
             Ok(Some(record)) => {
@@ -247,23 +256,29 @@ impl ReceiptStore {
                     || (record["state"] == "settled" && !record["outcome"].is_object())
                     || (record.get("outcome").is_some() && !record["outcome"].is_object())
                 {
-                    return json!({
-                        "state": "delivery_unknown",
-                        "executed": "unknown",
-                        "error": "receipt_invalid"
-                    });
+                    return (
+                        json!({
+                            "state": "delivery_unknown",
+                            "executed": "unknown",
+                            "error": "receipt_invalid"
+                        }),
+                        None,
+                    );
                 }
+                let fingerprint = record["fingerprint"].as_str().unwrap();
                 if !expected_fingerprints.is_empty() {
-                    let stored_fp = record["fingerprint"].as_str().unwrap_or("");
-                    if !expected_fingerprints.contains(&stored_fp) {
-                        return json!({
-                            "state": "rejected",
-                            "executed": false,
-                            "error": self.conflict_error
-                        });
+                    if !expected_fingerprints.contains(&fingerprint) {
+                        return (
+                            json!({
+                                "state": "rejected",
+                                "executed": false,
+                                "error": self.conflict_error
+                            }),
+                            None,
+                        );
                     }
                 }
-                if record["outcome"].is_object() {
+                let outcome = if record["outcome"].is_object() {
                     let mut result = record["outcome"].clone();
                     result["replayed_from_receipt"] = json!(true);
                     result
@@ -273,14 +288,18 @@ impl ReceiptStore {
                         "executed": "unknown",
                         "error": "original_effect_unsettled_check_before_new_call"
                     })
-                }
+                };
+                (outcome, Some(fingerprint.to_owned()))
             }
-            Ok(None) => json!({"state": "not_found", "executed": false}),
-            Err(error) => json!({
-                "state": "delivery_unknown",
-                "executed": "unknown",
-                "error": error
-            }),
+            Ok(None) => (json!({"state": "not_found", "executed": false}), None),
+            Err(error) => (
+                json!({
+                    "state": "delivery_unknown",
+                    "executed": "unknown",
+                    "error": error
+                }),
+                None,
+            ),
         }
     }
 
@@ -320,6 +339,16 @@ impl ReceiptStore {
     /// Release a freshly claimed `started` receipt after a guaranteed pre-dispatch failure
     /// (zero bytes sent / no side effect executed) and durably fsync the parent directory.
     pub fn release_intent(&self, path: &Path) -> Result<(), &'static str> {
+        let _lock = Self::lock_parent(path)?;
+        let Some(current) = self.read_record(path)? else {
+            return Ok(());
+        };
+        if current["schema"] != self.schema
+            || current["state"] != "started"
+            || current.get("outcome").is_some()
+        {
+            return Err("receipt_original_changed");
+        }
         match fs::remove_file(path) {
             Ok(()) => sync_parent(path),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -328,15 +357,7 @@ impl ReceiptStore {
     }
 
     pub fn write_intent(&self, path: &Path, fingerprint: &str) -> Result<bool, &'static str> {
-        let parent = path.parent().ok_or("receipt_path_invalid")?;
-        let dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(parent)
-            .map_err(|_| "receipt_directory_unavailable")?;
-        if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&dir), libc::LOCK_EX) } != 0 {
-            return Err("receipt_lock_failed");
-        }
+        let _lock = Self::lock_parent(path)?;
         if fs::symlink_metadata(path).is_ok() {
             return Ok(false);
         }
@@ -380,53 +401,44 @@ impl ReceiptStore {
         fingerprint: &str,
         outcome: &Value,
     ) -> Result<(), &'static str> {
-        self.write_outcome(path, fingerprint, outcome, "settled")
+        self.update_started(path, fingerprint, |_| Some((outcome.clone(), true)))
+            .map(|_| ())
     }
 
-    /// Retain the latest original-operation identity in the existing started
-    /// receipt. Started rows are never eligible for settled-receipt pruning.
-    pub fn remember_started(
+    /// Compare with the latest original outcome under the receipt lock. The
+    /// caller chooses whether to retain evidence or settle the existing row.
+    pub fn update_started(
         &self,
         path: &Path,
         fingerprint: &str,
-        outcome: &Value,
-    ) -> Result<(), &'static str> {
-        self.write_outcome(path, fingerprint, outcome, "started")
-    }
-
-    fn write_outcome(
-        &self,
-        path: &Path,
-        fingerprint: &str,
-        outcome: &Value,
-        state: &str,
-    ) -> Result<(), &'static str> {
-        let parent = path.parent().ok_or("receipt_path_invalid")?;
-        let dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(parent)
-            .map_err(|_| "receipt_directory_unavailable")?;
-        if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&dir), libc::LOCK_EX) } != 0 {
-            return Err("receipt_lock_failed");
-        }
+        update: impl FnOnce(Option<&Value>) -> Option<(Value, bool)>,
+    ) -> Result<Option<Value>, &'static str> {
+        let _lock = Self::lock_parent(path)?;
         let current = self.read_record(path)?.ok_or("receipt_original_missing")?;
         if current["schema"] != self.schema || current["fingerprint"] != fingerprint {
             return Err("receipt_original_changed");
         }
         if current["state"] == "settled" {
             // Late active readback must never replace a terminal receipt.
-            return Ok(());
+            let mut outcome = current["outcome"].clone();
+            if !outcome.is_object() {
+                return Err("receipt_invalid");
+            }
+            outcome["replayed_from_receipt"] = json!(true);
+            return Ok(Some(outcome));
         }
         if current["state"] != "started" {
             return Err("receipt_original_changed");
         }
+        let Some((outcome, terminal)) = update(current.get("outcome")) else {
+            return Ok(None);
+        };
         let nonce = RECEIPT_SERIAL.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
         let complete = json!({
             "schema": self.schema,
             "fingerprint": fingerprint,
-            "state": state,
+            "state": if terminal { "settled" } else { "started" },
             "outcome": outcome
         });
         let encoded = complete.to_string();
@@ -453,7 +465,21 @@ impl ReceiptStore {
             let _ = fs::remove_file(&tmp);
             return Err("receipt_complete_rename_failed");
         }
-        sync_parent(path)
+        sync_parent(path)?;
+        Ok(Some(outcome))
+    }
+
+    fn lock_parent(path: &Path) -> Result<File, &'static str> {
+        let parent = path.parent().ok_or("receipt_path_invalid")?;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)
+            .map_err(|_| "receipt_directory_unavailable")?;
+        if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&dir), libc::LOCK_EX) } != 0 {
+            return Err("receipt_lock_failed");
+        }
+        Ok(dir)
     }
 
     /// Best-effort bounded retention: remove oldest *settled* receipts when count exceeds `max_settled`.
@@ -931,22 +957,23 @@ mod tests {
             other => panic!("expected conflict, got {other:?}"),
         }
         store
-            .remember_started(
-                &path,
-                "fp-a",
-                &json!({"state":"in_progress","lane_id":"lane-1"}),
-            )
+            .update_started(&path, "fp-a", |_| {
+                Some((json!({"state":"in_progress","lane_id":"lane-1"}), false))
+            })
             .unwrap();
         store.prune_settled(0);
         let active = store.inspect("id-1", &["fp-a"]);
         assert_eq!(active["state"], "in_progress");
         assert_eq!(active["lane_id"], "lane-1");
+        assert_eq!(store.release_intent(&path), Err("receipt_original_changed"));
         // Commit settled outcome -> replay returns original outcome with replayed_from_receipt=true
         store
             .commit(&path, "fp-a", &json!({"state":"ok","stdout":"hi"}))
             .unwrap();
         store
-            .remember_started(&path, "fp-a", &json!({"state":"in_progress"}))
+            .update_started(&path, "fp-a", |_| {
+                panic!("a late observer may not change the terminal result")
+            })
             .unwrap();
         match store.claim("id-1", "fp-a", &["fp-a"]) {
             ReceiptClaim::Existing(v) => {

@@ -325,6 +325,8 @@ In the bound thread, `/compact` summarizes the Core transcript through that
 independent daemon, then the hook sends the saved summary as the first
 message in a fresh ChatGPT chat. The same Core thread continues on the new
 binding after verified settlement.
+For Provider generation changes, use the matching [service supervisor](docs/spec/SUPERVISION.md).
+It checks binding reader compatibility before activation or rollback.
 
 Per-account V2 config (`-p <name>`) reads `<name>.config.toml` from the selected
 account's `$CODEX_HOME`. With `CODEX_SHARED_HOME`, `installation_id` and

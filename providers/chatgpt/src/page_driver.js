@@ -918,10 +918,9 @@
     const branch = selectedBranch(conv, origin.parent_message_id);
     if (!branch.reached) return null;
     const index = branch.nodes.findIndex(n => n.message?.id === origin.user_message_id && isPublicUser(n.message));
-    if (index < 1 || branch.nodes.slice(1, index).some(n => {
-      const evidence = completionEvidence(n.message);
-      return evidence.terminal || evidence.incomplete;
-    })) return null;
+    // Only the submitted input bundle can precede its final user anchor.
+    if (index < 1 || branch.nodes.slice(1, index + 1).some(({ message }) =>
+      !["user", "developer"].includes(message?.author?.role) || incompleteMessage(message))) return null;
     const remaining = branch.nodes.slice(index + 1);
     const nextUser = remaining.findIndex(n => isPublicUser(n.message));
     const segment = nextUser < 0 ? remaining : remaining.slice(0, nextUser);
@@ -1027,9 +1026,10 @@
         authState = "authenticated";
         const orgs = me.json.orgs && Array.isArray(me.json.orgs.data) ? me.json.orgs.data : [];
         const personalOrg = orgs.find((o) => o.is_personal) || orgs[0] || null;
+        const verified = await resolveNativeAccount(null, true, me);
         account = {
           id: me.json.id || null,
-          account_id: me.json.account_id || (orgs.length === 1 ? personalOrg?.id : null) || null,
+          account_id: verified.id || null,
           name: me.json.name || null,
           plan: personalOrg?.title || null,
         };
@@ -1143,10 +1143,10 @@
     };
   }
 
-  async function resolveNativeAccount(expected = null, force = false) {
+  async function resolveNativeAccount(expected = null, force = false, meResponse = null) {
     if (!force && cachedAccountId && Date.now() - cachedAccountVerifiedAt < ACCOUNT_CACHE_TTL_MS &&
         (!expected || expected === cachedAccountId)) return { id: cachedAccountId };
-    const me = await apiFetch("/me");
+    const me = meResponse ?? await apiFetch("/me");
     if (!me.ok || !me.json) {
       cachedAccountId = null;
       cachedAccountVerifiedAt = 0;

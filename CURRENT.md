@@ -68,7 +68,25 @@ old gate.
 
 ## Recent Verified Evidence (Newest-First)
 
-- **2026-12-02 — Unpublished Provider lifecycle integration candidate.**
+- **2026-12-02 — Repaired Provider lifecycle integration candidate.**
+  The authenticated Android Provider build SHA-256 is
+  `6d18721deb84f515454bc85f32c789c6f5123dbc2bc4107b216c02b9d20f889b`.
+  Official Core 0.172.0 sent only the saved compacted summary after a lost
+  hook reply. A separate authenticated run killed the original Provider
+  after observed admission while the operation remained in progress. A
+  new process reopened the same store, reconciled the exact original lane
+  from the remote graph, and observed one user message in the destination.
+  Direct MCP `observe(call_id)` persisted the original result, which
+  replayed on an identical call. Authenticated Orch recovered the original
+  Lead rollover after a lost reply, with one native send and one remote
+  user message. In a signed disposable generation fixture the supervisor
+  refused the exact release 91 binary for both rollback and direct
+  activation and preserved the captured admitted row and generation links.
+  The live release remains selected. Independent acceptance and signed
+  publication are pending. Evidence is in
+  `~/.local/state/codex/verification/common-lifecycle-repair.0uueE6Wq/review.md`.
+
+- **2026-12-02 — First unpublished Provider lifecycle integration candidate.**
   Built from the maintained `df1f2c19` baseline in a separate worktree.
   The tested Android Provider SHA-256 is
   `3e9f15f5189afe847e5e14b72df640be5c319c9ac0c1e275bcaa4240b8f6af02`.
@@ -81,10 +99,9 @@ old gate.
   summary request. Real CLI SIGINT, app-server interruption, TUI Escape,
   same-daemon resume, and direct ChatGPT MCP send and reconciliation also
   passed. The exact two-hour boundary was tested using a virtual clock
-  and the production Responses/CDP path. Release 91 and the candidate
-  both read a terminal failed-handoff fixture without another send.
-  The live release remained selected. Independent product acceptance and
-  an authenticated Orch trial are pending. The exact subject and evidence
+  and the production Responses/CDP path. The independent reviewer found
+  that release 91 read the failed-handoff fixture as settled, despite
+  emitting no new send. The exact subject and first evidence
   are in
   `~/.local/state/codex/verification/common-lifecycle-20261202.ABLoZ2PE/review.md`.
 

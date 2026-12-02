@@ -1198,9 +1198,12 @@ activate_component_service() {
 
   case $ac_tag in
     chatgpt-provider)
-      enroll_direct_service chatgpt-provider --arg serve
       if ! component_matches chatgpt-provider; then
-        component_action chatgpt-provider activate "$ac_gen" --readiness-cmd 'curl -fsS http://127.0.0.1:4319/healthz'
+        component_action chatgpt-provider activate "$ac_gen" --require-provider-reader-guard \
+          --readiness-cmd 'curl -fsS http://127.0.0.1:4319/healthz'
+      fi
+      if [ ! -d "$prefix/var/service/chatgpt-provider" ]; then
+        component_action chatgpt-provider enroll --arg serve
       fi
       return 0 ;;
     termux-orch)

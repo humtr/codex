@@ -689,6 +689,7 @@ impl TermuxChatGptServer {
                     }
                 }
                 let mut body = json!({});
+                let mut receipt = None;
                 for key in [
                     "chat_id",
                     "lane_id",
@@ -729,25 +730,37 @@ impl TermuxChatGptServer {
                     }
                     body["lane_id"] = json!(lane);
                     if action == "observe" {
-                        if let Ok(store) = self.open_receipt_store() {
-                            let saved = store.inspect(id, &[]);
-                            if let Some(identity) = DispatchIdentity::from_result(&saved, &lane) {
-                                for (key, value) in
-                                    serde_json::to_value(identity).unwrap().as_object().unwrap()
-                                {
-                                    if let Some(given) = body.get(key) {
-                                        if given != value && !(key == "chat_id" && value.is_null())
-                                        {
-                                            return fail(
-                                                "invalid_arguments",
-                                                "observe identity differs from original receipt",
-                                            );
-                                        }
-                                    } else {
-                                        body[key] = value.clone();
+                        let store = match self.open_receipt_store() {
+                            Ok(store) => store,
+                            Err(code) => return fail(code, "cannot open original receipt"),
+                        };
+                        let (saved, fingerprint) = store.inspect_with_fingerprint(id, &[]);
+                        if let Some(identity) = DispatchIdentity::from_result(&saved, &lane) {
+                            for (key, value) in
+                                serde_json::to_value(identity).unwrap().as_object().unwrap()
+                            {
+                                match body.get(key) {
+                                    Some(given)
+                                        if given != value
+                                            && !(key == "chat_id" && value.is_null()) =>
+                                    {
+                                        return fail(
+                                            "invalid_arguments",
+                                            "observe identity differs from original receipt",
+                                        );
                                     }
+                                    None => body[key] = value.clone(),
+                                    _ => {}
                                 }
                             }
+                        }
+                        if let Some(fingerprint) = fingerprint {
+                            if TurnOutcome::parse(&saved).is_ok_and(TurnOutcome::terminal) {
+                                return saved;
+                            }
+                            receipt = Some((store, id, fingerprint));
+                        } else if saved["state"] != "not_found" {
+                            return saved;
                         }
                     }
                 }
@@ -757,55 +770,109 @@ impl TermuxChatGptServer {
                         "provide an original lane/call_id or explicit chat_id",
                     );
                 }
-                let path = if action == "observe" {
-                    "/control/observe"
-                } else {
-                    "/control/stop"
-                };
-                let result = self.finish_control(self.control_call(
+                if action == "observe" {
+                    let receipt = receipt
+                        .as_ref()
+                        .map(|(store, id, fp)| (store, *id, fp.as_str()));
+                    return self.observe_operation(&body, receipt);
+                }
+                self.finish_control(self.control_call(
                     "POST",
-                    path,
+                    "/control/stop",
                     Some(&body),
                     CONTROL_READ_TIMEOUT,
-                ));
-                if let Some(lane) = body["lane_id"].as_str().filter(|_| action == "observe") {
-                    if matches!(
-                        result["state"].as_str(),
-                        Some("not_found" | "unknown" | "error")
-                    ) {
-                        return result;
-                    }
-                    if TurnOutcome::parse(&result) == Ok(TurnOutcome::Rejected)
-                        && result["lane_id"] == lane
-                    {
-                        return result;
-                    }
-                    let exact = DispatchIdentity::from_result(&result, lane).is_some()
-                        && [
-                            "account_id",
-                            "project_id",
-                            "chat_id",
-                            "user_message_id",
-                            "parent_message_id",
-                        ]
-                        .iter()
-                        .all(|key| {
-                            body.get(*key).is_none_or(|expected| {
-                                (*key == "chat_id" && expected.is_null())
-                                    || result[*key] == *expected
-                            })
-                        });
-                    if !exact {
-                        return json!({"state":"unknown","lane_id":lane,"error":"dispatch_identity_unconfirmed"});
-                    }
-                }
-                result
+                ))
             }
             "send" => self.handle_send_dispatch(args, obj),
             other => fail(
                 "invalid_arguments",
                 format!("unsupported chatgpt_send action '{other}' (expected send|observe|stop)"),
             ),
+        }
+    }
+
+    fn observation_matches(result: &Value, expected: &Value) -> bool {
+        [
+            "account_id",
+            "project_id",
+            "chat_id",
+            "user_message_id",
+            "parent_message_id",
+        ]
+        .into_iter()
+        .all(|key| {
+            expected
+                .get(key)
+                .is_none_or(|id| (key == "chat_id" && id.is_null()) || result[key] == *id)
+        })
+    }
+
+    fn observe_operation(
+        &self,
+        query: &Value,
+        receipt: Option<(&ReceiptStore, &str, &str)>,
+    ) -> Value {
+        let result = self.finish_control(self.control_call(
+            "POST",
+            "/control/observe",
+            Some(query),
+            CONTROL_READ_TIMEOUT,
+        ));
+        let Some(lane) = query["lane_id"].as_str() else {
+            return result;
+        };
+        if let Some(identity) = DispatchIdentity::from_result(&result, lane) {
+            if !Self::observation_matches(&result, query) {
+                return json!({"state":"unknown","lane_id":lane,"error":"dispatch_identity_unconfirmed"});
+            }
+            return match receipt {
+                Some((store, call_id, fingerprint)) => {
+                    Self::retain_outcome(store, call_id, fingerprint, lane, identity, result)
+                }
+                None => result,
+            };
+        }
+        if matches!(
+            result["state"].as_str(),
+            Some("not_found" | "unknown" | "error")
+        ) || (TurnOutcome::parse(&result) == Ok(TurnOutcome::Rejected)
+            && result["lane_id"] == lane)
+        {
+            return result;
+        }
+        json!({"state":"unknown","lane_id":lane,"error":"dispatch_identity_unconfirmed"})
+    }
+
+    fn retain_outcome(
+        store: &ReceiptStore,
+        call_id: &str,
+        fingerprint: &str,
+        lane: &str,
+        identity: DispatchIdentity,
+        mut outcome: Value,
+    ) -> Value {
+        outcome["replay_safe"] = json!(true);
+        let terminal = TurnOutcome::parse(&outcome).is_ok_and(TurnOutcome::terminal);
+        match store.update_started(&store.receipt_path(call_id), fingerprint, |current| {
+            let agrees = current
+                .and_then(|result| DispatchIdentity::from_result(result, lane))
+                .is_none_or(|original| identity.agrees_with(&original));
+            agrees.then(|| (outcome.clone(), terminal))
+        }) {
+            Ok(Some(saved)) => {
+                if terminal {
+                    store.prune_settled(512);
+                }
+                saved
+            }
+            Ok(None) => {
+                json!({"state":"unknown","lane_id":lane,"error":"dispatch_identity_unconfirmed"})
+            }
+            Err(err) => {
+                outcome["receipt_error"] = json!(err);
+                outcome["replay_safe"] = json!(false);
+                outcome
+            }
         }
     }
 
@@ -913,36 +980,21 @@ impl TermuxChatGptServer {
             let mut query = original
                 .as_ref()
                 .map(|id| serde_json::to_value(id).unwrap())
-                .unwrap_or_else(|| json!({ "chat_id":chat_id }));
+                .unwrap_or_else(|| json!({}));
             query["lane_id"] = json!(lane_id);
             if original.is_none() {
                 query["local_only"] = json!(true);
-            }
-            let mut observed = self.finish_control(self.control_call(
-                "POST",
-                "/control/observe",
-                Some(&query),
-                CONTROL_READ_TIMEOUT,
-            ));
-            if let Some(identity) = DispatchIdentity::from_result(&observed, &lane_id) {
-                if chat_id.is_none_or(|chat| identity.chat_id.as_deref() == Some(chat))
-                    && project_id
-                        .is_none_or(|project| identity.project_id.as_deref() == Some(project))
-                    && original.as_ref().is_none_or(|id| identity.agrees_with(id))
-                {
-                    observed["replayed_from_receipt"] = json!(true);
-                    observed["replay_safe"] = json!(true);
-                    let path = store.receipt_path(call_id);
-                    let write = if TurnOutcome::parse(&observed).is_ok_and(TurnOutcome::terminal) {
-                        store.commit(&path, &fp, &observed)
-                    } else {
-                        store.remember_started(&path, &fp, &observed)
-                    };
-                    if let Err(err) = write {
-                        observed["receipt_error"] = json!(err);
-                    }
-                    return observed;
+                if let Some(chat) = chat_id {
+                    query["chat_id"] = json!(chat);
                 }
+                if let Some(project) = project_id {
+                    query["project_id"] = json!(project);
+                }
+            }
+            let mut observed = self.observe_operation(&query, Some((&store, call_id, &fp)));
+            if DispatchIdentity::from_result(&observed, &lane_id).is_some() {
+                observed["replayed_from_receipt"] = json!(true);
+                return observed;
             }
             let mut uncertain = existing;
             uncertain["state"] = json!("delivery_unknown");
@@ -1058,35 +1110,28 @@ impl TermuxChatGptServer {
                         )
                     );
                 if rejected || auth_rejected {
-                    let _ = store.release_intent(&receipt_path);
+                    if let Err(error) = store.release_intent(&receipt_path) {
+                        let mut saved = store.inspect(call_id, &[&fp]);
+                        saved["receipt_error"] = json!(error);
+                        return saved;
+                    }
                     outcome["state"] = json!("rejected");
                     outcome["executed"] = json!(false);
                     return outcome;
                 }
-                let identity = DispatchIdentity::from_result(&outcome, &lane_id);
-                if !identity.as_ref().is_some_and(|identity| {
-                    chat_id.is_none_or(|chat| identity.chat_id.as_deref() == Some(chat))
-                        && project_id
-                            .is_none_or(|project| identity.project_id.as_deref() == Some(project))
-                }) {
+                let Some(identity) =
+                    DispatchIdentity::from_result(&outcome, &lane_id).filter(|identity| {
+                        chat_id.is_none_or(|chat| identity.chat_id.as_deref() == Some(chat))
+                            && project_id.is_none_or(|project| {
+                                identity.project_id.as_deref() == Some(project)
+                            })
+                    })
+                else {
                     return json!({"state":"delivery_unknown","executed":"unknown","lane_id":lane_id,
                         "error":outcome["error"].as_str().unwrap_or("dispatch_identity_unconfirmed"),
                         "detail":outcome["detail"],"retry_after":outcome["retry_after"]});
-                }
-                outcome["replay_safe"] = json!(true);
-                let terminal = TurnOutcome::parse(&outcome).is_ok_and(TurnOutcome::terminal);
-                let write = if terminal {
-                    store.commit(&receipt_path, &fp, &outcome)
-                } else {
-                    store.remember_started(&receipt_path, &fp, &outcome)
                 };
-                if let Err(err) = write {
-                    outcome["receipt_error"] = json!(err);
-                    outcome["replay_safe"] = json!(false);
-                } else if terminal {
-                    store.prune_settled(512);
-                }
-                outcome
+                Self::retain_outcome(&store, call_id, &fp, &lane_id, identity, outcome)
             }
             Err(HttpClientError::TransportLost(detail)) => {
                 // Leave the `started` receipt unsettled so exact retry returns delivery_unknown

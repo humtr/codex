@@ -105,3 +105,14 @@ in `stopped` with no running service PID.
   the bytes and execution state the candidate may have written before
   readiness. Validate schema-changing upgrades and rollback separately
   against disposable ledgers.
+- For the ChatGPT Provider, the supervisor checks the verified binaries'
+  `binding-reader-level` under the existing activation lock. The legacy
+  unknown-command response identifies level 0. Explicit rollback,
+  named activation and automatic recovery refuse a lower level before
+  changing selection, including when the service is stopped. If readiness
+  fails after a reader-level upgrade, the attempted services stop and the
+  supervisor reports incomplete recovery while the upgraded reader remains
+  selected. A reader level promises support for the lower levels' state.
+  The installer requires the guarded activation option so an older
+  supervisor cannot perform this transition on the updated install path.
+  Install the guard-capable supervisor before selecting a level-1 Provider.

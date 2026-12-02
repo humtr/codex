@@ -137,6 +137,28 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
   return { driver, startCalls, cancelCalls, stopCalls, streamUpdates, identityUpdates };
 }
 
+test("account-only status uses the same verified pin as native dispatch when /me omits it", async () => {
+  const reads=[];
+  const { driver }=createMockEnv({apiMap:{
+    "GET /backend-api/me":{status:200,body:options=>{
+      const scope=options.headers?.["X-OpenAI-Expected-Account-Id"];
+      reads.push(scope || "unscoped");
+      return {id:scope === "other-account" ? "other-user" : "fixture-user"};
+    }},
+    "GET /backend-api/accounts/check/v4-2023-04-27":{status:200,body:{
+      accounts:{"other-account":{account:{}}, "verified-account":{account:{}}}
+    }}
+  }});
+  const status=await driver.status({account_only:true});
+  assert.equal(status.auth_state,"authenticated");
+  assert.equal(status.account.id,"fixture-user");
+  assert.equal(status.account.account_id,"verified-account");
+  assert.deepEqual(reads,["unscoped","other-account","verified-account"]);
+  const result=await driver.sendMessage({lane_id:"pinned",expected_account_id:"verified-account",prompt:"fixture",wait_ms:1000});
+  assert.equal(result.state,"settled");
+  assert.equal(result.account_id,status.account.account_id);
+});
+
 test("page_driver status, chats, linear branch read (no private thoughts), projects, project send, and tool callback parsing", async () => {
   let time = Date.now();
   const { driver, startCalls } = createMockEnv({
@@ -2450,7 +2472,8 @@ test("restart graph recovery proves original segment and uses the actual selecte
     }};
   }
   const origin={lane_id:"original",chat_id:"chat",account_id:"account",project_id:"project",user_message_id:"u",parent_message_id:"root"};
-  for (const mode of ["valid","later","wrong_account","wrong_project","wrong_parent","wrong_anchor","node_id_is_not_user_id","cycle","cycle_at_parent","missing_parent","intervening_turn","unfinished_before_anchor","submitted_prelude","partial","earlier_partial","unknown_intermediate","unknown_later","wrong_chat","error","active","stopped","stopped_success_shape","private"]) {
+  const priorExecution = ["unfinished_before_anchor","finished_nonterminal_before_anchor","hidden_finished_nonterminal_before_anchor"];
+  for (const mode of ["valid","later","wrong_account","wrong_project","wrong_parent","wrong_anchor","node_id_is_not_user_id","cycle","cycle_at_parent","missing_parent","intervening_turn",...priorExecution,"submitted_prelude","partial","earlier_partial","unknown_intermediate","unknown_later","wrong_chat","error","active","stopped","stopped_success_shape","private"]) {
     const graph=makeGraph(); const input={...origin};
     if (mode === "later" || mode === "unknown_later") {
       graph.mapping.u2={parent:"hidden",message:{...graph.mapping.u.message,id:"u2",content:{content_type:"text",parts:["LATER_USER"]}}};
@@ -2470,12 +2493,14 @@ test("restart graph recovery proves original segment and uses the actual selecte
       graph.mapping.prior={parent:"root",message:{...graph.mapping.a.message,id:"prior",content:{content_type:"text",parts:["OTHER"]}}};
       graph.mapping.u.parent="prior";
     }
-    if (mode === "unfinished_before_anchor" || mode === "submitted_prelude") {
+    if (priorExecution.includes(mode) || mode === "submitted_prelude") {
       graph.mapping.priorUser={parent:"root",message:{...graph.mapping.u.message,id:"priorUser"}};
       graph.mapping.u.parent="priorUser";
-      if (mode === "unfinished_before_anchor") {
+      if (priorExecution.includes(mode)) {
         graph.mapping.priorAssistant={parent:"priorUser",
-          message:{...graph.mapping.a.message,id:"priorAssistant",status:"in_progress",end_turn:false}};
+          message:{...graph.mapping.a.message,id:"priorAssistant",end_turn:false,
+            status:mode === "unfinished_before_anchor" ? "in_progress" : "finished_successfully",
+            metadata:{is_visually_hidden_from_conversation:mode === "hidden_finished_nonterminal_before_anchor"}}};
         graph.mapping.u.parent="priorAssistant";
       } else {
         graph.mapping.developer={parent:"priorUser",message:{id:"developer",author:{role:"developer"},

@@ -210,9 +210,11 @@ write-once binding and protected state. Resolve previous-response and
 compaction constraints without reintroducing alternate chat creation.
 Verified manual compaction enters this same lifecycle after Core persists
 the independent summary. Remove the release-91 handoff-only stream,
-graph predicate and binding writer together. Validate a failed handoff row
-with both readers and preserve original pending rows without converting
-unverified legacy intent into admission.
+graph predicate and binding writer together. Preserve original pending rows
+without converting unverified legacy intent into admission. Before activating
+the next Provider, qualify the supervisor's reader-level fence with the
+exact installed binaries. Qualify any compatible signed fallback
+independently before selecting it.
 
 Commit before final publication, including when local output is unavailable.
 Commit is not proof Core consumed all output. On resume, compare the
