@@ -68,6 +68,22 @@ old gate.
 
 ## Recent Verified Evidence (Newest-First)
 
+- **2026-12-02 — P1-3 original-lane receipt recovery candidate.**
+  Based on `4e822298094d1711dab6e046be9fafd8ed86e714`. The compiled MCP
+  stdio counterexample reproduced foreign settlement after a lost send;
+  the repaired binary retains the started receipt until the same lane
+  supplies local admission evidence, then settles and replays the original
+  result without a second send. The real Control HTTP router and Page
+  Driver passed a joined synthetic-graph fixture: contradictory cold
+  Control anchors cause no backend read; the original anchor recovers
+  with the existing reads and no send. Core/compaction identity paths,
+  original-segment recovery, and rollback protection remain unchanged.
+  Fresh local verification and inherited authenticated evidence are
+  distinguished in
+  `~/.local/state/codex/verification/provider-p1-3-20261202/review.md`.
+  Independent review, fresh authenticated qualification, publication and
+  activation of this candidate remain pending. The selected release is unchanged.
+
 - **2026-12-02 — Repaired Provider lifecycle integration candidate.**
   The authenticated Android Provider build SHA-256 is
   `6d18721deb84f515454bc85f32c789c6f5123dbc2bc4107b216c02b9d20f889b`.

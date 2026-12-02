@@ -395,7 +395,12 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     rejections report `executed: false`. A chat-only readiness observation
     is ready/busy/unknown, not an operation result. Exact lane observation
     preserves original identity and outcome; local-only lookup of an
-    untracked lane returns `not_found`, not a previous answer.
+    untracked lane returns `not_found`, not a previous answer. Cold graph
+    recovery through Control uses the lane-derived user UUID of plain
+    Control dispatch; a contradictory supplied anchor is refused before
+    remote graph access. An existing live lane uses its original admission
+    record. Internal Core Responses and compaction recovery use their own
+    recorded admission identities, not the Control UUID rule.
     Stop requires an exact target or explicit all. Retain independent
     multi-lane execution (up to 8) and per-chat collision guard.
   - `GET /control/connectors`, `POST /control/connectors`,

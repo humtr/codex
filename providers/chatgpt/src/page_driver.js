@@ -1384,7 +1384,11 @@
       }
       if (turn && (turn.state !== "unknown" || opts.local_only)) return local;
       if (opts.local_only) return { state: "not_found", lane_id: laneId, chat_id: chatId };
-      const origin = local || opts;
+      const controlAnchor = opts.control_user_message_id;
+      if (!local && controlAnchor && opts.user_message_id && opts.user_message_id !== controlAnchor) {
+        return { state: "unknown", lane_id: laneId, error: "dispatch_identity_changed" };
+      }
+      const origin = local || { ...opts, user_message_id: controlAnchor || opts.user_message_id };
       if (!origin.chat_id || !origin.account_id || !origin.user_message_id || !origin.parent_message_id ||
           !Object.prototype.hasOwnProperty.call(origin, "project_id") || (turn && !turn.admissionGranted)) {
         return local || { state: "not_found", lane_id: laneId, chat_id: chatId };

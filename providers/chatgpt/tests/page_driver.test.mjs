@@ -2564,6 +2564,86 @@ test("restart graph recovery proves original segment and uses the actual selecte
   }
 });
 
+// The Rust HTTP boundary test also invokes this fixture with the actual
+// observeChat parameters received from the production Control router.
+test("plain Control cold graph recovery requires the original lane anchor", async () => {
+  const lane = "fixture-control-lane";
+  const original = "2d801d13-93e9-429a-8923-d8ee9a8295f1";
+  const foreign = "11111111-2222-4333-8444-555555555555";
+  const makeGraph = (chat, user, answer) => ({
+    conversation_id:chat, gizmo_id:null, current_node:"a", mapping:{
+      root:{parent:null,message:null},
+      [user]:{parent:"root",message:{id:user,author:{role:"user"},
+        content:{content_type:"text",parts:["fixture prompt"]}}},
+      a:{parent:user,message:{id:"a",author:{role:"assistant"},channel:"final",
+        status:"finished_successfully",end_turn:true,content:{content_type:"text",parts:[answer]}}}
+    }
+  });
+  const fixture = async (opts) => {
+    let reads=0, graphReads=0, statusReads=0;
+    const apiMap={"GET /backend-api/me":{status:200,body:{account_id:"account"}}};
+    for (const [chat,user,answer] of [["expected-chat",original,"ORIGINAL_RESULT"],
+                                    ["other-chat",foreign,"FOREIGN_RESULT"]]) {
+      apiMap["GET /backend-api/conversation/"+chat+"/stream_status"] =
+        {status:200,body:()=>{statusReads++;return {status:"IDLE"};}};
+      apiMap["GET /backend-api/conversation/"+chat] =
+        {status:200,body:()=>{graphReads++;return makeGraph(chat,user,answer);}};
+    }
+    const env=createMockEnv({apiMap,afterBackendCall:()=>{reads++;}});
+    const result=await env.driver.observeChat(opts);
+    return {result,reads,graphReads,statusReads,sends:env.startCalls.length};
+  };
+  // The cross-language test drives a real loopback HTTP request first.
+  if (process.env.TERMUX_TEST_CONTROL_OBSERVE_QUERY) {
+    const proof=await fixture(JSON.parse(process.env.TERMUX_TEST_CONTROL_OBSERVE_QUERY));
+    console.log("CONTROL_GRAPH_RESULT="+JSON.stringify(proof));
+    return;
+  }
+  const origin={lane_id:lane,chat_id:"expected-chat",account_id:"account",project_id:null,
+    parent_message_id:"root",user_message_id:original,control_user_message_id:original};
+  for (const input of [
+    {...origin,chat_id:"other-chat",user_message_id:foreign},
+    {...origin,chat_id:"other-chat",user_message_id:foreign,local_only:true}
+  ]) {
+    const proof=await fixture(input);
+    assert.equal(proof.result.state,input.local_only ? "not_found" : "unknown");
+    assert.equal(proof.result.assistant_text,undefined);
+    assert.equal(proof.reads,0);
+    assert.equal(proof.sends,0);
+  }
+  for (const input of [origin,{...origin,user_message_id:undefined}]) {
+    const proof=await fixture(input);
+    assert.equal(proof.result.state,"settled");
+    assert.equal(proof.result.user_message_id,original);
+    assert.equal(proof.result.assistant_text,"ORIGINAL_RESULT");
+    assert.equal(proof.statusReads,1);
+    assert.equal(proof.graphReads,1);
+    assert.equal(proof.sends,0);
+  }
+  // Internal Core/compaction observations have a separately recorded
+  // anchor rather than a Control-derived UUID.
+  const internal=await fixture({...origin,chat_id:"other-chat",user_message_id:foreign,
+    control_user_message_id:undefined});
+  assert.equal(internal.result.assistant_text,"FOREIGN_RESULT");
+  assert.equal(internal.sends,0);
+
+  // A tracked Core operation uses its live identity even when accessed
+  // through Control (for example an attached Orch participant).
+  const live=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"account"}}}});
+  const sent=await live.driver.sendMessage({lane_id:lane,wait_ms:1000,
+    native_candidate:{parent_message_id:"root",messages:[{id:foreign,role:"user",parts:["Core"]}]}});
+  assert.equal(sent.state,"settled");
+  assert.equal(sent.user_message_id,foreign);
+  const local=await live.driver.observeChat({lane_id:lane,user_message_id:foreign,
+    control_user_message_id:original,local_only:true});
+  assert.equal(local.state,"settled");
+  assert.equal(local.user_message_id,foreign);
+  const conflicting=await live.driver.observeChat({lane_id:lane,user_message_id:original,
+    control_user_message_id:original,local_only:true});
+  assert.equal(conflicting.state,"unknown");
+  assert.equal(live.startCalls.length,1);
+});
+
 test("native callback pairs preserve independent updates and all original terminal evidence", async () => {
   const account={"GET /backend-api/me":{status:200,body:{account_id:"account"}}};
   const message=(id,status="finished_successfully",extra={})=>({id,author:{role:"assistant"},channel:"final",

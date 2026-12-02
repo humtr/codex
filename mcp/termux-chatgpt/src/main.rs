@@ -735,30 +735,8 @@ impl TermuxChatGptServer {
                             Err(code) => return fail(code, "cannot open original receipt"),
                         };
                         let (saved, fingerprint) = store.inspect_with_fingerprint(id, &[]);
-                        if let Some(identity) = DispatchIdentity::from_result(&saved, &lane) {
-                            for (key, value) in
-                                serde_json::to_value(identity).unwrap().as_object().unwrap()
-                            {
-                                match body.get(key) {
-                                    Some(given)
-                                        if given != value
-                                            && !(key == "chat_id" && value.is_null()) =>
-                                    {
-                                        return fail(
-                                            "invalid_arguments",
-                                            "observe identity differs from original receipt",
-                                        );
-                                    }
-                                    None => body[key] = value.clone(),
-                                    _ => {}
-                                }
-                            }
-                        }
                         if let Some(fingerprint) = fingerprint {
-                            if TurnOutcome::parse(&saved).is_ok_and(TurnOutcome::terminal) {
-                                return saved;
-                            }
-                            receipt = Some((store, id, fingerprint));
+                            receipt = Some((store, id, fingerprint, saved));
                         } else if saved["state"] != "not_found" {
                             return saved;
                         }
@@ -773,8 +751,8 @@ impl TermuxChatGptServer {
                 if action == "observe" {
                     let receipt = receipt
                         .as_ref()
-                        .map(|(store, id, fp)| (store, *id, fp.as_str()));
-                    return self.observe_operation(&body, receipt);
+                        .map(|(store, id, fp, saved)| (store, *id, fp.as_str(), saved));
+                    return self.observe_operation(body, receipt);
                 }
                 self.finish_control(self.control_call(
                     "POST",
@@ -809,24 +787,50 @@ impl TermuxChatGptServer {
 
     fn observe_operation(
         &self,
-        query: &Value,
-        receipt: Option<(&ReceiptStore, &str, &str)>,
+        mut query: Value,
+        receipt: Option<(&ReceiptStore, &str, &str, &Value)>,
     ) -> Value {
+        if let Some((_, _, _, saved)) = receipt {
+            if let Some(identity) = query["lane_id"]
+                .as_str()
+                .and_then(|lane| DispatchIdentity::from_result(saved, lane))
+            {
+                for (key, value) in serde_json::to_value(identity).unwrap().as_object().unwrap() {
+                    match query.get(key) {
+                        Some(given) if given != value && !(key == "chat_id" && value.is_null()) => {
+                            return fail(
+                                "invalid_arguments",
+                                "observe identity differs from original receipt",
+                            );
+                        }
+                        None => query[key] = value.clone(),
+                        _ => {}
+                    }
+                }
+            } else {
+                // Only the original local lane may supply the first admission
+                // identity. A caller's graph coordinates cannot establish it.
+                query["local_only"] = json!(true);
+            }
+            if TurnOutcome::parse(saved).is_ok_and(TurnOutcome::terminal) {
+                return saved.clone();
+            }
+        }
         let result = self.finish_control(self.control_call(
             "POST",
             "/control/observe",
-            Some(query),
+            Some(&query),
             CONTROL_READ_TIMEOUT,
         ));
         let Some(lane) = query["lane_id"].as_str() else {
             return result;
         };
         if let Some(identity) = DispatchIdentity::from_result(&result, lane) {
-            if !Self::observation_matches(&result, query) {
+            if !Self::observation_matches(&result, &query) {
                 return json!({"state":"unknown","lane_id":lane,"error":"dispatch_identity_unconfirmed"});
             }
             return match receipt {
-                Some((store, call_id, fingerprint)) => {
+                Some((store, call_id, fingerprint, _)) => {
                     Self::retain_outcome(store, call_id, fingerprint, lane, identity, result)
                 }
                 None => result,
@@ -976,22 +980,15 @@ impl TermuxChatGptServer {
                 return existing;
             }
             // Exact retry is readback of the original lane, never another send.
-            let original = DispatchIdentity::from_result(&existing, &lane_id);
-            let mut query = original
-                .as_ref()
-                .map(|id| serde_json::to_value(id).unwrap())
-                .unwrap_or_else(|| json!({}));
-            query["lane_id"] = json!(lane_id);
-            if original.is_none() {
-                query["local_only"] = json!(true);
-                if let Some(chat) = chat_id {
-                    query["chat_id"] = json!(chat);
-                }
-                if let Some(project) = project_id {
-                    query["project_id"] = json!(project);
-                }
+            let mut query = json!({"lane_id":lane_id});
+            if let Some(chat) = chat_id {
+                query["chat_id"] = json!(chat);
             }
-            let mut observed = self.observe_operation(&query, Some((&store, call_id, &fp)));
+            if let Some(project) = project_id {
+                query["project_id"] = json!(project);
+            }
+            let mut observed =
+                self.observe_operation(query, Some((&store, call_id, &fp, &existing)));
             if DispatchIdentity::from_result(&observed, &lane_id).is_some() {
                 observed["replayed_from_receipt"] = json!(true);
                 return observed;

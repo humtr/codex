@@ -421,6 +421,7 @@ mod tests {
 
     struct MockDriver {
         last_send: Mutex<Option<Value>>,
+        last_observe: Mutex<Option<Value>>,
         reply: Value,
     }
 
@@ -428,6 +429,7 @@ mod tests {
         fn new(reply: Value) -> Arc<Self> {
             Arc::new(Self {
                 last_send: Mutex::new(None),
+                last_observe: Mutex::new(None),
                 reply,
             })
         }
@@ -624,8 +626,37 @@ mod tests {
         }
 
         fn observe_chat(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
+            *self.last_observe.lock().unwrap() = Some(p.clone());
             let observation = self.reply.get("test_observation").cloned();
+            let graph_fixture = self.reply["test_control_graph"] == true;
             Box::pin(async move {
+                if graph_fixture {
+                    let output = std::process::Command::new("node")
+                        .current_dir(env!("CARGO_MANIFEST_DIR"))
+                        .args(["--test", "--test-reporter=tap",
+                            "--test-name-pattern=^plain Control cold graph recovery requires the original lane anchor$",
+                            "tests/page_driver.test.mjs"])
+                        .env("TERMUX_TEST_CONTROL_OBSERVE_QUERY", p.to_string())
+                        .output().expect("Node.js page driver fixture");
+                    let stdout = String::from_utf8(output.stdout).unwrap();
+                    assert!(output.status.success(), "{stdout}");
+                    let proof: Value = serde_json::from_str(
+                        stdout
+                            .lines()
+                            .find_map(|line| line.strip_prefix("# CONTROL_GRAPH_RESULT="))
+                            .expect("page driver fixture result"),
+                    )
+                    .unwrap();
+                    assert_eq!(proof["sends"], 0);
+                    if proof["result"]["state"] == "settled" {
+                        assert_eq!(proof["graphReads"], 1);
+                        assert_eq!(proof["statusReads"], 1);
+                    } else {
+                        assert_eq!(proof["reads"], 0);
+                    }
+                    eprintln!("actual HTTP observe params={p} page driver proof={proof}");
+                    return Ok(proof["result"].clone());
+                }
                 Ok(observation.unwrap_or_else(
                     || json!({"state":"settled","chat_id":p["chat_id"],"generating":false}),
                 ))
@@ -1747,6 +1778,7 @@ wire_api = "responses"
         let driver: Arc<dyn DriverBackend> = Arc::new(MockDriver {
             reply: json!({"state":"settled","assistant_text":"ok","tool_calls":[]}),
             last_send: std::sync::Mutex::new(None),
+            last_observe: std::sync::Mutex::new(None),
         });
         let router = build_router(
             driver,
@@ -3707,6 +3739,94 @@ wire_api = "responses"
             .unwrap_err();
         assert_eq!(err.code, "binding_conflict");
         assert_eq!(err.status, StatusCode::CONFLICT);
+    }
+
+    const CONTROL_LANE: &str = "fixture-control-lane";
+    const CONTROL_ANCHOR: &str = "2d801d13-93e9-429a-8923-d8ee9a8295f1";
+    const FOREIGN_ANCHOR: &str = "11111111-2222-4333-8444-555555555555";
+
+    fn control_fixture_router(driver: Arc<MockDriver>) -> axum::Router {
+        crate::control::control_router(crate::control::ControlState {
+            driver,
+            token: Arc::from("tok-123"),
+            threads: Arc::new(crate::responses::ResponseThreadMap::default()),
+            catalog_path: None,
+            model_cfg: Arc::new(crate::config::ModelConfig::default()),
+            live_models: crate::responses::new_live_model_set(Vec::<String>::new(), None),
+            parallel_tool_calls: false,
+        })
+    }
+
+    async fn control_fixture_post(app: &axum::Router, path: &str, body: Value) -> Value {
+        let response = oneshot(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", "Bearer tok-123")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn control_observe_anchor_is_derived_not_caller_authority() {
+        let driver = MockDriver::new(json!({"state":"settled"}));
+        let app = control_fixture_router(driver.clone());
+        control_fixture_post(
+            &app,
+            "/control/send",
+            json!({"lane_id":CONTROL_LANE,"chat_id":"expected-chat","prompt":"fixture"}),
+        )
+        .await;
+        let dispatch = driver.last_send.lock().unwrap().take().unwrap();
+        assert_eq!(dispatch["user_message_id"], CONTROL_ANCHOR);
+        control_fixture_post(
+            &app,
+            "/control/observe",
+            json!({
+                "lane_id":CONTROL_LANE,"chat_id":"other-chat","account_id":"account",
+                "project_id":null,"parent_message_id":"root","user_message_id":FOREIGN_ANCHOR,
+                "control_user_message_id":FOREIGN_ANCHOR
+            }),
+        )
+        .await;
+        let observation = driver.last_observe.lock().unwrap().take().unwrap();
+        assert_eq!(observation["control_user_message_id"], CONTROL_ANCHOR);
+        assert_eq!(observation["user_message_id"], FOREIGN_ANCHOR);
+    }
+
+    #[tokio::test]
+    #[ignore = "cross-language loopback HTTP + real Page Driver fixture requires Node.js"]
+    async fn control_observe_http_to_page_driver_exact_graph() {
+        let driver = MockDriver::new(json!({"test_control_graph":true}));
+        let app = control_fixture_router(driver);
+        let mut origin = json!({"lane_id":CONTROL_LANE,"chat_id":"expected-chat","account_id":"account",
+            "project_id":null,"parent_message_id":"root","user_message_id":CONTROL_ANCHOR});
+        let mut foreign = origin.clone();
+        foreign["chat_id"] = json!("other-chat");
+        foreign["user_message_id"] = json!(FOREIGN_ANCHOR);
+        foreign["control_user_message_id"] = json!(FOREIGN_ANCHOR);
+        let bad = control_fixture_post(&app, "/control/observe", foreign.clone()).await;
+        assert_eq!(bad["state"], "unknown");
+        assert_eq!(bad["error"], "dispatch_identity_changed");
+        assert!(bad.get("assistant_text").is_none());
+        foreign["local_only"] = json!(true);
+        let missing = control_fixture_post(&app, "/control/observe", foreign).await;
+        assert_eq!(missing["state"], "not_found");
+        assert!(missing.get("assistant_text").is_none());
+        for _ in 0..2 {
+            let recovered = control_fixture_post(&app, "/control/observe", origin.clone()).await;
+            assert_eq!(recovered["state"], "settled");
+            assert_eq!(recovered["chat_id"], "expected-chat");
+            assert_eq!(recovered["user_message_id"], CONTROL_ANCHOR);
+            assert_eq!(recovered["assistant_text"], "ORIGINAL_RESULT");
+            origin.as_object_mut().unwrap().remove("user_message_id");
+        }
     }
 
     #[tokio::test]

@@ -82,6 +82,7 @@ jobs:
           cargo clippy --manifest-path providers/chatgpt/Cargo.toml --all-targets --locked -- -D warnings
           (umask 0022 && cargo test --manifest-path providers/chatgpt/Cargo.toml --locked)
           (umask 0077 && cargo test --manifest-path providers/chatgpt/Cargo.toml --locked)
+          cargo test --manifest-path providers/chatgpt/Cargo.toml --locked control_observe_http_to_page_driver_exact_graph -- --ignored
 
   android-package:
     name: Cross-compile and package aarch64-linux-android chatgpt-provider

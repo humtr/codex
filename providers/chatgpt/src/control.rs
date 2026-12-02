@@ -575,11 +575,11 @@ async fn observe_chat(
             params[key] = value.clone();
         }
     }
-    // A plain control send's anchor is stable for its caller-owned lane.
-    if params["user_message_id"].is_null() && params["parent_message_id"].is_string() {
-        if let Some(lane) = params["lane_id"].as_str() {
-            params["user_message_id"] = json!(control_user_uuid(lane));
-        }
+    // Only a cold Control observation needs the lane-derived anchor.
+    // The driver prefers an original live record; internal Core recovery
+    // carries its own recorded identity and never enters this HTTP route.
+    if let Some(lane) = params["lane_id"].as_str() {
+        params["control_user_message_id"] = json!(control_user_uuid(lane));
     }
     Ok(Json(st.driver.observe_chat(params).await?))
 }

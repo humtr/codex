@@ -149,12 +149,46 @@ fn start_mock_provider(
 
             if method == "POST" && path == "/control/send" && lost_send_observation.is_some() {
                 // Simulate mid-flight transport disconnect right after accepting request.
+                eprintln!("fixture send: {body_json}");
                 send_counter.fetch_add(1, Ordering::SeqCst);
                 drop(stream);
                 continue;
             }
 
+            if path == "/control/observe" && lost_send_observation.is_some() {
+                eprintln!("fixture observe: {body_json}");
+            }
             let resp_val = match (method.as_str(), path.as_str()) {
+                // A remote graph can prove the supplied foreign anchor, but it
+                // cannot supply the first admission identity for this receipt.
+                ("POST", "/control/observe")
+                    if lost_send_observation
+                        .as_ref()
+                        .is_some_and(|mode| mode.load(Ordering::SeqCst) == 5) =>
+                {
+                    if body_json["local_only"] != true && body_json["chat_id"] == "other-chat" {
+                        json!({"state":"settled","lane_id":body_json["lane_id"],
+                            "chat_id":"other-chat","account_id":"fixture-account","project_id":null,
+                            "user_message_id":"other-user","parent_message_id":"other-parent",
+                            "assistant_text":"FOREIGN_RESULT"})
+                    } else {
+                        json!({"state":"not_found","lane_id":body_json["lane_id"]})
+                    }
+                }
+                ("POST", "/control/observe")
+                    if lost_send_observation
+                        .as_ref()
+                        .is_some_and(|mode| mode.load(Ordering::SeqCst) == 6) =>
+                {
+                    if body_json["local_only"] == true {
+                        json!({"state":"settled","lane_id":body_json["lane_id"],
+                            "chat_id":"expected-chat","account_id":"fixture-account","project_id":null,
+                            "user_message_id":"original-user","parent_message_id":"original-parent",
+                            "assistant_text":"ORIGINAL_RESULT"})
+                    } else {
+                        json!({"state":"not_found","lane_id":body_json["lane_id"]})
+                    }
+                }
                 ("GET", "/control/status") => json!({
                     "state": "ok",
                     "host_running": true,
@@ -408,6 +442,79 @@ fn cli_flags_and_provider_down_non_poisoning_retry_and_transport_lost() {
     assert_eq!(drop_sends.load(Ordering::SeqCst), 1);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn lost_send_first_identity_requires_original_local_evidence() {
+    let root = temp_dir("mcp-first-identity");
+    let fixture_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let token = write_private_token(&root, fixture_token);
+    let receipts = root.join("receipts");
+    DirBuilder::new().mode(0o700).create(&receipts).unwrap();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let mode = Arc::new(AtomicUsize::new(5));
+    let (url, server) = start_mock_provider(
+        fixture_token.to_owned(),
+        Arc::clone(&sends),
+        Some(Arc::clone(&mode)),
+    );
+    let request = |arguments: Value| {
+        let replies = run_mcp_session(
+            &url,
+            &token,
+            &receipts,
+            &[json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"chatgpt_send","arguments":arguments}
+            })],
+        );
+        tool_payload(&replies[0]).0
+    };
+    let record = || {
+        let path = receipts.join(format!("{}.json", mcp_kit::sha256_hex(b"lost-origin")));
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()
+    };
+    let send = json!({"action":"send","call_id":"lost-origin","chat_id":"expected-chat","prompt":"original"});
+    let first = request(send.clone());
+    let before = record();
+    assert_eq!(first["state"], "delivery_unknown");
+    assert_eq!(before["state"], "started");
+    let foreign = request(json!({"action":"observe","call_id":"lost-origin",
+        "chat_id":"other-chat","account_id":"fixture-account","project_id":null,
+        "user_message_id":"other-user","parent_message_id":"other-parent"}));
+    let retry = request(send.clone());
+    let after = record();
+    eprintln!(
+        "before={before} foreign={foreign} retry={retry} after={after} sends={}",
+        sends.load(Ordering::SeqCst)
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        after, before,
+        "foreign observation must not change the started receipt"
+    );
+    assert_ne!(foreign["assistant_text"], "FOREIGN_RESULT");
+    assert_eq!(retry["state"], "delivery_unknown");
+
+    mode.store(6, Ordering::SeqCst);
+    let local = request(json!({"action":"observe","call_id":"lost-origin"}));
+    assert_eq!(local["state"], "settled");
+    assert_eq!(local["assistant_text"], "ORIGINAL_RESULT");
+    let settled = record();
+    assert_eq!(settled["state"], "settled");
+    assert_eq!(settled["outcome"]["chat_id"], "expected-chat");
+    mode.store(0, Ordering::SeqCst);
+    let replay = request(send);
+    eprintln!(
+        "local={local} settled={settled} replay={replay} sends={}",
+        sends.load(Ordering::SeqCst)
+    );
+    assert_eq!(replay["assistant_text"], "ORIGINAL_RESULT");
+    assert_eq!(replay["replayed_from_receipt"], true);
+    assert_eq!(record(), settled);
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    stop_mock_provider(&url, server);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

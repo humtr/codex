@@ -61,7 +61,11 @@ authenticated `/control/*` plane of
   and explicit `observe` by original call ID both retain new admission
   identity and settle the existing receipt on proved termination. The
   receipt update compares the latest identity before writing and keeps an
-  already settled result. Explicit `observe` accepts the
+  already settled result. Until a receipt contains confirmed admission
+  identity, both entrypoints use local-only observation of its original
+  Provider lane; caller-supplied identity may restrict that lookup but
+  cannot authorize graph recovery or supply the first admission evidence.
+  Explicit `observe` accepts the
   original `call_id` or `lane_id` and, where available, the original
   account/project/chat/user/parent identity. A chat-only observation is
   readiness, not a turn result. Stop requires an explicit original lane,
