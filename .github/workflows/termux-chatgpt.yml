@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'crates/loopback_http.rs'
+      - 'providers/chatgpt/src/chatgpt_control.rs'
       - 'crates/mcp-kit/**'
       - 'mcp/termux-chatgpt/**'
       - '.github/workflows/termux-chatgpt.yml'
@@ -17,6 +18,7 @@ on:
       - main
     paths:
       - 'crates/loopback_http.rs'
+      - 'providers/chatgpt/src/chatgpt_control.rs'
       - 'crates/mcp-kit/**'
       - 'mcp/termux-chatgpt/**'
       - '.github/workflows/termux-chatgpt.yml'

@@ -68,6 +68,26 @@ old gate.
 
 ## Recent Verified Evidence (Newest-First)
 
+- **2026-12-02 — Unpublished Provider lifecycle integration candidate.**
+  Built from the maintained `df1f2c19` baseline in a separate worktree.
+  The tested Android Provider SHA-256 is
+  `3e9f15f5189afe847e5e14b72df640be5c319c9ac0c1e275bcaa4240b8f6af02`.
+  Official Core 0.172.0 and an authenticated disposable AppHost exercised
+  manual compaction, loss of the hook reply after admission, and terminal
+  settlement before a retry. The new chat held the exact saved summary,
+  the previous chat gained zero turns, and the next turn retained the Core
+  UUID, account, and project. A cold Provider recovered a copy of the actual
+  admitted row from the selected remote graph with zero sends and no new
+  summary request. Real CLI SIGINT, app-server interruption, TUI Escape,
+  same-daemon resume, and direct ChatGPT MCP send and reconciliation also
+  passed. The exact two-hour boundary was tested using a virtual clock
+  and the production Responses/CDP path. Release 91 and the candidate
+  both read a terminal failed-handoff fixture without another send.
+  The live release remained selected. Independent product acceptance and
+  an authenticated Orch trial are pending. The exact subject and evidence
+  are in
+  `~/.local/state/codex/verification/common-lifecycle-20261202.ABLoZ2PE/review.md`.
+
 - **2026-12-02 — Signed Provider manual compaction deployment.** The
   release backports the Core handoff onto the production Provider contract,
   preserving the existing MCP and Orch interfaces. The

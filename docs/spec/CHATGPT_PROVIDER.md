@@ -72,13 +72,12 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   JSON) dispatching **one prompt-box-identical `POST /f/conversation` per user
   turn** with **zero `local_function_names` / `local_function_signatures`**.
   Host execution and multi-step tool loops are performed server-side inside
-  that single `/f/conversation` turn through registered ChatGPT remote MCP
-  connectors (`TermuxShell`, `TermuxCodex`, `TermuxChatGPT`, and
-  `TermuxOrch`). The retired client-side `local_function_names` /
+  that single `/f/conversation` turn through whatever ChatGPT-side
+  connectors are actually available and needed by the user's request.
+  They are optional capabilities, not dependencies of model admission. The retired client-side `local_function_names` /
   `pending_calls` implementation is archived for developer reference in
   [providers/chatgpt/archive/local-tools](../../providers/chatgpt/archive/local-tools/README.md),
-  and `turn.rs` preserves a clean `TurnStrategy` extension seam for future
-  execution modes. The
+  with no speculative execution-mode seam. The
   Provider also maintains a Codex-compatible catalog file at
   `<state_dir>/model-catalog.json` (`0600`, atomic; seeded from configured
   fallback models at startup and refreshed whenever `GET /v1/models`,
@@ -111,6 +110,17 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     native completion reason `done` supplies exact-stream end evidence;
     `eof`/`aborted` or an unrecognized reason alone does not. Require consistent
     original identity and positive terminal evidence, not a callback name.
+    Use one ordered completion-evidence predicate for live and recovered
+    outcomes. Track bounded metadata by message ID in the original lane;
+    changed completion evidence takes its latest position, unchanged
+    repeated evidence cannot reorder it, and distinct unresolved evidence
+    cannot be overwritten. Reject visible evidence after a terminal and
+    contradictory terminals. Exact native done may supply the end evidence;
+    a recovered graph requires an explicit terminal. Both callbacks
+    contribute, suppressing only duplicate delivery of the same update object.
+    Unknown results preserve actual errors and Retry-After without
+    fabricating admission identity. No separate terminal notification or
+    stored outcome is needed to duplicate that evidence.
     Reuse the AppHost's original-stream recovery; no Provider resend.
     Message completion, partial completion, an interim
     report, recap, `Worked`/`Stopped thinking`, an inactive conversation stream,
@@ -139,7 +149,9 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     proven settled operation. Pending/rejected stop must not silence later
     authoritative events; observe the same original operation until terminal
     proof or an explicit unresolved result. Native stop acknowledgement is
-    not terminal proof; local stream disposal is not a remote stop. No
+    not terminal proof; local stream disposal is not a remote stop.
+    If a scoped stop waits for the native handle or conversation ID,
+    deliver the retained intent once those identities are available. No
     fabricated stop receipt.
   - **Public progress:** Both `onDecodedEvent` and `onUpdate` contribute
     recognized observations through one identity/revision-based normalization
@@ -197,32 +209,63 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     effects. No second renderer or modification of official client files.
     Raw remote history is unchanged; projection failure is not remote failure.
   - **Delivery and recovery:** Retain the existing atomic per-session
-    `PendingSend` and binding ownership. Before possible dispatch persist the
-    original lane, submitted user/parent identity and input digest; bind
-    the actual resolved account/project/chat identity when known in that
-    same record. Retain the pre-invocation intent; refine that row at the
+    `PendingSend` and binding ownership under one existing session lease.
+    Before possible dispatch persist the original lane, user anchor and
+    input digest; refine the actual resolved account/project/chat/parent
+    identity when known in that same record. Retain the pre-invocation intent; refine that row at the
     qualified native awaited first-dispatch boundary before a single
     exact-generation/lane acknowledgement. No initial fetch before the
     required durable acknowledgement on a qualified native path; missing
     or violated hooks leave effects unresolved, never authorize replay.
-    No second prepared-operation store. Control callers retain their own
+    A lost ACK reply preserves observation of that original operation,
+    not another ACK or send. Explicit ACK refusal is not a lost reply;
+    contradictory execution results cannot settle through that exchange.
+    Clear the matching intent on proven failure before native invocation
+    or an exact native rejection qualified by the original gate exchange.
+    A durable gate identity may be cleared in that exchange if its initial
+    ACK was never granted; a later rejected snapshot alone cannot undo
+    possible admission. A validated visited gate proves nonexecution when
+    canceled before any ACK attempt. On shutdown or native result, close
+    identity ingress and drain all accepted events before returning; never
+    ACK after the selected end. A drained validated unacknowledged gate
+    proves nonexecution even if native evaluation failed first. Absence
+    of a gate observation after invocation
+    does not qualify an unverified native hook. Uncertain execution retains
+    its intent. No second prepared-operation store. Control callers retain their own
     existing receipt/dispatch intent, not another Provider ledger. Existing
     `bindings/<sha256(key)>.json` storage (0600, bounded 16 KiB/row,
     256 rows/1 MiB total, process-lifetime `response_threads.lock`) is the
-    sole durable Provider continuation authority. Preserve row uniqueness,
-    protected current bindings and proven pre-dispatch-only clearing.
+    sole durable Provider continuation authority. The same row-write
+    boundary enforces committed and pending chat/Core uniqueness; no
+    separate chat lease or reservation namespace. Preserve protected
+    bindings, including attached one-shot rows, and proven
+    pre-dispatch-only clearing. Durably remove a disposable row before
+    inserting at capacity; refuse an oversized or conflicting stored set
+    instead of silently omitting a protected binding. Reflect completed
+    file replacement/removal in the row map, but fence that key after a
+    directory fsync failure; an identical write cannot bypass that failure.
     Reconcile original identity/outcome on detach, loss, restart or error,
-    including exact remote graph evidence when available. Persist confirmed
-    settlement and output availability before final delivery; if identity
+    including exact remote graph evidence when available. Refine a consistent
+    newly observed identity in the same pending row even before terminal
+    evidence arrives, and preserve observation errors and Retry-After.
+    Persist confirmed settlement and output availability before final delivery; if identity
     or outcome remains unproved, retain pending and return
     `response_pending_unknown` instead of redispatching. No speculative
     migration of retired experimental state or duplicate execution journal.
     A proven terminal operation may lack an authoritative head: preserve its
     original anchor and resolve the head in the existing next-continuation
-    graph read, never substitute a visible answer ID. Preserve verified
-    continuation and compaction; local output failure must not strand a
-    proven completed remote operation. Commit before output, not as proof
-    of client consumption; reconcile the actual native transcript without
+    graph read, never substitute a visible answer ID. Prefer the recorded
+    authoritative head whenever known; original-anchor recovery is only
+    its unresolved alternative. Validate the bounded selected ancestry
+    through its root, rejecting cycles and intervening completed or
+    incomplete operations between the original parent and user anchor.
+    Both continuations use the same later-turn proof and sync. The first
+    continuation after a compaction handoff requires a genuine user message
+    beyond the exact saved replacement prefix. A machine abort alone does
+    not qualify. Local output failure must not strand a
+    proven completed remote operation. Commit before output and release
+    the session lease before final HTTP delivery, not as proof of client
+    consumption; reconcile the actual native transcript without
     sending prior assistant history as new input.
   - The stream emits 12-second SSE keepalives, configurable upstream
     inactivity limit (`[server] sse_idle_secs`, default 660s, range
@@ -230,9 +273,14 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     activity; local bounds do not prove remote termination. Completed
     Responses carry explicitly reported usage or an identified estimate
     (logical UTF-8 input/instructions/output JSON bytes divided by four,
-    rounded up); not billing or backend context proof. Omit advertised context
-    and automatic compaction limits that the Provider cannot verify.
-    The loopback Responses body limit is 8 MiB. The summarizer has its own limits.
+    rounded up). This estimates local transport usage. The catalog
+    omits context and auto-compaction limits it cannot measure, including
+    at persisted catalog startup. Automatic compaction requests fail
+    before native dispatch.
+  - The loopback Responses body limit is 8 MiB. The independent
+    summarizer's own input and output limits still apply. A downstream
+    message-length error cannot authorize fresh chat creation. Clear pending
+    only on proven nonexecution at the common admission boundary.
   - **Shared transport admission:** One existing transport gate owns
     bounded read/send admission and server `429`/`Retry-After` deadlines
     (60s default cooldown if omitted); callers propagate real errors and
@@ -247,15 +295,22 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     conversation; unreachable branches or conversation GET failures fail closed
     with `executed: false`.
     An incompatible Codex input prefix without `previous_response_id` fails
-    closed (`409 native_context_mismatch`). Manual `/compact` summarizes the
-    Core input through an explicitly configured independent Codex daemon.
-    The trusted native completion hook submits only the saved summary to
-    `/control/handoff` for a fresh chat in the original account and project.
-    The existing binding and pending operation track its exact user and chat
-    identities and the replacement prefix across response loss. Verified
-    settlement advances the same Core binding. Unknown effects remain pending.
-    Automatic compaction requests are rejected before native dispatch.
-    Unknown `reasoning.effort` values — and contradictory thinking
+    closed (`409 native_context_mismatch`). Manual compaction summarizes
+    the Core input through an explicitly configured independent OpenAI Codex
+    profile, with no old ChatGPT generation. The Provider's trusted
+    `PostCompact` hook reads that Core turn's saved summary and replacement
+    prefix, then submits only the summary to a fresh ChatGPT chat. The
+    existing binding and its pending lane own dispatch, duplicate
+    suppression and original-effect recovery. Persist the new binding
+    only at verified settlement. Retain the latest handoff window and
+    operation identity in that same row for duplicate suppression. A failed
+    or stopped handoff records a terminal receipt with an empty destination
+    string in schema 4, preserving the original binding and compatibility
+    with the previous reader. A rollback to a reader with weaker evidence
+    checks requires a quiescent boundary with no unresolved operation that
+    the previous reader could incorrectly settle.
+    Missing proof never creates a replacement
+    chat. Unknown `reasoning.effort` values — and contradictory thinking
     efforts supplied with an explicit `-instant` model — are rejected before
     dispatch (`400 invalid_reasoning_effort`, `executed: false`).
 - **Single-Turn MCP Execution & Context Bridge (`turn.rs` + `session.rs`):**
@@ -277,7 +332,9 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     `developer` message with `exclude_after_next_user_message: true` so they
     apply to the turn and expire on the next user message. When
     `[mcp] bridge_guidance = true` (default), supply concise workspace and
-    configured connector role guidance. Connector management/discovery,
+    configured or illustrative connector guidance without claiming that
+    any connector is attached. Provider does not choose an orchestration
+    workflow. Connector management/discovery,
     tunnel enumeration and tool-schema queries are not prerequisites for
     ordinary model execution; ChatGPT owns actual connector capabilities.
     Do not reintroduce retired local CLI function tools.
@@ -288,10 +345,8 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     `codex app-server` (`TermuxCodex`) runs on `~/.codex/config.toml` rather
     than `~/.codex/chatgpt.config.toml`, keeping the daemon leaf physically
     separate from the `:4319` Provider loop.
-  - Use the lifecycle/cancellation contract above for all entrypoints.
-    When Codex compacts or resets history without `previous_response_id`,
-    a fresh-chat handoff requires verified compaction or explicit fresh-chat
-    proof; arbitrary prefix mismatch is not a new-chat request.
+  - Use the lifecycle and recovery contract for all entrypoints. Local Core
+    history changes reach a fresh chat only through explicit manual handoff.
   - **Background utility isolation:** Codex background utility sub-sessions
     (canonical `client_metadata["x-codex-turn-metadata"]`, its supported HTTP
     metadata, or verified utility prompt signatures; `title_gen` including

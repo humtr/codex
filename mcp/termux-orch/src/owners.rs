@@ -4,6 +4,7 @@
 //! - Codex threads/turns: official `codex app-server daemon` via `crates/codex-daemon-client`.
 //! - User notifications: `termux-notification` (optional, non-fatal if absent).
 
+use crate::chatgpt_control::{DispatchIdentity, TurnOutcome};
 use crate::http_client::{
     parse_loopback_base_url, read_control_token, request_json, url_encode, HttpClientError,
     LoopbackEndpoint,
@@ -79,17 +80,6 @@ impl OwnerConfig {
 }
 
 #[derive(Debug, Clone)]
-pub struct ChatGptObservation {
-    pub state: String,
-    pub generating: bool,
-    pub remote_stream_status: Option<String>,
-    pub assistant_text: String,
-    pub error: Option<String>,
-    pub terminal_turn: bool,
-    pub retry_after_secs: Option<u64>,
-}
-
-#[derive(Debug, Clone)]
 pub struct CodexObservation {
     pub status_type: String,
     pub is_active: bool,
@@ -125,7 +115,7 @@ pub fn parse_retry_after_secs(val: &Value) -> Option<u64> {
 }
 
 pub fn is_rate_limited(val: &Value) -> bool {
-    val.get("state").and_then(Value::as_str) == Some("error")
+    !TurnOutcome::parse(val).is_ok_and(TurnOutcome::terminal)
         && matches!(
             val.get("error").and_then(Value::as_str),
             Some("backend_http_429" | "retry_after_cooldown" | "local_rate_limit")
@@ -222,12 +212,14 @@ impl OwnerClient {
         if !exempt_from_cooldown {
             let rem = self.chatgpt_cooldown_remaining_secs();
             if rem > 0 {
-                return Ok(json!({
-                    "state": "error",
-                    "error": "backend_http_429",
-                    "detail": "OwnerGate cooldown active",
-                    "retry_after": rem.to_string()
-                }));
+                let mut refusal = json!({"state":"unknown","error":"backend_http_429",
+                    "detail":"OwnerGate cooldown active","retry_after":rem.to_string()});
+                if path == "/control/send" {
+                    refusal["state"] = json!("rejected");
+                    refusal["executed"] = json!(false);
+                    refusal["lane_id"] = body.map(|b| b["lane_id"].clone()).unwrap_or(Value::Null);
+                }
+                return Ok(refusal);
             }
         }
         let (ep, token) = self.resolve_provider()?;
@@ -262,9 +254,6 @@ impl OwnerClient {
         }
         if (200..300).contains(&resp.status) {
             let val = resp.json.unwrap_or_else(|| json!({ "raw": resp.raw_text }));
-            if val["terminal_turn"] == true && path == "/control/observe" {
-                return Ok(val);
-            }
             if val["error"] == "local_rate_limit" {
                 self.gate
                     .local_rate_limit_hits
@@ -278,6 +267,17 @@ impl OwnerClient {
                 self.note_chatgpt_rate_limit(secs, path);
             }
             Ok(val)
+        } else if path == "/control/send"
+            && resp
+                .json
+                .as_ref()
+                .is_some_and(|v| TurnOutcome::parse(v) == Ok(TurnOutcome::Rejected))
+        {
+            let mut v = resp.json.unwrap();
+            if v["lane_id"].is_null() {
+                v["lane_id"] = body.map(|b| b["lane_id"].clone()).unwrap_or(Value::Null);
+            }
+            Ok(v)
         } else {
             Err(format!(
                 "chatgpt_provider_http_{}: {}",
@@ -307,26 +307,6 @@ impl OwnerClient {
             None,
             READ_TIMEOUT,
         )
-    }
-
-    pub fn chatgpt_has_delivery_marker(
-        &self,
-        chat_id: &str,
-        project: Option<&str>,
-        marker: &str,
-    ) -> Result<bool, String> {
-        let chat = self.chatgpt_read_chat(chat_id, 100)?;
-        if chat["state"] != "ok" {
-            let code = chat["error"].as_str().unwrap_or("read_chat_failed");
-            let detail = chat["detail"].as_str().unwrap_or("");
-            return Err(if detail.is_empty() {
-                code.to_owned()
-            } else {
-                format!("{code}: {detail}")
-            });
-        }
-        Ok(project.is_none_or(|project| chat["gizmo_id"] == project)
-            && has_user_marker(&chat, marker))
     }
 
     pub fn chatgpt_rename_chat(&self, chat_id: &str, title: &str) -> Result<Value, String> {
@@ -427,62 +407,59 @@ impl OwnerClient {
         Err("project discovery exceeded three pages; supply project_id".to_owned())
     }
 
-    pub fn chatgpt_observe(&self, chat_id: &str) -> Result<ChatGptObservation, String> {
-        self.chatgpt_observe_chat(chat_id, false)
-    }
-
-    pub fn chatgpt_observe_chat(
+    pub fn chatgpt_readiness(
         &self,
         chat_id: &str,
+        account: Option<&str>,
+        project: Option<Option<&str>>,
         local_only: bool,
-    ) -> Result<ChatGptObservation, String> {
-        self.chatgpt_observe_tracked(chat_id, None, local_only)
-    }
-
-    pub fn chatgpt_observe_tracked(
-        &self,
-        chat_id: &str,
-        lane_id: Option<&str>,
-        local_only: bool,
-    ) -> Result<ChatGptObservation, String> {
-        let mut args = json!({ "chat_id": chat_id, "local_only": local_only });
-        if let Some(lane) = lane_id {
-            args["lane_id"] = json!(lane);
+    ) -> Result<Value, String> {
+        let mut args = json!({"chat_id":chat_id,"account_id":account,"local_only":local_only});
+        if let Some(project) = project {
+            args["project_id"] = json!(project);
         }
-        let val = self.control_call("POST", "/control/observe", Some(&args), READ_TIMEOUT)?;
-        let state = val
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
-        let remote_stream_status = val
-            .get("remote_stream_status")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let generating = val
-            .get("generating")
-            .and_then(Value::as_bool)
-            .unwrap_or(state == "in_progress")
-            || remote_stream_status.as_deref() == Some("IS_STREAMING");
-        let assistant_text = val
-            .get("assistant_text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let error = val
-            .get("error")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let retry_after_secs = parse_retry_after_secs(&val);
-        Ok(ChatGptObservation {
-            state,
-            generating,
-            remote_stream_status,
-            assistant_text,
-            error,
-            terminal_turn: val["terminal_turn"] == true,
-            retry_after_secs,
-        })
+        let value = self.control_call("POST", "/control/observe", Some(&args), READ_TIMEOUT)?;
+        if value["chat_id"] == chat_id
+            && matches!(
+                value["state"].as_str(),
+                Some("ready" | "busy" | "unknown" | "not_found")
+            )
+        {
+            Ok(value)
+        } else {
+            Ok(json!({"state":"unknown","error":value["error"],"retry_after":value["retry_after"]}))
+        }
+    }
+
+    /// One exact operation query; never replace a missing lane with chat readiness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chatgpt_observe_operation(
+        &self,
+        lane: &str,
+        chat: Option<&str>,
+        account: Option<&str>,
+        project: Option<Option<&str>>,
+        origin: Option<&DispatchIdentity>,
+        local_only: bool,
+    ) -> Result<Value, String> {
+        let mut args = origin
+            .map(|id| serde_json::to_value(id).unwrap())
+            .unwrap_or_else(|| json!({}));
+        args["lane_id"] = json!(lane);
+        if let Some(chat) = chat {
+            args["chat_id"] = json!(chat);
+        }
+        if let Some(account) = account {
+            args["account_id"] = json!(account);
+        }
+        if let Some(project) = project {
+            args["project_id"] = json!(project);
+        }
+        args["local_only"] = json!(local_only || origin.is_none());
+        let value = self.control_call("POST", "/control/observe", Some(&args), READ_TIMEOUT)?;
+        Ok(qualify_operation(
+            value, lane, chat, account, project, origin,
+        ))
     }
 
     pub fn chatgpt_account_id(&self) -> Result<String, String> {
@@ -503,57 +480,17 @@ impl OwnerClient {
             .ok_or_else(|| "chatgpt_account_unavailable".to_owned())
     }
 
-    pub fn chatgpt_observe_lane(&self, lane_id: &str) -> Result<Value, String> {
-        self.control_call(
-            "POST",
-            "/control/observe",
-            Some(&json!({"lane_id": lane_id, "local_only": true})),
-            READ_TIMEOUT,
-        )
-    }
-
-    pub fn reconcile_model_dispatch(
+    pub fn chatgpt_stop_lane(
         &self,
-        backend: &str,
-        profile: Option<&str>,
-        ref_id: &str,
-        id: &str,
-        account: Option<&str>,
-        project: Option<&str>,
-    ) -> Option<(String, Option<String>)> {
-        let marker = format!("[ORCH_DISPATCH {id}]");
-        match backend {
-            "codex" if !ref_id.is_empty() => self
-                .codex_find_marked_turn(profile, ref_id, &marker)
-                .ok()
-                .flatten()
-                .map(|turn| (ref_id.to_owned(), Some(turn))),
-            "chatgpt"
-                if account.is_some_and(|expected| {
-                    self.chatgpt_account_id()
-                        .is_ok_and(|actual| actual == expected)
-                }) =>
-            {
-                let lane = self.chatgpt_observe_lane(id).ok()?;
-                let chat = lane["chat_id"]
-                    .as_str()
-                    .filter(|chat| !chat.is_empty() && lane["lane_id"] == id)?;
-                let history = self.chatgpt_read_chat(chat, 100).ok()?;
-                (history["state"] == "ok"
-                    && history["gizmo_id"].as_str() == project
-                    && has_user_marker(&history, &marker))
-                .then(|| (chat.to_owned(), None))
-            }
-            _ => None,
-        }
-    }
-
-    pub fn chatgpt_stop_lane(&self, lane_id: &str, chat_id: &str) -> Result<Value, String> {
+        lane_id: &str,
+        chat_id: &str,
+        account_id: &str,
+    ) -> Result<Value, String> {
         self.control_call(
             "POST",
             "/control/stop",
             Some(&json!({
-                "lane_id":lane_id, "chat_id":chat_id,
+                "lane_id":lane_id, "chat_id":chat_id, "account_id":account_id,
             })),
             READ_TIMEOUT,
         )
@@ -567,16 +504,24 @@ impl OwnerClient {
         model: Option<&str>,
         reasoning_effort: Option<&str>,
     ) -> Result<Value, String> {
-        self.control_call(
+        let value = self.control_call(
             "POST",
             "/control/send",
             Some(&json!({
                 "expected_account_id":work.account_id, "project_id":work.project_id,
                 "lane_id":lane_id, "prompt":prompt, "model":model,
-                "reasoning_effort":reasoning_effort, "wait_ms":50, "orch_wake":true
+                "reasoning_effort":reasoning_effort, "wait_ms":50
             })),
             SEND_TIMEOUT,
-        )
+        )?;
+        Ok(qualify_operation(
+            value,
+            lane_id,
+            None,
+            work.account_id.as_deref(),
+            Some(work.project_id.as_deref()),
+            None,
+        ))
     }
 
     pub fn chatgpt_recent_chats(&self, project: Option<&str>) -> Result<Value, String> {
@@ -595,7 +540,7 @@ impl OwnerClient {
         lane_id: &str,
         prompt: &str,
     ) -> Result<Value, String> {
-        self.control_call(
+        let value = self.control_call(
             "POST",
             "/control/send",
             Some(&json!({
@@ -606,10 +551,18 @@ impl OwnerClient {
                 "prompt": prompt,
                 "model": lead.and_then(|lead| lead.model.as_deref()),
                 "reasoning_effort": lead.and_then(|lead| lead.reasoning_effort.as_deref()),
-                "wait_ms": 50, "orch_wake":true
+                "wait_ms": 50
             })),
             SEND_TIMEOUT,
-        )
+        )?;
+        Ok(qualify_operation(
+            value,
+            lane_id,
+            chat_id,
+            work.account_id.as_deref(),
+            lead.map(|_| work.project_id.as_deref()),
+            None,
+        ))
     }
 
     pub fn resolve_codex_home(&self, profile: Option<&str>) -> Result<PathBuf, String> {
@@ -881,22 +834,38 @@ impl OwnerClient {
     }
 }
 
-pub fn chatgpt_account_identity(status: &Value) -> Option<&str> {
-    let account = status.get("account")?;
-    ["account_id", "id"]
-        .into_iter()
-        .find_map(|key| account[key].as_str().filter(|id| !id.is_empty()))
+fn qualify_operation(
+    value: Value,
+    lane: &str,
+    chat: Option<&str>,
+    account: Option<&str>,
+    project: Option<Option<&str>>,
+    origin: Option<&DispatchIdentity>,
+) -> Value {
+    let outcome = TurnOutcome::parse(&value);
+    if origin.is_none() && outcome == Ok(TurnOutcome::Rejected) && value["lane_id"] == lane {
+        return value;
+    }
+    if value["state"] == "not_found" && value["lane_id"] == lane {
+        return value;
+    }
+    if account.is_some()
+        && DispatchIdentity::from_result(&value, lane).is_some_and(|id| {
+            chat.is_none_or(|chat| id.chat_id.as_deref() == Some(chat))
+                && account == Some(id.account_id.as_str())
+                && project.is_none_or(|project| id.project_id.as_deref() == project)
+                && origin.is_none_or(|old| id.agrees_with(old))
+        })
+    {
+        return value;
+    }
+    json!({"state":"unknown","lane_id":lane,"error":value["error"].as_str().unwrap_or("dispatch_identity_unconfirmed"),
+        "retry_after":value["retry_after"]})
 }
 
-pub fn has_user_marker(chat: &Value, marker: &str) -> bool {
-    chat["messages"].as_array().is_some_and(|rows| {
-        rows.iter().any(|row| {
-            row["role"] == "user"
-                && row["text"]
-                    .as_str()
-                    .is_some_and(|text| text.lines().next() == Some(marker))
-        })
-    })
+pub fn chatgpt_account_identity(status: &Value) -> Option<&str> {
+    let account = status.get("account")?;
+    account["account_id"].as_str().filter(|id| !id.is_empty())
 }
 
 fn codex_turn_evidence(thread: &Value, turn_id: Option<&str>) -> (Option<String>, String) {

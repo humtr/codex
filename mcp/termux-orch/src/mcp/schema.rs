@@ -96,6 +96,7 @@ pub fn build_static_tools() -> Vec<ToolDef> {
                     "work_id": { "type": "string", "minLength": 1, "maxLength": 96 },
                     "backend": { "type": "string", "enum": ["codex", "chatgpt", "shell"] },
                     "ref_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Existing thread_id or chat_id; omit and pass prompt to spawn via owner" },
+                    "lane_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Required original operation when attaching an existing ChatGPT participant" },
                     "profile": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "slug": { "type": "string", "minLength": 1, "maxLength": 24 },
                     "task_summary": { "type": "string", "minLength": 1, "maxLength": 500 },

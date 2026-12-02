@@ -4,6 +4,8 @@
 //! `codex -p chatgpt`) + authenticated local `/control/*` (for `@TermuxChatGPT`).
 //! Zero DDPE, zero MCP server, zero `shared_server`, zero Wrapper coupling.
 
+mod chatgpt_control;
+
 mod catalog;
 mod cdp;
 mod compaction;
@@ -12,7 +14,6 @@ mod control;
 mod driver;
 mod error;
 mod host;
-mod orch_wake;
 mod presentation;
 mod responses;
 mod server;
@@ -428,6 +429,74 @@ mod tests {
         }
     }
 
+    // The substituted native owner must traverse the actual row admission
+    // boundary as well. Fixture IDs are synthetic; production never derives
+    // missing remote identity from a reply string.
+    fn fixture_dispatch(
+        params: &Value,
+        binding: Option<&crate::session::ThreadLease>,
+        mut reply: Value,
+    ) -> Result<Value> {
+        let Some(binding) = binding else {
+            return Ok(reply);
+        };
+        let lane = params["lane_id"].as_str().unwrap();
+        reply["lane_id"] = json!(lane);
+        if !matches!(
+            reply["state"].as_str(),
+            Some("settled" | "stopped" | "failed")
+        ) {
+            return Ok(reply);
+        }
+        let row = binding.entry().unwrap();
+        let pending = row.sending.as_ref().unwrap();
+        let initial_chat = params["chat_id"].as_str().map(str::to_owned);
+        let mut identity = crate::session::DispatchIdentity {
+            account_id: reply["account_id"]
+                .as_str()
+                .or(params["expected_account_id"].as_str())
+                .unwrap_or("fixture-account")
+                .to_owned(),
+            project_id: params["project_id"].as_str().map(str::to_owned),
+            chat_id: initial_chat.clone(),
+            user_message_id: params["native_candidate"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user" && m["hidden"] != true)
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            parent_message_id: params["native_candidate"]["parent_message_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        };
+        assert_eq!(
+            pending.user_message_id.as_deref(),
+            Some(identity.user_message_id.as_str())
+        );
+        binding.refine_identity(lane, &identity)?;
+        let mut chat = initial_chat
+            .clone()
+            .or_else(|| reply["chat_id"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("fixture-{lane}"));
+        // Fixture compaction really opens a new conversation.
+        if initial_chat.is_none() && !row.chat_id.is_empty() && row.chat_id == chat {
+            chat = format!("{chat}-{lane}");
+        }
+        identity.chat_id = Some(chat.clone());
+        binding.refine_identity(lane, &identity)?;
+        reply["chat_id"] = json!(chat);
+        reply["account_id"] = json!(identity.account_id);
+        reply["project_id"] = json!(identity.project_id);
+        reply["user_message_id"] = json!(identity.user_message_id);
+        reply["parent_message_id"] = json!(identity.parent_message_id);
+        Ok(reply)
+    }
+
     impl DriverBackend for MockDriver {
         fn host_running(&self) -> BoxFuture<'_, bool> {
             Box::pin(async { true })
@@ -461,21 +530,27 @@ mod tests {
         fn create_project(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
             Box::pin(async move { Ok(json!({"state":"ok","project_id":"p2","name":p["name"]})) })
         }
-        fn send_message(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
-            *self.last_send.lock().unwrap() = Some(p);
-            let r = self.reply.clone();
-            Box::pin(async move { Ok(r) })
-        }
-        fn stream_message(
-            &self,
+        fn send_message<'a>(
+            &'a self,
             p: Value,
-            tx: crate::cdp::LaneSender,
-        ) -> BoxFuture<'_, Result<Value>> {
+            events: Option<crate::cdp::LaneSender>,
+            binding: Option<&'a crate::session::ThreadLease>,
+            stop: Option<tokio::sync::watch::Receiver<bool>>,
+        ) -> BoxFuture<'a, Result<Value>> {
             use crate::cdp::{StreamEvent, StreamItemKind};
-            let result = self.send_message(p);
+            *self.last_send.lock().unwrap() = Some(p.clone());
+            let reply = self.reply.clone();
             Box::pin(async move {
-                let reply = result.await?;
-                if let Some(snapshots) = reply["test_snapshots"].as_array() {
+                if reply["test_deadline_identity"] == true {
+                    return crate::driver::fixture_identity_at_delivery_deadline(
+                        &p,
+                        binding.unwrap(),
+                        stop,
+                    )
+                    .await;
+                }
+                let reply = fixture_dispatch(&p, binding, reply)?;
+                if let (Some(tx), Some(snapshots)) = (events, reply["test_snapshots"].as_array()) {
                     for (idx, snapshot) in snapshots.iter().enumerate() {
                         let event = if let Some(raw_ev) = snapshot.get("event") {
                             serde_json::from_value::<StreamEvent>(raw_ev.clone()).unwrap()
@@ -545,8 +620,11 @@ mod tests {
         }
 
         fn observe_chat(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
+            let observation = self.reply.get("test_observation").cloned();
             Box::pin(async move {
-                Ok(json!({"state":"settled","chat_id":p["chat_id"],"generating":false}))
+                Ok(observation.unwrap_or_else(
+                    || json!({"state":"settled","chat_id":p["chat_id"],"generating":false}),
+                ))
             })
         }
         fn stop_generation(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
@@ -567,6 +645,10 @@ mod tests {
         }
         fn list_connectors(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
             Box::pin(async move {
+                assert!(
+                    p.get("include_details").is_some(),
+                    "normal model execution must not discover connectors"
+                );
                 Ok(json!({"state":"ok","account_id":p["account_id"],"tunnels":[],"connectors":[]}))
             })
         }
@@ -613,9 +695,12 @@ mod tests {
             for (k, v) in req.headers() {
                 headers.push_str(&format!("{}: {}\r\n", k, v.to_str().unwrap()));
             }
-            let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
-                .await
-                .unwrap();
+            let body_bytes = axum::body::to_bytes(
+                req.into_body(),
+                crate::server::MAX_RESPONSES_BODY_BYTES + 1024 * 1024,
+            )
+            .await
+            .unwrap();
             let raw_req = format!(
                 "{method} {uri} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
                 body_bytes.len()
@@ -805,7 +890,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_mcp_single_turn_tracks_delta_sessions_and_compaction_handoff() {
+    async fn responses_mcp_single_turn_keeps_the_bound_conversation() {
         let driver = MockDriver::new(json!({
             "state": "settled",
             "chat_id": "conv-orch-1",
@@ -930,27 +1015,26 @@ mod tests {
         assert_eq!(resp3_err.status(), StatusCode::CONFLICT);
         assert!(driver.last_send.lock().unwrap().is_none());
 
-        for (trigger, expected) in [
-            ("auto", StatusCode::BAD_REQUEST),
-            ("manual", StatusCode::SERVICE_UNAVAILABLE),
+        let mut large_compaction = r3_unverified.clone();
+        for (trigger, input_bytes, expected) in [
+            ("auto", 0, StatusCode::BAD_REQUEST),
+            ("manual", 2 * 1024 * 1024, StatusCode::SERVICE_UNAVAILABLE),
+            (
+                "manual",
+                crate::server::MAX_RESPONSES_BODY_BYTES,
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
         ] {
+            large_compaction["input"][0]["content"][0]["text"] = json!("x".repeat(input_bytes));
             let response = oneshot(
                 router.clone(),
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/responses")
+                Request::builder().method("POST").uri("/v1/responses")
                     .header("content-type", "application/json")
                     .header("thread-id", "thread-orch-1")
-                    .header(
-                        "x-codex-turn-metadata",
-                        json!({"request_kind":"compaction","turn_id":"fixture-compact",
-                    "compaction":{"trigger":trigger,"phase":"standalone_turn"}})
-                        .to_string(),
-                    )
-                    .body(Body::from(r3_unverified.to_string()))
-                    .unwrap(),
-            )
-            .await;
+                    .header("x-codex-turn-metadata", json!({"request_kind":"compaction",
+                        "turn_id":"fixture-compact","compaction":{"trigger":trigger,"phase":"standalone_turn"}}).to_string())
+                    .body(Body::from(large_compaction.to_string())).unwrap()
+            ).await;
             assert_eq!(response.status(), expected);
             assert!(driver.last_send.lock().unwrap().is_none());
         }
@@ -1079,14 +1163,200 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_restart_reuses_pinned_chat_and_summary_only_survives() {
+    async fn manual_handoff_sends_summary_only_and_recovers_original_lane() {
+        use crate::compaction::{local_response_id, Handoff};
+        use crate::session::{prefix_extend, DispatchIdentity, PendingSend};
+        use crate::turn::canonical_input;
+
+        let transcript = json!({"input":[
+            {"role":"user","content":"Historical command already executed"},
+            {"role":"user","content":"Saved handoff summary"}
+        ]});
+        let prefix = canonical_input(&transcript).unwrap();
+        for recover in [false, true] {
+            let summary = "Only the verified handoff summary";
+            let request = Handoff {
+                thread_id: "compact-core".into(),
+                turn_id: "compact-turn".into(),
+                window: 1,
+                response_id: local_response_id("compact-turn", summary),
+                summary: summary.into(),
+                input_len: prefix.len(),
+                input_sha256: prefix_extend([0; 32], &prefix),
+                model: "gpt-6-2".into(),
+                reasoning_effort: Some("high".into()),
+            };
+            let lane = request.lane();
+            let dir = std::env::temp_dir()
+                .join(format!("handoff-test-{}", config::random_hex(8).unwrap()));
+            std::fs::create_dir(&dir).unwrap();
+            let map = Arc::new(crate::session::ResponseThreadMap::open(&dir).unwrap());
+            map.bind_chat_conditional(
+                "old-chat",
+                Some("fixture-account"),
+                Some("fixture-project"),
+                Some("old-head"),
+                Some("fixture-account"),
+                Some("fixture-project"),
+                Some("old-head"),
+                None,
+                "compact-core",
+            )
+            .unwrap();
+            let key = map.core_key("compact-core").unwrap();
+            let identity = DispatchIdentity {
+                account_id: "fixture-account".into(),
+                project_id: Some("fixture-project".into()),
+                chat_id: None,
+                user_message_id: "original-user".into(),
+                parent_message_id: "original-parent".into(),
+            };
+            if recover {
+                let lease = map.lease(&key).unwrap();
+                lease
+                    .mark_sending(PendingSend {
+                        lane_id: lane.clone(),
+                        user_message_id: Some(identity.user_message_id.clone()),
+                        account_id: Some(identity.account_id.clone()),
+                        project_id: identity.project_id.clone(),
+                        core_thread_id: Some("compact-core".into()),
+                        input_len: prefix.len(),
+                        input_sha256: request.input_sha256,
+                        handoff_window: Some(1),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                lease.refine_identity(&lane, &identity).unwrap();
+                lease
+                    .refine_identity(
+                        &lane,
+                        &DispatchIdentity {
+                            chat_id: Some("new-chat".into()),
+                            ..identity.clone()
+                        },
+                    )
+                    .unwrap();
+            }
+            let map = Arc::try_unwrap(map).ok().unwrap();
+            let map = if recover {
+                drop(map);
+                crate::session::ResponseThreadMap::open(&dir).unwrap()
+            } else {
+                map
+            };
+            let driver = MockDriver::new(
+                json!({"state":"settled","chat_id":"new-chat","account_id":"fixture-account",
+                "remote_head":"new-head","assistant_text":"remote acknowledgement",
+                "test_observation":{"state":"settled","lane_id":lane,"chat_id":"new-chat",
+                   "account_id":"fixture-account","project_id":"fixture-project",
+                   "user_message_id":identity.user_message_id,"parent_message_id":identity.parent_message_id,"remote_head":"new-head"}}),
+            );
+            let cfg = config::ModelConfig {
+                compaction: Some(config::CompactionModel {
+                    codex_home: "/fixture".into(),
+                    model: "fixture".into(),
+                    reasoning_effort: "low".into(),
+                }),
+                ..Default::default()
+            };
+            let router = crate::server::build_router_with_threads(
+                driver.clone(),
+                cfg,
+                Default::default(),
+                Default::default(),
+                "fixture-token".into(),
+                Arc::new(RwLock::new(None)),
+                map,
+                None,
+                crate::stream::SSE_IDLE,
+            );
+            for round in 0..2 {
+                let result = oneshot(
+                    router.clone(),
+                    Request::builder()
+                        .method("POST")
+                        .uri("/control/handoff")
+                        .header("content-type", "application/json")
+                        .header("authorization", "Bearer fixture-token")
+                        .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(result.status(), StatusCode::OK);
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(result.into_body(), 8192).await.unwrap())
+                        .unwrap();
+                assert_eq!(body["chat_id"], "new-chat");
+                assert_eq!(body["lane_id"], lane);
+                let sent = driver.last_send.lock().unwrap().take();
+                if round == 0 && !recover {
+                    let sent = sent.unwrap();
+                    assert!(sent["chat_id"].is_null());
+                    assert_eq!(sent["project_id"], "fixture-project");
+                    assert_eq!(sent["expected_account_id"], "fixture-account");
+                    assert_eq!(
+                        sent["native_candidate"]["messages"]
+                            .as_array()
+                            .unwrap()
+                            .len(),
+                        1
+                    );
+                    assert_eq!(
+                        sent["native_candidate"]["messages"][0]["parts"],
+                        json!([summary])
+                    );
+                } else {
+                    assert!(sent.is_none(), "original effect was submitted twice");
+                }
+            }
+            let mut follow = transcript.clone();
+            follow["input"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":"user","content":"First prompt after compaction"}));
+            let result = oneshot(
+                router.clone(),
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header("content-type", "application/json")
+                    .header("thread-id", "compact-core")
+                    .body(Body::from(follow.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(result.status(), StatusCode::OK);
+            let _ = to_bytes(result.into_body(), 16384).await.unwrap();
+            let sent = driver.last_send.lock().unwrap().take().unwrap();
+            assert_eq!(sent["chat_id"], "new-chat");
+            assert_eq!(
+                sent["native_candidate"]["messages"][0]["parts"],
+                json!(["First prompt after compaction"])
+            );
+            drop(router);
+            let row: Value = serde_json::from_slice(
+                &std::fs::read(dir.join("bindings").join(format!(
+                    "{}.json",
+                    crate::session::sha256_hex(key.as_bytes())
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(row["entry"]["sending"].is_null());
+            assert_eq!(row["entry"]["handoff"]["lane"], lane);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_restart_reuses_pinned_chat_and_preserves_summary_and_answer() {
         use axum::body::to_bytes;
         let state =
             std::env::temp_dir().join(format!("provider-map-{}", config::random_hex(8).unwrap()));
         std::fs::create_dir(&state).unwrap();
         let driver = MockDriver::new(json!({
             "state":"settled","chat_id":"conv-one","account_id":"acct-one","remote_head":"head-one",
-            "reasoning_summary":"Only summary", "assistant_text":""
+            "reasoning_summary":"Only summary", "assistant_text":"Final answer"
         }));
         let first = json!({"input":[{"role":"user","content":"First"}],"stream":true});
         let mut second = first.clone();
@@ -1099,7 +1369,6 @@ mod tests {
         for (round, body) in [first, second.clone(), compacted].into_iter().enumerate() {
             let map = Arc::new(crate::responses::ResponseThreadMap::open(&state).unwrap());
             if round == 2 {
-                // Unverified prefix change without metadata must be rejected (409).
                 let unverified = crate::responses::handle_responses(
                     driver.clone(),
                     &Default::default(),
@@ -1107,7 +1376,7 @@ mod tests {
                     Arc::clone(&map),
                     Some("test-session".to_owned()),
                     None,
-                    body.clone(),
+                    body,
                 )
                 .await
                 .unwrap_err();
@@ -1137,7 +1406,7 @@ mod tests {
             let sent = driver.last_send.lock().unwrap().clone();
             if round == 0 {
                 assert!(sent.as_ref().unwrap()["chat_id"].is_null());
-            } else if round == 1 {
+            } else {
                 assert_eq!(sent.as_ref().unwrap()["chat_id"], "conv-one");
                 assert_eq!(sent.as_ref().unwrap()["expected_account_id"], "acct-one");
                 let msgs = sent.as_ref().unwrap()["native_candidate"]["messages"]
@@ -1146,9 +1415,6 @@ mod tests {
                 assert!(!msgs
                     .iter()
                     .any(|m| m["parts"][0].as_str().unwrap_or("").contains("First")));
-            } else {
-                assert!(sent.as_ref().unwrap()["chat_id"].is_null());
-                assert_eq!(sent.as_ref().unwrap()["expected_account_id"], "acct-one");
             }
             if round == 1 {
                 let duplicate = crate::responses::handle_responses(
@@ -1370,12 +1636,28 @@ wire_api = "responses"
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok","project_id":"p-slow"})) })
             }
-            fn send_message(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+            fn send_message<'a>(
+                &'a self,
+                p: Value,
+                _events: Option<crate::cdp::LaneSender>,
+                _binding: Option<&'a crate::session::ThreadLease>,
+                mut stop: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> BoxFuture<'a, Result<Value>> {
                 let started = Arc::clone(&self.started);
                 Box::pin(async move {
                     started.notify_one();
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    Ok(json!({"state":"settled","assistant_text":"late","tool_calls":[]}))
+                    let wait = async {
+                        if let Some(stop) = &mut stop {
+                            let _ = stop.wait_for(|v| *v).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        _ = wait => self.stop_generation(json!({"lane_id":p["lane_id"]})).await,
+                        _ = tokio::time::sleep(Duration::from_secs(30)) =>
+                            Ok(json!({"state":"settled","assistant_text":"late","tool_calls":[]})),
+                    }
                 })
             }
             fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
@@ -1576,14 +1858,13 @@ wire_api = "responses"
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({})) })
             }
-            fn send_message(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({})) })
-            }
-            fn stream_message(
-                &self,
+            fn send_message<'a>(
+                &'a self,
                 _: Value,
-                _: crate::cdp::LaneSender,
-            ) -> BoxFuture<'_, Result<Value>> {
+                _events: Option<crate::cdp::LaneSender>,
+                _binding: Option<&'a crate::session::ThreadLease>,
+                _stop: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> BoxFuture<'a, Result<Value>> {
                 Box::pin(async { Ok(json!({})) })
             }
             fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
@@ -1641,6 +1922,7 @@ wire_api = "responses"
         })));
         let token = "tok-cat-1234567890abcdef";
         let model_cfg = config::ModelConfig {
+            compaction: None,
             reasoning_effort: "xhigh".to_owned(),
             ..Default::default()
         };
@@ -1774,14 +2056,10 @@ wire_api = "responses"
         assert_eq!(std::fs::read_to_string(&catalog_path).unwrap(), before_raw);
         assert!(live_set.read().unwrap().contains("gpt-6-2-thinking"));
 
-        // print-codex-profile emits model_catalog_json and model_reasoning_summary in both modes.
-        let standalone = format_codex_profile("127.0.0.1:4319", "gpt-6-2", &catalog_path);
-        assert!(standalone.contains("model_catalog_json = "));
-        assert!(standalone.contains("model-catalog.json"));
-        assert!(standalone.contains("model_reasoning_summary = \"auto\""));
         let profile = format_codex_profile("127.0.0.1:4319", "gpt-6-2", &catalog_path);
         assert!(!profile.contains("[profiles.chatgpt]"));
         assert!(profile.contains("model_catalog_json = "));
+        assert!(profile.contains("model-catalog.json"));
         assert!(profile.contains("model_reasoning_summary = \"auto\""));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1971,7 +2249,7 @@ wire_api = "responses"
     }
 
     #[tokio::test]
-    async fn responses_blocks_string_replay_and_disarms_cancel_after_settlement() {
+    async fn responses_blocks_string_replay_and_never_stops_after_settlement() {
         use axum::body::to_bytes;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2003,24 +2281,27 @@ wire_api = "responses"
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok","project_id":"p-slow"})) })
             }
-            fn send_message(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async {
-                    Ok(json!({
-                        "state": "settled",
-                        "chat_id": "conv-settled-1",
-                        "account_id": "acct-1",
-                        "remote_head": "head-settled-1",
-                        "assistant_text": "Done",
-                        "tool_calls": []
-                    }))
-                })
-            }
-            fn stream_message(
-                &self,
+            fn send_message<'a>(
+                &'a self,
                 p: Value,
-                _tx: crate::cdp::LaneSender,
-            ) -> BoxFuture<'_, Result<Value>> {
-                self.send_message(p)
+                _events: Option<crate::cdp::LaneSender>,
+                _binding: Option<&'a crate::session::ThreadLease>,
+                _stop: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> BoxFuture<'a, Result<Value>> {
+                Box::pin(async move {
+                    fixture_dispatch(
+                        &p,
+                        _binding,
+                        json!({
+                            "state": "settled",
+                            "chat_id": "conv-settled-1",
+                            "account_id": "acct-1",
+                            "remote_head": "head-settled-1",
+                            "assistant_text": "Done",
+                            "tool_calls": []
+                        }),
+                    )
+                })
             }
             fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"settled"})) })
@@ -2066,7 +2347,7 @@ wire_api = "responses"
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(
             !stopped.load(Ordering::Acquire),
-            "settled response must disarm CancelTurnGuard"
+            "settled response must not send a stop"
         );
         let replay_err = crate::responses::handle_responses(
             driver,
@@ -2093,6 +2374,7 @@ wire_api = "responses"
         let router = build_router(
             driver.clone(),
             config::ModelConfig {
+                compaction: None,
                 default: "gpt-6-2".to_owned(),
                 available: vec![
                     "gpt-6-2".to_owned(),
@@ -2678,12 +2960,61 @@ wire_api = "responses"
         assert_eq!(json_out[1]["content"][0]["text"].as_str().unwrap(), a_text);
     }
 
-    #[tokio::test]
-    async fn configured_sse_idle_aborts_stalled_stream_and_cancels_lane() {
+    #[tokio::test(start_paused = true)]
+    async fn delivery_deadline_preserves_cdp_identity_queued_after_owner_poll() {
+        let root = std::env::temp_dir().join(format!(
+            "deadline-identity-{}",
+            config::random_hex(8).unwrap()
+        ));
+        config::ensure_private_dir(&root).unwrap();
+        let threads = Arc::new(crate::session::ResponseThreadMap::open(&root).unwrap());
+        let driver = MockDriver::new(json!({"test_deadline_identity":true}));
+        let response = crate::responses::handle_responses_with_metadata(
+            driver,
+            &Default::default(),
+            &config::HistoryConfig {
+                auto_project: false,
+                ..Default::default()
+            },
+            &Default::default(),
+            threads.clone(),
+            Some("deadline-cdp".into()),
+            None,
+            None,
+            crate::stream::SSE_LIMIT + Duration::from_secs(1),
+            json!({"input":"synthetic identity test","stream":true}),
+        )
+        .await
+        .unwrap();
+        let received = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert!(std::str::from_utf8(&received)
+            .unwrap()
+            .contains("chatgpt_stream_limit"));
+        let key = "session:deadline-cdp";
+        tokio::time::timeout(Duration::from_secs(35), async {
+            while threads.lease(key).is_err() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(threads);
+        let reopened = crate::session::ResponseThreadMap::open(&root).unwrap();
+        let pending = reopened.get(key).unwrap().sending.unwrap();
+        assert!(pending.admitted);
+        assert_eq!(pending.parent.as_deref(), Some("actual-parent"));
+        assert_eq!(pending.chat_id.as_deref(), Some("exact-deadline-chat"));
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivery_deadlines_detach_without_stopping_lane() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         struct HangingDriver {
             stopped: Arc<AtomicBool>,
+            completion_after: Duration,
         }
         impl DriverBackend for HangingDriver {
             fn host_running(&self) -> BoxFuture<'_, bool> {
@@ -2710,20 +3041,22 @@ wire_api = "responses"
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok","project_id":"p-slow"})) })
             }
-            fn send_message(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    Ok(json!({"state":"settled"}))
-                })
-            }
-            fn stream_message(
-                &self,
-                _p: Value,
-                _tx: crate::cdp::LaneSender,
-            ) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    Ok(json!({"state":"settled"}))
+            fn send_message<'a>(
+                &'a self,
+                p: Value,
+                _events: Option<crate::cdp::LaneSender>,
+                binding: Option<&'a crate::session::ThreadLease>,
+                _stop: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> BoxFuture<'a, Result<Value>> {
+                Box::pin(async move {
+                    tokio::time::sleep(self.completion_after).await;
+                    fixture_dispatch(
+                        &p,
+                        binding,
+                        json!({"state":"settled",
+                        "chat_id":"idle-chat","assistant_text":"LATE",
+                        "remote_head":"fixture-head"}),
+                    )
                 })
             }
             fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
@@ -2751,38 +3084,69 @@ wire_api = "responses"
         }
 
         let stopped = Arc::new(AtomicBool::new(false));
-        let driver: Arc<dyn DriverBackend> = Arc::new(HangingDriver {
-            stopped: Arc::clone(&stopped),
-        });
-        let resp = crate::responses::handle_responses_with_metadata(
-            driver,
-            &Default::default(),
-            &Default::default(),
-            &Default::default(),
-            Arc::new(Default::default()),
-            None,
-            None,
-            None,
-            Duration::from_millis(80),
-            json!({"input": "Wait forever", "stream": true}),
-        )
-        .await
-        .unwrap();
-        let raw = String::from_utf8(
-            to_bytes(resp.into_body(), 1024 * 1024)
-                .await
+        for (deadline, idle, code) in [
+            (
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+                "chatgpt_stream_idle",
+            ),
+            (
+                crate::stream::SSE_LIMIT,
+                crate::stream::SSE_LIMIT + Duration::from_secs(1),
+                "chatgpt_stream_limit",
+            ),
+        ] {
+            let driver: Arc<dyn DriverBackend> = Arc::new(HangingDriver {
+                stopped: Arc::clone(&stopped),
+                completion_after: deadline + Duration::from_millis(100),
+            });
+            let threads = Arc::new(crate::session::ResponseThreadMap::default());
+            let resp = crate::responses::handle_responses_with_metadata(
+                driver,
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                threads.clone(),
+                Some("idle-fixture".to_owned()),
+                None,
+                None,
+                idle,
+                json!({"input": "Wait forever", "stream": true}),
+            )
+            .await
+            .unwrap();
+            let raw = String::from_utf8(
+                to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(raw.contains("response.failed"), "got: {raw}");
+            assert!(raw.contains(code), "got: {raw}");
+            assert!(threads
+                .get("session:idle-fixture")
                 .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(raw.contains("response.failed"), "got: {raw}");
-        assert!(raw.contains("chatgpt_stream_idle"), "got: {raw}");
-        assert!(raw.contains("no upstream event within 80ms"), "got: {raw}");
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(
-            stopped.load(Ordering::Acquire),
-            "idle timeout must cancel stalled upstream lane"
-        );
+                .sending
+                .is_some());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let row = threads.get("session:idle-fixture").unwrap();
+                    if row.sending.is_none() {
+                        assert_eq!(row.chat_id, "idle-chat");
+                        assert!(row.native.unwrap().output_unavailable);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                !stopped.load(Ordering::Acquire),
+                "delivery deadline must not cancel stalled upstream lane"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2847,7 +3211,7 @@ wire_api = "responses"
 
         // Proven pre-dispatch error (`executed: false`) clears pending marker so a retry works.
         let pre_err_driver = MockDriver::new(json!({
-            "state": "error",
+            "state": "rejected",
             "executed": false,
             "error": "local_rate_limit",
             "detail": "cooldown"
@@ -2867,7 +3231,9 @@ wire_api = "responses"
 
         // Uncertain error (without `executed: false`) preserves pending marker and blocks replay.
         let uncertain_driver = MockDriver::new(json!({
-            "state": "error",
+            "state": "unknown",
+            "remote_settled": true,
+            "assistant_text": "A draft cannot prove settlement.",
             "error": "backend_http_502",
             "detail": "gateway reset after send"
         }));
@@ -2946,16 +3312,26 @@ wire_api = "responses"
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok","project_id":"proj-dual"})) })
             }
-            fn send_message(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
-                *self.last_send.lock().unwrap() = Some(p);
-                Box::pin(async {
-                    Ok(json!({
-                        "state": "settled",
-                        "chat_id": "chat-app-1",
-                        "account_id": "acct-dual",
-                        "remote_head": "node-core-2",
-                        "assistant_text": "Continued cleanly"
-                    }))
+            fn send_message<'a>(
+                &'a self,
+                p: Value,
+                _events: Option<crate::cdp::LaneSender>,
+                _binding: Option<&'a crate::session::ThreadLease>,
+                _stop: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> BoxFuture<'a, Result<Value>> {
+                *self.last_send.lock().unwrap() = Some(p.clone());
+                Box::pin(async move {
+                    fixture_dispatch(
+                        &p,
+                        _binding,
+                        json!({
+                            "state": "settled",
+                            "chat_id": "chat-app-1",
+                            "account_id": "acct-dual",
+                            "remote_head": "node-core-2",
+                            "assistant_text": "Continued cleanly"
+                        }),
+                    )
                 })
             }
             fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
@@ -3135,7 +3511,13 @@ wire_api = "responses"
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { panic!("lookup must not create a project on these cases") })
             }
-            fn send_message(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+            fn send_message<'a>(
+                &'a self,
+                _: Value,
+                _events: Option<crate::cdp::LaneSender>,
+                _binding: Option<&'a crate::session::ThreadLease>,
+                _stop: Option<tokio::sync::watch::Receiver<bool>>,
+            ) -> BoxFuture<'a, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"settled"})) })
             }
             fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
@@ -3351,6 +3733,7 @@ wire_api = "responses"
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["state"], "rejected");
         assert_eq!(body["executed"], json!(false));
         assert_eq!(body["error"], json!("prompt_invalid"));
     }

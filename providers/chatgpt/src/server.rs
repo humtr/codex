@@ -25,6 +25,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) const MAX_RESPONSES_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Clone)]
 struct AppState {
     driver: Arc<dyn DriverBackend>,
@@ -90,9 +92,7 @@ pub fn build_router_with_threads(
         .route("/v1/models", get(v1_models))
         .route(
             "/v1/responses",
-            post(v1_responses).layer(DefaultBodyLimit::max(
-                crate::compaction::MAX_COMPACTION_BODY,
-            )),
+            post(v1_responses).layer(DefaultBodyLimit::max(MAX_RESPONSES_BODY_BYTES)),
         )
         .with_state(app_state);
 

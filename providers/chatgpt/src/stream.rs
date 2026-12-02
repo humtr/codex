@@ -1,15 +1,13 @@
 //! Linear 3-state Responses streaming (`Mutable` -> `Streaming` -> `Committed`),
-//! DIL-to-GFM projection, SSE framing, usage accounting, and lane cancellation.
+//! DIL-to-GFM projection, SSE framing and usage accounting.
 
 use crate::cdp::{StreamEvent, StreamItemKind};
-use crate::driver::DriverBackend;
 use crate::error::{ProviderError, Result};
 use axum::body::Bytes;
 use futures_util::Stream;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -20,44 +18,6 @@ pub const SSE_IDLE_MIN_SECS: u64 = 30;
 pub const SSE_IDLE_MAX_SECS: u64 = 2 * 60 * 60;
 pub const SSE_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
-
-pub struct CancelTurnGuard {
-    driver: Arc<dyn DriverBackend>,
-    lane_id: Option<String>,
-}
-
-impl CancelTurnGuard {
-    pub fn new(driver: Arc<dyn DriverBackend>, lane_id: String) -> Self {
-        Self {
-            driver,
-            lane_id: Some(lane_id),
-        }
-    }
-
-    pub fn disarm(&mut self) {
-        self.lane_id = None;
-    }
-
-    pub async fn cancel_now(&mut self) {
-        if let Some(lane_id) = self.lane_id.take() {
-            let _ = self
-                .driver
-                .stop_generation(json!({ "lane_id": lane_id }))
-                .await;
-        }
-    }
-}
-
-impl Drop for CancelTurnGuard {
-    fn drop(&mut self) {
-        if let Some(lane_id) = self.lane_id.take() {
-            let driver = Arc::clone(&self.driver);
-            tokio::spawn(async move {
-                let _ = driver.stop_generation(json!({ "lane_id": lane_id })).await;
-            });
-        }
-    }
-}
 
 pub struct MpscSseStream {
     pub rx: mpsc::Receiver<String>,
@@ -81,40 +41,6 @@ pub fn format_sse_frame(frame: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("message");
     format!("event: {event}\ndata: {frame}\n\n")
-}
-
-pub async fn send_frames(tx: &mpsc::Sender<String>, frames: Vec<Value>) -> bool {
-    for frame in frames {
-        if tx.send(format_sse_frame(&frame)).await.is_err() {
-            return false;
-        }
-    }
-    true
-}
-
-pub async fn send_frames_until(
-    tx: &mpsc::Sender<String>,
-    frames: Vec<Value>,
-    deadline: tokio::time::Instant,
-) -> bool {
-    for frame in frames {
-        match tokio::time::timeout_at(deadline, tx.send(format_sse_frame(&frame))).await {
-            Ok(Ok(())) => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
-pub async fn send_chunk_until(
-    tx: &mpsc::Sender<String>,
-    chunk: String,
-    deadline: tokio::time::Instant,
-) -> bool {
-    matches!(
-        tokio::time::timeout_at(deadline, tx.send(chunk)).await,
-        Ok(Ok(()))
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,9 +199,7 @@ impl TurnAssembly {
 
     pub fn apply_event(&mut self, event: StreamEvent) {
         match event {
-            StreamEvent::Activity
-            | StreamEvent::TurnCompleted { .. }
-            | StreamEvent::ChatIdentified { .. } => {}
+            StreamEvent::Activity => {}
             StreamEvent::Overflow => {
                 self.lane_overflowed = true;
             }
@@ -318,35 +242,6 @@ impl TurnAssembly {
                 "lane event queue exceeded its bounded capacity",
             ));
         }
-        let state = driver_res.get("state").and_then(Value::as_str);
-        if state == Some("error") {
-            let code = driver_res
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("driver_error");
-            let detail = driver_res
-                .get("detail")
-                .and_then(Value::as_str)
-                .unwrap_or("ChatGPT page driver failed");
-            let retry_after = driver_res
-                .get("retry_after")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            return Err(classify_driver_error(code, detail, retry_after));
-        }
-        if state == Some("in_progress") {
-            return Err(ProviderError::unavailable(
-                "chatgpt_response_in_progress",
-                "ChatGPT response did not finish within the wait budget",
-            ));
-        }
-        if state == Some("stopped") {
-            return Err(ProviderError::unavailable(
-                "chatgpt_generation_stopped",
-                "ChatGPT generation was stopped before completion",
-            ));
-        }
-
         // Drop all uncommitted drafts; only settled authoritative items enter final output.
         self.items.retain(|item| {
             item.state != ContentState::Mutable
@@ -461,40 +356,11 @@ impl TurnAssembly {
             item.state == ContentState::Committed
                 && matches!(&item.content, AssembledContent::Answer(t) if !t.is_empty())
         });
-        if !has_answer {
-            if driver_res
-                .get("output_unavailable")
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                return Err(ProviderError::unavailable(
-                    "chatgpt_output_unavailable",
-                    "ChatGPT turn completed without a publishable final answer",
-                ));
-            }
-            // Legacy fixture compatibility: when `items` had no explicit output_unavailable flag
-            // and a genuine reasoning summary exists, expose it; otherwise fail closed.
-            let summary_text: String = self
-                .items
-                .iter()
-                .filter_map(|item| match &item.content {
-                    AssembledContent::ReasoningSummary(t) if !t.is_empty() => Some(t.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if summary_text.is_empty() {
-                return Err(ProviderError::unavailable(
-                    "chatgpt_output_unavailable",
-                    "ChatGPT turn completed without a publishable final answer",
-                ));
-            }
-            self.upsert_text(
-                live_id.unwrap_or_else(|| "settled_answer_fallback".to_owned()),
-                StreamItemKind::Answer,
-                summary_text,
-                ContentState::Committed,
-            );
+        if !has_answer || driver_res["output_unavailable"] == true {
+            return Err(ProviderError::unavailable(
+                "chatgpt_output_unavailable",
+                "ChatGPT turn completed without a publishable final answer",
+            ));
         }
 
         Ok(())

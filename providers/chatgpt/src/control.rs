@@ -386,11 +386,23 @@ fn pre_dispatch_bad_request(code: &str, detail: &str) -> (StatusCode, Json<Value
     (
         StatusCode::BAD_REQUEST,
         Json(json!({
-            "state": "error",
+            "state": "rejected",
             "executed": false,
             "error": code,
             "detail": detail,
         })),
+    )
+}
+
+fn control_user_uuid(lane: &str) -> String {
+    let hex = crate::session::sha256_hex(format!("control-user-v1:{lane}").as_bytes());
+    format!(
+        "{}-{}-4{}-8{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[13..16],
+        &hex[17..20],
+        &hex[20..32]
     )
 }
 
@@ -481,21 +493,26 @@ async fn send_message(
     } else {
         (None, requested_effort)
     };
+    let lane = match body["lane_id"].as_str() {
+        Some(lane) => lane.to_owned(),
+        None => format!("lane_{}", crate::config::random_hex(16)?),
+    };
     let mut payload = json!({
-        "lane_id": body.get("lane_id"),
+        "lane_id": lane,
+        "user_message_id": control_user_uuid(&lane),
         "chat_id": body.get("chat_id"),
         "project_id": body.get("project_id"),
         "expected_account_id": body.get("expected_account_id"),
         "prompt": prompt,
         "model": wire_model,
         "reasoning_effort": wire_effort,
-        "wait_ms": wait_ms,
-        "orch_wake": body["orch_wake"] == true
+        "wait_ms": wait_ms
     });
     if let Some(eh) = body.get("expected_head").and_then(Value::as_str) {
         payload["expected_head"] = json!(eh);
     }
-    let res = st.driver.send_message(payload).await?;
+    let res = st.driver.send_message(payload, None, None, None).await?;
+    crate::driver::parse_turn_outcome(&res)?;
     Ok((StatusCode::OK, Json(res)))
 }
 
@@ -538,21 +555,40 @@ async fn observe_chat(
             ));
         }
     }
-    Ok(Json(
-        st.driver
-            .observe_chat(json!({
-                "chat_id": body.get("chat_id"),
-                "lane_id": body.get("lane_id"),
-                "local_only": body["local_only"] == true
-            }))
-            .await?,
-    ))
+    let mut params = json!({
+        "chat_id": body.get("chat_id"), "lane_id": body.get("lane_id"),
+        "local_only": body["local_only"] == true
+    });
+    for key in [
+        "account_id",
+        "project_id",
+        "user_message_id",
+        "parent_message_id",
+    ] {
+        if let Some(value) = body.get(key) {
+            if !value.is_null() && !value.as_str().is_some_and(is_safe_control_id) {
+                return Err(ProviderError::bad_request(
+                    "invalid_operation_identity",
+                    "invalid operation identity",
+                ));
+            }
+            params[key] = value.clone();
+        }
+    }
+    // A plain control send's anchor is stable for its caller-owned lane.
+    if params["user_message_id"].is_null() && params["parent_message_id"].is_string() {
+        if let Some(lane) = params["lane_id"].as_str() {
+            params["user_message_id"] = json!(control_user_uuid(lane));
+        }
+    }
+    Ok(Json(st.driver.observe_chat(params).await?))
 }
 
 #[derive(Deserialize, Default)]
 struct StopGenerationBody {
     chat_id: Option<String>,
     lane_id: Option<String>,
+    account_id: Option<String>,
     all: Option<bool>,
 }
 
@@ -579,11 +615,22 @@ async fn stop_generation(
             ));
         }
     }
+    if body
+        .account_id
+        .as_deref()
+        .is_some_and(|id| !is_safe_control_id(id))
+    {
+        return Err(ProviderError::bad_request(
+            "invalid_account_id",
+            "invalid account_id",
+        ));
+    }
     Ok(Json(
         st.driver
             .stop_generation(json!({
                 "chat_id": body.chat_id,
                 "lane_id": body.lane_id,
+                "account_id": body.account_id,
                 "all": body.all.unwrap_or(false),
             }))
             .await?,

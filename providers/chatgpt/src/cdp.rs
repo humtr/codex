@@ -20,7 +20,6 @@ const MAX_LANE_MUTABLE_IDS: usize = 256;
 const MAX_LANE_MUTABLE_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub const ORCH_WAKE_BINDING: &str = "__termuxOrchWake";
 pub const STREAM_BINDING: &str = "__termuxChatGptStream";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -60,22 +59,37 @@ pub enum StreamEvent {
         #[serde(default)]
         native_recipient: Option<String>,
     },
-    ChatIdentified {
+}
+
+/// Non-presentation identity events at the original dispatch boundary.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IdentityEvent {
+    Reserved {
+        token: String,
+    },
+    Admission {
+        token: String,
+        identity: crate::session::DispatchIdentity,
+    },
+    ConversationIdentity {
+        token: String,
         chat_id: String,
     },
-    TurnCompleted {
-        #[serde(default)]
-        chat_id: Option<String>,
-        #[serde(default)]
-        message_id: Option<String>,
-    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BindingEvent {
+    Identity(IdentityEvent),
+    Stream(StreamEvent),
 }
 
 #[derive(Deserialize)]
 struct BindingUpdate {
     lane_id: String,
     #[serde(flatten)]
-    event: StreamEvent,
+    event: BindingEvent,
 }
 
 #[derive(Default)]
@@ -230,9 +244,7 @@ impl LaneSender {
                 q.committed_bytes += event_bytes;
                 q.committed.push_back(event);
             }
-            StreamEvent::ToolCall { .. }
-            | StreamEvent::TurnCompleted { .. }
-            | StreamEvent::ChatIdentified { .. } => {
+            StreamEvent::ToolCall { .. } => {
                 let event_bytes =
                     serde_json::to_vec(&event).map_or(usize::MAX, |bytes| bytes.len());
                 if q.committed.len() >= MAX_LANE_COMMITTED_EVENTS
@@ -326,7 +338,20 @@ impl Drop for LaneReceiver {
     }
 }
 
-type StreamRoutes = Arc<Mutex<BTreeMap<(String, String), LaneSender>>>;
+struct RouteTarget {
+    progress: Option<LaneSender>,
+    identity: Option<mpsc::Sender<IdentityEvent>>,
+}
+
+impl RouteTarget {
+    fn close(&self) {
+        if let Some(progress) = &self.progress {
+            progress.close();
+        }
+    }
+}
+
+type StreamRoutes = Arc<Mutex<BTreeMap<(String, String), RouteTarget>>>;
 
 pub struct StreamRoute {
     routes: StreamRoutes,
@@ -350,14 +375,11 @@ struct CdpCommand {
     reply: oneshot::Sender<Result<Value>>,
 }
 
-type WakeRoute = Arc<Mutex<Option<(String, mpsc::Sender<()>)>>>;
-
 #[derive(Clone)]
 pub struct CdpClient {
     tx: mpsc::Sender<CdpCommand>,
     pub generation: Arc<str>,
     streams: StreamRoutes,
-    orch_wake: WakeRoute,
 }
 
 impl CdpClient {
@@ -371,8 +393,6 @@ impl CdpClient {
 
         let streams = StreamRoutes::default();
         let routes = Arc::clone(&streams);
-        let orch_wake = WakeRoute::default();
-        let wake_route = Arc::clone(&orch_wake);
         let reader_task = tokio::spawn(async move {
             let mut br = BufReader::new(reader);
             loop {
@@ -453,17 +473,6 @@ impl CdpClient {
                                 }
                             }
                         } else if msg["method"] == "Runtime.bindingCalled"
-                            && msg["params"]["name"] == ORCH_WAKE_BINDING
-                            && msg["params"]["payload"] == "settled"
-                        {
-                            if let Ok(route) = wake_route.lock() {
-                                if let Some((session, wake)) = &*route {
-                                    if msg["sessionId"].as_str() == Some(session) {
-                                        let _ = wake.try_send(());
-                                    }
-                                }
-                            }
-                        } else if msg["method"] == "Runtime.bindingCalled"
                             && msg["params"]["name"] == STREAM_BINDING
                         {
                             let sid = msg["sessionId"].as_str();
@@ -472,8 +481,19 @@ impl CdpClient {
                             if let (Some(sid), Some(payload)) = (sid, payload) {
                                 if let Ok(update) = serde_json::from_str::<BindingUpdate>(payload) {
                                     if let Ok(routes) = routes.lock() {
-                                        if let Some(sender) = routes.get(&(sid.to_owned(), update.lane_id)) {
-                                            sender.send_nonblocking(update.event);
+                                        if let Some(route) = routes.get(&(sid.to_owned(), update.lane_id)) {
+                                            match update.event {
+                                                BindingEvent::Identity(event) => {
+                                                    if let Some(tx) = &route.identity {
+                                                        let _ = tx.try_send(event);
+                                                    }
+                                                }
+                                                BindingEvent::Stream(event) => {
+                                                    if let Some(tx) = &route.progress {
+                                                        tx.send_nonblocking(event);
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -501,13 +521,6 @@ impl CdpClient {
             tx,
             generation: generation.into(),
             streams,
-            orch_wake,
-        }
-    }
-
-    pub fn route_orch_wake(&self, session: &str, wake: mpsc::Sender<()>) {
-        if let Ok(mut route) = self.orch_wake.lock() {
-            *route = Some((session.to_owned(), wake));
         }
     }
 
@@ -515,7 +528,8 @@ impl CdpClient {
         &self,
         session: &str,
         lane: &str,
-        sender: LaneSender,
+        progress: Option<LaneSender>,
+        identity: Option<mpsc::Sender<IdentityEvent>>,
     ) -> Result<StreamRoute> {
         let key = (session.to_owned(), lane.to_owned());
         let mut routes = self.streams.lock().map_err(|_| {
@@ -527,7 +541,7 @@ impl CdpClient {
                 "duplicate CDP stream route",
             ));
         }
-        routes.insert(key.clone(), sender);
+        routes.insert(key.clone(), RouteTarget { progress, identity });
         Ok(StreamRoute {
             routes: Arc::clone(&self.streams),
             key,
@@ -762,7 +776,9 @@ mod tests {
         let (reader, writer) = tokio::io::split(pipe);
         let client = CdpClient::from_pipe(reader, writer, "test".to_owned());
         let (tx, mut rx) = lane_channel();
-        let _route = client.route_stream("session", "lane", tx).unwrap();
+        let _route = client
+            .route_stream("session", "lane", Some(tx), None)
+            .unwrap();
         for (session, lane, text) in [
             ("wrong", "lane", "wrong session"),
             ("session", "wrong", "wrong lane"),
@@ -825,10 +841,6 @@ mod tests {
             committed: true,
             streamable: false,
         }));
-        assert!(tx_a.send_nonblocking(StreamEvent::TurnCompleted {
-            chat_id: Some("c1".to_owned()),
-            message_id: Some("m1".to_owned()),
-        }));
         assert!(tx_b.send_nonblocking(StreamEvent::ItemUpsert {
             item_id: "answer:b".to_owned(),
             item_kind: StreamItemKind::Answer,
@@ -873,10 +885,6 @@ mod tests {
                     text: "final".to_owned(),
                     committed: true,
                     streamable: false,
-                },
-                StreamEvent::TurnCompleted {
-                    chat_id: Some("c1".to_owned()),
-                    message_id: Some("m1".to_owned()),
                 },
             ]
         );

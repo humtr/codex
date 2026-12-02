@@ -1,9 +1,8 @@
 //! Lightweight persistent per-session store (`bindings/<sha256(key)>.json`),
-//! per-session single-flight leasing, pending-send boundary, live
-//! project lookup, and active MCP connector cache.
+//! per-session single-flight leasing, pending-send boundary, and live project lookup.
 
 use crate::config::random_hex;
-use crate::driver::DriverBackend;
+use crate::driver::{DriverBackend, TurnOutcome};
 use crate::error::{ProviderError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,16 +13,16 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub const MAX_RESPONSE_THREADS: usize = 256;
 pub const THREAD_SCHEMA_VERSION: u32 = 4;
 const MAX_ROW_BYTES: usize = 16 * 1024;
 const MAX_TOTAL_BYTES: usize = 1_048_576;
-const CONNECTOR_CACHE_TTL: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub use crate::chatgpt_control::DispatchIdentity;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSend {
     pub lane_id: String,
     #[serde(default)]
@@ -33,25 +32,53 @@ pub struct PendingSend {
     #[serde(default)]
     pub chat_id: Option<String>,
     #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub core_thread_id: Option<String>,
+    #[serde(default)]
+    pub admitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_window: Option<u64>,
+    #[serde(default)]
     pub input_len: usize,
     #[serde(default)]
     pub input_sha256: [u8; 32],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff_window: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HandoffResult {
-    pub window: u64,
-    pub lane: String,
-    pub chat_id: String,
+impl PendingSend {
+    fn accepts_identity(&self, identity: &DispatchIdentity, previous_chat: &str) -> bool {
+        self.user_message_id.as_deref() == Some(identity.user_message_id.as_str())
+            && self.project_id == identity.project_id
+            && if self.admitted {
+                self.account_id.as_deref() == Some(identity.account_id.as_str())
+                    && self.parent.as_deref() == Some(identity.parent_message_id.as_str())
+                    && self
+                        .chat_id
+                        .as_ref()
+                        .is_none_or(|id| identity.chat_id.as_ref() == Some(id))
+                    && !(self.chat_id.is_none()
+                        && identity.chat_id.as_deref() == Some(previous_chat))
+            } else {
+                self.chat_id == identity.chat_id
+                    && self
+                        .account_id
+                        .as_ref()
+                        .is_none_or(|id| id == &identity.account_id)
+            }
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadBinding {
     pub response_id: String,
     #[serde(default)]
     pub remote_head: Option<String>,
+    #[serde(default)]
+    pub user_message_id: Option<String>,
+    #[serde(default)]
+    pub parent_message_id: Option<String>,
     #[serde(default)]
     pub request_input_len: usize,
     #[serde(default)]
@@ -60,7 +87,16 @@ pub struct ThreadBinding {
     pub output_unavailable: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffResult {
+    pub window: u64,
+    pub lane: String,
+    // An empty destination records a terminal unsuccessful handoff. Schema 4
+    // stores a string here so release 91 can still open the binding on rollback.
+    pub chat_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadEntry {
     pub chat_id: String,
     #[serde(default)]
@@ -81,6 +117,43 @@ pub struct ThreadEntry {
     pub handoff: Option<HandoffResult>,
 }
 
+impl ThreadEntry {
+    fn chat_claims(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        [
+            (!self.chat_id.is_empty())
+                .then_some((self.chat_id.as_str(), self.account_id.as_deref())),
+            self.sending.as_ref().and_then(|p| {
+                p.chat_id
+                    .as_deref()
+                    .map(|chat| (chat, p.account_id.as_deref()))
+            }),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn core_claims(&self) -> impl Iterator<Item = &str> {
+        [
+            self.core_thread_id.as_deref(),
+            self.sending
+                .as_ref()
+                .and_then(|p| p.core_thread_id.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn conflicts_with(&self, other: &Self) -> bool {
+        self.core_claims()
+            .any(|core| other.core_claims().any(|id| id == core))
+            || self.chat_claims().any(|(chat, account)| {
+                other.chat_claims().any(|(id, owner)| {
+                    chat == id && (account.is_none() || owner.is_none() || account == owner)
+                })
+            })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct RowFile {
     schema_version: u32,
@@ -88,15 +161,17 @@ struct RowFile {
     entry: ThreadEntry,
 }
 
-#[derive(Default)]
-struct ConnectorCache {
-    fetched_at: Option<Instant>,
-    names: Vec<String>,
-}
-
 struct RowStore {
     bindings_dir: PathBuf,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for RowStore {
+    fn drop(&mut self) {
+        // End this owner's lease even if a transient child inherited the
+        // open file description during fork before close-on-exec.
+        unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 #[derive(Default)]
@@ -105,12 +180,240 @@ pub struct ResponseThreadMap {
     corrupt_hashes: Mutex<HashSet<String>>,
     active: Mutex<HashSet<String>>,
     project_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    connectors: Mutex<ConnectorCache>,
-    connector_lock: AsyncMutex<()>,
     store: Option<RowStore>,
 }
 
 pub struct ThreadLease(Arc<ResponseThreadMap>, String);
+
+impl ThreadLease {
+    pub fn entry(&self) -> Option<ThreadEntry> {
+        self.0.get(&self.1)
+    }
+
+    /// Persist a pending-send marker before dispatching to AppHost.
+    pub fn mark_sending(&self, pending: PendingSend) -> Result<()> {
+        let Self(store, key) = self;
+        store.update_key(
+            key,
+            |existing| {
+                let mut entry = existing.cloned().unwrap_or_default();
+                if entry.sending.is_some() {
+                    return Err(conflict(
+                        "response_pending_unknown",
+                        "previous transmission is unresolved",
+                    ));
+                }
+                if entry.core_thread_id.is_some()
+                    && pending.core_thread_id.is_some()
+                    && entry.core_thread_id != pending.core_thread_id
+                {
+                    return Err(conflict(
+                        "binding_conflict",
+                        "Core thread binding is write-once",
+                    ));
+                }
+                entry.sending = Some(pending);
+                Ok(Some(entry))
+            },
+            |path| File::open(path)?.sync_all(),
+        )
+    }
+
+    /// Record exact native identity at the dispatch gate and refine it when
+    /// the same operation first receives its conversation ID. Never regress
+    /// a confirmed identity or borrow the predecessor's chat.
+    pub fn refine_identity(&self, lane: &str, identity: &DispatchIdentity) -> Result<()> {
+        let Self(store, key) = self;
+        if !identity.valid() {
+            return Err(conflict(
+                "dispatch_identity_invalid",
+                "native dispatch identity is incomplete",
+            ));
+        }
+        store.update_key(
+            key,
+            |existing| {
+                let mut entry = existing.cloned().ok_or_else(|| {
+                    conflict("response_pending_unknown", "missing original intent")
+                })?;
+                let p = entry
+                    .sending
+                    .as_mut()
+                    .filter(|p| p.lane_id == lane)
+                    .ok_or_else(|| {
+                        conflict("response_pending_unknown", "different pending lane")
+                    })?;
+                if !p.accepts_identity(identity, &entry.chat_id) {
+                    return Err(conflict(
+                        "dispatch_identity_changed",
+                        "native dispatch differs from original intent",
+                    ));
+                }
+                p.chat_id = identity.chat_id.clone();
+                p.account_id = Some(identity.account_id.clone());
+                p.parent = Some(identity.parent_message_id.clone());
+                p.admitted = true;
+                Ok(Some(entry))
+            },
+            |path| File::open(path)?.sync_all(),
+        )
+    }
+
+    /// Clear a pending-send marker ONLY when pre-dispatch rejection is proven for the same lane.
+    pub fn reject_pending(&self, lane_id: &str, result: &Value) -> Result<()> {
+        if TurnOutcome::parse(result) != Ok(TurnOutcome::Rejected) || result["lane_id"] != lane_id {
+            return Err(conflict(
+                "response_pending_unknown",
+                "no exact nonexecution proof",
+            ));
+        }
+        let Self(store, key) = self;
+        store.update_key(
+            key,
+            |existing| {
+                let Some(mut entry) = existing.cloned() else {
+                    return Err(conflict(
+                        "response_pending_unknown",
+                        "original pending row missing",
+                    ));
+                };
+                if !entry.sending.as_ref().is_some_and(|p| {
+                    p.lane_id == lane_id
+                        && (!p.admitted
+                            || DispatchIdentity::read(result, lane_id)
+                                .is_some_and(|id| p.accepts_identity(&id, &entry.chat_id)))
+                }) {
+                    return Err(conflict(
+                        "response_pending_unknown",
+                        "rejection contradicts original intent",
+                    ));
+                }
+                entry.sending = None;
+                if entry.chat_id.is_empty()
+                    && entry.sending.is_none()
+                    && entry.core_thread_id.is_none()
+                {
+                    Ok(None)
+                } else {
+                    Ok(Some(entry))
+                }
+            },
+            |path| File::open(path)?.sync_all(),
+        )
+    }
+
+    /// The only terminal write for a submitted ordinary Responses operation.
+    /// Live delivery and recovery both compare the exact original intent.
+    pub fn commit_pending(
+        &self,
+        lane: &str,
+        result: &Value,
+        output: Option<&[Value]>,
+    ) -> Result<ThreadEntry> {
+        let Self(store, key) = self;
+        store.check_key_health(key)?;
+        if !TurnOutcome::parse(result).is_ok_and(TurnOutcome::terminal) || result["lane_id"] != lane
+        {
+            return Err(conflict(
+                "response_pending_unknown",
+                "result is not terminal for the original lane",
+            ));
+        }
+        let identity = DispatchIdentity::from_result(result, lane).ok_or_else(|| {
+            conflict(
+                "dispatch_identity_invalid",
+                "terminal identity is incomplete or invalid",
+            )
+        })?;
+        let chat = identity.chat_id.as_ref().ok_or_else(|| {
+            conflict(
+                "dispatch_identity_invalid",
+                "terminal conversation is unknown",
+            )
+        })?;
+        let mut guard = store.entries.lock().map_err(|_| {
+            ProviderError::internal("response_thread_map_write", "thread map lock poisoned")
+        })?;
+        let entry = guard
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, e)| e)
+            .ok_or_else(|| conflict("response_pending_unknown", "original pending row missing"))?;
+        let p = entry
+            .sending
+            .as_ref()
+            .filter(|p| p.lane_id == lane && p.admitted)
+            .ok_or_else(|| {
+                conflict(
+                    "response_pending_unknown",
+                    "original admission is not proven",
+                )
+            })?;
+        if !p.accepts_identity(&identity, &entry.chat_id) {
+            return Err(conflict(
+                "dispatch_identity_changed",
+                "terminal result contradicts original admission",
+            ));
+        }
+        let settled = matches!(TurnOutcome::parse(result), Ok(TurnOutcome::Settled));
+        let handoff = p
+            .handoff_window
+            .map(|window| HandoffResult {
+                window,
+                lane: lane.to_owned(),
+                chat_id: if settled { chat.clone() } else { String::new() },
+            })
+            .or_else(|| entry.handoff.clone());
+        if p.handoff_window.is_some() && !settled {
+            let next = ThreadEntry {
+                sending: None,
+                handoff,
+                ..entry.clone()
+            };
+            store.persist_locked(&mut guard, key, Some(next.clone()), |path| {
+                File::open(path)?.sync_all()
+            })?;
+            return Ok(next);
+        }
+        let core = p
+            .core_thread_id
+            .clone()
+            .or_else(|| entry.core_thread_id.clone());
+        let remote_head = result["remote_head"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(str::to_owned);
+        // The native acknowledgement of a handoff is absent from Core's transcript.
+        let projected = if p.handoff_window.is_some() {
+            &[]
+        } else {
+            output.unwrap_or_default()
+        };
+        let next = ThreadEntry {
+            chat_id: chat.clone(),
+            account_id: Some(identity.account_id),
+            project_id: identity.project_id,
+            core_thread_id: core,
+            input_len: p.input_len + projected.len(),
+            prefix_sha256: prefix_extend(p.input_sha256, projected),
+            native: Some(ThreadBinding {
+                response_id: lane.to_owned(),
+                remote_head,
+                user_message_id: Some(identity.user_message_id),
+                parent_message_id: Some(identity.parent_message_id),
+                request_input_len: p.input_len,
+                request_input_sha256: p.input_sha256,
+                output_unavailable: output.is_none() && p.handoff_window.is_none(),
+            }),
+            sending: None,
+            handoff,
+        };
+        store.persist_locked(&mut guard, key, Some(next.clone()), |path| {
+            File::open(path)?.sync_all()
+        })?;
+        Ok(next)
+    }
+}
 
 impl Drop for ThreadLease {
     fn drop(&mut self) {
@@ -244,12 +547,7 @@ fn check_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn write_row_atomic(
-    bindings_dir: &Path,
-    key: &str,
-    entry: &ThreadEntry,
-    sync_directory: impl FnOnce(&Path) -> io::Result<()>,
-) -> Result<()> {
+fn write_row_atomic(bindings_dir: &Path, key: &str, entry: &ThreadEntry) -> Result<()> {
     let bytes = serde_json::to_vec(&RowFile {
         schema_version: THREAD_SCHEMA_VERSION,
         key: key.to_owned(),
@@ -285,8 +583,7 @@ fn write_row_atomic(
             err.to_string(),
         ));
     }
-    sync_directory(bindings_dir)
-        .map_err(|err| ProviderError::internal("response_thread_map_sync", err.to_string()))
+    Ok(())
 }
 
 fn conflict(code: &'static str, detail: impl Into<String>) -> ProviderError {
@@ -305,25 +602,28 @@ fn serialized_row_size(key: &str, entry: &ThreadEntry) -> usize {
     .unwrap_or(MAX_ROW_BYTES + 1)
 }
 
-fn total_row_bytes(bindings_dir: &Path, exclude_key: Option<&str>) -> usize {
-    let exclude_name = exclude_key.map(|k| format!("{}.json", sha256_hex(k.as_bytes())));
-    fs::read_dir(bindings_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|de| {
-            de.file_name().to_str().is_some_and(|n| {
-                !n.starts_with('.') && n.ends_with(".json") && exclude_name.as_deref() != Some(n)
-            })
-        })
-        .filter_map(|de| de.metadata().ok().map(|m| m.len() as usize))
-        .sum()
+fn row_usage(bindings_dir: &Path, exclude_key: &str) -> io::Result<(usize, usize)> {
+    let exclude_name = format!("{}.json", sha256_hex(exclude_key.as_bytes()));
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for de in fs::read_dir(bindings_dir)? {
+        let de = de?;
+        if de
+            .file_name()
+            .to_str()
+            .is_some_and(|n| !n.starts_with('.') && n.ends_with(".json") && n != exclude_name)
+        {
+            count += 1;
+            bytes = bytes.saturating_add(de.metadata()?.len() as usize);
+        }
+    }
+    Ok((count, bytes))
 }
 
-fn remove_row_file(bindings_dir: &Path, key: &str) {
+fn remove_row_file(bindings_dir: &Path, key: &str) -> Result<()> {
     let path = bindings_dir.join(format!("{}.json", sha256_hex(key.as_bytes())));
-    let _ = fs::remove_file(path);
+    fs::remove_file(path)
+        .map_err(|err| ProviderError::internal("response_thread_map_write", err.to_string()))
 }
 
 impl ResponseThreadMap {
@@ -370,11 +670,10 @@ impl ResponseThreadMap {
     }
 
     pub fn core_key(&self, core: &str) -> Option<String> {
-        self.entries
-            .lock()
-            .ok()?
+        let guard = self.entries.lock().ok()?;
+        guard
             .iter()
-            .find(|(_, row)| row.core_thread_id.as_deref() == Some(core))
+            .find(|(_, entry)| entry.core_claims().any(|id| id == core))
             .map(|(key, _)| key.clone())
     }
 
@@ -427,6 +726,19 @@ impl ResponseThreadMap {
         let mut guard = self.entries.lock().map_err(|_| {
             ProviderError::internal("response_thread_map_write", "thread map lock poisoned")
         })?;
+        if guard.iter().any(|(_, entry)| {
+            entry.sending.as_ref().is_some_and(|p| {
+                p.chat_id.as_deref() == Some(chat_id)
+                    && (live_account.is_none()
+                        || p.account_id.is_none()
+                        || p.account_id.as_deref() == live_account)
+            })
+        }) {
+            return Err(conflict(
+                "response_pending_unknown",
+                "chat belongs to an unresolved original operation",
+            ));
+        }
         let existing_chat = guard
             .iter()
             .rev()
@@ -440,7 +752,7 @@ impl ResponseThreadMap {
         let existing_core = guard
             .iter()
             .rev()
-            .find(|(_, e)| e.core_thread_id.as_deref() == Some(new_core))
+            .find(|(_, e)| e.core_claims().any(|id| id == new_core))
             .cloned();
         if existing_chat.is_none() && self.corrupt_row_count() > 0 {
             return Err(conflict(
@@ -502,9 +814,32 @@ impl ResponseThreadMap {
         }
 
         let mut next = current_entry.cloned().unwrap_or_default();
-        let key = existing_chat
-            .map(|(k, _)| k)
-            .unwrap_or_else(|| format!("session:{new_core}"));
+        let key = match existing_chat {
+            Some((key, _)) => key,
+            None => {
+                let key = format!("session:{new_core}");
+                if guard.iter().any(|(k, _)| k == &key) {
+                    return Err(conflict(
+                        "binding_conflict",
+                        "Core session row already belongs to another binding",
+                    ));
+                }
+                key
+            }
+        };
+        if self
+            .active
+            .lock()
+            .map_err(|_| {
+                ProviderError::internal("response_thread_map_lock", "thread lease lock poisoned")
+            })?
+            .contains(&key)
+        {
+            return Err(conflict(
+                "response_thread_busy",
+                "cannot change an active Core session binding",
+            ));
+        }
         self.check_key_health(&key)?;
         next.chat_id = chat_id.to_owned();
         next.account_id = live_account
@@ -516,6 +851,8 @@ impl ResponseThreadMap {
             next.native = Some(ThreadBinding {
                 response_id: String::new(),
                 remote_head: live_head.map(str::to_owned),
+                user_message_id: None,
+                parent_message_id: None,
                 request_input_len: 0,
                 request_input_sha256: [0; 32],
                 output_unavailable: false,
@@ -552,7 +889,8 @@ impl ResponseThreadMap {
             let mut total_bytes = 0usize;
 
             let mut files: Vec<_> = fs::read_dir(&bindings_dir)?
-                .filter_map(|res| res.ok())
+                .collect::<io::Result<Vec<_>>>()?
+                .into_iter()
                 .filter(|de| {
                     de.file_name()
                         .to_str()
@@ -560,6 +898,19 @@ impl ResponseThreadMap {
                 })
                 .collect();
             files.sort_by_key(|de| de.file_name());
+            if files.len() > MAX_RESPONSE_THREADS {
+                return Err(io::Error::other(
+                    "binding directory exceeds row capacity; no rows discarded",
+                ));
+            }
+            if files.iter().try_fold(0u64, |sum, de| {
+                de.metadata().map(|m| sum.saturating_add(m.len()))
+            })? > MAX_TOTAL_BYTES as u64
+            {
+                return Err(io::Error::other(
+                    "binding directory exceeds byte capacity; no rows discarded",
+                ));
+            }
 
             for de in files {
                 let path = de.path();
@@ -592,9 +943,14 @@ impl ResponseThreadMap {
                 };
                 match load_row() {
                     Ok(row) => {
-                        if (!row.entry.chat_id.is_empty() || row.entry.sending.is_some())
-                            && entries.len() < MAX_RESPONSE_THREADS
-                        {
+                        if !row.entry.chat_id.is_empty() || row.entry.sending.is_some() {
+                            if entries.iter().any(|(_, entry): &(String, ThreadEntry)| {
+                                row.entry.conflicts_with(entry)
+                            }) {
+                                return Err(io::Error::other(
+                                    "conflicting stored chat/Core bindings",
+                                ));
+                            }
                             entries.push_back((row.key, row.entry));
                         }
                     }
@@ -607,60 +963,11 @@ impl ResponseThreadMap {
             Ok(Self {
                 entries: Mutex::new(entries),
                 corrupt_hashes: Mutex::new(corrupt_hashes),
-                store: Some(RowStore {
-                    bindings_dir,
-                    _lock: lock,
-                }),
+                store: Some(RowStore { bindings_dir, lock }),
                 ..Self::default()
             })
         };
         open().map_err(|err| ProviderError::internal("response_thread_map_open", err.to_string()))
-    }
-
-    /// Persist a pending-send marker before dispatching to AppHost.
-    pub fn mark_sending(&self, key: &str, pending: PendingSend) -> Result<()> {
-        self.check_key_health(key)?;
-        self.update_key(
-            key,
-            |existing| {
-                let mut entry = existing.cloned().unwrap_or_default();
-                if let Some(prev) = &entry.sending {
-                    if prev.lane_id != pending.lane_id {
-                        return Err(ProviderError::unavailable(
-                            "response_pending_unknown",
-                            "previous transmission on this session is unresolved; inspect remote chat before sending again",
-                        ));
-                    }
-                }
-                entry.sending = Some(pending);
-                Ok(Some(entry))
-            },
-            |path| File::open(path)?.sync_all(),
-        )
-    }
-
-    /// Clear a pending-send marker ONLY when pre-dispatch rejection is proven for the same lane.
-    pub fn clear_sending(&self, key: &str, lane_id: &str) -> Result<()> {
-        self.update_key(
-            key,
-            |existing| {
-                let Some(mut entry) = existing.cloned() else {
-                    return Ok(None);
-                };
-                if entry.sending.as_ref().is_some_and(|p| p.lane_id == lane_id) {
-                    entry.sending = None;
-                }
-                if entry.chat_id.is_empty()
-                    && entry.sending.is_none()
-                    && entry.core_thread_id.is_none()
-                {
-                    Ok(None)
-                } else {
-                    Ok(Some(entry))
-                }
-            },
-            |path| File::open(path)?.sync_all(),
-        )
     }
 
     /// Resolve a ChatGPT Project ID by name live from the active account (no stale in-memory
@@ -798,59 +1105,7 @@ impl ResponseThreadMap {
         Ok(Some(pid))
     }
 
-    /// Best-effort cached discovery of active custom MCP connector names for the
-    /// one-turn bridge directive (filters retired `@TermuxBridge`; fails open).
-    pub async fn active_mcp_connectors(&self, driver: &Arc<dyn DriverBackend>) -> Vec<String> {
-        if let Ok(guard) = self.connectors.lock() {
-            if guard
-                .fetched_at
-                .is_some_and(|t| t.elapsed() < CONNECTOR_CACHE_TTL)
-            {
-                return guard.names.clone();
-            }
-        }
-        let _guard = self.connector_lock.lock().await;
-        if let Ok(guard) = self.connectors.lock() {
-            if guard
-                .fetched_at
-                .is_some_and(|t| t.elapsed() < CONNECTOR_CACHE_TTL)
-            {
-                return guard.names.clone();
-            }
-        }
-        let mut names = Vec::new();
-        if let Ok(res) = driver.list_connectors(json!({})).await {
-            if res.get("state").and_then(Value::as_str) == Some("ok") {
-                if let Some(arr) = res.get("connectors").and_then(Value::as_array) {
-                    for c in arr {
-                        let has_tunnel = c
-                            .get("tunnel_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.trim().is_empty());
-                        let name = c
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or("");
-                        if has_tunnel
-                            && !name.is_empty()
-                            && !name.eq_ignore_ascii_case("@TermuxBridge")
-                            && !name.eq_ignore_ascii_case("TermuxBridge")
-                            && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(name))
-                        {
-                            names.push(name.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(mut guard) = self.connectors.lock() {
-            guard.fetched_at = Some(Instant::now());
-            guard.names = names.clone();
-        }
-        names
-    }
-
+    #[cfg(test)]
     pub fn record(&self, entries: impl IntoIterator<Item = (String, ThreadEntry)>) -> Result<()> {
         for (key, entry) in entries {
             self.update_key(
@@ -866,14 +1121,19 @@ impl ResponseThreadMap {
         &self,
         key: &str,
         change: impl FnOnce(Option<&ThreadEntry>) -> Result<Option<ThreadEntry>>,
-        sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+        sync_directory: impl Fn(&Path) -> io::Result<()>,
     ) -> Result<()> {
         self.check_key_health(key)?;
         let mut guard = self.entries.lock().map_err(|_| {
             ProviderError::internal("response_thread_map_write", "thread map lock poisoned")
         })?;
+        self.check_key_health(key)?;
         let existing_pos = guard.iter().position(|(k, _)| k == key);
-        let next_entry = change(existing_pos.map(|i| &guard[i].1))?;
+        let existing = existing_pos.map(|i| &guard[i].1);
+        let next_entry = change(existing)?;
+        if next_entry.as_ref() == existing {
+            return Ok(());
+        }
         self.persist_locked(&mut guard, key, next_entry, sync_directory)
     }
 
@@ -882,15 +1142,34 @@ impl ResponseThreadMap {
         guard: &mut VecDeque<(String, ThreadEntry)>,
         key: &str,
         next_entry: Option<ThreadEntry>,
-        sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+        sync_directory: impl Fn(&Path) -> io::Result<()>,
     ) -> Result<()> {
+        self.check_key_health(key)?;
         let existing_pos = guard.iter().position(|(k, _)| k == key);
+        if next_entry.as_ref().is_some_and(|next| {
+            guard
+                .iter()
+                .any(|(k, entry)| k != key && next.conflicts_with(entry))
+        }) {
+            return Err(conflict(
+                "binding_conflict",
+                "chat or Core identity belongs to another binding or unresolved submission",
+            ));
+        }
         // Evict oldest settled non-pending, non-active one-shot (`response:`) entry if at capacity.
+        let (other_rows, mut other_bytes) = match &self.store {
+            Some(store) => row_usage(&store.bindings_dir, key).map_err(|err| {
+                ProviderError::internal("response_thread_map_write", err.to_string())
+            })?,
+            None => (guard.len() - usize::from(existing_pos.is_some()), 0),
+        };
         let mut evict_pos: Option<usize> = None;
-        if existing_pos.is_none() && next_entry.is_some() && guard.len() >= MAX_RESPONSE_THREADS {
+        if next_entry.is_some() && other_rows >= MAX_RESPONSE_THREADS {
             let active = self.active.lock().ok();
             let pos = guard.iter().position(|(k, e)| {
-                e.sending.is_none()
+                k != key
+                    && e.sending.is_none()
+                    && e.core_thread_id.is_none()
                     && !active.as_ref().is_some_and(|a| a.contains(k))
                     && k.starts_with("response:")
             });
@@ -903,38 +1182,353 @@ impl ResponseThreadMap {
             evict_pos = Some(pos);
         }
 
+        // Evict only a disposable row, durably BEFORE adding a new row.
+        // A crash may leave one fewer disposable binding, never 257 rows
+        // from which the loader might silently choose the wrong 256.
+        if let Some(pos) = evict_pos {
+            if let Some(store) = &self.store {
+                remove_row_file(&store.bindings_dir, &guard[pos].0)?;
+            }
+            guard.remove(pos);
+            if let Some(store) = &self.store {
+                sync_directory(&store.bindings_dir).map_err(|err| {
+                    ProviderError::internal("response_thread_map_sync", err.to_string())
+                })?;
+                let (count, bytes) = row_usage(&store.bindings_dir, key).map_err(|err| {
+                    ProviderError::internal("response_thread_map_write", err.to_string())
+                })?;
+                if count >= MAX_RESPONSE_THREADS {
+                    return Err(ProviderError::unavailable(
+                        "response_thread_map_full",
+                        "binding directory exceeds row budget",
+                    ));
+                }
+                other_bytes = bytes;
+            }
+        }
+
         if let Some(store) = &self.store {
             if let Some(entry) = &next_entry {
-                if total_row_bytes(&store.bindings_dir, Some(key)) + serialized_row_size(key, entry)
-                    > MAX_TOTAL_BYTES
-                {
+                if other_bytes.saturating_add(serialized_row_size(key, entry)) > MAX_TOTAL_BYTES {
                     return Err(ProviderError::unavailable(
                         "response_thread_map_full",
                         "binding directory exceeds 1 MiB budget",
                     ));
                 }
-                write_row_atomic(&store.bindings_dir, key, entry, sync_directory)?;
+                write_row_atomic(&store.bindings_dir, key, entry)?;
             } else {
-                remove_row_file(&store.bindings_dir, key);
-                sync_directory(&store.bindings_dir).map_err(|err| {
-                    ProviderError::internal("response_thread_map_sync", err.to_string())
-                })?;
-            }
-            if let Some(pos) = evict_pos {
-                let evicted_key = guard[pos].0.clone();
-                remove_row_file(&store.bindings_dir, &evicted_key);
+                remove_row_file(&store.bindings_dir, key)?;
             }
         }
 
-        if let Some(pos) = evict_pos {
-            guard.remove(pos);
-        }
         if let Some(pos) = guard.iter().position(|(k, _)| k == key) {
             guard.remove(pos);
         }
         if let Some(entry) = next_entry {
             guard.push_back((key.to_owned(), entry));
         }
+        if let Some(store) = &self.store {
+            if let Err(err) = sync_directory(&store.bindings_dir) {
+                // The rename/removal already occurred. Reflect that state
+                // but fence this key with the existing unhealthy-row set;
+                // an identical retry must not bypass the failed fsync.
+                self.corrupt_hashes
+                    .lock()
+                    .map_err(|_| {
+                        ProviderError::internal(
+                            "response_thread_map_lock",
+                            "row health lock poisoned",
+                        )
+                    })?
+                    .insert(sha256_hex(key.as_bytes()));
+                return Err(ProviderError::internal(
+                    "response_thread_map_sync",
+                    err.to_string(),
+                ));
+            }
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsuccessful_handoff_preserves_binding_in_release_91_format() {
+        for outcome in ["stopped", "failed"] {
+            let store = Arc::new(ResponseThreadMap::default());
+            store
+                .bind_chat_conditional(
+                    "old-chat",
+                    Some("account"),
+                    None,
+                    Some("old-head"),
+                    Some("account"),
+                    None,
+                    Some("old-head"),
+                    None,
+                    "core",
+                )
+                .unwrap();
+            let key = store.core_key("core").unwrap();
+            let lease = store.lease(&key).unwrap();
+            let old = lease.entry().unwrap();
+            lease
+                .mark_sending(PendingSend {
+                    lane_id: "handoff".into(),
+                    user_message_id: Some("user".into()),
+                    account_id: Some("account".into()),
+                    core_thread_id: Some("core".into()),
+                    handoff_window: Some(1),
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut identity = DispatchIdentity {
+                account_id: "account".into(),
+                project_id: None,
+                chat_id: None,
+                user_message_id: "user".into(),
+                parent_message_id: "parent".into(),
+            };
+            lease.refine_identity("handoff", &identity).unwrap();
+            identity.chat_id = Some("new-chat".into());
+            lease.refine_identity("handoff", &identity).unwrap();
+            let mut result = serde_json::to_value(identity).unwrap();
+            result["state"] = serde_json::json!(outcome);
+            result["lane_id"] = serde_json::json!("handoff");
+            let mut after = lease.commit_pending("handoff", &result, None).unwrap();
+            let receipt = after.handoff.take().unwrap();
+            assert_eq!(receipt.lane, "handoff");
+            assert_eq!(receipt.window, 1);
+            assert_eq!(serde_json::to_value(receipt).unwrap()["chat_id"], "");
+            assert_eq!(after, old);
+        }
+    }
+
+    #[test]
+    fn one_binding_claims_both_pending_and_committed_identities_before_dispatch() {
+        use serde_json::json;
+        let store = Arc::new(ResponseThreadMap::default());
+        let first = store.lease("session:first").unwrap();
+        let other = store.lease("session:other").unwrap();
+        assert!(store.lease("session:first").is_err());
+        let pending = |lane: &str, chat: Option<&str>, core: &str| PendingSend {
+            lane_id: lane.into(),
+            chat_id: chat.map(str::to_owned),
+            core_thread_id: Some(core.into()),
+            account_id: Some("account".into()),
+            user_message_id: Some(format!("user-{lane}")),
+            ..PendingSend::default()
+        };
+        let identity = |lane: &str, chat: Option<&str>| DispatchIdentity {
+            account_id: "account".into(),
+            project_id: None,
+            chat_id: chat.map(str::to_owned),
+            user_message_id: format!("user-{lane}"),
+            parent_message_id: "parent".into(),
+        };
+        let terminal = |lane: &str, id: &DispatchIdentity| {
+            let mut value = serde_json::to_value(id).unwrap();
+            value["state"] = json!("settled");
+            value["lane_id"] = json!(lane);
+            value
+        };
+        first
+            .mark_sending(pending("one", Some("old-chat"), "core-one"))
+            .unwrap();
+        assert_eq!(store.core_key("core-one").as_deref(), Some("session:first"));
+        assert!(other
+            .mark_sending(pending("two", Some("old-chat"), "core-two"))
+            .is_err());
+        assert!(other
+            .mark_sending(pending("two", Some("different-chat"), "core-one"))
+            .is_err());
+        let old = identity("one", Some("old-chat"));
+        first.refine_identity("one", &old).unwrap();
+        first
+            .commit_pending("one", &terminal("one", &old), None)
+            .unwrap();
+
+        first
+            .mark_sending(pending("next", None, "core-one"))
+            .unwrap();
+        first
+            .refine_identity("next", &identity("next", None))
+            .unwrap();
+        let new = identity("next", Some("new-chat"));
+        first.refine_identity("next", &new).unwrap();
+        assert!(other
+            .mark_sending(pending("two", Some("old-chat"), "core-two"))
+            .is_err());
+        assert!(other
+            .mark_sending(pending("two", Some("new-chat"), "core-two"))
+            .is_err());
+        assert!(other.entry().is_none());
+        first
+            .commit_pending("next", &terminal("next", &new), None)
+            .unwrap();
+        other
+            .mark_sending(pending("two", Some("old-chat"), "core-two"))
+            .unwrap();
+        assert!(store
+            .bind_chat_conditional(
+                "third-chat",
+                Some("account"),
+                None,
+                Some("head"),
+                Some("account"),
+                None,
+                Some("head"),
+                None,
+                "other"
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn explicit_attachment_cannot_overwrite_a_reserved_core_row() {
+        let store = Arc::new(ResponseThreadMap::default());
+        let lease = store.lease("session:core").unwrap();
+        assert!(store
+            .bind_chat_conditional(
+                "chat",
+                Some("account"),
+                None,
+                Some("head"),
+                Some("account"),
+                None,
+                Some("head"),
+                None,
+                "core"
+            )
+            .is_err());
+        assert!(lease.entry().is_none());
+        drop(lease);
+        assert!(store
+            .bind_chat_conditional(
+                "chat",
+                Some("account"),
+                None,
+                Some("head"),
+                Some("account"),
+                None,
+                Some("head"),
+                None,
+                "core"
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn capacity_evicts_only_unbound_one_shots_not_core_bindings() {
+        let store = Arc::new(ResponseThreadMap::default());
+        let rows = (0..MAX_RESPONSE_THREADS).map(|n| {
+            (
+                format!("response:{n}"),
+                ThreadEntry {
+                    chat_id: format!("chat-{n}"),
+                    core_thread_id: (n != 1).then(|| format!("core-{n}")),
+                    ..ThreadEntry::default()
+                },
+            )
+        });
+        store.record(rows).unwrap();
+        let lease = store.lease("response:new").unwrap();
+        lease
+            .mark_sending(PendingSend {
+                lane_id: "new".into(),
+                ..PendingSend::default()
+            })
+            .unwrap();
+        assert!(store.get("response:0").is_some());
+        assert!(store.get("response:1").is_none());
+        assert!(lease.entry().unwrap().sending.is_some());
+    }
+
+    #[test]
+    fn persistent_capacity_removes_only_disposable_row_before_insert_and_refuses_oversize_image() {
+        let root = std::env::temp_dir().join(format!("cgp-capacity-{}", random_hex(8).unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let store = ResponseThreadMap::open(&root).unwrap();
+        let dir = root.join("bindings");
+        let keys = (0..MAX_RESPONSE_THREADS)
+            .map(|n| format!("response:slot-{n}"))
+            .collect::<Vec<_>>();
+        for (n, key) in keys.iter().enumerate() {
+            store
+                .record([(
+                    key.clone(),
+                    ThreadEntry {
+                        chat_id: format!("chat-{n}"),
+                        core_thread_id: (n != 1).then(|| format!("core-{n}")),
+                        ..Default::default()
+                    },
+                )])
+                .unwrap();
+        }
+        let new = ThreadEntry {
+            chat_id: "new-chat".into(),
+            core_thread_id: Some("new-core".into()),
+            ..Default::default()
+        };
+        let syncs = std::cell::Cell::new(0);
+        store
+            .update_key(
+                "session:new",
+                |_| Ok(Some(new.clone())),
+                |path| {
+                    let n = syncs.get();
+                    syncs.set(n + 1);
+                    let (count, _) = row_usage(path, "").unwrap();
+                    assert_eq!(
+                        count,
+                        if n == 0 {
+                            MAX_RESPONSE_THREADS - 1
+                        } else {
+                            MAX_RESPONSE_THREADS
+                        }
+                    );
+                    File::open(path)?.sync_all()
+                },
+            )
+            .unwrap();
+        assert_eq!(syncs.get(), 2);
+        assert!(store.get(&keys[1]).is_none());
+        assert_eq!(store.core_key("core-0").as_deref(), Some(keys[0].as_str()));
+        drop(store);
+        let store = ResponseThreadMap::open(&root).unwrap();
+        assert_eq!(store.core_key("new-core").as_deref(), Some("session:new"));
+        assert_eq!(store.entries.lock().unwrap().len(), MAX_RESPONSE_THREADS);
+        drop(store);
+        // Reproduce the old crash image: it must not silently discard any row.
+        write_row_atomic(
+            &dir,
+            "response:extra",
+            &ThreadEntry {
+                chat_id: "extra-chat".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ResponseThreadMap::open(&root).is_err());
+        assert_eq!(row_usage(&dir, "").unwrap().0, MAX_RESPONSE_THREADS + 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn row_owner_drop_releases_lock_even_with_retained_file_description() {
+        let root = std::env::temp_dir().join(format!("cgp-row-owner-{}", random_hex(8).unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let store = ResponseThreadMap::open(&root).unwrap();
+        let retained = store.store.as_ref().unwrap().lock.try_clone().unwrap();
+        assert!(ResponseThreadMap::open(&root).is_err());
+        drop(store);
+        let reopened = ResponseThreadMap::open(&root).unwrap();
+        assert!(ResponseThreadMap::open(&root).is_err());
+        drop(retained);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
     }
 }

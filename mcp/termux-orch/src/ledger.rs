@@ -8,6 +8,7 @@
 //! - Atomic write-temp + `fsync(file)` + `rename` + `fsync(dir)` for `work.json`
 //!   and `checkpoint.md`; `fsync` on append for `events.jsonl`.
 
+use crate::chatgpt_control::DispatchIdentity;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -198,6 +199,8 @@ pub struct LeadBinding {
     pub dispatch_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt_origin: Option<DispatchIdentity>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +232,8 @@ pub struct Participant {
     pub ref_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt_origin: Option<DispatchIdentity>,
     pub profile: Option<String>,
     pub slug: String,
     pub task_summary: String,
@@ -398,6 +403,8 @@ pub struct DeliveryDispatch {
     pub ref_id: String,
     pub profile: Option<String>,
     pub lane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt_origin: Option<DispatchIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,16 +438,20 @@ pub struct LeadRollover {
     #[serde(default)]
     pub dispatched: bool,
     pub chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt_origin: Option<DispatchIdentity>,
     #[serde(default)]
     pub next_probe_at_unix: u64,
-    #[serde(default)]
-    pub size_rejection: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeadReplay {
+    #[serde(default)]
+    pub next_probe_at_unix: u64,
     pub through_seq: u64,
     pub dispatched_until: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt_origin: Option<DispatchIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

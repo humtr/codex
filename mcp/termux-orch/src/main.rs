@@ -7,6 +7,9 @@
 //! - `termux-orch status`                                        — inspect state root & works summary
 //! - `termux-orch --describe-tools | --version | --help`
 
+#[path = "../../../providers/chatgpt/src/chatgpt_control.rs"]
+mod chatgpt_control;
+
 #[path = "../../../crates/loopback_http.rs"]
 mod http_client;
 mod ledger;
@@ -354,6 +357,19 @@ mod tests {
         }
     }
 
+    fn owner_receipt(
+        lane: &str,
+        chat: &str,
+        account: &str,
+        project: Value,
+        state: &str,
+        text: &str,
+    ) -> Value {
+        json!({"state":state,"lane_id":lane,"chat_id":chat,"account_id":account,"project_id":project,
+            "user_message_id":format!("user-{lane}"),"parent_message_id":format!("parent-{lane}"),
+            "generating":state == "in_progress", "assistant_text":text})
+    }
+
     #[test]
     fn ledger_and_relay_full_tier1_promote_barrier_front_busy_backoff_and_rebind() {
         let root = tmp_dir("termux-orch-e2e");
@@ -381,6 +397,7 @@ mod tests {
             sends: Vec<(Option<String>, String)>,
             projects: Vec<String>,
             pending_participant: Option<(String, String)>,
+            operations: std::collections::HashMap<String, Value>,
             pending_participant_sends: u32,
             account_available: bool,
             front_updated_at_unix: u64,
@@ -394,6 +411,7 @@ mod tests {
             sends: Vec::new(),
             projects: Vec::new(),
             pending_participant: None,
+            operations: Default::default(),
             pending_participant_sends: 0,
             account_available: true,
             front_updated_at_unix: ledger::now_unix(),
@@ -491,10 +509,8 @@ mod tests {
                                     Some((body["lane_id"].as_str().unwrap().to_owned(), prompt));
                                 continue;
                             }
+                            let delivery = prompt.starts_with("[ORCH_DELIVERY ");
                             st.sends.push((cid.clone(), prompt));
-                            if drop_response {
-                                continue;
-                            }
                             let assigned = cid.unwrap_or_else(|| {
                                 if body["prompt"].as_str().unwrap_or("").contains("Lead [L1]") {
                                     "chat-l1".to_owned()
@@ -502,34 +518,67 @@ mod tests {
                                     "chat-w1".to_owned()
                                 }
                             });
-                            json!({"state":"in_progress","chat_id":assigned,"generating":true})
+                            let lane = body["lane_id"].as_str().unwrap();
+                            let project = if matches!(assigned.as_str(), "chat-f1" | "chat-f2") {
+                                json!("another-project")
+                            } else {
+                                body["project_id"].clone()
+                            };
+                            let receipt = owner_receipt(
+                                lane,
+                                &assigned,
+                                "acc-1",
+                                project,
+                                if delivery { "settled" } else { "in_progress" },
+                                if delivery { "OK" } else { "" },
+                            );
+                            st.operations.insert(lane.to_owned(), receipt.clone());
+                            if drop_response {
+                                continue;
+                            }
+                            receipt
                         } else if first.starts_with("POST /control/observe") {
                             let cid = body["chat_id"].as_str().unwrap_or("");
-                            if let Some((lane, _)) = st
+                            let lane = body["lane_id"].as_str().unwrap_or("");
+                            if lane.is_empty() {
+                                let busy =
+                                    matches!(cid, "chat-f1" | "chat-f2") && st.front_streaming;
+                                json!({"state":if busy {"busy"} else {"ready"},"chat_id":cid,
+                                    "generating":busy,"remote_stream_status":if busy {"IS_STREAMING"} else {"COMPLETE"}})
+                            } else if st
                                 .pending_participant
                                 .as_ref()
-                                .filter(|(lane, _)| cid.is_empty() && body["lane_id"] == *lane)
+                                .is_some_and(|(id, _)| id == lane)
                             {
-                                json!({"state":"in_progress","lane_id":lane,"chat_id":"chat-uncertain","generating":true})
-                            } else if cid == "chat-uncertain" {
-                                json!({"state":"settled","chat_id":cid,"generating":false,"assistant_text":"ORIGINAL_RESULT"})
-                            } else if cid == "chat-f1" || cid == "chat-f2" {
-                                if st.front_streaming {
-                                    json!({"state":"in_progress","chat_id":cid,"generating":true,"remote_stream_status":"IS_STREAMING"})
-                                } else {
-                                    json!({"state":"settled","chat_id":cid,"generating":false,"remote_stream_status":"COMPLETE"})
+                                owner_receipt(
+                                    lane,
+                                    "chat-uncertain",
+                                    "acc-1",
+                                    json!("g-p-orch1"),
+                                    "settled",
+                                    "ORIGINAL_RESULT",
+                                )
+                            } else if cid == "chat-verifier" && lane == "verifier-fixture" {
+                                owner_receipt(
+                                    lane,
+                                    cid,
+                                    "acc-1",
+                                    body["project_id"].clone(),
+                                    "settled",
+                                    st.structured_review
+                                        .as_deref()
+                                        .unwrap_or("REJECTED: fixture found a regression"),
+                                )
+                            } else if let Some(saved) = st.operations.get(lane) {
+                                let mut v = saved.clone();
+                                if v["chat_id"] == "chat-w1" && st.worker_settled {
+                                    v["state"] = json!("settled");
+                                    v["generating"] = json!(false);
+                                    v["assistant_text"] = json!("WORKER_1_DONE_OK");
                                 }
-                            } else if cid == "chat-verifier" {
-                                json!({"state":"settled","chat_id":cid,"generating":false,
-                                    "assistant_text":st.structured_review.as_deref().unwrap_or("REJECTED: fixture found a regression")})
-                            } else if cid == "chat-w1" {
-                                if st.worker_settled {
-                                    json!({"state":"settled","chat_id":cid,"generating":false,"assistant_text":"WORKER_1_DONE_OK"})
-                                } else {
-                                    json!({"state":"in_progress","chat_id":cid,"generating":true})
-                                }
+                                v
                             } else {
-                                json!({"state":"settled","chat_id":cid,"generating":false})
+                                json!({"state":"not_found","lane_id":lane,"chat_id":cid})
                             }
                         } else {
                             json!({"state":"ok"})
@@ -861,7 +910,7 @@ mod tests {
         let (verifier, error) = handler.call_tool(
             "orch_dispatch",
             &json!({"action":"register_verifier", "call_id":"rejected-review",
-                "work_id":review_id, "backend":"chatgpt", "ref_id":"chat-verifier"}),
+                "work_id":review_id, "backend":"chatgpt", "ref_id":"chat-verifier","lane_id":"verifier-fixture"}),
         );
         assert!(!error, "{verifier}");
         RelayEngine::new(ledger.clone(), owners.clone())
@@ -900,7 +949,7 @@ mod tests {
                 "orch_dispatch",
                 &json!({
                     "action":"register_verifier", "call_id":"attach-structured-verifier",
-                    "work_id":structured_id, "backend":"chatgpt", "ref_id":"chat-verifier"
+                    "work_id":structured_id, "backend":"chatgpt", "ref_id":"chat-verifier","lane_id":"verifier-fixture"
                 }),
             );
             assert!(!error, "{bound}");
@@ -961,7 +1010,7 @@ mod tests {
                     "orch_dispatch",
                     &json!({
                         "action":"register_verifier", "call_id":format!("verdict-bind-{case}"),
-                        "work_id":id, "backend":"chatgpt", "ref_id":"chat-verifier", "slug":"audit"
+                        "work_id":id, "backend":"chatgpt", "ref_id":"chat-verifier","lane_id":"verifier-fixture", "slug":"audit"
                     }),
                 );
                 assert!(!error, "{bound}");
@@ -1364,17 +1413,8 @@ mod tests {
                             } else {
                                 attached_remote_calls_bg.fetch_add(1, Ordering::AcqRel);
                             }
-                            if args["local_only"] != true {
-                                json!({"state":"settled","generating":false,"chat_id":chat,
-                                    "assistant_text":"Earlier assistant reply"})
-                            } else if mode == 5 || !lane.is_empty() {
-                                json!({"state":"not_found","generating":false})
-                            } else if chat == "chat-w1" {
-                                json!({"state":"error","terminal_turn":true,"error":"backend_http_429",
-                                    "retry_after":"45","lane_id":"attached-failed","chat_id":chat,"generating":false})
-                            } else {
-                                json!({"state":"stopped","lane_id":"attached-stopped","chat_id":chat,"generating":false})
-                            }
+                            // Deliberately return an unrelated old answer without original identity.
+                            json!({"state":"settled","chat_id":chat,"assistant_text":"Earlier assistant reply"})
                         } else if mode > 0 && matches!(lane, "lane-terminal-1" | "lane-terminal-2")
                         {
                             let chat = if lane == "lane-terminal-1" {
@@ -1382,39 +1422,71 @@ mod tests {
                             } else {
                                 "chat-w2"
                             };
-                            match (mode, lane) {
-                                (1, "lane-terminal-1") => json!({"state":"error",
-                                    "terminal_turn":true,"error":"backend_http_429",
-                                    "retry_after":"45","lane_id":lane,"chat_id":chat,"generating":false}),
-                                (2, "lane-terminal-1") => json!({"state":"in_progress",
-                                    "lane_id":lane,"chat_id":chat,"generating":true}),
-                                (2, _) => json!({"state":"stopped","lane_id":lane,
-                                    "chat_id":"wrong-chat","generating":false}),
-                                _ => json!({"state":"stopped","lane_id":lane,
-                                    "chat_id":chat,"generating":false}),
+                            let mut v = match (mode, lane) {
+                                (1, "lane-terminal-1") => owner_receipt(
+                                    lane,
+                                    chat,
+                                    "acc-rl",
+                                    json!("proj-1"),
+                                    "failed",
+                                    "",
+                                ),
+                                (2, "lane-terminal-1") => owner_receipt(
+                                    lane,
+                                    chat,
+                                    "acc-rl",
+                                    json!("proj-1"),
+                                    "in_progress",
+                                    "",
+                                ),
+                                (2, _) => owner_receipt(
+                                    lane,
+                                    "wrong-chat",
+                                    "acc-rl",
+                                    json!("proj-1"),
+                                    "stopped",
+                                    "",
+                                ),
+                                _ => owner_receipt(
+                                    lane,
+                                    chat,
+                                    "acc-rl",
+                                    json!("proj-1"),
+                                    "stopped",
+                                    "",
+                                ),
+                            };
+                            if mode == 1 && lane == "lane-terminal-1" {
+                                v["error"] = json!("backend_http_429");
+                                v["retry_after"] = json!("45");
                             }
+                            v
                         } else if observe_429_bg.load(Ordering::Acquire) {
-                            json!({
-                                "state":"error","error":"backend_http_429",
-                                "detail":"Too many requests","retry_after":"45"
-                            })
-                        } else if send_429_bg.load(Ordering::Acquire) {
-                            json!({"state":"settled","generating":false,"chat_id":"chat-lead-1"})
+                            json!({"state":"unknown","error":"backend_http_429","retry_after":"45"})
+                        } else if lane.is_empty() {
+                            json!({"state":"ready","chat_id":chat,"generating":false})
                         } else {
-                            json!({"state":"in_progress","generating":true,"chat_id":"chat-w1"})
+                            owner_receipt(lane, chat, "acc-rl", json!("proj-1"), "in_progress", "")
                         }
                     }
                     ("POST", "/control/stop") => {
                         json!({"state":"error","error":"stop_unconfirmed"})
                     }
                     ("POST", "/control/send") => {
+                        let args: Value =
+                            serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
                         if send_429_bg.load(Ordering::Acquire) {
-                            json!({
-                                "state":"error","error":"backend_http_429",
-                                "detail":"Too many requests","retry_after":"45"
-                            })
+                            json!({"state":"rejected","executed":false,"lane_id":args["lane_id"],
+                                "error":"backend_http_429","retry_after":"45"})
                         } else {
-                            json!({"state":"in_progress","chat_id":"chat-w-new"})
+                            owner_receipt(
+                                args["lane_id"].as_str().unwrap(),
+                                "chat-w-new",
+                                "acc-rl",
+                                json!("proj-1"),
+                                "in_progress",
+                                "",
+                            )
                         }
                     }
                     _ => json!({"state":"ok"}),
@@ -1462,6 +1534,7 @@ mod tests {
                 history: vec![],
             },
             lead: Some(ledger::LeadBinding {
+                chatgpt_origin: None,
                 kind: "chatgpt".to_owned(),
                 ref_id: "chat-lead-1".to_owned(),
                 turn_id: None,
@@ -1478,6 +1551,7 @@ mod tests {
             lead_replay: None,
             participants: vec![
                 ledger::Participant {
+                    chatgpt_origin: None,
                     extra: Default::default(),
                     participant_id: "W1".to_owned(),
                     index: 1,
@@ -1503,6 +1577,7 @@ mod tests {
                     updated_at_unix: ledger::now_unix(),
                 },
                 ledger::Participant {
+                    chatgpt_origin: None,
                     extra: Default::default(),
                     participant_id: "W2".to_owned(),
                     index: 2,
@@ -1540,6 +1615,9 @@ mod tests {
             updated_at_unix: ledger::now_unix(),
             extra: Default::default(),
         };
+        for (idx, p) in work.participants.iter_mut().enumerate() {
+            p.dispatch_id = Some(format!("lane-terminal-{}", idx + 1));
+        }
         ledger.save_work(&work).unwrap();
 
         // Unknown IDs in either barrier list must not change the durable Wait-Set.
@@ -1565,9 +1643,15 @@ mod tests {
         // Count attempts at the actual owner boundary, not at relay tick level.
         let local_before = owners.local_observe_calls();
         let remote_before = owners.remote_chatgpt_calls();
-        owners.chatgpt_observe_chat("chat-w1", true).unwrap();
-        owners.chatgpt_observe_lane("lane-test").unwrap();
-        owners.chatgpt_observe_chat("chat-w1", false).unwrap();
+        owners
+            .chatgpt_readiness("chat-w1", Some("acc-rl"), None, true)
+            .unwrap();
+        owners
+            .chatgpt_observe_operation("lane-test", None, Some("acc-rl"), None, None, true)
+            .unwrap();
+        owners
+            .chatgpt_readiness("chat-w1", Some("acc-rl"), None, false)
+            .unwrap();
         assert_eq!(owners.local_observe_calls(), local_before + 2);
         assert_eq!(owners.remote_chatgpt_calls(), remote_before + 1);
 
@@ -1680,15 +1764,15 @@ mod tests {
         });
         let clean_relay = relay::RelayEngine::new(ledger.clone(), clean_owners.clone());
 
-        // Attached ref_id registrations have no dispatch lane. A prior remote
-        // reply is not evidence of success when the local tracked turn failed
-        // or stopped. Only a missing local turn permits remote fallback.
+        // No operation identity means no successful settlement, even if a
+        // chat-only provider returns an earlier answer.
         let mut attached = tracked_work.clone();
         attached.work_id = "work_rl_attached_terminal".to_owned();
-        assert!(attached
-            .participants
-            .iter()
-            .all(|p| p.dispatch_id.is_none()));
+        for p in &mut attached.participants {
+            p.dispatch_id = None;
+            p.turn_id = None;
+            p.chatgpt_origin = None;
+        }
         ledger.save_work(&attached).unwrap();
         terminal_mode.store(4, Ordering::Release);
         assert_eq!(
@@ -1696,23 +1780,19 @@ mod tests {
                 .process_work(&attached.work_id)
                 .unwrap()
                 .participants_settled,
-            2
+            0
         );
-        let settled = ledger.load_work(&attached.work_id).unwrap();
-        for (p, detail) in settled
+        assert!(ledger
+            .load_work(&attached.work_id)
+            .unwrap()
             .participants
             .iter()
-            .zip(["backend_http_429", "ChatGPT turn stopped"])
-        {
-            assert_eq!(p.state, "failed");
-            assert_eq!(p.result_summary.as_deref(), Some(detail));
-        }
-        assert_eq!(attached_local_calls.load(Ordering::Acquire), 2);
+            .all(|p| p.state == "running"));
+        assert_eq!(attached_local_calls.load(Ordering::Acquire), 0);
         assert_eq!(attached_remote_calls.load(Ordering::Acquire), 0);
-        assert_eq!(clean_owners.chatgpt_cooldown_remaining_secs(), 0);
-        assert_eq!(clean_owners.rate_limit_hits(), 0);
-
-        attached.work_id = "work_rl_attached_fallback".to_owned();
+        for (idx, p) in attached.participants.iter_mut().enumerate() {
+            p.turn_id = Some(format!("attached-{idx}"));
+        }
         ledger.save_work(&attached).unwrap();
         terminal_mode.store(5, Ordering::Release);
         assert_eq!(
@@ -1720,15 +1800,16 @@ mod tests {
                 .process_work(&attached.work_id)
                 .unwrap()
                 .participants_settled,
-            2
+            0
         );
-        let settled = ledger.load_work(&attached.work_id).unwrap();
-        for p in &settled.participants {
-            assert_eq!(p.state, "completed");
-            assert_eq!(p.result_summary.as_deref(), Some("Earlier assistant reply"));
-        }
-        assert_eq!(attached_local_calls.load(Ordering::Acquire), 4);
-        assert_eq!(attached_remote_calls.load(Ordering::Acquire), 2);
+        assert!(ledger
+            .load_work(&attached.work_id)
+            .unwrap()
+            .participants
+            .iter()
+            .all(|p| p.state == "running"));
+        assert_eq!(attached_local_calls.load(Ordering::Acquire), 2);
+        assert_eq!(attached_remote_calls.load(Ordering::Acquire), 0);
 
         terminal_mode.store(1, Ordering::Release);
         for (idx, p) in tracked_work.participants.iter_mut().enumerate() {

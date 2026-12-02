@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 #[path = "../../../crates/loopback_http.rs"]
 mod control_client;
 
-pub const MAX_COMPACTION_BODY: usize = 8 * 1024 * 1024;
 pub const MAX_SUMMARY_BYTES: usize = 64 * 1024;
+const MAX_TRANSCRIPT_TAIL_BYTES: u64 = 24 * 1024 * 1024;
 const LOCAL_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:";
 
 #[derive(Deserialize)]
@@ -183,12 +183,11 @@ pub fn post_compact(cfg: &ProviderConfig, state_dir: &std::path::Path) -> Result
         return Ok(());
     };
     let file = File::open(path).map_err(|_| failure())?;
-    let tail_limit = (MAX_COMPACTION_BODY * 3) as u64;
     let start = file
         .metadata()
         .map_err(|_| failure())?
         .len()
-        .saturating_sub(tail_limit);
+        .saturating_sub(MAX_TRANSCRIPT_TAIL_BYTES);
     let mut reader = BufReader::new(file);
     let mut first = String::new();
     (&mut reader)
@@ -206,7 +205,7 @@ pub fn post_compact(cfg: &ProviderConfig, state_dir: &std::path::Path) -> Result
     let mut in_turn = false;
     let mut record = None;
     let mut effort = None;
-    for line in reader.take(tail_limit).lines() {
+    for line in reader.take(MAX_TRANSCRIPT_TAIL_BYTES).lines() {
         let line = line.map_err(|_| failure())?;
         let row: Value = serde_json::from_str(&line).map_err(|_| failure())?;
         let value = &row["payload"];

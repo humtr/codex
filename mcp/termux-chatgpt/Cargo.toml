@@ -15,4 +15,5 @@ path = "src/main.rs"
 [dependencies]
 libc = "0.2"
 mcp-kit = { path = "../../crates/mcp-kit" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"

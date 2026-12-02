@@ -64,8 +64,8 @@ production metrics service, ledger or enforcement framework is required.
 ### 1. Remote turn lifecycle and original-effect recovery (highest; design fixed)
 
 Implementation subject is the maintained stage-0 lineage, not the retired
-refactor. The following is the implementation work order. No production
-changes or deployment have been made. The design evidence is in CURRENT.
+refactor. The following work order governs the integration candidate.
+The deployment of sequence 91 and separate verification scopes are in CURRENT.
 Do not expand this closure into stages 2–5 or another architecture project.
 
 **1A — One owner outcome (Page Driver → typed driver result).**
@@ -208,6 +208,11 @@ their recorded prefixes; no retired-schema migration or guessed old
 anchors. Keep row bounds/atomic fsync, corrupt-row uniqueness, Core
 write-once binding and protected state. Resolve previous-response and
 compaction constraints without reintroducing alternate chat creation.
+Verified manual compaction enters this same lifecycle after Core persists
+the independent summary. Remove the release-91 handoff-only stream,
+graph predicate and binding writer together. Validate a failed handoff row
+with both readers and preserve original pending rows without converting
+unverified legacy intent into admission.
 
 Commit before final publication, including when local output is unavailable.
 Commit is not proof Core consumed all output. On resume, compare the

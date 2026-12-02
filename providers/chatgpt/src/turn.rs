@@ -1,21 +1,11 @@
-//! Single-turn MCP request planner, utility-turn isolation, workspace project
-//! derivation, and extensible `TurnStrategy` seam.
+//! Native Responses request planner, utility-turn isolation, workspace project
+//! derivation, and native continuation planning.
 
 use crate::config::McpConfig;
 use crate::error::{ProviderError, Result};
-use crate::session::{prefix_extend, wire_uuid, ResponseThreadMap, ThreadBinding, ThreadEntry};
+use crate::session::{prefix_extend, wire_uuid, ThreadEntry};
 use serde_json::{json, Value};
 use std::path::Path;
-
-/// Extensible execution-mode seam for `/v1/responses` turns.
-/// Active production runs `McpSingleTurn`; archived client-side local tools
-/// (`providers/chatgpt/archive/local-tools/`) can be plugged in via a future
-/// variant without changing `catalog.rs`, `session.rs`, or `stream.rs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TurnStrategy {
-    #[default]
-    McpSingleTurn,
-}
 
 pub struct TurnPlan {
     pub messages: Vec<Value>,
@@ -23,7 +13,6 @@ pub struct TurnPlan {
     pub input_digest: [u8; 32],
     pub parent: String,
     pub fresh_handoff: bool,
-    pub response_id: String,
 }
 
 pub fn extract_content_text(content: Option<&Value>) -> String {
@@ -139,8 +128,12 @@ pub fn is_background_utility_request(turn_meta: Option<&Value>, body: &Value) ->
 /// Detect Codex's automatic machine-generated `role: "user"` preambles.
 /// Kept as `role: "user"` (zero privilege escalation) and marked `hidden: true`
 /// so ChatGPT UI displays only genuine human prompts.
-pub fn is_codex_machine_user_preamble(parts: &[String]) -> bool {
-    let Some(first) = parts.first().map(|s| s.trim_start()) else {
+fn is_codex_machine_user_preamble(item: &Value) -> bool {
+    let Some(first) = item["parts"]
+        .get(0)
+        .and_then(Value::as_str)
+        .map(str::trim_start)
+    else {
         return false;
     };
     first.starts_with("# AGENTS.md instructions")
@@ -148,6 +141,10 @@ pub fn is_codex_machine_user_preamble(parts: &[String]) -> bool {
         || first.starts_with("<collaboration_mode>")
         || first.starts_with("<turn_aborted>")
         || first.starts_with("<subagent_notification>")
+}
+
+fn is_genuine_user(item: &Value) -> bool {
+    item["type"] == "message" && item["role"] == "user" && !is_codex_machine_user_preamble(item)
 }
 
 /// Extract workspace `cwd` from turn metadata or Codex's `<environment_context>`.
@@ -444,11 +441,7 @@ pub fn canonical_input(body: &Value) -> Result<Vec<Value>> {
 /// trailing `developer` message so ChatGPT uses registered remote MCP connectors
 /// directly inside this single `/f/conversation` turn instead of retired local
 /// CLI function tools (`exec_command`, `apply_patch`).
-pub fn format_mcp_bridge_directive(
-    cwd: Option<&str>,
-    active_connectors: &[String],
-    mcp_cfg: &McpConfig,
-) -> Option<String> {
+pub fn format_mcp_bridge_directive(cwd: Option<&str>, mcp_cfg: &McpConfig) -> Option<String> {
     if !mcp_cfg.bridge_guidance {
         return None;
     }
@@ -459,25 +452,19 @@ pub fn format_mcp_bridge_directive(
             .map(String::as_str)
             .filter(|s| !s.trim().is_empty())
             .collect()
-    } else if !active_connectors.is_empty() {
-        active_connectors.iter().map(String::as_str).collect()
     } else {
         vec!["TermuxShell", "TermuxChatGPT", "TermuxCodex", "TermuxOrch"]
     };
     let mut lines = vec![
         "[Termux MCP Single-Turn Execution Mode]".to_owned(),
-        "Client-side local CLI tools (exec_command, apply_patch, update_plan, etc.) are disabled on this transport. Complete all host work inside this single turn using the connected ChatGPT MCP connectors:".to_owned(),
-        format!("- Active MCP connectors: {}", connectors.join(", ")),
+        "Client-side local CLI tools are unavailable on this transport. If host work is needed, use tools actually connected to ChatGPT within this turn.".to_owned(),
+        format!("- Optional connector names (not an availability claim): {}", connectors.join(", ")),
     ];
     if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
         lines.push(format!("- Workspace cwd: {dir}"));
     }
     lines.push(
-        "- Role split: use TermuxShell (`termux_shell` with required `call_id` and `command`) for direct single-turn host shell/file/git/build/test work; use TermuxChatGPT to read/manage other ChatGPT chats or projects (never target the currently generating chat); use TermuxCodex for independent Codex daemon threads; use TermuxOrch (`orch_work`/`orch_dispatch`/`orch_report`) for durable multi-step/background jobs, isolated Git worktrees, independent review, or `F1 -> Fn` mobile continuation."
-            .to_owned(),
-    );
-    lines.push(
-        "- Batch independent commands where sensible, avoid retired `@TermuxBridge`, and return the full answer in this single turn."
+        "- Use TermuxShell for direct host work when available (stable call_id); other connected tools may provide Codex, chat management or optional coordination. Do not assume any is installed, and do not target the currently generating chat."
             .to_owned(),
     );
     Some(lines.join("\n"))
@@ -488,12 +475,8 @@ impl TurnPlan {
     pub fn prepare(
         body: &Value,
         previous: Option<&ThreadEntry>,
-        response_id: &str,
-        _strategy: TurnStrategy,
         cwd: Option<&str>,
-        active_connectors: &[String],
         mcp_cfg: &McpConfig,
-        _turn_metadata: Option<&Value>,
     ) -> Result<Self> {
         let instructions = match body.get("instructions") {
             None | Some(Value::Null) => None,
@@ -527,7 +510,7 @@ impl TurnPlan {
         let mut fresh_handoff = false;
         let explicit_previous = body.get("previous_response_id").and_then(Value::as_str);
 
-        let (base_len, base_digest, tail, parent) = if let Some(entry) = previous {
+        let (mut base_len, mut base_digest, mut tail, parent) = if let Some(entry) = previous {
             if let Some(state) = entry.native.as_ref() {
                 if explicit_previous.is_some_and(|id| id != state.response_id) {
                     return Err(ProviderError::bad_request(
@@ -541,10 +524,19 @@ impl TurnPlan {
                     && canonical.len() >= state.request_input_len
                     && prefix_extend([0; 32], &canonical[..state.request_input_len])
                         == state.request_input_sha256;
-                let has_head = state
+                let continuation_parent = state
                     .remote_head
-                    .as_deref()
-                    .is_some_and(|id| !id.is_empty());
+                    .as_ref()
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| {
+                        state
+                            .parent_message_id
+                            .as_ref()
+                            .filter(|id| !id.is_empty())
+                            .and(state.user_message_id.as_ref())
+                            .filter(|id| !id.is_empty())
+                    });
+                let has_head = continuation_parent.is_some();
                 if state.output_unavailable
                     && (explicit_previous.is_some() || !matches_request_prefix || !has_head)
                 {
@@ -565,21 +557,21 @@ impl TurnPlan {
                         entry.input_len,
                         entry.prefix_sha256,
                         &canonical[entry.input_len..],
-                        state.remote_head.clone().expect("has_head"),
+                        continuation_parent.expect("has_head").clone(),
                     )
                 } else if matches_request_prefix && has_head {
                     (
                         state.request_input_len,
                         state.request_input_sha256,
                         &canonical[state.request_input_len..],
-                        state.remote_head.clone().expect("has_head"),
+                        continuation_parent.expect("has_head").clone(),
                     )
                 } else if is_delta_with_prev && has_head {
                     (
                         entry.input_len,
                         entry.prefix_sha256,
                         canonical.as_slice(),
-                        state.remote_head.clone().expect("has_head"),
+                        continuation_parent.expect("has_head").clone(),
                     )
                 } else {
                     let mut err = ProviderError::bad_request(
@@ -603,6 +595,18 @@ impl TurnPlan {
             (0, [0; 32], canonical.as_slice(), wire_uuid()?)
         };
 
+        if previous.is_some() && !fresh_handoff && explicit_previous.is_none() {
+            let prior_local = tail
+                .iter()
+                .take_while(|item| {
+                    matches!(item["type"].as_str(), Some("reasoning" | "agent_message"))
+                        || item["type"] == "message" && item["role"] == "assistant"
+                })
+                .count();
+            base_digest = prefix_extend(base_digest, &tail[..prior_local]);
+            base_len += prior_local;
+            tail = &tail[prior_local..];
+        }
         if tail.is_empty() {
             return Err(ProviderError::bad_request(
                 "response_input_already_sent",
@@ -615,15 +619,7 @@ impl TurnPlan {
             match item["type"].as_str() {
                 Some("message") if item["role"] == "developer" || item["role"] == "user" => {
                     let role = item["role"].as_str().unwrap_or("user");
-                    let parts_vec: Vec<String> = item["parts"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let hidden = role == "user" && is_codex_machine_user_preamble(&parts_vec);
+                    let hidden = role == "user" && !is_genuine_user(item);
                     let mut msg = json!({
                         "id": wire_uuid()?,
                         "role": role,
@@ -634,13 +630,6 @@ impl TurnPlan {
                     }
                     messages.push(msg);
                 }
-                Some("agent_message") => {
-                    messages.push(json!({
-                        "id": wire_uuid()?,
-                        "role": "user",
-                        "parts": item["parts"]
-                    }));
-                }
                 Some("function_call_output" | "custom_tool_call_output") => {
                     return Err(ProviderError::bad_request(
                         "local_tools_retired",
@@ -649,8 +638,10 @@ impl TurnPlan {
                 }
                 // Historical assistant/reasoning/call items may appear when resuming an older
                 // compacted transcript on a fresh handoff; skip them and forward user/developer.
-                Some("message" | "reasoning" | "function_call" | "custom_tool_call")
-                    if fresh_handoff || previous.is_none() => {}
+                Some(
+                    "message" | "reasoning" | "agent_message" | "function_call"
+                    | "custom_tool_call",
+                ) if fresh_handoff || previous.is_none() => {}
                 _ => {
                     return Err(ProviderError::bad_request(
                         "native_input_unsupported",
@@ -659,14 +650,17 @@ impl TurnPlan {
                 }
             }
         }
-        if !messages.iter().any(|message| message["role"] == "user") {
+        if !messages
+            .iter()
+            .any(|message| message["role"] == "user" && message["hidden"] != true)
+        {
             return Err(ProviderError::bad_request(
                 "native_user_input_required",
                 "developer context must accompany a genuine user message",
             ));
         }
 
-        let bridge = format_mcp_bridge_directive(cwd, active_connectors, mcp_cfg);
+        let bridge = format_mcp_bridge_directive(cwd, mcp_cfg);
         let combined_developer = match (instructions, bridge) {
             (Some(inst), Some(guide)) => Some(format!("{inst}\n\n{guide}")),
             (Some(inst), None) => Some(inst.to_owned()),
@@ -696,7 +690,6 @@ impl TurnPlan {
             input_digest: prefix_extend(base_digest, tail),
             parent,
             fresh_handoff,
-            response_id: response_id.to_owned(),
         })
     }
 
@@ -704,75 +697,9 @@ impl TurnPlan {
         self.messages
             .iter()
             .rev()
-            .find(|m| m["role"].as_str() == Some("user"))
+            .find(|m| m["role"].as_str() == Some("user") && m["hidden"] != true)
             .and_then(|m| m["id"].as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn commit(
-        &self,
-        threads: &ResponseThreadMap,
-        session_key: Option<&str>,
-        settled: &Value,
-        output: Option<&Value>,
-        effective_project_id: Option<String>,
-        core_thread_id: Option<String>,
-    ) -> Result<()> {
-        let Some(chat_id) = settled["chat_id"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-        else {
-            if session_key.is_some() {
-                return Err(ProviderError::internal(
-                    "missing_chat_id",
-                    "settled response missing valid chat_id",
-                ));
-            }
-            return Ok(());
-        };
-        let account_id = settled["account_id"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .map(str::to_owned);
-        let remote_head = settled["remote_head"]
-            .as_str()
-            .or_else(|| settled["message_id"].as_str())
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .map(str::to_owned);
-        let canonical_output = output
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| canonical_item(item).transpose())
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let key = match session_key {
-            Some(k) => k.to_owned(),
-            None => format!("response:{}", self.response_id),
-        };
-        let prev = threads.get(&key);
-        let entry = ThreadEntry {
-            chat_id: chat_id.to_owned(),
-            account_id: account_id.or_else(|| prev.as_ref().and_then(|p| p.account_id.clone())),
-            project_id: effective_project_id,
-            core_thread_id: core_thread_id
-                .or_else(|| prev.as_ref().and_then(|p| p.core_thread_id.clone())),
-            input_len: self.input_len + canonical_output.len(),
-            prefix_sha256: prefix_extend(self.input_digest, &canonical_output),
-            native: Some(ThreadBinding {
-                response_id: self.response_id.clone(),
-                remote_head,
-                request_input_len: self.input_len,
-                request_input_sha256: self.input_digest,
-                output_unavailable: output.is_none(),
-            }),
-            sending: None,
-            handoff: prev.and_then(|p| p.handoff),
-        };
-        threads.record([(key, entry)])
     }
 }

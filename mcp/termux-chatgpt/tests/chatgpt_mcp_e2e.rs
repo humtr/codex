@@ -196,13 +196,19 @@ fn start_mock_provider(
                     let count = send_counter.fetch_add(1, Ordering::SeqCst) + 1;
                     json!({
                         "state": "settled",
+                        "lane_id": body_json["lane_id"],
+                        "account_id": "fixture-account",
+                        "project_id": body_json["project_id"],
+                        "user_message_id": "fixture-user",
+                        "parent_message_id": "fixture-parent",
                         "chat_id": body_json["chat_id"].as_str().unwrap_or("c-new"),
                         "assistant_text": format!("REPLY_{count}"),
                         "generating": false
                     })
                 }
                 ("POST", "/control/observe") => json!({
-                    "state": "settled",
+                    "state": if body_json["lane_id"].is_string() {"not_found"} else {"ready"},
+                    "lane_id": body_json["lane_id"],
                     "chat_id": body_json["chat_id"],
                     "generating": false
                 }),
@@ -384,8 +390,8 @@ fn end_to_end_stdio_bridge_covers_all_six_tools_and_all_five_extensions() {
     assert_eq!(tool_payload(&resps[3]).0["messages"][0]["text"], "hello");
     assert_eq!(tool_payload(&resps[4]).0["projects"][0]["id"], "p1");
     assert_eq!(tool_payload(&resps[5]).0["chats"][0]["id"], "c1");
-    assert_eq!(tool_payload(&resps[6]).0["state"], "settled");
-    assert_eq!(tool_payload(&resps[7]).0["stopped"], true);
+    assert_eq!(tool_payload(&resps[6]).0["state"], "ready");
+    assert_eq!(tool_payload(&resps[7]).0["error"], "invalid_arguments");
     assert_eq!(tool_payload(&resps[8]).0["count"], 5);
     assert_eq!(tool_payload(&resps[9]).0["project_id"], "p-new");
     assert_eq!(tool_payload(&resps[10]).0["title"], "Renamed");

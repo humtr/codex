@@ -34,8 +34,8 @@ pub struct McpConfig {
     /// so ChatGPT uses connected remote MCP tools inside a single turn (default: true).
     #[serde(default = "default_true")]
     pub bridge_guidance: bool,
-    /// Optional explicit list of active MCP connector names to surface in bridge guidance.
-    /// When empty, connected Stage 2 connectors are discovered automatically.
+    /// Optional connector names for guidance only, not a capability check.
+    /// When empty, illustrative names are used without discovery.
     #[serde(default)]
     pub preferred_connectors: Vec<String>,
 }

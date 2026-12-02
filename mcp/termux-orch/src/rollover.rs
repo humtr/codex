@@ -1,3 +1,4 @@
+use crate::chatgpt_control::{DispatchIdentity, TurnOutcome};
 use crate::ledger::{
     format_lead_title, generate_id, now_unix, truncate_chars, LeadHistoryEntry, LeadReplay,
     LeadRollover, Ledger, PendingDelivery, WorkRecord,
@@ -6,7 +7,6 @@ use crate::owners::OwnerClient;
 use serde_json::{json, Value};
 
 const PAYLOAD_BUDGET: usize = 32 * 1024;
-const SIZE_REJECTION: &str = "context limit (input_too_large)";
 
 pub(crate) fn bounded_payload(text: &str) -> String {
     if text.len() <= PAYLOAD_BUDGET {
@@ -48,6 +48,13 @@ impl<'a> Rollover<'a> {
         if !work.can_start() {
             return Err("work_already_terminal".to_owned());
         }
+        if work
+            .pending_deliveries
+            .iter()
+            .any(|d| d.target == "lead" && d.dispatch.is_some())
+        {
+            return Err("lead_delivery_unsettled".to_owned());
+        }
         if work.lead_replay.is_some() || work.pending_lead.is_some() {
             return Err("lead_replay_in_progress".to_owned());
         }
@@ -83,12 +90,12 @@ impl<'a> Rollover<'a> {
             .write_checkpoint(&work.work_id, &snapshot)
             .map_err(|e| e.to_string())?;
         work.lead_rollover = Some(LeadRollover {
+            chatgpt_origin: None,
             lane_id: generate_id("rollover"),
             reason: truncate_chars(reason, 240),
             dispatched: false,
             chat_id: None,
             next_probe_at_unix: 0,
-            size_rejection: reason == SIZE_REJECTION,
         });
         self.save(work)?;
         self.advance(work)
@@ -101,18 +108,26 @@ impl<'a> Rollover<'a> {
             || work.budget.wakeups_used >= work.budget.max_wakeups
             || now_unix().saturating_sub(work.created_at_unix) > work.budget.max_wall_secs
             || self.owners.chatgpt_cooldown_remaining_secs() > 0
+            || work
+                .pending_deliveries
+                .iter()
+                .any(|d| d.target == "lead" && d.dispatch.is_some())
         {
             return None;
         }
-        let local = self.owners.chatgpt_observe_chat(&lead.ref_id, true).ok()?;
-        let error = local.error.as_deref().unwrap_or_default();
-        if error == "input_too_large" {
-            return Some(SIZE_REJECTION.to_owned());
+        if !check_threshold || work.budget.lead_rollover_turns == 0 {
+            return None;
         }
-        if is_context_limit_error(error) {
-            return Some(format!("context limit ({error})"));
-        }
-        if !check_threshold || work.budget.lead_rollover_turns == 0 || local.generating {
+        let local = self
+            .owners
+            .chatgpt_readiness(
+                &lead.ref_id,
+                work.account_id.as_deref(),
+                Some(work.project_id.as_deref()),
+                true,
+            )
+            .ok()?;
+        if !matches!(local["state"].as_str(), Some("ready" | "not_found")) {
             return None;
         }
         let chat = self.owners.chatgpt_read_chat(&lead.ref_id, 1).ok()?;
@@ -127,8 +142,13 @@ impl<'a> Rollover<'a> {
             && count >= threshold
             && self
                 .owners
-                .chatgpt_observe(&lead.ref_id)
-                .is_ok_and(|obs| obs.state == "settled" && !obs.generating)
+                .chatgpt_readiness(
+                    &lead.ref_id,
+                    work.account_id.as_deref(),
+                    Some(work.project_id.as_deref()),
+                    false,
+                )
+                .is_ok_and(|obs| obs["state"] == "ready")
         {
             return Some(format!("turn threshold ({count}/{threshold})"));
         }
@@ -148,7 +168,7 @@ impl<'a> Rollover<'a> {
             return Ok(false);
         }
         let marker = format!("[ORCH_ROLLOVER {}]", rollover.lane_id);
-        if !rollover.dispatched {
+        let receipt = if !rollover.dispatched {
             self.verify_account(work)?;
             let checkpoint = self
                 .ledger
@@ -165,84 +185,76 @@ impl<'a> Rollover<'a> {
             rollover.dispatched = true;
             work.lead_rollover = Some(rollover.clone());
             self.save(work)?;
-            let receipt = self.owners.chatgpt_send_pinned(
+            let Ok(receipt) = self.owners.chatgpt_send_pinned(
                 work,
                 work.lead.as_ref(),
                 None,
                 &rollover.lane_id,
                 &prompt,
+            ) else {
+                // The original intent is durable. Let the next relay tick
+                // observe that operation without scheduling another send.
+                return Ok(false);
+            };
+            receipt
+        } else {
+            let mut receipt = self.owners.chatgpt_observe_operation(
+                &rollover.lane_id,
+                rollover.chat_id.as_deref(),
+                work.account_id.as_deref(),
+                Some(project),
+                rollover.chatgpt_origin.as_ref(),
+                true,
             )?;
-            if rollover.size_rejection
-                && receipt["state"] == "error"
-                && receipt["error"] == "input_too_large"
+            if matches!(receipt["state"].as_str(), Some("unknown" | "not_found"))
+                && rollover.chatgpt_origin.is_some()
             {
+                receipt = self.owners.chatgpt_observe_operation(
+                    &rollover.lane_id,
+                    rollover.chat_id.as_deref(),
+                    work.account_id.as_deref(),
+                    Some(project),
+                    rollover.chatgpt_origin.as_ref(),
+                    false,
+                )?;
+            }
+            receipt
+        };
+        if let Some(origin) = DispatchIdentity::from_result(&receipt, &rollover.lane_id) {
+            rollover.chat_id = origin.chat_id.clone();
+            rollover.chatgpt_origin = Some(origin);
+        }
+        if rejected_before_send(&receipt) && rollover.chatgpt_origin.is_none() {
+            if receipt["error"].as_str().is_some_and(is_size_rejection) {
                 return self.finish_size_rejection(work, &rollover.lane_id);
             }
-            if rejected_before_send(&receipt) {
-                if rollover.size_rejection {
-                    work.state = "waiting_user".to_owned();
-                }
-                work.lead_rollover = None;
-                self.save(work)?;
-                return Err(receipt["error"]
-                    .as_str()
-                    .unwrap_or("lead_rollover_rejected")
-                    .to_owned());
-            }
-            rollover.chat_id = receipt["chat_id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .map(ToOwned::to_owned);
-        }
-
-        if rollover.chat_id.is_none() || rollover.size_rejection {
-            let lane = self.owners.chatgpt_observe_lane(&rollover.lane_id)?;
-            if lane["lane_id"] == rollover.lane_id {
-                if rollover.size_rejection
-                    && lane["state"] == "error"
-                    && lane["error"] == "input_too_large"
-                {
-                    return self.finish_size_rejection(work, &rollover.lane_id);
-                }
-                rollover.chat_id = lane["chat_id"]
-                    .as_str()
-                    .map(ToOwned::to_owned)
-                    .or(rollover.chat_id);
-                if lane["generating"] == true
-                    && (rollover.size_rejection || rollover.chat_id.is_none())
-                {
-                    work.lead_rollover = Some(rollover);
-                    self.save(work)?;
-                    return Ok(false);
-                }
-            }
-        }
-        if rollover.chat_id.is_none() {
-            work.state = "waiting_user".to_owned();
-            self.ledger
-                .append_event_if_absent(
-                    work,
-                    &format!("rollover-unconfirmed:{}", rollover.lane_id),
-                    "lead.rollover_unconfirmed",
-                    "runtime",
-                    "Replacement chat ID is unavailable from the original Provider lane",
-                    json!({"lane_id": rollover.lane_id}),
-                )
-                .map_err(|error| error.to_string())?;
-            work.lead_rollover = Some(rollover);
+            work.lead_rollover = None;
             self.save(work)?;
-            return Ok(false);
+            return Err(receipt["error"]
+                .as_str()
+                .unwrap_or("lead_rollover_rejected")
+                .to_owned());
         }
+        rollover.next_probe_at_unix = now_unix() + 60;
         work.lead_rollover = Some(rollover.clone());
         self.save(work)?;
-        let chat_id = rollover.chat_id.clone().expect("replacement ID checked");
-        self.verify_account(work)?;
-        if !self.has_marker(&chat_id, project, &marker)? {
-            rollover.next_probe_at_unix = now_unix() + 15;
-            work.lead_rollover = Some(rollover);
-            self.save(work)?;
-            return Ok(false);
+        match TurnOutcome::parse(&receipt) {
+            Ok(TurnOutcome::Settled)
+                if receipt["output_unavailable"] != true
+                    && receipt["assistant_text"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty()) => {}
+            Ok(TurnOutcome::Settled | TurnOutcome::Stopped | TurnOutcome::Failed) => {
+                work.state = "waiting_user".to_owned();
+                self.save(work)?;
+                return Ok(false);
+            }
+            _ => return Ok(false),
         }
+        let chat_id = rollover
+            .chat_id
+            .clone()
+            .ok_or("replacement_chat_id_unconfirmed")?;
 
         let title = format_lead_title(&work.session_prefixes, generation, &work.title);
         self.owners.chatgpt_rename_chat(&chat_id, &title)?;
@@ -262,6 +274,7 @@ impl<'a> Rollover<'a> {
         next.generation = generation;
         next.ref_id = chat_id.to_owned();
         next.dispatch_id = Some(rollover.lane_id.clone());
+        next.chatgpt_origin = rollover.chatgpt_origin.clone();
         next.turn_id = None;
         next.rollover_internal_turns = 1;
         next.history.push(LeadHistoryEntry {
@@ -281,6 +294,8 @@ impl<'a> Rollover<'a> {
         work.lead = Some(next);
         work.lead_rollover = None;
         work.lead_replay = Some(LeadReplay {
+            next_probe_at_unix: 0,
+            chatgpt_origin: None,
             through_seq: work.last_seq,
             dispatched_until: None,
         });
@@ -322,19 +337,45 @@ impl<'a> Rollover<'a> {
         };
         let lane = format!("{}_L{}_inbox_{}", work.work_id, lead.generation, last_seq);
         let marker = format!("[ORCH_INBOX_REPLAY {lane}]");
-        if self.has_marker(&chat_id, project, &marker)? {
-            work.consumed_seq = last_seq;
-            if last_seq >= replay.through_seq {
-                work.lead_replay = None;
-            } else {
-                replay.dispatched_until = None;
-                work.lead_replay = Some(replay);
+        if now_unix() < replay.next_probe_at_unix {
+            return Ok(());
+        }
+        let receipt = if let Some(dispatched) = replay.dispatched_until {
+            if dispatched != last_seq {
+                return Err("lead_replay_batch_changed".to_owned());
             }
-            work.lead.as_mut().unwrap().rollover_internal_turns += 1;
-            self.save(work)?;
-        } else if replay.dispatched_until.is_none()
-            && self.owners.chatgpt_observe(&chat_id)?.state == "settled"
-        {
+            let mut value = self.owners.chatgpt_observe_operation(
+                &lane,
+                Some(&chat_id),
+                work.account_id.as_deref(),
+                Some(project),
+                replay.chatgpt_origin.as_ref(),
+                true,
+            )?;
+            if matches!(value["state"].as_str(), Some("unknown" | "not_found"))
+                && replay.chatgpt_origin.is_some()
+            {
+                value = self.owners.chatgpt_observe_operation(
+                    &lane,
+                    Some(&chat_id),
+                    work.account_id.as_deref(),
+                    Some(project),
+                    replay.chatgpt_origin.as_ref(),
+                    false,
+                )?;
+            }
+            value
+        } else {
+            if self.owners.chatgpt_readiness(
+                &chat_id,
+                work.account_id.as_deref(),
+                Some(project),
+                false,
+            )?["state"]
+                != "ready"
+            {
+                return Ok(());
+            }
             let payload = serde_json::to_string(&events).map_err(|e| e.to_string())?;
             let instruction = if last_seq >= replay.through_seq {
                 "This is the final replay batch. Resume from the current ledger and checkpoint unless the existing Wait-Set is still armed."
@@ -349,20 +390,46 @@ impl<'a> Rollover<'a> {
                 return Err("inbox_event_exceeds_replay_budget".to_owned());
             }
             replay.dispatched_until = Some(last_seq);
-            work.lead_replay = Some(replay);
+            work.lead_replay = Some(replay.clone());
             self.save(work)?;
-            let receipt = self.owners.chatgpt_send_pinned(
+            self.owners.chatgpt_send_pinned(
                 work,
                 work.lead.as_ref(),
                 Some(&chat_id),
                 &lane,
                 &prompt,
-            )?;
-            if rejected_before_send(&receipt) {
-                work.lead_replay.as_mut().unwrap().dispatched_until = None;
-                self.save(work)?;
+            )?
+        };
+        if let Some(origin) = DispatchIdentity::from_result(&receipt, &lane) {
+            replay.chatgpt_origin = Some(origin);
+        }
+        replay.next_probe_at_unix = now_unix() + 60;
+        match TurnOutcome::parse(&receipt) {
+            Ok(TurnOutcome::Settled) => {
+                work.consumed_seq = last_seq;
+                work.lead.as_mut().unwrap().rollover_internal_turns += 1;
+                if last_seq >= replay.through_seq {
+                    work.lead_replay = None;
+                } else {
+                    replay.dispatched_until = None;
+                    replay.chatgpt_origin = None;
+                    replay.next_probe_at_unix = 0;
+                    work.lead_replay = Some(replay);
+                }
+            }
+            Ok(TurnOutcome::Rejected) if replay.chatgpt_origin.is_none() => {
+                replay.dispatched_until = None;
+                work.lead_replay = Some(replay);
+            }
+            Ok(TurnOutcome::Stopped | TurnOutcome::Failed) => {
+                work.state = "waiting_user".to_owned();
+                work.lead_replay = Some(replay);
+            }
+            _ => {
+                work.lead_replay = Some(replay);
             }
         }
+        self.save(work)?;
         Ok(())
     }
 
@@ -411,21 +478,9 @@ impl<'a> Rollover<'a> {
     fn save(&self, work: &WorkRecord) -> Result<(), String> {
         self.ledger.save_work(work).map_err(|e| e.to_string())
     }
-
-    fn has_marker(
-        &self,
-        chat_id: &str,
-        project: Option<&str>,
-        marker: &str,
-    ) -> Result<bool, String> {
-        let chat = self.owners.chatgpt_read_chat(chat_id, 12)?;
-        Ok(chat["state"] == "ok"
-            && chat["gizmo_id"].as_str() == project
-            && crate::owners::has_user_marker(&chat, marker))
-    }
 }
 
-pub(crate) fn is_context_limit_error(code: &str) -> bool {
+pub(crate) fn is_size_rejection(code: &str) -> bool {
     matches!(
         code,
         "input_too_large"
@@ -437,20 +492,5 @@ pub(crate) fn is_context_limit_error(code: &str) -> bool {
 }
 
 pub(crate) fn rejected_before_send(receipt: &Value) -> bool {
-    receipt["state"] == "error"
-        && matches!(
-            receipt["error"].as_str().unwrap_or_default(),
-            "pinned_account_mismatch"
-                | "account_changed"
-                | "pinned_account_unavailable"
-                | "pinned_project_mismatch"
-                | "login_required"
-                | "too_many_active_generations"
-                | "completion_client_unavailable"
-                | "prompt_required"
-                | "generation_already_active"
-                | "backend_http_429"
-                | "retry_after_cooldown"
-                | "local_rate_limit"
-        )
+    TurnOutcome::parse(receipt) == Ok(TurnOutcome::Rejected)
 }

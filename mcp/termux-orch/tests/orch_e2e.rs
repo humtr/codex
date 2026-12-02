@@ -750,27 +750,27 @@ fn compiled_rollover_preserves_pinned_project_and_replays_every_event_once() {
 }
 
 #[test]
-fn compiled_context_limit_rolls_over_with_turn_threshold_disabled() {
+fn compiled_size_rejection_never_starts_replacement_chat() {
     exercise_compiled_rollover(true, false, None);
 }
 
 #[test]
 fn compiled_unscoped_rollover_recovers_the_original_lane_without_listing_chats() {
-    exercise_compiled_rollover(true, true, None);
+    exercise_compiled_rollover(false, true, None);
 }
 
 #[test]
-fn input_size_recovery_reuses_bounded_checkpoint_in_one_fresh_chat() {
+fn explicit_rollover_uses_bounded_checkpoint_in_one_fresh_chat() {
     exercise_compiled_rollover(true, true, Some(false));
 }
 
 #[test]
-fn input_size_recovery_stops_after_fresh_chat_rejects() {
+fn explicit_rollover_stops_after_fresh_chat_rejects_size() {
     exercise_compiled_rollover(true, true, Some(true));
 }
 
 fn exercise_compiled_rollover(
-    context_limit: bool,
+    threshold_disabled: bool,
     unscoped: bool,
     reject_fresh_size: Option<bool>,
 ) {
@@ -842,11 +842,15 @@ fn exercise_compiled_rollover(
                 }
                 "/control/observe" => {
                     let lane = body["lane_id"].as_str().unwrap_or_default();
-                    if body["local_only"] == true && body["chat_id"] == "lead-1" {
-                        json!({"state":if p.local_turn_error.is_some() {"error"} else {"settled"},
-                            "generating":false,"chat_id":"lead-1","error":p.local_turn_error})
+                    if lane.is_empty() {
+                        json!({"state":"ready","chat_id":body["chat_id"],"generating":false})
+                    } else if let Some(chat) = p.lanes.get(lane) {
+                        json!({"state":"settled","generating":false,"lane_id":lane,"chat_id":chat,
+                            "account_id":"pinned-account","project_id":project,
+                            "user_message_id":format!("user-{lane}"),"parent_message_id":format!("parent-{lane}"),
+                            "assistant_text":"ACK"})
                     } else {
-                        json!({"state":"settled","generating":false,"lane_id":lane,"chat_id":p.lanes.get(lane)})
+                        json!({"state":"not_found","lane_id":lane,"chat_id":body["chat_id"]})
                     }
                 }
                 "/control/send" => {
@@ -854,13 +858,19 @@ fn exercise_compiled_rollover(
                     assert_eq!(body["project_id"].as_str(), project);
                     let prompt = body["prompt"].as_str().unwrap().to_owned();
                     let lane = body["lane_id"].as_str().unwrap().to_owned();
+                    if body["chat_id"] == "lead-1" && p.local_turn_error.is_some() {
+                        let result = json!({"state":"rejected","executed":false,"lane_id":lane,"error":p.local_turn_error});
+                        let raw = result.to_string();
+                        write!(conn,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw}",raw.len()).unwrap();
+                        continue;
+                    }
                     if body["chat_id"].is_null() {
                         p.create_calls += 1;
                         assert!(prompt.contains("CHECKPOINT_LEAD"));
                         if let Some(reject) = reject_fresh_size {
                             assert!(prompt.len() <= 32 * 1024);
                             if reject {
-                                let result = json!({"state":"error","error":"input_too_large","lane_id":lane});
+                                let result = json!({"state":"rejected","executed":false,"error":"input_too_large","lane_id":lane});
                                 let raw = result.to_string();
                                 write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw}", raw.len()).unwrap();
                                 continue;
@@ -871,14 +881,16 @@ fn exercise_compiled_rollover(
                         }
                     }
                     let next = format!("lead-{}", p.create_calls + 1);
-                    p.lanes.insert(lane, next.clone());
+                    p.lanes.insert(lane.clone(), next.clone());
                     p.messages.push(prompt);
                     if body["chat_id"].is_null() && p.reject_create_receipt {
                         p.reject_create_receipt = false;
 
                         continue;
                     }
-                    json!({"state":"settled","chat_id":next})
+                    json!({"state":"settled","chat_id":next,"lane_id":lane,"account_id":"pinned-account",
+                        "project_id":project,"user_message_id":format!("user-{lane}"),"parent_message_id":format!("parent-{lane}"),
+                        "assistant_text":"ACK","generating":false})
                 }
                 "/control/chats" if unscoped => {
                     p.listing_pages += 1;
@@ -945,13 +957,13 @@ fn exercise_compiled_rollover(
         json!({
             "action":"create","call_id":"lead1","title":"Pinned Lead","goal":"test",
             "project_id":project,"lead_ref_id":"lead-1",
-            "lead_rollover_turns":if context_limit {0} else {2},
+            "lead_rollover_turns":if threshold_disabled {0} else {2},
             "delivery_mode":"notify_only",
         }),
     );
     let wid = created["work_id"].as_str().unwrap();
     assert_eq!(created["lead"]["generation"], 1);
-    if context_limit {
+    if threshold_disabled {
         provider.lock().unwrap().turns = 2;
         tick();
         assert_eq!(provider.lock().unwrap().create_calls, 0);
@@ -976,13 +988,58 @@ fn exercise_compiled_rollover(
         p.wrong_account = false;
         p.reject_create_receipt = true;
         p.turns = 2;
-        if context_limit {
-            p.local_turn_error = Some(if reject_fresh_size.is_some() {
-                "input_too_large"
-            } else {
-                "context_length_exceeded"
-            });
+        if threshold_disabled && reject_fresh_size.is_none() {
+            p.local_turn_error = Some("context_length_exceeded");
         }
+    }
+    if threshold_disabled && reject_fresh_size.is_none() {
+        let path = state.join("jobs").join(wid).join("work.json");
+        let mut work: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        work["pending_deliveries"].as_array_mut().unwrap().push(json!({
+            "delivery_id":"fixture-context-delivery","target":"lead","kind":"wakeup","title":"size fixture",
+            "payload_text":"wake lead","advance_seq_to":null,"dispatch":null,
+            "receipts_tracked":true,"notified":false,"attempts":0,"next_attempt_unix":0,
+            "last_error":null,"created_at_unix":0
+        }));
+        fs::write(&path, work.to_string()).unwrap();
+        for _ in 0..3 {
+            tick();
+        }
+        let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(record["state"], "waiting_user");
+        assert_eq!(record["lead"]["generation"], 1);
+        assert!(record["lead_rollover"].is_null());
+        assert_eq!(provider.lock().unwrap().create_calls, 0);
+        assert!(record["pending_deliveries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["delivery_id"] != "fixture-context-delivery"));
+        let inbox = mcp.call(
+            "orch_works",
+            json!({"action":"inbox","work_id":wid,"limit":100}),
+        );
+        assert!(inbox["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "delivery.escalated"
+                && e["data"]["reason"] == "context_length_exceeded"));
+        let mut stop = std::net::TcpStream::connect(addr).unwrap();
+        write!(stop, "GET /shutdown HTTP/1.1\r\n\r\n").unwrap();
+        mock.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    if reject_fresh_size.is_some() {
+        let reply = mcp.call("orch_call", json!({
+            "action":"lead_rollover",
+            "arguments":{"work_id":wid,"call_id":"manual-size-trial","reason":"manual checkpoint"}
+        }));
+        assert!(
+            matches!(reply["state"].as_str(), Some("pending" | "ok")),
+            "{reply}"
+        );
     }
     if reject_fresh_size == Some(true) {
         for _ in 0..4 {
@@ -1050,12 +1107,8 @@ fn exercise_compiled_rollover(
         .unwrap();
     assert_eq!(
         rollover["data"]["reason"],
-        if context_limit {
-            if reject_fresh_size.is_some() {
-                "context limit (input_too_large)"
-            } else {
-                "context limit (context_length_exceeded)"
-            }
+        if threshold_disabled {
+            "manual checkpoint"
         } else {
             "turn threshold (2/2)"
         }
@@ -1064,13 +1117,20 @@ fn exercise_compiled_rollover(
         let p = provider.lock().unwrap();
         assert_eq!(p.create_calls, 1);
         assert_eq!(p.titles["/control/chats/lead-2/rename"], "[L2] Pinned Lead");
-        assert_eq!(
-            p.messages
-                .iter()
-                .filter(|text| text.starts_with("[ORCH_INBOX_REPLAY"))
-                .count(),
-            3
-        );
+        let mut seqs = Vec::new();
+        for text in p
+            .messages
+            .iter()
+            .filter(|text| text.starts_with("[ORCH_INBOX_REPLAY"))
+        {
+            let (_, payload) = text.split_once("Typed Inbox events:\n").unwrap();
+            let batch: Vec<Value> = serde_json::from_str(payload).unwrap();
+            assert!(!batch.is_empty() && batch.len() <= 8);
+            seqs.extend(batch.iter().map(|event| event["seq"].as_u64().unwrap()));
+        }
+        let through = rollover["seq"].as_u64().unwrap();
+        assert_eq!(seqs, (1..=through).collect::<Vec<_>>());
+        assert_eq!(w["work"]["consumed_seq"], through);
         let messages = p.messages.join("\n");
         for seq in 0..18 {
             assert_eq!(

@@ -17,21 +17,18 @@ pub use crate::session::ResponseThreadMap;
 use crate::cdp::lane_channel;
 use crate::compaction::{self, Handoff};
 use crate::config::{random_hex, HistoryConfig, McpConfig, ModelConfig};
-use crate::driver::DriverBackend;
+use crate::driver::{parse_turn_outcome, DriverBackend, TurnOutcome};
 use crate::error::{ProviderError, Result};
-use crate::session::{
-    wire_uuid, HandoffResult, PendingSend, ThreadBinding, ThreadEntry, ThreadLease,
-};
+use crate::session::{wire_uuid, DispatchIdentity, PendingSend, ThreadEntry, ThreadLease};
 #[cfg(test)]
 use crate::stream::SSE_IDLE;
 use crate::stream::{
-    estimate_tokens, format_sse_frame, send_chunk_until, send_frames, send_frames_until,
-    CancelTurnGuard, MpscSseStream, ResponsesEncoder, TurnAssembly, RESPONSES_WAIT_MS,
-    SSE_KEEPALIVE_INTERVAL, SSE_LIMIT,
+    estimate_tokens, format_sse_frame, MpscSseStream, ResponsesEncoder, TurnAssembly,
+    RESPONSES_WAIT_MS, SSE_KEEPALIVE_INTERVAL, SSE_LIMIT,
 };
 use crate::turn::{
     build_utility_wire_messages, derive_auto_project_name, extract_workspace_cwd,
-    is_background_utility_request, is_compaction_request, TurnPlan, TurnStrategy,
+    is_background_utility_request, is_compaction_request, TurnPlan,
 };
 use axum::{
     http::{header, StatusCode},
@@ -39,10 +36,11 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub async fn handle_models(
     driver: Arc<dyn DriverBackend>,
@@ -275,12 +273,6 @@ pub async fn handle_responses_with_metadata(
         });
         return dispatch_responses_turn(
             driver,
-            threads,
-            None,
-            None,
-            None,
-            None,
-            None,
             None,
             send_payload,
             lane_id,
@@ -296,7 +288,11 @@ pub async fn handle_responses_with_metadata(
         Some(hint) => {
             if let Some(tid) = hint.strip_prefix("thread:") {
                 let tid = tid.to_owned();
-                let key = (tid.len() <= 512).then(|| format!("session:{tid}"));
+                let key = (tid.len() <= 512).then(|| {
+                    threads
+                        .core_key(&tid)
+                        .unwrap_or_else(|| format!("session:{tid}"))
+                });
                 (key, Some(tid))
             } else {
                 let key = (hint.len() <= 512).then(|| format!("session:{hint}"));
@@ -318,50 +314,18 @@ pub async fn handle_responses_with_metadata(
                 .or_else(|| Some(format!("response:{prev_id}")));
         }
     }
-    let lease = session_key
-        .as_deref()
-        .map(|key| threads.lease(key))
-        .transpose()?;
-    if let Some(key) = session_key.as_deref() {
-        threads.check_key_health(key)?;
-    }
+    let session_key = session_key.unwrap_or_else(|| format!("response:{resp_id}"));
+    let lease = threads.lease(&session_key)?;
+    threads.check_key_health(&session_key)?;
 
-    let mut prior = session_key.as_deref().and_then(|key| threads.get(key));
-    if let (Some(key), Some(entry)) = (session_key.as_deref(), prior.as_ref()) {
-        if let Some(pending) = entry.sending.as_ref() {
-            prior = Some(reconcile_pending_send(&driver, &threads, key, pending, entry).await?);
-        }
+    let mut prior = lease.entry();
+    if let Some(pending) = prior.as_ref().and_then(|entry| entry.sending.as_ref()) {
+        prior = reconcile_pending_send(&driver, &lease, pending).await?;
     }
-    let chat_lease = prior
-        .as_ref()
-        .filter(|e| !e.chat_id.is_empty())
-        .map(|e| {
-            threads.lease(&format!(
-                "chat:{}:{}",
-                e.account_id.as_deref().unwrap_or(""),
-                e.chat_id
-            ))
-        })
-        .transpose()?;
     let expected_account = prior.as_ref().and_then(|e| e.account_id.clone());
     let inherited_project_id = prior.as_ref().and_then(|e| e.project_id.clone());
     let cwd = extract_workspace_cwd(&body, turn_metadata.as_ref());
-    let active_connectors = if mcp_cfg.bridge_guidance && mcp_cfg.preferred_connectors.is_empty() {
-        threads.active_mcp_connectors(&driver).await
-    } else {
-        Vec::new()
-    };
-
-    let plan = TurnPlan::prepare(
-        &body,
-        prior.as_ref(),
-        &resp_id,
-        TurnStrategy::McpSingleTurn,
-        cwd.as_deref(),
-        &active_connectors,
-        mcp_cfg,
-        turn_metadata.as_ref(),
-    )?;
+    let plan = TurnPlan::prepare(&body, prior.as_ref(), cwd.as_deref(), mcp_cfg)?;
     if plan.fresh_handoff {
         prior = None;
     }
@@ -403,24 +367,33 @@ pub async fn handle_responses_with_metadata(
         None
     };
 
-    if let Some(key) = session_key.as_deref() {
-        threads.mark_sending(
-            key,
-            PendingSend {
-                lane_id: lane_id.clone(),
-                user_message_id: plan.last_user_message_id(),
-                parent: Some(plan.parent.clone()),
-                chat_id: prior
-                    .as_ref()
-                    .map(|e| e.chat_id.clone())
-                    .filter(|s| !s.is_empty()),
-                input_len: plan.input_len,
-                input_sha256: plan.input_digest,
-                handoff_window: None,
-            },
-        )?;
-    }
+    lease.mark_sending(PendingSend {
+        lane_id: lane_id.clone(),
+        user_message_id: plan.last_user_message_id(),
+        parent: None,
+        chat_id: prior
+            .as_ref()
+            .map(|e| e.chat_id.clone())
+            .filter(|s| !s.is_empty()),
+        account_id: expected_account.clone(),
+        project_id: effective_project_id.clone(),
+        core_thread_id: core_thread_id.clone(),
+        admitted: false,
+        input_len: plan.input_len,
+        input_sha256: plan.input_digest,
+        handoff_window: None,
+    })?;
 
+    let previous_origin = prior
+        .as_ref()
+        .and_then(|entry| entry.native.as_ref())
+        .filter(|binding| binding.remote_head.as_deref().is_none_or(str::is_empty))
+        .and_then(|binding| {
+            Some(
+                json!({ "user_message_id": binding.user_message_id.as_ref()?,
+            "parent_message_id": binding.parent_message_id.as_ref()? }),
+            )
+        });
     let send_payload = json!({
         "lane_id": lane_id,
         "chat_id": prior.as_ref().map(|entry| &entry.chat_id),
@@ -433,20 +406,15 @@ pub async fn handle_responses_with_metadata(
         "is_continuation": prior.is_some(),
         "native_candidate": {
             "messages": plan.messages,
-            "parent_message_id": plan.parent
+            "parent_message_id": plan.parent,
+            "previous_origin": previous_origin
         },
         "wait_ms": RESPONSES_WAIT_MS
     });
 
     dispatch_responses_turn(
         driver,
-        threads,
-        lease,
-        chat_lease,
-        session_key,
-        Some(plan),
-        effective_project_id,
-        core_thread_id,
+        Some(lease),
         send_payload,
         lane_id,
         assembly,
@@ -466,7 +434,7 @@ pub async fn handoff(
     let invalid = || {
         ProviderError::bad_request(
             "handoff_source_invalid",
-            "handoff must name a saved Core compaction",
+            "handoff must name one saved Core compaction",
         )
     };
     if !crate::control::is_safe_control_id(&request.thread_id)
@@ -480,31 +448,55 @@ pub async fn handoff(
     {
         return Err(invalid());
     }
+    let lane = request.lane();
     let key = threads.core_key(&request.thread_id).ok_or_else(|| {
         ProviderError::bad_request(
             "handoff_binding_missing",
             "Core has no bound ChatGPT conversation",
         )
     })?;
+    let receipt = |entry: &ThreadEntry| -> Result<Option<Value>> {
+        let Some(last) = &entry.handoff else {
+            return Ok(None);
+        };
+        if last.window < request.window {
+            return Ok(None);
+        }
+        if last.window != request.window || last.lane != lane {
+            return Err(invalid());
+        }
+        if last.chat_id.is_empty() {
+            return Err(ProviderError::unavailable(
+                "handoff_terminal_failure",
+                "original handoff ended without a successful transfer",
+            ));
+        }
+        Ok(Some(
+            json!({"state":"settled","chat_id":last.chat_id,"lane_id":lane}),
+        ))
+    };
     let lease = threads.lease(&key)?;
     threads.check_key_health(&key)?;
-    let lane = request.lane();
-    let mut prior = threads.get(&key).ok_or_else(invalid)?;
-    if let Some(pending) = &prior.sending {
-        prior = reconcile_pending_send(&driver, &threads, &key, pending, &prior).await?;
+    let mut entry = lease.entry().ok_or_else(invalid)?;
+    if let Some(result) = receipt(&entry)? {
+        return Ok(result);
     }
-    if let Some(receipt) = prior
-        .handoff
-        .as_ref()
-        .filter(|r| r.window >= request.window)
-    {
-        return if receipt.window == request.window && receipt.lane == lane {
-            Ok(json!({"state":"settled","lane_id":lane,"chat_id":receipt.chat_id}))
-        } else {
-            Err(invalid())
-        };
+    if let Some(pending) = &entry.sending {
+        let original = pending.lane_id == lane;
+        entry = reconcile_pending_send(&driver, &lease, pending)
+            .await?
+            .ok_or_else(invalid)?;
+        if let Some(result) = receipt(&entry)? {
+            return Ok(result);
+        }
+        if original {
+            return Err(ProviderError::unavailable(
+                "handoff_unresolved",
+                "original handoff was not confirmed",
+            ));
+        }
     }
-    let account = prior.account_id.as_deref().ok_or_else(|| {
+    let account = entry.account_id.ok_or_else(|| {
         ProviderError::bad_request(
             "handoff_account_unknown",
             "source ChatGPT account has not been verified",
@@ -518,187 +510,105 @@ pub async fn handoff(
         effort.as_deref(),
         &model_cfg.available.iter().cloned().collect(),
     );
-    let mut pending = PendingSend {
+    lease.mark_sending(PendingSend {
         lane_id: lane.clone(),
         user_message_id: Some(user.clone()),
-        parent: Some(parent.clone()),
+        parent: None,
         chat_id: None,
+        account_id: Some(account.clone()),
+        project_id: entry.project_id.clone(),
+        core_thread_id: Some(request.thread_id.clone()),
+        admitted: false,
         input_len: request.input_len,
         input_sha256: request.input_sha256,
         handoff_window: Some(request.window),
-    };
-    threads.mark_sending(&key, pending.clone())?;
+    })?;
     let payload = json!({
-        "lane_id":lane,"handoff":true,"expected_account_id":account,"project_id":prior.project_id,
-        "model":model,"reasoning_effort":effort,
+        "lane_id":lane, "chat_id":null, "expected_account_id":account, "project_id":entry.project_id,
+        "model":model, "reasoning_effort":effort,
+        "is_continuation":false, "preserve_text":true, "wait_ms":RESPONSES_WAIT_MS,
         "native_candidate":{"messages":[{"id":user,"role":"user","parts":[request.summary]}],
                             "parent_message_id":parent}
     });
-    tokio::spawn(async move {
-        let _lease = lease;
-        let (events, mut receiver) = lane_channel();
-        let mut owner = driver.stream_message(payload, events);
-        let mut events_open = true;
-        let result = loop {
-            let event = tokio::select! {
-                event = receiver.recv(), if events_open => event,
-                result = &mut owner => break result,
-            };
-            match event {
-                Some(crate::cdp::StreamEvent::ChatIdentified { chat_id })
-                    if pending.chat_id.is_none() =>
-                {
-                    pending.chat_id = Some(chat_id);
-                    threads.mark_sending(&key, pending.clone())?;
-                }
-                Some(_) => {}
-                None => events_open = false,
-            }
-        };
-        if let Ok(reply) = result {
-            if reply["executed"] == false && pending.chat_id.is_none() {
-                threads.clear_sending(&key, &lane)?;
-                return Err(crate::stream::classify_driver_error(
-                    reply["error"].as_str().unwrap_or("handoff_rejected"),
-                    reply["detail"]
-                        .as_str()
-                        .unwrap_or("handoff was rejected before dispatch"),
-                    reply["retry_after"].as_str().map(ToOwned::to_owned),
-                ));
-            }
-            if pending.chat_id.is_none() && reply["lane_id"] == lane {
-                if let Some(chat_id) = reply["chat_id"].as_str() {
-                    pending.chat_id = Some(chat_id.to_owned());
-                    threads.mark_sending(&key, pending.clone())?;
-                }
-            }
-        }
-        let final_entry = reconcile_pending_send(&driver, &threads, &key, &pending, &prior).await?;
-        Ok(json!({"state":"settled","lane_id":lane,"chat_id":final_entry.chat_id}))
-    })
-    .await
-    .map_err(|_| {
-        ProviderError::unavailable(
-            "handoff_unresolved",
-            "original handoff outcome could not be read",
-        )
-    })?
+    let delivery = dispatch_responses_turn(
+        driver,
+        Some(lease),
+        payload,
+        lane.clone(),
+        TurnAssembly::new(true),
+        ResponsesEncoder::new(lane.clone(), model_cfg.default.clone()),
+        false,
+        crate::stream::SSE_IDLE,
+    )
+    .await;
+    threads.check_key_health(&key)?;
+    if let Some(result) = threads
+        .get(&key)
+        .as_ref()
+        .map(receipt)
+        .transpose()?
+        .flatten()
+    {
+        return Ok(result);
+    }
+    delivery?;
+    Err(ProviderError::unavailable(
+        "handoff_unresolved",
+        "original handoff is still pending",
+    ))
 }
 
 async fn reconcile_pending_send(
     driver: &Arc<dyn DriverBackend>,
-    threads: &ResponseThreadMap,
-    key: &str,
+    lease: &ThreadLease,
     pending: &PendingSend,
-    prior: &ThreadEntry,
-) -> Result<ThreadEntry> {
-    if let (Some(window), Some(user), Some(account)) = (
-        pending.handoff_window,
-        pending.user_message_id.as_deref(),
-        prior.account_id.as_deref(),
-    ) {
-        let observation = driver
-            .observe_chat(json!({
-                "lane_id":pending.lane_id,"chat_id":pending.chat_id,"handoff_user_id":user,
-                "expected_account_id":account,"project_id":prior.project_id
-            }))
-            .await?;
-        if observation["state"] == "settled" && observation["lane_id"] == pending.lane_id {
-            let chat = observation["chat_id"].as_str().filter(|x| {
-                *x != prior.chat_id
-                    && crate::control::is_safe_control_id(x)
-                    && pending
-                        .chat_id
-                        .as_deref()
-                        .is_none_or(|expected| expected == *x)
-            });
-            let head = observation["remote_head"]
-                .as_str()
-                .filter(|x| crate::control::is_safe_control_id(x));
-            if let (Some(chat), Some(head)) = (chat, head) {
-                let mut next = prior.clone();
-                next.chat_id = chat.to_owned();
-                next.input_len = pending.input_len;
-                next.prefix_sha256 = pending.input_sha256;
-                next.native = Some(ThreadBinding {
-                    response_id: pending.lane_id.clone(),
-                    remote_head: Some(head.to_owned()),
-                    request_input_len: pending.input_len,
-                    request_input_sha256: pending.input_sha256,
-                    output_unavailable: false,
-                });
-                next.handoff = Some(HandoffResult {
-                    window,
-                    lane: pending.lane_id.clone(),
-                    chat_id: chat.to_owned(),
-                });
-                next.sending = None;
-                threads.record([(key.to_owned(), next.clone())])?;
-                return Ok(next);
+) -> Result<Option<ThreadEntry>> {
+    let target_chat = pending.chat_id.as_deref();
+    let mut query = json!({ "lane_id": pending.lane_id, "chat_id": target_chat });
+    if pending.admitted {
+        query["account_id"] = json!(pending.account_id);
+        query["project_id"] = json!(pending.project_id);
+        query["user_message_id"] = json!(pending.user_message_id);
+        query["parent_message_id"] = json!(pending.parent);
+    }
+    let (reason, retry_after) = match driver.observe_chat(query).await {
+        Ok(obs) if obs["lane_id"] == pending.lane_id => {
+            match TurnOutcome::parse(&obs) {
+                Ok(TurnOutcome::Rejected) if !pending.admitted => {
+                    lease.reject_pending(&pending.lane_id, &obs)?;
+                    return Ok(lease.entry());
+                }
+                // Once the gate identity is durable, only its original live
+                // ACK exchange can qualify a refusal as nonexecution. A later
+                // rejected snapshot alone cannot undo a possible ACK/effect.
+                Ok(TurnOutcome::Rejected) => {}
+                Ok(outcome) if pending.admitted => {
+                    if outcome.terminal() {
+                        return lease.commit_pending(&pending.lane_id, &obs, None).map(Some);
+                    }
+                    if let Some(identity) = DispatchIdentity::from_result(&obs, &pending.lane_id) {
+                        lease.refine_identity(&pending.lane_id, &identity)?;
+                    }
+                }
+                _ => {}
             }
+            (
+                obs["error"].as_str().map(ToOwned::to_owned),
+                obs["retry_after"].as_str().map(ToOwned::to_owned),
+            )
         }
-        return Err(ProviderError::unavailable(
-            "response_pending_unknown",
-            "original handoff is awaiting exact settlement proof",
-        )
-        .with_retry_after(observation["retry_after"].as_str().map(ToOwned::to_owned)));
-    }
-    let target_chat = pending
-        .chat_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| (!prior.chat_id.is_empty()).then_some(prior.chat_id.as_str()));
-    let mut query = json!({ "lane_id": pending.lane_id });
-    if let Some(cid) = target_chat {
-        query["chat_id"] = json!(cid);
-    }
-    if let Ok(obs) = driver.observe_chat(query).await {
-        let same_lane =
-            obs.get("lane_id").and_then(Value::as_str) == Some(pending.lane_id.as_str());
-        let settled = obs.get("state").and_then(Value::as_str) == Some("settled");
-        let obs_chat = obs
-            .get("chat_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .or(target_chat);
-        if settled && same_lane {
-            if let Some(chat_id) = obs_chat {
-                let remote_head = obs
-                    .get("remote_head")
-                    .or_else(|| obs.get("message_id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty() && s.len() <= 256)
-                    .map(str::to_owned);
-                let recovered = ThreadEntry {
-                    chat_id: chat_id.to_owned(),
-                    account_id: prior.account_id.clone(),
-                    project_id: prior.project_id.clone(),
-                    core_thread_id: prior.core_thread_id.clone(),
-                    input_len: pending.input_len,
-                    prefix_sha256: pending.input_sha256,
-                    native: Some(ThreadBinding {
-                        response_id: pending.lane_id.clone(),
-                        remote_head,
-                        request_input_len: pending.input_len,
-                        request_input_sha256: pending.input_sha256,
-                        output_unavailable: true,
-                    }),
-                    sending: None,
-                    handoff: prior.handoff.clone(),
-                };
-                threads.record([(key.to_owned(), recovered.clone())])?;
-                return Ok(recovered);
-            }
-        }
-    }
+        Err(err) => (Some(err.code.to_owned()), err.retry_after),
+        _ => (None, None),
+    };
     let mut err = crate::error::ProviderError::bad_request(
         "response_pending_unknown",
         format!(
-            "previous transmission on this session is unresolved (lane_id={}, chat_id={}); observe remote chat before sending again",
+            "previous transmission on this session is unresolved (lane_id={}, chat_id={}, cause={}); observe remote chat before sending again",
             pending.lane_id,
-            target_chat.unwrap_or("unknown")
+            lease.entry().and_then(|e| e.sending).and_then(|p| p.chat_id).as_deref().unwrap_or("unknown"),
+            reason.as_deref().unwrap_or("unproved_outcome")
         ),
-    );
+    ).with_retry_after(retry_after);
     err.status = StatusCode::CONFLICT;
     Err(err)
 }
@@ -709,65 +619,106 @@ fn settle_and_commit(
     assembly: &mut TurnAssembly,
     encoder: &mut ResponsesEncoder,
     projection_error: Option<crate::error::ProviderError>,
-    plan: Option<&TurnPlan>,
-    threads: &ResponseThreadMap,
-    session_key: Option<&str>,
+    lease: Option<&ThreadLease>,
     lane_id: &str,
-    effective_project_id: Option<String>,
-    core_thread_id: Option<String>,
-    cancel_guard: &mut CancelTurnGuard,
 ) -> Result<(Vec<Value>, Value)> {
-    let remote_settled = driver_res.get("state").and_then(Value::as_str) == Some("settled")
-        || driver_res.get("remote_settled").and_then(Value::as_bool) == Some(true);
-    let pre_dispatch_rejected = driver_res.get("executed").and_then(Value::as_bool) == Some(false);
-    let reconciled = assembly.reconcile_settled(driver_res);
-    if remote_settled
-        || pre_dispatch_rejected
-        || reconciled
-            .as_ref()
-            .err()
-            .is_some_and(|e| e.code != "chatgpt_response_in_progress")
-    {
-        cancel_guard.disarm();
-    }
-    if pre_dispatch_rejected {
-        if let Some(key) = session_key {
-            let _ = threads.clear_sending(key, lane_id);
+    // Only the owner's typed outcome can settle or clear the pending effect.
+    // Neither output projection nor an error code determines execution.
+    let outcome = parse_turn_outcome(driver_res)?;
+    if outcome == TurnOutcome::Rejected {
+        if let Some(lease) = lease {
+            lease.reject_pending(lane_id, driver_res)?;
         }
     }
-    let finished = match (reconciled, projection_error) {
+    let owner_error = || {
+        crate::stream::classify_driver_error(
+            driver_res["error"]
+                .as_str()
+                .unwrap_or("completion_outcome_unknown"),
+            driver_res["detail"]
+                .as_str()
+                .unwrap_or("native turn result is unavailable"),
+            driver_res["retry_after"].as_str().map(ToOwned::to_owned),
+        )
+    };
+    let reconciled = match outcome {
+        TurnOutcome::Settled if driver_res["error"].is_string() => Err(owner_error()),
+        TurnOutcome::Settled => assembly.reconcile_settled(driver_res),
+        TurnOutcome::InProgress => Err(crate::error::ProviderError::unavailable(
+            "chatgpt_response_in_progress",
+            "ChatGPT response is still in progress",
+        )),
+        TurnOutcome::Stopped => Err(crate::error::ProviderError::unavailable(
+            "chatgpt_generation_stopped",
+            "ChatGPT generation was stopped",
+        )),
+        TurnOutcome::Rejected | TurnOutcome::Failed | TurnOutcome::Unknown => Err(owner_error()),
+    };
+    let mut finished = match (reconciled, projection_error) {
         (Err(err), _) => Err(err),
         (Ok(()), Some(err)) => Err(err),
         (Ok(()), None) => encoder.finish(assembly, driver_res),
     };
-    if remote_settled {
-        if let Some(plan) = plan {
-            plan.commit(
-                threads,
-                session_key,
-                driver_res,
-                finished
-                    .as_ref()
-                    .ok()
-                    .map(|(_, response)| &response["output"]),
-                effective_project_id,
-                core_thread_id,
-            )?;
+    if outcome.terminal() {
+        if let Some(lease) = lease {
+            let projected = finished
+                .as_ref()
+                .ok()
+                .and_then(|(_, response)| response["output"].as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| crate::turn::canonical_item(item).transpose())
+                        .collect::<Result<Vec<_>>>()
+                });
+            let output = match projected {
+                Some(Ok(items)) => Some(items),
+                Some(Err(err)) => {
+                    finished = Err(err);
+                    None
+                }
+                None => None,
+            };
+            lease.commit_pending(lane_id, driver_res, output.as_deref())?;
         }
     }
     finished
 }
 
+/// Delivery is attached to one turn, not its execution owner. Dropping or
+/// failing it never implicitly stops an operation.
+enum Delivery {
+    Sse(mpsc::Sender<String>),
+    Json(oneshot::Sender<Result<Value>>),
+    Detached,
+}
+
+impl Delivery {
+    async fn closed(&mut self) {
+        match self {
+            Self::Sse(tx) => tx.closed().await,
+            Self::Json(tx) => tx.closed().await,
+            Self::Detached => std::future::pending().await,
+        }
+    }
+
+    fn detach(&mut self, encoder: &mut ResponsesEncoder, error: ProviderError) {
+        match std::mem::replace(self, Self::Detached) {
+            Self::Sse(tx) => {
+                let _ = tx.try_send(format_sse_frame(&encoder.failed(error)));
+            }
+            Self::Json(tx) => {
+                let _ = tx.send(Err(error));
+            }
+            Self::Detached => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_responses_turn(
     driver: Arc<dyn DriverBackend>,
-    threads: Arc<ResponseThreadMap>,
     lease: Option<ThreadLease>,
-    chat_lease: Option<ThreadLease>,
-    session_key: Option<String>,
-    plan: Option<TurnPlan>,
-    effective_project_id: Option<String>,
-    core_thread_id: Option<String>,
     send_payload: Value,
     lane_id: String,
     mut assembly: TurnAssembly,
@@ -775,35 +726,27 @@ async fn dispatch_responses_turn(
     stream: bool,
     sse_idle: Duration,
 ) -> Result<Response> {
-    if !stream {
-        let (_lease, _chat_lease) = (lease, chat_lease);
-        let mut cancel_guard = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
-        let driver_res = driver.send_message(send_payload).await?;
-        let (_, final_resp) = settle_and_commit(
-            &driver_res,
-            &mut assembly,
-            &mut encoder,
-            None,
-            plan.as_ref(),
-            &threads,
-            session_key.as_deref(),
-            &lane_id,
-            effective_project_id,
-            core_thread_id,
-            &mut cancel_guard,
-        )?;
-        return Ok((StatusCode::OK, Json(final_resp)).into_response());
-    }
-
-    let (tx, rx) = mpsc::channel::<String>(32);
-    for frame in encoder.start() {
-        let _ = tx.try_send(format_sse_frame(&frame));
-    }
+    let (mut delivery, sse_rx, json_rx) = if stream {
+        let (tx, rx) = mpsc::channel::<String>(32);
+        (Delivery::Sse(tx), Some(rx), None)
+    } else {
+        let (tx, rx) = oneshot::channel();
+        (Delivery::Json(tx), None, Some(rx))
+    };
     tokio::spawn(async move {
-        let (_lease, _chat_lease) = (lease, chat_lease);
-        let mut cancel = CancelTurnGuard::new(Arc::clone(&driver), lane_id.clone());
         let (event_tx, mut event_rx) = lane_channel();
-        let mut turn = driver.stream_message(send_payload, event_tx);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        // JSON and SSE use the same native observation and settlement path.
+        let mut turn = driver.send_message(
+            send_payload,
+            Some(event_tx),
+            lease.as_ref(),
+            stream.then_some(stop_rx),
+        );
+        let mut pending_frames = VecDeque::new();
+        if stream {
+            pending_frames.extend(encoder.start().iter().map(format_sse_frame));
+        }
         let mut keepalive = tokio::time::interval_at(
             tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL,
             SSE_KEEPALIVE_INTERVAL,
@@ -812,58 +755,66 @@ async fn dispatch_responses_turn(
         let limit = tokio::time::sleep(SSE_LIMIT);
         tokio::pin!(idle, limit);
         let mut event_open = true;
-        let mut projection_error = None;
+        let mut delivery_error = None;
         let outcome = loop {
-            let write_deadline = idle.deadline().min(limit.deadline());
-            tokio::select! {
+            // A single pending frame batch and the existing bounded lane
+            // mailbox provide backpressure without blocking owner observation.
+            let sse = match &delivery {
+                Delivery::Sse(tx) => Some(tx.clone()),
+                _ => None,
+            };
+            let attached = !matches!(delivery, Delivery::Detached);
+            let error = tokio::select! {
                 biased;
-                _ = tx.closed() => {
-                    cancel.cancel_now().await;
-                    return;
-                }
-                _ = &mut limit => break Err(crate::error::ProviderError::unavailable(
-                    "chatgpt_stream_limit",
-                    "response exceeded two hours",
-                )),
-                _ = &mut idle => break Err(crate::error::ProviderError::unavailable(
-                    "chatgpt_stream_idle",
-                    if sse_idle.as_secs() > 0 {
-                        format!("no upstream event within {}s", sse_idle.as_secs())
-                    } else {
-                        format!("no upstream event within {}ms", sse_idle.as_millis())
-                    },
-                )),
-                event = event_rx.recv(), if event_open => {
-                    match event {
-                        Some(event) => {
-                            idle.as_mut().reset(tokio::time::Instant::now() + sse_idle);
-                            assembly.apply_event(event);
-                            if projection_error.is_none() {
-                                match encoder.flush_ready(&mut assembly) {
-                                    Ok(frames) => {
-                                        if !frames.is_empty() && !send_frames_until(&tx, frames, write_deadline).await {
-                                            cancel.cancel_now().await;
-                                            return;
-                                        }
-                                    }
-                                    Err(err) => projection_error = Some(err),
-                                }
-                            }
-                        }
-                        None => event_open = false,
-                    }
-                }
                 result = &mut turn => break result,
-                _ = keepalive.tick() => {
-                    if !send_chunk_until(&tx, ": keepalive\n\n".to_owned(), write_deadline).await {
-                        cancel.cancel_now().await;
-                        return;
+                _ = &mut limit, if attached => Some(ProviderError::unavailable(
+                    "chatgpt_stream_limit", "response delivery exceeded two hours")),
+                _ = delivery.closed(), if attached => {
+                    // Only SSE peer closure is the qualified native interrupt
+                    // convention. JSON loss detaches delivery, not execution.
+                    if sse.is_some() { let _ = stop_tx.send(true); }
+                    Some(ProviderError::unavailable("chatgpt_delivery_closed", "client disconnected"))
+                }
+                _ = &mut idle, if attached => Some(ProviderError::unavailable(
+                    if pending_frames.is_empty() {"chatgpt_stream_idle"} else {"chatgpt_delivery_backpressure"},
+                    if !pending_frames.is_empty() {"response delivery blocked".to_owned()}
+                    else if sse_idle.as_secs() > 0 { format!("no upstream event within {}s",sse_idle.as_secs()) }
+                    else { format!("no upstream event within {}ms",sse_idle.as_millis()) })),
+                event = event_rx.recv(), if event_open && pending_frames.is_empty() => {
+                    if let Some(event) = event {
+                        idle.as_mut().reset(tokio::time::Instant::now() + sse_idle);
+                        assembly.apply_event(event);
+                        if sse.is_some() {
+                            match encoder.flush_ready(&mut assembly) {
+                                Ok(frames) => { pending_frames.extend(frames.iter().map(format_sse_frame)); None }
+                                Err(err) => Some(err),
+                            }
+                        } else { None }
+                    } else { event_open = false; None }
+                }
+                sent = async {
+                    sse.as_ref().unwrap().send(pending_frames.front().unwrap().clone()).await
+                }, if sse.is_some() && !pending_frames.is_empty() => {
+                    if sent.is_ok() { pending_frames.pop_front(); None }
+                    else {
+                        let _ = stop_tx.send(true);
+                        Some(ProviderError::unavailable("chatgpt_delivery_closed", "client disconnected"))
                     }
                 }
+                _ = keepalive.tick(), if sse.is_some() && pending_frames.is_empty() => {
+                    pending_frames.push_back(": keepalive\n\n".to_owned());
+                    None
+                }
+            };
+            if let Some(error) = error {
+                delivery_error = Some(error.clone());
+                delivery.detach(&mut encoder, error);
+                pending_frames.clear();
+                // No cancellation on idle, projection or write deadline.
+                // Keep the same owner future and lease until the driver returns.
             }
         };
-        let result = (|| -> Result<Vec<Value>> {
-            let settled = outcome?;
+        let result = outcome.and_then(|settled| {
             while let Ok(event) = event_rx.try_recv() {
                 assembly.apply_event(event);
             }
@@ -871,33 +822,63 @@ async fn dispatch_responses_turn(
                 &settled,
                 &mut assembly,
                 &mut encoder,
-                projection_error,
-                plan.as_ref(),
-                &threads,
-                session_key.as_deref(),
+                delivery_error,
+                lease.as_ref(),
                 &lane_id,
-                effective_project_id,
-                core_thread_id,
-                &mut cancel,
             )
-            .map(|(frames, _)| frames)
-        })();
-        let frames = match result {
-            Ok(frames) => frames,
-            Err(err) => vec![encoder.failed(err)],
-        };
-        send_frames(&tx, frames).await;
+        });
+        // No delivery write owns the session after the original result
+        // was committed (or its unresolved intent retained).
+        drop(turn);
+        drop(lease);
+        match delivery {
+            Delivery::Sse(tx) => {
+                let frames = match result {
+                    Ok((frames, _)) => frames,
+                    Err(err) => vec![encoder.failed(err)],
+                };
+                pending_frames.extend(frames.iter().map(format_sse_frame));
+                // The binding is already committed; closing or a final write
+                // timeout must not issue a stop or trigger redispatch.
+                let deadline = limit.deadline().min(idle.deadline());
+                let _ = tokio::time::timeout_at(deadline, async {
+                    for frame in pending_frames {
+                        if tx.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            }
+            Delivery::Json(tx) => {
+                let _ = tx.send(result.map(|(_, response)| response));
+            }
+            Delivery::Detached => {}
+        }
     });
 
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "text/event-stream; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        Body::from_stream(MpscSseStream { rx }),
-    )
-        .into_response())
+    if let Some(rx) = sse_rx {
+        Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(MpscSseStream { rx }),
+        )
+            .into_response())
+    } else {
+        let value = json_rx
+            .expect("JSON delivery receiver")
+            .await
+            .map_err(|_| {
+                ProviderError::unavailable(
+                    "chatgpt_observer_lost",
+                    "turn observation ended without a result",
+                )
+            })??;
+        Ok((StatusCode::OK, Json(value)).into_response())
+    }
 }
 
 use axum::body::Body;
@@ -907,7 +888,7 @@ mod tests {
     use super::*;
     use crate::cdp::{StreamEvent, StreamItemKind};
     use crate::stream::ContentState;
-    use crate::turn::{format_mcp_bridge_directive, TurnPlan, TurnStrategy};
+    use crate::turn::{format_mcp_bridge_directive, TurnPlan};
     use std::collections::HashSet;
 
     #[test]
@@ -917,21 +898,18 @@ mod tests {
                 slug: "gpt-6-2".into(),
                 title: Some("GPT-6.2".into()),
                 description: Some("Flagship".into()),
-
                 tags: vec![],
             },
             CatalogModel {
                 slug: "gpt-6-2-thinking".into(),
                 title: Some("GPT-6.2".into()),
                 description: None,
-
                 tags: vec![],
             },
             CatalogModel {
                 slug: "gpt-6.2-sol-wm".into(),
                 title: Some("GPT-6.2 Sol".into()),
                 description: None,
-
                 tags: vec![],
             },
         ];
@@ -1021,18 +999,7 @@ mod tests {
         });
         let cwd = extract_workspace_cwd(&body, None);
         assert_eq!(cwd.as_deref(), Some("/home/u/prj/codex"));
-        let active = vec!["TermuxShell".to_owned(), "TermuxChatGPT".to_owned()];
-        let plan = TurnPlan::prepare(
-            &body,
-            None,
-            "resp_1",
-            TurnStrategy::McpSingleTurn,
-            cwd.as_deref(),
-            &active,
-            &McpConfig::default(),
-            None,
-        )
-        .unwrap();
+        let plan = TurnPlan::prepare(&body, None, cwd.as_deref(), &McpConfig::default()).unwrap();
         assert_eq!(plan.messages.len(), 3);
         assert_eq!(plan.messages[0]["hidden"], true);
         assert!(plan.messages[1].get("hidden").is_none());
@@ -1047,34 +1014,16 @@ mod tests {
     #[test]
     fn turn_plan_rejects_input_image_and_retired_tool_outputs() {
         let img = json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}]});
-        let err = TurnPlan::prepare(
-            &img,
-            None,
-            "resp_img",
-            TurnStrategy::McpSingleTurn,
-            None,
-            &[],
-            &McpConfig::default(),
-            None,
-        )
-        .err()
-        .unwrap();
+        let err = TurnPlan::prepare(&img, None, None, &McpConfig::default())
+            .err()
+            .unwrap();
         assert_eq!(err.code, "native_content_unsupported");
 
         let tool_out =
             json!({"input": [{"type": "function_call_output", "call_id": "c1", "output": "ok"}]});
-        let err = TurnPlan::prepare(
-            &tool_out,
-            None,
-            "resp_tool",
-            TurnStrategy::McpSingleTurn,
-            None,
-            &[],
-            &McpConfig::default(),
-            None,
-        )
-        .err()
-        .unwrap();
+        let err = TurnPlan::prepare(&tool_out, None, None, &McpConfig::default())
+            .err()
+            .unwrap();
         assert_eq!(err.code, "local_tools_retired");
     }
 
@@ -1084,13 +1033,13 @@ mod tests {
             bridge_guidance: false,
             preferred_connectors: vec![],
         };
-        assert!(format_mcp_bridge_directive(Some("/tmp"), &[], &disabled).is_none());
+        assert!(format_mcp_bridge_directive(Some("/tmp"), &disabled).is_none());
 
         let pref = McpConfig {
             bridge_guidance: true,
             preferred_connectors: vec!["TermuxShell".into(), "TermuxCodex".into()],
         };
-        let text = format_mcp_bridge_directive(Some("/repo"), &[], &pref).unwrap();
+        let text = format_mcp_bridge_directive(Some("/repo"), &pref).unwrap();
         assert!(text.contains("TermuxShell, TermuxCodex"));
         assert!(text.contains("/repo"));
     }
@@ -1365,11 +1314,143 @@ mod tests {
                 "items": [{"id": "c1", "kind": "commentary", "text": "Only commentary"}]
             }),
             json!({"state": "settled", "items": []}),
+            json!({"state":"settled","reasoning_summary":"PUBLIC_SUMMARY_ONLY","assistant_text":""}),
+            json!({"state":"settled","items":[{"id":"r","kind":"reasoning_summary","text":"PUBLIC_SUMMARY_ONLY"}]}),
         ] {
             let mut assembly = TurnAssembly::default();
             let err = assembly.reconcile_settled(&settled).unwrap_err();
             assert_eq!(err.code, "chatgpt_output_unavailable");
         }
+    }
+
+    #[test]
+    fn original_pending_commit_survives_restart_and_requires_exact_identity() {
+        use crate::session::{prefix_extend, DispatchIdentity, PendingSend};
+        let dir = std::env::temp_dir().join(format!("cgp-original-{}", random_hex(6).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let store = Arc::new(ResponseThreadMap::open(&dir).unwrap());
+        let input = crate::turn::canonical_input(
+            &json!({"input":[{"role":"user","content":"Original request"}]}),
+        )
+        .unwrap();
+        let digest = prefix_extend([0; 32], &input);
+        let p = PendingSend {
+            lane_id: "lane".into(),
+            user_message_id: Some("user-anchor".into()),
+            parent: Some("planned-parent".into()),
+            project_id: Some("project".into()),
+            core_thread_id: Some("core".into()),
+            input_len: input.len(),
+            input_sha256: digest,
+            ..PendingSend::default()
+        };
+        let key = "response:lane";
+        let lease = store.lease(key).unwrap();
+        lease.mark_sending(p.clone()).unwrap();
+        assert!(lease.mark_sending(p.clone()).is_err());
+        let identity = DispatchIdentity {
+            account_id: "account".into(),
+            project_id: Some("project".into()),
+            chat_id: None,
+            user_message_id: "user-anchor".into(),
+            parent_message_id: "actual-parent".into(),
+        };
+        assert!(lease.refine_identity("wrong-lane", &identity).is_err());
+        let mut wrong = identity.clone();
+        wrong.user_message_id = "wrong-user".into();
+        assert!(lease.refine_identity("lane", &wrong).is_err());
+        lease.refine_identity("lane", &identity).unwrap();
+        let mut learned = identity.clone();
+        learned.chat_id = Some("new-chat".into());
+        lease.refine_identity("lane", &learned).unwrap();
+        assert!(lease.refine_identity("lane", &identity).is_err());
+        let mut wrong = learned.clone();
+        wrong.chat_id = Some("other-chat".into());
+        assert!(lease.refine_identity("lane", &wrong).is_err());
+        wrong = learned.clone();
+        wrong.parent_message_id = "other-parent".into();
+        assert!(lease.refine_identity("lane", &wrong).is_err());
+        assert!(lease
+            .reject_pending(
+                "lane",
+                &json!({"state":"rejected","executed":false,"lane_id":"lane"})
+            )
+            .is_err());
+        assert!(store
+            .bind_chat_conditional(
+                "new-chat",
+                Some("account"),
+                Some("project"),
+                Some("head"),
+                Some("account"),
+                Some("project"),
+                Some("head"),
+                None,
+                "other-core"
+            )
+            .is_err());
+        drop(lease);
+        drop(store);
+        let store = Arc::new(ResponseThreadMap::open(&dir).unwrap());
+        let lease = store.lease(key).unwrap();
+        let pending = lease.entry().unwrap().sending.unwrap();
+        assert!(pending.admitted);
+        assert_eq!(pending.parent.as_deref(), Some("actual-parent"));
+        assert_eq!(pending.chat_id.as_deref(), Some("new-chat"));
+        let mut result = serde_json::to_value(identity).unwrap();
+        result["state"] = json!("settled");
+        result["lane_id"] = json!("lane");
+        result["chat_id"] = json!("new-chat");
+        let mut wrong = result.clone();
+        wrong["account_id"] = json!("different-account");
+        assert!(lease.commit_pending("lane", &wrong, None).is_err());
+        assert_eq!(store.get(key).unwrap().sending.as_ref(), Some(&pending));
+        let entry = lease.commit_pending("lane", &result, None).unwrap();
+        assert!(entry.sending.is_none());
+        assert_eq!(entry.chat_id, "new-chat");
+        assert_eq!(store.core_key("core").as_deref(), Some(key));
+        let state = entry.native.as_ref().unwrap();
+        assert!(state.remote_head.is_none());
+        assert_eq!(state.user_message_id.as_deref(), Some("user-anchor"));
+        assert_eq!(state.parent_message_id.as_deref(), Some("actual-parent"));
+        assert!(state.output_unavailable);
+        assert!(lease.commit_pending("lane", &result, None).is_err());
+
+        let prepare =
+            |body: &Value| TurnPlan::prepare(body, Some(&entry), None, &McpConfig::default());
+        let same = json!({"input":[{"role":"user","content":"Original request"}]});
+        assert_eq!(
+            prepare(&same).err().unwrap().code,
+            "response_input_already_sent"
+        );
+        let progress = json!({"input":[{"role":"user","content":"Original request"},{"role":"assistant","content":"Previously observed draft"},
+            {"type":"reasoning","summary":[{"type":"summary_text","text":"public work"}]},
+            {"role":"user","content":"<turn_aborted>machine only"}]});
+        assert_eq!(
+            prepare(&progress).err().unwrap().code,
+            "native_user_input_required"
+        );
+        let mut next = progress;
+        next["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"New user request"}));
+        let plan = prepare(&next).unwrap();
+        assert_eq!(plan.parent, "user-anchor");
+        assert_eq!(plan.input_len, 5);
+        assert!(!plan
+            .messages
+            .iter()
+            .any(|m| m["parts"][0] == "Previously observed draft"));
+        assert!(plan
+            .messages
+            .iter()
+            .any(|m| m["parts"][0] == "New user request"));
+        drop(lease);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1383,7 +1464,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let store = ResponseThreadMap::open(&dir).unwrap();
+        let store = Arc::new(ResponseThreadMap::open(&dir).unwrap());
         // Second writer on the same root must fail via flock.
         assert!(ResponseThreadMap::open(&dir).is_err());
 
@@ -1397,6 +1478,8 @@ mod tests {
             native: Some(ThreadBinding {
                 response_id: "resp_b".into(),
                 remote_head: Some("msg_b".into()),
+                user_message_id: None,
+                parent_message_id: None,
                 request_input_len: 1,
                 request_input_sha256: [1u8; 32],
                 output_unavailable: false,
@@ -1405,18 +1488,17 @@ mod tests {
         };
         store.record([("session:s_b".into(), entry_b)]).unwrap();
         store
-            .mark_sending(
-                "session:s_pending",
-                PendingSend {
-                    lane_id: "resp_p1".into(),
-                    user_message_id: Some("u1".into()),
-                    parent: Some("p0".into()),
-                    chat_id: Some("chat-p".into()),
-                    input_len: 1,
-                    input_sha256: [2u8; 32],
-                    handoff_window: None,
-                },
-            )
+            .lease("session:s_pending")
+            .unwrap()
+            .mark_sending(PendingSend {
+                lane_id: "resp_p1".into(),
+                user_message_id: Some("u1".into()),
+                parent: Some("p0".into()),
+                chat_id: Some("chat-p".into()),
+                input_len: 1,
+                input_sha256: [2u8; 32],
+                ..PendingSend::default()
+            })
             .unwrap();
         drop(store);
 
@@ -1463,7 +1545,8 @@ mod tests {
         let p = reopened.get("session:s_pending").unwrap();
         assert_eq!(p.sending.unwrap().lane_id, "resp_p1");
 
-        // Directory fsync failure must propagate without mutating in-memory map.
+        // A renamed row whose directory fsync fails must remain visible
+        // to the owner, but cannot be used to admit a subsequent operation.
         let err = reopened.update_key(
             "session:s_b",
             |_| {
@@ -1475,24 +1558,138 @@ mod tests {
             |_| Err(std::io::Error::other("injected fsync failure")),
         );
         assert!(err.is_err());
-        assert_eq!(reopened.get("session:s_b").unwrap().chat_id, "chat-b");
+        assert_eq!(reopened.get("session:s_b").unwrap().chat_id, "chat-b-new");
+        assert!(reopened.check_key_health("session:s_b").is_err());
+        assert!(reopened
+            .update_key("session:s_b", |e| Ok(e.cloned()), |_| Ok(()))
+            .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn default_model_config_avoids_hardcoded_versions_and_bridge_includes_orch() {
+    fn default_model_config_avoids_hardcoded_versions_and_bridge_does_not_claim_availability() {
         let cfg = ModelConfig::default();
         assert_eq!(cfg.available, vec!["auto"]);
         let guide = crate::turn::format_mcp_bridge_directive(
             Some("/data/data/com.termux/files/home/prj/codex"),
-            &[],
             &McpConfig::default(),
         )
         .unwrap();
         assert!(guide.contains("TermuxShell"));
         assert!(guide.contains("TermuxChatGPT"));
         assert!(guide.contains("TermuxCodex"));
-        assert!(guide.contains("TermuxOrch"));
+        assert!(guide.contains("not an availability claim"));
+        assert!(!guide.contains("Active MCP connectors"));
+    }
+
+    use crate::driver::BoxFuture;
+
+    struct ObserveOnly(Value);
+    macro_rules! no_args {
+        ($($name:ident),*) => {$(
+            fn $name(&self) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { panic!("unexpected non-observation operation") })
+            }
+        )*}
+    }
+    macro_rules! with_args {
+        ($($name:ident),*) => {$(
+            fn $name(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { panic!("unexpected non-observation operation") })
+            }
+        )*}
+    }
+    impl DriverBackend for ObserveOnly {
+        fn host_running(&self) -> BoxFuture<'_, bool> {
+            Box::pin(async { true })
+        }
+        no_args!(status, viewer_info, restart_host);
+        with_args!(
+            list_chats,
+            read_chat,
+            rename_chat,
+            list_projects,
+            read_project,
+            create_project,
+            stop_generation,
+            list_connectors,
+            register_connector,
+            refresh_connector
+        );
+        fn send_message<'a>(
+            &'a self,
+            _: Value,
+            _: Option<crate::cdp::LaneSender>,
+            _: Option<&'a ThreadLease>,
+            _: Option<tokio::sync::watch::Receiver<bool>>,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async { panic!("must never dispatch") })
+        }
+        fn observe_chat(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
+            let v = self.0.clone();
+            Box::pin(async move { Ok(v) })
+        }
+    }
+    #[tokio::test]
+    async fn reconciliation_preserves_learned_identity_and_retry_after() {
+        let store = Arc::new(ResponseThreadMap::default());
+        let lease = store.lease("session:probe").unwrap();
+        lease
+            .mark_sending(PendingSend {
+                lane_id: "lane".into(),
+                user_message_id: Some("user".into()),
+                project_id: Some("project".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        lease
+            .refine_identity(
+                "lane",
+                &DispatchIdentity {
+                    account_id: "account".into(),
+                    project_id: Some("project".into()),
+                    chat_id: None,
+                    user_message_id: "user".into(),
+                    parent_message_id: "parent".into(),
+                },
+            )
+            .unwrap();
+        let pending = lease.entry().unwrap().sending.unwrap();
+        let observe: Arc<dyn DriverBackend> = Arc::new(ObserveOnly(json!({
+            "state":"in_progress","lane_id":"lane","chat_id":"new-chat","account_id":"account",
+            "project_id":"project","user_message_id":"user","parent_message_id":"parent","generating":true
+        })));
+        let err = reconcile_pending_send(&observe, &lease, &pending)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "response_pending_unknown");
+        let pending = lease.entry().unwrap().sending.unwrap();
+        assert_eq!(pending.chat_id.as_deref(), Some("new-chat"));
+        assert!(pending.admitted);
+        assert!(err.detail.contains("new-chat"));
+        let throttle: Arc<dyn DriverBackend> = Arc::new(ObserveOnly(json!({
+            "state":"unknown","lane_id":"lane","error":"backend_http_429","retry_after":"45"
+        })));
+        let err = reconcile_pending_send(&throttle, &lease, &pending)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "response_pending_unknown");
+        assert_eq!(err.retry_after.as_deref(), Some("45"));
+        assert!(err.detail.contains("backend_http_429"));
+        assert_eq!(lease.entry().unwrap().sending.unwrap(), pending);
+        let mut rejected = json!({"state":"rejected","executed":false,"lane_id":"lane","chat_id":"new-chat",
+            "account_id":"account","project_id":"project","user_message_id":"different-user","parent_message_id":"parent"});
+        let wrong: Arc<dyn DriverBackend> = Arc::new(ObserveOnly(rejected.clone()));
+        assert!(reconcile_pending_send(&wrong, &lease, &pending)
+            .await
+            .is_err());
+        assert_eq!(lease.entry().unwrap().sending.unwrap(), pending);
+        rejected["user_message_id"] = json!("user");
+        let refused: Arc<dyn DriverBackend> = Arc::new(ObserveOnly(rejected));
+        assert!(reconcile_pending_send(&refused, &lease, &pending)
+            .await
+            .is_err());
+        assert_eq!(lease.entry().unwrap().sending.unwrap(), pending);
     }
 }
