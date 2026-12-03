@@ -2201,86 +2201,36 @@
     };
 
     const preserveText = opts.preserve_text === true;
-    // One bounded ordered owner per native ID: outcome evidence, effective
-    // placement and the latest eligible public answer (never raw content).
+    const submittedInputs = new Map();
+    for (const [index, msg] of requestPayload.messages.entries())
+      submittedInputs.set(msg.id, { msg, predecessor: requestPayload.messages[index - 1]?.id ?? turn.parentMessageId, index });
+    const trailingSubmittedIds = new Set([turn.userMessageId]);
+    const userInputIndex = submittedInputs.get(turn.userMessageId)?.index ?? -1;
+    for (let i = userInputIndex + 1; i < requestPayload.messages.length; i++) {
+      const msg = requestPayload.messages[i];
+      const input = submittedInputs.get(msg.id);
+      if (!input || !trailingSubmittedIds.has(input.predecessor) || msg.metadata?.is_visually_hidden_from_conversation !== true) break;
+      trailingSubmittedIds.add(msg.id);
+    }
+
     const messageEvidence = new Map();
-    // Local placement fallback, not a read of the native selected head.
-    let placementTail = turn.userMessageId;
+    const startupIds = new Set();
+    let evidenceContradicted = false;
+    let lastOutputId = null;
     let originalUserObserved = false;
     const orderedAnswers = (entries, liveOnly = false) => Array.from(entries)
       .flatMap(([id, e]) => e.answer && (!liveOnly || e.answer.visibleFinal)
         ? [{ id: `answer:${id}`, msgKey: id, text: e.answer.text }] : []);
-    // A PF placeholder is placement-only, not an observed message. Any
-    // observed child still attached to it must fail the original-anchor proof.
-    const isOutcomeEvidence = e => !e.placeholder && e.preamble !== "confirmed";
-    const observedEvidence = () => [...messageEvidence.entries()].filter(([, e]) => isOutcomeEvidence(e));
-    const originalEntries = entries => {
-      const boundary = entries.findIndex(([, e]) => e.publicUser);
+    const originalSlice = () => {
+      const entries = [...messageEvidence];
+      const boundary = entries.findIndex(([, entry]) => entry.publicUser);
       return boundary < 0 ? entries : entries.slice(0, boundary);
-    };
-    const ancestryConsistent = (entries, allowResumedEnd = true) => {
-      const resumed = allowResumedEnd && entries.find(([, e]) => e.terminal && e.streamEndChild);
-      let predecessor = turn.userMessageId, resumedQualified = false;
-      for (const [id, e] of entries) {
-        if (!id || !e.parent) return false;
-        if (e.parent !== predecessor) {
-          // The exact-stream exception is tied to the still-qualified end
-          // and its original inferred child, not a permanent ignored edge.
-          if (resumed && id === resumed[1].streamEndChild && e.parent === resumed[0] &&
-              !e.parentKnown && !resumed[1].parentKnown && resumed[1].parent === predecessor) {
-            resumedQualified = true;
-          } else if (!resumedQualified || id !== resumed[0]) return false;
-        }
-        predecessor = id;
-      }
-      return true;
-    };
-    const linearPlacementOrder = entries => {
-      // Derive a linear placement only from the single evidence owner.
-      // Forks, cycles and disconnected nodes have no qualified ordering.
-      const children = new Map();
-      for (const [id, e] of entries) {
-        if (!e.parent || children.has(e.parent)) return null;
-        children.set(e.parent, id);
-      }
-      const ordered = [];
-      let parent = turn.userMessageId;
-      while (children.has(parent) && ordered.length < entries.length) {
-        const id = children.get(parent);
-        ordered.push([id, messageEvidence.get(id)]);
-        parent = id;
-      }
-      if (ordered.length !== entries.length || children.has(parent)) return null;
-      return ordered;
-    };
-    const qualifyPlacementOrder = () => {
-      const ordered = linearPlacementOrder(observedEvidence());
-      if (!ordered) return;
-      const placementOnly = [...messageEvidence.entries()].filter(([, e]) => !isOutcomeEvidence(e));
-      messageEvidence.clear();
-      for (const [id, e] of ordered) messageEvidence.set(id, e);
-      for (const [id, e] of placementOnly) messageEvidence.set(id, e);
-    };
-    const originalProjection = () => {
-      let entries = observedEvidence();
-      const laterUser = entries.some(([, e]) => e.publicUser);
-      // The resumed-end exception is exact-stream evidence, not native
-      // placement. A public successor requires actual placement immediately,
-      // for both the revisable draft and completion, without destroying the
-      // still-qualified no-boundary stream order on a visibility revision.
-      if (laterUser) entries = linearPlacementOrder(entries);
-      return {
-        anchored: entries !== null && ancestryConsistent(entries, !laterUser),
-        entries: entries ? originalEntries(entries) : [],
-        laterUser,
-      };
     };
     let lastLiveAnswer = "";
     const publishAnswerSnapshot = () => {
-      if (preserveText || opts.push_events !== true) return;
-      const projection = originalProjection();
-      const text = projection.anchored
-        ? boundedAnswerText(orderedAnswers(projection.entries, true).map(a => a.text)) ?? "" : "";
+      if (preserveText || opts.push_events !== true || !turn.admissionGranted) return;
+      const text = !evidenceContradicted
+        ? boundedAnswerText(orderedAnswers(originalSlice(), true).map(a => a.text)) ?? "" : "";
       if (text === lastLiveAnswer) return;
       lastLiveAnswer = text;
       emitStream(text ? {
@@ -2288,13 +2238,7 @@
         text, committed: false, streamable: true,
       } : { kind: "item_remove", item_id: "answer:live" });
     };
-    const removeAnswer = (key) => {
-      const entry = messageEvidence.get(key);
-      if (entry?.answer) {
-        entry.answer = null;
-        if (lastLiveAnswer) publishAnswerSnapshot();
-      }
-    };
+    const latchContradiction = () => { evidenceContradicted = true; publishAnswerSnapshot(); };
     const releasedCommentary = new Set();
 
     const publishProgress = (item) =>
@@ -2319,7 +2263,7 @@
       }
     };
 
-    const upsertProgressItem = (itemId, itemKind, rawText, committed, eligible = false) => {
+    const upsertProgressItem = (itemId, itemKind, rawText, committed, eligible = false, sourceMessageId = null) => {
       const text = truncate(rawText);
       const existing = turn.items.get(itemId);
       if (existing?.committed) return;
@@ -2348,7 +2292,7 @@
       if (existing && existing.kind === itemKind && existing.text === text && !committed && existing.streamable === streamable) {
         return;
       }
-      const item = { id: itemId, kind: itemKind, text, committed: Boolean(committed), streamable };
+      const item = { id: itemId, kind: itemKind, text, committed: Boolean(committed), streamable, sourceMessageId };
       turn.items.set(itemId, item);
       if (committed && itemKind === "reasoning_summary") noteCommittedReasoning(text);
       publishProgress(item);
@@ -2357,186 +2301,82 @@
     const isMessageCommitted = (msg) =>
       Boolean((typeof msg.status === "string" && msg.status !== "in_progress") || msg.end_turn === true);
 
-    const recordMessage = (msg) => {
+    const recordMessage = (msg, isInputMessage = false) => {
       if (!msg || typeof msg !== "object" || isTerminalTurn(turn)) return;
       const id = typeof msg.id === "string" && msg.id ? msg.id : null;
-      const rawHint = msg.metadata?.parent_id ?? msg.metadata?.parentId;
+      if (isInputMessage && !submittedInputs.has(id)) return;
+      const metadata = msg.metadata;
+      if (metadata && metadata.parent_id != null && metadata.parentId != null && metadata.parent_id !== metadata.parentId) {
+        latchContradiction(); return;
+      }
+      const rawHint = metadata?.parent_id ?? metadata?.parentId;
+      if (rawHint != null && (typeof rawHint !== "string" || !rawHint)) { latchContradiction(); return; }
       const hint = typeof rawHint === "string" && rawHint ? rawHint : null;
-      // Submitted input IDs are known placement nodes, never observed
-      // post-anchor evidence. An ordinary revision must retain the submitted
-      // role and its exact lineage edge, including earlier bundle members.
-      const submittedIndex = requestPayload.messages.findIndex(m => m.id === id);
-      if (submittedIndex >= 0) {
-        const submitted = requestPayload.messages[submittedIndex];
-        const predecessor = requestPayload.messages[submittedIndex - 1]?.id ?? turn.parentMessageId;
-        const role = msg.author?.role;
-        const hiddenDeveloperEcho = submitted.author.role === "developer" && role === "system" &&
-          submitted.metadata?.is_visually_hidden_from_conversation === true &&
-          msg.metadata?.is_visually_hidden_from_conversation === true;
-        if ((role !== submitted.author.role && !hiddenDeveloperEcho) || incompleteMessage(msg) ||
-            isPublicUser(msg) !== isPublicUser(submitted) ||
-            (id === turn.userMessageId && !isPublicMessage(msg)) ||
-            (hint !== null && (hint === id || hint !== predecessor))) {
-          messageEvidence.set(null, { incomplete: "unresolved" });
-          publishAnswerSnapshot();
-        } else if (id === turn.userMessageId && !originalUserObserved) {
-          originalUserObserved = true;
-          // The first exact echo qualifies the hidden startup prefix.
-          // Local fallback parentage cannot put it under the submitted user.
-          if ([...messageEvidence.values()].every(e => e.preamble === "candidate")) {
-            for (const entry of messageEvidence.values()) entry.preamble = "confirmed";
-            placementTail = id;
-          }
-        }
+      const submitted = submittedInputs.get(id);
+      if (submitted) {
+        const hiddenDeveloperEcho = submitted.msg.author?.role === "developer" && submitted.msg.metadata?.is_visually_hidden_from_conversation === true &&
+          msg.author?.role === "system" && metadata?.is_visually_hidden_from_conversation === true;
+        if ((msg.author?.role !== submitted.msg.author?.role && !hiddenDeveloperEcho) || incompleteMessage(msg) ||
+            isPublicUser(msg) !== isPublicUser(submitted.msg) || (id === turn.userMessageId && !isPublicMessage(msg)) ||
+            (rawHint != null && (hint === id || hint !== submitted.predecessor))) latchContradiction();
+        else if (id === turn.userMessageId) originalUserObserved = true;
         return;
       }
-      // The original parent is also pre-anchor. PF retains its former
-      // edge on a hint-less revision; its own predecessor is not proved by
-      // the original input bundle. Never infer a post-anchor slot for it.
-      if (id === turn.parentMessageId) {
-        if (hint !== null) {
-          messageEvidence.set(null, { incomplete: "unresolved" });
-          publishAnswerSnapshot();
-        }
-        return;
-      }
-      if (!id || (!messageEvidence.has(id) && messageEvidence.size >= 4096)) {
-        messageEvidence.set(null, { incomplete: "unresolved" });
-        publishAnswerSnapshot();
-        return;
-      }
+      if (id === turn.parentMessageId) { if (rawHint != null) latchContradiction(); return; }
+      if (!id) { latchContradiction(); return; }
       const evidence = completionEvidence(msg);
       const previous = messageEvidence.get(id);
-      const preamble = rawHint == null && msg.author?.role === "system" && evidence.hidden &&
+      const preceding = [];
+      for (const entry of messageEvidence) { if (entry[0] === id) break; preceding.push(entry); }
+      const startupCandidate = rawHint == null && msg.author?.role === "system" && evidence.hidden &&
         msg.channel == null && msg.status === "finished_successfully" && msg.end_turn !== true &&
         !evidence.incomplete;
-      if (previous?.preamble === "confirmed") {
-        if (!preamble) {
-          messageEvidence.set(null, { incomplete: "unresolved" });
-          publishAnswerSnapshot();
-        }
+      if (startupIds.has(id)) { if (!startupCandidate) latchContradiction(); return; }
+      if (!previous && originalUserObserved && startupCandidate) { latchContradiction(); return; }
+      if (!originalUserObserved && messageEvidence.size === 0 && startupCandidate) {
+        if (startupIds.size >= 4096) latchContradiction(); else startupIds.add(id);
         return;
       }
-      // Qualify an original-lane hint only when its target is available now.
-      // PF ignores unavailable hints on anchored non-input nodes; the same
-      // hint can later change their effective parent.
-      const knownHint = hint !== null && (messageEvidence.has(hint) ||
-        hint === turn.parentMessageId || requestPayload.messages.some(m => m.id === hint));
-      // PF's merged-continuation guard takes precedence over a usable hint.
-      // Keep only the qualifying continuation ID of the latest parent revision,
-      // not a second copy of the message or graph.
-      const metadata = msg.metadata;
-      const fragment = metadata?.is_message_fragment === true &&
-        metadata?.is_visually_hidden_from_conversation === true;
-      const currentParent = messageEvidence.get(previous?.parent);
-      const matchingFragment = previous?.parent && fragment &&
-        metadata.merged_message_id === previous.parent;
-      const keepMergedParent = matchingFragment &&
-        (currentParent?.mergedContinuation === id ||
-          ((!currentParent || currentParent.placeholder) && previous.parent !== turn.userMessageId));
-      // A known placement-only placeholder has no qualified former message.
-      // Do not infer re-anchoring of a fragment whose old merged parent is
-      // unobserved; an exact matching guard cannot be excluded there.
-      const unobservedFormerParent = previous?.placeholder || previous?.unobservedFormerParent;
-      const uncertainPlaceholder = unobservedFormerParent && (!knownHint ||
-        (fragment && metadata.merged_message_id && metadata.merged_message_id !== turn.userMessageId));
-      const appliedHint = !keepMergedParent && !uncertainPlaceholder &&
-        hint !== null && (knownHint || (previous && !previous.parent));
-      // PF preserves a new developer's raw parent (including null) and a
-      // new user's non-null raw parent even when that target is unavailable.
-      const rawParentRequired = msg.author?.role === "developer" ||
-        (msg.author?.role === "user" && hint !== null);
-      let parent = appliedHint ? hint : previous ? previous.parent :
-        rawParentRequired ? hint : placementTail;
-      let usedRawHint = !previous && rawParentRequired && hint !== null;
-      // A new node cannot use a fallback descending from its own ID, even
-      // when that ID was previously only a dangling raw parent hint.
-      if (!previous && !appliedHint && !rawParentRequired) {
-        for (let cursor = parent, remaining = messageEvidence.size + 1;
-             cursor && remaining-- > 0; cursor = messageEvidence.get(cursor)?.parent) {
-          if (cursor === id) { parent = hint; usedRawHint = hint !== null; break; }
-        }
+      if (!originalUserObserved && startupIds.size > 0) { latchContradiction(); return; }
+      if (!previous && messageEvidence.size + startupIds.size >= 4096) { latchContradiction(); return; }
+
+      const expectedParent = previous?.parent ?? lastOutputId ?? turn.userMessageId;
+      const trailingParent = !previous && lastOutputId === null && hint !== null && trailingSubmittedIds.has(hint);
+      const badParent = previous ? hint !== null && hint !== expectedParent : msg.author?.role === "developer"
+        ? hint === null || (hint !== expectedParent && !trailingParent)
+        : hint !== null && hint !== expectedParent && !trailingParent;
+      if (badParent) { latchContradiction(); return; }
+      const parent = previous ? previous.parent : (hint !== null ? hint : expectedParent);
+      const fragmentConflict = metadata?.is_message_fragment === true && Boolean(metadata.merged_message_id) &&
+        metadata.merged_message_id !== parent;
+      if ((previous && (msg.author?.role ?? null) !== previous.role) || hint === id || fragmentConflict) { latchContradiction(); return; }
+      let boundaryProof = previous?.boundaryProof ?? null;
+      if (previous?.publicUser && !evidence.publicUser) {
+        boundaryProof = null;
+      } else if (!previous?.publicUser && evidence.publicUser) {
+        const firstPublic = preceding.findIndex(([, entry]) => entry.publicUser);
+        const proofPrefix = firstPublic >= 0 ? preceding.slice(0, firstPublic) : preceding;
+        const proof = consistentCompletion(proofPrefix.map(([, entry]) => entry), false);
+        boundaryProof = proof?.index >= 0
+          ? { id: proofPrefix[proof.index][0], state: proof.state } : null;
       }
-      const parentKnown = Boolean(appliedHint || keepMergedParent ||
-        previous?.parentKnown || usedRawHint);
-      const reparent = previous && parent !== previous.parent;
-      const explicitEnd = msg.end_turn === true &&
-        ["finished_successfully", "finished_partial_completion"].includes(msg.status);
-      const continuation = metadata?.continuation_message_id;
-      const mergedContinuation = explicitEnd && metadata?.is_merged_message === true &&
-        typeof continuation === "string" && continuation &&
-        Array.isArray(metadata.source_message_ids) && metadata.source_message_ids.includes(continuation)
-        ? continuation : null;
-      const revokedEnd = previous?.streamEndChild && !explicitEnd;
-      let streamEndChild = appliedHint || keepMergedParent || revokedEnd ? null : previous?.streamEndChild ?? null;
-      const resumedTerminal = previous && !previous.placeholder && !previous.explicitEnd && evidence.terminal;
-      // PF may create a message-less parent when an existing null-parent
-      // node gets an unavailable hint. Retain that unresolved placement in
-      // this owner, so a later hint-less update of the placeholder cannot
-      // become a new inferred child of the local fallback.
-      if (uncertainPlaceholder && hint !== null && !knownHint) {
-        // The unavailable target may itself become a placeholder, or the
-        // native hint may be ignored on an unobserved non-null former edge.
-        // Neither possibility establishes a qualified subsequent placement.
-        messageEvidence.set(null, { incomplete: "unresolved" });
+      const answerText = publicAnswerText(msg);
+      const answer = answerText === null ? null : { text: answerText, visibleFinal: msg.channel === "final" || isMessageCommitted(msg) };
+      const answerChanged = previous?.answer?.text !== answer?.text ||
+        previous?.answer?.visibleFinal !== answer?.visibleFinal;
+      const entry = { parent, role: msg.author?.role ?? null, ...evidence, boundaryProof, answer };
+      messageEvidence.set(id, entry);
+      if (!previous) lastOutputId = id;
+
+      const slice = originalSlice();
+      const sliceIndex = slice.findIndex(([key]) => key === id);
+      const priorTerminal = sliceIndex >= 0 && preceding.some(([, value]) => value.terminal);
+      if (turn.admissionGranted && !evidenceContradicted && sliceIndex >= 0 &&
+          (!priorTerminal || (msg.author?.role === "assistant" && !isPublicMessage(msg)))) {
+        projectMessage(msg, id);
       }
-      if (previous && !previous.parent && appliedHint && !knownHint) {
-        if (messageEvidence.size >= 4096) {
-          messageEvidence.set(null, { incomplete: "unresolved" });
-          publishAnswerSnapshot();
-          return;
-        }
-        messageEvidence.set(hint, { placeholder: true, parent: null, parentKnown: true });
-      }
-      const resolvesDangling = !previous &&
-        [...messageEvidence.values()].some(e => e.parent === id);
-      if (!previous) {
-        if (msg.author?.role !== "developer" || parent) placementTail = id;
-      } else if (reparent) {
-        // PF rotates the actual immediate child on the path to a descendant,
-        // even when a repeated raw hint becomes newly effective. Walk only
-        // bounded observed parents, never invent an external graph.
-        for (let cursor = parent, remaining = messageEvidence.size;
-             cursor !== id && remaining-- > 0;) {
-          const child = messageEvidence.get(cursor);
-          if (!child) break;
-          if (child.parent === id) {
-            child.parent = previous.parent;
-            child.parentKnown = true;
-            child.streamEndChild = null;
-            placementTail = id;
-            break;
-          }
-          cursor = child.parent;
-        }
-      } else if (resumedTerminal && !hint && !parentKnown) {
-        const entries = observedEvidence();
-        // Keep the exact-stream resumed-end rule, not an invented PF rotation.
-        // It may bypass only the two inferred edges disrupted by moving this
-        // slot; a prior contradictory placement or known edge is not erased.
-        if (entries.at(-1)?.[0] !== id && ancestryConsistent(entries, false)) {
-          const next = entries[entries.findIndex(([key]) => key === id) + 1];
-          if (next?.[1].parent === id && !next[1].parentKnown) {
-            streamEndChild = next[0];
-            messageEvidence.delete(id);
-          }
-        }
-      }
-      // Eligibility/text/hidden revisions preserve the existing source slot
-      // and effective parent. A later known hint requalifies its actual edge.
-      messageEvidence.set(id, { ...evidence, parent, parentKnown, streamEndChild, explicitEnd,
-        preamble: preamble ? "candidate" : undefined, mergedContinuation,
-        unobservedFormerParent: Boolean(uncertainPlaceholder), answer: previous?.answer ?? null });
-      if (reparent || revokedEnd || resolvesDangling) qualifyPlacementOrder();
-      const placementChanged = reparent || revokedEnd || resolvesDangling ||
-        Boolean(previous?.publicUser) !== evidence.publicUser ||
-        (!previous && lastLiveAnswer) || (previous &&
-          (previous.parentKnown !== parentKnown || previous.streamEndChild !== streamEndChild ||
-            (streamEndChild && previous.terminal !== evidence.terminal)));
-      projectMessage(msg, id);
-      // Reproject after every relevant boundary/placement revision, even
-      // when the previous snapshot was empty or projection returned early.
-      if (placementChanged || (messageEvidence.has(null) && lastLiveAnswer)) publishAnswerSnapshot();
+      if ((answerChanged && ((!isMessageCommitted(msg) && !priorTerminal) || lastLiveAnswer)) ||
+          (previous && previous.publicUser !== evidence.publicUser)) publishAnswerSnapshot();
     };
 
     const projectMessage = (msg, msgKey) => {
@@ -2545,7 +2385,6 @@
       const msgCommitted = isMessageCommitted(msg);
 
       if (msg.author?.role === "assistant" && !isPublicMessage(msg)) {
-        removeAnswer(msgKey);
         // An excluded revision must not be promoted from an existing draft.
         // Already published, committed progress is append-only (Stage 3).
         for (const item of turn.items.values()) {
@@ -2559,15 +2398,13 @@
 
       const mcpProgress = extractMcpProgressLabel(msg);
       if (mcpProgress) {
-        removeAnswer(msgKey);
         if (msg.author?.role === "assistant" || msgCommitted) {
-          upsertProgressItem(`mcp:${msgKey}`, "reasoning_summary", mcpProgress, msgCommitted, true);
+          upsertProgressItem(`mcp:${msgKey}`, "reasoning_summary", mcpProgress, msgCommitted, true, msgKey);
         }
         return;
       }
 
       if (contentType === "thoughts") {
-        removeAnswer(msgKey);
         if (!canExposeReasoning(msg)) return;
         let emittedThought = false;
         if (Array.isArray(content.thoughts)) {
@@ -2586,41 +2423,39 @@
             }
             emittedThought = true;
             const thoughtCommitted = Boolean(i + 1 < len || entry?.finished === true || msgCommitted);
-            upsertProgressItem(`thought:${msgKey}:${i + 1}`, "reasoning_summary", formatted, thoughtCommitted, true);
+            upsertProgressItem(`thought:${msgKey}:${i + 1}`, "reasoning_summary", formatted, thoughtCommitted, true, msgKey);
           }
         } else {
           const direct = formatThoughtEntry({ summary: content.summary, content: content.content, chunks: content.chunks });
           const fallback = direct || (extractRawPartsText(msg) || "").trim();
           if (fallback) {
             emittedThought = true;
-            upsertProgressItem(`thought:${msgKey}`, "reasoning_summary", fallback, msgCommitted, true);
+            upsertProgressItem(`thought:${msgKey}`, "reasoning_summary", fallback, msgCommitted, true, msgKey);
           }
         }
         if (!emittedThought) {
           const titles = extractVisibleReasoningTitles(msg);
           for (let i = 0; i < titles.length; i++) {
-            upsertProgressItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], Boolean(i + 1 < titles.length || msgCommitted), true);
+            upsertProgressItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], Boolean(i + 1 < titles.length || msgCommitted), true, msgKey);
           }
         }
         return;
       }
 
       if (contentType === "reasoning_recap") {
-        removeAnswer(msgKey);
         if (!canExposeReasoning(msg)) return;
         const recap = typeof content.content === "string" ? content.content : extractRawPartsText(msg);
         if (typeof recap === "string" && recap.trim()) {
-          upsertProgressItem(`recap:${msgKey}`, "reasoning_summary", recap.trim(), msgCommitted, true);
+          upsertProgressItem(`recap:${msgKey}`, "reasoning_summary", recap.trim(), msgCommitted, true, msgKey);
         }
         return;
       }
 
       if (msg.channel === "analysis") {
-        removeAnswer(msgKey);
         if (!canExposeReasoning(msg) || msg.author?.role !== "assistant") return;
         const analysisText = extractRawPartsText(msg);
         if (analysisText && analysisText.trim()) {
-          upsertProgressItem(`analysis:${msgKey}`, "reasoning_summary", analysisText.trim(), msgCommitted, true);
+          upsertProgressItem(`analysis:${msgKey}`, "reasoning_summary", analysisText.trim(), msgCommitted, true, msgKey);
         }
         return;
       }
@@ -2628,30 +2463,17 @@
       if (canExposeReasoning(msg)) {
         const titles = extractVisibleReasoningTitles(msg);
         for (let i = 0; i < titles.length; i++) {
-          upsertProgressItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], Boolean(i + 1 < titles.length || msgCommitted), true);
+          upsertProgressItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], Boolean(i + 1 < titles.length || msgCommitted), true, msgKey);
         }
       }
 
       if (!isVisibleAssistantMessage(msg)) {
-        removeAnswer(msgKey);
         return;
       }
       if (isCommentaryMessage(msg)) {
-        removeAnswer(msgKey);
         const raw = extractRawPartsText(msg);
-        if (raw?.trim()) upsertProgressItem(`commentary:${msgKey}`, "commentary", raw, msgCommitted, false);
-        return;
+        if (raw?.trim()) upsertProgressItem(`commentary:${msgKey}`, "commentary", raw, msgCommitted, false, msgKey);
       }
-      const raw = publicAnswerText(msg);
-      if (raw === null) {
-        removeAnswer(msgKey);
-        return;
-      }
-      // Publish revisable visible snapshots; remote settlement remains authoritative.
-      messageEvidence.get(msgKey).answer = {
-        text: raw, visibleFinal: msg.channel === "final" || msgCommitted,
-      };
-      if (!msgCommitted || lastLiveAnswer) publishAnswerSnapshot();
     };
 
     // Native createCompletionStreamHandlers calls decoded(e) and update(e.update)
@@ -2670,8 +2492,8 @@
           if (turn.stopRequest === "requested") void stopSingleTurn(turn, client);
         }
       }
-      if (!isInput && msg) {
-        recordMessage(msg);
+      if (msg) {
+        recordMessage(msg, isInput);
       }
     };
     const observeUsage = (usage) => {
@@ -2700,7 +2522,7 @@
         observeUsage(ev.payload?.usage || ev.update?.usage);
         const cid = ev?.update?.conversationId || ev?.payload?.conversation_id;
         const msg = ev?.update?.type === "message" ? ev.update.message : ev?.payload?.message;
-        handleStreamPayload(cid, msg, ev?.isInputMessage === true);
+        handleStreamPayload(cid, msg, ev?.isInputMessage === true || ev?.update?.isInputMessage === true);
       },
       onUpdate: (update) => {
         if (isTerminalTurn(turn) || !update || typeof update !== "object") return;
@@ -2709,7 +2531,7 @@
         activity();
         observeUsage(update.usage);
         if (update.type === "message" && update.message) {
-          handleStreamPayload(update.conversationId, update.message, false);
+          handleStreamPayload(update.conversationId, update.message, update.isInputMessage === true);
         } else if (typeof update.conversationId === "string" && update.conversationId) {
           handleStreamPayload(update.conversationId, null, false);
         }
@@ -2717,11 +2539,16 @@
     };
 
     const settleItems = (evidence, proof) => {
+      const provedIds = new Set(evidence.slice(0, proof.index >= 0 ? proof.index + 1 : evidence.length).map(([id]) => id));
       for (const item of Array.from(turn.items.values())) {
         if (!item.committed && item.kind !== "answer") {
-          item.committed = true;
-          if (item.kind === "reasoning_summary") noteCommittedReasoning(item.text);
-          publishProgress(item);
+          if (!item.sourceMessageId || provedIds.has(item.sourceMessageId)) {
+            item.committed = true;
+            if (item.kind === "reasoning_summary") noteCommittedReasoning(item.text);
+            publishProgress(item);
+          } else {
+            removeDraft(item, false);
+          }
         }
       }
       const rawAnswers = orderedAnswers(proof.index >= 0 ? evidence.slice(0, proof.index + 1) : evidence);
@@ -2786,22 +2613,28 @@
         onEarlyStreamHandoff: cid => handleStreamPayload(cid, null, false),
         onComplete: (result) => {
           if (isTerminalTurn(turn) || turn.error?.code === "native_chat_changed") return;
-          const exactEnd = turn.admissionGranted && result?.reason === "done" && turn.chatId;
-          const { entries: evidence, anchored, laterUser } = originalProjection();
-          const proof = exactEnd && anchored && consistentCompletion(evidence.map(([, value]) => value), !laterUser);
-          if (!proof) {
+          const eligible = turn.admissionGranted && result?.reason === "done" && turn.chatId &&
+            !evidenceContradicted && !(startupIds.size > 0 && !originalUserObserved);
+          const entries = [...messageEvidence.entries()];
+          const boundaryIdx = entries.findIndex(([, value]) => value.publicUser);
+          const laterUser = boundaryIdx >= 0;
+          const slice = laterUser ? entries.slice(0, boundaryIdx) : entries;
+          const proof = eligible && consistentCompletion(slice.map(([, value]) => value), !laterUser);
+          const boundary = laterUser ? entries[boundaryIdx][1].boundaryProof : null;
+          if (!proof || (laterUser && (proof.index < 0 || !boundary ||
+              slice[proof.index][0] !== boundary.id || proof.state !== boundary.state))) {
             turn.finish("unknown", turn.error || { code: "completion_outcome_unknown", detail: "native completion lacks consistent terminal evidence" });
             return;
           }
           if (proof.state === "stopped") {
-            turn.messageId = evidence[proof.index][0];
+            turn.messageId = slice[proof.index][0];
             turn.finish("stopped");
             return;
           }
           turn.error = null;
           observeUsage(result?.usage);
-          settleItems(evidence, proof);
-          if (proof.index >= 0) turn.messageId = evidence[proof.index][0];
+          settleItems(slice, proof);
+          if (proof.index >= 0) turn.messageId = slice[proof.index][0];
           turn.finish("settled", turn.error);
         },
         onError: transportFailure,
