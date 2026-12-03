@@ -174,11 +174,7 @@ impl ExtensionRegistry {
 
 /// Validate a caller-supplied `call_id` (non-empty, <= 160 bytes, no NUL).
 pub fn validate_call_id(args: &Value) -> Result<&str, &'static str> {
-    validate_call_id_value(args.get("call_id"))
-}
-
-pub fn validate_call_id_value(value: Option<&Value>) -> Result<&str, &'static str> {
-    match value.and_then(Value::as_str) {
+    match args.get("call_id").and_then(Value::as_str) {
         Some(v) if !v.is_empty() && v.len() <= MAX_CALL_ID_LEN && !v.contains('\0') => Ok(v),
         _ => Err("call_id_invalid"),
     }

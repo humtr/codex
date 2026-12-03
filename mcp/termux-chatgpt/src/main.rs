@@ -17,8 +17,8 @@ use http_client::{
     HttpClientError, LoopbackEndpoint,
 };
 use mcp_kit::{
-    serve_concurrent_stdio, sha256_hex, validate_call_id, validate_call_id_value,
-    ExtensionRegistry, ExtensionSpec, McpHandler, ReceiptClaim, ReceiptStore, ToolDef,
+    serve_concurrent_stdio, sha256_hex, validate_call_id, ExtensionRegistry, ExtensionSpec,
+    McpHandler, ReceiptClaim, ReceiptStore, ToolDef,
 };
 use serde_json::{json, Map, Value};
 use std::env;
@@ -432,25 +432,10 @@ impl TermuxChatGptServer {
         ))
     }
 
-    fn select_for_call(&self, tool: &str, args: &mut Value) -> Result<Self, &'static str> {
-        let Some(args) = args.as_object_mut() else {
-            return Ok(self.clone());
-        };
-        if !matches!(
-            tool,
-            "chatgpt_status"
-                | "chatgpt_chats"
-                | "chatgpt_projects"
-                | "chatgpt_send"
-                | "chatgpt_call"
-        ) {
-            return Ok(self.clone());
-        }
-        let requested = args.remove("profile");
-        let explicit = match &requested {
-            None => None,
-            Some(value) => Some(
-                value
+    fn requested_profile(value: Option<&Value>) -> Result<Option<&str>, &'static str> {
+        value
+            .map(|profile| {
+                profile
                     .as_str()
                     .filter(|name| {
                         !name.is_empty()
@@ -459,21 +444,18 @@ impl TermuxChatGptServer {
                                 .bytes()
                                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
                     })
-                    .ok_or("chatgpt_profile_invalid")?,
-            ),
-        };
-        let mut original_scope = None;
-        let mut legacy = false;
-        if tool == "chatgpt_send" {
-            if let Ok(call_id) = validate_call_id_value(args.get("call_id")) {
-                let store = self.open_receipt_store()?;
-                let (_, fingerprint, scope) = store.inspect_scoped(call_id, &[]);
-                legacy = fingerprint.is_some() && scope.is_none();
-                original_scope = scope;
-            }
-        }
+                    .ok_or("chatgpt_profile_invalid")
+            })
+            .transpose()
+    }
+
+    fn for_operation(
+        &self,
+        explicit: Option<&str>,
+        original_scope: Option<&str>,
+        legacy: bool,
+    ) -> Result<Self, &'static str> {
         let original_profile = original_scope
-            .as_deref()
             .and_then(|scope| scope.split_once(':'))
             .map(|(profile, _)| profile);
         if (legacy && explicit.is_some_and(|name| name != "default"))
@@ -819,6 +801,7 @@ impl TermuxChatGptServer {
             obj,
             &[
                 "action",
+                "profile",
                 "call_id",
                 "chat_id",
                 "lane_id",
@@ -843,6 +826,10 @@ impl TermuxChatGptServer {
             );
         };
 
+        let profile = match Self::requested_profile(obj.get("profile")) {
+            Ok(profile) => profile,
+            Err(code) => return fail(code, "invalid Linux AppHost profile"),
+        };
         match action {
             action @ ("observe" | "stop") => {
                 let call_id = if obj.contains_key("call_id") {
@@ -871,7 +858,6 @@ impl TermuxChatGptServer {
                     }
                 }
                 let mut body = json!({});
-                let mut receipt = None;
                 for key in [
                     "chat_id",
                     "lane_id",
@@ -902,7 +888,8 @@ impl TermuxChatGptServer {
                         Err(e) => return fail("invalid_arguments", e),
                     }
                 }
-                if let Some(id) = call_id {
+                let mut receipt = None;
+                let route = if let Some(id) = call_id {
                     let lane = control_lane(id);
                     if body["lane_id"].as_str().is_some_and(|given| given != lane) {
                         return fail(
@@ -915,29 +902,27 @@ impl TermuxChatGptServer {
                         Ok(store) => store,
                         Err(code) => return fail(code, "cannot open original receipt"),
                     };
-                    let (saved, fingerprint, original_scope) = store.inspect_scoped(id, &[]);
-                    if let Some(fingerprint) = fingerprint {
-                        let scope_matches = match original_scope {
-                            Some(scope) => self
-                                .resolve_endpoint()
-                                .ok()
-                                .and_then(|endpoint| self.receipt_scope(&endpoint).ok())
-                                .is_some_and(|selected| selected == scope),
-                            None => self.profile.is_none(),
-                        };
-                        if !scope_matches {
-                            return fail(
-                                "chatgpt_original_provider_changed",
-                                "call_id belongs to another Provider",
-                            );
-                        }
-                        if action == "observe" {
-                            receipt = Some((store, id, fingerprint, saved));
-                        }
-                    } else {
+                    let (saved, fingerprint, scope) = store.inspect_scoped(id, &[]);
+                    let Some(fingerprint) = fingerprint else {
                         return saved;
+                    };
+                    let route = match self.for_operation(profile, scope.as_deref(), scope.is_none())
+                    {
+                        Ok(route) => route,
+                        Err(code) => {
+                            return fail(code, "original Linux AppHost profile is unavailable")
+                        }
+                    };
+                    receipt = Some((store, id, fingerprint, saved));
+                    route
+                } else {
+                    match self.for_profile(profile.unwrap_or("default")) {
+                        Ok(route) => route,
+                        Err(code) => {
+                            return fail(code, "requested Linux AppHost profile is unavailable")
+                        }
                     }
-                }
+                };
                 if !body["lane_id"].is_string() && !body["chat_id"].is_string() {
                     return fail(
                         "invalid_arguments",
@@ -948,16 +933,16 @@ impl TermuxChatGptServer {
                     let receipt = receipt
                         .as_ref()
                         .map(|(store, id, fp, saved)| (store, *id, fp.as_str(), saved));
-                    return self.observe_operation(body, receipt);
+                    return route.observe_operation(body, receipt);
                 }
-                self.finish_control(self.control_call(
+                route.finish_control(route.control_call(
                     "POST",
                     "/control/stop",
                     Some(&body),
                     CONTROL_READ_TIMEOUT,
                 ))
             }
-            "send" => self.handle_send_dispatch(args, obj),
+            "send" => self.handle_send_dispatch(args, obj, profile),
             other => fail(
                 "invalid_arguments",
                 format!("unsupported chatgpt_send action '{other}' (expected send|observe|stop)"),
@@ -1085,7 +1070,12 @@ impl TermuxChatGptServer {
         }
     }
 
-    fn handle_send_dispatch(&self, args: &Value, obj: &Map<String, Value>) -> Value {
+    fn handle_send_dispatch(
+        &self,
+        args: &Value,
+        obj: &Map<String, Value>,
+        profile: Option<&str>,
+    ) -> Value {
         if ["account_id", "user_message_id", "parent_message_id"]
             .iter()
             .any(|k| obj.contains_key(*k))
@@ -1154,13 +1144,27 @@ impl TermuxChatGptServer {
             Err(e) => return fail("invalid_arguments", e),
         };
 
-        let endpoint = match self.resolve_endpoint() {
-            Ok(ep) => ep,
-            Err(err) => return fail(err.code(), err.detail()),
-        };
         let store = match self.open_receipt_store() {
             Ok(s) => s,
             Err(code) => return fail(code, "cannot open chatgpt-send receipt directory"),
+        };
+        let (existing, fingerprint, original_scope) = store.inspect_scoped(call_id, &[]);
+        if fingerprint.is_none() && existing["state"] != "not_found" {
+            return existing;
+        }
+        let legacy = fingerprint.is_some() && original_scope.is_none();
+        let route = match self.for_operation(profile, original_scope.as_deref(), legacy) {
+            Ok(route) => route,
+            Err(code) => {
+                return fail(
+                    code,
+                    "requested or original Linux AppHost profile is unavailable",
+                )
+            }
+        };
+        let endpoint = match route.resolve_endpoint() {
+            Ok(ep) => ep,
+            Err(err) => return fail(err.code(), err.detail()),
         };
 
         // Exclude `wait_ms` from the payload fingerprint (matching `@TermuxCodex`) so retrying
@@ -1184,22 +1188,13 @@ impl TermuxChatGptServer {
         let lane_id = control_lane(call_id);
 
         // 1. Inspect existing receipt FIRST so replays and payload conflicts work even while provider is down.
-        let scope = match self.receipt_scope(&endpoint) {
+        let scope = match route.receipt_scope(&endpoint) {
             Ok(scope) => scope,
             Err(code) => return fail(code, "cannot identify original Provider"),
         };
-        let (existing, fingerprint, original_scope) = store.inspect_scoped(call_id, &[&fp]);
-        if existing["state"] != "not_found" {
-            if fingerprint.is_none() {
-                return existing;
-            }
-            if original_scope.as_deref() != Some(&scope)
-                && (original_scope.is_some() || self.profile.is_some())
-            {
-                return fail(
-                    "chatgpt_original_provider_changed",
-                    "call_id belongs to another Provider",
-                );
+        if let Some(saved_fingerprint) = fingerprint {
+            if saved_fingerprint != fp {
+                return json!({"state":"rejected","executed":false,"error":"chatgpt_call_id_payload_conflict"});
             }
             if existing["state"] == "rejected"
                 || (TurnOutcome::parse(&existing).is_ok_and(TurnOutcome::terminal)
@@ -1219,7 +1214,7 @@ impl TermuxChatGptServer {
                 query["account_id"] = json!(account);
             }
             let mut observed =
-                self.observe_operation(query, Some((&store, call_id, &fp, &existing)));
+                route.observe_operation(query, Some((&store, call_id, &fp, &existing)));
             if DispatchIdentity::from_result(&observed, &lane_id).is_some() {
                 observed["replayed_from_receipt"] = json!(true);
                 return observed;
@@ -1238,7 +1233,7 @@ impl TermuxChatGptServer {
                 "detail": err.detail()
             });
         }
-        let token = match self.resolve_token() {
+        let token = match route.resolve_token() {
             Ok(t) => t,
             Err(err) => {
                 return json!({
@@ -1562,17 +1557,24 @@ impl McpHandler for TermuxChatGptServer {
 
     fn call_tool(&mut self, name: &str, arguments: &Value) -> (Value, bool) {
         let mut args = arguments.clone();
-        let route = match self.select_for_call(name, &mut args) {
-            Ok(route) => route,
-            Err(code) => {
-                return (
-                    fail(
-                        code,
-                        "requested or original Linux AppHost profile is unavailable",
-                    ),
-                    true,
-                )
+        let route = if matches!(
+            name,
+            "chatgpt_status" | "chatgpt_chats" | "chatgpt_projects" | "chatgpt_call"
+        ) {
+            let requested = args.as_object_mut().and_then(|obj| obj.remove("profile"));
+            match Self::requested_profile(requested.as_ref())
+                .and_then(|profile| self.for_profile(profile.unwrap_or("default")))
+            {
+                Ok(route) => route,
+                Err(code) => {
+                    return (
+                        fail(code, "requested Linux AppHost profile is unavailable"),
+                        true,
+                    )
+                }
             }
+        } else {
+            self.clone()
         };
         let result = match name {
             "chatgpt_status" => route.handle_status(&args),
