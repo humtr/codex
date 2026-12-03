@@ -2,6 +2,8 @@
 #[path = "presentation/render.rs"]
 mod render;
 
+use std::{collections::HashMap, ops::Range};
+
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
     Null,
@@ -46,103 +48,49 @@ fn project(input: &str, streaming: bool) -> String {
         source: input,
         pos: 0,
         streaming,
-        frame_margin: None,
+        frames: Vec::new(),
+        closers: HashMap::new(),
+        line: 0..0,
+        indent: 0,
+        literal_closers: HashMap::new(),
+        literal_ends: HashMap::new(),
         locals: Vec::new(),
         repeat_budget: 256,
         repeat_bytes: 1024 * 1024,
         expansion_bytes: 1024 * 1024,
+        recovery_bytes: input.len(),
     };
     let mut out = String::with_capacity(input.len());
-    while parser.pos < input.len() {
-        let start = parser.pos;
-        match parser.unit(0, Context::Prose) {
-            Some(nodes) => {
-                for node in nodes {
-                    match node {
-                        Node::Text(text) => out.push_str(&text),
-                        node => out.push_str(&render::render_node(&node)),
-                    }
-                }
-            }
-            None => {
-                if !streaming {
-                    out.push_str(&input[start..]);
-                }
-                break;
-            }
+    while let Some(nodes) = parser.next(0) {
+        for node in nodes {
+            out.push_str(&render::render_node(&node));
         }
     }
     out.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
     out
 }
 
-const TAGS: &[&str] = &[
-    "svg",
-    "grid",
-    "grid-item",
-    "row",
-    "col",
-    "card",
-    "box",
-    "badge",
-    "title",
-    "caption",
-    "text",
-    "Link",
-    "MemoryCite",
-    "button",
-    "checkbox",
-    "list",
-    "list-item",
-    "divider",
-    "spacer",
-    "icon",
-    "slider",
-    "table",
-    "table-section",
-    "table-row",
-    "table-cell",
-    "Chart",
-    "segmented-control",
-    "radio-group",
-    "radio",
-    "select",
-    "input",
-    "textarea",
-    "form",
-    "date-picker",
-    "popover",
-    "popover-trigger",
-    "popover-content",
-    "carousel",
-    "carousel-item",
-    "carousel-media-item",
-    "flow",
-    "flow-item",
-    "pressable",
-    "math",
-    "bold",
-    "italic",
-    "underline",
-    "strikethrough",
-    "code",
-    "label",
-    "blockquote",
-    "AsyncImage",
-    "AsyncImageGroup",
-    "AsyncVideo",
-    "MapWidgetV2",
-    "Entity",
-    "Cite",
-    "FileCite",
-    "FileNavList",
-    "FollowUp",
-    "AppBlock",
-    "CodeBlock",
-    "WritingBlock",
-    "escape",
-    "favicon",
+const OPAQUE_ELEMENTS: &[&str] = &["escape", "AppBlock", "CodeBlock", "WritingBlock"];
+const VOID_ELEMENTS: &[&str] = &["divider", "spacer", "icon", "slider"];
+
+#[rustfmt::skip]
+const ELEMENTS: &[&str] = &[
+    "svg", "grid", "grid-item", "row", "col", "card", "box", "flow", "flow-item",
+    "badge", "title", "caption", "text", "label", "Link", "MemoryCite", "FileCite", "Cite",
+    "list", "list-item", "table", "table-section", "table-row", "table-cell", "Chart",
+    "button", "checkbox", "segmented-control", "radio-group", "radio", "select", "input",
+    "textarea", "form", "date-picker", "popover", "popover-trigger", "popover-content",
+    "carousel", "carousel-item", "carousel-media-item", "pressable", "math", "blockquote",
+    "bold", "italic", "underline", "strikethrough", "code", "AsyncImage", "AsyncImageGroup",
+    "AsyncVideo", "MapWidgetV2", "Entity", "FileNavList", "FollowUp", "favicon",
 ];
+
+fn display_tag(name: &str, context: Context) -> bool {
+    ELEMENTS.contains(&name)
+        || OPAQUE_ELEMENTS.contains(&name)
+        || VOID_ELEMENTS.contains(&name)
+        || context == Context::Svg && svg_tag(name)
+}
 
 fn ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '-')
@@ -163,37 +111,91 @@ fn local_name_len(s: &str) -> usize {
 
 // Quotes and nested delimiters are shared by attributes, literals and directives.
 fn balanced(s: &str) -> Option<usize> {
+    delimiter_end(s, Delimiter::Group, |_| false).ok()
+}
+
+#[derive(Clone, Copy)]
+enum Delimiter<'a> {
+    Group,
+    BranchHeader,
+    Tag(Option<&'a str>),
+    Opaque(&'a str),
+}
+
+enum DelimiterError {
+    Incomplete(usize),
+    Malformed(usize),
+}
+
+fn delimiter_end(
+    s: &str,
+    delimiter: Delimiter<'_>,
+    mut stop: impl FnMut(usize) -> bool,
+) -> Result<usize, DelimiterError> {
+    let tag = matches!(delimiter, Delimiter::Tag(_));
+    let opaque = matches!(delimiter, Delimiter::Opaque(_));
+    let branch = matches!(delimiter, Delimiter::BranchHeader);
     let mut stack = Vec::new();
+    // The outer brace can end a branch header even with an unclosed group inside.
+    let mut braces = 0;
     let mut quote = None;
     let mut escaped = false;
+    let mut valid = true;
     for (i, c) in s.char_indices() {
+        if let Delimiter::Opaque(close) = delimiter {
+            if s[i..].starts_with(close) {
+                return Ok(i + close.len());
+            }
+        }
+        if stop(i) {
+            return Err(DelimiterError::Incomplete(i));
+        }
+        if opaque {
+            continue;
+        }
+        let top = stack.is_empty();
         if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == q {
+            if c == q && !escaped {
                 quote = None;
             }
+            escaped = c == '\\' && !escaped;
             continue;
         }
         match c {
-            '\'' | '"' | '`' => quote = Some(c),
-            '{' => stack.push('}'),
-            '[' => stack.push(']'),
-            '(' => stack.push(')'),
-            '}' | ']' | ')' => {
-                if stack.pop() != Some(c) {
-                    return None;
-                }
-                if stack.is_empty() {
-                    return Some(i + c.len_utf8());
+            '<' if i > 0 && tag && top => valid = false,
+            '>' if tag && top => {
+                return if valid {
+                    Ok(i + 1)
+                } else {
+                    Err(DelimiterError::Malformed(i + 1))
+                };
+            }
+            '\'' | '"' | '`' if !tag || !top || c != '`' => quote = Some(c),
+            '{' => {
+                braces += 1;
+                stack.push('}');
+            }
+            '[' | '(' if !tag || !top => stack.push(if c == '[' { ']' } else { ')' }),
+            '}' | ']' | ')' if !tag || !top => {
+                valid &= stack.pop() == Some(c);
+                let complete = if branch {
+                    braces -= usize::from(c == '}');
+                    braces == 0
+                } else {
+                    stack.is_empty() && !tag
+                };
+                if complete {
+                    return if valid && stack.is_empty() {
+                        Ok(i + 1)
+                    } else {
+                        Err(DelimiterError::Malformed(i + 1))
+                    };
                 }
             }
             _ => {}
         }
     }
-    None
+    Err(DelimiterError::Incomplete(s.len()))
 }
 
 fn quoted(s: &str) -> Option<(usize, String)> {
@@ -277,8 +279,10 @@ fn eval(s: &str, locals: &Locals, depth: usize) -> Value {
 
 fn eval_bounded(s: &str, locals: &Locals, depth: usize, budget: &mut usize) -> Value {
     let s = s.trim();
-    let unknown = || Value::Unknown(s.to_owned());
-    // Stack safety: never discard the original expression on fallback.
+    let unknown = || {
+        let name = s.split('.').all(local_ident).then_some(s);
+        Value::Unknown(name.unwrap_or("expression").into())
+    };
     if depth >= 128 {
         return unknown();
     }
@@ -563,57 +567,15 @@ fn dollar_span(s: &str) -> Option<usize> {
 }
 
 fn tag_end(s: &str) -> Option<usize> {
-    let mut i = 1;
-    while i < s.len() {
-        let r = &s[i..];
-        let c = r.chars().next()?;
-        match c {
-            '>' => return Some(i + 1),
-            '"' | '\'' => i += quoted(r)?.0,
-            '{' => i += balanced(r)?,
-            _ => i += c.len_utf8(),
-        }
-    }
-    None
+    delimiter_end(s, Delimiter::Tag(None), |_| false).ok()
 }
 
-// A literal XML region is opaque to presentation parsing, including its children.
-fn literal_element_end(s: &str, name: &str, opening: usize) -> Option<usize> {
-    let mut pos = opening;
-    let mut depth = 1usize;
-    while let Some(offset) = s[pos..].find('<') {
-        pos += offset;
-        let rest = &s[pos..];
-        if rest.starts_with("<!--") {
-            pos += rest.find("-->")? + 3;
-            continue;
-        }
-        if rest.starts_with("<![CDATA[") {
-            pos += rest.find("]]>")? + 3;
-            continue;
-        }
-        let closing = rest.starts_with("</");
-        let prefix = if closing { 2 } else { 1 };
-        let tail = &rest[prefix..];
-        let n = tag_name_len(tail);
-        if n == 0 || !tag_boundary(&tail[n..]) {
-            pos += 1;
-            continue;
-        }
-        let end = tag_end(rest)?;
-        if &tail[..n] == name {
-            if closing {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(pos + end);
-                }
-            } else if !rest[..end - 1].trim_end().ends_with('/') {
-                depth += 1;
-            }
-        }
-        pos += end;
-    }
-    None
+const OPAQUE_MARKUP: &[(&str, &str)] = &[("<!--", "-->"), ("<![CDATA[", "]]>")];
+
+fn opaque_markup(s: &str) -> Option<&'static str> {
+    OPAQUE_MARKUP
+        .iter()
+        .find_map(|&(open, close)| s.starts_with(open).then_some(close))
 }
 
 fn tag_name_len(s: &str) -> usize {
@@ -622,59 +584,22 @@ fn tag_name_len(s: &str) -> usize {
         .count()
 }
 
-fn tag_boundary(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
-}
-
-fn line_margin(source: &str, pos: usize) -> (usize, bool) {
-    let line = source[..pos].rsplit('\n').next().unwrap_or("");
-    let spaces = line.len() - line.trim_start_matches(' ').len();
-    (spaces, spaces < line.len())
-}
-
 fn html_void(name: &str) -> bool {
-    matches!(
-        name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+    VOID.contains(&name)
 }
 
 fn svg_tag(name: &str) -> bool {
-    matches!(
-        name,
-        "g" | "rect"
-            | "circle"
-            | "ellipse"
-            | "line"
-            | "path"
-            | "polyline"
-            | "polygon"
-            | "tspan"
-            | "desc"
-            | "defs"
-            | "marker"
-            | "symbol"
-            | "use"
-            | "clipPath"
-            | "mask"
-            | "linearGradient"
-            | "radialGradient"
-            | "stop"
-            | "image"
-    )
+    #[rustfmt::skip]
+    const SVG: &[&str] = &[
+        "g", "rect", "circle", "ellipse", "line", "path", "polyline", "polygon", "tspan", "desc",
+        "defs", "marker", "symbol", "use", "clipPath", "mask", "linearGradient", "radialGradient",
+        "stop", "image",
+    ];
+    SVG.contains(&name)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -684,60 +609,101 @@ enum Context {
     Svg,
 }
 
-type MarkerPeek = Result<Option<(usize, usize, usize)>, ()>;
-const EACH_MARKERS: &[(&str, bool)] = &[("{/each}", false), ("{:else}", false)];
-const EACH_CLOSE: &[(&str, bool)] = &[("{/each}", false)];
-const IF_MARKERS: &[(&str, bool)] = &[("{/if}", false), ("{:else", true)];
+const UNAVAILABLE: &str = "[Presentation unavailable]";
 
-fn attrs(mut s: &str, locals: &Locals, budget: &mut usize) -> Vec<(String, Value)> {
+fn directive(s: &str) -> &str {
+    s.strip_prefix('{')
+        .unwrap_or("")
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == '}')
+        .next()
+        .unwrap_or("")
+}
+
+const DIRECTIVES: &[&str] = &["#if", "#each", "@body", "@module", "/if", "/each", ":else"];
+
+fn display_name(s: &str) -> Option<&str> {
+    let name = tag_name_len(s);
+    let tail = &s[name..];
+    (tail.is_empty() || tail.starts_with(|c: char| c.is_whitespace() || matches!(c, '/' | '>')))
+        .then_some(&s[..name])
+}
+
+fn attribute(s: &str) -> Option<(&str, &str)> {
+    let n = name_len(s);
+    (n != 0).then(|| (&s[..n], s[n..].trim_start()))
+}
+
+fn attribute_value(s: &str) -> Option<(&str, &str)> {
+    let end = match s.as_bytes().first()? {
+        b'"' | b'\'' => quoted(s)?.0,
+        b'{' => balanced(s)?,
+        _ => s.find(char::is_whitespace).unwrap_or(s.len()),
+    };
+    Some((&s[..end], s[end..].trim_start()))
+}
+
+fn attrs(mut s: &str, locals: &Locals, budget: &mut usize) -> Option<Vec<(String, Value)>> {
     let mut result = Vec::new();
-    loop {
-        s = s.trim_start();
-        if s.is_empty() {
-            break;
-        }
-        let n = name_len(s);
-        if n == 0 {
-            result.push(("unavailable".into(), Value::Unknown(s.into())));
-            break;
-        }
-        let key = &s[..n];
-        s = s[n..].trim_start();
-        let value;
-        if let Some(rest) = s.strip_prefix('=') {
-            s = rest.trim_start();
-            if let Some((n, v)) = quoted(s) {
-                value = Value::String(v);
-                s = &s[n..];
-            } else if s.starts_with('{') {
-                let Some(n) = balanced(s) else {
-                    result.push((key.into(), Value::Unknown(s.into())));
-                    break;
-                };
-                value = eval_bounded(&s[1..n - 1], locals, 0, budget);
-                s = &s[n..];
-            } else {
-                let n = s.find(char::is_whitespace).unwrap_or(s.len());
-                value = Value::String(s[..n].into());
-                s = &s[n..];
+    while !s.is_empty() {
+        let (key, rest) = attribute(s)?;
+        s = rest;
+        let value = if let Some(rest) = rest.strip_prefix('=') {
+            let (raw, tail) = attribute_value(rest.trim_start())?;
+            s = tail;
+            match raw.as_bytes()[0] {
+                b'"' | b'\'' => Value::String(quoted(raw)?.1),
+                b'{' => eval_bounded(&raw[1..raw.len() - 1], locals, 0, budget),
+                _ if !raw.contains(['<', '"', '\'']) => Value::String(raw.into()),
+                _ => return None,
             }
         } else {
-            value = Value::Bool(true);
-        }
+            Value::Bool(true)
+        };
         result.push((key.into(), value));
     }
-    result
+    Some(result)
+}
+
+fn chart_row(mut s: &str) -> Option<&str> {
+    while let Some((key, rest)) = attribute(s.trim_start()) {
+        s = rest;
+        let Some(value) = rest.strip_prefix('=').map(str::trim_start) else {
+            continue;
+        };
+        if key == "content" {
+            let object = value.strip_prefix('{')?.trim_start();
+            let object = object.strip_prefix('{')?.trim_start();
+            let (key, data) = object.split_once(':')?;
+            matches!(key.trim(), "data" | "\"data\"" | "'data'").then_some(())?;
+            let row = data.trim_start().strip_prefix('[')?.trim_start();
+            return Some(&row[..balanced(row)?]);
+        }
+        let (raw, rest) = attribute_value(value)?;
+        if !raw.starts_with(['{', '"', '\'']) && raw.contains(['{', '(', '`', '<']) {
+            return None;
+        }
+        s = rest;
+    }
+    None
 }
 
 struct Parser<'a> {
     source: &'a str,
     pos: usize,
     streaming: bool,
-    frame_margin: Option<usize>,
+    frames: Vec<(&'a str, usize, Context)>,
+    // Frame indices paired with the largest margin through that entry.
+    closers: HashMap<&'a str, Vec<(usize, usize)>>,
+    line: Range<usize>,
+    indent: usize,
+    literal_closers: HashMap<&'a str, usize>,
+    literal_ends: HashMap<usize, Option<usize>>,
     locals: Locals,
     repeat_budget: usize,
     repeat_bytes: usize,
     expansion_bytes: usize,
+    recovery_bytes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -750,165 +716,341 @@ impl<'a> Parser<'a> {
         vec![Node::Text(text)]
     }
 
-    fn enter_frame(&mut self, opener_pos: usize) -> Option<usize> {
-        let (spaces, inline) = line_margin(self.source, opener_pos);
-        let next = if inline {
-            self.frame_margin.unwrap_or(0).max(spaces)
-        } else {
-            spaces
-        };
-        self.frame_margin.replace(next)
+    fn opener_margin(&mut self, pos: usize) -> usize {
+        if !self.line.contains(&pos) {
+            let start = self.source[..pos].rfind('\n').map_or(0, |i| i + 1);
+            let line = self.source[start..].split('\n').next().unwrap_or("");
+            let end = start + line.len();
+            self.line = start..end;
+            self.indent = line.len() - line.trim_start_matches(' ').len();
+        }
+        self.indent
     }
 
-    fn peek_frame_marker(&self, markers: &[(&str, bool)]) -> MarkerPeek {
-        let s = self.rest();
-        let at_line_start = self.pos == 0 || self.source.as_bytes()[self.pos - 1] == b'\n';
-        let prefix_len = if at_line_start {
-            let padding = s.bytes().take_while(|b| *b == b' ').count();
-            if padding > self.frame_margin.unwrap_or(0) {
-                return Ok(None);
-            }
-            padding
+    fn enter_frame(&mut self, opener: usize, name: &'a str, context: Context) {
+        let spaces = self.opener_margin(opener);
+        let margin = if opener == self.line.start + spaces {
+            spaces
         } else {
-            0
+            spaces.max(self.margin())
         };
-        let candidate = &s[prefix_len..];
-        if self.pos + prefix_len > 0 && self.source.as_bytes()[self.pos + prefix_len - 1] == b'\\' {
-            let slashes = self.source[..self.pos + prefix_len]
-                .bytes()
-                .rev()
-                .take_while(|b| *b == b'\\')
-                .count();
-            if slashes % 2 == 1 {
-                return Ok(None);
-            }
+        let owners = self.closers.entry(name).or_default();
+        let max_margin = owners.last().map_or(margin, |&(_, max)| max.max(margin));
+        owners.push((self.frames.len(), max_margin));
+        self.frames.push((name, margin, context));
+    }
+
+    fn truncate_frames(&mut self, len: usize) {
+        while self.frames.len() > len {
+            let (name, _, _) = self.frames.pop().unwrap();
+            self.closers.get_mut(name).unwrap().pop();
         }
-        for (index, (marker, branch)) in markers.iter().enumerate() {
-            if *branch && candidate.starts_with("{:else") {
-                let Some(len) = balanced(candidate) else {
-                    return if self.streaming { Err(()) } else { Ok(None) };
-                };
-                let directive = &candidate[1..len - 1];
-                return if directive == ":else" || directive.strip_prefix(":else if ").is_some() {
-                    Ok(Some((index, prefix_len, len)))
-                } else {
-                    Ok(None)
-                };
-            }
-            if candidate.starts_with(marker) {
-                return Ok(Some((index, prefix_len, marker.len())));
-            }
-            if self.streaming && !candidate.is_empty() && marker.starts_with(candidate) {
-                return Err(());
-            }
+    }
+
+    fn margin(&self) -> usize {
+        self.frames.last().map_or(0, |frame| frame.1)
+    }
+
+    fn peek_frame_marker(&mut self, pos: usize, branch: bool) -> Option<(usize, usize, usize)> {
+        let s = &self.source[pos..];
+        let candidate = if self.line_start(pos) {
+            s.trim_start_matches(' ')
+        } else {
+            s
+        };
+        let padding = s.len() - candidate.len();
+        let at = pos + padding;
+        if !candidate.starts_with(['<', '{']) || escaped_at(self.source, at) {
+            return None;
         }
-        Ok(None)
+        let indent = self.opener_margin(at);
+        let fits = |margin| indent <= margin || self.line.start + indent < at;
+        if branch
+            && fits(self.margin())
+            && candidate.starts_with("{:else")
+            && directive(candidate) == ":else"
+        {
+            let len = balanced(candidate).unwrap_or("{:else".len());
+            return Some((self.frames.len() - 1, padding, len));
+        }
+        let (name, len) = if let Some(tail) = candidate.strip_prefix("</") {
+            let n = tag_name_len(tail);
+            tail[n..].strip_prefix('>')?;
+            (&tail[..n], n + 3)
+        } else {
+            let close = ["{/if}", "{/each}"]
+                .into_iter()
+                .find(|close| candidate.starts_with(close))?;
+            (close, close.len())
+        };
+        let owners = self.closers.get(name)?;
+        fits(owners.last()?.1).then_some(())?;
+        owners
+            .iter()
+            .rev()
+            .find_map(|&(owner, _)| fits(self.frames[owner].1).then_some((owner, padding, len)))
+    }
+
+    fn next(&mut self, depth: usize) -> Option<Vec<Node>> {
+        self.unit(depth).or_else(|| {
+            let ch = self.rest().chars().next()?;
+            let n = if self.frames.is_empty() {
+                self.rest().len()
+            } else {
+                ch.len_utf8()
+            };
+            (!self.streaming).then(|| self.text(n))
+        })
+    }
+
+    fn display(
+        &mut self,
+        depth: usize,
+        parse: impl FnOnce(&mut Self, &mut Vec<Node>) -> Option<Vec<Node>>,
+    ) -> Option<Vec<Node>> {
+        let (frames, locals) = (self.frames.len(), self.locals.len());
+        let mut fallback = Vec::new();
+        let parsed = parse(self, &mut fallback);
+        if depth <= 128 || parsed.is_none() {
+            self.truncate_frames(frames);
+        }
+        parsed.or_else(|| {
+            self.locals.truncate(locals);
+            if self.streaming {
+                return None;
+            }
+            fallback.insert(0, Node::Text(UNAVAILABLE.into()));
+            if fallback.len() == 1 && self.source[..self.pos].ends_with("\n\n") {
+                fallback.push(Node::Text("\n\n".into()));
+            }
+            Some(fallback)
+        })
+    }
+
+    fn restart(&self, pos: usize, margin: usize, header: bool) -> bool {
+        let s = &self.source[pos..];
+        let trimmed = s.trim_start_matches(' ');
+        if s.len() - trimmed.len() > margin
+            || trimmed.is_empty()
+            || trimmed.starts_with(['\n', '\r', '\t'])
+        {
+            return false;
+        }
+        let tag = trimmed.strip_prefix('<').and_then(display_name);
+        if tag.is_some_and(|name| display_tag(name, Context::Prose))
+            || DIRECTIVES.contains(&directive(trimmed))
+        {
+            return header;
+        }
+        let marker = trimmed.trim_start_matches('\\');
+        !marker.starts_with("</")
+            && !marker.starts_with("{/")
+            && self.source[..pos - 1]
+                .rsplit('\n')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+    }
+
+    fn protected_header_line(&self, pos: usize) -> bool {
+        let line = self.source[pos..].split('\n').next().unwrap_or("");
+        let trimmed = line.trim_start_matches(' ');
+        if fence_marker(markdown_body(line).trim_start_matches(' ')).is_some() {
+            return true;
+        }
+        let context = self.frames.last().map_or(Context::Prose, |frame| frame.2);
+        trimmed
+            .strip_prefix('<')
+            .and_then(display_name)
+            .is_some_and(|name| {
+                name.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && !display_tag(name, context)
+                    && tag_end(trimmed).is_some()
+            })
+    }
+
+    fn scan(&mut self, opener: usize, delimiter: Delimiter<'_>) -> Result<usize, DelimiterError> {
+        let s = self.rest();
+        let header = matches!(
+            delimiter,
+            Delimiter::Group | Delimiter::BranchHeader | Delimiter::Tag(None)
+        );
+        let margin = self.opener_margin(opener);
+        let mut restart = None;
+        delimiter_end(s, delimiter, |i| {
+            let pos = self.pos + i;
+            if pos > opener && restart.is_none() {
+                if header && !self.streaming && self.line_start(pos) && self.protected_header_line(pos) {
+                    // Keep the line break so a recovered Markdown fence can open.
+                    restart = Some(pos - 1);
+                } else if matches!(delimiter, Delimiter::Tag(Some(close)) if self.source[pos..].starts_with(close))
+                    || self.peek_frame_marker(pos, false).is_some()
+                    || self.line_start(pos) && self.restart(pos, margin, header) {
+                    restart = Some(pos);
+                }
+            }
+            restart.is_some_and(|at| pos - at >= self.recovery_bytes)
+        })
+        .inspect_err(|error| {
+            self.pos += match *error {
+                DelimiterError::Incomplete(end) | DelimiterError::Malformed(end) => end,
+            };
+            self.rewind(restart);
+        })
+    }
+
+    fn rewind(&mut self, restart: Option<usize>) {
+        if let Some(at) = restart {
+            self.recovery_bytes = self.recovery_bytes.saturating_sub(self.pos - at);
+            self.pos = at;
+        }
     }
 
     fn nodes_until(
         &mut self,
         depth: usize,
-        context: Context,
-        markers: &[(&str, bool)],
-    ) -> Option<(Vec<Node>, usize, usize, usize)> {
-        let mut nodes = Vec::new();
+        branches: bool,
+        nodes: &mut Vec<Node>,
+    ) -> Option<&'a str> {
+        let frame = self.frames.len() - 1;
+        let margin = self.margin();
+        let (mut restart, mut tail, mut suppressed) = (None, Vec::new(), None);
         loop {
-            if let Some((index, prefix, len)) = self.peek_frame_marker(markers).ok()? {
-                return Some((nodes, index, prefix, len));
+            let branch = branches && self.frames.len() == frame + 1;
+            if let Some((owner, pad, n)) = self.peek_frame_marker(self.pos, branch) {
+                if owner <= frame {
+                    append_nodes(nodes, tail);
+                    return (owner == frame).then(|| {
+                        let marker = &self.rest()[pad..pad + n];
+                        self.pos += pad + n;
+                        marker
+                    });
+                }
+                self.truncate_frames(owner);
+                self.pos += pad + n;
+                suppressed = suppressed.filter(|&i| i < owner);
+                continue;
             }
-            append_nodes(&mut nodes, self.unit(depth, context)?);
+            if restart.is_none()
+                && self.pos > 0
+                && self.line_start(self.pos)
+                && self.restart(self.pos, margin, false)
+            {
+                restart = Some(self.pos);
+            }
+            if restart.is_some_and(|at| self.pos - at >= self.recovery_bytes) {
+                break;
+            }
+            let before = self.frames.len();
+            let Some(next) = self.next(depth) else {
+                break;
+            };
+            if self
+                .frames
+                .get(before)
+                .is_some_and(|(name, _, _)| name.starts_with('{'))
+            {
+                suppressed.get_or_insert(before);
+            }
+            if suppressed.is_none() {
+                append_nodes(if restart.is_some() { &mut tail } else { nodes }, next);
+            }
         }
+        self.rewind(restart);
+        None
     }
 
-    fn unit(&mut self, depth: usize, context: Context) -> Option<Vec<Node>> {
-        let s = self.rest();
-        if s.is_empty() {
-            return None;
+    fn line_start(&self, pos: usize) -> bool {
+        pos == 0 || self.source.as_bytes()[pos - 1] == b'\n'
+    }
+
+    // Cache both matched spans and unresolved same-name openers from a scan.
+    fn literal_element_end(&mut self, name: &str, opening: usize) -> Option<usize> {
+        if let Some(&end) = self.literal_ends.get(&self.pos) {
+            return end;
         }
+        let mut pos = self.pos + opening;
+        let mut openers = vec![self.pos];
+        while let Some(offset) = self.source[pos..].find('<') {
+            pos += offset;
+            let rest = &self.source[pos..];
+            if let Some(close) = opaque_markup(rest) {
+                let Some(end) = rest.find(close) else { break };
+                pos += end + close.len();
+                continue;
+            }
+            let tail = rest.strip_prefix("</").unwrap_or(&rest[1..]);
+            let Some(tag) = display_name(tail).filter(|name| !name.is_empty()) else {
+                pos += 1;
+                continue;
+            };
+            let Some(end) = tag_end(rest) else { break };
+            if tag == name {
+                if rest.starts_with("</") {
+                    let start = openers.pop().unwrap();
+                    let len = pos + end - start;
+                    self.literal_ends.insert(start, Some(len));
+                    if openers.is_empty() {
+                        return Some(len);
+                    }
+                } else if !rest[..end - 1].trim_end().ends_with('/') {
+                    openers.push(pos);
+                }
+            }
+            pos += end;
+        }
+        self.literal_ends
+            .extend(openers.into_iter().map(|start| (start, None)));
+        None
+    }
+
+    fn unit(&mut self, depth: usize) -> Option<Vec<Node>> {
+        let s = self.rest();
+        let c = s.chars().next()?;
+        let context = self.frames.last().map_or(Context::Prose, |frame| frame.2);
         // At line boundaries, recognize Markdown container prefixes before fences.
-        if self.pos == 0 || self.source.as_bytes()[self.pos - 1] == b'\n' {
+        if self.line_start(self.pos) {
             let line = s.split_inclusive('\n').next()?;
             let body = markdown_body(line);
             let trimmed = body.trim_start_matches(' ');
             let indent = body.len() - trimmed.len();
-            let display_frame = self.frame_margin.is_some();
-            let frame_margin = self.frame_margin.unwrap_or(0);
-            let indented_code = trimmed.starts_with('\t')
-                || indent
-                    >= if display_frame {
-                        frame_margin.saturating_add(4)
-                    } else {
-                        4
-                    };
+            let display_frame = !self.frames.is_empty();
+            let frame_margin = self.margin();
+            let is_code = |line: &str| {
+                let trimmed = line.trim_start_matches(' ');
+                trimmed.starts_with('\t') || line.len() - trimmed.len() >= frame_margin + 4
+            };
+            let indented_code = is_code(body);
             let previous_blank = display_frame
                 && indented_code
                 && self.source[..self.pos]
-                    .strip_suffix('\n')
-                    .is_some_and(|before| {
-                        before
-                            .rsplit('\n')
-                            .find(|line| {
-                                let prior = markdown_body(line);
-                                let pt = prior.trim_start_matches(' ');
-                                prior.trim().is_empty()
-                                    || !(pt.starts_with('\t')
-                                        || prior.len() - pt.len() >= frame_margin.saturating_add(4))
-                            })
-                            .is_some_and(|line| line.trim().is_empty())
-                    });
-            let c = trimmed.chars().next().unwrap_or(' ');
-            let n = trimmed.chars().take_while(|x| *x == c).count();
-            if matches!(c, '`' | '~')
-                && n >= 3
-                && !(indented_code && (!display_frame || previous_blank))
+                    .lines()
+                    .rev()
+                    .find(|line| line.trim().is_empty() || !is_code(markdown_body(line)))
+                    .is_some_and(|line| line.trim().is_empty());
+            if let Some((c, n)) =
+                fence_marker(trimmed).filter(|_| !indented_code || display_frame && !previous_blank)
             {
-                // A fence opener must settle before its contents are released.
-                if !line.ends_with('\n') {
-                    return None;
-                }
                 let mut end = line.len();
-                for l in s[line.len()..].split_inclusive('\n') {
-                    end += l.len();
-                    let b = markdown_body(l).trim_start_matches(' ');
-                    let run = b.chars().take_while(|x| *x == c).count();
-                    if run >= n && b[run..].trim().is_empty() {
-                        if !l.ends_with('\n') {
-                            return None;
-                        }
+                for line in s[end..].split_inclusive('\n') {
+                    end += line.len();
+                    let body = markdown_body(line).trim_start_matches(' ');
+                    let run = body.chars().take_while(|x| *x == c).count();
+                    let closed = run >= n && body[run..].trim().is_empty();
+                    if closed && (line.ends_with('\n') || !self.streaming) {
                         return Some(self.text(end));
                     }
                 }
-                return None;
+                return (!self.streaming).then(|| self.text(end));
             }
-            // Blank-line-separated indentation is Markdown code, including
-            // continuation lines. Immediate layout padding remains supported.
-            if self.streaming
-                && display_frame
-                && !line.ends_with('\n')
-                && line.bytes().all(|b| b == b' ')
-            {
-                return None;
-            }
-            if context != Context::Prose && !previous_blank && trimmed.starts_with('|') {
+            if display_frame && !previous_blank && trimmed.starts_with('|') {
+                if self.streaming && indent > 0 && s.splitn(3, '\n').count() < 3 {
+                    return None;
+                }
                 if let Some((len, table)) = layout_pipe_table(s) {
                     self.pos += len;
                     return Some(vec![Node::Text(table)]);
-                }
-            }
-            if indented_code {
-                let tag = trimmed.strip_prefix('<').and_then(|t| {
-                    let n = tag_name_len(t);
-                    (n > 0 && tag_boundary(&t[n..])).then_some(&t[..n])
-                });
-                let explicit_layout = display_frame
-                    && !previous_blank
-                    && !trimmed.starts_with('\t')
-                    && (tag.is_some_and(|tag| {
-                        TAGS.contains(&tag) || context == Context::Svg && svg_tag(tag)
-                    }) || trimmed.starts_with("{#each ")
-                        || trimmed.starts_with("{#if "));
-                if !explicit_layout {
-                    return Some(self.text(line.len()));
                 }
             }
             // A partial container prefix might become a fence.
@@ -920,8 +1062,19 @@ impl<'a> Parser<'a> {
             {
                 return None;
             }
+            // Blank-line-separated indentation remains literal Markdown code.
+            if indented_code {
+                let tag = trimmed.strip_prefix('<').and_then(display_name);
+                let explicit_layout = display_frame
+                    && !previous_blank
+                    && !trimmed.starts_with('\t')
+                    && (tag.is_some_and(|tag| display_tag(tag, context))
+                        || matches!(directive(trimmed), "#if" | "#each"));
+                if !explicit_layout {
+                    return Some(self.text(line.len()));
+                }
+            }
         }
-        let c = s.chars().next()?;
         if c == '$' {
             return Some(self.text(dollar_span(s)?));
         }
@@ -935,161 +1088,121 @@ impl<'a> Parser<'a> {
                     return Some(self.text(end + close.len()));
                 }
             }
-            let n = c.len_utf8() + s[c.len_utf8()..].chars().next()?.len_utf8();
+            if let Some(name) = s.strip_prefix("\\<").and_then(display_name) {
+                if self.streaming && s.len() == name.len() + 2 {
+                    return None;
+                }
+                if display_tag(name, context) {
+                    *self.literal_closers.entry(name).or_default() += 1;
+                }
+            }
+            let n = c.len_utf8() + s[1..].chars().next()?.len_utf8();
             return Some(self.text(n));
         }
         if c == '`' {
-            let n = s.bytes().take_while(|b| *b == b'`').count();
+            let n = s.bytes().take_while(|&b| b == b'`').count();
             let mut i = n;
-            while i < s.len() {
-                if s.as_bytes()[i] == b'`' {
-                    let run = s[i..].bytes().take_while(|b| *b == b'`').count();
-                    if run == n && i + run < s.len() {
-                        return Some(self.text(i + run));
-                    }
-                    i += run;
-                } else {
-                    i += s[i..].chars().next()?.len_utf8();
+            while let Some(offset) = s[i..].find('`') {
+                i += offset;
+                let run = s[i..].bytes().take_while(|&b| b == b'`').count();
+                i += run;
+                if run == n && (i < s.len() || !self.streaming) {
+                    return Some(self.text(i));
                 }
             }
-            return None;
+            // A shorter suffix inside this unmatched run is not a new opener.
+            return (!self.streaming && !self.frames.is_empty() && n > 1).then(|| self.text(n));
         }
         if c == '<' {
-            for (open, close) in [("<!--", "-->"), ("<![CDATA[", "]]>")] {
-                if open.starts_with(s) && s.len() < open.len() {
-                    return None;
-                }
-                if let Some(rest) = s.strip_prefix(open) {
-                    let end = rest.find(close)? + open.len() + close.len();
-                    return Some(self.text(end));
-                }
+            if let Some(close) = opaque_markup(s) {
+                return Some(self.text(s.find(close)? + close.len()));
+            }
+            if OPAQUE_MARKUP.iter().any(|(open, _)| open.starts_with(s)) {
+                return None;
             }
             if s.starts_with("<!") || s.starts_with("<?") {
                 return Some(self.text(tag_end(s)?));
             }
             let closing = s.starts_with("</");
-            let prefix = if closing { 2 } else { 1 };
-            if s.len() == prefix {
+            let tail = s.strip_prefix("</").unwrap_or(&s[1..]);
+            let prefix = s.len() - tail.len();
+            if tail.is_empty() {
                 return None;
             }
-            let tail = &s[prefix..];
-            let n = tag_name_len(tail);
-            if n > 0 && tail.starts_with(|x: char| x.is_ascii_alphabetic()) {
-                let name = &tail[..n];
-                let after = &tail[n..];
-                if after.is_empty() {
-                    return None;
-                }
-                if tag_boundary(after) {
-                    let end = tag_end(s)?;
-                    let adjacent = self.source[..self.pos]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|ch| {
-                            ch.is_alphanumeric() || matches!(ch, '_' | '>' | ']' | ')')
+            if let Some(name) =
+                display_name(tail).filter(|n| n.starts_with(|c: char| c.is_ascii_alphabetic()))
+            {
+                let after = &tail[name.len()..];
+                let prev = self.source[..self.pos].chars().next_back().unwrap_or(' ');
+                let adjacent = prev.is_alphanumeric() || matches!(prev, '_' | '>' | ']' | ')');
+                let generic = !closing
+                    && after.starts_with('>')
+                    && (prev.is_ascii_alphanumeric() || prev == '_');
+                if display_tag(name, context) {
+                    if generic {
+                        *self.literal_closers.entry(name).or_default() += 1;
+                    } else if !closing {
+                        return self.display(depth, |p, fallback| {
+                            p.element(name, depth, context, fallback)
                         });
-                    // Attribute-free identifier-adjacent tags are generic-like.
-                    // Ordinary separated prose and attributed DIL remain eligible.
-                    let generic = adjacent
-                        && after.starts_with('>')
-                        && !closing
-                        && self.source[..self.pos]
-                            .chars()
-                            .next_back()
-                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-                    if !closing
-                        && !generic
-                        && !(name == "input" && !s[..end - 1].trim_end().ends_with('/'))
-                        && (TAGS.contains(&name) || context == Context::Svg && svg_tag(name))
+                    } else if let Some(count) =
+                        self.literal_closers.get_mut(name).filter(|n| **n > 0)
                     {
-                        return self.element(name, n, depth, context);
+                        *count -= 1;
+                    } else {
+                        return self.display(depth, |p, _| {
+                            p.pos += p.scan(p.pos, Delimiter::Tag(None)).ok()?;
+                            Some(vec![])
+                        });
                     }
-                    let inner = &s[prefix..end - 1];
-                    let autolink = !inner.contains(char::is_whitespace)
-                        && (inner.contains("://") || inner.contains('@'));
-                    if closing
-                        || adjacent
-                        || autolink
-                        || html_void(name)
-                        || s[..end - 1].trim_end().ends_with('/')
-                    {
-                        return Some(self.text(end));
-                    }
-                    return Some(self.text(literal_element_end(s, name, end)?));
                 }
-                if after.starts_with('@') {
-                    return Some(self.text(s.find('>')? + 1));
+                let end = tag_end(s)?;
+                let inner = &s[prefix..end - 1];
+                let autolink = !inner.contains(char::is_whitespace)
+                    && (inner.contains("://") || inner.contains('@'));
+                if closing
+                    || adjacent
+                    || autolink
+                    || html_void(name)
+                    || s[..end - 1].trim_end().ends_with('/')
+                {
+                    return Some(self.text(end));
                 }
+                let end = self.literal_element_end(name, end)?;
+                return Some(self.text(end));
+            } else if tail[tag_name_len(tail)..].starts_with('@') {
+                return Some(self.text(s.find('>')? + 1));
             }
         }
         if c == '{' {
-            let n = balanced(s)?;
-            let expr = s[1..n - 1].trim();
-            if let Some(condition) = expr.strip_prefix("#if ") {
-                return self.condition(n, condition, depth, context);
+            let directive = directive(s);
+            if DIRECTIVES.contains(&directive) {
+                return self.display(depth, |p, fallback| {
+                    p.directive(directive, depth, context, fallback)
+                });
             }
-            if let Some(iteration) = expr.strip_prefix("#each ") {
-                return self.each(n, iteration, depth, context);
-            }
-            if let Some(body) = expr
-                .strip_prefix("@body ")
-                .or_else(|| expr.strip_prefix("@module "))
-            {
+            let Some(n) = balanced(s) else {
+                return if self.streaming {
+                    None
+                } else {
+                    Some(self.text(1))
+                };
+            };
+            if depth >= 128 {
                 self.pos += n;
-                if let Some(decl) = body
-                    .strip_prefix("const ")
-                    .or_else(|| body.strip_prefix("let "))
-                {
-                    if let Some((key, val)) = decl.split_once('=') {
-                        let key = key.trim();
-                        let val = val.trim().trim_end_matches(';');
-                        if local_ident(key) {
-                            self.locals.push((
-                                key.into(),
-                                eval_bounded(val, &self.locals, 0, &mut self.expansion_bytes),
-                            ));
-                            return Some(vec![]);
-                        }
-                        if let (Some(keys), Some(initial)) = (
-                            key.strip_prefix('[').and_then(|k| k.strip_suffix(']')),
-                            val.strip_prefix("DIL.useState(")
-                                .and_then(|v| v.strip_suffix(')')),
-                        ) {
-                            if let Some(k) =
-                                keys.split(',').next().filter(|k| local_ident(k.trim()))
-                            {
-                                self.locals.push((
-                                    k.trim().into(),
-                                    eval_bounded(
-                                        initial,
-                                        &self.locals,
-                                        0,
-                                        &mut self.expansion_bytes,
-                                    ),
-                                ));
-                                return Some(vec![]);
-                            }
-                        }
-                    }
-                }
-                return Some(vec![Node::Text(format!(
-                    "[Unavailable declaration: {body}]"
-                ))]);
+                return Some(vec![]);
             }
-            let v = eval_bounded(expr, &self.locals, 0, &mut self.expansion_bytes);
+            let expr = s[1..n - 1].trim();
             let root = local_name_len(expr);
             let local = root > 0 && self.locals.iter().any(|(key, _)| key == &expr[..root]);
             let member = root > 0
                 && expr.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
                 && expr[root..].starts_with('.')
                 && !expr.contains([':', '\n']);
-            if context != Context::Prose
-                || local
-                || member
-                || expr.starts_with(['#', ':', '/', '@'])
-            {
+            if context != Context::Prose || local || member {
                 self.pos += n;
-                return Some(vec![Node::Text(value_text(v))]);
+                let value = eval_bounded(expr, &self.locals, 0, &mut self.expansion_bytes);
+                return Some(vec![Node::Text(value_text(value))]);
             }
             return Some(self.text(n));
         }
@@ -1103,54 +1216,164 @@ impl<'a> Parser<'a> {
         Some(self.text(len))
     }
 
-    fn element(
+    fn directive(
         &mut self,
-        name: &str,
-        n: usize,
+        kind: &str,
         depth: usize,
         context: Context,
+        fallback: &mut Vec<Node>,
+    ) -> Option<Vec<Node>> {
+        let start = self.pos;
+        let close = match kind {
+            "#if" => Some("{/if}"),
+            "#each" => Some("{/each}"),
+            _ => None,
+        };
+        let delimiter = if close.is_some() {
+            Delimiter::BranchHeader
+        } else {
+            Delimiter::Group
+        };
+        let n = match self.scan(start, delimiter) {
+            Ok(n) => n,
+            Err(DelimiterError::Malformed(end)) if !self.streaming && self.pos == start + end => {
+                self.enter_frame(start, close?, context);
+                if depth > 128 {
+                    return Some(vec![]);
+                }
+                let _ = self.nodes_until(129, false, &mut Vec::new());
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let body = self.rest()[1..n - 1].trim_start()[kind.len()..].trim();
+        self.pos += n;
+        let Some(close) = close else {
+            return match kind {
+                "@module" | "@body" if depth < 128 => self.declaration(body),
+                _ => Some(vec![]),
+            };
+        };
+        self.enter_frame(start, close, context);
+        if depth > 128 {
+            return Some(vec![]);
+        }
+        let body_start = self.pos;
+        let parsed = match kind {
+            "#each" if depth < 128 => self.each(body, depth, fallback),
+            "#if" if depth < 128 && !body.is_empty() => self.condition(Some(body), depth, fallback),
+            _ => None,
+        };
+        if parsed.is_none() && body_start == self.pos {
+            let _ = self.nodes_until(129, false, &mut Vec::new());
+        }
+        parsed
+    }
+
+    fn declaration(&mut self, body: &str) -> Option<Vec<Node>> {
+        let (key, val) = body
+            .strip_prefix("const ")
+            .or_else(|| body.strip_prefix("let "))?
+            .split_once('=')?;
+        let (mut key, mut val) = (key.trim(), val.trim().trim_end_matches(';'));
+        if let Some(keys) = key.strip_prefix('[').and_then(|k| k.strip_suffix(']')) {
+            key = keys.split(',').next()?.trim();
+            val = val.strip_prefix("DIL.useState(")?.strip_suffix(')')?;
+        }
+        if !local_ident(key) {
+            return None;
+        }
+        let value = eval_bounded(val, &self.locals, 0, &mut self.expansion_bytes);
+        if matches!(value, Value::Unknown(_)) {
+            return None;
+        }
+        self.locals.push((key.into(), value));
+        Some(vec![])
+    }
+
+    fn element(
+        &mut self,
+        name: &'a str,
+        depth: usize,
+        context: Context,
+        children: &mut Vec<Node>,
     ) -> Option<Vec<Node>> {
         let s = self.rest();
-        let opener_pos = self.pos;
-        let end = tag_end(s)?;
-        let raw = s[1 + n..end - 1].trim();
-        let closed = raw.ends_with('/');
-        let attributes = attrs(
-            raw.strip_suffix('/').unwrap_or(raw),
-            &self.locals,
-            &mut self.expansion_bytes,
-        );
-        self.pos += end;
-        let mut children = Vec::new();
-        if !closed && !matches!(name, "divider" | "spacer" | "icon" | "slider") {
-            let close = format!("</{name}>");
-            if depth >= 128 {
-                let finish = literal_element_end(s, name, end)?;
-                self.pos += finish - end;
-                return Some(vec![Node::Text(format!(
-                    "[Presentation unavailable: nesting]\n{}",
-                    &s[..finish]
-                ))]);
+        let (attrs_start, opener) = (1 + name.len(), self.pos);
+        let opaque = OPAQUE_ELEMENTS
+            .contains(&name)
+            .then(|| format!("</{name}>"));
+        let Ok(end) = self.scan(opener, Delimiter::Tag(opaque.as_deref())) else {
+            if name == "Chart" && depth < 128 && !self.streaming {
+                let row = chart_row(&self.source[opener + attrs_start..self.pos])?;
+                if let Value::Object(fields) =
+                    eval_bounded(row, &Vec::new(), 0, &mut self.expansion_bytes)
+                {
+                    for (key, value) in fields {
+                        if let (
+                            "name" | "label" | "value",
+                            Value::String(value) | Value::Number(value),
+                        ) = (key.as_str(), value)
+                        {
+                            if !value.contains(['<', '>', '{', '}']) {
+                                children.push(Node::Text(format!(" {value}")));
+                            }
+                        }
+                    }
+                }
             }
-            let parent_frame_margin = self.enter_frame(opener_pos);
-            let child_context = if name == "svg" || context == Context::Svg {
+            return None;
+        };
+        let raw = s[attrs_start..end - 1].trim();
+        self.pos += end;
+        let closed = raw.ends_with('/');
+        let attributes = if depth >= 128 {
+            Some(Vec::new())
+        } else {
+            attrs(
+                raw.strip_suffix('/').unwrap_or(raw),
+                &self.locals,
+                &mut self.expansion_bytes,
+            )
+        };
+        if let Some(close) = opaque.filter(|_| !closed) {
+            let rest = self.rest();
+            let end = self.scan(opener, Delimiter::Opaque(&close)).ok()?;
+            self.pos += end;
+            return attributes.map(|_| vec![Node::Text(rest[..end - close.len()].into())]);
+        }
+        if name == "input" && !closed {
+            attributes.as_ref()?;
+            return Some(if depth < 128 {
+                vec![Node::Text(s[..end].into())]
+            } else {
+                vec![]
+            });
+        }
+        if !closed && !VOID_ELEMENTS.contains(&name) {
+            let context = if name == "svg" || context == Context::Svg {
                 Context::Svg
             } else {
                 Context::Element
             };
-            if matches!(name, "escape" | "AppBlock" | "CodeBlock" | "WritingBlock") {
-                let n = self.rest().find(&close)?;
-                children = self.text(n);
-                self.pos += close.len();
-            } else {
-                let (nodes, _, prefix, len) =
-                    self.nodes_until(depth + 1, child_context, &[(close.as_str(), false)])?;
-                children = nodes;
-                self.pos += prefix + len;
+            self.enter_frame(opener, name, context);
+            if depth > 128 {
+                return Some(vec![]);
             }
-            self.frame_margin = parent_frame_margin;
+            if attributes.is_none() {
+                if !self.streaming {
+                    let _ = self.nodes_until(129, false, &mut Vec::new());
+                }
+                return None;
+            }
+            self.nodes_until(depth + 1, false, children)?;
         }
-        if name == "escape" {
+        let attributes = attributes?;
+        let mut children = std::mem::take(children);
+        if depth >= 128 {
+            if depth == 128 {
+                children.insert(0, Node::Text(UNAVAILABLE.into()));
+            }
             return Some(children);
         }
         Some(vec![Node::Element {
@@ -1162,16 +1385,7 @@ impl<'a> Parser<'a> {
 
     // Interpret only local literal arrays. Reuse the source-aware parser for
     // every body so nested markup, branches and protected code retain semantics.
-    fn each(
-        &mut self,
-        n: usize,
-        iteration: &str,
-        depth: usize,
-        context: Context,
-    ) -> Option<Vec<Node>> {
-        if depth >= 128 {
-            return None;
-        }
+    fn each(&mut self, iteration: &str, depth: usize, result: &mut Vec<Node>) -> Option<Vec<Node>> {
         let (source, bindings) = iteration.rsplit_once(" as ")?;
         let (name, index) = bindings
             .split_once(',')
@@ -1179,21 +1393,15 @@ impl<'a> Parser<'a> {
         if !local_ident(name) || index.is_some_and(|i| !local_ident(i) || i == name) {
             return None;
         }
-        let parent_frame_margin = self.enter_frame(self.pos);
-        let saved = self.locals.clone();
-        let values = eval_bounded(source, &saved, 0, &mut self.expansion_bytes);
-        let known = matches!(values, Value::Array(_));
-        let values = match values {
-            Value::Array(values) => values,
-            _ => vec![Value::Unknown(name.to_owned())],
+        let saved = self.locals.len();
+        let values = eval_bounded(source, &self.locals, 0, &mut self.expansion_bytes);
+        let (values, known) = match values {
+            Value::Array(values) => (values, true),
+            _ => (vec![Value::Unknown(name.to_owned())], false),
         };
-        self.pos += n;
         let body_start = self.pos;
-        let mut result = Vec::new();
-        let empty = known && values.is_empty();
-        let mut body_end = body_start;
-        let mut next_index = values.len();
-        let mut end_marker = None;
+        let empty = values.is_empty();
+        let (mut body_end, mut branch, mut next_index) = (body_start, "", values.len());
         for i in 0..values.len().max(1) {
             if i > 0
                 && (self.repeat_budget == 0
@@ -1205,59 +1413,47 @@ impl<'a> Parser<'a> {
             }
             self.repeat_budget = self.repeat_budget.saturating_sub(1);
             self.pos = body_start;
-            self.locals = saved.clone();
-            self.locals.push((
-                name.to_owned(),
-                values
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| Value::Unknown(name.to_owned())),
-            ));
+            self.locals.truncate(saved);
+            let value = values
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| Value::Unknown(name.into()));
+            self.locals.push((name.into(), value));
             if let Some(index) = index {
-                self.locals.push((
-                    index.to_owned(),
-                    if known && !empty {
-                        Value::Number(i.to_string())
-                    } else {
-                        Value::Unknown(index.to_owned())
-                    },
-                ));
+                let value = if known && !empty {
+                    Value::Number(i.to_string())
+                } else {
+                    Value::Unknown(index.into())
+                };
+                self.locals.push((index.into(), value));
             }
-            let (nodes, branch, prefix, len) =
-                self.nodes_until(depth + 1, context, EACH_MARKERS)?;
-            end_marker = Some((branch, prefix, len));
+            let mut empty_body = Vec::new();
+            let children = if empty { &mut empty_body } else { &mut *result };
+            branch = self.nodes_until(depth + 1, true, children)?;
             body_end = self.pos;
-            self.repeat_bytes = self.repeat_bytes.saturating_sub(body_end - body_start);
-            if !empty {
-                append_nodes(&mut result, nodes);
-            }
+            self.repeat_bytes = self
+                .repeat_bytes
+                .saturating_sub(body_end - body_start - branch.len());
         }
-        self.pos = body_end;
-        self.locals = saved.clone();
-        let (branch, prefix, len) = match end_marker {
-            Some(m) => m,
-            None => self.peek_frame_marker(EACH_MARKERS).ok()??,
-        };
-        if branch == 1 {
-            self.pos += prefix + len;
-            let (alternative, _, close_prefix, close_len) =
-                self.nodes_until(depth + 1, context, EACH_CLOSE)?;
-            if empty || !known {
-                if !known {
-                    result.push(Node::Text("\n[Alternative: empty list]\n".into()));
-                }
-                append_nodes(&mut result, alternative);
-            }
-            self.pos += close_prefix + close_len;
-        } else {
-            self.pos += prefix + len;
-        }
-        self.locals = saved;
+        self.locals.truncate(saved);
         if !known {
-            result.insert(
-                0,
-                Node::Text(format!("[Unavailable iteration: {source}]\n")),
-            );
+            result.insert(0, Node::Text("[Unavailable iteration]\n".into()));
+        }
+        if branch != "{/each}" {
+            if branch != "{:else}" {
+                self.nodes_until(129, false, &mut Vec::new());
+                return None;
+            }
+            let mut alternative = Vec::new();
+            let marker = self.nodes_until(depth + 1, false, &mut alternative);
+            if !known {
+                result.push(Node::Text("\n[Alternative: empty list]\n".into()));
+            }
+            if empty || !known {
+                append_nodes(result, alternative);
+            }
+            marker?;
+            self.locals.truncate(saved);
         }
         if next_index < values.len() {
             result.push(Node::Text(format!(
@@ -1265,68 +1461,60 @@ impl<'a> Parser<'a> {
                 value_text(Value::Array(values.into_iter().skip(next_index).collect()))
             )));
         }
-        self.frame_margin = parent_frame_margin;
-        Some(result)
+        Some(std::mem::take(result))
     }
 
     fn condition(
         &mut self,
-        n: usize,
-        condition: &str,
+        mut test: Option<&'a str>,
         depth: usize,
-        context: Context,
+        result: &mut Vec<Node>,
     ) -> Option<Vec<Node>> {
-        if depth >= 128 {
-            return None;
-        }
-        let parent_frame_margin = self.enter_frame(self.pos);
-        self.pos += n;
-        let saved = self.locals.clone();
-        let mut branches = vec![(Some(condition), Vec::new())];
+        let saved = self.locals.len();
+        let (mut chosen, mut ambiguous) = (false, false);
         loop {
-            let (nodes, branch, prefix, len) = self.nodes_until(depth + 1, context, IF_MARKERS)?;
-            append_nodes(&mut branches.last_mut()?.1, nodes);
-            if branch == 0 {
-                self.pos += prefix + len;
-                break;
-            }
-            let directive = &self.rest()[prefix + 1..prefix + len - 1];
-            let next = if directive == ":else" {
-                None
+            let choice = if chosen {
+                Value::Bool(false)
             } else {
-                Some(directive.strip_prefix(":else if ")?)
+                test.map_or(Value::Bool(true), |expr| {
+                    eval_bounded(expr, &self.locals, 0, &mut self.expansion_bytes)
+                })
             };
-            self.pos += prefix + len;
-            self.locals = saved.clone();
-            branches.push((next, Vec::new()));
-        }
-        self.locals = saved;
-        let mut result = Vec::new();
-        let mut ambiguous = false;
-        for (condition, nodes) in branches {
-            let choice = condition.map_or(Value::Bool(true), |c| {
-                eval_bounded(c, &self.locals, 0, &mut self.expansion_bytes)
-            });
+            let mut nodes = Vec::new();
+            let marker = self.nodes_until(depth + 1, true, &mut nodes);
+            self.locals.truncate(saved);
             match choice {
                 Value::Bool(false) => {}
                 Value::Bool(true) => {
                     if ambiguous {
-                        let label = condition.unwrap_or("else");
-                        result.push(Node::Text(format!("\n[Alternative: {label}]\n")));
+                        result.push(Node::Text("\n[Alternative]\n".into()));
                     }
-                    append_nodes(&mut result, nodes);
-                    break;
+                    append_nodes(result, nodes);
+                    chosen = true;
                 }
                 _ => {
                     ambiguous = true;
-                    let label = condition.unwrap_or("else");
-                    result.push(Node::Text(format!("\n[Unknown condition: {label}; if]\n")));
-                    append_nodes(&mut result, nodes);
+                    result.push(Node::Text("\n[Unknown condition]\n".into()));
+                    append_nodes(result, nodes);
                 }
             }
+            if marker == Some("{/if}") {
+                return Some(std::mem::take(result));
+            }
+            test = marker
+                .and_then(|m| m.strip_prefix("{:else if "))
+                .map(|expr| expr[..expr.len() - 1].trim())
+                .filter(|expr| !expr.is_empty());
+            if test.is_none() && marker != Some("{:else}") {
+                if marker.is_some() {
+                    self.nodes_until(129, false, &mut Vec::new());
+                }
+                if ambiguous {
+                    result.clear();
+                }
+                return None;
+            }
         }
-        self.frame_margin = parent_frame_margin;
-        Some(result)
     }
 }
 
@@ -1362,6 +1550,15 @@ fn layout_pipe_table(s: &str) -> Option<(usize, String)> {
         out.push_str(row);
     }
     Some((consumed, out))
+}
+
+fn fence_marker(body: &str) -> Option<(char, usize)> {
+    let marker = body.chars().next()?;
+    if !matches!(marker, '`' | '~') {
+        return None;
+    }
+    let len = body.chars().take_while(|&c| c == marker).count();
+    (len >= 3).then_some((marker, len))
 }
 
 fn markdown_body(mut line: &str) -> &str {
@@ -1520,7 +1717,7 @@ mod parser_tests {
         );
         assert_eq!(
             render_for_codex_tui("<bold>unfinished\x1b\x07"),
-            "<bold>unfinished"
+            "[Presentation unavailable]unfinished"
         );
     }
     #[test]
@@ -1596,7 +1793,8 @@ mod tests {
         assert!(rendered.contains("Hello 한국어"));
         assert!(rendered.contains("[Unavailable: item.label]"));
         assert!(rendered.contains("[Unavailable: p.n]"));
-        assert!(rendered.contains("[Unavailable: Object.values(checked).length]"));
+        assert!(rendered.contains("[Unavailable: expression]"));
+        assert!(!rendered.contains("Object.values(checked).length"));
         assert!(!rendered.contains("<list"));
         assert!(!rendered.contains("{#each"));
         for (i, _) in raw.char_indices() {
@@ -1695,7 +1893,7 @@ GitHub의 <Link url="https://github.com/humtr/codex" title="humtr/codex"/> 저�
 mod display_frame_tests {
     use super::*;
 
-    fn assert_scalar_prefixes(raw: &str, rendered: &str) {
+    pub(super) fn assert_scalar_prefixes(raw: &str, rendered: &str) {
         let mut previous = String::new();
         for i in raw
             .char_indices()
@@ -1875,5 +2073,454 @@ mod display_frame_tests {
         assert!(rendered.contains("**hi**"), "{rendered:?}");
         assert!(!rendered.contains("</bold>"), "{rendered:?}");
         assert!(!rendered.contains("</card>"), "{rendered:?}");
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn presentation_bad_header_preserves_protected_blocks() {
+        for literal in [
+            "```xml\n<card>Literal</card>\n```",
+            "  ~~~xml\n<card>Literal</card>\n  ~~~",
+            "<custom><card>Literal</card></custom>",
+            "<custom>\n<card>Literal</card>\n</custom>",
+        ] {
+            let raw = format!("<bold title=\"PRIVATE\n{literal}\nTail");
+            let settled = format!("{UNAVAILABLE}\n{literal}\nTail");
+            assert_eq!(render_for_codex_tui(&raw), settled);
+            display_frame_tests::assert_scalar_prefixes(&raw, &settled);
+        }
+    }
+
+    #[test]
+    fn presentation_rejected_element_isolates_declarations() {
+        check(
+            "<card !BAD>{@body const x = 731}</card> Tail {x}",
+            &[UNAVAILABLE, "Tail {x}"],
+            &["731", "!BAD", "</card>"],
+            true,
+        );
+    }
+
+    #[test]
+    fn presentation_depth_limit_strips_rejected_input() {
+        let raw = format!(
+            "{}<input !PRIVATE>Visible{} Tail",
+            "<box>".repeat(130),
+            "</box>".repeat(130)
+        );
+        check(
+            &raw,
+            &[UNAVAILABLE, "Visible", "Tail"],
+            &["<input", "PRIVATE"],
+            true,
+        );
+    }
+
+    #[test]
+    fn presentation_bad_directive_header_recovers_at_inline_closer() {
+        let settled = render_for_codex_tui("<box>[Presentation unavailable] Tail</box> End");
+        for raw in [
+            "<box>{#if broken(}Hidden{/if} Tail</box> End",
+            "<box>{#if broken(}`{/if}` {#if true}Hidden{/if} Hidden{/if} Tail</box> End",
+        ] {
+            assert_eq!(render_for_codex_tui(raw), settled);
+            display_frame_tests::assert_scalar_prefixes(raw, &settled);
+        }
+    }
+
+    #[test]
+    fn presentation_round_two_recovery() {
+        let korean = "안녕<bold>세계</bold>";
+        assert_eq!(render_for_codex_tui(korean), "안녕**세계**");
+        display_frame_tests::assert_scalar_prefixes(korean, "안녕**세계**");
+        check(
+            "<box>Visible `unclosed</box> Tail <card>OK</card>",
+            &["Visible `unclosed", "Tail", "OK"],
+            &[UNAVAILABLE, "<box", "</box>", "<card", "</card>"],
+            true,
+        );
+        for literal in ["`</box>`", "\n```xml\n</box>\n```", "\n```xml\n</box>"] {
+            let raw = format!("<box>{literal}");
+            let settled = format!("{UNAVAILABLE}{literal}");
+            assert_eq!(render_for_codex_tui(&raw), settled);
+            display_frame_tests::assert_scalar_prefixes(&raw, &settled);
+        }
+        let ticks = "`".repeat(32_768);
+        assert_eq!(
+            render_for_codex_tui(&format!("<box>Visible {ticks}unclosed</box> Tail")),
+            format!("\nVisible {ticks}unclosed\n Tail")
+        );
+        for raw in [
+            "{#each [1] as x}<text>Readable {x}</text>\n\nTail {x}",
+            "<box>{#each [1] as x}<text>Readable {x}</text></box> Tail {x}",
+            "{#each [] as x}{:else}<text>Readable 1</text>\n\nTail {x}",
+        ] {
+            check(
+                raw,
+                &["[Presentation unavailable]Readable 1", "Tail {x}"],
+                &["{#each", "<text", "</box>"],
+                true,
+            );
+        }
+        check(
+            "{#if true}Good{:else if broken(}\n\nWrong{/if} Tail",
+            &[UNAVAILABLE, "Good", "Tail"],
+            &["Wrong", "broken", "{:else", "{/if}"],
+            true,
+        );
+        for name in OPAQUE_ELEMENTS {
+            for header in ["!PRIVATE", "title=\"PRIVATE"] {
+                check(
+                    &format!(
+                        "<{name} {header}>\n{{@body const x = 731}} Secret</{name}> Tail {{x}}"
+                    ),
+                    &[UNAVAILABLE, "Tail {x}"],
+                    &["731", "Secret", "PRIVATE", name],
+                    true,
+                );
+            }
+        }
+        for raw in [
+            "<box><escape !PRIVATE>{@body const x = 731} Secret</box> Tail {x}",
+            "<escape !PRIVATE>{@body const x = 731} Secret\n\nTail {x}",
+        ] {
+            check(raw, &[UNAVAILABLE, "Tail {x}"], &["731", "Secret"], true);
+        }
+        let chart = "<Chart content={{data:[{name:'PRIVATE',value:731}";
+        check(
+            &format!(
+                "{}DEEP{chart}{} Tail",
+                "<box>".repeat(130),
+                "</box>".repeat(130)
+            ),
+            &[UNAVAILABLE, "DEEP", "Tail"],
+            &["PRIVATE", "731", "<Chart", "</box>"],
+            false,
+        );
+    }
+
+    #[test]
+    fn presentation_over_indented_closers_keep_streaming_prefixes() {
+        let raw = format!(
+            "{}\n{}\nProse\n{} Tail",
+            "<box>".repeat(5),
+            "  </box>\n".repeat(68),
+            "</box>".repeat(5),
+        );
+        assert_eq!(raw.len(), 680);
+        check(&raw, &["Prose", "Tail"], &[UNAVAILABLE, "</box>"], true);
+    }
+
+    #[test]
+    fn presentation_recovery_and_prefixes() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "<box><card title=\"Literal </box> marker\"/>Tail</box>",
+                &["Literal </box> marker", "Tail"],
+                &["unavailable", "<card"],
+            ),
+            (
+                "{#if true}<bold title=\"PRIVATE{/if} Tail",
+                &["Tail", UNAVAILABLE],
+                &["PRIVATE", "{/if}"],
+            ),
+            (
+                "<escape>private <bold>not projected</bold>\n\nTail",
+                &["Tail", UNAVAILABLE],
+                &["private", "not projected"],
+            ),
+            (
+                "{#each nonsense}{@body const x = 7}<bold>Hidden</bold>{/each} Tail {x}",
+                &["Tail {x}", UNAVAILABLE],
+                &["Hidden", "7"],
+            ),
+            ("<input !PRIVATE>", &[UNAVAILABLE], &["PRIVATE", "<input"]),
+            (
+                "<bold>{PRIVATE_HANDLER('<box>')}</bold>",
+                &["Unavailable"],
+                &["PRIVATE_HANDLER", "<box>"],
+            ),
+            (
+                "<bold>Parent <title>Child</bold> Tail",
+                &["**Parent [Presentation unavailable]Child** Tail"],
+                &["<title", "</bold>"],
+            ),
+            (
+                "<bold><escape></bold> Tail",
+                &["**[Presentation unavailable]** Tail"],
+                &["<escape", "</bold>"],
+            ),
+            (
+                "<box><bold>Child</box></bold>Tail",
+                &["Child", "Tail"],
+                &["<bold", "</bold>", "</box>"],
+            ),
+            (
+                "<card>Child</bold>Tail</card>",
+                &["Child", "Tail"],
+                &["</bold>"],
+            ),
+            (
+                "<box><bold title=\"PRIVATE_HANDLER</box> Tail",
+                &["[Presentation unavailable]", "Tail"],
+                &["PRIVATE_HANDLER", "</box>"],
+            ),
+            (
+                "<card !PRIVATE>",
+                &["[Presentation unavailable]"],
+                &["PRIVATE", "<card"],
+            ),
+            (
+                "<card>{@body const x = 7}{x}<badge>unclosed</card>",
+                &["7", "unclosed"],
+                &["{x}", "<badge"],
+            ),
+            (
+                "<card>{@body const x = 7}First\n\n{x}",
+                &["First\n\n{x}"],
+                &["7", "FirstFirst", "{x}{x}"],
+            ),
+            (
+                "<box>{#if false}Hidden{/if}<badge>unclosed</box>",
+                &["unclosed"],
+                &["Hidden", "<badge"],
+            ),
+            (
+                "prose { <bold>unclosed",
+                &["prose { ", "[Presentation unavailable]unclosed"],
+                &["<bold"],
+            ),
+            ("<bold", &["[Presentation unavailable]"], &["<bold"]),
+            (
+                "<input value=\"PRIVATE",
+                &["[Presentation unavailable]"],
+                &["PRIVATE", "<input"],
+            ),
+            (
+                "<Chart data={\"name\":한",
+                &["[Presentation unavailable]"],
+                &["<Chart", "\"name\""],
+            ),
+            (
+                "{@body UNSUPPORTED_HANDLER()}",
+                &["[Presentation unavailable]"],
+                &["UNSUPPORTED_HANDLER"],
+            ),
+            ("{@module", &["[Presentation unavailable]"], &["{@module"]),
+            (
+                "{#if\tprivate",
+                &["[Presentation unavailable]"],
+                &["private"],
+            ),
+            ("{#each [1]", &["[Presentation unavailable]"], &["{#each"]),
+            (
+                "{#each [1] as x}<text>{x}</text>",
+                &["[Presentation unavailable]"],
+                &["{x}", "<text>"],
+            ),
+            (
+                "<card>Before\n\n# Following prose\n<card><title>OK</title></card>",
+                &["Before\n\n# Following prose", "OK"],
+                &["<card", "<title"],
+            ),
+            (
+                "<card>Before\n\nValid body\n</card>",
+                &["Before\n\nValid body"],
+                &["unavailable"],
+            ),
+            (
+                "<card>\n  | H </card> |\n  |---|\n</card>",
+                &["| H </card> |", "|---|"],
+                &["unavailable", "<card>"],
+            ),
+            (
+                "<box><bold title={a\n<card><title>OK</title></card>\n</box>",
+                &["OK"],
+                &["title={a", "<card", "</box>"],
+            ),
+        ];
+        assert_eq!(
+            render_for_codex_tui("<card>{@body const x = 7}First\n\n{x}"),
+            "[Presentation unavailable]First\n\n{x}"
+        );
+        check(
+            "<box><card title=\"Literal </box><box> marker\"/>Tail</box>",
+            &["Literal </box><box> marker", "Tail"],
+            &["unavailable", "<card"],
+            true,
+        );
+        check(
+            "<bold title=\"PRIVATE\n\nFollowing prose.\n<card><title>OK</title></card>",
+            &[UNAVAILABLE, "Following prose.", "OK"],
+            &["PRIVATE", "<bold", "<card"],
+            true,
+        );
+        for &(raw, required, forbidden) in cases {
+            check(raw, required, forbidden, true);
+        }
+        check(
+            &format!(
+                "{}Following prose.\n<card><title>OK</title></card>",
+                "{#if false}Secret\n\n".repeat(10)
+            ),
+            &["Following prose.", "OK"],
+            &["Secret", "{#if", "<card"],
+            true,
+        );
+        check(
+            "<bold\n<card title=\"PRIVATE\n{#each [\n{@body broken(\n<card>\n  <title>OK</title>\n</card>",
+            &["**OK**"],
+            &["PRIVATE", "broken", "<title", "<card"],
+            true,
+        );
+        check(
+            &format!("{}{{#if broken", "<box>".repeat(129)),
+            &[UNAVAILABLE],
+            &["<box>", "{#if broken"],
+            true,
+        );
+    }
+
+    #[test]
+    fn presentation_lead_recovery_cases() {
+        for raw in [
+            "<bold title=\"line\n\nNext line\">Body</bold>",
+            "<bold title={\"line\n\nNext line\"}>Body</bold>",
+        ] {
+            let settled = render_for_codex_tui(raw);
+            assert_eq!(settled, "**Body**");
+            display_frame_tests::assert_scalar_prefixes(raw, &settled);
+        }
+        for raw in [
+            "<box><bold title=\"PRIVATE\\</box> HIDDEN</box> Tail",
+            "<box><bold title=\"PRIVATE\n\n\\</box> HIDDEN</box> Tail",
+            "<box><bold title=\"PRIVATE\n  </box> HIDDEN</box> Tail",
+        ] {
+            check(
+                raw,
+                &[UNAVAILABLE, "Tail"],
+                &["PRIVATE", "HIDDEN", "</box>"],
+                true,
+            );
+        }
+        for raw in [
+            "<Chart onClick={{name:'<bold>RAW</bold>', value:7}",
+            "<Chart onClick={{name:'PRIVATE', value:7}",
+            "<Chart onClick=handler({ content={{data:[{name:'PRIVATE'}",
+            "<Chart title=\"content={{data:[{name:'PRIVATE'}]\" onClick={{name:'HANDLER'}",
+            "<Chart content={{data:[{name:'<bold>RAW</bold>', label:'{x}'}",
+        ] {
+            assert_eq!(render_for_codex_tui(raw), UNAVAILABLE);
+            display_frame_tests::assert_scalar_prefixes(raw, UNAVAILABLE);
+        }
+        check(
+            "<Chart title='Safe' content={{data:[{name:'label', value:42}",
+            &[UNAVAILABLE, "label", "42"],
+            &["title", "content", "<Chart"],
+            true,
+        );
+        check(
+            "{#if true}Good{:else BROKEN}Wrong{/if} Tail",
+            &[UNAVAILABLE, "Good", "Tail"],
+            &["Wrong", "{:else", "{/if}"],
+            true,
+        );
+        assert_eq!(
+            render_for_codex_tui("{#if true}Good\n\nProse"),
+            format!("{UNAVAILABLE}Good\n\nProse")
+        );
+        check(
+            "{#if true}Good\n\nProse",
+            &[UNAVAILABLE, "Good", "Prose"],
+            &["{#if"],
+            true,
+        );
+    }
+
+    fn check(raw: &str, required: &[&str], forbidden: &[&str], every_prefix: bool) {
+        let settled = render_for_codex_tui(raw);
+        for expected in required {
+            assert!(
+                settled.contains(expected),
+                "{expected:?} missing from {settled:?}"
+            );
+        }
+        for unexpected in forbidden {
+            assert!(
+                !settled.contains(unexpected),
+                "{unexpected:?} leaked in {settled:?}"
+            );
+        }
+        if every_prefix {
+            display_frame_tests::assert_scalar_prefixes(raw, &settled);
+        } else {
+            assert!(settled.starts_with(&render_stream_prefix(raw)));
+        }
+    }
+
+    #[test]
+    fn presentation_recovery_depth_and_report() {
+        let literals = concat!(
+            "`<box>code</box>` <custom><box>xml</box></custom> ",
+            "<escape><box>esc</box></escape> <!-- <box>comment</box> -->",
+            "\n```xml\n<box>fence</box>\n```\n",
+            "<svg><svg><path d=\"SVG_PATH\"/>DEEP</svg><path d=\"OUTER_PATH\"/></svg>",
+            "<path d=\"LITERAL_PATH\"/>"
+        );
+        let raw = format!(
+            "{{@body const x = 731}}{}{literals}{{#if false}}Hidden{{/if}}{{x}}DEEP_VALUE{}",
+            "<box>".repeat(512),
+            "</box>".repeat(512)
+        );
+        check(
+            &raw,
+            &[
+                "`<box>code</box>`",
+                "<custom><box>xml</box></custom>",
+                "<box>esc</box>",
+                "<!-- <box>comment</box> -->",
+                "```xml\n<box>fence</box>\n```\n",
+                "DEEP<path d=\"LITERAL_PATH\"/>DEEP_VALUE",
+            ],
+            &[
+                "Hidden",
+                "{#if",
+                "731",
+                "{x}",
+                "<escape>",
+                "<svg>",
+                "SVG_PATH",
+                "OUTER_PATH",
+            ],
+            false,
+        );
+        assert_eq!(render_for_codex_tui(&raw).matches("<box>").count(), 5);
+
+        let block = "<box>\n    <card>\n      <title>Metric summary</title>\n      {#each [13,42] as metric}<badge>{metric}</badge>{/each}\n    </card>\n</box>\n";
+        let raw = format!(
+            "{}<card><badge>Interrupted\n\n## Following prose\n<card><title>Final report</title></card>",
+            block.repeat(85)
+        );
+        assert!(raw.chars().count() >= 10_518);
+        check(
+            &raw,
+            &[
+                "Metric summary",
+                "13",
+                "42",
+                "Interrupted",
+                "## Following prose",
+                "Final report",
+            ],
+            &[
+                "<box", "</box", "<card", "</card", "<badge", "</badge", "<title", "</title",
+                "{#each",
+            ],
+            false,
+        );
     }
 }

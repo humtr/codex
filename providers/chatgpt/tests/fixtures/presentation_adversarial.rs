@@ -229,3 +229,102 @@ fn main() {
         std::process::exit(1);
     }
 }
+
+#[test]
+fn presentation_recovery_scales_with_blank_lines_and_bad_headers() {
+    fn measure(raw: &str, expected: &str, count: usize) -> std::time::Duration {
+        let settled = render_for_codex_tui(raw);
+        assert!(settled.contains(expected));
+        assert_eq!(settled.matches("[Presentation unavailable]").count(), count);
+        (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                for _ in 0..8 {
+                    std::hint::black_box(render_for_codex_tui(std::hint::black_box(raw)));
+                }
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
+    let blank = |n| format!("<card>Readable{}Following prose.", "\n".repeat(n));
+    let header = |n| {
+        format!(
+            "{}<card>\n  <title>OK</title>\n</card>",
+            "<bold title=\"PRIVATE\n".repeat(n)
+        )
+    };
+    let foreign = |n| {
+        format!(
+            "{}{} DEEP{}",
+            "<box>".repeat(n),
+            "</badge>{/each}".repeat(n),
+            "</box>".repeat(n)
+        )
+    };
+    let short_foreign = measure(&foreign(4000), "DEEP", 1);
+    let long_foreign = measure(&foreign(8000), "DEEP", 1);
+    println!("deep foreign closers 4000/8000: {short_foreign:?}/{long_foreign:?}");
+    assert!(
+        long_foreign.as_secs_f64() < short_foreign.as_secs_f64() * 3.0,
+        "quadratic ancestor lookup"
+    );
+    let short_blank = measure(&blank(2000), "Following prose.", 1);
+    let long_blank = measure(&blank(8000), "Following prose.", 1);
+    let short_headers = measure(&header(1000), "OK", 1000);
+    let long_headers = measure(&header(2000), "OK", 2000);
+    println!("blank lines 2000/8000: {short_blank:?}/{long_blank:?}");
+    println!("bad headers 1000/2000: {short_headers:?}/{long_headers:?}");
+    assert!(
+        long_blank < short_blank * 8,
+        "quadratic blank-line recovery"
+    );
+    assert!(
+        long_headers.as_secs_f64() < short_headers.as_secs_f64() * 3.5,
+        "quadratic header recovery"
+    );
+
+    let generic = |n| format!("{}{}Tail", "Vec<bold> ".repeat(n), "</card>".repeat(n));
+    let short_generics = measure(&generic(4000), "Tail", 0);
+    let long_generics = measure(&generic(16000), "Tail", 0);
+    assert_eq!(
+        render_for_codex_tui(&generic(2)),
+        "Vec<bold> Vec<bold> Tail"
+    );
+    assert_eq!(
+        render_for_codex_tui("Vec<bold> Vec<bold></bold></bold></bold> Tail"),
+        "Vec<bold> Vec<bold></bold></bold> Tail"
+    );
+    println!("generic opener + foreign closer 4000/16000: {short_generics:?}/{long_generics:?}");
+    assert!(
+        long_generics < short_generics * 8,
+        "quadratic literal closer lookup"
+    );
+}
+
+#[test]
+fn presentation_recovery_scales_with_unclosed_unknown_elements() {
+    let measure = |count| {
+        let raw = format!(
+            "<box> {}<vendor><card>Literal</card></vendor> Tail</box>",
+            "<vendor> ".repeat(count)
+        );
+        let settled = render_for_codex_tui(&raw);
+        assert_eq!(settled.matches("<vendor>").count(), count + 1);
+        assert!(settled.contains("<vendor><card>Literal</card></vendor> Tail"));
+        assert!(!settled.contains("</box>"));
+        (0..3)
+            .map(|_| {
+                let start = Instant::now();
+                std::hint::black_box(render_for_codex_tui(std::hint::black_box(&raw)));
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let short = measure(2000);
+    let long = measure(4000);
+    println!("unclosed vendor openers 2000/4000: {short:?}/{long:?}");
+    assert!(long < short * 3, "quadratic unknown element lookup");
+}
