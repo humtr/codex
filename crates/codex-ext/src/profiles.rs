@@ -380,7 +380,10 @@ pub fn apply_profile_env(
             );
             if let Some(prov) = normalize_provider_name(provider) {
                 let extra = format!("{prov}.config.toml");
-                if paths.shared_home.join(&extra).is_file() {
+                let has_local_config =
+                    require_owned_regular_file(&home.join(&extra), "profile provider config")
+                        .is_ok();
+                if !has_local_config && paths.shared_home.join(&extra).is_file() {
                     merged = merge_shared_extra_files(Some(&merged), &extra);
                 }
             }

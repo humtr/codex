@@ -111,8 +111,9 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
     (exit `2`) listing every candidate PID.
   - Launching `cdx` with `-p <NAME>` / `--profile <NAME>` (including via
     `cdx use <ACCOUNT> -p <NAME>`) records the active provider in the session
-    record and merges `<NAME>.config.toml` (when present in `CODEX_SHARED_HOME`)
-    into `CODEX_SHARED_EXTRA_FILES` for named-profile launches.
+    record. For a named profile, an owned regular `<NAME>.config.toml` in its
+    `CODEX_HOME` supplies the provider settings. Otherwise `cdx` adds the shared
+    copy, when present in `CODEX_SHARED_HOME`, to `CODEX_SHARED_EXTRA_FILES`.
 - **Zero-interruption pre-flight busy check & writer-lock release:**
   - Upstream default `thread_unload_delay_secs` is preserved (`= 0` is forbidden
     to prevent `turn_aborted` on disconnect).

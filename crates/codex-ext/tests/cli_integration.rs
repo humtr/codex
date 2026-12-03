@@ -961,6 +961,26 @@ fn profile_flag_records_provider_and_shares_provider_config_on_named_profiles() 
     assert_eq!(rec["provider"].as_str(), Some("chatgpt"));
     assert_eq!(rec["account"].as_str(), Some("szob"));
 
+    let profile_home = root.join(".local/share/codex/manager/profiles/szob/home");
+    fs::write(
+        profile_home.join("chatgpt.config.toml"),
+        "model = \"gpt-6-luna\"\n",
+    )
+    .unwrap();
+    fs::remove_file(&trace).unwrap();
+    let local = Command::new(ext_bin())
+        .args(["use", "szob", "-p", "chatgpt"])
+        .current_dir(&work)
+        .env("HOME", &root)
+        .env("TMPDIR", &tmp)
+        .env("CODEX_EXT_CODEX_BIN", &fake_codex)
+        .output()
+        .unwrap();
+    assert!(local.status.success(), "{:?}", local.stderr);
+    let logged = fs::read_to_string(&trace).unwrap();
+    assert!(logged.contains("EXTRA=hooks.json HOME="), "{logged}");
+    assert!(logged.contains("ARGS=-p chatgpt"), "{logged}");
+
     for bad in ["--profile=openai", "--profile=../evil"] {
         let _ = fs::remove_file(&trace);
         let _ = fs::remove_file(&snap);
