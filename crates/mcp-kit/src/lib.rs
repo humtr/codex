@@ -174,7 +174,11 @@ impl ExtensionRegistry {
 
 /// Validate a caller-supplied `call_id` (non-empty, <= 160 bytes, no NUL).
 pub fn validate_call_id(args: &Value) -> Result<&str, &'static str> {
-    match args.get("call_id").and_then(Value::as_str) {
+    validate_call_id_value(args.get("call_id"))
+}
+
+pub fn validate_call_id_value(value: Option<&Value>) -> Result<&str, &'static str> {
+    match value.and_then(Value::as_str) {
         Some(v) if !v.is_empty() && v.len() <= MAX_CALL_ID_LEN && !v.contains('\0') => Ok(v),
         _ => Err("call_id_invalid"),
     }
@@ -245,6 +249,15 @@ impl ReceiptStore {
         call_id: &str,
         expected_fingerprints: &[&str],
     ) -> (Value, Option<String>) {
+        let (result, fingerprint, _) = self.inspect_scoped(call_id, expected_fingerprints);
+        (result, fingerprint)
+    }
+
+    pub fn inspect_scoped(
+        &self,
+        call_id: &str,
+        expected_fingerprints: &[&str],
+    ) -> (Value, Option<String>, Option<String>) {
         let path = self.receipt_path(call_id);
         match self.read_record(&path) {
             Ok(Some(record)) => {
@@ -263,20 +276,22 @@ impl ReceiptStore {
                             "error": "receipt_invalid"
                         }),
                         None,
+                        None,
+                    );
+                }
+                let scope = record["scope"].as_str();
+                if !record["scope"].is_null() && scope.is_none_or(str::is_empty) {
+                    return (
+                        json!({"state":"delivery_unknown","executed":"unknown","error":"receipt_invalid"}),
+                        None,
+                        None,
                     );
                 }
                 let fingerprint = record["fingerprint"].as_str().unwrap();
-                if !expected_fingerprints.is_empty() {
-                    if !expected_fingerprints.contains(&fingerprint) {
-                        return (
-                            json!({
-                                "state": "rejected",
-                                "executed": false,
-                                "error": self.conflict_error
-                            }),
-                            None,
-                        );
-                    }
+                if !expected_fingerprints.is_empty()
+                    && !expected_fingerprints.contains(&fingerprint)
+                {
+                    return (self.conflict(), None, None);
                 }
                 let outcome = if record["outcome"].is_object() {
                     let mut result = record["outcome"].clone();
@@ -289,15 +304,20 @@ impl ReceiptStore {
                         "error": "original_effect_unsettled_check_before_new_call"
                     })
                 };
-                (outcome, Some(fingerprint.to_owned()))
+                (
+                    outcome,
+                    Some(fingerprint.to_owned()),
+                    scope.map(str::to_owned),
+                )
             }
-            Ok(None) => (json!({"state": "not_found", "executed": false}), None),
+            Ok(None) => (json!({"state": "not_found", "executed": false}), None, None),
             Err(error) => (
                 json!({
                     "state": "delivery_unknown",
                     "executed": "unknown",
                     "error": error
                 }),
+                None,
                 None,
             ),
         }
@@ -312,28 +332,40 @@ impl ReceiptStore {
         primary_fingerprint: &str,
         accepted_fingerprints: &[&str],
     ) -> ReceiptClaim {
+        self.claim_scoped(call_id, primary_fingerprint, accepted_fingerprints, None)
+    }
+
+    pub fn claim_scoped(
+        &self,
+        call_id: &str,
+        primary_fingerprint: &str,
+        accepted_fingerprints: &[&str],
+        scope: Option<&str>,
+    ) -> ReceiptClaim {
         let path = self.receipt_path(call_id);
         for _ in 0..3 {
-            if fs::symlink_metadata(&path).is_ok() {
-                let inspected = self.inspect(call_id, accepted_fingerprints);
-                if inspected["state"] == "not_found" {
-                    continue;
+            if fs::symlink_metadata(&path).is_err() {
+                match self.write_scoped_intent(&path, primary_fingerprint, scope) {
+                    Ok(true) => return ReceiptClaim::Acquired(path),
+                    Ok(false) => {}
+                    Err(err) => return ReceiptClaim::Rejected(err),
                 }
-                return ReceiptClaim::Existing(inspected);
             }
-            match self.write_intent(&path, primary_fingerprint) {
-                Ok(true) => return ReceiptClaim::Acquired(path),
-                Ok(false) => {
-                    let inspected = self.inspect(call_id, accepted_fingerprints);
-                    if inspected["state"] == "not_found" {
-                        continue;
-                    }
-                    return ReceiptClaim::Existing(inspected);
-                }
-                Err(err) => return ReceiptClaim::Rejected(err),
+            let (inspected, fingerprint, original_scope) =
+                self.inspect_scoped(call_id, accepted_fingerprints);
+            if inspected["state"] == "not_found" {
+                continue;
             }
+            if fingerprint.is_some() && scope.is_some() && original_scope.as_deref() != scope {
+                return ReceiptClaim::Existing(self.conflict());
+            }
+            return ReceiptClaim::Existing(inspected);
         }
         ReceiptClaim::Rejected("receipt_race")
+    }
+
+    fn conflict(&self) -> Value {
+        json!({"state":"rejected", "executed":false, "error":self.conflict_error})
     }
 
     /// Release a freshly claimed `started` receipt after a guaranteed pre-dispatch failure
@@ -357,6 +389,15 @@ impl ReceiptStore {
     }
 
     pub fn write_intent(&self, path: &Path, fingerprint: &str) -> Result<bool, &'static str> {
+        self.write_scoped_intent(path, fingerprint, None)
+    }
+
+    fn write_scoped_intent(
+        &self,
+        path: &Path,
+        fingerprint: &str,
+        scope: Option<&str>,
+    ) -> Result<bool, &'static str> {
         let _lock = Self::lock_parent(path)?;
         if fs::symlink_metadata(path).is_ok() {
             return Ok(false);
@@ -370,13 +411,16 @@ impl ReceiptStore {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)
             .map_err(|_| "receipt_create_failed")?;
-        let bytes = json!({
+        let mut intent = json!({
             "schema": self.schema,
             "fingerprint": fingerprint,
             "state": "started",
             "executed": "unknown"
-        })
-        .to_string();
+        });
+        if let Some(scope) = scope {
+            intent["scope"] = json!(scope);
+        }
+        let bytes = intent.to_string();
         if file
             .write_all(bytes.as_bytes())
             .and_then(|_| file.sync_all())
@@ -435,12 +479,15 @@ impl ReceiptStore {
         };
         let nonce = RECEIPT_SERIAL.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
-        let complete = json!({
+        let mut complete = json!({
             "schema": self.schema,
             "fingerprint": fingerprint,
             "state": if terminal { "settled" } else { "started" },
             "outcome": outcome
         });
+        if let Some(scope) = current.get("scope") {
+            complete["scope"] = scope.clone();
+        }
         let encoded = complete.to_string();
         if encoded.len() as u64 > MAX_RECEIPT_BYTES {
             return Err("receipt_too_large");
@@ -675,25 +722,10 @@ pub fn serve_io<H: McpHandler, R: Read, W: Write>(
         if n == 0 {
             return Ok(());
         }
-        let trimmed = match std::str::from_utf8(&line) {
-            Ok(s) => s.trim(),
-            Err(_) => {
-                let err = jsonrpc_error(Value::Null, -32700, "parse error: invalid UTF-8");
-                writeln!(writer, "{err}")?;
-                writer.flush()?;
-                continue;
-            }
-        };
-        if trimmed.is_empty() {
-            continue;
-        }
-        let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => handle_message(handler, &msg),
-            Err(_) => Some(jsonrpc_error(
-                Value::Null,
-                -32700,
-                "parse error: malformed JSON",
-            )),
+        let response = match parse_stdio_line(&line) {
+            Ok(Some(msg)) => handle_message(handler, &msg),
+            Ok(None) => continue,
+            Err(err) => Some(err),
         };
         if let Some(resp) = response {
             writeln!(writer, "{resp}")?;
@@ -707,6 +739,95 @@ pub fn serve_stdio<H: McpHandler>(handler: &mut H) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     serve_io(handler, stdin.lock(), stdout.lock())
+}
+
+/// Run independent calls with bounded admission and a single reply writer.
+/// Stateful consumers continue to use the serial entrypoint.
+pub fn serve_concurrent_stdio<H: McpHandler + Clone + Send>(handler: H) -> io::Result<()> {
+    serve_concurrent(handler, io::stdin().lock(), io::stdout())
+}
+
+fn serve_concurrent<H: McpHandler + Clone + Send, R: Read, W: Write + Send>(
+    mut handler: H,
+    reader: R,
+    writer: W,
+) -> io::Result<()> {
+    const MAX_ACTIVE: usize = 4;
+    let writer = std::sync::Mutex::new(writer);
+    let reply = |message: Value| -> io::Result<()> {
+        let mut output = writer
+            .lock()
+            .map_err(|_| io::Error::other("MCP writer poisoned"))?;
+        writeln!(output, "{message}")?;
+        output.flush()
+    };
+    std::thread::scope(|scope| {
+        let mut reader = BufReader::new(reader);
+        let mut line = Vec::new();
+        let mut active: Vec<std::thread::ScopedJoinHandle<'_, io::Result<()>>> = Vec::new();
+        loop {
+            line.clear();
+            if read_bounded_line(&mut reader, &mut line, MAX_STDIO_LINE_BYTES)? == 0 {
+                break;
+            }
+            let msg = match parse_stdio_line(&line) {
+                Ok(Some(msg)) => msg,
+                Ok(None) => continue,
+                Err(err) => {
+                    reply(err)?;
+                    continue;
+                }
+            };
+            let mut i = 0;
+            while i < active.len() {
+                if active[i].is_finished() {
+                    active
+                        .swap_remove(i)
+                        .join()
+                        .map_err(|_| io::Error::other("MCP handler panicked"))??;
+                } else {
+                    i += 1;
+                }
+            }
+            if msg["method"] != "tools/call" || msg.get("id").is_none() {
+                if let Some(response) = handle_message(&mut handler, &msg) {
+                    reply(response)?;
+                }
+            } else if active.len() == MAX_ACTIVE {
+                reply(jsonrpc_error(
+                    msg["id"].clone(),
+                    -32001,
+                    "MCP request capacity exhausted; request was not executed",
+                ))?;
+            } else {
+                let mut request_handler = handler.clone();
+                let reply = &reply;
+                active.push(scope.spawn(move || {
+                    if let Some(response) = handle_message(&mut request_handler, &msg) {
+                        reply(response)?;
+                    }
+                    Ok(())
+                }));
+            }
+        }
+        for job in active {
+            job.join()
+                .map_err(|_| io::Error::other("MCP handler panicked"))??;
+        }
+        Ok(())
+    })
+}
+
+fn parse_stdio_line(line: &[u8]) -> Result<Option<Value>, Value> {
+    let line = std::str::from_utf8(line)
+        .map_err(|_| jsonrpc_error(Value::Null, -32700, "parse error: invalid UTF-8"))?
+        .trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(line)
+        .map(Some)
+        .map_err(|_| jsonrpc_error(Value::Null, -32700, "parse error: malformed JSON"))
 }
 
 fn read_bounded_line<R: BufRead>(

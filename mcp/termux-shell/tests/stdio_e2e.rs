@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::fs::{self, DirBuilder};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -8,6 +8,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_termux-shell-mcp"))
+}
+
+fn ordered_replies(mut child: std::process::Child, requests: &[Value]) -> Vec<Value> {
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut replies = Vec::new();
+    for request in requests {
+        writeln!(stdin, "{request}").unwrap();
+        if let Some(id) = request.get("id") {
+            let mut line = String::new();
+            assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(&response["id"], id);
+            replies.push(response);
+        }
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    replies
 }
 
 fn temp_dir(prefix: &str) -> PathBuf {
@@ -41,7 +65,7 @@ fn compiled_binary_describe_tools_stdio_replay_and_cwd_validation() {
     );
     assert_eq!(desc_json["tools"][0]["annotations"]["openWorldHint"], false);
 
-    let mut child = Command::new(bin())
+    let child = Command::new(bin())
         .env("TERMUX_SHELL_RECEIPT_DIR", &rcpt)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -58,24 +82,7 @@ fn compiled_binary_describe_tools_stdio_replay_and_cwd_validation() {
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"termux_shell","arguments":{"call_id":"e2e-1","command":cmd,"cwd":root}}}),
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"termux_shell","arguments":{"call_id":"e2e-badcwd","command":"echo hi","cwd":"/nonexistent-dir-test"}}}),
     ];
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        for r in &reqs {
-            writeln!(stdin, "{r}").unwrap();
-        }
-    }
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let lines: Vec<Value> = String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let lines = ordered_replies(child, &reqs);
     assert_eq!(lines.len(), 4);
 
     let r1: Value =
@@ -96,4 +103,56 @@ fn compiled_binary_describe_tools_stdio_replay_and_cwd_validation() {
     assert_eq!(lines[3]["result"]["isError"], true);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pending_shell_call_does_not_block_independent_call_or_reexecute_duplicate() {
+    let root = temp_dir("termux-shell-overlap");
+    let receipt = root.join("receipts");
+    let mut child = Command::new(bin())
+        .env("TERMUX_SHELL_RECEIPT_DIR", &receipt)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let make = |id, call_id, command| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+        "params":{"name":"termux_shell","arguments":{"call_id":call_id,"command":command,"cwd":root,"timeout_ms":5000}}})
+    };
+    let slow = "printf x >> count; while [ ! -e release ]; do sleep 0.02; done";
+    writeln!(input, "{}", make(1, "slow", slow)).unwrap();
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !root.join("count").exists() {
+        assert!(std::time::Instant::now() < limit);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    writeln!(input, "{}", make(2, "slow", slow)).unwrap();
+    writeln!(input, "{}", make(3, "fast", "printf fast")).unwrap();
+    let mut matched = Vec::new();
+    for _ in 0..2 {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let payload: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        match reply["id"].as_u64() {
+            Some(2) => assert_eq!(payload["state"], "delivery_unknown"),
+            Some(3) => assert_eq!(payload["stdout"], "fast"),
+            _ => panic!("original returned before release: {reply}"),
+        }
+        matched.push(reply["id"].as_u64().unwrap());
+    }
+    matched.sort_unstable();
+    assert_eq!(matched, [2, 3]);
+    fs::write(root.join("release"), "").unwrap();
+    drop(input);
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], 1);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(fs::read(root.join("count")).unwrap(), b"x");
+    fs::remove_dir_all(root).unwrap();
 }

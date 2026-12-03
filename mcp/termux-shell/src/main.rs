@@ -5,7 +5,7 @@
 //! transport deduplication receipts and the common MCP annotation contract.
 
 use mcp_kit::{
-    base64_encode, serve_stdio, sha256_hex, validate_call_id, McpHandler, ReceiptClaim,
+    base64_encode, serve_concurrent_stdio, sha256_hex, validate_call_id, McpHandler, ReceiptClaim,
     ReceiptStore, ToolDef, MAX_RECEIPT_BYTES,
 };
 use serde_json::{json, Value};
@@ -398,9 +398,6 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
         },
         _ => return fail("termux_cwd_invalid"),
     };
-    if !cwd.is_dir() {
-        return fail("termux_cwd_not_found");
-    }
     let timeout_ms = match args.get("timeout_ms") {
         None => DEFAULT_TIMEOUT_MS,
         Some(v) => match v.as_u64() {
@@ -429,6 +426,13 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
         .as_bytes(),
     );
 
+    let existing = store.inspect(call_id, &[&primary_fp]);
+    if existing["state"] != "not_found" {
+        return existing;
+    }
+    if !cwd.is_dir() {
+        return fail("termux_cwd_not_found");
+    }
     let receipt_path = match store.claim(call_id, &primary_fp, &[&primary_fp]) {
         ReceiptClaim::Acquired(p) => p,
         ReceiptClaim::Existing(v) => return v,
@@ -446,6 +450,7 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
     outcome
 }
 
+#[derive(Clone)]
 struct TermuxShellServer {
     receipt_root: Option<PathBuf>,
     shell_path: Option<PathBuf>,
@@ -527,11 +532,11 @@ fn main() {
         }
     }
 
-    let mut server = TermuxShellServer {
+    let server = TermuxShellServer {
         receipt_root: None,
         shell_path: None,
     };
-    if let Err(err) = serve_stdio(&mut server) {
+    if let Err(err) = serve_concurrent_stdio(server) {
         eprintln!("termux-shell-mcp: stdio loop error: {err}");
         std::process::exit(1);
     }

@@ -17,11 +17,13 @@ use http_client::{
     HttpClientError, LoopbackEndpoint,
 };
 use mcp_kit::{
-    serve_stdio, sha256_hex, validate_call_id, ExtensionRegistry, ExtensionSpec, McpHandler,
-    ReceiptClaim, ReceiptStore, ToolDef,
+    serve_concurrent_stdio, sha256_hex, validate_call_id, validate_call_id_value,
+    ExtensionRegistry, ExtensionSpec, McpHandler, ReceiptClaim, ReceiptStore, ToolDef,
 };
 use serde_json::{json, Map, Value};
 use std::env;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -44,7 +46,7 @@ const CONTROL_RESTART_TIMEOUT: Duration = Duration::from_secs(90);
 const DEFAULT_TERMUX_PREFIX: &str = "/data/data/com.termux/files/usr";
 
 fn static_tools() -> Vec<ToolDef> {
-    vec![
+    let mut tools = vec![
         ToolDef::new(
             "chatgpt_status",
             "Read-only status of chatgpt-provider and the owned Linux ChatGPT Desktop AppHost: host_running, auth_state, ui_state, completion_ready, account summary, active_chat_id, generating flag, and available models. Never exposes tokens or cookies.",
@@ -81,7 +83,8 @@ fn static_tools() -> Vec<ToolDef> {
                     "action": { "type": "string", "enum": ["list", "read"] },
                     "project_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Required for action=read" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "cursor": { "type": "string", "minLength": 1, "maxLength": 256 }
+                    "cursor": { "type": "string", "minLength": 1, "maxLength": 4096 },
+                    "expected_account_id": { "type":"string", "minLength":1, "maxLength":128, "description":"Account ID returned by the first project page. Required with cursor." }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -98,6 +101,7 @@ fn static_tools() -> Vec<ToolDef> {
                     "call_id": { "type": "string", "minLength": 1, "maxLength": 160, "description": "Required for action=send; resend identical args after uncertain delivery to retrieve original receipt" },
                     "chat_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Target conversation ID (optional for send/observe/stop)" },
                     "lane_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Exact original lane ID for observe/stop; call_id also resolves its own lane" },
+                    "expected_account_id": { "type":"string", "minLength":1, "maxLength":128, "description":"Required account ID for a pinned send." },
                     "expected_head": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Optional expected conversation current_node guard for action=send" },
                     "account_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Original verified account from a send receipt (observe)" },
                     "user_message_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Original submitted user anchor (observe)" },
@@ -137,7 +141,16 @@ fn static_tools() -> Vec<ToolDef> {
             }),
             false,
         ),
-    ]
+    ];
+    for tool in &mut tools {
+        if tool.name != "chatgpt_catalog" {
+            tool.input_schema["properties"]["profile"] = json!({
+                "type":"string","minLength":1,"maxLength":64,
+                "description":"Explicit locally authorized Linux AppHost profile. Omit for the default or the original call_id route."
+            });
+        }
+    }
+    tools
 }
 
 fn build_extension_registry() -> ExtensionRegistry {
@@ -338,11 +351,13 @@ fn default_receipt_root() -> Result<PathBuf, &'static str> {
     Ok(prefix.join("var/tmp/termux-chatgpt-mcp-receipts"))
 }
 
+#[derive(Clone)]
 struct TermuxChatGptServer {
     provider_url: Option<String>,
     token_path: Option<PathBuf>,
     receipt_root: Option<PathBuf>,
     registry: ExtensionRegistry,
+    profile: Option<String>,
 }
 
 impl TermuxChatGptServer {
@@ -352,7 +367,132 @@ impl TermuxChatGptServer {
             token_path: None,
             receipt_root: None,
             registry: build_extension_registry(),
+            profile: None,
         }
+    }
+
+    fn for_profile(&self, profile: &str) -> Result<Self, &'static str> {
+        if profile == "default" {
+            return Ok(self.clone());
+        }
+        let mut selected = self.clone();
+        let home = env::var_os("HOME").ok_or("home_unavailable")?;
+        let config = PathBuf::from(home).join(".config/codex/mcp-chatgpt-profiles.json");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(config)
+            .map_err(|_| "chatgpt_profile_unavailable")?;
+        let metadata = file.metadata().map_err(|_| "chatgpt_profile_unavailable")?;
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+            || metadata.len() > 16 * 1024
+        {
+            return Err("chatgpt_profile_config_invalid");
+        }
+        let mut raw = Vec::new();
+        file.take(16 * 1024 + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| "chatgpt_profile_unavailable")?;
+        if raw.len() > 16 * 1024 {
+            return Err("chatgpt_profile_config_invalid");
+        }
+        let routes: Value =
+            serde_json::from_slice(&raw).map_err(|_| "chatgpt_profile_config_invalid")?;
+        let route = routes
+            .as_object()
+            .and_then(|obj| obj.get(profile))
+            .ok_or("chatgpt_profile_not_allowed")?;
+        let endpoint = route["url"]
+            .as_str()
+            .ok_or("chatgpt_profile_config_invalid")?;
+        parse_loopback_base_url(endpoint).map_err(|_| "chatgpt_profile_config_invalid")?;
+        let token = route["token_file"]
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or("chatgpt_profile_config_invalid")?;
+        selected.provider_url = Some(endpoint.to_owned());
+        selected.token_path = Some(token);
+        selected.profile = Some(profile.to_owned());
+        Ok(selected)
+    }
+
+    fn receipt_scope(&self, endpoint: &LoopbackEndpoint) -> Result<String, &'static str> {
+        let path = match &self.token_path {
+            Some(path) => path.clone(),
+            None => default_token_path()?,
+        };
+        let identity = json!([endpoint.canonical_url, path]);
+        Ok(format!(
+            "{}:{}",
+            self.profile.as_deref().unwrap_or("default"),
+            sha256_hex(identity.to_string().as_bytes())
+        ))
+    }
+
+    fn select_for_call(&self, tool: &str, args: &mut Value) -> Result<Self, &'static str> {
+        let Some(args) = args.as_object_mut() else {
+            return Ok(self.clone());
+        };
+        if !matches!(
+            tool,
+            "chatgpt_status"
+                | "chatgpt_chats"
+                | "chatgpt_projects"
+                | "chatgpt_send"
+                | "chatgpt_call"
+        ) {
+            return Ok(self.clone());
+        }
+        let requested = args.remove("profile");
+        let explicit = match &requested {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|name| {
+                        !name.is_empty()
+                            && name.len() <= 64
+                            && name
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                    })
+                    .ok_or("chatgpt_profile_invalid")?,
+            ),
+        };
+        let mut original_scope = None;
+        let mut legacy = false;
+        if tool == "chatgpt_send" {
+            if let Ok(call_id) = validate_call_id_value(args.get("call_id")) {
+                let store = self.open_receipt_store()?;
+                let (_, fingerprint, scope) = store.inspect_scoped(call_id, &[]);
+                legacy = fingerprint.is_some() && scope.is_none();
+                original_scope = scope;
+            }
+        }
+        let original_profile = original_scope
+            .as_deref()
+            .and_then(|scope| scope.split_once(':'))
+            .map(|(profile, _)| profile);
+        if (legacy && explicit.is_some_and(|name| name != "default"))
+            || explicit
+                .zip(original_profile)
+                .is_some_and(|(name, original)| name != original)
+        {
+            return Err("chatgpt_call_id_payload_conflict");
+        }
+        let selected = self.for_profile(explicit.or(original_profile).unwrap_or("default"))?;
+        if let Some(scope) = original_scope {
+            let endpoint = selected
+                .resolve_endpoint()
+                .map_err(|_| "chatgpt_profile_config_invalid")?;
+            if selected.receipt_scope(&endpoint)? != scope {
+                return Err("chatgpt_original_provider_changed");
+            }
+        }
+        Ok(selected)
     }
 
     fn resolve_endpoint(&self) -> Result<LoopbackEndpoint, HttpClientError> {
@@ -381,6 +521,14 @@ impl TermuxChatGptServer {
         ReceiptStore::open(root, RECEIPT_SCHEMA, "chatgpt_call_id_payload_conflict")
     }
 
+    fn carry_retry_after(result: &mut Value, retry_after: Option<&str>) {
+        if let (Some(result), Some(retry_after)) = (result.as_object_mut(), retry_after) {
+            if result.get("retry_after").is_none_or(Value::is_null) {
+                result.insert("retry_after".to_owned(), json!(retry_after));
+            }
+        }
+    }
+
     fn control_call(
         &self,
         method: &str,
@@ -400,6 +548,7 @@ impl TermuxChatGptServer {
             ));
         }
         if let Some(mut err_json) = resp.json {
+            Self::carry_retry_after(&mut err_json, resp.retry_after.as_deref());
             if let Some(obj) = err_json.as_object_mut() {
                 obj.entry("state").or_insert_with(|| json!("error"));
                 obj.entry("http_status")
@@ -418,7 +567,8 @@ impl TermuxChatGptServer {
             "state": "error",
             "error": code,
             "http_status": resp.status,
-            "detail": resp.raw_text.chars().take(512).collect::<String>()
+            "detail": resp.raw_text.chars().take(512).collect::<String>(),
+            "retry_after": resp.retry_after
         }))
     }
 
@@ -478,6 +628,7 @@ impl TermuxChatGptServer {
                     );
                 }
                 if let Some(mut err_json) = resp.json {
+                    Self::carry_retry_after(&mut err_json, resp.retry_after.as_deref());
                     if let Some(obj) = err_json.as_object_mut() {
                         obj.entry("state").or_insert_with(|| json!("error"));
                         obj.entry("provider_reachable")
@@ -488,18 +639,19 @@ impl TermuxChatGptServer {
                     }
                 }
                 json!({
-                    "state": "error",
-                    "provider_reachable": true,
-                    "error": match resp.status {
-                        401 | 403 => "chatgpt_control_unauthorized",
-                        400 => "chatgpt_control_bad_request",
-                        404 => "chatgpt_control_not_found",
-                        503 => "chatgpt_provider_unavailable",
-                        _ => "chatgpt_provider_http_error",
-                    },
-                    "http_status": resp.status,
-                    "detail": resp.raw_text.chars().take(512).collect::<String>()
-                })
+                        "state": "error",
+                        "provider_reachable": true,
+                        "error": match resp.status {
+                            401 | 403 => "chatgpt_control_unauthorized",
+                            400 => "chatgpt_control_bad_request",
+                            404 => "chatgpt_control_not_found",
+                            503 => "chatgpt_provider_unavailable",
+                            _ => "chatgpt_provider_http_error",
+                        },
+                        "http_status": resp.status,
+                        "detail": resp.raw_text.chars().take(512).collect::<String>(),
+                "retry_after": resp.retry_after
+                    })
             }
             Err(HttpClientError::Unavailable(code, detail)) => json!({
                 "state": "ok",
@@ -582,7 +734,16 @@ impl TermuxChatGptServer {
         let Some(obj) = args.as_object() else {
             return fail("invalid_arguments", "arguments must be a JSON object");
         };
-        if let Err(msg) = check_allowed_keys(obj, &["action", "project_id", "limit", "cursor"]) {
+        if let Err(msg) = check_allowed_keys(
+            obj,
+            &[
+                "action",
+                "project_id",
+                "limit",
+                "cursor",
+                "expected_account_id",
+            ],
+        ) {
             return fail("invalid_arguments", msg);
         }
         let Some(action) = obj.get("action").and_then(Value::as_str) else {
@@ -592,10 +753,29 @@ impl TermuxChatGptServer {
             Ok(v) => v.unwrap_or(20),
             Err(e) => return fail("invalid_arguments", e),
         };
-        let cursor = match optional_nonempty_str(obj, "cursor", 256) {
+        let cursor = match optional_nonempty_str(obj, "cursor", 4096) {
             Ok(v) => v,
             Err(e) => return fail("invalid_arguments", e),
         };
+        let account = match validate_safe_id(obj, "expected_account_id", false) {
+            Ok(account) => account,
+            Err(error) => return fail("invalid_arguments", error),
+        };
+        if cursor.is_some() && account.is_none() {
+            return fail(
+                "project_account_pin_required",
+                "use the account_id from the first page",
+            );
+        }
+        let mut query = format!("?limit={limit}");
+        if let Some(account) = account {
+            query.push_str("&expected_account_id=");
+            query.push_str(&url_encode(account));
+        }
+        if let Some(cursor) = cursor {
+            query.push_str("&cursor=");
+            query.push_str(&url_encode(cursor));
+        }
         match action {
             "list" => {
                 if obj.contains_key("project_id") {
@@ -604,12 +784,12 @@ impl TermuxChatGptServer {
                         "'project_id' is only valid for action=read",
                     );
                 }
-                let mut qs = format!("/control/projects?limit={limit}");
-                if let Some(c) = cursor {
-                    qs.push_str("&cursor=");
-                    qs.push_str(&url_encode(c));
-                }
-                self.finish_control(self.control_call("GET", &qs, None, CONTROL_READ_TIMEOUT))
+                self.finish_control(self.control_call(
+                    "GET",
+                    &format!("/control/projects{query}"),
+                    None,
+                    CONTROL_READ_TIMEOUT,
+                ))
             }
             "read" => {
                 let project_id = match validate_safe_id(obj, "project_id", true) {
@@ -617,12 +797,12 @@ impl TermuxChatGptServer {
                     Ok(None) => return fail("invalid_arguments", "'project_id' is required"),
                     Err(e) => return fail("invalid_arguments", e),
                 };
-                let mut qs = format!("/control/projects/{}?limit={limit}", url_encode(project_id));
-                if let Some(c) = cursor {
-                    qs.push_str("&cursor=");
-                    qs.push_str(&url_encode(c));
-                }
-                self.finish_control(self.control_call("GET", &qs, None, CONTROL_READ_TIMEOUT))
+                self.finish_control(self.control_call(
+                    "GET",
+                    &format!("/control/projects/{}{query}", url_encode(project_id)),
+                    None,
+                    CONTROL_READ_TIMEOUT,
+                ))
             }
             other => fail(
                 "invalid_arguments",
@@ -646,6 +826,7 @@ impl TermuxChatGptServer {
                 "user_message_id",
                 "parent_message_id",
                 "expected_head",
+                "expected_account_id",
                 "project_id",
                 "prompt",
                 "model",
@@ -677,6 +858,7 @@ impl TermuxChatGptServer {
                 for key in [
                     "prompt",
                     "expected_head",
+                    "expected_account_id",
                     "model",
                     "reasoning_effort",
                     "wait_ms",
@@ -729,17 +911,31 @@ impl TermuxChatGptServer {
                         );
                     }
                     body["lane_id"] = json!(lane);
-                    if action == "observe" {
-                        let store = match self.open_receipt_store() {
-                            Ok(store) => store,
-                            Err(code) => return fail(code, "cannot open original receipt"),
+                    let store = match self.open_receipt_store() {
+                        Ok(store) => store,
+                        Err(code) => return fail(code, "cannot open original receipt"),
+                    };
+                    let (saved, fingerprint, original_scope) = store.inspect_scoped(id, &[]);
+                    if let Some(fingerprint) = fingerprint {
+                        let scope_matches = match original_scope {
+                            Some(scope) => self
+                                .resolve_endpoint()
+                                .ok()
+                                .and_then(|endpoint| self.receipt_scope(&endpoint).ok())
+                                .is_some_and(|selected| selected == scope),
+                            None => self.profile.is_none(),
                         };
-                        let (saved, fingerprint) = store.inspect_with_fingerprint(id, &[]);
-                        if let Some(fingerprint) = fingerprint {
-                            receipt = Some((store, id, fingerprint, saved));
-                        } else if saved["state"] != "not_found" {
-                            return saved;
+                        if !scope_matches {
+                            return fail(
+                                "chatgpt_original_provider_changed",
+                                "call_id belongs to another Provider",
+                            );
                         }
+                        if action == "observe" {
+                            receipt = Some((store, id, fingerprint, saved));
+                        }
+                    } else {
+                        return saved;
                     }
                 }
                 if !body["lane_id"].is_string() && !body["chat_id"].is_string() {
@@ -812,7 +1008,12 @@ impl TermuxChatGptServer {
                 // identity. A caller's graph coordinates cannot establish it.
                 query["local_only"] = json!(true);
             }
-            if TurnOutcome::parse(saved).is_ok_and(TurnOutcome::terminal) {
+            if TurnOutcome::parse(saved).is_ok_and(TurnOutcome::terminal)
+                && query["lane_id"]
+                    .as_str()
+                    .and_then(|lane| DispatchIdentity::from_result(saved, lane))
+                    .is_some()
+            {
                 return saved.clone();
             }
         }
@@ -864,6 +1065,10 @@ impl TermuxChatGptServer {
             agrees.then(|| (outcome.clone(), terminal))
         }) {
             Ok(Some(saved)) => {
+                if DispatchIdentity::from_result(&saved, lane).is_none() {
+                    return json!({"state":"delivery_unknown","executed":"unknown","lane_id":lane,
+                        "error":"legacy_receipt_identity_unconfirmed"});
+                }
                 if terminal {
                     store.prune_settled(512);
                 }
@@ -932,6 +1137,10 @@ impl TermuxChatGptServer {
             Ok(v) => v,
             Err(e) => return fail("invalid_arguments", e),
         };
+        let expected_account = match validate_safe_id(obj, "expected_account_id", false) {
+            Ok(account) => account,
+            Err(error) => return fail("invalid_arguments", error),
+        };
         let model = match optional_nonempty_str(obj, "model", 128) {
             Ok(v) => v,
             Err(e) => return fail("invalid_arguments", e),
@@ -968,14 +1177,33 @@ impl TermuxChatGptServer {
         if let Some(eh) = expected_head {
             fp_items.push(json!(["expected_head", eh]));
         }
+        if let Some(account) = expected_account {
+            fp_items.push(json!(["expected_account_id", account]));
+        }
         let fp = sha256_hex(Value::Array(fp_items).to_string().as_bytes());
         let lane_id = control_lane(call_id);
 
         // 1. Inspect existing receipt FIRST so replays and payload conflicts work even while provider is down.
-        let existing = store.inspect(call_id, &[&fp]);
+        let scope = match self.receipt_scope(&endpoint) {
+            Ok(scope) => scope,
+            Err(code) => return fail(code, "cannot identify original Provider"),
+        };
+        let (existing, fingerprint, original_scope) = store.inspect_scoped(call_id, &[&fp]);
         if existing["state"] != "not_found" {
+            if fingerprint.is_none() {
+                return existing;
+            }
+            if original_scope.as_deref() != Some(&scope)
+                && (original_scope.is_some() || self.profile.is_some())
+            {
+                return fail(
+                    "chatgpt_original_provider_changed",
+                    "call_id belongs to another Provider",
+                );
+            }
             if existing["state"] == "rejected"
-                || TurnOutcome::parse(&existing).is_ok_and(TurnOutcome::terminal)
+                || (TurnOutcome::parse(&existing).is_ok_and(TurnOutcome::terminal)
+                    && DispatchIdentity::from_result(&existing, &lane_id).is_some())
             {
                 return existing;
             }
@@ -987,18 +1215,17 @@ impl TermuxChatGptServer {
             if let Some(project) = project_id {
                 query["project_id"] = json!(project);
             }
+            if let Some(account) = expected_account {
+                query["account_id"] = json!(account);
+            }
             let mut observed =
                 self.observe_operation(query, Some((&store, call_id, &fp, &existing)));
             if DispatchIdentity::from_result(&observed, &lane_id).is_some() {
                 observed["replayed_from_receipt"] = json!(true);
                 return observed;
             }
-            let mut uncertain = existing;
-            uncertain["state"] = json!("delivery_unknown");
-            uncertain["executed"] = json!("unknown");
-            uncertain["lane_id"] = json!(lane_id);
-            uncertain["error"] = json!("original_effect_unsettled_check_before_new_call");
-            return uncertain;
+            return json!({"state":"delivery_unknown","executed":"unknown","lane_id":lane_id,
+                "error":"original_effect_unsettled_check_before_new_call"});
         }
 
         // 2. Verify provider reachability & token BEFORE claiming a brand-new call_id so a stopped
@@ -1024,9 +1251,18 @@ impl TermuxChatGptServer {
         };
 
         // 3. Atomically claim durable `started` receipt strictly before dispatching POST /control/send.
-        let receipt_path = match store.claim(call_id, &fp, &[&fp]) {
+        let receipt_path = match store.claim_scoped(call_id, &fp, &[&fp], Some(&scope)) {
             ReceiptClaim::Acquired(p) => p,
-            ReceiptClaim::Existing(v) => return v,
+            ReceiptClaim::Existing(v)
+                if v["state"] == "rejected"
+                    || DispatchIdentity::from_result(&v, &lane_id).is_some() =>
+            {
+                return v
+            }
+            ReceiptClaim::Existing(_) => {
+                return json!({"state":"delivery_unknown","executed":"unknown",
+                "lane_id":lane_id,"error":"original_effect_unsettled_check_before_new_call"})
+            }
             ReceiptClaim::Rejected(code) => {
                 return json!({
                     "state": "rejected",
@@ -1047,6 +1283,9 @@ impl TermuxChatGptServer {
         });
         if let Some(eh) = expected_head {
             payload["expected_head"] = json!(eh);
+        }
+        if let Some(account) = expected_account {
+            payload["expected_account_id"] = json!(account);
         }
         // Exceed CdpDriver worst-case cold boot (45s) + sendMessage (wait_ms + 45s) with headroom.
         let timeout = Duration::from_millis(wait_ms.saturating_add(105_000));
@@ -1079,17 +1318,22 @@ impl TermuxChatGptServer {
                     err_v
                 } else {
                     json!({
-                        "state": "error",
-                        "error": match resp.status {
-                            401 | 403 => "chatgpt_control_unauthorized",
-                            400 => "chatgpt_control_bad_request",
-                            503 => "chatgpt_provider_unavailable",
-                            _ => "chatgpt_provider_http_error",
-                        },
-                        "http_status": resp.status,
-                        "detail": resp.raw_text.chars().take(512).collect::<String>()
-                    })
+                                "state": "error",
+                                "error": match resp.status {
+                                    401 | 403 => "chatgpt_control_unauthorized",
+                                    400 => "chatgpt_control_bad_request",
+                                    503 => "chatgpt_provider_unavailable",
+                                    _ => "chatgpt_provider_http_error",
+                                },
+                                "http_status": resp.status,
+                                "detail": resp.raw_text.chars().take(512).collect::<String>(),
+                    "retry_after": resp.retry_after
+                            })
                 };
+
+                if resp.status >= 400 {
+                    Self::carry_retry_after(&mut outcome, resp.retry_after.as_deref());
+                }
 
                 // The Provider must explicitly prove pre-dispatch rejection.
                 // Control bearer rejection is the known pre-handler boundary.
@@ -1118,7 +1362,8 @@ impl TermuxChatGptServer {
                 }
                 let Some(identity) =
                     DispatchIdentity::from_result(&outcome, &lane_id).filter(|identity| {
-                        chat_id.is_none_or(|chat| identity.chat_id.as_deref() == Some(chat))
+                        expected_account.is_none_or(|account| identity.account_id == account)
+                            && chat_id.is_none_or(|chat| identity.chat_id.as_deref() == Some(chat))
                             && project_id.is_none_or(|project| {
                                 identity.project_id.as_deref() == Some(project)
                             })
@@ -1316,13 +1561,26 @@ impl McpHandler for TermuxChatGptServer {
     }
 
     fn call_tool(&mut self, name: &str, arguments: &Value) -> (Value, bool) {
+        let mut args = arguments.clone();
+        let route = match self.select_for_call(name, &mut args) {
+            Ok(route) => route,
+            Err(code) => {
+                return (
+                    fail(
+                        code,
+                        "requested or original Linux AppHost profile is unavailable",
+                    ),
+                    true,
+                )
+            }
+        };
         let result = match name {
-            "chatgpt_status" => self.handle_status(arguments),
-            "chatgpt_chats" => self.handle_chats(arguments),
-            "chatgpt_projects" => self.handle_projects(arguments),
-            "chatgpt_send" => self.handle_send(arguments),
-            "chatgpt_catalog" => self.handle_catalog(arguments),
-            "chatgpt_call" => self.handle_call(arguments),
+            "chatgpt_status" => route.handle_status(&args),
+            "chatgpt_chats" => route.handle_chats(&args),
+            "chatgpt_projects" => route.handle_projects(&args),
+            "chatgpt_send" => route.handle_send(&args),
+            "chatgpt_catalog" => route.handle_catalog(&args),
+            "chatgpt_call" => route.handle_call(&args),
             _ => fail(
                 "termux_chatgpt_tool_unknown",
                 format!("unknown tool '{name}'"),
@@ -1379,8 +1637,8 @@ fn main() {
         }
     }
 
-    let mut server = TermuxChatGptServer::new();
-    if let Err(err) = serve_stdio(&mut server) {
+    let server = TermuxChatGptServer::new();
+    if let Err(err) = serve_concurrent_stdio(server) {
         eprintln!("termux-chatgpt-mcp: stdio loop error: {err}");
         std::process::exit(1);
     }

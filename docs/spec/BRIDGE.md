@@ -86,6 +86,11 @@ retired pre-rewrite (`0.167.x`) history consult
   work and preserve single-writer complete JSON-RPC frames and owner-specific
   conflicts. A transport limit is not justification for a second scheduler,
   executor or task database.
+  Each of the three standalone stdio workers accepts up to four concurrent
+  tool requests. Further requests receive JSON-RPC error `-32001` before
+  tool execution. Responses carry the original IDs and may arrive out of
+  order. Clients wait for a prerequisite response before sending dependent
+  requests.
 - **No secret or private-thought leakage:** No bridge exposes OAuth tokens,
   cookies, `control.token` contents, or private model reasoning. The Type 1
   Responses stream carries upstream user-visible reasoning summaries as

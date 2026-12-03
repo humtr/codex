@@ -21,6 +21,15 @@ authenticated `/control/*` plane of
   `http://127.0.0.1:4319`) must be a literal loopback address (`127.0.0.0/8`,
   `[::1]`, or `localhost` with a non-zero port — never issuing external DNS);
   non-loopback or non-HTTP URLs are rejected before reading the bearer token. The common loopback HTTP implementation is [crates/loopback_http.rs](../../crates/loopback_http.rs), shared with Orch and cdx.
+- **Explicit profile selection:** `chatgpt_status`, `chatgpt_chats`,
+  `chatgpt_projects`, `chatgpt_send` and `chatgpt_call` accept an optional
+  `profile`. Omission or `"default"` selects the existing endpoint and token
+  configuration for new requests. A named profile must be enabled by the
+  operator in `~/.config/codex/mcp-chatgpt-profiles.json`, an owned private
+  regular file of at most 16 KiB. The JSON object maps each name to `url`
+  (loopback HTTP base URL) and `token_file` (absolute path to that Provider's
+  private token). Enabling a profile grants access to that Provider from the
+  connected MCP client. Caller-supplied metadata does not select a profile.
 - **Zero Wrapper coupling:** Runs as an independent workspace and binary
   (`~/.local/lib/codex/mcp/termux-chatgpt/current/termux-chatgpt-mcp`,
   `$PREFIX/bin/termux-chatgpt-mcp`), with zero compile-time or runtime
@@ -37,8 +46,8 @@ authenticated `/control/*` plane of
 | --- | --- | --- |
 | `chatgpt_status` | `true` | Read-only provider & Linux ChatGPT AppHost status (`host_running`, `auth_state`, `ui_state`, `completion_ready`, account summary, `active_chat_id`, `generating`, live models). Returns `provider_reachable: false` gracefully when `chatgpt-provider` is stopped. Never exposes tokens or cookies. |
 | `chatgpt_chats` | `true` | Pure read-only `list` (`GET /control/chats`, paginated, optional `archived`) and `read` (`GET /control/chats/{id}`, linear branch excluding private `thoughts`). Bounded at `512 KiB`. |
-| `chatgpt_projects` | `true` | Pure read-only `list` (`GET /control/projects`) and `read` (`GET /control/projects/{id}`, paginated). Bounded at `512 KiB`. |
-| `chatgpt_send` | `true` | `send` (`POST /control/send`, requiring `call_id` + `prompt`, optional `chat_id`, `project_id`, `model`, `reasoning_effort`, bounded `wait_ms` `0..=300000`, supporting parallel multi-lane execution across distinct chats), `observe` (`POST /control/observe`, chat/lane identity as appropriate), and `stop` (`POST /control/stop`, requiring a lane or uniquely owned active chat). |
+| `chatgpt_projects` | `true` | Pure read-only `list` (`GET /control/projects`) and `read` (`GET /control/projects/{id}`, paginated). Pass the first page's account ID as `expected_account_id` with each `cursor`. The cursor is opaque and bounded at 4096 bytes. Responses are bounded at `512 KiB`. |
+| `chatgpt_send` | `true` | `send` (`POST /control/send`, requiring `call_id` + `prompt`, optional `chat_id`, `project_id`, `expected_account_id`, `model`, `reasoning_effort`, bounded `wait_ms` `0..=300000`, supporting parallel multi-lane execution across distinct chats), `observe` (`POST /control/observe`, chat/lane identity as appropriate), and `stop` (`POST /control/stop`, requiring a lane or uniquely owned active chat). |
 | `chatgpt_catalog` | `true` | Lists all allowlisted, strictly disjoint extension actions and their exact JSON schemas. |
 | `chatgpt_call` | `false` | Invokes an allowlisted extension action (`project_create`, `chat_rename`, `viewer_url`, `viewer_open`, `host_restart`). Strict schema validation rejects unknown actions/keys/out-of-range values before HTTP dispatch and returns exact `expected_schema` (or `available_actions`) so clients self-correct without connector refresh. |
 
@@ -54,6 +63,10 @@ authenticated `/control/*` plane of
   `fsync`) `started` receipt under `$PREFIX/var/tmp/termux-chatgpt-mcp-receipts`
   (schema `termux-chatgpt-mcp-receipt`) strictly before issuing
   `POST /control/send`.
+- The receipt pins the selected profile, canonical endpoint and token path.
+  Retry, observe and stop by `call_id` reuse that route. A different explicit
+  profile or a changed route is rejected. Legacy receipts without route
+  information remain scoped to the default route.
 - An `in_progress` or unresolved receipt remains `started`, with the
   original lane and confirmed admission identity when available. It is not
   eligible for settled-receipt pruning. Retrying the same call and payload
@@ -77,6 +90,8 @@ authenticated `/control/*` plane of
   written. An HTTP status class, error name or rate limit alone does not prove
   that the original operation was never submitted. Unknown effects remain
   pending; neither retry nor observation authorizes a second submission.
+  A Provider error's `Retry-After` header is returned as `retry_after` when
+  the error body supplies no value. It carries timing information only.
 - If the local HTTP connection drops or times out mid-send after dispatch,
   `@TermuxChatGPT` leaves the `started` receipt unsettled and returns
   `state: "delivery_unknown"` — never silently resending a potentially accepted

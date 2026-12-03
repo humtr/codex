@@ -13,6 +13,30 @@ use std::thread;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn ordered_replies(mut child: std::process::Child, requests: &[Value]) -> Vec<Value> {
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut replies = Vec::new();
+    for request in requests {
+        writeln!(stdin, "{request}").unwrap();
+        if let Some(id) = request.get("id") {
+            let mut line = String::new();
+            assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(&response["id"], id);
+            replies.push(response);
+        }
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    replies
+}
+
 fn temp_dir(prefix: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "{prefix}-{}-{}",
@@ -42,7 +66,8 @@ fn run_mcp_session(
     requests: &[Value],
 ) -> Vec<Value> {
     let bin = env!("CARGO_BIN_EXE_termux-chatgpt-mcp");
-    let mut child = Command::new(bin)
+    let child = Command::new(bin)
+        .env("HOME", receipt_dir.parent().unwrap())
         .env("CHATGPT_PROVIDER_URL", provider_url)
         .env("CHATGPT_PROVIDER_TOKEN_FILE", token_path)
         .env("TERMUX_CHATGPT_RECEIPT_DIR", receipt_dir)
@@ -52,24 +77,7 @@ fn run_mcp_session(
         .spawn()
         .unwrap();
 
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        for req in requests {
-            writeln!(stdin, "{req}").unwrap();
-        }
-    }
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "termux-chatgpt-mcp failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .collect()
+    ordered_replies(child, requests)
 }
 
 fn tool_payload(resp: &Value) -> (Value, bool) {
@@ -211,6 +219,11 @@ fn start_mock_provider(
                     "chat_id": "c1",
                     "title": body_json["title"]
                 }),
+                ("GET", p) if p.starts_with("/control/projects") && p.contains("cursor=") => {
+                    let pinned = p.contains("expected_account_id=fixture-account")
+                        && p.contains(&format!("cursor={}", "B".repeat(300)));
+                    json!({"state":if pinned {"ok"} else {"error"},"account_id":"fixture-account"})
+                }
                 ("GET", p) if p.starts_with("/control/projects?") => json!({
                     "state": "ok",
                     "projects": [{"id": "p1", "name": "Work"}],
@@ -228,6 +241,9 @@ fn start_mock_provider(
                 }),
                 ("POST", "/control/send") => {
                     let count = send_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    if body_json["prompt"] == "pinned fixture" {
+                        assert_eq!(body_json["expected_account_id"], "fixture-account");
+                    }
                     json!({
                         "state": "settled",
                         "lane_id": body_json["lane_id"],
@@ -637,4 +653,118 @@ fn missing_token_on_running_provider_and_401_do_not_misreport_or_poison_call_id(
     assert_eq!(sends.load(Ordering::SeqCst), 1);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn explicit_profile_and_pagination_pin_keep_the_original_receipt_route() {
+    let home = temp_dir("chatgpt-profile-e2e");
+    let config_dir = home.join(".config/codex");
+    fs::create_dir_all(&config_dir).unwrap();
+    let token_a = "fixture-a-token-".repeat(5);
+    let token_b = "fixture-b-token-".repeat(5);
+    let default_token = write_private_token(&home, &token_a);
+    let named_dir = home.join("named");
+    fs::create_dir(&named_dir).unwrap();
+    let named_token = write_private_token(&named_dir, &token_b);
+    let count_a = Arc::new(AtomicUsize::new(0));
+    let count_b = Arc::new(AtomicUsize::new(0));
+    let (a, a_server) = start_mock_provider(token_a, Arc::clone(&count_a), None);
+    let (b, b_server) = start_mock_provider(token_b, Arc::clone(&count_b), None);
+    let config = config_dir.join("mcp-chatgpt-profiles.json");
+    let write_config = |endpoint: &str, token: &Path| {
+        let mut out = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&config)
+            .unwrap();
+        write!(
+            out,
+            "{}",
+            json!({"named":{"url":endpoint,"token_file":token}})
+        )
+        .unwrap();
+    };
+    write_config(&b, &named_token);
+    let call = |id, name, args| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
+    let cursor = "B".repeat(300);
+    let receipts = home.join("receipts");
+    let execute = |requests: &[Value]| run_mcp_session(&a, &default_token, &receipts, requests);
+    let replies = execute(&[
+        call(
+            1,
+            "chatgpt_projects",
+            json!({"action":"list","profile":"named","cursor":cursor}),
+        ),
+        call(
+            2,
+            "chatgpt_projects",
+            json!({"action":"list","profile":"named","cursor":cursor,"expected_account_id":"fixture-account"}),
+        ),
+        call(
+            3,
+            "chatgpt_projects",
+            json!({"action":"read","profile":"named","project_id":"p1","cursor":cursor,"expected_account_id":"fixture-account"}),
+        ),
+        call(
+            4,
+            "chatgpt_send",
+            json!({"action":"send","profile":"named","call_id":"original","prompt":"pinned fixture","expected_account_id":"fixture-account"}),
+        ),
+        call(
+            5,
+            "chatgpt_send",
+            json!({"action":"observe","profile":"default","call_id":"original"}),
+        ),
+        call(
+            6,
+            "chatgpt_send",
+            json!({"action":"stop","profile":"default","call_id":"original"}),
+        ),
+    ]);
+    assert_eq!(
+        tool_payload(&replies[0]).0["error"],
+        "project_account_pin_required"
+    );
+    for r in &replies[1..3] {
+        assert_eq!(tool_payload(r).0["state"], "ok");
+    }
+    assert_eq!(tool_payload(&replies[3]).0["state"], "settled");
+    for r in &replies[4..] {
+        assert_eq!(
+            tool_payload(r).0["error"],
+            "chatgpt_call_id_payload_conflict"
+        );
+    }
+    let replies = execute(&[
+        call(
+            7,
+            "chatgpt_send",
+            json!({"action":"observe","call_id":"original"}),
+        ),
+        call(
+            8,
+            "chatgpt_send",
+            json!({"action":"send","call_id":"original","prompt":"pinned fixture","expected_account_id":"fixture-account"}),
+        ),
+    ]);
+    for r in &replies {
+        assert_eq!(tool_payload(r).0["replayed_from_receipt"], true);
+    }
+    write_config(&a, &default_token);
+    let replies = execute(&[call(
+        9,
+        "chatgpt_send",
+        json!({"action":"observe","call_id":"original"}),
+    )]);
+    assert_eq!(
+        tool_payload(&replies[0]).0["error"],
+        "chatgpt_original_provider_changed"
+    );
+    assert_eq!(count_a.load(Ordering::SeqCst), 0);
+    assert_eq!(count_b.load(Ordering::SeqCst), 1);
+    stop_mock_provider(&a, a_server);
+    stop_mock_provider(&b, b_server);
+    fs::remove_dir_all(home).unwrap();
 }

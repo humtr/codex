@@ -38,7 +38,8 @@ independent recovery and automation plane even if every other component is down.
     intent (`O_CREAT | O_EXCL | O_NOFOLLOW`, `fsync(file)`, `fsync(dir)`).
   - Resending the same `call_id` with exact matching arguments returns the
     original settled outcome (`replayed_from_receipt: true`) without executing
-    a second process; an unsettled or corrupt receipt returns
+    a second process, even after the original working directory disappears.
+    An unsettled or corrupt receipt returns
     `state: "delivery_unknown"` and never re-executes.
   - Reusing a `call_id` with different arguments returns
     `termux_call_id_payload_conflict` (`executed: false`).

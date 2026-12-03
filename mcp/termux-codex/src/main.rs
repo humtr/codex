@@ -8,8 +8,8 @@
 
 use codex_daemon_client::{extract_item_text, DaemonClient, DaemonError};
 use mcp_kit::{
-    serve_stdio, sha256_hex, validate_call_id, ExtensionRegistry, ExtensionSpec, McpHandler,
-    ReceiptClaim, ReceiptStore, ToolDef,
+    serve_concurrent_stdio, sha256_hex, validate_call_id, ExtensionRegistry, ExtensionSpec,
+    McpHandler, ReceiptClaim, ReceiptStore, ToolDef,
 };
 use serde_json::{json, Map, Value};
 use std::env;
@@ -548,6 +548,7 @@ fn reject_payload(code: &str, detail: impl Into<String>) -> (Value, bool) {
     )
 }
 
+#[derive(Clone)]
 pub struct CodexMcpServer {
     home: PathBuf,
     tmpdir: PathBuf,
@@ -1662,14 +1663,14 @@ fn main() {
         }
     }
 
-    let mut server = match CodexMcpServer::from_env() {
+    let server = match CodexMcpServer::from_env() {
         Ok(s) => s,
         Err(err) => {
             eprintln!("termux-codex-mcp: startup error: {err}");
             std::process::exit(1);
         }
     };
-    if let Err(err) = serve_stdio(&mut server) {
+    if let Err(err) = serve_concurrent_stdio(server) {
         eprintln!("termux-codex-mcp: stdio loop error: {err}");
         std::process::exit(1);
     }

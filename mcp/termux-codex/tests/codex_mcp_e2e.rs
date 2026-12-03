@@ -16,6 +16,30 @@ fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_termux-codex-mcp"))
 }
 
+fn ordered_replies(mut child: std::process::Child, requests: &[Value]) -> Vec<Value> {
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut replies = Vec::new();
+    for request in requests {
+        writeln!(stdin, "{request}").unwrap();
+        if let Some(id) = request.get("id") {
+            let mut line = String::new();
+            assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(&response["id"], id);
+            replies.push(response);
+        }
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    replies
+}
+
 fn temp_dir(prefix: &str) -> PathBuf {
     let ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -155,7 +179,7 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
         }
     });
 
-    let mut child = Command::new(bin())
+    let child = Command::new(bin())
         .env("HOME", &home)
         .env("TMPDIR", &tmp)
         .env("TERMUX_CODEX_RECEIPT_DIR", &rcpt)
@@ -182,25 +206,8 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
         json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"thread_rename","arguments":{"thread_id":"tid-new-1","name":"Renamed"}}}}),
         json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"account_usage","arguments":{}}}}),
     ];
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        for r in &reqs {
-            writeln!(stdin, "{r}").unwrap();
-        }
-    }
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let lines = ordered_replies(child, &reqs);
     server.join().unwrap();
-
-    let lines: Vec<Value> = String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
     assert_eq!(lines.len(), 9);
 
     // 5 static tools
@@ -272,7 +279,7 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
     DirBuilder::new().mode(0o700).create(&rcpt).unwrap();
 
     let run_stdio = |reqs: &[Value]| -> Vec<Value> {
-        let mut child = Command::new(bin())
+        let child = Command::new(bin())
             .env("HOME", &home)
             .env("TMPDIR", &tmp)
             .env("TERMUX_CODEX_RECEIPT_DIR", &rcpt)
@@ -282,23 +289,7 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        {
-            let stdin = child.stdin.as_mut().unwrap();
-            for r in reqs {
-                writeln!(stdin, "{r}").unwrap();
-            }
-        }
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+        ordered_replies(child, reqs)
     };
 
     // Daemon stopped: test codex_turn(start) + strict rejections

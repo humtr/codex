@@ -58,6 +58,7 @@ pub struct HttpResponse {
     pub status: u16,
     pub json: Option<Value>,
     pub raw_text: String,
+    pub retry_after: Option<String>,
 }
 
 /// Parse and strictly validate a loopback-only `http://<loopback>:<port>` URL.
@@ -373,7 +374,7 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, HttpClien
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
 
-    let (status, content_length, is_chunked, mut rest) = {
+    let (status, content_length, is_chunked, retry_after, mut rest) = {
         let mut info_skips = 0u8;
         loop {
             let header_end = loop {
@@ -434,6 +435,7 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, HttpClien
 
             let mut content_length: Option<usize> = None;
             let mut is_chunked = false;
+            let mut retry_after = None;
             for line in lines {
                 if let Some((k, v)) = line.split_once(':') {
                     let key = k.trim().to_ascii_lowercase();
@@ -452,6 +454,8 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, HttpClien
                             }
                         }
                         content_length = Some(parsed);
+                    } else if key == "retry-after" && !val.is_empty() && val.len() <= 128 {
+                        retry_after = Some(val.to_owned());
                     } else if key == "transfer-encoding" {
                         let codings: Vec<String> = val
                             .split(',')
@@ -474,7 +478,7 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, HttpClien
             }
 
             let remainder = raw[header_end + 4..].to_vec();
-            break (status, content_length, is_chunked, remainder);
+            break (status, content_length, is_chunked, retry_after, remainder);
         }
     };
 
@@ -535,6 +539,7 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, HttpClien
         status,
         json,
         raw_text,
+        retry_after,
     })
 }
 
