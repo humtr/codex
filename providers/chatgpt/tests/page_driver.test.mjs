@@ -3061,6 +3061,237 @@ const stage2Catalog = {
   ],
 };
 
+const b3AccountHeader = "X-OpenAI-Expected-Account-Id";
+const b3ModelsPersonal = "/backend-api/models?iim=false&include_icons=false&is_gizmo=false";
+const b3ModelsProject = "/backend-api/models?iim=false&include_icons=false&is_gizmo=true";
+const b3Sidebar = "/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50";
+
+function createB3Env({apiMap={}, now=()=>100000}={}) {
+  const requests=[];
+  const env=createMockEnv({electron:true,preserveOmission:true,now,
+    nativeIdentity:()=>({id:"account-a",userId:"display-a"}),nativeGuard:()=>"account-a",
+    afterBackendCall:(url,opts)=>requests.push({
+      request:`${(opts.method||"GET").toUpperCase()} ${url}`,
+      headers:opts.headers?.[b3AccountHeader]==null?[]:[[b3AccountHeader,opts.headers[b3AccountHeader]]],
+    }),apiMap});
+  return {...env,requests};
+}
+
+function assertB3Requests(env, paths) {
+  assert.deepEqual(env.requests,paths.map(request=>({request,headers:[[b3AccountHeader,"account-a"]]})));
+}
+
+function b3Graph({chat="stage2-chat",project="project-a",model="fixture-thinking",effort="max"}={}) {
+  return {conversation_id:chat,gizmo_id:project,default_model_slug:model,current_node:"a",mapping:{
+    u:{parent:null,message:{id:"u",author:{role:"user"},content:{content_type:"text",parts:["test"]}}},
+    a:{parent:"u",message:{id:"a",author:{role:"assistant"},channel:"final",status:"finished_successfully",end_turn:true,
+      content:{content_type:"text",parts:["answer"]},metadata:{model_slug:model,requested_model_slug:model,thinking_effort:effort}}}
+  }};
+}
+
+test("B3 rows 1-6, 10-11: exact fresh, project and utility REST request matrix", async () => {
+  {
+    const env=createB3Env();
+    assert.equal((await env.driver.sendMessage({model:"gpt-6-2-thinking",prompt:"native",wait_ms:1000})).state,"settled");
+    assertB3Requests(env,[]);
+    assert.equal(env.startCalls.length,1);
+  }
+  {
+    const env=createB3Env({apiMap:{["GET "+b3ModelsPersonal]:{status:200,body:stage2Catalog}}});
+    assert.equal((await env.driver.sendMessage({prompt:"latest",wait_ms:1000})).state,"settled");
+    assertB3Requests(env,["GET "+b3ModelsPersonal]);
+    assert.equal(env.startCalls.length,1);
+  }
+  {
+    const env=createB3Env({apiMap:{["GET "+b3ModelsProject]:{status:200,body:stage2Catalog}}});
+    assert.equal((await env.driver.sendMessage({project_id:"project-a",prompt:"project latest",wait_ms:1000})).state,"settled");
+    assertB3Requests(env,["GET "+b3ModelsProject]);
+    assert.equal(env.startCalls.length,1);
+    assert.equal(env.startCalls[0].request.gizmo_id,"project-a");
+  }
+  {
+    const env=createB3Env({apiMap:{
+      ["GET "+b3Sidebar]:{status:200,body:{items:[{id:"other",name:"Other"}],cursor:"page-2"}},
+      ["GET "+b3Sidebar+"&cursor=page-2"]:{status:200,body:{items:[{id:"p-codex",name:"Codex"}],cursor:null}},
+    }});
+    const first=await env.driver.listProjects({limit:50});
+    const second=await env.driver.listProjects({limit:50,cursor:first.next_cursor,expected_account_id:first.account_id});
+    assert.equal(second.projects.find(p=>p.name==="Codex")?.id,"p-codex");
+    assert.equal((await env.driver.sendMessage({project_id:"p-codex",model:"gpt-6-2-thinking",prompt:"named",wait_ms:1000})).state,"settled");
+    assertB3Requests(env,["GET "+b3Sidebar,"GET "+b3Sidebar+"&cursor=page-2"]);
+    assert.equal(env.startCalls.length,1);
+  }
+  {
+    const env=createB3Env({apiMap:{
+      ["GET "+b3Sidebar]:{status:200,body:{items:[{id:"other",name:"Other"}],cursor:"page-2"}},
+      ["GET "+b3Sidebar+"&cursor=page-2"]:{status:200,body:{items:[],cursor:null}},
+      "POST /backend-api/projects":{status:200,body:{gizmo:{id:"created",name:"Requested"}}},
+    }});
+    const first=await env.driver.listProjects({limit:50});
+    const second=await env.driver.listProjects({limit:50,cursor:first.next_cursor,expected_account_id:first.account_id});
+    assert.equal(second.projects.length,0);
+    const created=await env.driver.createProject({name:"Requested",expected_account_id:first.account_id});
+    assert.equal(created.state,"ok");
+    assert.equal((await env.driver.sendMessage({project_id:created.project_id,model:"gpt-6-2-thinking",prompt:"created",wait_ms:1000})).state,"settled");
+    assertB3Requests(env,["GET "+b3Sidebar,"GET "+b3Sidebar+"&cursor=page-2","POST /backend-api/projects"]);
+    assert.equal(env.startCalls.length,1);
+    assert.equal(env.startCalls[0].request.gizmo_id,"created");
+  }
+  {
+    const env=createB3Env({apiMap:{
+      ["GET "+b3Sidebar]:{status:200,body:{items:[{id:"p1",name:"Requested"},{id:"p2",name:"Requested"}],cursor:null}},
+    }});
+    const result=await env.driver.listProjects({limit:50});
+    assert.equal(result.projects.filter(p=>p.name==="Requested").length,2);
+    assertB3Requests(env,["GET "+b3Sidebar]);
+    assert.equal(env.startCalls.length,0);
+  }
+  for (const utilityKind of ["title_gen","memories","guardian"]) {
+    const env=createB3Env({apiMap:{["GET "+b3ModelsPersonal]:{status:200,body:stage2Catalog}}});
+    assert.equal((await env.driver.sendMessage({lane_id:`b3-${utilityKind}`,model:"fixture",utility:true,temporary:true,prompt:"utility",wait_ms:1000})).state,"settled",utilityKind);
+    assertB3Requests(env,["GET "+b3ModelsPersonal]);
+    assert.equal(env.startCalls.length,1,utilityKind);
+    const request=env.startCalls[0].request;
+    assert.equal(request.model,"fixture-instant",utilityKind);
+    assert.equal(request.history_and_training_disabled,true,utilityKind);
+    assert.equal(request.is_do_not_remember,true,utilityKind);
+    assert.equal(request.thinking_effort,undefined,utilityKind);
+    assert.equal(request.gizmo_id,undefined,utilityKind);
+    assert.equal(request.conversation_id,undefined,utilityKind);
+  }
+  {
+    const env=createB3Env({apiMap:{["GET "+b3ModelsProject]:{status:200,body:stage2Catalog}}});
+    assert.equal((await env.driver.sendMessage({model:"fixture",utility:true,project_id:"utility-project",prompt:"utility",wait_ms:1000})).state,"settled");
+    assertB3Requests(env,["GET "+b3ModelsProject]);
+    assert.equal(env.startCalls.length,1);
+    const request=env.startCalls[0].request;
+    assert.equal(request.gizmo_id,"utility-project");
+    assert.equal(request.model,"fixture-instant");
+    assert.equal(request.history_and_training_disabled,undefined);
+    assert.equal(request.is_do_not_remember,undefined);
+  }
+  {
+    let now=100000;
+    const env=createB3Env({now:()=>now,apiMap:{
+      ["GET "+b3Sidebar]:{status:200,body:{items:[],cursor:"page-2"}},
+      ["GET "+b3Sidebar+"&cursor=page-2"]:{status:200,body:{items:[],cursor:null}},
+      "POST /backend-api/projects":{status:200,body:{gizmo:{id:"utility-created",name:"Utility"}}},
+      ["GET "+b3ModelsProject]:{status:200,body:stage2Catalog},
+    }});
+    const first=await env.driver.listProjects({limit:50});
+    now+=2000;
+    const second=await env.driver.listProjects({limit:50,cursor:first.next_cursor,expected_account_id:first.account_id});
+    const created=await env.driver.createProject({name:"Utility",expected_account_id:first.account_id});
+    assert.equal(created.state,"ok");
+    assert.equal((await env.driver.sendMessage({model:"fixture",utility:true,project_id:created.project_id,prompt:"named utility",wait_ms:1000})).state,"settled");
+    assertB3Requests(env,["GET "+b3Sidebar,"GET "+b3Sidebar+"&cursor=page-2","POST /backend-api/projects","GET "+b3ModelsProject]);
+    assert.equal(env.startCalls.length,1);
+    assert.equal(env.startCalls[0].request.gizmo_id,"utility-created");
+    assert.equal(env.startCalls[0].request.history_and_training_disabled,undefined);
+  }
+});
+
+test("B3 rows 7-9, 12-13, 15: exact continuation, status, utility and cold-read counts", async () => {
+  for (const [label,opts,effort] of [
+    ["omitted",{},"max"],
+    ["same-lane-high",{model:"fixture",reasoning_effort:"high"},"extended"],
+    ["same-lane-max",{model:"fixture",reasoning_effort:"max"},"max"],
+  ]) {
+    const env=createB3Env({apiMap:{["GET /backend-api/conversation/stage2-chat"]:{status:200,body:b3Graph()}}});
+    const result=await env.driver.sendMessage({...opts,chat_id:"stage2-chat",prompt:"continue",wait_ms:1000});
+    assert.equal(result.state,"settled",`${label}: ${JSON.stringify(result)}; requests=${JSON.stringify(env.requests)}`);
+    assertB3Requests(env,["GET /backend-api/conversation/stage2-chat"]);
+    assert.equal(env.startCalls.length,1,label);
+    assert.equal(env.startCalls[0].request.thinking_effort,effort,label);
+  }
+  for (const [label,graph,effort,model] of [
+    ["thinking-to-zero",b3Graph(),"zero","fixture-instant"],
+    ["zero-to-thinking",b3Graph({model:"fixture-instant",effort:"zero"}),"high","fixture-thinking"],
+  ]) {
+    const env=createB3Env({apiMap:{
+      ["GET /backend-api/conversation/stage2-chat"]:{status:200,body:graph},
+      ["GET "+b3ModelsProject]:{status:200,body:stage2Catalog},
+    }});
+    const result=await env.driver.sendMessage({chat_id:"stage2-chat",reasoning_effort:effort,prompt:"switch",wait_ms:1000});
+    assert.equal(result.state,"settled",`${label}: ${JSON.stringify(result)}`);
+    assertB3Requests(env,["GET /backend-api/conversation/stage2-chat","GET "+b3ModelsProject]);
+    assert.equal(env.startCalls.length,1,label);
+    assert.equal(env.startCalls[0].request.model,model,label);
+  }
+  {
+    const env=createB3Env({apiMap:{["GET "+b3ModelsPersonal]:{status:200,body:stage2Catalog}}});
+    assert.equal((await env.driver.status({account_only:true})).account.account_id,"account-a");
+    assertB3Requests(env,[]);
+    assert.equal((await env.driver.status({catalog_only:true})).account.account_id,"account-a");
+    assertB3Requests(env,["GET "+b3ModelsPersonal]);
+    assert.equal(env.startCalls.length,0);
+  }
+  {
+    const env=createB3Env({apiMap:{
+      "GET /backend-api/me":{status:200,body:{id:"display-a",name:"Fixture"}},
+      ["GET "+b3ModelsPersonal]:{status:200,body:stage2Catalog},
+    }});
+    const result=await env.driver.status();
+    assert.equal(result.account.account_id,"account-a");
+    assertB3Requests(env,["GET /backend-api/me","GET "+b3ModelsPersonal]);
+    assert.equal(env.startCalls.length,0);
+  }
+  {
+    const chat="cold-chat";
+    const coldGraph=b3Graph({chat,project:null});
+    coldGraph.mapping.r={id:"r",parent:null,message:null};
+    coldGraph.mapping.u.parent="r";
+    const env=createB3Env({apiMap:{
+      [`GET /backend-api/conversation/${chat}/stream_status`]:{status:200,body:{status:"COMPLETE"}},
+      [`GET /backend-api/conversation/${chat}`]:{status:200,body:coldGraph},
+    }});
+    const recovered=await env.driver.observeChat({lane_id:"b3-cold-lane",chat_id:chat,account_id:"account-a",
+      project_id:null,user_message_id:"u",parent_message_id:"r"});
+    assert.equal(recovered.state,"settled");
+    assert.equal(recovered.lane_id,"b3-cold-lane");
+    assertB3Requests(env,[`GET /backend-api/conversation/${chat}/stream_status`,`GET /backend-api/conversation/${chat}`]);
+    assert.equal(env.startCalls.length,0);
+  }
+});
+
+test("B3 in-flight coalescing shares identical scoped graph and catalog paths only", async () => {
+  const graphEnv=createB3Env({apiMap:{["GET /backend-api/conversation/stage2-chat"]:{status:200,body:b3Graph()}}});
+  const graphs=await Promise.all([1,2].map(()=>graphEnv.driver.readChat({chat_id:"stage2-chat",verify_account:true,expected_account_id:"account-a"})));
+  assert.ok(graphs.every(result=>result.state==="ok"));
+  assertB3Requests(graphEnv,["GET /backend-api/conversation/stage2-chat"]);
+
+  // Distinct account scopes never coalesce in-flight reads.
+  const isoCalls=[];
+  const isoEnv=createMockEnv({electron:true,nativeIdentity:()=>null,
+    afterBackendCall:(url,opts)=>isoCalls.push([url,opts.headers?.["X-OpenAI-Expected-Account-Id"]]),apiMap:{
+      "GET /backend-api/conversation/stage2-chat":{status:200,body:opts=>b3Graph({
+        chat:"stage2-chat",project:opts.headers?.["X-OpenAI-Expected-Account-Id"]==="account-b"?"project-b":"project-a"
+      })},
+    }});
+  const [r1,r2]=await Promise.all([
+    isoEnv.driver.readChat({chat_id:"stage2-chat",verify_account:true,expected_account_id:"account-a"}),
+    isoEnv.driver.readChat({chat_id:"stage2-chat",verify_account:true,expected_account_id:"account-b"}),
+  ]);
+  assert.equal(r1.state,"ok");
+  assert.equal(r2.state,"ok");
+  assert.equal(r1.gizmo_id,"project-a");
+  assert.equal(r2.gizmo_id,"project-b");
+  assert.deepEqual(isoCalls,[["/backend-api/conversation/stage2-chat","account-a"],["/backend-api/conversation/stage2-chat","account-b"]]);
+
+  const catalogEnv=createB3Env({apiMap:{
+    ["GET "+b3ModelsPersonal]:{status:200,body:stage2Catalog},
+    ["GET "+b3ModelsProject]:{status:200,body:stage2Catalog},
+  }});
+  const results=await Promise.all([
+    catalogEnv.driver.sendMessage({lane_id:"b3-personal-1",prompt:"one",wait_ms:1000}),
+    catalogEnv.driver.sendMessage({lane_id:"b3-personal-2",prompt:"two",wait_ms:1000}),
+    catalogEnv.driver.sendMessage({lane_id:"b3-project",project_id:"project-a",prompt:"three",wait_ms:1000}),
+  ]);
+  assert.ok(results.every(result=>result.state==="settled"));
+  assertB3Requests(catalogEnv,["GET "+b3ModelsPersonal,"GET "+b3ModelsProject]);
+  assert.equal(catalogEnv.startCalls.length,3);
+});
+
 test("stage2 explicit native intent needs no catalog; latest omission uses scoped picker, not slug order", async () => {
   let time=100000;
   const calls=[];
