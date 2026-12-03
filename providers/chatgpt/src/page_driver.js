@@ -415,14 +415,14 @@
 
   function apiFetch(path, options = {}, timeoutMs = 15000) {
     const method = (options.method || "GET").toUpperCase();
-    const exempt = path === "/me" || path === "/stop_conversation";
+    const scope = options.headers?.["X-OpenAI-Expected-Account-Id"];
+    const exempt = path === "/stop_conversation" || (path === "/me" && !scope);
     if (path !== "/stop_conversation" && Date.now() < retryAfterUntil) {
       return Promise.resolve({
         ok: false, status: 429, error: "backend_http_429", json: null,
         text: "Retry-After cooldown", retry_after: String(remainingRetryAfterSecs()),
       });
     }
-    const scope = options.headers?.["X-OpenAI-Expected-Account-Id"];
     const coalesce = method === "GET" && options.body == null &&
       (!options.headers || Object.keys(options.headers).length === 1 && scope) &&
       (/^\/conversation\/[^/]+$/.test(path) ||
@@ -2734,23 +2734,19 @@
     const { accounts, error } = memberships || await accountMemberships();
     if (error) return error;
     const candidates = accounts.filter(account => !account.is_deactivated && account.can_access_with_session !== false);
-    const results = await Promise.all(candidates.map(async ({id}) => {
+    let verifiedId = null;
+    for (const {id} of candidates) {
       const scoped = await apiFetch("/me", accountScope(id));
-      return {id, scoped};
-    }));
-    const limited = results.find(({scoped}) => !scoped.ok && (scoped.status === 429 || scoped.retry_after));
-    if (limited) return backendFailure(limited.scoped);
-    const verified = [];
-    for (const {id, scoped} of results) {
       // Only the AppHost's typed pre-request guard proves a nonmatching pin.
-      if (!scoped.ok && scoped.status === 409 && scoped.native_error_code === "account_changed") continue;
+      if (!scoped.ok && scoped.status === 409 && scoped.native_error_code === "account_changed" && !scoped.retry_after) continue;
       if (!scoped.ok) return backendFailure(scoped);
       if (scoped.json?.id !== userId || (scoped.json.account_id != null && scoped.json.account_id !== id)) {
         return backendFailure(scoped, "pinned_account_unavailable", "scoped account identity is missing or inconsistent");
       }
-      verified.push(id);
+      if (verifiedId !== null) return {id: null};
+      verifiedId = id;
     }
-    return {id:verified.length === 1 ? verified[0] : null};
+    return {id: verifiedId};
   }
 
   function connectorHeaders(accountId, sku) {

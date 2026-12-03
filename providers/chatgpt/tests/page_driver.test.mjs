@@ -954,6 +954,112 @@ test("membership resolves an absent native account, never substitutes a display 
   assert.equal(env.startCalls.length,1);
 });
 
+test("scoped membership probes are sequential and stop on the second positive match", async () => {
+  let guardIndex=0, inFlight=0, peak=0;
+  const guardAccounts=["a","b","c"];
+  const scopedRequests=[], releases=[], arrivalWaiters=[];
+  const waitForScopedRequest=()=>new Promise(resolve=>arrivalWaiters.push(resolve));
+  const env=createMockEnv({electron:true,nativeGuard:()=>guardAccounts[guardIndex++] ?? null,nativeIdentity:()=>null,
+    afterBackendCall:(url,options)=>{
+      if(url!=="/backend-api/me") return;
+      const scope=options.headers?.["X-OpenAI-Expected-Account-Id"];
+      if(!scope) return;
+      scopedRequests.push(scope);
+      inFlight++;
+      peak=Math.max(peak,inFlight);
+      arrivalWaiters.shift()?.();
+      return new Promise(resolve=>releases.push(()=>{inFlight--;resolve();}));
+    },apiMap:{
+    "GET /backend-api/me":{status:200,body:{id:"user-pinned"}},
+    "GET /backend-api/accounts/check/v4-2023-04-27":{status:200,body:{accounts:{
+      a:{account:{}},b:{account:{}},c:{account:{}},
+    }}},
+  }});
+  const first=waitForScopedRequest();
+  const resultPromise=env.driver.sendMessage({project_id:"g-p-pinned",prompt:"fixture",wait_ms:1000});
+  await first;
+  assert.deepEqual(scopedRequests,["a"]);
+  assert.equal(inFlight,1);
+
+  const second=waitForScopedRequest();
+  releases.shift()();
+  await second;
+  assert.deepEqual(scopedRequests,["a","b"]);
+  assert.equal(inFlight,1);
+
+  releases.shift()();
+  const result=await resultPromise;
+  assert.equal(peak,1);
+  assert.equal(result.error,"pinned_account_unavailable");
+  assert.equal(result.executed,false);
+  assert.deepEqual(scopedRequests,["a","b"],"the third membership candidate must not be probed");
+  assert.equal(env.startCalls.length,0);
+});
+
+test("scoped membership stops on its first backend 429 and preserves Retry-After", async () => {
+  const requestLog=[];
+  let apiMap;
+  apiMap={
+    "GET /backend-api/me":{status:200,body:options=>{
+      if(!options.headers?.["X-OpenAI-Expected-Account-Id"]) {
+        apiMap["GET /backend-api/me"]={status:429,headers:{"retry-after":"17"},body:{error:"limited"}};
+        return {id:"user-pinned"};
+      }
+      return {id:"user-pinned"};
+    }},
+    "GET /backend-api/accounts/check/v4-2023-04-27":{status:200,body:{accounts:{
+      a:{account:{}},b:{account:{}},c:{account:{}},
+    }}},
+  };
+  const env=createMockEnv({electron:true,nativeGuard:()=>"a",nativeIdentity:()=>null,
+    afterBackendCall:(url,options)=>{
+      if(url==="/backend-api/me") requestLog.push(options.headers?.["X-OpenAI-Expected-Account-Id"] || "unscoped");
+    },apiMap});
+  const result=await env.driver.sendMessage({prompt:"fixture",wait_ms:1000});
+  assert.equal(result.error,"backend_http_429");
+  assert.equal(result.retry_after,"17");
+  assert.deepEqual(requestLog,["unscoped","a"]);
+  assert.deepEqual(env.guardRejects,[]);
+  assert.equal(env.startCalls.length,0);
+});
+
+test("scoped membership shares read admission after earlier reads spend tokens", async () => {
+  const requestLog=[], paths=[];
+  const apiMap={
+    "GET /backend-api/me":{status:200,body:options=>{
+      const scope=options.headers?.["X-OpenAI-Expected-Account-Id"];
+      requestLog.push(scope || "unscoped");
+      return {id:"user-pinned"};
+    }},
+    "GET /backend-api/accounts/check/v4-2023-04-27":{status:200,body:{accounts:{personal:{account:{}},workspace:{account:{}}}}},
+  };
+  for(let i=0;i<4;i++) {
+    apiMap[`GET /backend-api/conversation/budget-spend-${i}`]={status:200,body:stage2Graph()};
+  }
+  const env=createMockEnv({electron:true,nativeGuard:()=>"workspace",nativeIdentity:()=>null,
+    afterBackendCall:url=>paths.push(url),apiMap});
+  for(let i=0;i<4;i++) {
+    const read=await env.driver.readChat({chat_id:`budget-spend-${i}`,expected_account_id:"workspace"});
+    assert.equal(read.state,"ok");
+  }
+  const result=await env.driver.sendMessage({project_id:"g-p-pinned",prompt:"fixture",wait_ms:1000});
+  assert.equal(result.error,"local_rate_limit");
+  assert.equal(typeof result.retry_after,"string",JSON.stringify(result));
+  assert.deepEqual(requestLog,["unscoped"],"the scoped /me must be rejected before HTTP after pre-spending the read budget");
+  assert.deepEqual(paths,[
+    "/backend-api/conversation/budget-spend-0",
+    "/backend-api/conversation/budget-spend-1",
+    "/backend-api/conversation/budget-spend-2",
+    "/backend-api/conversation/budget-spend-3",
+    "/backend-api/me",
+    "/backend-api/accounts/check/v4-2023-04-27",
+  ]);
+  assert.equal(env.startCalls.length,0);
+  const limitedRead=await env.driver.readChat({chat_id:"budget-limited",expected_account_id:"workspace"});
+  assert.equal(limitedRead.error,"local_rate_limit");
+  assert.equal(limitedRead.retry_after,result.retry_after,"the scoped failure must preserve the exact limiter retry_after");
+});
+
 test("streaming publishes AppHost thought headings, titles, recaps, commentary, revisions, and answers cleanly", async () => {
   let callbacks;
   let ready;
