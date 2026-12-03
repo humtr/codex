@@ -782,6 +782,11 @@
     return slug?.replace(/-(instant|thinking)$/, "").replace(/-t-mini$/, "-mini");
   }
 
+  function provenVariantLane(slug) {
+    return typeof slug !== "string" ? null : slug.endsWith("-instant") ? "instant" :
+      slug.endsWith("-thinking") || slug.endsWith("-t-mini") ? "thinking" : null;
+  }
+
   // Keep the native picker selection as a model/lane/effort tuple. Model
   // defaults are preferences, not evidence that an effort is available.
   function pickerSelection(catalog, models, {family, lane, effort, latest = false, utility = false}) {
@@ -837,12 +842,22 @@
     if (!normalized.ok) return {error: "invalid_reasoning_effort", detail: normalized.detail};
     const unavailable = detail => ({error: "model_selection_unavailable", detail});
     if (!model && chatId) return unavailable("existing conversation has no verified selected model");
-    const family = explicit && !/-(instant|thinking|t-mini|pro|wm)$|^(auto|research)$/.test(explicit);
-    if (!effort && family && explicit === modelFamily(prior.model)) model = prior.model;
-    if (!effort && model === prior.model && model !== "auto") effort = prior.effort;
-    if (!opts.utility && model && !(family && model === explicit && model !== prior.model)) {
-      return {model, effort};
+    const isVirtualFamily = slug => Boolean(slug && !/-(instant|thinking|t-mini|pro|wm)$|^(auto|research)$/.test(slug));
+    const lane = normalized.wire === "zero" ? "instant" : "thinking";
+    const priorLane = provenVariantLane(prior.model), priorFamily = priorLane && modelFamily(prior.model);
+    const family = isVirtualFamily(explicit);
+    const sameFamily = Boolean(priorLane && (explicit ? family && explicit === priorFamily : chatId));
+    const laneSwitch = Boolean(sameFamily && effort && lane !== priorLane);
+    if (!opts.utility) {
+      if (sameFamily && (!effort || !laneSwitch)) {
+        return {model: prior.model, effort: effort ?? (prior.model === "auto" ? null : prior.effort)};
+      }
+      if (!effort && model === prior.model && model !== "auto") effort = prior.effort;
+      if (model && !laneSwitch && !(family && model === explicit) && !(chatId && !explicit && effort && isVirtualFamily(prior.model))) {
+        return {model, effort};
+      }
     }
+    if (laneSwitch) model = priorFamily;
     const result = await apiFetch(modelPath(Boolean(projectId)), accountScope(accountId));
     const failure = modelCatalogFailure(result);
     if (failure) return failure;
@@ -854,15 +869,13 @@
       return preferred || choose({lane:"instant", latest:true, utility:true}) ||
         unavailable("no eligible utility instant model");
     }
-    const zero = normalized.wire === "zero";
-    const lane = zero ? "instant" : "thinking";
     if (!model) return choose({lane, effort:normalized.wire, latest:true}) ||
       unavailable("no eligible latest native picker selection");
     // A bare native slug that is not a synthesized family remains explicit.
     // The same canonicalization as the Core catalog identifies actual aliases.
     const variants = (Array.isArray(catalog.models) ? catalog.models : [])
       .filter(m => typeof m?.slug === "string" && m.slug !== model && modelFamily(m.slug) === model);
-    if (!variants.length && models.has(model)) return {model, effort};
+    if (!laneSwitch && !variants.length && models.has(model)) return {model, effort};
     const instantOnly = !effort && variants.length > 0 &&
       variants.every(m => m.slug.endsWith("-instant"));
     return choose({family:model, lane:instantOnly ? "instant" : lane, effort:normalized.wire}) ||

@@ -3090,6 +3090,77 @@ test("stage2 same-family omission retains prior native variant; explicit auto do
   assert.equal(env.startCalls.length,2);
 });
 
+test("stage2 same-family explicit effort reuses graph lane without models; switches use picker", async () => {
+  const catalog={models:[
+    {slug:"gpt-6-2-thinking",reasoning_type:"reasoning"},
+    {slug:"gpt-6-2-instant",reasoning_type:"none"},
+  ],versions:[{id:"current",intelligence_presets:[
+    {lane:"thinking",model_slug:"gpt-6-2-thinking",thinking_effort:"extended",preset_type:"available"},
+    {lane:"thinking",model_slug:"gpt-6-2-thinking",thinking_effort:"max",preset_type:"available"},
+    {lane:"instant",model_slug:"gpt-6-2-instant",preset_type:"available"},
+  ]}]};
+  const cases=[
+    {prior:"gpt-6-2-thinking",fields:{model:"gpt-6-2",reasoning_effort:"high"},model:"gpt-6-2-thinking",effort:"extended"},
+    {prior:"gpt-6-2-thinking",fields:{model:"gpt-6-2",reasoning_effort:"max"},model:"gpt-6-2-thinking",effort:"max"},
+    {prior:"gpt-6-2-thinking",fields:{reasoning_effort:"high"},model:"gpt-6-2-thinking",effort:"extended"},
+    {prior:"gpt-6-2-instant",fields:{model:"gpt-6-2",reasoning_effort:"none"},model:"gpt-6-2-instant"},
+    {prior:"gpt-6-2-instant",fields:{model:"gpt-6-2",reasoning_effort:"zero"},model:"gpt-6-2-instant"},
+    {prior:"gpt-6-2-thinking",fields:{model:"gpt-6-2",reasoning_effort:"none"},model:"gpt-6-2-instant",picker:true},
+    {prior:"gpt-6-2-thinking",fields:{reasoning_effort:"zero"},model:"gpt-6-2-instant",picker:true},
+    {prior:"gpt-6-2-instant",fields:{model:"gpt-6-2",reasoning_effort:"high"},model:"gpt-6-2-thinking",effort:"extended",picker:true},
+    {prior:"gpt-6-2-instant",fields:{reasoning_effort:"high"},model:"gpt-6-2-thinking",effort:"extended",picker:true},
+    {prior:"gpt-6-2",fields:{model:"gpt-6-2",reasoning_effort:"high"},model:"gpt-6-2-thinking",effort:"extended",picker:true},
+    {prior:"gpt-6-2",fields:{reasoning_effort:"high"},model:"gpt-6-2-thinking",effort:"extended",picker:true},
+  ];
+  for (const c of cases) {
+    const graph=stage2Graph();
+    graph.default_model_slug=c.prior;
+    graph.mapping.a.message.metadata={model_slug:c.prior,requested_model_slug:c.prior,thinking_effort:"max"};
+    const paths=[];
+    const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"account-a",userId:"display"}),nativeGuard:()=>"account-a",
+      preserveOmission:true,afterBackendCall:url=>paths.push(url),apiMap:{
+        "GET /backend-api/conversation/stage2-chat":{status:200,body:graph},
+        "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=true":{status:200,body:catalog},
+      }});
+    const result=await env.driver.sendMessage({...c.fields,chat_id:"stage2-chat",project_id:"project-a",
+      expected_account_id:"account-a",prompt:"continue",wait_ms:1000});
+    assert.equal(result.state,"settled",JSON.stringify(c));
+    assert.deepEqual(paths,c.picker ? ["/backend-api/conversation/stage2-chat","/backend-api/models?iim=false&include_icons=false&is_gizmo=true"] :
+      ["/backend-api/conversation/stage2-chat"],JSON.stringify(c));
+    assert.equal(env.startCalls.length,1,JSON.stringify(c));
+    assert.equal(env.startCalls[0].request.model,c.model,JSON.stringify(c));
+    assert.equal(env.startCalls[0].request.thinking_effort,c.effort,JSON.stringify(c));
+  }
+  // Native effort refusal on same-lane continuation preserves error without replay or extra reads.
+  const refuseGraph=stage2Graph();
+  refuseGraph.default_model_slug="gpt-6-2-thinking";
+  refuseGraph.mapping.a.message.metadata={model_slug:"gpt-6-2-thinking",requested_model_slug:"gpt-6-2-thinking"};
+  const refusePaths=[];
+  const refuseEnv=createMockEnv({electron:true,nativeIdentity:()=>({id:"account-a",userId:"display"}),nativeGuard:()=>"account-a",
+    preserveOmission:true,afterBackendCall:url=>refusePaths.push(url),apiMap:{
+      "GET /backend-api/conversation/stage2-chat":{status:200,body:refuseGraph},
+    },completionBehavior(){
+      throw Object.assign(Error("unsupported effort"),{responseStatus:400,errorCode:"invalid_reasoning_effort"});
+    }});
+  const refused=await refuseEnv.driver.sendMessage({model:"gpt-6-2",reasoning_effort:"ultra",chat_id:"stage2-chat",
+    project_id:"project-a",expected_account_id:"account-a",prompt:"continue",wait_ms:1000});
+  assert.equal(refused.state,"unknown");
+  assert.equal(refused.error,"invalid_reasoning_effort");
+  assert.equal(refuseEnv.startCalls.length,1);
+  assert.deepEqual(refusePaths,["/backend-api/conversation/stage2-chat"]);
+  // Bare-only catalog cannot bypass picker on a lane switch; non-family native slugs stay direct.
+  const bareEnv=createMockEnv({electron:true,nativeIdentity:()=>({id:"account-a",userId:"display"}),nativeGuard:()=>"account-a",
+    preserveOmission:true,apiMap:{
+      "GET /backend-api/conversation/stage2-chat":{status:200,body:refuseGraph},
+      "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=true":{status:200,body:{models:[{slug:"gpt-6-2"}],versions:[]}},
+    }});
+  const switched=await bareEnv.driver.sendMessage({reasoning_effort:"none",chat_id:"stage2-chat",
+    project_id:"project-a",expected_account_id:"account-a",prompt:"switch",wait_ms:1000});
+  assert.equal(switched.state,"rejected");
+  assert.equal(switched.error,"model_selection_unavailable");
+  assert.equal(bareEnv.startCalls.length,0);
+});
+
 test("stage2 canonical account pin stays unchanged at every project and send effect", async () => {
   let active="account-a", time=100000;
   const effects=[];
