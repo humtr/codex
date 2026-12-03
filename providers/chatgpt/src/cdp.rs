@@ -47,18 +47,6 @@ pub enum StreamEvent {
     ItemRemove {
         item_id: String,
     },
-    ToolCall {
-        #[serde(rename = "call_id")]
-        id: String,
-        name: String,
-        #[serde(default)]
-        namespace: Option<String>,
-        arguments: String,
-        #[serde(default)]
-        native_message_id: Option<String>,
-        #[serde(default)]
-        native_recipient: Option<String>,
-    },
 }
 
 /// Non-presentation identity events at the original dispatch boundary.
@@ -229,22 +217,6 @@ impl LaneSender {
                         q.committed_bytes -= serde_json::to_vec(&old).map_or(0, |b| b.len());
                     }
                 }
-                let event_bytes =
-                    serde_json::to_vec(&event).map_or(usize::MAX, |bytes| bytes.len());
-                if q.committed.len() >= MAX_LANE_COMMITTED_EVENTS
-                    || q.committed_bytes.saturating_add(event_bytes) > MAX_LANE_COMMITTED_BYTES
-                {
-                    q.overflowed = true;
-                    q.closed = true;
-                    q.committed.push_back(StreamEvent::Overflow);
-                    drop(q);
-                    self.shared.notify.notify_one();
-                    return false;
-                }
-                q.committed_bytes += event_bytes;
-                q.committed.push_back(event);
-            }
-            StreamEvent::ToolCall { .. } => {
                 let event_bytes =
                     serde_json::to_vec(&event).map_or(usize::MAX, |bytes| bytes.len());
                 if q.committed.len() >= MAX_LANE_COMMITTED_EVENTS

@@ -231,7 +231,6 @@ impl TurnAssembly {
                 self.upsert_text(item_id, item_kind, text, state);
             }
             StreamEvent::ItemRemove { item_id } => self.remove_mutable(&item_id),
-            StreamEvent::ToolCall { .. } => {}
         }
     }
 

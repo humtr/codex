@@ -622,43 +622,19 @@ mod tests {
                                 .and_then(Value::as_str)
                                 .map(ToOwned::to_owned)
                                 .unwrap_or_else(|| format!("{kind_str}_{idx}"));
-                            if kind_str == "tool_call" {
-                                StreamEvent::ToolCall {
-                                    id: snapshot["call_id"]
-                                        .as_str()
-                                        .unwrap_or("call_mock")
-                                        .to_owned(),
-                                    name: snapshot["name"].as_str().unwrap_or("tool").to_owned(),
-                                    namespace: snapshot
-                                        .get("namespace")
-                                        .and_then(Value::as_str)
-                                        .map(ToOwned::to_owned),
-                                    arguments: snapshot["arguments"]
-                                        .as_str()
-                                        .unwrap_or("{}")
-                                        .to_owned(),
-                                    native_message_id: snapshot["native_message_id"]
-                                        .as_str()
-                                        .map(str::to_owned),
-                                    native_recipient: snapshot["native_recipient"]
-                                        .as_str()
-                                        .map(str::to_owned),
+                            let item_kind = match kind_str {
+                                "reasoning" | "reasoning_summary" => {
+                                    StreamItemKind::ReasoningSummary
                                 }
-                            } else {
-                                let item_kind = match kind_str {
-                                    "reasoning" | "reasoning_summary" => {
-                                        StreamItemKind::ReasoningSummary
-                                    }
-                                    "commentary" => StreamItemKind::Commentary,
-                                    _ => StreamItemKind::Answer,
-                                };
-                                StreamEvent::ItemUpsert {
-                                    item_id,
-                                    item_kind,
-                                    text,
-                                    committed,
-                                    streamable: snapshot["streamable"].as_bool().unwrap_or(false),
-                                }
+                                "commentary" => StreamItemKind::Commentary,
+                                _ => StreamItemKind::Answer,
+                            };
+                            StreamEvent::ItemUpsert {
+                                item_id,
+                                item_kind,
+                                text,
+                                committed,
+                                streamable: snapshot["streamable"].as_bool().unwrap_or(false),
                             }
                         };
                         tx.send_nonblocking(event);
@@ -911,10 +887,13 @@ mod tests {
             "chat_id": "conv-sse-tool",
             "remote_head": "head-sse-tool",
             "assistant_text": "Checking files",
-            "tool_calls": [{
-                "id": "call_shell_1",
-                "name": "exec_command",
-                "arguments": "{\"cmd\":\"pwd\"}"
+            "test_snapshots": [{
+                "item_id": "mcp:termux-shell-exec",
+                "kind": "reasoning_summary",
+                "text": "Running TermuxShell.exec",
+                "committed": true,
+                "streamable": false,
+                "delay_ms": 0
             }]
         }));
         let router = build_router(
@@ -954,6 +933,38 @@ mod tests {
         assert!(sse.contains("event: response.output_text.delta\n"));
         assert!(!sse.contains("event: response.function_call_arguments.done\n"));
         assert!(sse.contains("event: response.completed\n"));
+
+        let events: Vec<Value> = sse
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+            .collect();
+        for (i, event) in events.iter().enumerate() {
+            assert_eq!(event["sequence_number"], i);
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event["type"] == "response.reasoning_summary_text.delta"
+                        && event["delta"] == "Running TermuxShell.exec"
+                })
+                .count(),
+            1,
+            "one normalized MCP progress observation from the native dispatch"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event["type"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("function_call"))
+                        || event["item"]["type"] == "function_call"
+                })
+                .count(),
+            0
+        );
 
         // Verify MCP single-turn dispatch omits local_function_signatures and appends MCP bridge guidance.
         let sent = driver.last_send.lock().unwrap().clone().unwrap();
@@ -2459,7 +2470,7 @@ wire_api = "responses"
             {"id": "thought:m1:2", "kind": "reasoning_summary", "text": "Inspecting 한국어 🚀 diff"},
             {"id": "commentary:m2", "kind": "commentary", "text": "Looking at src/main.rs now."},
             {"id": "answer:m3", "kind": "answer", "text": "  Preserved spaces\n다음 줄 OK  "},
-            {"id": "tool:call_1", "kind": "tool_call", "call_id": "call_1", "name": "exec_command", "arguments": "{\"cmd\":\"pwd\"}"}
+            {"id": "mcp:termux-shell-exec", "kind": "reasoning_summary", "text": "Running TermuxShell.exec"}
         ]);
         let reply = json!({
             "state": "settled",
@@ -2469,7 +2480,6 @@ wire_api = "responses"
             "items": settled_items,
             "assistant_text": "  Preserved spaces\n다음 줄 OK  ",
             "reasoning_summary": "Checking files\n\nInspecting 한국어 🚀 diff",
-            "tool_calls": [{"id": "call_1", "name": "exec_command", "arguments": "{\"cmd\":\"pwd\"}"}],
             "test_delay_ms": 0,
             "test_snapshots": [
                 {"item_id": "thought:m1:1", "kind": "reasoning_summary", "text": "Wrong draft heading", "committed": false},
@@ -2479,9 +2489,13 @@ wire_api = "responses"
                 {"item_id": "commentary:m2", "kind": "commentary", "text": "Looking at src/main.rs now.", "committed": true},
                 {"item_id": "answer:m3", "kind": "answer", "text": "", "committed": false},
                 {"item_id": "answer:m3", "kind": "answer", "text": "  Preserved spaces\n다음 줄 OK  ", "committed": true},
-                {"kind": "tool_call", "call_id": "call_1", "name": "exec_command", "arguments": "{\"cmd\":\"pwd\"}"}
+                {"item_id": "mcp:termux-shell-exec", "kind": "reasoning_summary", "text": "Running TermuxShell.exec", "committed": true, "streamable": false}
             ]
         });
+        assert!(serde_json::from_str::<crate::cdp::StreamEvent>(
+            r#"{"kind":"tool_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"pwd\"}"}"#
+        )
+        .is_err());
         let driver = MockDriver::new(reply);
         let sigs_input =
             json!([{"type": "function", "name": "exec_command", "parameters": {"type": "object"}}]);
@@ -2521,7 +2535,7 @@ wire_api = "responses"
             .unwrap()["response"]
             .clone();
 
-        // Check SSE delta concatenation matches final output text/summary & tool deduplication (exactly once).
+        // Check SSE delta concatenation includes normalized remote MCP progress.
         let rs_deltas: Vec<String> = events
             .iter()
             .filter(|ev| ev["type"] == "response.reasoning_summary_text.delta")
@@ -2531,7 +2545,8 @@ wire_api = "responses"
             rs_deltas,
             vec![
                 "Checking files".to_owned(),
-                "Inspecting 한국어 🚀 diff".to_owned()
+                "Inspecting 한국어 🚀 diff".to_owned(),
+                "Running TermuxShell.exec".to_owned()
             ]
         );
         let msg_deltas: Vec<String> = events
@@ -2548,7 +2563,12 @@ wire_api = "responses"
         );
         let fc_count = events
             .iter()
-            .filter(|ev| ev["type"] == "response.function_call_arguments.done")
+            .filter(|ev| {
+                ev["type"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("function_call"))
+                    || ev["item"]["type"] == "function_call"
+            })
             .count();
         assert_eq!(
             fc_count, 0,
