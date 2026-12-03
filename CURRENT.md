@@ -23,7 +23,7 @@ rollback target. The local canonical checkout is `~/prj/codex`.
 | Standalone Wrapper | `$PREFIX/bin/codex`, SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a` | 161 (local receipt) |
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
 | ChatGPT Provider | `0.1.0-cd3cb1e6` selected/running; previous `eb85b41c` (incompatible lower reader) | 92 |
-| codex-ext / cdx | `0.1.0-e99f1fe8` selected; previous `97dbb049` | 27 |
+| codex-ext / cdx | `0.1.0-a7306fe2` selected; previous `e99f1fe8` | 28 |
 | TermuxShell MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 20 |
 | TermuxCodex MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 15 |
 | TermuxChatGPT MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 12 |
@@ -63,7 +63,7 @@ retains its own earlier protection observations.
 | Codex MCP | `421df5f6d637d091810efc8970f5d21ded8a3d866c82a83fd2ebc695736297fd` |
 | ChatGPT MCP | `b1c991f694626800e1eb745f064f34aa1baf321a13763ad1ec0ef3bdbae0ae6c` |
 | Orch | `045298cbe27e990c1cf57648673e4b94abb329388506ada417ec9049553cfdcd` |
-| cdx | `0a8a99acce8f1137551a64c63330a279444ad430cf6e05fd8601fd13c75ff809` |
+| cdx | `b58e3df7df10f73175bc454643f45313d56f0bc58809029dfb2c0f0eb9bb301c` |
 | Tunnel | `56f17874180976c9beaa25490b33a20966d994fb03aee62e91641d871be52ded` |
 
 ### Unverified / Remaining Boundaries
@@ -80,6 +80,14 @@ fallback. Lower-reader rollback remains forbidden; no live downgrade was
 attempted. No legacy behavior is restored merely to satisfy an old gate.
 
 ## Recent Verified Evidence (Newest-First)
+
+- **2026-12-03 — Signed codex-ext sequence 28 published and activated.**
+  The [release workflow](https://github.com/humtr/codex/actions/runs/47071784561)
+  published `a7306fe2`. The device verified the signed archive and installed
+  `cdx -> codex-ext`. The installed launcher and official Core loaded the
+  intended configuration for `default` (4319), `janmori101` (4321), and
+  `szob` (4320) in read-only prompt-input checks. The previous signed
+  generation and the temporary local build were retained.
 
 - **2026-12-03 — W11 and D10 integrated in an isolated Provider candidate.**
   The candidate based on `77498e4b` combines scoped account/model admission
