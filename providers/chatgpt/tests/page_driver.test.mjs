@@ -984,7 +984,7 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
     summary, content: "PRIVATE_THOUGHT_BODY", finished,
   });
 
-  // 1. Input messages never leak; full reasoning (thoughts parts/summary+content, raw_cot, hidden, hide_all recap, analysis) is opened cleanly.
+  // 1. Input messages never leak; structured thoughts, raw_cot, hidden, hide_all recap, and bare analysis stay excluded.
   decoded(message("user-echo", { content_type: "text", parts: ["ECHO"] }), true);
   decoded(message("direct-parts", { content_type: "thoughts", parts: ["Direct thought line"] }, undefined, { status: "finished_successfully" }));
   decoded(message("raw", { content_type: "thoughts", thoughts: [thought("RAW_COT_HEADING", true)] },
@@ -1023,6 +1023,8 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   // 3. Commentary preamble kept distinct from final answer + Unicode/whitespace answer revisions.
   decoded(message("pre-1", { content_type: "text", parts: ["Step 1 preamble"] },
     { cot_version: "v5", is_thinking_preamble_message: true }, { channel: "commentary", status: "finished_successfully" }));
+  decoded(message("pre-2", { content_type: "text", parts: ["Step 1 preamble"] },
+    { cot_version: "v5", is_thinking_preamble_message: true }, { channel: "commentary", status: "finished_successfully" }));
   decoded(message("ans-1", { content_type: "text", parts: ["Draft A"] },
     undefined, { channel: "final", status: "in_progress" }));
   decoded(message("ans-1", { content_type: "text", parts: ["Replaced 한국어  text"] },
@@ -1033,16 +1035,19 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   const itemEvents = streamUpdates
     .filter((x) => x.kind === "item_upsert")
     .map((x) => [x.lane_id, x.item_id, x.item_kind, x.text, x.committed]);
+  assert.ok(!itemEvents.some((event) => event[1] === "analysis:analysis"));
+  assert.ok(!itemEvents.some((event) => event[1] === "thought:direct-parts"));
+  assert.ok(!streamUpdates.some((event) => event.kind === "item_upsert" &&
+    event.item_kind === "reasoning_summary" && event.item_id === "analysis:analysis"));
   // Before onComplete: only public progress and revisable answer snapshots.
   assert.deepEqual(itemEvents, [
-    ["lane", "thought:direct-parts", "reasoning_summary", "Direct thought line", true],
-    ["lane", "analysis:analysis", "reasoning_summary", "Full analysis reasoning", true],
     ["lane", "thought:think:1", "reasoning_summary", "**Step 1 heading**\nPRIVATE_THOUGHT_BODY", true],
     ["lane", "thought:think:2", "reasoning_summary", "**Checking files**\nPRIVATE_THOUGHT_BODY", true],
     ["lane", "thought:think:3", "reasoning_summary", "**Reviewing changes**\nLine A\nLine B", true],
     ["lane", "title:titled:0", "reasoning_summary", "Reading metadata title", true],
     ["lane", "recap:recap", "reasoning_summary", "Visible recap", true],
     ["lane", "commentary:pre-1", "commentary", "Step 1 preamble", true],
+    ["lane", "commentary:pre-2", "commentary", "Step 1 preamble", true],
     ["lane", "answer:live", "answer", "Draft A", false],
     ["lane", "answer:live", "answer", "Replaced 한국어  text", false],
     ["lane", "answer:live", "answer", "  Final 한국어 🚀 answer\nLine 2", false],
@@ -1054,23 +1059,24 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   assert.equal(settled.account_id, "acc-1");
   assert.ok(!JSON.stringify(settled).includes("ECHO"));
   assert.ok(!JSON.stringify(settled).includes("DUPLICATE_ON_UPDATE"));
+  assert.ok(!settled.items.some((item) => item.id === "analysis:analysis"));
+  assert.ok(!settled.items.some((item) => item.id === "thought:direct-parts"));
   assert.equal(settled.assistant_text, "  Final 한국어 🚀 answer\nLine 2");
   assert.deepEqual(
     JSON.parse(JSON.stringify(settled.items)).map((x) => [x.kind, x.text]),
     [
-      ["reasoning_summary", "Direct thought line"],
-      ["reasoning_summary", "Full analysis reasoning"],
       ["reasoning_summary", "**Step 1 heading**\nPRIVATE_THOUGHT_BODY"],
       ["reasoning_summary", "**Checking files**\nPRIVATE_THOUGHT_BODY"],
       ["reasoning_summary", "**Reviewing changes**\nLine A\nLine B"],
       ["reasoning_summary", "Reading metadata title"],
       ["reasoning_summary", "Visible recap"],
       ["commentary", "Step 1 preamble"],
+      ["commentary", "Step 1 preamble"],
       ["answer", "  Final 한국어 🚀 answer\nLine 2"],
     ]
   );
 
-  // Non-streaming push_events:false yields identical normalized items and deduplicates MCP progress.
+  // Non-streaming projection keeps each MCP call by source ID and ignores an identical same-ID revision.
   let nonStreamCallbacks;
   const nonStreamEnv = createMockEnv({
     apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "acc-1" } } },
@@ -1102,6 +1108,13 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
     update: {
       type: "message",
       conversationId: "conv-ns",
+      message: { id: "mcp2", author: { role: "assistant" }, recipient: "TermuxShell.termux_shell", content: { text: "{\"command\":\"ls\"}" }, status: "finished_successfully" },
+    },
+  });
+  nonStreamCallbacks.onDecodedEvent({
+    update: {
+      type: "message",
+      conversationId: "conv-ns",
       message: { id: "mcp1", author: { role: "assistant" }, recipient: "TermuxShell.termux_shell", content: { text: "{\"command\":\"ls\"}" }, status: "finished_successfully" },
     },
   });
@@ -1113,9 +1126,60 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
   assert.deepEqual(JSON.parse(JSON.stringify(nsSettled.items)), [
     { id: "thought:t1:1", kind: "reasoning_summary", text: "**Thinking step**\nPRIVATE_THOUGHT_BODY" },
     { id: "mcp:mcp1", kind: "reasoning_summary", text: "Running TermuxShell.termux_shell" },
+    { id: "mcp:mcp2", kind: "reasoning_summary", text: "Running TermuxShell.termux_shell" },
     { id: "answer:a1", kind: "answer", text: "Final NS" },
   ]);
   assert.equal(nonStreamEnv.streamUpdates.length, 0);
+});
+
+test("MCP progress distinguishes successful, failed, and unfinished results", async () => {
+  let callbacks;
+  let ready;
+  const started = new Promise((resolve) => { ready = resolve; });
+  const { driver, streamUpdates } = createMockEnv({
+    apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "acc-1" } } },
+    completionBehavior(args) { callbacks = args; ready(); return { streamRequestId: "stream-mcp-status" }; },
+  });
+  const result = driver.sendMessage({ lane_id: "lane-mcp-status", prompt: "test", push_events: true, wait_ms: 5000 });
+  await started;
+  const update = (message) => callbacks.onUpdate({
+    type: "message", conversationId: "conv-mcp-status", message,
+  });
+  update({ id: "mcp-request", author: { role: "assistant" }, recipient: "TermuxShell.termux_shell",
+    status: "finished_successfully", content: { content_type: "code", text: "SECRET_ARGUMENT" } });
+  update({ id: "mcp-complete", author: { role: "tool", name: "TermuxShell.termux_shell" },
+    status: "finished_successfully", metadata: { tool_response_metadata: { mcp_tool_result: { isError: false } } },
+    content: { content_type: "text", parts: ["SECRET_SUCCESS_OUTPUT"] } });
+  update({ id: "mcp-in-progress", author: { role: "tool", name: "TermuxShell.termux_shell" },
+    status: "in_progress", metadata: { tool_response_metadata: { mcp_tool_result: { isError: false } } },
+    content: { content_type: "text", parts: ["SECRET_UNFINISHED_OUTPUT"] } });
+  update({ id: "mcp-missing-status", author: { role: "tool", name: "TermuxShell.termux_shell" },
+    metadata: { tool_response_metadata: { call_tool_result: { isError: false } } },
+    content: { content_type: "text", parts: ["SECRET_UNQUALIFIED_OUTPUT"] } });
+  update({ id: "mcp-failed-message", author: { role: "tool", name: "TermuxShell.termux_shell" },
+    status: "finished_successfully", is_error: true,
+    metadata: { tool_response_metadata: { call_tool_result: { isError: false } } } });
+  update({ id: "mcp-failed-result", author: { role: "tool", name: "TermuxShell.termux_shell" },
+    status: "finished_successfully", metadata: { tool_response_metadata: { mcp_tool_result: { isError: true } } } });
+  update({ id: "mcp-failed-call-result", author: { role: "tool", name: "TermuxShell.termux_shell" },
+    status: "finished_successfully", metadata: { tool_response_metadata: { call_tool_result: { isError: true } } } });
+  callbacks.onComplete({ reason: "done" });
+
+  const settled = await result;
+  assert.equal(settled.state, "unknown");
+  const expected = [
+    ["mcp:mcp-request", "Running TermuxShell.termux_shell"],
+    ["mcp:mcp-complete", "Completed TermuxShell.termux_shell"],
+    ["mcp:mcp-failed-message", "Failed TermuxShell.termux_shell"],
+    ["mcp:mcp-failed-result", "Failed TermuxShell.termux_shell"],
+    ["mcp:mcp-failed-call-result", "Failed TermuxShell.termux_shell"],
+  ];
+  assert.deepEqual(streamUpdates.filter((event) => event.kind === "item_upsert" && event.item_kind === "reasoning_summary")
+    .map((event) => [event.item_id, event.text]), expected);
+  assert.ok(streamUpdates.filter((event) => event.kind === "item_upsert" && event.item_kind === "reasoning_summary")
+    .every((event) => event.committed));
+  assert.ok(!JSON.stringify(streamUpdates).includes("SECRET_"));
+  assert.ok(!streamUpdates.some((event) => event.item_id === "mcp:mcp-in-progress" || event.item_id === "mcp:mcp-missing-status"));
 });
 
 test("MCP single-turn preserves developer role, one-turn metadata, hidden user preamble, and rejects legacy tool role", async () => {
@@ -1394,7 +1458,7 @@ test("live eligible snapshots grow before completion and retain revised settled 
   update("r", "analysis", "Looking now", "finished_successfully");
   for (const text of ["한", "한국어", "한국어 🚀"]) update("a", "final", text);
   const live = streamUpdates.filter((e) => e.streamable && !e.committed);
-  assert.deepEqual(live.filter((e) => e.item_kind === "reasoning_summary").map((e) => e.text), ["Looking", "Looking now"]);
+  assert.deepEqual(live.filter((e) => e.item_kind === "reasoning_summary").map((e) => e.text), []);
   assert.deepEqual(live.filter((e) => e.item_kind === "answer").map((e) => e.text), ["한", "한국어", "한국어 🚀"]);
   update("a", "final", "rewritten", "finished_successfully");
   callbacks.onComplete({ reason: "done", usage: { input_tokens: 12, output_tokens: 3 } });

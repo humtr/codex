@@ -1199,7 +1199,12 @@
   }
 
   function extractMcpProgressLabel(msg) {
-    if (!msg || typeof msg !== "object") return null;
+    if (!msg || typeof msg !== "object" ||
+        msg.metadata?.is_visually_hidden_from_conversation ||
+        msg.metadata?.is_visually_hidden_reasoning_group ||
+        msg.metadata?.summary_type === "raw_cot" ||
+        msg.metadata?.clientOnlyMessage != null ||
+        (msg.metadata && Object.hasOwn(msg.metadata, "post_response_feedback"))) return null;
     const role = msg.author?.role;
     const sdk = msg.metadata?.chatgpt_sdk;
     const trm = msg.metadata?.tool_response_metadata;
@@ -1212,7 +1217,7 @@
           recip.includes("/"));
       if (!isMcpRecip) return null;
       const name = formatMcpToolName(recip);
-      return name ? `Running ${name}` : null;
+      return name ? `Running ${name}` : "";
     }
     if (role === "tool") {
       const nameRaw =
@@ -1223,8 +1228,12 @@
         Boolean(sdk || trm?.mcp_tool_result || trm?.call_tool_result) ||
         /termux|asdk_app_|connector|mcp/i.test(nameRaw);
       if (!isMcpTool) return null;
+      if (msg.status !== "finished_successfully") return "";
       const name = formatMcpToolName(nameRaw) || "MCP tool";
-      return `Completed ${name}`;
+      const failed = msg.is_error === true || messageError(msg) ||
+        trm?.mcp_tool_result?.isError === true ||
+        trm?.call_tool_result?.isError === true;
+      return `${failed ? "Failed" : "Completed"} ${name}`;
     }
     return null;
   }
@@ -2168,38 +2177,6 @@
       }
     };
 
-    const committedReasoningTexts = new Set();
-    const committedReasoningHeadings = new Set();
-    const extractReasoningHeading = (text) => {
-      if (typeof text !== "string") return "";
-      const firstLine = text.split("\n", 1)[0].trim();
-      const bold = firstLine.match(/^\*\*(.+?)\*\*$/);
-      return (bold ? bold[1] : firstLine).trim();
-    };
-    const noteCommittedReasoning = (text, headingHint = null) => {
-      const norm = typeof text === "string" ? text.trim() : "";
-      if (norm) {
-        committedReasoningTexts.add(norm);
-        const h = extractReasoningHeading(norm);
-        if (h) committedReasoningHeadings.add(h);
-      }
-      if (typeof headingHint === "string" && headingHint.trim()) {
-        committedReasoningHeadings.add(headingHint.trim());
-      }
-    };
-    const isDuplicateReasoning = (text, headingHint = null) => {
-      const norm = typeof text === "string" ? text.trim() : "";
-      if (!norm) return true;
-      if (committedReasoningTexts.has(norm)) return true;
-      if (!norm.includes("\n") && committedReasoningHeadings.has(extractReasoningHeading(norm))) {
-        return true;
-      }
-      if (headingHint && !norm.includes("\n") && committedReasoningHeadings.has(headingHint.trim())) {
-        return true;
-      }
-      return false;
-    };
-
     const preserveText = opts.preserve_text === true;
     const submittedInputs = new Map();
     for (const [index, msg] of requestPayload.messages.entries())
@@ -2239,8 +2216,6 @@
       } : { kind: "item_remove", item_id: "answer:live" });
     };
     const latchContradiction = () => { evidenceContradicted = true; publishAnswerSnapshot(); };
-    const releasedCommentary = new Set();
-
     const publishProgress = (item) =>
       emitStream({
         kind: "item_upsert",
@@ -2255,7 +2230,6 @@
       if (!item || item.committed) return;
       if (item.streamable && commitStreamable) {
         item.committed = true;
-        if (item.kind === "reasoning_summary") noteCommittedReasoning(item.text);
         publishProgress(item);
       } else {
         turn.items.delete(item.id);
@@ -2267,18 +2241,9 @@
       const text = truncate(rawText);
       const existing = turn.items.get(itemId);
       if (existing?.committed) return;
-      if (!text) {
+      if (!text.trim()) {
         removeDraft(existing);
         return;
-      }
-      if (itemKind === "reasoning_summary" && !existing && isDuplicateReasoning(text)) return;
-      if (itemKind === "commentary" && committed) {
-        const norm = text.trim();
-        if (!norm || releasedCommentary.has(norm)) {
-          removeDraft(existing);
-          return;
-        }
-        releasedCommentary.add(norm);
       }
       const extendsPrior = existing?.kind === itemKind && text.startsWith(existing.text);
       if (existing?.streamable && (!extendsPrior || (!eligible && !committed))) {
@@ -2294,7 +2259,6 @@
       }
       const item = { id: itemId, kind: itemKind, text, committed: Boolean(committed), streamable, sourceMessageId };
       turn.items.set(itemId, item);
-      if (committed && itemKind === "reasoning_summary") noteCommittedReasoning(text);
       publishProgress(item);
     };
 
@@ -2388,7 +2352,7 @@
         // An excluded revision must not be promoted from an existing draft.
         // Already published, committed progress is append-only (Stage 3).
         for (const item of turn.items.values()) {
-          if (["mcp", "analysis", "recap", "commentary", "thought"].some(k => item.id === `${k}:${msgKey}`) ||
+          if (["mcp", "recap", "commentary", "thought"].some(k => item.id === `${k}:${msgKey}`) ||
               ["thought", "title"].some(k => item.id.startsWith(`${k}:${msgKey}:`))) {
             removeDraft(item, false);
           }
@@ -2397,8 +2361,8 @@
       }
 
       const mcpProgress = extractMcpProgressLabel(msg);
-      if (mcpProgress) {
-        if (msg.author?.role === "assistant" || msgCommitted) {
+      if (mcpProgress !== null) {
+        if (mcpProgress) {
           upsertProgressItem(`mcp:${msgKey}`, "reasoning_summary", mcpProgress, msgCommitted, true, msgKey);
         }
         return;
@@ -2427,10 +2391,9 @@
           }
         } else {
           const direct = formatThoughtEntry({ summary: content.summary, content: content.content, chunks: content.chunks });
-          const fallback = direct || (extractRawPartsText(msg) || "").trim();
-          if (fallback) {
+          if (direct) {
             emittedThought = true;
-            upsertProgressItem(`thought:${msgKey}`, "reasoning_summary", fallback, msgCommitted, true, msgKey);
+            upsertProgressItem(`thought:${msgKey}`, "reasoning_summary", direct, msgCommitted, true, msgKey);
           }
         }
         if (!emittedThought) {
@@ -2451,14 +2414,7 @@
         return;
       }
 
-      if (msg.channel === "analysis") {
-        if (!canExposeReasoning(msg) || msg.author?.role !== "assistant") return;
-        const analysisText = extractRawPartsText(msg);
-        if (analysisText && analysisText.trim()) {
-          upsertProgressItem(`analysis:${msgKey}`, "reasoning_summary", analysisText.trim(), msgCommitted, true, msgKey);
-        }
-        return;
-      }
+      if (msg.channel === "analysis") return;
 
       if (canExposeReasoning(msg)) {
         const titles = extractVisibleReasoningTitles(msg);
@@ -2541,14 +2497,14 @@
     const settleItems = (evidence, proof) => {
       const provedIds = new Set(evidence.slice(0, proof.index >= 0 ? proof.index + 1 : evidence.length).map(([id]) => id));
       for (const item of Array.from(turn.items.values())) {
-        if (!item.committed && item.kind !== "answer") {
-          if (!item.sourceMessageId || provedIds.has(item.sourceMessageId)) {
-            item.committed = true;
-            if (item.kind === "reasoning_summary") noteCommittedReasoning(item.text);
-            publishProgress(item);
-          } else {
-            removeDraft(item, false);
-          }
+        if (item.kind === "answer") continue;
+        const inSlice = !item.sourceMessageId || provedIds.has(item.sourceMessageId);
+        if (!inSlice) {
+          if (item.committed) turn.items.delete(item.id);
+          else removeDraft(item, false);
+        } else if (!item.committed) {
+          item.committed = true;
+          publishProgress(item);
         }
       }
       const rawAnswers = orderedAnswers(proof.index >= 0 ? evidence.slice(0, proof.index + 1) : evidence);
