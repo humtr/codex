@@ -2369,7 +2369,11 @@
       if (submittedIndex >= 0) {
         const submitted = requestPayload.messages[submittedIndex];
         const predecessor = requestPayload.messages[submittedIndex - 1]?.id ?? turn.parentMessageId;
-        if (msg.author?.role !== submitted.author.role || incompleteMessage(msg) ||
+        const role = msg.author?.role;
+        const hiddenDeveloperEcho = submitted.author.role === "developer" && role === "system" &&
+          submitted.metadata?.is_visually_hidden_from_conversation === true &&
+          msg.metadata?.is_visually_hidden_from_conversation === true;
+        if ((role !== submitted.author.role && !hiddenDeveloperEcho) || incompleteMessage(msg) ||
             isPublicUser(msg) !== isPublicUser(submitted) ||
             (id === turn.userMessageId && !isPublicMessage(msg)) ||
             (hint !== null && (hint === id || hint !== predecessor))) {

@@ -148,10 +148,11 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     that terminal. Both live and recovered outcomes end the original segment
     at the next non-hidden user, using the latest visibility of that ID.
     Submitted input IDs are known placement nodes, not post-anchor
-    evidence. An ordinary revision of any submitted input must retain its
-    role, public-user classification and exact submitted predecessor when
-    a parent hint is supplied; the original user must remain publicly
-    eligible. An unqualified revision leaves unresolved evidence; it
+    evidence. Match ordinary input revisions to the submitted role,
+    public-user classification and exact predecessor when a parent hint is
+    supplied. Native can echo a hidden submitted developer as a hidden
+    system record under that exact input ID. The original user must remain
+    publicly eligible. An unqualified revision leaves unresolved evidence; it
     cannot supply an answer or be silently discarded to prove completion.
     An ordinary update confirming the exact original user can qualify a
     preceding sequence of otherwise unanchored, hidden, successfully

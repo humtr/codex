@@ -4866,3 +4866,31 @@ test("native startup system record stays outside a confirmed original input", as
     }
   }
 });
+
+test("native Core echoes a submitted developer as hidden system input", async () => {
+  const nativeCandidate={parent_message_id:"core-parent",messages:[
+    {id:"core-developer",role:"developer",parts:["private developer prelude"]},
+    {id:"core-context",role:"user",hidden:true,parts:["private context"]},
+    {id:"core-user",role:"user",parts:["original request"]},
+  ]};
+  const startup=deliveryMessage("core-startup", {author:{role:"system"},channel:null,
+    end_turn:null,metadata:{is_visually_hidden_from_conversation:true}});
+  const outputContext={...startup,id:"core-output-context",metadata:{
+    ...startup.metadata,parent_id:"core-user"}};
+  const final={...deliveryTerminal,metadata:{parent_id:outputContext.id}};
+  const updates=(request, hidden=true) => {
+    const [developer,context,user]=request.messages;
+    return [startup,{...developer,author:{role:"system"},status:"finished_successfully",
+      metadata:{...developer.metadata,is_visually_hidden_from_conversation:hidden}},
+    {...context,status:"finished_successfully"},{...user,status:"finished_successfully"},
+    outputContext,final];
+  };
+  for (const preserveText of [false,true]) {
+    const h=await deliveryProjection(updates,{nativeCandidate,preserveText,graphMessages:[outputContext,final]});
+    assertDeliveryOutput(h,"qualified-final",final.id);
+    assert.ok(!h.events.some(e=>e.text?.includes("private developer prelude")));
+    const wrong=await deliveryProjection(request=>updates(request,false),{nativeCandidate,preserveText,graphMessages:[]});
+    assert.equal(wrong.live.state,"unknown");
+    assert.ok(!wrong.events.some(e=>e.item_kind==="answer"&&e.committed));
+  }
+});
