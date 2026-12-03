@@ -45,6 +45,8 @@ fn project(input: &str, streaming: bool) -> String {
     let mut parser = Parser {
         source: input,
         pos: 0,
+        streaming,
+        frame_margin: None,
         locals: Vec::new(),
         repeat_budget: 256,
         repeat_bytes: 1024 * 1024,
@@ -624,6 +626,12 @@ fn tag_boundary(s: &str) -> bool {
     s.starts_with(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
 }
 
+fn line_margin(source: &str, pos: usize) -> (usize, bool) {
+    let line = source[..pos].rsplit('\n').next().unwrap_or("");
+    let spaces = line.len() - line.trim_start_matches(' ').len();
+    (spaces, spaces < line.len())
+}
+
 fn html_void(name: &str) -> bool {
     matches!(
         name,
@@ -676,6 +684,11 @@ enum Context {
     Svg,
 }
 
+type MarkerPeek = Result<Option<(usize, usize, usize)>, ()>;
+const EACH_MARKERS: &[(&str, bool)] = &[("{/each}", false), ("{:else}", false)];
+const EACH_CLOSE: &[(&str, bool)] = &[("{/each}", false)];
+const IF_MARKERS: &[(&str, bool)] = &[("{/if}", false), ("{:else", true)];
+
 fn attrs(mut s: &str, locals: &Locals, budget: &mut usize) -> Vec<(String, Value)> {
     let mut result = Vec::new();
     loop {
@@ -719,6 +732,8 @@ fn attrs(mut s: &str, locals: &Locals, budget: &mut usize) -> Vec<(String, Value
 struct Parser<'a> {
     source: &'a str,
     pos: usize,
+    streaming: bool,
+    frame_margin: Option<usize>,
     locals: Locals,
     repeat_budget: usize,
     repeat_bytes: usize,
@@ -734,6 +749,77 @@ impl<'a> Parser<'a> {
         self.pos += n;
         vec![Node::Text(text)]
     }
+
+    fn enter_frame(&mut self, opener_pos: usize) -> Option<usize> {
+        let (spaces, inline) = line_margin(self.source, opener_pos);
+        let next = if inline {
+            self.frame_margin.unwrap_or(0).max(spaces)
+        } else {
+            spaces
+        };
+        self.frame_margin.replace(next)
+    }
+
+    fn peek_frame_marker(&self, markers: &[(&str, bool)]) -> MarkerPeek {
+        let s = self.rest();
+        let at_line_start = self.pos == 0 || self.source.as_bytes()[self.pos - 1] == b'\n';
+        let prefix_len = if at_line_start {
+            let padding = s.bytes().take_while(|b| *b == b' ').count();
+            if padding > self.frame_margin.unwrap_or(0) {
+                return Ok(None);
+            }
+            padding
+        } else {
+            0
+        };
+        let candidate = &s[prefix_len..];
+        if self.pos + prefix_len > 0 && self.source.as_bytes()[self.pos + prefix_len - 1] == b'\\' {
+            let slashes = self.source[..self.pos + prefix_len]
+                .bytes()
+                .rev()
+                .take_while(|b| *b == b'\\')
+                .count();
+            if slashes % 2 == 1 {
+                return Ok(None);
+            }
+        }
+        for (index, (marker, branch)) in markers.iter().enumerate() {
+            if *branch && candidate.starts_with("{:else") {
+                let Some(len) = balanced(candidate) else {
+                    return if self.streaming { Err(()) } else { Ok(None) };
+                };
+                let directive = &candidate[1..len - 1];
+                return if directive == ":else" || directive.strip_prefix(":else if ").is_some() {
+                    Ok(Some((index, prefix_len, len)))
+                } else {
+                    Ok(None)
+                };
+            }
+            if candidate.starts_with(marker) {
+                return Ok(Some((index, prefix_len, marker.len())));
+            }
+            if self.streaming && !candidate.is_empty() && marker.starts_with(candidate) {
+                return Err(());
+            }
+        }
+        Ok(None)
+    }
+
+    fn nodes_until(
+        &mut self,
+        depth: usize,
+        context: Context,
+        markers: &[(&str, bool)],
+    ) -> Option<(Vec<Node>, usize, usize, usize)> {
+        let mut nodes = Vec::new();
+        loop {
+            if let Some((index, prefix, len)) = self.peek_frame_marker(markers).ok()? {
+                return Some((nodes, index, prefix, len));
+            }
+            append_nodes(&mut nodes, self.unit(depth, context)?);
+        }
+    }
+
     fn unit(&mut self, depth: usize, context: Context) -> Option<Vec<Node>> {
         let s = self.rest();
         if s.is_empty() {
@@ -745,9 +831,37 @@ impl<'a> Parser<'a> {
             let body = markdown_body(line);
             let trimmed = body.trim_start_matches(' ');
             let indent = body.len() - trimmed.len();
+            let display_frame = self.frame_margin.is_some();
+            let frame_margin = self.frame_margin.unwrap_or(0);
+            let indented_code = trimmed.starts_with('\t')
+                || indent
+                    >= if display_frame {
+                        frame_margin.saturating_add(4)
+                    } else {
+                        4
+                    };
+            let previous_blank = display_frame
+                && indented_code
+                && self.source[..self.pos]
+                    .strip_suffix('\n')
+                    .is_some_and(|before| {
+                        before
+                            .rsplit('\n')
+                            .find(|line| {
+                                let prior = markdown_body(line);
+                                let pt = prior.trim_start_matches(' ');
+                                prior.trim().is_empty()
+                                    || !(pt.starts_with('\t')
+                                        || prior.len() - pt.len() >= frame_margin.saturating_add(4))
+                            })
+                            .is_some_and(|line| line.trim().is_empty())
+                    });
             let c = trimmed.chars().next().unwrap_or(' ');
             let n = trimmed.chars().take_while(|x| *x == c).count();
-            if matches!(c, '`' | '~') && n >= 3 {
+            if matches!(c, '`' | '~')
+                && n >= 3
+                && !(indented_code && (!display_frame || previous_blank))
+            {
                 // A fence opener must settle before its contents are released.
                 if !line.ends_with('\n') {
                     return None;
@@ -768,39 +882,31 @@ impl<'a> Parser<'a> {
             }
             // Blank-line-separated indentation is Markdown code, including
             // continuation lines. Immediate layout padding remains supported.
-            let previous_blank = context != Context::Prose
-                && indent >= 4
-                && self.source[..self.pos]
-                    .strip_suffix('\n')
-                    .is_some_and(|before| {
-                        before
-                            .rsplit('\n')
-                            .find(|line| {
-                                line.trim().is_empty()
-                                    || !(line.starts_with("    ") || line.starts_with('\t'))
-                            })
-                            .is_some_and(|line| line.trim().is_empty())
-                    });
+            if self.streaming
+                && display_frame
+                && !line.ends_with('\n')
+                && line.bytes().all(|b| b == b' ')
+            {
+                return None;
+            }
             if context != Context::Prose && !previous_blank && trimmed.starts_with('|') {
                 if let Some((len, table)) = layout_pipe_table(s) {
                     self.pos += len;
                     return Some(vec![Node::Text(table)]);
                 }
             }
-            if indent >= 4 || body.starts_with('\t') {
+            if indented_code {
                 let tag = trimmed.strip_prefix('<').and_then(|t| {
                     let n = tag_name_len(t);
                     (n > 0 && tag_boundary(&t[n..])).then_some(&t[..n])
                 });
-                let explicit_layout = context != Context::Prose
+                let explicit_layout = display_frame
                     && !previous_blank
+                    && !trimmed.starts_with('\t')
                     && (tag.is_some_and(|tag| {
                         TAGS.contains(&tag) || context == Context::Svg && svg_tag(tag)
                     }) || trimmed.starts_with("{#each ")
-                        || trimmed.starts_with("{#if ")
-                        || trimmed.starts_with("{/each}")
-                        || trimmed.starts_with("{/if}")
-                        || trimmed.starts_with("{:else"));
+                        || trimmed.starts_with("{#if "));
                 if !explicit_layout {
                     return Some(self.text(line.len()));
                 }
@@ -1005,6 +1111,7 @@ impl<'a> Parser<'a> {
         context: Context,
     ) -> Option<Vec<Node>> {
         let s = self.rest();
+        let opener_pos = self.pos;
         let end = tag_end(s)?;
         let raw = s[1 + n..end - 1].trim();
         let closed = raw.ends_with('/');
@@ -1025,6 +1132,7 @@ impl<'a> Parser<'a> {
                     &s[..finish]
                 ))]);
             }
+            let parent_frame_margin = self.enter_frame(opener_pos);
             let child_context = if name == "svg" || context == Context::Svg {
                 Context::Svg
             } else {
@@ -1035,14 +1143,12 @@ impl<'a> Parser<'a> {
                 children = self.text(n);
                 self.pos += close.len();
             } else {
-                loop {
-                    if self.rest().starts_with(&close) {
-                        self.pos += close.len();
-                        break;
-                    }
-                    append_nodes(&mut children, self.unit(depth + 1, child_context)?);
-                }
+                let (nodes, _, prefix, len) =
+                    self.nodes_until(depth + 1, child_context, &[(close.as_str(), false)])?;
+                children = nodes;
+                self.pos += prefix + len;
             }
+            self.frame_margin = parent_frame_margin;
         }
         if name == "escape" {
             return Some(children);
@@ -1073,6 +1179,7 @@ impl<'a> Parser<'a> {
         if !local_ident(name) || index.is_some_and(|i| !local_ident(i) || i == name) {
             return None;
         }
+        let parent_frame_margin = self.enter_frame(self.pos);
         let saved = self.locals.clone();
         let values = eval_bounded(source, &saved, 0, &mut self.expansion_bytes);
         let known = matches!(values, Value::Array(_));
@@ -1086,6 +1193,7 @@ impl<'a> Parser<'a> {
         let empty = known && values.is_empty();
         let mut body_end = body_start;
         let mut next_index = values.len();
+        let mut end_marker = None;
         for i in 0..values.len().max(1) {
             if i > 0
                 && (self.repeat_budget == 0
@@ -1115,10 +1223,9 @@ impl<'a> Parser<'a> {
                     },
                 ));
             }
-            let mut nodes = Vec::new();
-            while !self.rest().starts_with("{/each}") && !self.rest().starts_with("{:else}") {
-                append_nodes(&mut nodes, self.unit(depth + 1, context)?);
-            }
+            let (nodes, branch, prefix, len) =
+                self.nodes_until(depth + 1, context, EACH_MARKERS)?;
+            end_marker = Some((branch, prefix, len));
             body_end = self.pos;
             self.repeat_bytes = self.repeat_bytes.saturating_sub(body_end - body_start);
             if !empty {
@@ -1127,20 +1234,24 @@ impl<'a> Parser<'a> {
         }
         self.pos = body_end;
         self.locals = saved.clone();
-        if self.rest().starts_with("{:else}") {
-            self.pos += 7;
-            let mut alternative = Vec::new();
-            while !self.rest().starts_with("{/each}") {
-                append_nodes(&mut alternative, self.unit(depth + 1, context)?);
-            }
+        let (branch, prefix, len) = match end_marker {
+            Some(m) => m,
+            None => self.peek_frame_marker(EACH_MARKERS).ok()??,
+        };
+        if branch == 1 {
+            self.pos += prefix + len;
+            let (alternative, _, close_prefix, close_len) =
+                self.nodes_until(depth + 1, context, EACH_CLOSE)?;
             if empty || !known {
                 if !known {
                     result.push(Node::Text("\n[Alternative: empty list]\n".into()));
                 }
                 append_nodes(&mut result, alternative);
             }
+            self.pos += close_prefix + close_len;
+        } else {
+            self.pos += prefix + len;
         }
-        self.pos += "{/each}".len();
         self.locals = saved;
         if !known {
             result.insert(
@@ -1154,6 +1265,7 @@ impl<'a> Parser<'a> {
                 value_text(Value::Array(values.into_iter().skip(next_index).collect()))
             )));
         }
+        self.frame_margin = parent_frame_margin;
         Some(result)
     }
 
@@ -1167,31 +1279,26 @@ impl<'a> Parser<'a> {
         if depth >= 128 {
             return None;
         }
+        let parent_frame_margin = self.enter_frame(self.pos);
         self.pos += n;
         let saved = self.locals.clone();
         let mut branches = vec![(Some(condition), Vec::new())];
         loop {
-            if self.rest().starts_with("{/if}") {
-                self.pos += 5;
+            let (nodes, branch, prefix, len) = self.nodes_until(depth + 1, context, IF_MARKERS)?;
+            append_nodes(&mut branches.last_mut()?.1, nodes);
+            if branch == 0 {
+                self.pos += prefix + len;
                 break;
             }
-            if self.rest().starts_with("{:else") {
-                let end = balanced(self.rest())?;
-                let directive = &self.rest()[1..end - 1];
-                let next = if directive == ":else" {
-                    Some(None)
-                } else {
-                    directive.strip_prefix(":else if ").map(Some)
-                };
-                if let Some(next) = next {
-                    self.pos += end;
-                    self.locals = saved.clone();
-                    branches.push((next, Vec::new()));
-                    continue;
-                }
-            }
-            let nodes = self.unit(depth + 1, context)?;
-            append_nodes(&mut branches.last_mut()?.1, nodes);
+            let directive = &self.rest()[prefix + 1..prefix + len - 1];
+            let next = if directive == ":else" {
+                None
+            } else {
+                Some(directive.strip_prefix(":else if ")?)
+            };
+            self.pos += prefix + len;
+            self.locals = saved.clone();
+            branches.push((next, Vec::new()));
         }
         self.locals = saved;
         let mut result = Vec::new();
@@ -1218,6 +1325,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        self.frame_margin = parent_frame_margin;
         Some(result)
     }
 }
@@ -1580,5 +1688,192 @@ GitHub의 <Link url="https://github.com/humtr/codex" title="humtr/codex"/> 저�
             "x < 5 and <custom-widget>kept</custom-widget>"
         );
         assert_eq!(render_for_codex_tui(code), code);
+    }
+}
+
+#[cfg(test)]
+mod display_frame_tests {
+    use super::*;
+
+    fn assert_scalar_prefixes(raw: &str, rendered: &str) {
+        let mut previous = String::new();
+        for i in raw
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(raw.len()))
+        {
+            let next = render_stream_prefix(&raw[..i]);
+            assert!(
+                next.starts_with(&previous) && rendered.starts_with(&next),
+                "{raw:?} at {i}: {previous:?} -> {next:?}, full={rendered:?}"
+            );
+            previous = next;
+        }
+    }
+
+    fn assert_no_display_tags(rendered: &str) {
+        for tag in ["<box>", "<card>", "</card>", "</box>"] {
+            assert!(!rendered.contains(tag), "{tag} leaked in {rendered:?}");
+        }
+    }
+
+    #[test]
+    fn indented_nested_card_reproducer_is_monotonic() {
+        let raw =
+            "<box>\n    <card>\n      <text>Metric 17</text>\n    </card>\n</box>\nAfter report.";
+        let rendered = render_for_codex_tui(raw);
+        assert!(rendered.contains("Metric 17"), "{rendered:?}");
+        assert!(rendered.contains("After report."), "{rendered:?}");
+        assert_no_display_tags(&rendered);
+        assert_eq!(render_stream_prefix(raw), rendered);
+        assert_scalar_prefixes(raw, &rendered);
+    }
+
+    #[test]
+    fn frame_margins_cover_root_inline_and_deeper_layout() {
+        for indent in [0, 2, 4] {
+            let padding = " ".repeat(indent);
+            let inner = " ".repeat(indent + 2);
+            let raw = format!(
+                "<box>\n{padding}<card>\n{inner}<text>Metric {indent}</text>\n{padding}</card>\n</box>"
+            );
+            let rendered = render_for_codex_tui(&raw);
+            assert!(
+                rendered.contains(&format!("Metric {indent}")),
+                "{rendered:?}"
+            );
+            assert_no_display_tags(&rendered);
+            assert_scalar_prefixes(&raw, &rendered);
+        }
+
+        for nested_indent in [6, 8] {
+            let nested = " ".repeat(nested_indent);
+            let child = " ".repeat(nested_indent + 2);
+            let raw = format!(
+                "<box>\n    <card>\n{nested}<box>\n{child}<text>Depth {nested_indent}</text>\n{nested}</box>\n    </card>\n</box>"
+            );
+            let rendered = render_for_codex_tui(&raw);
+            assert!(
+                rendered.contains(&format!("Depth {nested_indent}")),
+                "{rendered:?}"
+            );
+            assert_no_display_tags(&rendered);
+            assert_scalar_prefixes(&raw, &rendered);
+        }
+
+        let inline = "  intro <box>inline\n</box>\nAfter report.";
+        let rendered = render_for_codex_tui(inline);
+        assert!(rendered.contains("inline") && rendered.contains("After report."));
+        assert!(!rendered.contains("<box>") && !rendered.contains("</box>"));
+        assert_scalar_prefixes(inline, &rendered);
+    }
+
+    #[test]
+    fn nested_each_and_if_branches_use_the_frame_matcher() {
+        let raw = concat!(
+            "<box>\n",
+            "    {#each [1] as n}\n",
+            "      {#if n === 1}\n",
+            "        <text>Selected 한국어</text>\n",
+            "      {:else if n === 2}\n",
+            "        <text>Second</text>\n",
+            "      {:else}\n",
+            "        <text>Other</text>\n",
+            "      {/if}\n",
+            "    {:else}\n",
+            "      <text>Empty</text>\n",
+            "    {/each}\n",
+            "</box>\nAfter report."
+        );
+        let rendered = render_for_codex_tui(raw);
+        assert!(rendered.contains("Selected 한국어"), "{rendered:?}");
+        assert!(!rendered.contains("Second") && !rendered.contains("Other"));
+        assert!(rendered.contains("After report."), "{rendered:?}");
+        assert_no_display_tags(&rendered);
+        assert!(!rendered.contains("{/if}") && !rendered.contains("{/each}"));
+        assert_scalar_prefixes(raw, &rendered);
+    }
+
+    #[test]
+    fn protected_indented_and_fenced_closers_stay_literal() {
+        let fenced = concat!(
+            "<card>\n\n",
+            "    ```html\n",
+            "    </card>\n",
+            "    ```\n",
+            "    <text>Still visible</text>\n",
+            "</card>"
+        );
+        let rendered = render_for_codex_tui(fenced);
+        assert!(rendered.contains("    </card>"), "{rendered:?}");
+        assert!(rendered.contains("Still visible"), "{rendered:?}");
+
+        let indented = "<card>\n\n    <text>literal</text>\n    </card>\n\t</card>\n</card>";
+        let rendered = render_for_codex_tui(indented);
+        assert!(
+            rendered.contains("    <text>literal</text>"),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("    </card>"), "{rendered:?}");
+        assert!(rendered.contains("\t</card>"), "{rendered:?}");
+        assert!(!rendered.contains("<card>"), "{rendered:?}");
+
+        // Mixed space+tab indented code and blank-separated indented ~~~ stay literal code.
+        let mixed = "<card>\n\n  \t<text>mixed</text>\n    ~~~\n</card>\n<text>After</text>";
+        let rendered = render_for_codex_tui(mixed);
+        assert!(rendered.contains("  \t<text>mixed</text>"), "{rendered:?}");
+        assert!(rendered.contains("    ~~~"), "{rendered:?}");
+        assert!(rendered.contains("After"), "{rendered:?}");
+        assert!(!rendered.contains("<text>After"), "{rendered:?}");
+
+        let root_code = "    <card>\n    </card>\n    {/each}\n    {:else if ready}\n";
+        assert_eq!(render_for_codex_tui(root_code), root_code);
+    }
+
+    #[test]
+    fn inline_comments_and_raw_bodies_do_not_close_the_parent_frame() {
+        let inline = "<box>`</box>`<!-- </box> --><text>After comment</text></box>";
+        let rendered = render_for_codex_tui(inline);
+        assert!(rendered.contains("`</box>`"), "{rendered:?}");
+        assert!(rendered.contains("After comment"), "{rendered:?}");
+        assert!(!rendered.contains("<text>"), "{rendered:?}");
+
+        for tag in ["escape", "AppBlock", "CodeBlock", "WritingBlock"] {
+            let raw = format!("<box><{tag}></box></{tag}><text>After raw</text></box>");
+            let rendered = render_for_codex_tui(&raw);
+            assert!(rendered.contains("After raw"), "{tag}: {rendered:?}");
+            assert!(!rendered.contains("<text>"), "{tag}: {rendered:?}");
+        }
+    }
+
+    #[test]
+    fn root_directives_preserve_literal_braces_and_streaming_tables_and_inline_parent_edge() {
+        let literal_braces = "{#if true}\nKeep {placeholder} literal.\n{/if}";
+        assert_eq!(
+            render_for_codex_tui(literal_braces).trim(),
+            "Keep {placeholder} literal."
+        );
+
+        let table_in_if = "{#if true}\n  | H {/if} |\n  |---|\n{/if}";
+        let settled = render_for_codex_tui(table_in_if);
+        let mut prev = String::new();
+        for (i, _) in table_in_if.char_indices() {
+            let cur = render_stream_prefix(&table_in_if[..i]);
+            assert!(
+                cur.starts_with(&prev),
+                "retracted at byte {i}: {prev:?} -> {cur:?}"
+            );
+            assert!(
+                settled.starts_with(&cur),
+                "not prefix of settled at byte {i}: {cur:?} vs {settled:?}"
+            );
+            prev = cur;
+        }
+
+        let parent_edge = "<box>\n    <card>\n  Lead <bold>hi\n    </bold>\n    </card>\n</box>";
+        let rendered = render_for_codex_tui(parent_edge);
+        assert!(rendered.contains("**hi**"), "{rendered:?}");
+        assert!(!rendered.contains("</bold>"), "{rendered:?}");
+        assert!(!rendered.contains("</card>"), "{rendered:?}");
     }
 }
