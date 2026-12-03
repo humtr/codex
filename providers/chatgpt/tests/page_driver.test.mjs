@@ -4837,3 +4837,32 @@ test("D10 original parent revisions never supply post-anchor evidence", async ()
     }
   }
 });
+
+test("native startup system record stays outside a confirmed original input", async () => {
+  const preamble = deliveryMessage("native-setup", {author:{role:"system"}, channel:null,
+    end_turn:null, metadata:{is_visually_hidden_from_conversation:true}});
+  const context = (request = null) => ({...preamble, id:"post-input-context", end_turn:true,
+    metadata:{...preamble.metadata, parent_id:request?.messages.at(-1).id}});
+  const anchor = request => ({...request.messages.at(-1), status:"finished_successfully"});
+  const final = {...deliveryTerminal, metadata:{parent_id:"post-input-context"}};
+  for (const preserveText of [false,true]) {
+    for (const repeat of [false,true]) {
+      const h = await deliveryProjection(request => [preamble, anchor(request),
+        ...(repeat ? [preamble] : []), context(request), final],
+      {preserveText, graphMessages:[context(), final]});
+      assertDeliveryOutput(h,"qualified-final",final.id);
+      assert.ok(!h.events.some(e => e.text?.includes("native-setup")));
+    }
+    for (const updates of [
+      request => [preamble,context(request),final],
+      request => [anchor(request),preamble,anchor(request),context(request),final],
+      request => [{...preamble,end_turn:true},anchor(request),context(request),final],
+      request => [preamble,anchor(request),{...context(request),metadata:{parent_id:preamble.id}},final],
+      request => [preamble,anchor(request),context(request),{...preamble,metadata:{parent_id:"post-input-context"}},final],
+    ]) {
+      const h = await deliveryProjection(updates, {preserveText, graphMessages:[]});
+      assert.equal(h.live.state,"unknown");
+      assert.ok(!h.events.some(e => e.item_kind==="answer" && e.committed));
+    }
+  }
+});

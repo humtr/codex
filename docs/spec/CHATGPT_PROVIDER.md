@@ -153,6 +153,11 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     a parent hint is supplied; the original user must remain publicly
     eligible. An unqualified revision leaves unresolved evidence; it
     cannot supply an answer or be silently discarded to prove completion.
+    An ordinary update confirming the exact original user can qualify a
+    preceding sequence of otherwise unanchored, hidden, successfully
+    completed nonterminal system records as pre-input bookkeeping. They
+    cannot validate a post-input edge. A contradictory revision of a
+    qualified record leaves the outcome unresolved.
     The known original parent is likewise pre-anchor: a hint-less ordinary
     revision never becomes response evidence or advances local placement.
     Its own predecessor is not qualified by the submitted input bundle;

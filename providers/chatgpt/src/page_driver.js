@@ -2206,12 +2206,14 @@
     const messageEvidence = new Map();
     // Local placement fallback, not a read of the native selected head.
     let placementTail = turn.userMessageId;
+    let originalUserObserved = false;
     const orderedAnswers = (entries, liveOnly = false) => Array.from(entries)
       .flatMap(([id, e]) => e.answer && (!liveOnly || e.answer.visibleFinal)
         ? [{ id: `answer:${id}`, msgKey: id, text: e.answer.text }] : []);
     // A PF placeholder is placement-only, not an observed message. Any
     // observed child still attached to it must fail the original-anchor proof.
-    const observedEvidence = () => [...messageEvidence.entries()].filter(([, e]) => !e.placeholder);
+    const isOutcomeEvidence = e => !e.placeholder && e.preamble !== "confirmed";
+    const observedEvidence = () => [...messageEvidence.entries()].filter(([, e]) => isOutcomeEvidence(e));
     const originalEntries = entries => {
       const boundary = entries.findIndex(([, e]) => e.publicUser);
       return boundary < 0 ? entries : entries.slice(0, boundary);
@@ -2254,10 +2256,10 @@
     const qualifyPlacementOrder = () => {
       const ordered = linearPlacementOrder(observedEvidence());
       if (!ordered) return;
-      const placeholders = [...messageEvidence.entries()].filter(([, e]) => e.placeholder);
+      const placementOnly = [...messageEvidence.entries()].filter(([, e]) => !isOutcomeEvidence(e));
       messageEvidence.clear();
       for (const [id, e] of ordered) messageEvidence.set(id, e);
-      for (const [id, e] of placeholders) messageEvidence.set(id, e);
+      for (const [id, e] of placementOnly) messageEvidence.set(id, e);
     };
     const originalProjection = () => {
       let entries = observedEvidence();
@@ -2373,6 +2375,14 @@
             (hint !== null && (hint === id || hint !== predecessor))) {
           messageEvidence.set(null, { incomplete: "unresolved" });
           publishAnswerSnapshot();
+        } else if (id === turn.userMessageId && !originalUserObserved) {
+          originalUserObserved = true;
+          // The first exact echo qualifies the hidden startup prefix.
+          // Local fallback parentage cannot put it under the submitted user.
+          if ([...messageEvidence.values()].every(e => e.preamble === "candidate")) {
+            for (const entry of messageEvidence.values()) entry.preamble = "confirmed";
+            placementTail = id;
+          }
         }
         return;
       }
@@ -2393,6 +2403,16 @@
       }
       const evidence = completionEvidence(msg);
       const previous = messageEvidence.get(id);
+      const preamble = rawHint == null && msg.author?.role === "system" && evidence.hidden &&
+        msg.channel == null && msg.status === "finished_successfully" && msg.end_turn !== true &&
+        !evidence.incomplete;
+      if (previous?.preamble === "confirmed") {
+        if (!preamble) {
+          messageEvidence.set(null, { incomplete: "unresolved" });
+          publishAnswerSnapshot();
+        }
+        return;
+      }
       // Qualify an original-lane hint only when its target is available now.
       // PF ignores unavailable hints on anchored non-input nodes; the same
       // hint can later change their effective parent.
@@ -2501,7 +2521,8 @@
       // Eligibility/text/hidden revisions preserve the existing source slot
       // and effective parent. A later known hint requalifies its actual edge.
       messageEvidence.set(id, { ...evidence, parent, parentKnown, streamEndChild, explicitEnd,
-        mergedContinuation, unobservedFormerParent: Boolean(uncertainPlaceholder), answer: previous?.answer ?? null });
+        preamble: preamble ? "candidate" : undefined, mergedContinuation,
+        unobservedFormerParent: Boolean(uncertainPlaceholder), answer: previous?.answer ?? null });
       if (reparent || revokedEnd || resolvesDangling) qualifyPlacementOrder();
       const placementChanged = reparent || revokedEnd || resolvesDangling ||
         Boolean(previous?.publicUser) !== evidence.publicUser ||
