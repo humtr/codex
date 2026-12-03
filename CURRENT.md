@@ -11,18 +11,17 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-**Observed 2026-12-03 06:59 KST, after guarded Provider activation and live smoke.**
-The accepted source and both new signed releases are from
-`cd3cb1e6b16242eddbb000c394b5a0820602379b`. Provider sequence 92 is
-published, signature-verified, selected and running with binding reader
-level 1. Sequence 91 (`eb85b41c`) is retained but is not a compatible
-rollback target. The local canonical checkout is `~/prj/codex`.
+**Observed 2026-12-03 18:25 KST, after the shared Provider cutover.**
+Provider sequence 93 from `71cbbf65` is published, signature-verified and
+running on ports 4319, 4320 and 4321. The previous sequence 92 remains
+installed at binding reader level 1, the same level as sequence 93.
+The local canonical checkout is `~/prj/codex`.
 
 | Component | Selected / running observation | Installed sequence |
 | --- | --- | ---: |
 | Standalone Wrapper | `$PREFIX/bin/codex`, SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a` | 161 (local receipt) |
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
-| ChatGPT Provider | `0.1.0-cd3cb1e6` selected/running; previous `eb85b41c` (incompatible lower reader) | 92 |
+| ChatGPT Provider | `0.1.0-71cbbf65` selected/running on three profiles; previous `cd3cb1e6` | 93 |
 | codex-ext / cdx | `0.1.0-a7306fe2` selected; previous `e99f1fe8` | 28 |
 | TermuxShell MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 20 |
 | TermuxCodex MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 15 |
@@ -56,7 +55,8 @@ retains its own earlier protection observations.
 
 | Component | SHA-256 |
 | --- | --- |
-| Provider (selected/running, sequence 92) | `874c538c40afdd6018b8c0bd6c48d4b2db64658343433def25c0d8114d44180e` |
+| Provider (selected/running, sequence 93) | `a72bd2c1584367bbe7dcfe96a8a696c7ed13fd9644758ffcfa618ee52eaa1b6f` |
+| Provider (previous, sequence 92) | `874c538c40afdd6018b8c0bd6c48d4b2db64658343433def25c0d8114d44180e` |
 | Provider (retained, sequence 91; lower reader forbidden) | `bd425703a8a0aece5ec1447e4ad6b0c0510b594cb6fbf4d6bc8d6e43eb801869` |
 | Installed supervisor (tunnel sequence 25) | `3857e11cb82ffd4afad2a825448136d5eb24f7aa5930b8de43340ff00f777bdb` |
 | Shell | `cb695d8681987cae98829b9a299c33f704da60e66c3f23a0b36e78c0c82d8f06` |
@@ -69,10 +69,10 @@ retains its own earlier protection observations.
 ### Unverified / Remaining Boundaries
 
 See [ROADMAP](docs/ROADMAP.md). Previous authenticated, physical, synthetic,
-CI and activation evidence retains its original subject. The accepted
-sequence-92 source has isolated authenticated native integration evidence;
-the exact signed running binary passed direct Control and official Core CLI
-smoke. Broader progress/presentation qualification, physical pixels,
+CI and activation evidence retains its original subject. Sequence-93 source
+passed isolated authenticated official Core execution and the signed running
+binary passed Control smoke on both authenticated profiles. Broader
+progress/presentation qualification, physical pixels,
 clipboard, other entrypoints/model-effort paths and loaded multi-role
 orchestration remain separate. For the first level-0 to level-1 transition
 the user authorized forward-only recovery without a preinstalled compatible
@@ -80,6 +80,20 @@ fallback. Lower-reader rollback remains forbidden; no live downgrade was
 attempted. No legacy behavior is restored merely to satisfy an old gate.
 
 ## Recent Verified Evidence (Newest-First)
+
+- **2026-12-03 18:25 KST — Provider sequence 93 published and activated.**
+  The W11/D10 integration plus the Native input-boundary corrections settled
+  real direct and official Core turns with exactly one remote user message.
+  The device verified the public signature and archive, staged the immutable
+  generation, then used the installed supervisor's reader and idle guards
+  to replace all three processes. Both authenticated profiles returned exact
+  live replies from the signed binary. All 13 existing binding rows and the
+  profile configurations matched the pre-cutover hashes. Final checks found
+  zero active turns and zero pending bindings on each port. The default
+  profile still requires first login. Two concurrent cold starts returned
+  a supervisor 503 and recovered when started sequentially. The previous
+  signed sequence 92 remains available.
+  [Release workflow](https://github.com/humtr/codex/actions/runs/47074751391)
 
 - **2026-12-03 — Signed codex-ext sequence 28 published and activated.**
   The [release workflow](https://github.com/humtr/codex/actions/runs/47071784561)
@@ -95,8 +109,7 @@ attempted. No legacy behavior is restored merely to satisfy an old gate.
   and 109 W11 Node cases, 327 accepted D10 cases and 123 Rust cases under each
   respective tested umask, plus HTTP–Page Driver and official Core loopback.
   Two historical V5 failures reproduced identically on D10 and the combined
-  candidate. Authenticated combined qualification and release remain open.
-  The live Provider selection remains sequence 92.
+  candidate. The live selection at this checkpoint was sequence 92.
 
 - **2026-12-03 06:59 KST — Provider sequence 92 activated and verified.**
   The previously signed and staged exact subject `cd3cb1e6` was activated
