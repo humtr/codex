@@ -11,7 +11,7 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-**Observed 2026-12-03 18:25 KST, after the shared Provider cutover.**
+**Observed 2026-12-03 21:01 KST, after the standalone MCP cutover.**
 Provider sequence 93 from `71cbbf65` is published, signature-verified and
 running on ports 4319, 4320 and 4321. The previous sequence 92 remains
 installed at binding reader level 1, the same level as sequence 93.
@@ -23,11 +23,11 @@ The local canonical checkout is `~/prj/codex`.
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
 | ChatGPT Provider | `0.1.0-71cbbf65` selected/running on three profiles; previous `cd3cb1e6` | 93 |
 | codex-ext / cdx | `0.1.0-a7306fe2` selected; previous `e99f1fe8` | 28 |
-| TermuxShell MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 20 |
-| TermuxCodex MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 15 |
-| TermuxChatGPT MCP | `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 12 |
+| TermuxShell MCP | `0.1.0-47e1597c` selected/running; previous `7c13743c` | 22 |
+| TermuxCodex MCP | `0.1.0-47e1597c` selected/running; previous `7c13743c` | 17 |
+| TermuxChatGPT MCP | `0.1.0-47e1597c` selected/running; previous `b2478961` | 14 |
 | TermuxOrch relay and MCP | Both `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 55 |
-| Tunnel Client | `v0.0.21-cd3cb1e6` selected; four live MCP tunnels still run `f0d0776d` (identical binary bytes); previous `f0d0776d` | 25 |
+| Tunnel Client | `v0.0.21-cd3cb1e6` selected and running for Shell, Codex and ChatGPT. Orch runs `f0d0776d`, with identical binary bytes. | 25 |
 | ChatGPT AppHost | `26.1120.50957` selected; Electron processes observed | upstream package |
 
 Historical observations before the sequence-91 Provider cutover: `codex doctor --json` healthy; `codex wrapper status --verify
@@ -51,6 +51,46 @@ across activation. The two prior Provider process identities were replaced
 by the expected new Provider generation. The supervisor staging evidence
 retains its own earlier protection observations.
 
+### Standalone MCP update
+
+The three public releases point to `47e1597c`. The Ed25519 signatures,
+archive digests, staged binary bytes and `/proc` executable paths were
+checked on the device. `runit` reported all three tunnels active and ready.
+Each pre-cutover check found zero active dispatcher operations and zero
+queued requests. The original `e99f1fe8` generations remain installed.
+The Wrapper and upstream activation file retained their inode and digest.
+The Provider and Orch processes retained their identities.
+[Shell CI](https://github.com/humtr/codex/actions/runs/47100951894),
+[Codex CI](https://github.com/humtr/codex/actions/runs/47100952044),
+[ChatGPT CI](https://github.com/humtr/codex/actions/runs/47100951652).
+
+On Android, a 1.2-second Shell call and a short independent call were sent
+to the old and new signed stdio workers. The short reply took 1.290 seconds
+before the update and 0.057 seconds after it. In the installed Tunnel Client's
+local control plane, the same short call took 1.298 seconds. The tunnel's
+stdio forwarding admits one request lifecycle at a time. The signed Shell
+worker also replayed a completed receipt after its working directory was
+removed and rejected a fifth concurrent call before its effect ran.
+
+The signed Codex worker used the installed official app-server daemon with
+an isolated home and loopback Responses fixture. Two turns reused the same
+thread, each requested `gpt-5.4` with `high` effort, and the duplicate call
+ID did not add a third Responses request. ChatGPT's compiled stdio tests
+covered two Provider routes, account-pinned pagination, original-lane receipt
+repair and retention. The signed worker reached the real authenticated
+Providers on 4320 (`szob`) and 4321 (`janmori101`) with disposable routing
+configuration. The deployed connector enables the existing linked
+`janmori101` profile on 4321. Its default route on 4319 reported
+`login_required`. The `szob` route is outside the deployed connector's
+profile allowlist. Profile selection currently uses the explicit argument
+or the default route.
+
+The `janmori101` AppHost refreshed the existing three connector links and
+probed `tools/list` through the native ChatGPT connector runtime. The saved
+schemas matched the live catalogs of 1 Shell, 5 Codex and 6 ChatGPT tools.
+The ChatGPT catalog exposed `profile` and `expected_account_id` on the
+applicable tools. This check covered schema delivery through the connector.
+
 ### Selected companion executable SHA-256 (read-only observation)
 
 | Component | SHA-256 |
@@ -59,9 +99,9 @@ retains its own earlier protection observations.
 | Provider (previous, sequence 92) | `874c538c40afdd6018b8c0bd6c48d4b2db64658343433def25c0d8114d44180e` |
 | Provider (retained, sequence 91; lower reader forbidden) | `bd425703a8a0aece5ec1447e4ad6b0c0510b594cb6fbf4d6bc8d6e43eb801869` |
 | Installed supervisor (tunnel sequence 25) | `3857e11cb82ffd4afad2a825448136d5eb24f7aa5930b8de43340ff00f777bdb` |
-| Shell | `cb695d8681987cae98829b9a299c33f704da60e66c3f23a0b36e78c0c82d8f06` |
-| Codex MCP | `421df5f6d637d091810efc8970f5d21ded8a3d866c82a83fd2ebc695736297fd` |
-| ChatGPT MCP | `b1c991f694626800e1eb745f064f34aa1baf321a13763ad1ec0ef3bdbae0ae6c` |
+| Shell | `3ee3a0fcd4556531e872cbbcd8f6d769d2113e6636e64014b04ecc88412a3d50` |
+| Codex MCP | `a44d30ea36172f27e6db301479bba2cfada2dd113434e5979df9431102d476f1` |
+| ChatGPT MCP | `078cce7c6a11fb74bacd3790403f1d168b3f4e3bce831729abc7aa39e91da34a` |
 | Orch | `045298cbe27e990c1cf57648673e4b94abb329388506ada417ec9049553cfdcd` |
 | cdx | `b58e3df7df10f73175bc454643f45313d56f0bc58809029dfb2c0f0eb9bb301c` |
 | Tunnel | `56f17874180976c9beaa25490b33a20966d994fb03aee62e91641d871be52ded` |

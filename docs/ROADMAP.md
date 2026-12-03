@@ -384,6 +384,12 @@ actual limit, report that boundary rather than adding ineffective parallel
 machinery. Qualify duplicate/unknown delivery, long-plus-short independent
 requests, same-owner conflicts, timeout, restart and isolation across MCPs.
 
+The standalone workers now admit independent stdio tool requests concurrently.
+The remaining remote concurrency limit is the tunnel's serialized stdio
+forwarding. Any tunnel change must preserve its shared connection handshake
+and retire late responses without delivering them to another request.
+See the direct and tunneled timings in [CURRENT.md](../CURRENT.md#standalone-mcp-update).
+
 ### 6. Integrated acceptance (required before publication)
 
 - Independently review each dependency closure against actual source and
