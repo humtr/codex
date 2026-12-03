@@ -309,12 +309,11 @@ async fn run() -> Result<()> {
                     _ = &mut stopping => return driver.shutdown().await,
                     result = driver.restart_host() => { result?; }
                 }
-                if let Ok(st) = driver.status().await {
+                if let Ok(st) = driver.catalog_status().await {
                     crate::responses::sync_catalog_from_status(
                         Some(&catalog_path),
                         &st,
                         &cfg.model,
-                        None,
                         parallel_tool_calls,
                     );
                 }
@@ -526,7 +525,11 @@ mod tests {
             )
         }
         fn list_projects(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-            Box::pin(async { Ok(json!({"state":"ok","projects":[{"id":"p1","name":"Work"}]})) })
+            Box::pin(async {
+                Ok(
+                    json!({"state":"ok","account_id":self.reply["account_id"].as_str().unwrap_or("fixture-account"),"projects":[{"id":"p1","name":"Work"}],"next_cursor":null}),
+                )
+            })
         }
         fn read_project(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
             Box::pin(
@@ -534,7 +537,11 @@ mod tests {
             )
         }
         fn create_project(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
-            Box::pin(async move { Ok(json!({"state":"ok","project_id":"p2","name":p["name"]})) })
+            Box::pin(async move {
+                Ok(
+                    json!({"state":"ok","account_id":self.reply["account_id"].as_str().unwrap_or("fixture-account"),"project_id":"p2","name":p["name"]}),
+                )
+            })
         }
         fn send_message<'a>(
             &'a self,
@@ -1149,7 +1156,6 @@ mod tests {
             &Default::default(),
             Arc::new(Default::default()),
             Some("test".to_owned()),
-            None,
             json!({"input":"test","stream":true}),
         )
         .await
@@ -1410,7 +1416,6 @@ mod tests {
                     &Default::default(),
                     Arc::clone(&map),
                     Some("test-session".to_owned()),
-                    None,
                     body,
                 )
                 .await
@@ -1425,7 +1430,6 @@ mod tests {
                 &Default::default(),
                 Arc::clone(&map),
                 Some("test-session".to_owned()),
-                None,
                 None,
                 crate::stream::SSE_IDLE,
                 body,
@@ -1458,7 +1462,6 @@ mod tests {
                     &Default::default(),
                     Arc::clone(&map),
                     Some("test-session".to_owned()),
-                    None,
                     second.clone(),
                 )
                 .await
@@ -1639,7 +1642,7 @@ wire_api = "responses"
     #[tokio::test]
     async fn responses_stream_client_disconnect_triggers_stop_generation() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         struct SlowDriver {
@@ -1663,13 +1666,19 @@ wire_api = "responses"
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn list_projects(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok","projects":[],"next_cursor":null})) })
+                Box::pin(async {
+                    Ok(
+                        json!({"state":"ok","account_id":"fixture-account","projects":[],"next_cursor":null}),
+                    )
+                })
             }
             fn read_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok","project_id":"p-slow"})) })
+                Box::pin(async {
+                    Ok(json!({"state":"ok","account_id":"fixture-account","project_id":"p-slow"}))
+                })
             }
             fn send_message<'a>(
                 &'a self,
@@ -1749,12 +1758,29 @@ wire_api = "responses"
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let body = json!({"model":"auto","stream":true,"input":"long task"}).to_string();
         let req = format!(
-            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         );
         stream.write_all(req.as_bytes()).await.unwrap();
-        started.notified().await;
+        let mut early = Vec::new();
+        let admission = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                _ = started.notified() => Ok(()),
+                result = stream.read_to_end(&mut early) => Err(format!(
+                    "response ended before fixture start: {result:?}: {}",
+                    String::from_utf8_lossy(&early)
+                )),
+            }
+        })
+        .await;
+        if !matches!(admission, Ok(Ok(()))) {
+            drop(stream);
+            srv.abort();
+            let _ = srv.await;
+            panic!("fixture never started: {admission:?}");
+        }
         // Drop the client TCP stream mid-turn!
         drop(stream);
 
@@ -1766,6 +1792,7 @@ wire_api = "responses"
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         srv.abort();
+        let _ = srv.await;
         assert!(
             stopped.load(Ordering::Acquire),
             "disconnecting mid-stream must invoke stop_generation()"
@@ -2073,9 +2100,8 @@ wire_api = "responses"
         assert_eq!(st_res.status(), StatusCode::OK);
         assert_eq!(std::fs::metadata(&catalog_path).unwrap().ino(), ino1);
 
-        // host_running: false fallback status must never clobber the persisted live catalog or live_models.
+        // host_running: false fallback status must never clobber the persisted live catalog.
         let before_raw = std::fs::read_to_string(&catalog_path).unwrap();
-        let live_set = crate::responses::new_live_model_set(["gpt-6-2-thinking".to_owned()], None);
         crate::responses::sync_catalog_from_status(
             Some(&catalog_path),
             &json!({
@@ -2085,12 +2111,164 @@ wire_api = "responses"
                 "models": ["gpt-5-6"]
             }),
             &config::ModelConfig::default(),
-            Some(&live_set),
             true,
         );
         assert_eq!(std::fs::metadata(&catalog_path).unwrap().ino(), ino1);
         assert_eq!(std::fs::read_to_string(&catalog_path).unwrap(), before_raw);
-        assert!(live_set.read().unwrap().contains("gpt-6-2-thinking"));
+
+        for status in [
+            json!({"state":"ok","auth_state":"authenticated","ui_state":"ready","backend_error":"backend_http_503: catalog unavailable","models":[{"slug":"must-not-replace"}]}),
+            json!({"state":"ok","auth_state":"authenticated","ui_state":"ready","backend_error":"backend_http_429: rate limited","retry_after":"17","models":[]}),
+            json!({"state":"ok","auth_state":"authenticated","ui_state":"ready","backend_error":"model_catalog_invalid","models":[]}),
+        ] {
+            let driver = Arc::new(ModelsMockDriver(status.clone()));
+            let cfg = config::ModelConfig::default();
+            let fallback = cfg.available.clone();
+            let router = build_router_with_threads(
+                driver,
+                cfg,
+                config::HistoryConfig::default(),
+                config::McpConfig::default(),
+                token.to_owned(),
+                Arc::new(RwLock::new(None)),
+                crate::responses::ResponseThreadMap::default(),
+                Some(catalog_path.clone()),
+                crate::stream::SSE_IDLE,
+            );
+            let reply = oneshot(
+                router.clone(),
+                Request::builder()
+                    .uri("/control/status")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(reply.status(), StatusCode::OK);
+            let actual: Value =
+                serde_json::from_slice(&to_bytes(reply.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(actual, status);
+            let reply = oneshot(
+                router,
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            let actual: Value =
+                serde_json::from_slice(&to_bytes(reply.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                actual["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                fallback
+            );
+            assert_eq!(std::fs::metadata(&catalog_path).unwrap().ino(), ino1);
+            assert_eq!(std::fs::read_to_string(&catalog_path).unwrap(), before_raw);
+        }
+
+        // Compare exact serialized ABI and visible list through the real router
+        // for persisted, stopped, pathless and write-failure display paths.
+        let live = json!({"state":"ok","models":[
+            {"slug":"gpt-6-2-thinking","description":"variant"},
+            {"slug":"gpt-6-2","description":"bare description"},
+            {"slug":"hidden-fixture","tags":["hidden"]}
+        ]});
+        let cfg = config::ModelConfig::default();
+        let expected = crate::catalog::build_codex_model_catalog(
+            &crate::catalog::catalog_models_from_status(&live),
+            &cfg,
+            false,
+        );
+        assert_eq!(expected["models"][0]["description"], "bare description");
+        let mut expected_bytes = serde_json::to_vec_pretty(&expected).unwrap();
+        expected_bytes.push(b'\n');
+        let new_path = dir.join("w9-catalog.json");
+        let bad_path = dir.join("not-a-directory");
+        std::fs::write(&bad_path, b"unchanged").unwrap();
+        for (state, path, expected_ids) in [
+            (
+                live.clone(),
+                Some(new_path.clone()),
+                vec!["gpt-6-2".to_owned()],
+            ),
+            (live.clone(), None, vec!["gpt-6-2".to_owned()]),
+            (
+                live.clone(),
+                Some(bad_path.join("catalog.json")),
+                vec!["gpt-6-2".to_owned()],
+            ),
+            (
+                json!({"state":"ok","host_running":false,"models":["stopped-display"]}),
+                Some(new_path.clone()),
+                vec!["stopped-display".to_owned()],
+            ),
+            (
+                json!({"state":"ok","models":[]}),
+                Some(new_path.clone()),
+                cfg.available.clone(),
+            ),
+            (
+                json!({"state":"ok","models":[null,{}, {"slug":" "}]}),
+                Some(new_path.clone()),
+                cfg.available.clone(),
+            ),
+            (
+                json!({"state":"error","models":["invalid-state"]}),
+                Some(new_path.clone()),
+                cfg.available.clone(),
+            ),
+            (
+                live.clone(),
+                Some(new_path.clone()),
+                vec!["gpt-6-2".to_owned()],
+            ),
+        ] {
+            let prior_inode = std::fs::metadata(&new_path).ok().map(|m| m.ino());
+            let router = build_router_with_threads(
+                Arc::new(ModelsMockDriver(state)),
+                cfg.clone(),
+                config::HistoryConfig::default(),
+                config::McpConfig::default(),
+                token.to_owned(),
+                Arc::new(RwLock::new(None)),
+                crate::responses::ResponseThreadMap::default(),
+                path,
+                crate::stream::SSE_IDLE,
+            );
+            let response = oneshot(
+                router,
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                body["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected_ids
+            );
+            assert_eq!(std::fs::read(&new_path).unwrap(), expected_bytes);
+            if let Some(ino) = prior_inode {
+                assert_eq!(std::fs::metadata(&new_path).unwrap().ino(), ino);
+            }
+            assert_eq!(std::fs::read(&bad_path).unwrap(), b"unchanged");
+        }
 
         let profile = format_codex_profile("127.0.0.1:4319", "gpt-6-2", &catalog_path);
         assert!(!profile.contains("[profiles.chatgpt]"));
@@ -2101,49 +2279,79 @@ wire_api = "responses"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn effort_routing_maps_canonical_models_to_variant_slugs() {
-        let known: std::collections::HashSet<String> = [
-            "gpt-6-2",
-            "gpt-6-2-instant",
-            "gpt-6-2-thinking",
-            "gpt-6-mini",
-            "gpt-6-t-mini",
-            "gpt-6-pro",
-            "gpt-6-sol-wm",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-
-        assert_eq!(
-            crate::responses::resolve_dispatch_model_and_effort("gpt-6-2", Some("none"), &known),
-            ("gpt-6-2-instant".to_owned(), None)
-        );
-        assert_eq!(
-            crate::responses::resolve_dispatch_model_and_effort("gpt-6-2", Some("xhigh"), &known),
-            ("gpt-6-2-thinking".to_owned(), Some("xhigh".to_owned()))
-        );
-        assert_eq!(
-            crate::responses::resolve_dispatch_model_and_effort("gpt-6-mini", Some("high"), &known),
-            ("gpt-6-t-mini".to_owned(), Some("high".to_owned()))
-        );
-        assert_eq!(
-            crate::responses::resolve_dispatch_model_and_effort("gpt-6-mini", Some("none"), &known),
-            ("gpt-6-mini".to_owned(), None)
-        );
-        assert_eq!(
-            crate::responses::resolve_dispatch_model_and_effort("gpt-6-pro", Some("max"), &known),
-            ("gpt-6-pro".to_owned(), Some("max".to_owned()))
-        );
-        assert_eq!(
-            crate::responses::resolve_dispatch_model_and_effort(
-                "gpt-6-sol-wm",
-                Some("high"),
-                &known
-            ),
-            ("gpt-6-sol-wm".to_owned(), Some("high".to_owned()))
-        );
+    #[tokio::test]
+    async fn stage2_w9_driver_retry_after_survives_http_and_sse_projection() {
+        let mut actual = Vec::new();
+        for (code, status) in [
+            ("insufficient_quota", StatusCode::SERVICE_UNAVAILABLE),
+            ("invalid_prompt", StatusCode::BAD_REQUEST),
+        ] {
+            for header in [Some("17"), None] {
+                for stream in [false, true] {
+                    let mut reply = json!({"state":"rejected","executed":false,"error":code,"detail":"current backend failure"});
+                    if let Some(header) = header {
+                        reply["retry_after"] = json!(header);
+                    }
+                    let driver = MockDriver::new(reply);
+                    let router = build_router(
+                        driver.clone(),
+                        config::ModelConfig::default(),
+                        config::HistoryConfig::default(),
+                        "tok-0123456789abcdef0123456789abcdef".to_owned(),
+                        Arc::new(RwLock::new(None)),
+                    );
+                    let response = oneshot(router, Request::builder().method("POST").uri("/v1/responses")
+                        .header("content-type", "application/json").header("thread-id", "w9-rejected")
+                        .body(Body::from(json!({"model":"auto","stream":stream,"input":"ordinary first user turn"}).to_string())).unwrap()).await;
+                    assert!(driver.last_send.lock().unwrap().is_some());
+                    assert_eq!(
+                        response.status(),
+                        if stream { StatusCode::OK } else { status }
+                    );
+                    let http_header = response
+                        .headers()
+                        .get("retry-after")
+                        .map(|v| v.to_str().unwrap().to_owned());
+                    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                    let error = if stream {
+                        String::from_utf8(bytes.to_vec())
+                            .unwrap()
+                            .lines()
+                            .filter_map(|line| line.strip_prefix("data: "))
+                            .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+                            .find(|ev| ev["type"] == "response.failed")
+                            .unwrap()["response"]["error"]
+                            .clone()
+                    } else {
+                        serde_json::from_slice::<Value>(&bytes).unwrap()
+                    };
+                    assert_eq!(
+                        if stream {
+                            &error["code"]
+                        } else {
+                            &error["error"]
+                        },
+                        code
+                    );
+                    let detail = if stream {
+                        &error["message"]
+                    } else {
+                        &error["detail"]
+                    };
+                    assert_eq!(detail, &json!(format!("{code}: current backend failure")));
+                    let projected = if stream {
+                        error["headers"]["retry-after"].as_str().map(str::to_owned)
+                    } else {
+                        http_header
+                    };
+                    actual.push((code, stream, header.map(str::to_owned), projected));
+                }
+            }
+        }
+        eprintln!("actual HTTP/SSE header projections: {actual:?}");
+        for (code, stream, expected, projected) in actual {
+            assert_eq!(projected, expected, "{code}, stream={stream}");
+        }
     }
 
     #[tokio::test]
@@ -2186,7 +2394,6 @@ wire_api = "responses"
             &Default::default(),
             &Default::default(),
             Arc::new(Default::default()),
-            None,
             None,
             json!({"model": "gpt-6-2", "input": "hello", "stream": true, "tools": sigs_input}),
         )
@@ -2258,7 +2465,6 @@ wire_api = "responses"
             &Default::default(),
             Arc::new(Default::default()),
             None,
-            None,
             json!({"model": "gpt-6-2", "input": "hello", "stream": false, "tools": sigs_input}),
         )
         .await
@@ -2309,13 +2515,17 @@ wire_api = "responses"
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn list_projects(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok","projects":[],"next_cursor":null})) })
+                Box::pin(async {
+                    Ok(json!({"state":"ok","account_id":"acct-1","projects":[],"next_cursor":null}))
+                })
             }
             fn read_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok","project_id":"p-slow"})) })
+                Box::pin(async {
+                    Ok(json!({"state":"ok","account_id":"acct-1","project_id":"p-slow"}))
+                })
             }
             fn send_message<'a>(
                 &'a self,
@@ -2374,7 +2584,6 @@ wire_api = "responses"
             &Default::default(),
             Arc::clone(&map),
             Some("str-sess".to_owned()),
-            None,
             json!({"input": "Same string prompt", "stream": true}),
         )
         .await
@@ -2391,7 +2600,6 @@ wire_api = "responses"
             &Default::default(),
             map,
             Some("str-sess".to_owned()),
-            None,
             json!({"input": "Same string prompt", "stream": true}),
         )
         .await
@@ -2456,7 +2664,8 @@ wire_api = "responses"
             assert!(sent["project_id"].is_null());
             assert!(sent["chat_id"].is_null());
             assert_eq!(sent["temporary"], true);
-            assert_eq!(sent["model"], "gpt-6-2-instant");
+            assert_eq!(sent["model"], "gpt-6-luna");
+            assert_eq!(sent["utility"], true);
             assert!(sent["reasoning_effort"].is_null());
             assert!(sent.get("local_function_signatures").is_none());
             let _ = to_bytes(resp_mem.into_body(), 65536).await.unwrap();
@@ -2490,7 +2699,8 @@ wire_api = "responses"
         let sent_user = driver.last_send.lock().unwrap().clone().unwrap();
         assert_eq!(sent_user["project_id"], "g-p-user-proj");
         assert!(sent_user["chat_id"].is_null());
-        assert_eq!(sent_user["model"], "gpt-6-2-thinking");
+        assert_eq!(sent_user["model"], "gpt-6-2");
+        assert_eq!(sent_user["reasoning_effort"], "high");
     }
 
     #[tokio::test]
@@ -2522,7 +2732,6 @@ wire_api = "responses"
                     threads.clone(),
                     Some("utility-fixture".into()),
                     Some(metadata.clone()),
-                    None,
                     std::time::Duration::from_secs(30),
                     json!({"input":"Utility fixture", "stream":stream}),
                 )
@@ -2631,7 +2840,6 @@ wire_api = "responses"
             &history,
             threads.clone(),
             Some("projection-fixture".into()),
-            None,
             body.clone(),
         )
         .await
@@ -2693,7 +2901,6 @@ wire_api = "responses"
                 &history,
                 threads.clone(),
                 Some("projection-fixture".into()),
-                None,
                 request,
             )
             .await
@@ -2720,7 +2927,6 @@ wire_api = "responses"
             &history,
             threads.clone(),
             Some("projection-fixture".into()),
-            None,
             next,
         )
         .await
@@ -2794,7 +3000,6 @@ wire_api = "responses"
                     threads.clone(),
                     Some("machine-fixture".into()),
                     Some(metadata.clone()),
-                    None,
                     Duration::from_secs(30),
                     body,
                 )
@@ -2859,7 +3064,6 @@ wire_api = "responses"
             &history,
             threads.clone(),
             None,
-            None,
             json!({"input":[user.clone()],"stream":true}),
         )
         .await
@@ -2887,7 +3091,6 @@ wire_api = "responses"
             &Default::default(),
             &history,
             threads,
-            None,
             None,
             json!({"previous_response_id":response["id"], "input":input,"stream":false}),
         )
@@ -2935,7 +3138,6 @@ wire_api = "responses"
             &Default::default(),
             Arc::new(Default::default()),
             None,
-            None,
             json!({"input": "Check", "stream": true}),
         )
         .await
@@ -2968,7 +3170,6 @@ wire_api = "responses"
             &Default::default(),
             &Default::default(),
             Arc::new(Default::default()),
-            None,
             None,
             json!({"input": "Check", "stream": false}),
         )
@@ -3015,7 +3216,6 @@ wire_api = "responses"
             &Default::default(),
             threads.clone(),
             Some("deadline-cdp".into()),
-            None,
             None,
             crate::stream::SSE_LIMIT + Duration::from_secs(1),
             json!({"input":"synthetic identity test","stream":true}),
@@ -3069,13 +3269,19 @@ wire_api = "responses"
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn list_projects(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok","projects":[]})) })
+                Box::pin(async {
+                    Ok(
+                        json!({"state":"ok","account_id":"fixture-account","projects":[],"next_cursor":null}),
+                    )
+                })
             }
             fn read_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok","project_id":"p-slow"})) })
+                Box::pin(async {
+                    Ok(json!({"state":"ok","account_id":"fixture-account","project_id":"p-slow"}))
+                })
             }
             fn send_message<'a>(
                 &'a self,
@@ -3144,7 +3350,6 @@ wire_api = "responses"
                 &Default::default(),
                 threads.clone(),
                 Some("idle-fixture".to_owned()),
-                None,
                 None,
                 idle,
                 json!({"input": "Wait forever", "stream": true}),
@@ -3222,7 +3427,6 @@ wire_api = "responses"
             &Default::default(),
             Arc::clone(&threads),
             Some("sess-corrupt".into()),
-            None,
             json!({"input": "hi", "stream": false}),
         )
         .await
@@ -3237,7 +3441,6 @@ wire_api = "responses"
             &Default::default(),
             Arc::clone(&threads),
             Some("sess-healthy".into()),
-            None,
             json!({"input": "hi", "stream": false}),
         )
         .await
@@ -3258,7 +3461,6 @@ wire_api = "responses"
             &Default::default(),
             Arc::clone(&threads),
             Some("sess-preerr".into()),
-            None,
             json!({"input": "try", "stream": false}),
         )
         .await
@@ -3279,7 +3481,6 @@ wire_api = "responses"
             &Default::default(),
             Arc::clone(&threads),
             Some("sess-uncertain".into()),
-            None,
             json!({"input": "once", "stream": false}),
         )
         .await
@@ -3296,7 +3497,6 @@ wire_api = "responses"
             &Default::default(),
             Arc::clone(&threads),
             Some("sess-uncertain".into()),
-            None,
             json!({"input": "once", "stream": false}),
         )
         .await
@@ -3340,13 +3540,21 @@ wire_api = "responses"
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn list_projects(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok","projects":[]})) })
+                Box::pin(async {
+                    Ok(
+                        json!({"state":"ok","account_id":"fixture-account","projects":[],"next_cursor":null}),
+                    )
+                })
             }
             fn read_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
             fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { Ok(json!({"state":"ok","project_id":"proj-dual"})) })
+                Box::pin(async {
+                    Ok(
+                        json!({"state":"ok","account_id":"fixture-account","project_id":"proj-dual"}),
+                    )
+                })
             }
             fn send_message<'a>(
                 &'a self,
@@ -3515,6 +3723,7 @@ wire_api = "responses"
     async fn project_name_lookup_prefers_unique_exact_case_before_ci_ambiguity() {
         struct CaseProjectsDriver {
             pages: Vec<Value>,
+            creation: std::sync::Mutex<Option<Value>>,
         }
         impl DriverBackend for CaseProjectsDriver {
             fn host_running(&self) -> BoxFuture<'_, bool> {
@@ -3544,8 +3753,17 @@ wire_api = "responses"
             fn read_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async { Ok(json!({"state":"ok"})) })
             }
-            fn create_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
-                Box::pin(async { panic!("lookup must not create a project on these cases") })
+            fn create_project(&self, req: Value) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async move {
+                    assert_eq!(req["name"], "Requested");
+                    assert_eq!(req["expected_account_id"], "fixture-account");
+                    Ok(self
+                        .creation
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("unexpected or repeated creation"))
+                })
             }
             fn send_message<'a>(
                 &'a self,
@@ -3581,24 +3799,25 @@ wire_api = "responses"
 
         let map = crate::responses::ResponseThreadMap::default();
         let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+            creation: std::sync::Mutex::new(None),
             pages: vec![
-                json!({"state":"ok","projects":[{"id":"p-cap","name":"Codex"},{"id":"p-dup1","name":"Dup"}],"next_cursor":"1"}),
-                json!({"state":"ok","projects":[{"id":"p-low","name":"codex"},{"id":"p-dup2","name":"Dup"}],"next_cursor":null}),
+                json!({"state":"ok","account_id":"fixture-account","projects":[{"id":"p-cap","name":"Codex"},{"id":"p-dup1","name":"Dup"}],"next_cursor":"1"}),
+                json!({"state":"ok","account_id":"fixture-account","projects":[{"id":"p-low","name":"codex"},{"id":"p-dup2","name":"Dup"}],"next_cursor":null}),
             ],
         });
         assert_eq!(
             map.resolve_project_by_name(&drv, "Codex", None)
                 .await
                 .unwrap()
-                .as_deref(),
-            Some("p-cap")
+                .0,
+            "p-cap"
         );
         assert_eq!(
             map.resolve_project_by_name(&drv, "codex", None)
                 .await
                 .unwrap()
-                .as_deref(),
-            Some("p-low")
+                .0,
+            "p-low"
         );
         assert_eq!(
             map.resolve_project_by_name(&drv, "CODEX", None)
@@ -3616,8 +3835,9 @@ wire_api = "responses"
         );
 
         let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+            creation: std::sync::Mutex::new(None),
             pages: vec![
-                json!({"state":"ok","projects":[{"id":"p-cap","name":"Codex"}],"next_cursor":"1"}),
+                json!({"state":"ok","account_id":"fixture-account","projects":[{"id":"p-cap","name":"Codex"}],"next_cursor":"1"}),
                 json!({"state":"error","error":"local_rate_limit","detail":"AppHost request budget exhausted","retry_after":"2"}),
             ],
         });
@@ -3652,10 +3872,113 @@ wire_api = "responses"
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()["retry-after"], "2");
 
+        // A malformed current driver response can carry an explicit header at
+        // the trust boundary; a valid page with a locally changed pin cannot.
+        let mut actual_shapes = Vec::new();
+        for (page, code) in [
+            (
+                json!({"state":"ok","account_id":"fixture-account","next_cursor":null}),
+                "project_list_invalid",
+            ),
+            (
+                json!({"state":"ok","account_id":"fixture-account","projects":[],"next_cursor":false}),
+                "project_list_invalid",
+            ),
+            (
+                json!({"state":"ok","projects":[],"next_cursor":null}),
+                "pinned_account_unavailable",
+            ),
+        ] {
+            for header in [Some("17"), None] {
+                let mut page = page.clone();
+                if let Some(header) = header {
+                    page["retry_after"] = json!(header);
+                }
+                let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+                    pages: vec![page],
+                    creation: std::sync::Mutex::new(None),
+                });
+                let router = build_router(
+                    drv,
+                    config::ModelConfig::default(),
+                    config::HistoryConfig::default(),
+                    "tok-0123456789abcdef0123456789abcdef".to_owned(),
+                    Arc::new(RwLock::new(None)),
+                );
+                let response = oneshot(router, Request::builder().method("POST").uri("/v1/responses")
+                    .header("content-type", "application/json").header("thread-id", "w9-project-shape")
+                    .body(Body::from(json!({"model":"auto","stream":true,"input":"ordinary first user turn"}).to_string())).unwrap()).await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let projected = response
+                    .headers()
+                    .get("retry-after")
+                    .map(|v| v.to_str().unwrap().to_owned());
+                let body: Value = serde_json::from_slice(
+                    &to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+                )
+                .unwrap();
+                assert_eq!(body["error"], code);
+                actual_shapes.push((code, header.map(str::to_owned), projected));
+            }
+        }
+        eprintln!("actual malformed project driver projections: {actual_shapes:?}");
+        for (code, expected, projected) in actual_shapes {
+            assert_eq!(projected, expected, "{code}");
+        }
+
+        // PageDriver can report a rejected, malformed scoped account identity
+        // with an actual current header; the project owner must preserve it.
+        for header in [Some("17"), None] {
+            let mut page = json!({"state":"error","error":"pinned_account_unavailable","detail":"scoped account identity is missing or inconsistent"});
+            if let Some(header) = header {
+                page["retry_after"] = json!(header);
+            }
+            let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+                pages: vec![page],
+                creation: std::sync::Mutex::new(None),
+            });
+            let router = build_router(
+                drv,
+                config::ModelConfig::default(),
+                config::HistoryConfig::default(),
+                "tok-0123456789abcdef0123456789abcdef".to_owned(),
+                Arc::new(RwLock::new(None)),
+            );
+            let response = oneshot(
+                router,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header("content-type", "application/json")
+                    .header("thread-id", "w9-project-error")
+                    .body(Body::from(
+                        json!({"model":"auto","stream":true,"input":"ordinary first user turn"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let projected = response
+                .headers()
+                .get("retry-after")
+                .map(|v| v.to_str().unwrap());
+            assert_eq!(projected, header);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"], "pinned_account_unavailable");
+            assert_eq!(
+                body["detail"],
+                "scoped account identity is missing or inconsistent"
+            );
+        }
+
         let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+            creation: std::sync::Mutex::new(None),
             pages: vec![
-                json!({"state":"ok","projects":[{"id":"p-cap","name":"Codex"}],"next_cursor":"1"}),
-                json!({"state":"ok","projects":[],"next_cursor":"1"}),
+                json!({"state":"ok","account_id":"fixture-account","projects":[{"id":"p-cap","name":"Codex"}],"next_cursor":"1"}),
+                json!({"state":"ok","account_id":"fixture-account","projects":[],"next_cursor":"1"}),
             ],
         });
         assert_eq!(
@@ -3666,8 +3989,28 @@ wire_api = "responses"
             "project_list_invalid"
         );
 
-        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver { pages: (0..8).map(|i|
-            json!({"state":"ok","projects":[{"id":"p-cap","name":"Codex"}],"next_cursor":(i+1).to_string()})
+        for (account, name, error) in [
+            ("other-account", "Codex", "pinned_account_mismatch"),
+            ("fixture-account", "Different", "project_list_invalid"),
+        ] {
+            let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+                creation: std::sync::Mutex::new(None),
+                pages: vec![
+                    json!({"state":"ok","account_id":"fixture-account","projects":[{"id":"p1","name":"Codex"}],"next_cursor":"1"}),
+                    json!({"state":"ok","account_id":account,"projects":[{"id":"p1","name":name}],"next_cursor":null,"retry_after":"99"}),
+                ],
+            });
+            let err = map
+                .resolve_project_by_name(&drv, "Codex", None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, error);
+            assert_eq!(err.retry_after, None);
+        }
+
+        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+            creation: std::sync::Mutex::new(None), pages: (0..8).map(|i|
+            json!({"state":"ok","account_id":"fixture-account","projects":[{"id":"p-cap","name":"Codex"}],"next_cursor":(i+1).to_string()})
         ).collect() });
         assert_eq!(
             map.resolve_project_by_name(&drv, "Codex", None)
@@ -3678,7 +4021,8 @@ wire_api = "responses"
         );
 
         let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
-            pages: vec![json!({"state":"ok","next_cursor":null})],
+            creation: std::sync::Mutex::new(None),
+            pages: vec![json!({"state":"ok","account_id":"fixture-account","next_cursor":null})],
         });
         assert_eq!(
             map.resolve_project_by_name(&drv, "Codex", None)
@@ -3686,6 +4030,112 @@ wire_api = "responses"
                 .unwrap_err()
                 .code,
             "project_list_invalid"
+        );
+
+        for (pid, returned_name) in [
+            ("unrelated-project", "Unrelated"),
+            ("unrelated-project", "Requested"),
+            (" unrelated-project ", "Requested"),
+            ("bad/project", "Requested"),
+            ("..", "Requested"),
+            ("bad\u{0085}project", "Requested"),
+            ("new-project", "Unrelated"),
+            ("new-project", "requested"),
+            ("new-project", ""),
+        ] {
+            let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+                pages: vec![
+                    json!({"state":"ok","account_id":"fixture-account","projects":[{"id":"unrelated-project","name":"Unrelated"}],"next_cursor":null}),
+                ],
+                creation: std::sync::Mutex::new(Some(
+                    json!({"state":"ok","account_id":"fixture-account","project_id":pid,"name":returned_name,"retry_after":"17"}),
+                )),
+            });
+            let err = map
+                .resolve_project_by_name(&drv, "Requested", None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "project_create_unknown");
+            assert_eq!(err.retry_after.as_deref(), Some("17"));
+        }
+        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+            pages: vec![
+                json!({"state":"ok","account_id":"fixture-account","projects":[{"id":"unrelated-project","name":"Unrelated"}],"next_cursor":null}),
+            ],
+            creation: std::sync::Mutex::new(Some(
+                json!({"state":"ok","account_id":"fixture-account","project_id":"new-project","name":"Requested"}),
+            )),
+        });
+        assert_eq!(
+            map.resolve_project_by_name(&drv, "Requested", None)
+                .await
+                .unwrap(),
+            ("new-project".into(), "fixture-account".into())
+        );
+        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+            pages: vec![
+                json!({"state":"ok","account_id":"fixture-account","projects":[{"id":"unrelated-project","name":"Unrelated"}],"next_cursor":null}),
+            ],
+            creation: std::sync::Mutex::new(Some(
+                json!({"state":"ok","account_id":"fixture-account","project_id":"new-project"}),
+            )),
+        });
+        assert_eq!(
+            map.resolve_project_by_name(&drv, "Requested", None)
+                .await
+                .unwrap(),
+            ("new-project".into(), "fixture-account".into())
+        );
+        for returned_account in [json!("other-account"), Value::Null] {
+            let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+                pages: vec![
+                    json!({"state":"ok","account_id":"fixture-account","projects":[],"next_cursor":null}),
+                ],
+                creation: std::sync::Mutex::new(Some(
+                    json!({"state":"ok","account_id":returned_account,"project_id":"new-project","retry_after":"17"}),
+                )),
+            });
+            let err = map
+                .resolve_project_by_name(&drv, "Requested", None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "project_create_unknown");
+            assert_eq!(err.retry_after.as_deref(), Some("17"));
+            assert!(err.detail.contains(if returned_account.is_null() {
+                "pinned_account_unavailable"
+            } else {
+                "pinned_account_mismatch"
+            }));
+        }
+        for pid in ["bad/project", "..", "bad\u{0085}project"] {
+            let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+                pages: vec![
+                    json!({"state":"ok","account_id":"fixture-account","projects":[{"id":pid,"name":"Unrelated"}],"next_cursor":null,"retry_after":"17"}),
+                ],
+                creation: std::sync::Mutex::new(None),
+            });
+            let err = map
+                .resolve_project_by_name(&drv, "Requested", None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "project_list_invalid");
+            assert_eq!(err.retry_after.as_deref(), Some("17"));
+        }
+        // Explicit Control create remains unconditional: no listing, no reuse.
+        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+            pages: vec![],
+            creation: std::sync::Mutex::new(Some(
+                json!({"state":"ok","account_id":"fixture-account","project_id":"new-project","name":"Requested"}),
+            )),
+        });
+        assert_eq!(
+            map.create_project(
+                &drv,
+                json!({"name":"Requested","expected_account_id":"fixture-account"})
+            )
+            .await
+            .unwrap()["project_id"],
+            "new-project"
         );
     }
 
@@ -3752,7 +4202,7 @@ wire_api = "responses"
             threads: Arc::new(crate::responses::ResponseThreadMap::default()),
             catalog_path: None,
             model_cfg: Arc::new(crate::config::ModelConfig::default()),
-            live_models: crate::responses::new_live_model_set(Vec::<String>::new(), None),
+
             parallel_tool_calls: false,
         })
     }
@@ -3837,7 +4287,7 @@ wire_api = "responses"
             threads: Arc::new(crate::responses::ResponseThreadMap::default()),
             catalog_path: None,
             model_cfg: Arc::new(crate::config::ModelConfig::default()),
-            live_models: crate::responses::new_live_model_set(Vec::<String>::new(), None),
+
             parallel_tool_calls: false,
         };
         let app = crate::control::control_router(state);

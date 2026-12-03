@@ -8,10 +8,7 @@ use crate::config::{HistoryConfig, McpConfig, ModelConfig};
 use crate::control::{control_router, ControlState};
 use crate::driver::DriverBackend;
 use crate::error::Result;
-use crate::responses::{
-    handle_models, handle_responses_with_metadata, new_live_model_set, LiveModelSet,
-    ResponseThreadMap,
-};
+use crate::responses::{handle_models, handle_responses_with_metadata, ResponseThreadMap};
 use crate::viewer::{viewer_router, ViewerSlot};
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -35,7 +32,6 @@ struct AppState {
     mcp_cfg: Arc<McpConfig>,
     threads: Arc<ResponseThreadMap>,
     catalog_path: Option<PathBuf>,
-    live_models: LiveModelSet,
     sse_idle: Duration,
 }
 
@@ -72,8 +68,6 @@ pub fn build_router_with_threads(
     catalog_path: Option<PathBuf>,
     sse_idle: Duration,
 ) -> Router {
-    let live_models =
-        new_live_model_set(model_cfg.available.iter().cloned(), catalog_path.as_deref());
     let model_cfg = Arc::new(model_cfg);
     let parallel_tool_calls = false;
     let threads = Arc::new(threads);
@@ -84,7 +78,6 @@ pub fn build_router_with_threads(
         mcp_cfg: Arc::new(mcp_cfg),
         threads: Arc::clone(&threads),
         catalog_path: catalog_path.clone(),
-        live_models: Arc::clone(&live_models),
         sse_idle,
     };
     let v1_router = Router::new()
@@ -102,7 +95,6 @@ pub fn build_router_with_threads(
         threads,
         catalog_path,
         model_cfg,
-        live_models,
         parallel_tool_calls,
     });
 
@@ -125,7 +117,6 @@ async fn v1_models(State(st): State<AppState>) -> Json<Value> {
         Arc::clone(&st.driver),
         &st.model_cfg,
         st.catalog_path.as_deref(),
-        Some(&st.live_models),
         false,
     )
     .await
@@ -171,7 +162,6 @@ async fn v1_responses(
         Arc::clone(&st.threads),
         session_hint,
         turn_metadata,
-        Some(&st.live_models),
         st.sse_idle,
         body,
     )

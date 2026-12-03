@@ -1,16 +1,14 @@
 //! Type 1 OpenAI-compatible `/v1/models` and `/v1/responses` HTTP handlers.
 //!
 //! Orchestrates `catalog`, `session`, `turn`, and `stream` so each user turn
-//! dispatches one prompt-box-identical `POST /f/conversation` without
-//! `local_function_names` while ChatGPT executes registered remote MCP
-//! connectors server-side inside that single turn.
+//! delegates one turn to the native CompletionClient, which owns preparation
+//! and dispatch, while ChatGPT executes registered remote MCP connectors.
 
 #[cfg(test)]
 use crate::catalog::CatalogModel;
 pub use crate::catalog::{
-    build_codex_model_catalog, fallback_catalog_models, new_live_model_set, normalize_catalog,
-    resolve_dispatch_model_and_effort, sync_catalog_from_status, sync_model_catalog_file,
-    validate_reasoning_effort, LiveModelSet,
+    build_codex_model_catalog, fallback_catalog_models, normalize_catalog,
+    sync_catalog_from_status, sync_model_catalog_file, validate_reasoning_effort,
 };
 pub use crate::session::ResponseThreadMap;
 
@@ -46,33 +44,23 @@ pub async fn handle_models(
     driver: Arc<dyn DriverBackend>,
     model_cfg: &ModelConfig,
     catalog_path: Option<&Path>,
-    live_models: Option<&LiveModelSet>,
     parallel_tool_calls: bool,
 ) -> Json<Value> {
     let mut ids: Vec<String> = model_cfg.available.clone();
-    if let Ok(st) = driver.status().await {
-        if st.get("state").and_then(Value::as_str) == Some("ok") {
-            sync_catalog_from_status(
-                catalog_path,
-                &st,
-                model_cfg,
-                live_models,
-                parallel_tool_calls,
-            );
-            let live = crate::catalog::catalog_models_from_status(&st);
-            if !live.is_empty() {
-                let catalog = build_codex_model_catalog(&live, model_cfg, parallel_tool_calls);
-                let visible: Vec<String> = catalog["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|entry| entry.get("visibility").and_then(Value::as_str) == Some("list"))
-                    .filter_map(|entry| entry.get("slug").and_then(Value::as_str))
-                    .map(ToOwned::to_owned)
-                    .collect();
-                if !visible.is_empty() {
-                    ids = visible;
-                }
+    if let Ok(st) = driver.catalog_status().await {
+        if let Some(catalog) =
+            crate::catalog::catalog_from_status(catalog_path, &st, model_cfg, parallel_tool_calls)
+        {
+            let visible: Vec<String> = catalog["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry.get("visibility").and_then(Value::as_str) == Some("list"))
+                .filter_map(|entry| entry.get("slug").and_then(Value::as_str))
+                .map(ToOwned::to_owned)
+                .collect();
+            if !visible.is_empty() {
+                ids = visible;
             }
         }
     }
@@ -99,7 +87,6 @@ pub async fn handle_responses(
     history_cfg: &HistoryConfig,
     threads: Arc<ResponseThreadMap>,
     session_hint: Option<String>,
-    live_models: Option<&LiveModelSet>,
     body: Value,
 ) -> Result<Response> {
     handle_responses_with_metadata(
@@ -110,7 +97,6 @@ pub async fn handle_responses(
         threads,
         session_hint,
         None,
-        live_models,
         SSE_IDLE,
         body,
     )
@@ -126,31 +112,15 @@ pub async fn handle_responses_with_metadata(
     threads: Arc<ResponseThreadMap>,
     session_hint: Option<String>,
     turn_metadata: Option<Value>,
-    live_models: Option<&LiveModelSet>,
     sse_idle: Duration,
     body: Value,
 ) -> Result<Response> {
-    let requested_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    let (explicit_model, requested_effort) =
+        crate::catalog::selection_intent(&body["model"], &body["reasoning"]["effort"])?;
+    let requested_model = explicit_model
+        .as_deref()
         .unwrap_or(&model_cfg.default)
         .to_owned();
-    let requested_effort = validate_reasoning_effort(
-        body.get("reasoning")
-            .and_then(|r| r.get("effort"))
-            .and_then(Value::as_str),
-    )?;
-    let known_slugs = live_models
-        .and_then(|lock| lock.read().ok().map(|guard| guard.clone()))
-        .unwrap_or_else(|| {
-            model_cfg
-                .available
-                .iter()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
     if is_compaction_request(turn_metadata.as_ref()) {
         let metadata = turn_metadata.as_ref().expect("validated Core metadata");
         if metadata["request_kind"] != "compaction"
@@ -196,27 +166,6 @@ pub async fn handle_responses_with_metadata(
         return Ok(Json(response).into_response());
     }
     let utility = is_background_utility_request(turn_metadata.as_ref(), &body);
-    let (mut model, mut effort) = resolve_dispatch_model_and_effort(
-        &requested_model,
-        requested_effort.as_deref(),
-        &known_slugs,
-    );
-    if utility {
-        let preferred_instant = format!("{}-instant", requested_model.trim().to_ascii_lowercase());
-        if known_slugs.contains(&preferred_instant) {
-            model = preferred_instant;
-            effort = None;
-        } else if let Some(instant) = known_slugs.iter().filter(|s| s.ends_with("-instant")).max() {
-            model = instant.clone();
-            effort = None;
-        } else if !known_slugs.is_empty()
-            && !known_slugs.contains(&model)
-            && !matches!(model.as_str(), "auto" | "research")
-        {
-            model = model_cfg.default.clone();
-            effort = None;
-        }
-    }
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(true);
     let resp_id = format!("resp_{}", random_hex(8)?);
     let lane_id = resp_id.clone();
@@ -227,43 +176,44 @@ pub async fn handle_responses_with_metadata(
             Some("json_schema" | "json_object")
         );
     let assembly = TurnAssembly::new(preserve_text);
-    let mut encoder = ResponsesEncoder::new(resp_id.clone(), requested_model.clone());
+    let mut encoder = ResponsesEncoder::new(
+        resp_id.clone(),
+        explicit_model.clone().unwrap_or_else(|| "unknown".into()),
+    );
     encoder.input_tokens = estimate_tokens(&json!([body["input"], body["instructions"]]));
 
     if utility {
         let util_messages = build_utility_wire_messages(&body)?;
-        let (util_project_id, temporary) = if let Some(pid) = history_cfg
+        let (util_project_id, util_account, temporary) = if let Some(pid) = history_cfg
             .utility_project_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            (Some(pid.to_owned()), false)
+            (Some(pid.to_owned()), None, false)
         } else if let Some(pname) = history_cfg
             .utility_project_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let resolved = threads
+            let (id, account) = threads
                 .resolve_project_by_name(&driver, pname, Some("project_v2"))
-                .await
-                .ok()
-                .flatten();
-            let is_temp = resolved.is_none();
-            (resolved, is_temp)
+                .await?;
+            (Some(id), Some(account), false)
         } else {
-            (None, true)
+            (None, None, true)
         };
         let parent = wire_uuid()?;
         let send_payload = json!({
             "lane_id": lane_id,
             "chat_id": null,
             "project_id": util_project_id,
+            "expected_account_id": util_account,
             "temporary": temporary,
             "prompt": "",
-            "model": model,
-            "reasoning_effort": effort,
+            "model": requested_model,
+            "utility": true,
             "preserve_text": preserve_text,
             "native_candidate": {
                 "messages": util_messages,
@@ -322,8 +272,39 @@ pub async fn handle_responses_with_metadata(
     if let Some(pending) = prior.as_ref().and_then(|entry| entry.sending.as_ref()) {
         prior = reconcile_pending_send(&driver, &lease, pending).await?;
     }
-    let expected_account = prior.as_ref().and_then(|e| e.account_id.clone());
-    let inherited_project_id = prior.as_ref().and_then(|e| e.project_id.clone());
+    let mut expected_account = prior.as_ref().and_then(|e| e.account_id.clone());
+    // Preserve a verified unprojected binding as well as a projected one.
+    let inherited_project = prior
+        .as_ref()
+        .filter(|e| e.account_id.is_some() || e.project_id.is_some())
+        .map(|e| e.project_id.clone());
+    let requested_project = turn_metadata
+        .as_ref()
+        .and_then(|m| m.get("project_id"))
+        .filter(|v| !v.is_null());
+    let explicit_project = match requested_project {
+        Some(v) => Some(
+            v.as_str()
+                .filter(|id| crate::control::is_safe_control_id(id))
+                .ok_or_else(|| {
+                    ProviderError::bad_request(
+                        "invalid_project_id",
+                        "explicit project_id is invalid",
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    if let (Some(entry), Some(project)) = (prior.as_ref(), explicit_project) {
+        if entry.project_id.as_deref() != Some(project) {
+            let mut error = ProviderError::bad_request(
+                "pinned_project_mismatch",
+                "explicit project differs from bound project",
+            );
+            error.status = StatusCode::CONFLICT;
+            return Err(error);
+        }
+    }
     let cwd = extract_workspace_cwd(&body, turn_metadata.as_ref());
     let plan = TurnPlan::prepare(&body, prior.as_ref(), cwd.as_deref(), mcp_cfg)?;
     if plan.fresh_handoff {
@@ -332,22 +313,15 @@ pub async fn handle_responses_with_metadata(
 
     let effective_project_id = if let Some(entry) = &prior {
         entry.project_id.clone()
-    } else if let Some(pid) = inherited_project_id {
-        Some(pid)
-    } else if let Some(explicit) = turn_metadata
-        .as_ref()
-        .and_then(|m| m.get("project_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            history_cfg
-                .project_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-    {
+    } else if let Some(project) = inherited_project {
+        project
+    } else if let Some(explicit) = explicit_project.or_else(|| {
+        history_cfg
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }) {
         Some(explicit.to_owned())
     } else if let Some(pname) = history_cfg
         .project_name
@@ -355,14 +329,18 @@ pub async fn handle_responses_with_metadata(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        threads
+        let (id, account) = threads
             .resolve_project_by_name(&driver, pname, None)
-            .await?
+            .await?;
+        expected_account = Some(account);
+        Some(id)
     } else if history_cfg.auto_project {
         let auto_name = derive_auto_project_name(cwd.as_deref());
-        threads
+        let (id, account) = threads
             .resolve_project_by_name(&driver, &auto_name, None)
-            .await?
+            .await?;
+        expected_account = Some(account);
+        Some(id)
     } else {
         None
     };
@@ -400,10 +378,9 @@ pub async fn handle_responses_with_metadata(
         "expected_account_id": expected_account,
         "project_id": effective_project_id,
         "prompt": "",
-        "model": model,
-        "reasoning_effort": effort,
+        "model": explicit_model,
+        "reasoning_effort": requested_effort,
         "preserve_text": preserve_text,
-        "is_continuation": prior.is_some(),
         "native_candidate": {
             "messages": plan.messages,
             "parent_message_id": plan.parent,
@@ -505,11 +482,6 @@ pub async fn handoff(
     let user = wire_uuid()?;
     let parent = wire_uuid()?;
     let effort = validate_reasoning_effort(request.reasoning_effort.as_deref())?;
-    let (model, effort) = resolve_dispatch_model_and_effort(
-        &request.model,
-        effort.as_deref(),
-        &model_cfg.available.iter().cloned().collect(),
-    );
     lease.mark_sending(PendingSend {
         lane_id: lane.clone(),
         user_message_id: Some(user.clone()),
@@ -525,8 +497,8 @@ pub async fn handoff(
     })?;
     let payload = json!({
         "lane_id":lane, "chat_id":null, "expected_account_id":account, "project_id":entry.project_id,
-        "model":model, "reasoning_effort":effort,
-        "is_continuation":false, "preserve_text":true, "wait_ms":RESPONSES_WAIT_MS,
+        "model":request.model, "reasoning_effort":effort,
+        "preserve_text":true, "wait_ms":RESPONSES_WAIT_MS,
         "native_candidate":{"messages":[{"id":user,"role":"user","parts":[request.summary]}],
                             "parent_message_id":parent}
     });
@@ -593,11 +565,19 @@ async fn reconcile_pending_send(
                 _ => {}
             }
             (
-                obs["error"].as_str().map(ToOwned::to_owned),
+                obs["error"].as_str().map(|code| {
+                    match obs["detail"].as_str().filter(|detail| !detail.is_empty()) {
+                        Some(detail) => format!("{code}: {detail}"),
+                        None => code.to_owned(),
+                    }
+                }),
                 obs["retry_after"].as_str().map(ToOwned::to_owned),
             )
         }
-        Err(err) => (Some(err.code.to_owned()), err.retry_after),
+        Err(err) => (
+            Some(format!("{}: {}", err.code, err.detail)),
+            err.retry_after,
+        ),
         _ => (None, None),
     };
     let mut err = crate::error::ProviderError::bad_request(
@@ -889,7 +869,6 @@ mod tests {
     use crate::cdp::{StreamEvent, StreamItemKind};
     use crate::stream::ContentState;
     use crate::turn::{format_mcp_bridge_directive, TurnPlan};
-    use std::collections::HashSet;
 
     #[test]
     fn model_catalog_omits_unverified_context_and_compaction_limits() {
@@ -924,22 +903,6 @@ mod tests {
         assert_eq!(entry["supports_reasoning_summary_parameter"], true);
         let wm = list.iter().find(|m| m["slug"] == "gpt-6.2-sol-wm").unwrap();
         assert_eq!(wm["visibility"], "hide");
-    }
-
-    #[test]
-    fn resolve_dispatch_routes_effort_variants() {
-        let known: HashSet<String> = ["gpt-6-2", "gpt-6-2-instant", "gpt-6-2-thinking"]
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .collect();
-        assert_eq!(
-            resolve_dispatch_model_and_effort("gpt-6-2", Some("high"), &known),
-            ("gpt-6-2-thinking".to_owned(), Some("high".to_owned()))
-        );
-        assert_eq!(
-            resolve_dispatch_model_and_effort("gpt-6-2", Some("none"), &known),
-            ("gpt-6-2-instant".to_owned(), None)
-        );
     }
 
     #[test]
@@ -1678,6 +1641,47 @@ mod tests {
         assert_eq!(err.retry_after.as_deref(), Some("45"));
         assert!(err.detail.contains("backend_http_429"));
         assert_eq!(lease.entry().unwrap().sending.unwrap(), pending);
+        let semantic: Arc<dyn DriverBackend> = Arc::new(ObserveOnly(json!({
+            "state":"unknown","lane_id":"lane","error":"backend_semantic_error",
+            "detail":r#"{"message":"graph unavailable","code":"fixture_graph"}"#,"retry_after":"17"
+        })));
+        let err = reconcile_pending_send(&semantic, &lease, &pending)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "response_pending_unknown");
+        assert_eq!(err.retry_after.as_deref(), Some("17"));
+        assert!(err.detail.contains("backend_semantic_error"));
+        assert!(err.detail.contains("graph unavailable"));
+        assert!(err.detail.contains("fixture_graph"));
+        assert_eq!(lease.entry().unwrap().sending.unwrap(), pending);
+        // Fresh observation has its own header, or none; preserve the pending
+        // identity and project exactly that observation into the HTTP error.
+        for header in [None, Some("7")] {
+            let mut observed = json!({
+                "state":"unknown","lane_id":"lane","error":"backend_semantic_error",
+                "detail":r#"{"code":"fixture_new_observation","message":"new observation denied"}"#
+            });
+            if let Some(header) = header {
+                observed["retry_after"] = json!(header);
+            }
+            let fresh: Arc<dyn DriverBackend> = Arc::new(ObserveOnly(observed));
+            let err = reconcile_pending_send(&fresh, &lease, &pending)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "response_pending_unknown");
+            assert!(err.detail.contains("fixture_new_observation"));
+            assert_eq!(err.retry_after.as_deref(), header);
+            assert_eq!(lease.entry().unwrap().sending.unwrap(), pending);
+            let response = axum::response::IntoResponse::into_response(err);
+            assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+                header
+            );
+        }
         let mut rejected = json!({"state":"rejected","executed":false,"lane_id":"lane","chat_id":"new-chat",
             "account_id":"account","project_id":"project","user_message_id":"different-user","parent_message_id":"parent"});
         let wrong: Arc<dyn DriverBackend> = Arc::new(ObserveOnly(rejected.clone()));

@@ -11,19 +11,55 @@ const DRIVER_SRC = fs.readFileSync(
   "utf8"
 );
 
-function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, afterBackendCall = () => {}, admissionBehavior, startupBehavior, ignoreAdmission = false } = {}) {
+function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, afterBackendCall = () => {}, admissionBehavior, startupBehavior, ignoreAdmission = false, deferredAdmission = false, preserveOmission = false, electron = false, nativeIdentity, nativeGuard } = {}) {
   const startCalls = [];
   const cancelCalls = [];
   const stopCalls = [];
   const streamUpdates = [];
   const identityUpdates = [];
+  const guardRejects = [];
+  const nativeAttempts = [];
+  const accountAtom = {};
+  const userAtom = {};
+  const scope = {
+    node: {}, set() {},
+    get(atom) {
+      const identity = nativeIdentity?.();
+      if (atom === accountAtom) return identity?.id;
+      if (atom === userAtom) return identity?.userId;
+      return mockCompletionClient;
+    },
+  };
 
   const mockCompletionClient = {
-    scope: { get: () => mockCompletionClient },
+    scope,
     async startCompletionStream(args) {
+      nativeAttempts.push(args.expectedAccountId);
       if (startupBehavior) await startupBehavior(args);
+      if (deferredAdmission) {
+        // Native start can return a handle while its asynchronous transport
+        // is still preparing the first-dispatch gate.
+        setTimeout(async () => {
+          try {
+            await args.beforeFirstDispatch();
+            args.startupSignal.throwIfAborted();
+            startCalls.push(args);
+            args.onUpdate({type:"message",conversationId:"deferred-chat",message:{
+              id:"deferred-answer",author:{role:"assistant"},recipient:"all",
+              channel:"final",status:"finished_successfully",end_turn:true,
+              content:{content_type:"text",parts:["admitted"]}
+            }});
+            args.onComplete({reason:"done"});
+          } catch (err) { args.onError(err); }
+        },20);
+        return {streamRequestId:"deferred-stream"};
+      }
       if (!ignoreAdmission) await args.beforeFirstDispatch();
       args.startupSignal.throwIfAborted();
+      if (nativeGuard && args.expectedAccountId !== nativeGuard()) {
+        guardRejects.push({path:"native_completion",pin:args.expectedAccountId});
+        throw Object.assign(Error("native account changed before request"), {responseStatus:409,errorCode:"account_changed"});
+      }
       startCalls.push(args);
       if (completionBehavior) {
         return completionBehavior(args);
@@ -83,12 +119,12 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
 
   let uuidSeq = 0;
   const sandbox = {
-    location: new URL(url),
-    window: { location: new URL(url) },
+    location: new URL(electron ? "app://-/index.html" : url),
+    window: { location: new URL(electron ? "app://-/index.html" : url) },
     document: {
       querySelector: () => null,
       querySelectorAll: () => [],
-      getElementById: () => null,
+      getElementById: () => electron ? {__reactFiberFixture:{memoizedProps:{value:scope}}} : null,
     },
     crypto: { randomUUID: () => `uuid-test-${++uuidSeq}`, subtle: webcrypto.subtle },
     __termuxMockCompletionClient: mockCompletionClient,
@@ -107,16 +143,18 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
       }
     },
     fetch: async (reqUrl, opts = {}) => {
-      afterBackendCall();
+      afterBackendCall(reqUrl, opts);
       const key = `${(opts.method || "GET").toUpperCase()} ${reqUrl}`;
       const hit = apiMap[key] || apiMap[reqUrl];
       if (!hit) {
         return { ok: false, status: 404, text: async () => JSON.stringify({ error: "not_found" }) };
       }
+      const status = typeof hit.status === "function" ? hit.status(opts) : hit.status;
       const body = typeof hit.body === "function" ? hit.body(opts) : hit.body;
       return {
-        ok: hit.status >= 200 && hit.status < 300,
-        status: hit.status,
+        ok: status >= 200 && status < 300,
+        status,
+        headers: (typeof hit.headers === "function" ? hit.headers(opts) : hit.headers) || {},
         text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
       };
     },
@@ -126,24 +164,47 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
     Intl,
     URL,
     Date: class extends Date { static now() { return now(); } },
-    TextEncoder,
+    TextEncoder, TextDecoder, Uint8Array, Headers,
   };
+  if (electron) {
+    const httpFetch = {
+      async fetch(_id, init) {
+        const pin=init.headers?.["X-OpenAI-Expected-Account-Id"];
+        if (pin != null && nativeGuard && pin !== nativeGuard()) {
+          guardRejects.push({path:init.url,pin});
+          return {responseType:"error",responseStatus:409,errorCode:"account_changed"};
+        }
+        const response=await sandbox.fetch("/backend-api"+init.url,init);
+        const bytes=new TextEncoder().encode(await response.text());
+        let sent=false;
+        return {response:{status:response.status,headers:new Headers(response.headers || {}),
+          body:{getReader(){return {async read(){if(sent)return {done:true};sent=true;return {done:false,value:bytes};},async cancel(){},releaseLock(){}};}}}};
+      },
+      async cancel(){},
+    };
+    const owner={appHost:{},appServices:{httpFetch},setAppHost(){},setAppServices(){}};
+    const auth={chatGptAuthenticatedAccountId$:accountAtom,chatGptAuthenticatedUserId$:userAtom};
+    const wpReq=id=>id==="owner"?owner:auth;
+    wpReq.m={owner:function(){return {appHost:1,appServices:1,setAppHost:1,setAppServices:1};}};
+    if (nativeIdentity) wpReq.m.auth=function(){return {chatGptAuthenticatedAccountId$:()=>null,chatGptAuthenticatedUserId$:()=>null};};
+    sandbox.__termuxWebpackRequire=wpReq;
+  }
   sandbox.globalThis = sandbox;
   vm.runInNewContext(DRIVER_SRC, sandbox);
   const driver = sandbox.__termuxChatGptDriver;
   const send = driver.sendMessage;
   let gate = 0;
-  driver.sendMessage = (opts = {}) => send({ ...opts, admission_token: `fixture-gate-${++gate}` });
-  return { driver, startCalls, cancelCalls, stopCalls, streamUpdates, identityUpdates };
+  driver.sendMessage = (opts = {}) => send({ ...(preserveOmission ? {} : {model:"auto"}), ...opts, admission_token: `fixture-gate-${++gate}` });
+  return { driver, startCalls, cancelCalls, stopCalls, streamUpdates, identityUpdates, guardRejects, nativeAttempts };
 }
 
 test("account-only status uses the same verified pin as native dispatch when /me omits it", async () => {
   const reads=[];
-  const { driver }=createMockEnv({apiMap:{
+  const { driver, guardRejects }=createMockEnv({electron:true,nativeGuard:()=>"verified-account",apiMap:{
     "GET /backend-api/me":{status:200,body:options=>{
       const scope=options.headers?.["X-OpenAI-Expected-Account-Id"];
       reads.push(scope || "unscoped");
-      return {id:scope === "other-account" ? "other-user" : "fixture-user"};
+      return {id:"fixture-user"};
     }},
     "GET /backend-api/accounts/check/v4-2023-04-27":{status:200,body:{
       accounts:{"other-account":{account:{}}, "verified-account":{account:{}}}
@@ -153,7 +214,8 @@ test("account-only status uses the same verified pin as native dispatch when /me
   assert.equal(status.auth_state,"authenticated");
   assert.equal(status.account.id,"fixture-user");
   assert.equal(status.account.account_id,"verified-account");
-  assert.deepEqual(reads,["unscoped","other-account","verified-account"]);
+  assert.deepEqual(reads,["unscoped","verified-account"]);
+  assert.deepEqual(guardRejects,[{path:"/me",pin:"other-account"}]);
   const result=await driver.sendMessage({lane_id:"pinned",expected_account_id:"verified-account",prompt:"fixture",wait_ms:1000});
   assert.equal(result.state,"settled");
   assert.equal(result.account_id,status.account.account_id);
@@ -168,7 +230,7 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
         status: 200,
         body: { id: "u1", name: "User", orgs: { data: [{ id: "acc-1", title: "Plus", is_personal: true }] } },
       },
-      "GET /backend-api/models": {
+      "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=false": {
         status: 200,
         body: { models: [{ slug: "gpt-5-6", title: "GPT-5.6", max_tokens: 128000 }] },
       },
@@ -197,7 +259,7 @@ test("page_driver status, chats, linear branch read (no private thoughts), proje
         },
       },
       "PATCH /backend-api/conversation/conv-12345678": { status: 200, body: { success: true } },
-      "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0": {
+      "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50": {
         status: 200,
         body: { items: [{ gizmo: { gizmo: { id: "g-p-1", display: { name: "Proj 1" } } } }] },
       },
@@ -297,7 +359,7 @@ test("page_driver multi-lane parallel execution, per-chat collision guard, isola
         status: 200,
         body: { id: "u1", name: "User", orgs: { data: [{ id: "acc-1", title: "Plus", is_personal: true }] } },
       },
-      "GET /backend-api/models": {
+      "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=false": {
         status: 200,
         body: { models: [{ slug: "gpt-6-sol-wm", title: "GPT-6 Sol" }] },
       },
@@ -380,13 +442,14 @@ test("page_driver on app://- Electron origin uses appServices.httpFetch with per
   let failCleanup = false;
   let slowBodyFor = null;
   let seq = 0;
+  let now = Date.now();
 
   const routes = {
     "GET /me": {
       status: 200,
       body: { id: "u-electron", name: "Desktop User", orgs: { data: [{ id: "acc-e1", title: "Plus", is_personal: true }] } },
     },
-    "GET /models": {
+    "GET /models?iim=false&include_icons=false&is_gizmo=false": {
       status: 200,
       body: {
         models: [
@@ -513,7 +576,7 @@ test("page_driver on app://- Electron origin uses appServices.httpFetch with per
     clearTimeout,
     Intl,
     URL,
-    Date,
+    Date: class extends Date { static now() { return now; } },
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(DRIVER_SRC, sandbox);
@@ -556,6 +619,10 @@ test("page_driver on app://- Electron origin uses appServices.httpFetch with per
   const limited = await driver.status();
   assert.equal(limited.retry_after, "37");
 
+  const beforeCooldown = seenRequests.length;
+  assert.equal((await driver.status()).retry_after,"37");
+  assert.equal(seenRequests.length,beforeCooldown,"status must not bypass shared Retry-After");
+  now += 37001;
   routes["GET /me"] = { status: 200, body: "x".repeat(8 * 1024 * 1024 + 1) };
   const oversized = await driver.status();
   assert.match(oversized.backend_error || "", /response_too_large/);
@@ -569,7 +636,7 @@ test("page_driver does not leak stale text, surfaces MCP progress, observeChat r
         status: 200,
         body: { id: "u1", name: "User", orgs: { data: [{ id: "acc-1", title: "Plus", is_personal: true }] } },
       },
-      "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&cursor=page2": {
+      "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50&cursor=page2": {
         status: 200,
         body: { items: [{ gizmo: { gizmo: { id: "g-p-2", display: { name: "Proj 2" } } } }], cursor: null },
       },
@@ -667,6 +734,7 @@ test("page_driver listConnectors, registerConnector (create+noauth+refresh+probe
     now: () => time,
     afterBackendCall: () => { time += 5000; },
     apiMap: {
+      "GET /backend-api/me":{status:200,body:{account_id:"ws-3ebe5ee5"}},
       "GET /backend-api/accounts/check/v4-2023-04-27": {
         status: 200,
         body: {
@@ -845,7 +913,8 @@ test("pinned send verifies the live account and the continued chat's project bef
     apiMap: {
       "GET /backend-api/me": { status: 200, body: () => ({ account_id: account }) },
       "GET /backend-api/conversation/conv-other-project": {
-        status: 200, body: { gizmo_id: "g-p-other", current_node: "node" },
+        status: 200, body: { gizmo_id: "g-p-other", current_node: "node",
+          mapping: { node: { parent: null, message: { author: { role: "assistant" }, status: "finished_successfully" } } } },
       },
     },
   });
@@ -863,36 +932,26 @@ test("pinned send verifies the live account and the continued chat's project bef
   assert.equal(startCalls.length, 1);
 });
 
-test("legacy user pin verifies the native AppHost account instead of using membership order", async () => {
-  let ambiguous = false;
-  const accounts = {
-    "personal": { account: { account_id: "personal", structure: "personal" } },
-    "workspace": { account: { account_id: "workspace", structure: "workspace" } },
-  };
-  const { driver, startCalls } = createMockEnv({
-    apiMap: {
-      "GET /backend-api/me": {
-        status: 200,
-        body: (opts) => {
-          const expected = opts.headers?.["X-OpenAI-Expected-Account-Id"];
-          if (!ambiguous && expected === "personal") return { error: "account_changed" };
-          return { id: "user-pinned" };
-        },
-      },
-      "GET /backend-api/accounts/check/v4-2023-04-27": {
-        status: 200, body: { accounts },
-      },
-    },
-  });
-  const params = {
-    expected_account_id: "user-pinned", project_id: "g-p-pinned",
-    prompt: "Resume", wait_ms: 50,
-  };
-  assert.equal((await driver.sendMessage(params)).state, "settled");
-  assert.equal(startCalls[0].expectedAccountId, "workspace");
-  ambiguous = true;
-  assert.equal((await driver.sendMessage(params)).error, "pinned_account_unavailable");
-  assert.equal(startCalls.length, 1);
+test("membership resolves an absent native account, never substitutes a display user pin", async () => {
+  let active = "workspace", hasAtom = false;
+  const accounts = {personal:{account:{}}, workspace:{account:{}}};
+  const env = createMockEnv({electron:true,nativeGuard:()=>active,nativeIdentity:()=>hasAtom?{id:active,userId:"user-pinned"}:null,apiMap:{
+    "GET /backend-api/me":{status:200,body:opts=>{
+      const expected = opts.headers?.["X-OpenAI-Expected-Account-Id"];
+      assert.ok(!expected || expected === active);
+      return {id:"user-pinned"};
+    }},
+    "GET /backend-api/accounts/check/v4-2023-04-27":{status:200,body:{accounts}},
+  }});
+  const params = {project_id:"g-p-pinned",prompt:"Resume",wait_ms:1000};
+  const first = await env.driver.sendMessage(params);
+  assert.equal(first.state,"settled");
+  assert.equal(first.account_id,"workspace");
+  hasAtom = true;
+  assert.equal((await env.driver.sendMessage({...params,expected_account_id:"user-pinned"})).error,"pinned_account_mismatch");
+  active = "personal";
+  assert.equal((await env.driver.sendMessage({...params,expected_account_id:"workspace"})).error,"pinned_account_mismatch");
+  assert.equal(env.startCalls.length,1);
 });
 
 test("streaming publishes AppHost thought headings, titles, recaps, commentary, revisions, and answers cleanly", async () => {
@@ -1076,7 +1135,7 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
             type: "message",
             conversationId: "conv-mcp-1",
             message: {
-              id: "ans-mcp-1",
+              id: args.request.conversation_id ? "ans-mcp-2" : "ans-mcp-1",
               author: { role: "assistant" },
               recipient: "all",
               channel: "final",
@@ -1126,7 +1185,7 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
   assert.equal(oneTurn.author.role, "developer");
   assert.equal(oneTurn.metadata.exclude_after_next_user_message, true);
 
-  // Follow-up turn reuses cached /me (zero extra GET /me) and continues from remote_head.
+  // Follow-up verifies the same account once and continues from remote_head.
   const second = await env.driver.sendMessage({
     chat_id: first.chat_id,
     expected_account_id: first.account_id,
@@ -1138,7 +1197,9 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
     },
   });
   assert.equal(second.state, "settled");
-  assert.deepEqual(apiHits, ["GET /me"]);
+  assert.equal(second.message_id, "ans-mcp-2");
+  assert.notEqual(second.message_id, first.message_id);
+  assert.deepEqual(apiHits, ["GET /me", "GET /me"]);
   assert.equal(env.startCalls[1].request.parent_message_id, "ans-mcp-1");
 
   // Legacy role:"tool" wire messages are rejected cleanly in MCP single-turn mode.
@@ -1157,14 +1218,14 @@ test("MCP single-turn preserves developer role, one-turn metadata, hidden user p
 test("MCP single-turn resolves native account pin and rejects chat identity switch", async () => {
   for (const verifiedAccounts of [["workspace"], [], ["personal", "workspace"]]) {
     const env = createMockEnv({
+      electron:true, nativeGuard:verifiedAccounts.length === 2 ? undefined : () => verifiedAccounts[0] || "unlisted",
       apiMap: {
         "GET /backend-api/me": {
           status: 200,
           body: (opts) => {
             const expected = opts.headers?.["X-OpenAI-Expected-Account-Id"];
-            return !expected || verifiedAccounts.includes(expected)
-              ? { id: "authenticated-user" }
-              : { error: "account_changed" };
+            assert.ok(!expected || verifiedAccounts.includes(expected));
+            return { id: "authenticated-user" };
           },
         },
         "GET /backend-api/accounts/check/v4-2023-04-27": {
@@ -1587,8 +1648,9 @@ test("one conversation fetch serves concurrent reads and read admission fails fa
 test("fresh project pagination can use a full read-token refill after connector discovery", async () => {
   let time = 100_000;
   let reads = 0;
-  const page = "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0";
+  const page = "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50";
   const {driver} = createMockEnv({
+    electron:true,nativeGuard:()=>"fixture",
     now: () => time,
     afterBackendCall: () => { reads++; },
     apiMap: {
@@ -1606,15 +1668,15 @@ test("fresh project pagination can use a full read-token refill after connector 
   const p1 = await first;
   assert.equal(p1.state, "ok");
   assert.equal(p1.next_cursor, "page2");
-  const next = driver.listProjects({limit:100,cursor:p1.next_cursor});
+  const next = driver.listProjects({limit:100,cursor:p1.next_cursor,expected_account_id:p1.account_id});
   setTimeout(() => { time += 2000; }, 10);
   const p2 = await next;
   assert.equal(p2.state, "ok");
   assert.equal(p2.projects[0].name, "codex");
   assert.equal(p2.next_cursor, null);
-  assert.equal(reads, 7);
+  assert.equal(reads, 8);
   time += 2000;
-  assert.equal((await driver.listProjects({cursor:"bad"})).error,"project_list_invalid");
+  assert.equal((await driver.listProjects({limit:100,cursor:"bad",expected_account_id:p1.account_id})).error,"project_list_invalid");
 });
 
 test("send admission enforces burst and minute without optional consumer callbacks", async () => {
@@ -1643,13 +1705,14 @@ test("send admission enforces burst and minute without optional consumer callbac
 
 });
 
-test("pinned project metadata uses one direct read and account checks expire after 30 seconds", async () => {
+test("pinned project metadata uses one direct read and membership is fresh", async () => {
   let time = 100_000;
   let checks = 0;
   let projects = 0;
   const {driver} = createMockEnv({
     now: () => time,
     apiMap: {
+      "GET /backend-api/me":{status:200,body:{account_id:"fixture"}},
       "GET /backend-api/gizmos/g-p-fixture": { status: 200, body: () => {
         projects++;
         return { gizmo: { gizmo: { id: "g-p-fixture", display: { name: "Fixture" } } } };
@@ -1667,10 +1730,10 @@ test("pinned project metadata uses one direct read and account checks expire aft
   await driver.listConnectors({ include_details: false });
   time += 10000;
   await driver.listConnectors({ include_details: false });
-  assert.equal(checks, 1);
+  assert.equal(checks, 2);
   time += 20000;
   await driver.listConnectors({ include_details: false });
-  assert.equal(checks, 2);
+  assert.equal(checks, 3);
 });
 
 test("read admission paces brief partial-token shortage once, tracks waited, and enforces waiter cap", async () => {
@@ -1708,8 +1771,7 @@ test("read admission paces brief partial-token shortage once, tracks waited, and
   assert.equal(st1.rate_limiter.read.waited, 1);
   assert.equal(st1.rate_limiter.read.rejected, 0);
 
-  // Concurrent waiter cap (< 4): 5 distinct reads arriving at 100ms shortage ->
-  // first 4 enter wait queue, 5th fails fast immediately without waiting.
+  // One refill opportunity is reserved; competing distinct reads fail fast.
   time += 1900;
   const burstPromises = ["p2", "p3", "p4", "p5", "p6"].map((cid) =>
     driver.readChat({ chat_id: cid })
@@ -1722,7 +1784,7 @@ test("read admission paces brief partial-token shortage once, tracks waited, and
     "excess waiters must fail fast with local_rate_limit"
   );
   const st2 = await driver.status({ account_only: true });
-  assert.equal(st2.rate_limiter.read.waited, 5, "only 4 new waiters should be admitted");
+  assert.equal(st2.rate_limiter.read.waited, 2, "one new pacing waiter reserves the refill");
   assert.ok(st2.rate_limiter.read.rejected >= 1);
 });
 
@@ -1925,13 +1987,13 @@ test("Phase 2: reclassification to commentary/hidden/empty clears prior answer a
       false,
     ],
     [
-      "two-distinct-plus-duplicate-answers",
+      "distinct-ids-with-equal-answer-text",
       [
         { id: "m1", author: { role: "assistant" }, channel: "final", status: "finished_successfully", content: { content_type: "text", parts: ["First answer"] } },
         { id: "m2", author: { role: "assistant" }, channel: "final", status: "finished_successfully", content: { content_type: "text", parts: ["First answer"] } },
         { id: "m3", author: { role: "assistant" }, channel: "final", status: "finished_successfully", content: { content_type: "text", parts: ["Second answer"] } },
       ],
-      "First answer\n\nSecond answer",
+      "First answer\n\nFirst answer\n\nSecond answer",
       false,
     ],
     [
@@ -2248,7 +2310,8 @@ test("Audit fixes: 70k final & revised draft, observeChat strictness, pre-dispat
   setTimeout(() => {
     owner.setAppServices({
       httpFetch: {
-        async fetch() {
+        async fetch(...args) {
+          const isMe = JSON.stringify(args).includes("/me");
           return {
             response: {
               status: 200,
@@ -2260,7 +2323,7 @@ test("Audit fixes: 70k final & revised draft, observeChat strictness, pre-dispat
                     async read() {
                       if (sent) return { done: true, value: undefined };
                       sent = true;
-                      return { done: false, value: new TextEncoder().encode(JSON.stringify({ items: [{ gizmo: { id: "g-p-cold", display: { name: "ColdProj" } } }] })) };
+                      return { done: false, value: new TextEncoder().encode(JSON.stringify(isMe ? {account_id:"cold-account"} : { items: [{ gizmo: { id: "g-p-cold", display: { name: "ColdProj" } } }] })) };
                     },
                     async cancel() {},
                   };
@@ -2526,12 +2589,12 @@ test("restart graph recovery proves original segment and uses the actual selecte
       "GET /backend-api/conversation/chat":{status:200,body:()=>{graphReads++;return graph;}}
     }});
     const result=await env.driver.observeChat(input);
-    const settled=["valid","later","private","unknown_later","submitted_prelude"].includes(mode);
+    const settled=["valid","later","unknown_later","submitted_prelude"].includes(mode);
     assert.equal(result.state,settled ? "settled" : ["stopped","stopped_success_shape"].includes(mode) ? "stopped" : "unknown",mode);
     assert.ok(!JSON.stringify(result).includes("HIDDEN_PAYLOAD"),mode);
     assert.ok(!JSON.stringify(result).includes("LATER_ANSWER"),mode);
     if (settled) {
-      assert.equal(result.assistant_text,mode === "private" ? "" : "ORIGINAL_ANSWER");
+      assert.equal(result.assistant_text,"ORIGINAL_ANSWER");
       assert.equal(result.remote_head,["later","unknown_later"].includes(mode) ? null : "hidden");
     }
     if (["valid","later","stopped"].includes(mode)) {
@@ -2753,4 +2816,2024 @@ test("native startup signal rejection before the admission hook is nonexecution"
   assert.equal(r.state,"rejected");
   assert.equal(r.executed,false);
   assert.equal(env.startCalls.length,0);
+});
+
+
+test("stage2 oversized project page must never prove absence", async () => {
+  let pin;
+  const env = createMockEnv({apiMap:{
+    "GET /backend-api/me": {status:200,body:{account_id:"account-a"}},
+    "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0": {status:200,body:opts=>{
+      pin=opts.headers?.["X-OpenAI-Expected-Account-Id"];
+      return {items:Array.from({length:51},(_,i)=>({id:`p${i}`,name:`Project ${i}`})),cursor:null};
+    }},
+    "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50": {status:200,body:opts=>{
+      pin=opts.headers?.["X-OpenAI-Expected-Account-Id"];
+      return {items:Array.from({length:51},(_,i)=>({id:`p${i}`,name:`Project ${i}`})),cursor:null};
+    }},
+  }});
+  const result=await env.driver.listProjects({limit:100});
+  assert.equal(result.state,"error",`state=${result.state}, count=${result.projects?.length}, cursor=${result.next_cursor}, pin=${pin}`);
+  assert.equal(pin,"account-a");
+});
+
+function stage2Graph() {
+  return {conversation_id:"stage2-chat",gizmo_id:"project-a",default_model_slug:"gpt-fixture-thinking",current_node:"a",mapping:{
+    u:{parent:null,message:{id:"u",author:{role:"user"},content:{content_type:"text",parts:["test"]}}},
+    a:{parent:"u",message:{id:"a",author:{role:"assistant"},channel:"final",status:"finished_successfully",end_turn:true,content:{content_type:"text",parts:["answer"]},metadata:{model_slug:"gpt-fixture-thinking",requested_model_slug:"gpt-fixture-thinking",thinking_effort:"max"}}}
+  }};
+}
+
+test("stage2 explicit project mismatch without a caller account pin must reject before native effect", async () => {
+  const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"account-a"}},"GET /backend-api/conversation/stage2-chat":{status:200,body:stage2Graph()}}});
+  const result=await env.driver.sendMessage({chat_id:"stage2-chat",project_id:"project-b",model:"auto",prompt:"next",wait_ms:1000});
+  assert.equal(result.error,"pinned_project_mismatch",`outcome=${result.state}, native=${env.startCalls.length}, wire_project=${env.startCalls[0]?.request.gizmo_id}`);
+  assert.equal(result.executed,false);
+  assert.equal(env.startCalls.length,0);
+});
+
+test("stage2 genuine omission restores selected graph model and effort", async () => {
+  const env=createMockEnv({preserveOmission:true,apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"account-a"}},"GET /backend-api/conversation/stage2-chat":{status:200,body:stage2Graph()}}});
+  const result=await env.driver.sendMessage({chat_id:"stage2-chat",prompt:"next",wait_ms:1000});
+  assert.equal(result.state,"settled");
+  assert.equal(env.startCalls[0].request.model,"gpt-fixture-thinking");
+  assert.equal(env.startCalls[0].request.thinking_effort,"max");
+});
+
+
+const stage2Catalog = {
+  models: [
+    {slug:"z-older-thinking",reasoning_type:"reasoning"},
+    {slug:"fixture-thinking",reasoning_type:"reasoning",default_thinking_effort:"standard"},
+    {slug:"fixture-instant",reasoning_type:"none"},
+    {slug:"hidden-thinking",reasoning_type:"reasoning",tags:["hidden"]},
+  ],
+  versions:[
+    {id:"latest",intelligence_presets:[
+      {lane:"thinking",model_slug:"fixture-thinking",thinking_effort:"standard",preset_type:"available"},
+      {lane:"thinking",model_slug:"fixture-thinking",thinking_effort:"extended",preset_type:"available"},
+      {lane:"instant",model_slug:"fixture-instant"},
+      {lane:"thinking",model_slug:"hidden-thinking"},
+    ]},
+    {id:"old",picker_group:"older",intelligence_presets:[{lane:"thinking",model_slug:"z-older-thinking"}]},
+  ],
+};
+
+test("stage2 explicit native intent needs no catalog; latest omission uses scoped picker, not slug order", async () => {
+  let time=100000;
+  const calls=[];
+  const env=createMockEnv({preserveOmission:true,now:()=>time,afterBackendCall:(url,opts)=>calls.push([url,opts.headers?.["X-OpenAI-Expected-Account-Id"]]),apiMap:{
+    "GET /backend-api/me":{status:200,body:{account_id:"account-a"}},
+    "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=false":{status:200,body:stage2Catalog},
+  }});
+  assert.equal((await env.driver.sendMessage({model:"gpt-6-2-thinking",reasoning_effort:"max",prompt:"explicit",wait_ms:1000})).state,"settled");
+  assert.deepEqual(calls.map(x=>x[0]),["/backend-api/me"]);
+  time+=5000;
+  assert.equal((await env.driver.sendMessage({model:"auto",prompt:"explicit auto",wait_ms:1000})).state,"settled");
+  assert.equal(env.startCalls[1].request.model,"auto");
+  assert.equal(env.startCalls[1].request.thinking_effort,undefined);
+  time+=5000;
+  const result=await env.driver.sendMessage({prompt:"omitted",wait_ms:1000});
+  assert.equal(result.state,"settled");
+  assert.equal(env.startCalls[2].request.model,"fixture-thinking");
+  assert.equal(env.startCalls[2].request.thinking_effort,"standard");
+  assert.equal(result.selected_model,"fixture-thinking");
+  assert.equal(result.selected_effort,"standard");
+  assert.equal(calls.filter(x=>x[0].includes("/models?")).length,1);
+  assert.equal(calls.at(-1)[1],"account-a");
+});
+
+test("stage2 explicit family maps only live eligible variant; utility instant remains separate", async () => {
+  const env=createMockEnv({preserveOmission:true,apiMap:{
+    "GET /backend-api/me":{status:200,body:{account_id:"account-a"}},
+    "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=false":{status:200,body:stage2Catalog},
+  }});
+  assert.equal((await env.driver.sendMessage({model:"fixture",reasoning_effort:"high",prompt:"family",wait_ms:1000})).state,"settled");
+  assert.equal(env.startCalls[0].request.model,"fixture-thinking");
+  assert.equal(env.startCalls[0].request.thinking_effort,"extended");
+  assert.equal((await env.driver.sendMessage({model:"nonexistent-family",reasoning_effort:"high",prompt:"invalid",wait_ms:1000})).error,"model_selection_unavailable");
+  assert.equal(env.startCalls.length,1);
+  assert.equal((await env.driver.sendMessage({model:"unknown-family",utility:true,temporary:true,prompt:"utility",wait_ms:1000})).state,"settled");
+  assert.equal(env.startCalls[1].request.model,"fixture-instant");
+  assert.equal(env.startCalls[1].request.thinking_effort,undefined);
+});
+
+test("stage2 missing picker or prior intent rejects without fallback", async () => {
+  const env=createMockEnv({preserveOmission:true,apiMap:{
+    "GET /backend-api/me":{status:200,body:{account_id:"account-a"}},
+    "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=false":{status:200,body:{models:stage2Catalog.models}},
+    "GET /backend-api/conversation/stage2-chat":{status:200,body:{current_node:"a",mapping:{a:{parent:null,message:{id:"a",author:{role:"assistant"},status:"finished_successfully",content:{content_type:"text",parts:["ok"]}}}}}},
+  }});
+  for (const args of [{},{chat_id:"stage2-chat"}]) {
+    const result=await env.driver.sendMessage({...args,prompt:"omission",wait_ms:1000});
+    assert.equal(result.error,"model_selection_unavailable");
+    assert.equal(result.executed,false);
+  }
+  assert.equal(env.startCalls.length,0);
+});
+
+test("stage2 malformed pages, absent full cursor and account switch cannot justify creation", async () => {
+  const page="GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=2";
+  let active="account-a";
+  let pageBody={items:[{id:"p1",name:"one"},{id:"p2",name:"two"}]};
+  let effectCount=0;
+  const pins=[];
+  const env=createMockEnv({apiMap:{
+    "GET /backend-api/me":{status:200,body:()=>({account_id:active})},
+    [page]:{status:200,body:opts=>{pins.push(opts.headers?.["X-OpenAI-Expected-Account-Id"]);return pageBody;}},
+    [page+"&cursor=next"]:{status:409,body:opts=>{pins.push(opts.headers?.["X-OpenAI-Expected-Account-Id"]);return {error:"account_changed"};}},
+    "POST /backend-api/projects":{status:409,body:opts=>{pins.push(opts.headers?.["X-OpenAI-Expected-Account-Id"]);if(pins.at(-1)===active)effectCount++;return {error:"account_changed"};}},
+  }});
+  assert.equal((await env.driver.listProjects({limit:2})).error,"project_list_invalid");
+  pageBody={items:[{id:"p1",name:"one"},{}],cursor:null};
+  assert.equal((await env.driver.listProjects({limit:2})).error,"project_list_invalid");
+  pageBody={items:[{id:"p1",name:"one"}],cursor:"next"};
+  const first=await env.driver.listProjects({limit:2});
+  assert.equal(first.account_id,"account-a");
+  active="account-b";
+  assert.equal((await env.driver.listProjects({limit:2,cursor:first.next_cursor,expected_account_id:first.account_id})).state,"error");
+  assert.equal((await env.driver.createProject({name:"new",expected_account_id:first.account_id})).state,"error");
+  assert.equal(effectCount,0);
+  assert.ok(pins.every(pin=>pin==="account-a"));
+});
+
+test("stage2 uncertain create and Retry-After never automatically repeat effects", async () => {
+  let posts=0;
+  const env=createMockEnv({apiMap:{
+    "GET /backend-api/me":{status:200,body:{account_id:"account-a"}},
+    "POST /backend-api/projects":{status:503,headers:{"retry-after":"17"},body:()=>{posts++;return {error:"lost"};}},
+  }});
+  const result=await env.driver.createProject({name:"new"});
+  assert.equal(result.state,"error");
+  assert.equal(result.creation_outcome,"unknown");
+  assert.equal(result.retry_after,"17");
+  assert.equal((await env.driver.createProject({name:"other"})).error,"backend_http_429");
+  assert.equal(posts,1);
+});
+
+test("stage2 account-scoped concurrent graph reads coalesce only identical scope and in-flight", async () => {
+  let reads=0;
+  const env=createMockEnv({apiMap:{
+    "GET /backend-api/me":{status:200,body:opts=>({account_id:opts.headers?.["X-OpenAI-Expected-Account-Id"]||"account-a"})},
+    "GET /backend-api/conversation/stage2-chat":{status:200,body:()=>{reads++;return stage2Graph();}},
+  }});
+  await env.driver.status({account_only:true});
+  await Promise.all([1,2].map(()=>env.driver.readChat({chat_id:"stage2-chat",verify_account:true,expected_account_id:"account-a"})));
+  assert.equal(reads,1);
+  await env.driver.readChat({chat_id:"stage2-chat",verify_account:true,expected_account_id:"account-a"});
+  assert.equal(reads,2);
+});
+
+test("stage2 stale account hint is reverified before an unbound or pinned send", async () => {
+  let time=100000,account="account-a";
+  const env=createMockEnv({now:()=>time,apiMap:{"GET /backend-api/me":{status:200,body:()=>({account_id:account})}}});
+  assert.equal((await env.driver.sendMessage({model:"auto",prompt:"first",wait_ms:1000})).account_id,"account-a");
+  account="account-b";time+=5000;
+  const stale=await env.driver.sendMessage({expected_account_id:"account-a",model:"auto",prompt:"pinned",wait_ms:1000});
+  assert.equal(stale.error,"pinned_account_mismatch");
+  assert.equal(stale.executed,false);
+  assert.equal((await env.driver.sendMessage({model:"auto",prompt:"unbound",wait_ms:1000})).account_id,"account-b");
+  assert.deepEqual(env.startCalls.map(c=>c.expectedAccountId),["account-a","account-b"]);
+});
+
+test("stage2 same-family omission retains prior native variant; explicit auto does not inherit effort", async () => {
+  const env=createMockEnv({preserveOmission:true,apiMap:{
+    "GET /backend-api/me":{status:200,body:{account_id:"account-a"}},
+    "GET /backend-api/conversation/stage2-chat":{status:200,body:stage2Graph()},
+  }});
+  assert.equal((await env.driver.sendMessage({chat_id:"stage2-chat",model:"gpt-fixture",prompt:"same family",wait_ms:1000})).state,"settled");
+  assert.equal(env.startCalls[0].request.model,"gpt-fixture-thinking");
+  assert.equal(env.startCalls[0].request.thinking_effort,"max");
+  assert.equal((await env.driver.sendMessage({chat_id:"stage2-chat",model:"auto",prompt:"auto",wait_ms:1000})).state,"settled");
+  assert.equal(env.startCalls[1].request.model,"auto");
+  assert.equal(env.startCalls[1].request.thinking_effort,undefined);
+  for (const fields of [{model:""},{model:42},{reasoning_effort:42},{reasoning_effort:" "}]) {
+    const result=await env.driver.sendMessage({...fields,prompt:"malformed",wait_ms:1000});
+    assert.equal(result.executed,false);
+  }
+  assert.equal(env.startCalls.length,2);
+});
+
+test("stage2 canonical account pin stays unchanged at every project and send effect", async () => {
+  let active="account-a", time=100000;
+  const effects=[];
+  const guard=opts=>{
+    const pin=opts.headers?.["X-OpenAI-Expected-Account-Id"];
+    if (pin!==active) throw Error("native account changed");
+    effects.push(pin);
+  };
+  const env=createMockEnv({now:()=>time,apiMap:{
+    "GET /backend-api/me":{status:200,body:()=>({id:"user-same",account_id:active})},
+    "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=2":{status:200,body:opts=>{guard(opts);return {items:[],cursor:"next"};}},
+    "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=2&cursor=next":{status:200,body:opts=>{guard(opts);return {items:[],cursor:null};}},
+    "GET /backend-api/gizmos/project":{status:200,body:opts=>{guard(opts);return {gizmo:{id:"project",name:"fixture"}};}},
+    "POST /backend-api/projects":{status:200,body:opts=>{guard(opts);return {gizmo:{id:"project",name:"fixture"}};}},
+    "GET /backend-api/conversation/stage2-chat":{status:200,body:opts=>{guard(opts);return stage2Graph();}},
+  }});
+  const first=await env.driver.listProjects({limit:2});
+  assert.equal(first.account_id,"account-a");
+  const good={expected_account_id:first.account_id};
+  assert.equal((await env.driver.readProject({...good,project_id:"project",metadata_only:true})).state,"ok");
+  assert.equal((await env.driver.createProject({...good,name:"fixture"})).state,"ok");
+  assert.equal((await env.driver.sendMessage({...good,model:"auto",prompt:"first",wait_ms:1000})).state,"settled");
+  const count=effects.length;
+  active="account-b";time+=5000;
+  for (const pin of ["account-a","user-same"]) {
+    const scope={expected_account_id:pin};
+    assert.equal((await env.driver.listProjects({...scope,limit:2,cursor:"next"})).state,"error");
+    assert.equal((await env.driver.createProject({...scope,name:"other"})).state,"error");
+    assert.equal((await env.driver.readProject({...scope,project_id:"project",metadata_only:true})).state,"error");
+    assert.equal((await env.driver.readChat({...scope,chat_id:"stage2-chat"})).state,"error");
+    assert.equal((await env.driver.sendMessage({...scope,model:"auto",prompt:"rejected",wait_ms:1000})).executed,false);
+  }
+  assert.equal(effects.length,count);
+  assert.deepEqual(env.startCalls.map(x=>x.expectedAccountId),["account-a"]);
+});
+
+test("stage2 picker selects eligible tuples, never unavailable default, family or utility Auto", async () => {
+  const catalog={models:[
+    {slug:"x-thinking",reasoning_type:"reasoning",default_thinking_effort:"max"},
+    {slug:"x-instant",reasoning_type:"none"},{slug:"auto",reasoning_type:"auto"},
+    {slug:"y-instant",reasoning_type:"none"},
+  ],versions:[{id:"first",intelligence_presets:[
+    {lane:"thinking",model_slug:"x-thinking",thinking_effort:"max",preset_type:"unavailable"},
+    {lane:"thinking",model_slug:"x-thinking",thinking_effort:"standard",preset_type:"available"},
+    {lane:"instant",model_slug:"x-instant",preset_type:"unavailable"},
+    {lane:"instant",model_slug:"auto",preset_type:"available"},
+  ]},{id:"older",picker_group:"older",intelligence_presets:[{lane:"instant",model_slug:"y-instant",preset_type:"available"}]}]};
+  for (const [fields,expected] of [
+    [{},["x-thinking","standard"]],
+    [{model:"x"},["x-thinking","standard"]],
+    [{model:"x",reasoning_effort:"medium"},["x-thinking","standard"]],
+    [{model:"x",reasoning_effort:"max"},null],
+    [{model:"x",reasoning_effort:"none"},null],
+    [{model:"x",utility:true,temporary:true},null],
+    [{model:"other",utility:true,temporary:true},null],
+    [{model:"y",utility:true,temporary:true},["y-instant",undefined]],
+    [{model:"x-thinking",reasoning_effort:"max"},["x-thinking","max"]],
+  ]) {
+    const calls=[];
+    const env=createMockEnv({preserveOmission:true,afterBackendCall:(url)=>calls.push(url),apiMap:{
+      "GET /backend-api/me":{status:200,body:{account_id:"account-a"}},
+      "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=false":{status:200,body:catalog},
+    }});
+    const result=await env.driver.sendMessage({...fields,prompt:"fixture",wait_ms:1000});
+    if(expected) {
+      assert.equal(result.state,"settled",JSON.stringify(fields));
+      assert.deepEqual([env.startCalls[0].request.model,env.startCalls[0].request.thinking_effort],expected);
+    } else {
+      assert.equal(result.error,"model_selection_unavailable",JSON.stringify(fields));
+      assert.equal(result.executed,false);
+      assert.equal(env.startCalls.length,0);
+    }
+    assert.equal(calls.filter(url=>url.includes("/models?")).length,fields.model==="x-thinking"?0:1);
+  }
+});
+
+test("stage2 native version order and explicit configurable effort evidence", async () => {
+  const catalog={models:[
+    {slug:"first-thinking",reasoning_type:"reasoning",configurable_thinking_effort:true,thinking_efforts:[{thinking_effort:"extended"}]},
+    {slug:"later-thinking",reasoning_type:"reasoning"},
+  ],versions:[
+    {id:"first",intelligence_presets:[{lane:"thinking",model_slug:"first-thinking",preset_type:"available"}]},
+    {id:"latest",intelligence_presets:[{lane:"thinking",model_slug:"later-thinking",thinking_effort:"max",preset_type:"available"}]},
+  ]};
+  for (const [fields,wire] of [
+    [{},["first-thinking",undefined]],
+    [{model:"first",reasoning_effort:"high"},["first-thinking","extended"]],
+    [{model:"first",reasoning_effort:"max"},null],
+  ]) {
+    const env=createMockEnv({preserveOmission:true,apiMap:{
+      "GET /backend-api/me":{status:200,body:{account_id:"a"}},
+      "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=false":{status:200,body:catalog},
+    }});
+    const res=await env.driver.sendMessage({...fields,prompt:"fixture",wait_ms:1000});
+    if(wire) {
+      assert.equal(res.state,"settled");
+      assert.deepEqual([env.startCalls[0].request.model,env.startCalls[0].request.thinking_effort],wire);
+    } else {
+      assert.equal(res.error,"model_selection_unavailable");
+      assert.equal(env.startCalls.length,0);
+    }
+  }
+});
+
+
+test("stage2 mini family uses its native lane and utility cannot use mini", async () => {
+  const catalog={models:[{slug:"x-t-mini",reasoning_type:"reasoning"},{slug:"x-mini",reasoning_type:"none"}],
+    versions:[{id:"first",intelligence_presets:[
+      {lane:"thinking_mini",model_slug:"x-t-mini",thinking_effort:"standard",preset_type:"available"},
+      {lane:"instant",model_slug:"x-mini",preset_type:"available"},
+    ]}]};
+  const env=createMockEnv({preserveOmission:true,apiMap:{
+    "GET /backend-api/me":{status:200,body:{account_id:"a"}},
+    "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=false":{status:200,body:catalog},
+  }});
+  assert.equal((await env.driver.sendMessage({model:"x-mini",reasoning_effort:"medium",prompt:"fixture",wait_ms:1000})).state,"settled");
+  assert.equal(env.startCalls[0].request.model,"x-t-mini");
+  assert.equal(env.startCalls[0].request.thinking_effort,"standard");
+  assert.equal((await env.driver.sendMessage({model:"x-mini",reasoning_effort:"none",prompt:"fixture",wait_ms:1000})).state,"settled");
+  assert.equal(env.startCalls[1].request.model,"x-mini");
+  assert.equal(env.startCalls[1].request.thinking_effort,undefined);
+  assert.equal((await env.driver.sendMessage({model:"x-mini",utility:true,prompt:"fixture",wait_ms:1000})).error,"model_selection_unavailable");
+  assert.equal(env.startCalls.length,2);
+});
+
+
+test("stage2 request optimization: native account read costs no REST and remains live", async () => {
+  let active="account-a", time=100000;
+  const paths=[];
+  const env=createMockEnv({electron:true,nativeIdentity:()=>({id:active,userId:"display-user"}),nativeGuard:()=>active,
+    preserveOmission:true,now:()=>time,afterBackendCall:(url)=>paths.push(url),apiMap:{
+    "GET /backend-api/me":{status:200,body:()=>({id:"display-user",name:"fixture",account_id:active})},
+    "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=false":{status:200,body:stage2Catalog},
+    "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=true":{status:200,body:stage2Catalog},
+    "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50":{status:200,body:{items:[{id:"project-a",name:"Fixture"}],cursor:null}},
+    "GET /backend-api/conversation/stage2-chat":{status:200,body:stage2Graph()},
+  }});
+  assert.equal((await env.driver.status({account_only:true})).account.account_id,"account-a");
+  assert.deepEqual(paths,[]);
+  const p=await env.driver.listProjects();
+  assert.equal(p.account_id,"account-a");
+  const newTurn=await env.driver.sendMessage({expected_account_id:p.account_id,project_id:p.projects[0].id,model:"fixture-thinking",reasoning_effort:"max",prompt:"fixture",wait_ms:1000});
+  assert.equal(newTurn.state,"settled");
+  assert.deepEqual(paths,["/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50"]);
+  time+=5000;
+  assert.equal((await env.driver.sendMessage({chat_id:"stage2-chat",expected_account_id:"account-a",project_id:"project-a",prompt:"resume",wait_ms:1000})).state,"settled");
+  assert.equal(paths.at(-1),"/backend-api/conversation/stage2-chat");
+  assert.equal(env.startCalls.at(-1).request.thinking_effort,"max");
+  assert.equal(paths.length,2);
+  time+=5000;
+  assert.equal((await env.driver.sendMessage({model:"auto",prompt:"fixture",wait_ms:1000})).state,"settled");
+  assert.equal(paths.length,2);
+  time+=5000;
+  const omitted=await env.driver.sendMessage({prompt:"fixture",wait_ms:1000});
+  assert.equal(omitted.state,"settled");
+  assert.equal(omitted.selected_effort,"standard");
+  assert.equal(paths.filter(p=>p.includes("/models?")).length,1);
+  time+=5000;
+  const utility=await env.driver.sendMessage({model:"fixture",utility:true,temporary:true,prompt:"fixture",wait_ms:1000});
+  assert.equal(utility.state,"settled");
+  assert.equal(utility.selected_model,"fixture-instant");
+  assert.equal(paths.filter(p=>p.includes("/models?")).length,2);
+  time+=5000;
+  const catalog=await env.driver.status({catalog_only:true});
+  assert.equal(catalog.account.account_id,"account-a");
+  assert.ok(catalog.models.length);
+  assert.equal(paths.filter(p=>p.includes("/models?")).length,3);
+  assert.equal(paths.filter(p=>p.endsWith("/me")).length,0);
+  active="account-b";
+  assert.equal((await env.driver.status({account_only:true})).account.account_id,"account-b");
+  const wrong=await env.driver.sendMessage({expected_account_id:"account-a",model:"auto",prompt:"fixture",wait_ms:1000});
+  assert.equal(wrong.error,"pinned_account_mismatch");
+  assert.equal(wrong.executed,false);
+  assert.equal((await env.driver.sendMessage({expected_account_id:"display-user",model:"auto",prompt:"fixture",wait_ms:1000})).executed,false);
+  assert.equal(env.startCalls.length,5);
+});
+
+test("stage2 native effect guard is final authority even with stale renderer state or absent local identity", async () => {
+  let tokenAccount="account-a", time=100000;
+  const paths=[];
+  const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"account-a",userId:"display"}),nativeGuard:()=>tokenAccount,
+    now:()=>time,afterBackendCall:(url)=>paths.push(url),apiMap:{
+      "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=2":{status:200,body:{items:[{id:"p",name:"Fixture"}],cursor:"page2"}},
+      "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=2&cursor=page2":{status:200,body:{items:[],cursor:null}},
+      "GET /backend-api/gizmos/p":{status:200,body:{gizmo:{id:"p",name:"Fixture"}}},
+      "POST /backend-api/projects":{status:200,body:{gizmo:{id:"new-p",name:"Fixture"}}},
+      "GET /backend-api/conversation/stage2-chat":{status:200,body:stage2Graph()},
+    }});
+  const first=await env.driver.listProjects({limit:2});
+  assert.equal(first.account_id,"account-a");
+  tokenAccount="account-b";time+=5000;
+  for (const [method,args] of [
+    ["listProjects",{limit:2,cursor:"page2"}],
+    ["createProject",{name:"Fixture"}],
+    ["readProject",{project_id:"p",metadata_only:true}],
+    ["readChat",{chat_id:"stage2-chat"}],
+  ]) {
+    assert.equal((await env.driver[method]({...args,expected_account_id:"account-a"})).state,"error");
+  }
+  assert.equal(paths.length,1,"no wrong-account backend reads or create");
+  const r=await env.driver.sendMessage({expected_account_id:"account-a",model:"auto",prompt:"fixture",wait_ms:1000});
+  assert.equal(r.state,"unknown","guard failure after possible ACK must remain unresolved");
+  assert.equal(env.startCalls.length,0);
+  assert.equal(env.nativeAttempts.length,1);
+  assert.equal(env.guardRejects.length,5);
+  assert.ok(env.guardRejects.every(x=>x.pin==="account-a"));
+  const noAtom=createMockEnv({electron:true,nativeGuard:()=>"account-b",afterBackendCall:(url)=>paths.push(url),apiMap:{}});
+  const rejected=await noAtom.driver.sendMessage({expected_account_id:"display",model:"auto",prompt:"fixture",wait_ms:1000});
+  assert.equal(rejected.state,"unknown");
+  assert.equal(noAtom.startCalls.length,0);
+  assert.deepEqual(noAtom.nativeAttempts,["display"]);
+  assert.equal(paths.length,1);
+  for(const invalid of [""," ","a/b","a\\b",42,{}, ".", ".."]) {
+    const rr=await noAtom.driver.sendMessage({expected_account_id:invalid,model:"auto",prompt:"fixture",wait_ms:1000});
+    assert.equal(rr.error,"invalid_expected_account_id");
+    assert.equal(rr.executed,false);
+    assert.equal((await noAtom.driver.createProject({expected_account_id:invalid,name:"Fixture"})).error,"invalid_expected_account_id");
+  }
+  assert.equal(noAtom.nativeAttempts.length,1);
+});
+
+test("stage2 native identity is not re-resolved to a different account after picker or ACK", async () => {
+  let token="a";
+  const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"u"}),nativeGuard:()=>token,
+    admissionBehavior:(_event,ack)=>{ack();token="b";},
+    apiMap:{"GET /backend-api/models?iim=false&include_icons=false&is_gizmo=false":{status:200,body:stage2Catalog}},
+  });
+  const r=await env.driver.sendMessage({model:"fixture",reasoning_effort:"medium",prompt:"fixture",wait_ms:1000});
+  assert.equal(r.state,"unknown");
+  assert.equal(env.startCalls.length,0);
+  assert.deepEqual(env.nativeAttempts,["a"]);
+  assert.equal((await env.driver.observeChat({lane_id:r.lane_id,local_only:true})).state,"unknown");
+  const same=await env.driver.sendMessage({lane_id:r.lane_id,model:"auto",prompt:"fixture",wait_ms:1000});
+  assert.equal(same.error,"original_lane_exists");
+  assert.equal(env.nativeAttempts.length,1);
+});
+
+test("stage2 pinned fallback avoids /me even without a renderer auth atom", async () => {
+  const paths=[];
+  const env=createMockEnv({electron:true,nativeGuard:()=>"account-a",afterBackendCall:(url)=>paths.push(url),apiMap:{
+    "GET /backend-api/conversation/stage2-chat":{status:200,body:stage2Graph()},
+  }});
+  assert.equal((await env.driver.sendMessage({chat_id:"stage2-chat",expected_account_id:"account-a",model:"fixture-thinking",reasoning_effort:"max",prompt:"fixture",wait_ms:1000})).state,"settled");
+  assert.deepEqual(paths,["/backend-api/conversation/stage2-chat"]);
+  assert.deepEqual(env.nativeAttempts,["account-a"]);
+});
+
+
+test("stage2 concurrent native picker reads coalesce only same scope and in-flight", async () => {
+  let time=100000, active="a";
+  const paths=[];
+  const env=createMockEnv({electron:true,nativeIdentity:()=>({id:active,userId:"u"}),nativeGuard:()=>active,
+    now:()=>time,preserveOmission:true,afterBackendCall:(url)=>paths.push(url),apiMap:{
+      "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=false":{status:200,body:stage2Catalog},
+      "GET /backend-api/models?iim=false&include_icons=false&is_gizmo=true":{status:200,body:stage2Catalog},
+    }});
+  const r=await Promise.all([
+    env.driver.sendMessage({lane_id:"one",prompt:"fixture",wait_ms:1000}),
+    env.driver.sendMessage({lane_id:"two",prompt:"fixture",wait_ms:1000}),
+    env.driver.sendMessage({lane_id:"three",project_id:"p",prompt:"fixture",wait_ms:1000}),
+  ]);
+  assert.ok(r.every(x=>x.state==="settled"));
+  assert.equal(paths.length,2);
+  assert.equal(env.startCalls.length,3);
+  time+=5000;
+  assert.equal((await env.driver.sendMessage({lane_id:"four",prompt:"fixture",wait_ms:1000})).state,"settled");
+  assert.equal(paths.length,3,"settled catalog must not be reused");
+  active="b";time+=5000;
+  assert.equal((await env.driver.status({catalog_only:true})).account.account_id,"b");
+  assert.equal(paths.length,4);
+});
+
+test("stage2 fallback membership 429 preserves Retry-After without another backend call", async () => {
+  const paths=[];
+  const env=createMockEnv({electron:true,afterBackendCall:url=>paths.push(url),apiMap:{
+    "GET /backend-api/me":{status:200,body:{id:"display"}},
+    "GET /backend-api/accounts/check/v4-2023-04-27":{status:429,headers:{"retry-after":"17"},body:{error:"limited"}},
+  }});
+  const first=await env.driver.sendMessage({model:"auto",prompt:"fixture",wait_ms:1000});
+  assert.equal(first.error,"backend_http_429");
+  assert.equal(first.retry_after,"17");
+  assert.equal(first.executed,false);
+  assert.equal((await env.driver.sendMessage({model:"auto",prompt:"fixture",wait_ms:1000})).error,"backend_http_429");
+  assert.equal((await env.driver.status({account_only:true})).retry_after,"17");
+  assert.equal(paths.length,2);
+  assert.equal(env.nativeAttempts.length,0);
+});
+
+
+test("short Control wait cannot return a native handle before its admission identity", async () => {
+  const env=createMockEnv({
+    apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"account"}}},
+    deferredAdmission:true,
+  });
+  const result=await env.driver.sendMessage({lane_id:"deferred",prompt:"fixture",wait_ms:0});
+  assert.ok(["in_progress","settled"].includes(result.state));
+  assert.equal(env.identityUpdates.filter(e=>e.kind==="admission").length,1);
+  assert.ok(result.user_message_id && result.parent_message_id);
+  assert.equal(env.identityUpdates[1].identity.user_message_id,result.user_message_id);
+  assert.equal(env.startCalls.length,1);
+});
+
+
+test("deferred native handle preserves the no-ACK and startup-stop boundaries", async () => {
+  for (const cancel of [false,true]) {
+    let entered;
+    const gate=new Promise(r=>{entered=r});
+    const env=createMockEnv({
+      apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"account"}}},
+      deferredAdmission:true,
+      admissionBehavior(event,ack){entered({event,ack});},
+    });
+    const pending=env.driver.sendMessage({lane_id:"deferred",prompt:"fixture",wait_ms:0});
+    const {event,ack}=await gate;
+    assert.equal(env.startCalls.length,0);
+    if(cancel) await env.driver.stopGeneration({lane_id:event.lane_id});
+    const result=await pending;
+    assert.equal(result.state,"rejected");
+    assert.equal(result.executed,false);
+    assert.equal(result.error,cancel?"chatgpt_generation_stopped":"dispatch_admission_timeout");
+    assert.equal(ack(),false);
+    assert.equal(env.startCalls.length,0);
+  }
+});
+
+// W4: validate negative evidence at the actual AppHost transport boundary.
+test("stage2 unknown scoped membership cannot authorize a native effect", async () => {
+  for (const [status,body,code] of [
+    [503,{error:"unavailable"},"backend_http_503"],
+    [500,{error:"unavailable"},"backend_http_500"],
+    [401,{error:"unauthorized"},"backend_http_401"],
+    [409,{error:"account_changed"},"backend_http_409"],
+    [200,{},"pinned_account_unavailable"],
+    [200,{id:"other-user"},"pinned_account_unavailable"],
+    [200,{id:"display",account_id:"account-a"},"pinned_account_unavailable"],
+    [200,"not JSON","pinned_account_unavailable"],
+  ]) {
+    const paths=[];
+    let active="account-a";
+    const env=createMockEnv({electron:true,nativeGuard:()=>active,
+      afterBackendCall:(url,opts)=>{
+        const pin=opts.headers?.["X-OpenAI-Expected-Account-Id"];
+        paths.push([url,pin]);
+        if(pin==="account-a")active="account-b";
+        if(pin==="account-b")active="account-a";
+      },
+      apiMap:{
+        "GET /backend-api/me":{status:opts=>opts.headers?.["X-OpenAI-Expected-Account-Id"]==="account-b"?status:200,body:opts=>{
+          const pin=opts.headers?.["X-OpenAI-Expected-Account-Id"];
+          return pin==="account-b"?body:pin?{id:"display",account_id:pin}:{id:"display"};
+        }},
+        "GET /backend-api/accounts/check/v4-2023-04-27":{status:200,body:{accounts:{"account-a":{account:{}},"account-b":{account:{}}}}},
+      }});
+    // Set the simulated backend response status separately from the typed
+    // host guard; an ordinary 409 body must not impersonate that guard.
+    const r=await env.driver.sendMessage({model:"auto",prompt:"fixture",wait_ms:1000});
+    assert.equal(r.error,code,JSON.stringify({status,body,r}));
+    assert.equal(r.executed,false);
+    assert.equal(env.nativeAttempts.length,0);
+    assert.equal(paths.length,4);
+  }
+});
+
+test("stage2 membership inventory must not silently discard malformed or conflicting candidates", async () => {
+  const good={account:{account_id:"a"}};
+  for(const body of [
+    null, {}, {accounts:[]},
+    {accounts:{a:good,b:null}},
+    {accounts:{a:good,b:{}}},
+    {accounts:{a:good,b:{account:[]}}},
+    {accounts:{a:good,b:{account:{account_id:"a"}}}},
+    {accounts:{a:good,b:{account:{account_id:""}}}},
+    {accounts:{a:good,b:{account:{is_deactivated:"false"}}}},
+    {accounts:{a:good,b:{account:{},can_access_with_session:"false"}}},
+    {accounts:{a:good},account_ordering:["a","missing"]},
+    {accounts:{a:good},account_ordering:["a","a"]},
+    {accounts:{a:good},account_ordering:null},
+    {accounts:{a:good,default:{account:{account_id:"missing"}}}},
+  ]) {
+    let scoped=0;
+    const env=createMockEnv({electron:true,nativeGuard:()=>"a",apiMap:{
+      "GET /backend-api/me":{status:200,body:opts=>{if(opts.headers?.["X-OpenAI-Expected-Account-Id"])scoped++;return {id:"display"};}},
+      "GET /backend-api/accounts/check/v4-2023-04-27":{status:200,body},
+    }});
+    const r=await env.driver.sendMessage({model:"auto",prompt:"fixture",wait_ms:1000});
+    assert.equal(r.error,"account_membership_invalid",JSON.stringify(body));
+    assert.equal(r.executed,false);
+    assert.equal(scoped,0);
+    assert.equal(env.nativeAttempts.length,0);
+  }
+});
+
+test("stage2 valid default alias, explicit native ineligibility and unordered entries are handled without added requests", async () => {
+  const paths=[];
+  const env=createMockEnv({electron:true,nativeGuard:()=>"a",afterBackendCall:(url,opts)=>paths.push([url,opts.headers?.["X-OpenAI-Expected-Account-Id"]]),apiMap:{
+    "GET /backend-api/me":{status:200,body:{id:"display"}},
+    "GET /backend-api/accounts/check/v4-2023-04-27":{status:200,body:{
+      accounts:{default:{account:{account_id:"a"}},a:{account:{account_id:"a"}},b:{account:{}},c:{account:{is_deactivated:true}},d:{account:{},can_access_with_session:false}},
+      account_ordering:["a"],
+    }},
+  }});
+  const r=await env.driver.sendMessage({model:"auto",prompt:"fixture",wait_ms:1000});
+  assert.equal(r.state,"settled");
+  assert.equal(r.account_id,"a");
+  assert.equal(env.nativeAttempts.length,1);
+  assert.deepEqual(env.guardRejects,[{path:"/me",pin:"b"}]);
+  assert.equal(paths.length,3);
+});
+
+test("stage2 fallback status retains canonical resolution failure separately from authenticated display identity", async () => {
+  for(const [status,retry] of [[503,null],[429,"17"]]) {
+    const paths=[];
+    const env=createMockEnv({electron:true,afterBackendCall:url=>paths.push(url),apiMap:{
+      "GET /backend-api/me":{status:200,body:{id:"display"}},
+      "GET /backend-api/accounts/check/v4-2023-04-27":{status,body:{error:"unavailable"},headers:retry?{"retry-after":retry}:{}},
+    }});
+    const st=await env.driver.status({account_only:true});
+    assert.equal(st.state,"ok");
+    assert.equal(st.auth_state,"authenticated");
+    assert.equal(st.account.id,"display");
+    assert.equal(st.account.account_id,null);
+    assert.match(st.backend_error,new RegExp("backend_http_"+status));
+    assert.equal(st.retry_after??null,retry);
+    assert.equal(paths.length,2);
+  }
+});
+
+test("stage2 catalog failures are distinct from authenticated readiness and valid empty inventory", async () => {
+  const modelPath="/backend-api/models?iim=false&include_icons=false&is_gizmo=false";
+  for (const [status,body,headers,error] of [
+    [503,{error:"catalog unavailable"},{"retry-after":"17"},"backend_http_503"],
+    [429,{error:"rate limited"},{"retry-after":"17"},"backend_http_429"],
+    [200,{not_models:[]},{},"model_catalog_invalid"],
+    [200,{models:[{slug:"valid"},null]},{},"model_catalog_invalid"],
+    [200,{models:[{slug:" "}]},{},"model_catalog_invalid"],
+    [200,{models:[{slug:"valid"}],error:"unavailable"},{},"model_catalog_invalid"],
+    [200,{models:[]},{},null],
+  ]) for (const catalogOnly of [false,true]) {
+    const reads=[];
+    const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",
+      afterBackendCall:(url,opts)=>reads.push([url,opts.headers?.["X-OpenAI-Expected-Account-Id"]]),apiMap:{
+      "GET /backend-api/me":{status:200,body:{id:"display",account_id:"a"}},
+      ["GET "+modelPath]:{status,body,headers},
+    }});
+    const result=await env.driver.status(catalogOnly?{catalog_only:true}:{});
+    assert.equal(result.state,"ok");
+    assert.equal(result.auth_state,"authenticated");
+    assert.equal(result.ui_state,"ready");
+    assert.equal(result.models.length,0);
+    if(error) assert.match(result.backend_error,new RegExp(error));
+    else assert.equal(result.backend_error,undefined);
+    assert.equal(result.retry_after??null,headers["retry-after"]??null);
+    assert.deepEqual(reads,catalogOnly?[[modelPath,"a"]]:[["/backend-api/me","a"],[modelPath,"a"]]);
+  }
+});
+
+test("stage2 invalid model inventory cannot authorize any picker-dependent send", async () => {
+  const route="/backend-api/models?iim=false&include_icons=false&is_gizmo=false";
+  for (const body of [{...stage2Catalog,error:"inventory unavailable"},{...stage2Catalog,error:{message:"inventory unavailable",code:"catalog_fixture"}},{...stage2Catalog,models:[...stage2Catalog.models,null]}]) {
+    for (const opts of [{},{model:"fixture",reasoning_effort:"medium"},{model:"fixture",utility:true,temporary:true}]) {
+      const reads=[];
+      const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",preserveOmission:true,
+        afterBackendCall:url=>reads.push(url),apiMap:{["GET "+route]:{status:200,body,headers:{"retry-after":"17"}}}});
+      const result=await env.driver.sendMessage({...opts,prompt:"fixture",wait_ms:1000});
+      assert.equal(result.error,"model_catalog_invalid");
+      assert.equal(result.executed,false);
+      assert.equal(result.retry_after,"17");
+      if(body.error) assert.match(result.detail,/inventory unavailable/);
+      if(typeof body.error === "object") assert.match(result.detail,/catalog_fixture/);
+      assert.equal((await env.driver.sendMessage({model:"fixture-thinking",prompt:"blocked"})).error,"backend_http_429");
+      assert.equal(env.nativeAttempts.length,0);
+      assert.deepEqual(reads,[route]);
+    }
+  }
+});
+
+test("stage2 default account alias never reaches a native request as a pin", async () => {
+  for (const nativeIdentity of [undefined,()=>({id:"default",userId:"display"})]) {
+    const reads=[];
+    const env=createMockEnv({electron:true,nativeIdentity,nativeGuard:()=>"a",afterBackendCall:url=>reads.push(url),apiMap:{
+      "GET /backend-api/me":{status:200,body:{id:"display",account_id:"default"}},
+    }});
+    const status=await env.driver.status({account_only:true});
+    assert.equal(status.account.account_id,null);
+    assert.match(status.backend_error,/pinned_account_unavailable/);
+    assert.equal((await env.driver.sendMessage({model:"auto",prompt:"fixture"})).error,"pinned_account_unavailable");
+    assert.equal(env.nativeAttempts.length,0);
+    const before=reads.length;
+    assert.equal((await env.driver.sendMessage({expected_account_id:"default",model:"auto",prompt:"fixture"})).error,"invalid_expected_account_id");
+    assert.equal((await env.driver.createProject({expected_account_id:"default",name:"Fixture"})).error,"invalid_expected_account_id");
+    assert.equal((await env.driver.listProjects({expected_account_id:"default"})).error,"invalid_expected_account_id");
+    assert.equal(reads.length,before);
+    assert.equal(env.nativeAttempts.length,0);
+  }
+  const reads=[];
+  const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"default",userId:"display"}),nativeGuard:()=>"a",afterBackendCall:url=>reads.push(url),apiMap:{
+    "GET /backend-api/me":{status:200,body:{id:"display",account_id:"a"}},
+  }});
+  assert.equal((await env.driver.status({account_only:true})).account.account_id,"a");
+  assert.equal((await env.driver.sendMessage({model:"auto",prompt:"fixture"})).state,"settled");
+  assert.deepEqual(env.nativeAttempts,["a"]);
+  assert.deepEqual(reads,["/backend-api/me","/backend-api/me"]);
+});
+
+test("stage2 create projects accept native omitted name, reject contradictory identities without replay", async () => {
+  for (const [gizmo,ok] of [
+    [{id:"new-project"},true],
+    [{id:"new-project",display:{name:"  Requested  "}},true],
+    [{id:"new-project",display:{name:"Unrelated"}},false],
+    [{id:"new-project",display:{name:"Requested"},name:"Unrelated"},false],
+    [{id:"new-project",name:"requested"},false],
+    [{id:"new-project",name:""},false],
+    [{id:" unrelated-project ",name:"Requested"},false],
+  ]) {
+    const reads=[];
+    const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",afterBackendCall:(url,opts)=>reads.push([url,opts.headers?.["X-OpenAI-Expected-Account-Id"]]),apiMap:{
+      "POST /backend-api/projects":{status:200,headers:{"retry-after":"17"},body:opts=>{
+        assert.equal(JSON.parse(opts.body).name,"Requested");
+        return {resource:{gizmo}};
+      }},
+    }});
+    const result=await env.driver.createProject({name:" Requested ",expected_account_id:"a"});
+    assert.equal(result.state,ok?"ok":"error");
+    if(ok) { assert.equal(result.project_id,"new-project"); assert.equal(result.name,"Requested"); }
+    else { assert.equal(result.creation_outcome,"unknown"); assert.equal(result.error,"project_create_unknown"); }
+    assert.equal(result.retry_after,"17");
+    assert.deepEqual(reads,[["/backend-api/projects","a"]]);
+  }
+});
+
+
+test("stage2 project list and create use Control ID validity and preserve failure deadlines", async () => {
+  const list="/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50";
+  for(const id of ["bad/project","bad\\project","bad?project","bad#project",".","..","bad project","bad\u0085project","bad\u0000project","é".repeat(65)]) {
+    for(const creation of [false,true]) {
+      const reads=[];
+      const route=creation?"/backend-api/projects":list;
+      const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",
+        afterBackendCall:url=>reads.push(url),apiMap:{[(creation?"POST ":"GET ")+route]:{status:200,headers:{"retry-after":"17"},body:creation?{resource:{gizmo:{id}}}:{items:[{id,name:"Unrelated"}],cursor:null}}}});
+      const result=creation?await env.driver.createProject({name:"Requested"}):await env.driver.listProjects();
+      assert.equal(result.error,creation?"project_create_unknown":"project_list_invalid");
+      if(creation) assert.equal(result.creation_outcome,"unknown");
+      assert.equal(result.retry_after,"17");
+      assert.equal((await env.driver.sendMessage({model:"fixture-thinking",prompt:"blocked"})).error,"backend_http_429");
+      assert.equal(env.nativeAttempts.length,0);
+      assert.deepEqual(reads,[route]);
+    }
+  }
+  const id="é".repeat(64);
+  const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",apiMap:{
+    ["GET "+list]:{status:200,body:{items:[{id,name:"Allowed"}],cursor:null}},
+    "POST /backend-api/projects":{status:200,body:{resource:{gizmo:{id}}}},
+  }});
+  assert.equal((await env.driver.listProjects()).projects[0].id,id);
+  assert.equal((await env.driver.createProject({name:"Allowed"})).project_id,id);
+});
+
+test("stage2 semantic creation error shares actual cooldown without inventing one", async () => {
+  for(const retry of ["17","invalid-retry-after",null]) {
+    const reads=[];
+    let now=100000;
+    const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",now:()=>now,
+      afterBackendCall:url=>reads.push(url),apiMap:{"POST /backend-api/projects":{status:200,body:{error:retry===null?{message:"creation uncertain",code:"create_fixture"}:"creation uncertain"},headers:retry?{"retry-after":retry}:{}}}});
+    const result=await env.driver.createProject({name:"Requested"});
+    assert.equal(result.creation_outcome,"unknown");
+    assert.equal(result.retry_after??null,retry);
+    assert.match(result.detail,/creation uncertain/);
+    if(retry===null) assert.match(result.detail,/create_fixture/);
+    const send=()=>env.driver.sendMessage({model:"fixture-thinking",prompt:"fixture",wait_ms:1000});
+    if(retry==="17") {
+      assert.equal((await send()).error,"backend_http_429");
+      assert.equal(env.nativeAttempts.length,0);
+      now+=17000;
+    }
+    assert.equal((await send()).state,"settled");
+    assert.equal(env.nativeAttempts.length,1);
+    assert.deepEqual(reads,["/backend-api/projects"]);
+  }
+});
+
+test("stage2 semantic account failure is never authentication or admission evidence", async () => {
+  const me="/backend-api/me", memberships="/backend-api/accounts/check/v4-2023-04-27";
+  for (const fault of ["direct","membership","scoped"]) for (const retry of [null,"17","invalid-retry-after"]) {
+    const error=retry===null?"identity unavailable":{message:"identity unavailable",code:"fixture_identity"};
+    const detail=typeof error==="string"?error:JSON.stringify(error);
+    const headers=retry?{"retry-after":retry}:{};
+    const pin=opts=>opts.headers?.["X-OpenAI-Expected-Account-Id"];
+    const apiMap={
+      ["GET "+me]:{status:200,headers:opts=>fault==="direct"||fault==="scoped"&&pin(opts)?headers:{},
+        body:opts=>fault==="direct"?{id:"display",account_id:"a",error}:
+          pin(opts)?{id:"display",account_id:"a",...(fault==="scoped"?{error}:{})}:{id:"display"}},
+      ["GET "+memberships]:{status:200,headers:fault==="membership"?headers:{},
+        body:{accounts:{a:{account:{account_id:"a"}}},...(fault==="membership"?{error}:{})}},
+    };
+    const expected=fault==="direct"?[[me,null]]:fault==="membership"?[[me,null],[memberships,null]]:
+      [[me,null],[memberships,null],[me,"a"]];
+    for (const status of [false,true]) {
+      const reads=[];
+      const env=createMockEnv({electron:true,nativeGuard:()=>"a",afterBackendCall:(url,opts)=>reads.push([url,pin(opts)??null]),apiMap});
+      const result=status?await env.driver.status({account_only:true}):
+        await env.driver.sendMessage({model:"fixture-thinking",prompt:"fixture",wait_ms:1000});
+      if(status) {
+        assert.equal(result.auth_state,fault==="direct"?"loading":"authenticated");
+        assert.equal(result.account?.account_id??null,null);
+        assert.equal(result.account?.id??null,fault==="direct"?null:"display");
+        assert.match(result.backend_error,/backend_semantic_error: /);
+        assert.ok(result.backend_error.endsWith(detail));
+        assert.equal(result.ui_state,"ready");
+      } else {
+        assert.equal(result.error,"backend_semantic_error");
+        assert.equal(result.detail,detail);
+        assert.equal(result.executed,false);
+      }
+      assert.equal(result.retry_after??null,retry);
+      assert.deepEqual(reads,expected);
+      assert.equal(env.nativeAttempts.length,0);
+    }
+  }
+  // A successful scoped read with a null error is valid, even with a header.
+  const reads=[];
+  const env=createMockEnv({electron:true,nativeGuard:()=>"a",afterBackendCall:url=>reads.push(url),apiMap:{
+    ["GET "+me]:{status:200,headers:opts=>pinFor(opts)?{"retry-after":"17"}:{},
+      body:opts=>pinFor(opts)?{id:"display",account_id:"a",error:null}:{id:"display",error:null}},
+    ["GET "+memberships]:{status:200,body:{accounts:{a:{account:{account_id:"a"}}},error:null}},
+  }});
+  function pinFor(opts) {return opts.headers?.["X-OpenAI-Expected-Account-Id"];}
+  assert.equal((await env.driver.sendMessage({model:"fixture-thinking",prompt:"fixture",wait_ms:1000})).state,"settled");
+  assert.deepEqual(env.nativeAttempts,["a"]);
+  assert.deepEqual(reads,[me,memberships,me]);
+});
+
+test("stage2 native authentication survives failed full metadata without using its fields", async () => {
+  const reads=[];
+  const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"native-user"}),nativeGuard:()=>"a",
+    afterBackendCall:url=>reads.push(url),apiMap:{
+      "GET /backend-api/me":{status:200,body:{id:"not-evidence",account_id:"other",name:"unproved",error:{message:"metadata unavailable",code:"fixture_metadata"}}},
+    }});
+  const full=await env.driver.status();
+  assert.equal(full.auth_state,"authenticated");
+  assert.equal(full.ui_state,"ready");
+  assert.equal(full.account.id,"native-user");
+  assert.equal(full.account.account_id,"a");
+  assert.equal(full.account.name,null);
+  assert.equal(full.models.length,0);
+  assert.match(full.backend_error,/metadata unavailable.*fixture_metadata/);
+  const local=await env.driver.status({account_only:true});
+  assert.equal(local.account.account_id,"a");
+  assert.equal(local.backend_error,undefined);
+  assert.equal((await env.driver.sendMessage({model:"fixture-thinking",prompt:"fixture",wait_ms:1000})).state,"settled");
+  assert.deepEqual(env.nativeAttempts,["a"]);
+  assert.deepEqual(reads,["/backend-api/me"]);
+});
+
+test("stage2 semantic graph and stream-status failure cannot prove send, read or recovery", async () => {
+  const path="/backend-api/conversation/chat";
+  const graph={conversation_id:"chat",current_node:"answer",mapping:{
+    root:{parent:null,message:null},
+    user:{parent:"root",message:{id:"user",author:{role:"user"},content:{content_type:"text",parts:["fixture"]}}},
+    answer:{parent:"user",message:{id:"answer",author:{role:"assistant"},recipient:"all",channel:"final",end_turn:true,
+      status:"finished_successfully",content:{content_type:"text",parts:["unproved answer"]}}}
+  }};
+  for (const electron of [false,true]) for (const mode of ["send","read","ready","cold","stream-ready","stream-cold"]) {
+    const stream=mode.startsWith("stream-"), reads=[];
+    const error={message:"graph evidence unavailable",code:"fixture_graph"};
+    const headers={"retry-after":"17"};
+    const env=createMockEnv({electron,nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",
+      afterBackendCall:url=>reads.push(url),apiMap:{
+        "GET /backend-api/me":{status:200,body:{id:"display",account_id:"a"}},
+        ["GET "+path]:{status:200,headers:stream?{}:headers,body:{...graph,...(stream?{}:{error})}},
+        ["GET "+path+"/stream_status"]:{status:200,headers:stream?headers:{},body:{status:"IDLE",...(stream?{error}:{})}},
+      }});
+    const origin={lane_id:"original",chat_id:"chat",account_id:"a",project_id:null,user_message_id:"user",parent_message_id:"root"};
+    let result;
+    if(mode==="send") result=await env.driver.sendMessage({chat_id:"chat",expected_account_id:"a",model:"fixture-thinking",prompt:"fixture",wait_ms:1000});
+    else if(mode==="read") result=await env.driver.readChat({chat_id:"chat",expected_account_id:"a"});
+    else result=await env.driver.observeChat(mode.endsWith("cold")?origin:{chat_id:"chat",account_id:"a"});
+    assert.equal(result.state,mode==="send"?"rejected":mode==="read"?"error":"unknown");
+    assert.equal(result.error,"backend_semantic_error");
+    assert.equal(result.detail,JSON.stringify(error));
+    assert.equal(result.retry_after,"17");
+    assert.equal(result.assistant_text??"","");
+    assert.equal(result.remote_head,undefined);
+    if(mode==="send") assert.equal(result.executed,false);
+    assert.equal(env.nativeAttempts.length,0);
+    assert.deepEqual(reads,[...(electron?[]:["/backend-api/me"]),...(mode==="send"||mode==="read"?[path]:
+      stream?[path+"/stream_status"]:[path+"/stream_status",path])]);
+  }
+});
+
+test("stage2 concurrent semantic graph readers share one actual deadline, not a retry", async () => {
+  let now=100000;
+  const reads=[], path="/backend-api/conversation/chat";
+  const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",
+    now:()=>now,afterBackendCall:url=>reads.push(url),apiMap:{
+      ["GET "+path]:{status:200,headers:{"retry-after":"17"},body:{error:"graph unavailable"}},
+    }});
+  const results=await Promise.all([1,2,3].map(()=>env.driver.readChat({chat_id:"chat",expected_account_id:"a"})));
+  for(const result of results) {
+    assert.equal(result.error,"backend_semantic_error");
+    assert.equal(result.detail,"graph unavailable");
+    assert.equal(result.retry_after,"17");
+  }
+  const send=lane_id=>env.driver.sendMessage({lane_id,model:"fixture-thinking",prompt:"fixture",wait_ms:1000});
+  const blocked=await Promise.all(["one","two","three"].map(send));
+  assert.ok(blocked.every(r=>r.error==="backend_http_429"&&r.retry_after==="17"&&r.executed===false));
+  now+=16999;
+  const last=await send("last-blocked");
+  assert.equal(last.error,"backend_http_429");
+  assert.equal(last.retry_after,"1");
+  assert.equal(env.nativeAttempts.length,0);
+  now++;
+  assert.equal((await send("at-expiry")).state,"settled");
+  assert.deepEqual(env.nativeAttempts,["a"]);
+  assert.deepEqual(reads,[path]);
+});
+
+test("stage2 populated project error preserves list refusal and possible create outcome", async () => {
+  const error={message:"project evidence unavailable",code:"fixture_project"};
+  for(const create of [false,true]) {
+    const path=create?"/backend-api/projects":"/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50";
+    const reads=[];
+    const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",
+      afterBackendCall:url=>reads.push(url),apiMap:{[(create?"POST ":"GET ")+path]:{
+        status:200,headers:{"retry-after":"17"},
+        body:create?{resource:{gizmo:{id:"valid-id",name:"Requested"}},error}:{items:[{id:"valid-id",name:"Requested"}],cursor:null,error},
+      }}});
+    const result=create?await env.driver.createProject({name:"Requested"}):await env.driver.listProjects();
+    assert.equal(result.state,"error");
+    assert.equal(result.error,create?"project_create_unknown":"project_list_invalid");
+    assert.equal(result.detail,JSON.stringify(error));
+    assert.equal(result.retry_after,"17");
+    assert.equal(result.creation_outcome,create?"unknown":undefined);
+    assert.equal(result.projects,undefined);
+    assert.equal(result.project_id,undefined);
+    assert.deepEqual(reads,[path]);
+  }
+});
+
+test("stage2 recovered tracked unknown replaces the complete error projection", async () => {
+  const path="/backend-api/conversation/recovered/stream_status";
+  const error={code:"fixture_new_observation",message:"new observation denied"};
+  for (const scenario of ["headerless","new-header","no-detail","native-guard"]) {
+    let now=100000, tokenAccount="a", guardPhase=true;
+    const reads=[];
+    const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"display"}),
+      nativeGuard:()=>tokenAccount,now:()=>now,afterBackendCall:url=>reads.push(url),
+      completionBehavior(a) {
+        a.onEarlyStreamHandoff("recovered");
+        a.onError({responseStatus:429,message:"original stream throttle",retry_after:"17"});
+        return {streamRequestId:"original-stream"};
+      },
+      apiMap:{["GET "+path]:{status:200,
+        headers:scenario==="new-header"?{"retry-after":"7"}:{},
+        body:()=>scenario==="no-detail" || (scenario==="native-guard" && !guardPhase)
+          ? {status:"FUTURE_STATUS"} : {status:"IDLE",error}}}});
+    const sent=await env.driver.sendMessage({lane_id:"tracked",model:"fixture-thinking",prompt:"fixture",wait_ms:1000});
+    assert.equal(sent.state,"unknown");
+    assert.equal(sent.error,"backend_http_429");
+    assert.equal(sent.detail,"original stream throttle");
+    assert.equal(sent.retry_after,"17");
+    assert.ok(sent.user_message_id && sent.parent_message_id);
+    const origin={lane_id:sent.lane_id,chat_id:sent.chat_id,account_id:sent.account_id,
+      project_id:sent.project_id,user_message_id:sent.user_message_id,parent_message_id:sent.parent_message_id};
+    assert.equal(JSON.stringify(await env.driver.observeChat({...origin,local_only:true})),JSON.stringify(sent));
+    now+=16999;
+    const active=await env.driver.observeChat(origin);
+    assert.equal(active.error,"backend_http_429");
+    assert.equal(active.detail,"Retry-After cooldown");
+    assert.equal(active.retry_after,"1");
+    assert.equal(reads.length,0);
+    now++;
+    if(scenario==="native-guard") tokenAccount="b";
+    const obs=await env.driver.observeChat(origin);
+    assert.equal(obs.state,"unknown");
+    for(const [key,value] of Object.entries(origin)) assert.equal(obs[key],value,key);
+    assert.equal(obs.error,scenario==="no-detail"?"stream_status_unknown":scenario==="native-guard"?"backend_http_409":"backend_semantic_error");
+    assert.equal(obs.detail,scenario==="no-detail"?undefined:scenario==="native-guard"?"account_changed":JSON.stringify(error));
+    assert.equal(obs.native_error_code,scenario==="native-guard"?"account_changed":undefined);
+    assert.equal(obs.retry_after,scenario==="new-header"?"7":undefined);
+    assert.equal(obs.remote_head,undefined);
+    assert.equal(obs.assistant_text,"");
+    assert.equal((await env.driver.status({account_only:true})).retry_after,scenario==="new-header"?"7":undefined);
+    if(scenario==="native-guard") {
+      assert.deepEqual(env.guardRejects,[{path:"/conversation/recovered/stream_status",pin:"a"}]);
+      tokenAccount="a"; guardPhase=false;
+      const next=await env.driver.observeChat(origin);
+      assert.equal(next.error,"stream_status_unknown");
+      for(const key of ["detail","native_error_code","retry_after"]) assert.equal(next[key],undefined,key);
+    }
+    assert.deepEqual(reads,[path]);
+    assert.deepEqual(env.nativeAttempts,["a"]);
+    assert.equal(env.startCalls.length,1);
+    assert.equal(JSON.stringify(await env.driver.observeChat({...origin,local_only:true})),JSON.stringify(sent));
+  }
+  for(const header of [undefined,"7"]) {
+    const reads=[];
+    const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"display"}),
+      nativeGuard:()=>"a",afterBackendCall:url=>reads.push(url),
+      apiMap:{["GET "+path]:{status:200,headers:header?{"retry-after":header}:{},body:{status:"IDLE",error}}}});
+    const origin={lane_id:"cold",chat_id:"recovered",account_id:"a",project_id:null,user_message_id:"user",parent_message_id:"root"};
+    const obs=await env.driver.observeChat(origin);
+    assert.equal(obs.state,"unknown");
+    assert.equal(obs.error,"backend_semantic_error");
+    assert.equal(obs.detail,JSON.stringify(error));
+    assert.equal(obs.retry_after,header);
+    assert.equal(obs.native_error_code,undefined);
+    assert.equal(obs.assistant_text,undefined);
+    assert.equal(obs.remote_head,undefined);
+    assert.equal(obs.lane_id,"cold");
+    assert.equal(obs.chat_id,"recovered");
+    assert.deepEqual(reads,[path]);
+    assert.equal(env.nativeAttempts.length,0);
+  }
+});
+
+test("stage2 malformed membership uses only its current header and exact deadline", async () => {
+  const me="/backend-api/me", check="/backend-api/accounts/check/v4-2023-04-27";
+  for (const header of ["17",new Date(117000).toUTCString(),undefined,"invalid-retry-after"]) {
+    let now=100000;
+    const reads=[];
+    const env=createMockEnv({electron:true,now:()=>now,afterBackendCall:url=>reads.push(url),apiMap:{
+      ["GET "+me]:{status:200,headers:{"retry-after":"99"},body:{id:"display"}},
+      ["GET "+check]:{status:200,headers:header?{"retry-after":header}:{},body:{accounts:[]}},
+    }});
+    const send=()=>env.driver.sendMessage({model:"fixture-thinking",prompt:"fixture",wait_ms:1000});
+    const first=await send();
+    assert.equal(first.state,"rejected");
+    assert.equal(first.executed,false);
+    assert.equal(first.error,"account_membership_invalid");
+    assert.equal(first.detail,"native membership inventory is incomplete or inconsistent");
+    assert.equal(first.retry_after,header);
+    assert.deepEqual(reads,[me,check]);
+    now+=16999;
+    const before=await send();
+    const valid=header=== "17" || header===new Date(117000).toUTCString();
+    assert.equal(before.error,valid?"backend_http_429":"account_membership_invalid");
+    assert.equal(before.retry_after,valid?"1":header);
+    assert.equal(reads.length,valid?2:4);
+    now++;
+    const expired=await send();
+    assert.equal(expired.error,"account_membership_invalid");
+    assert.equal(expired.retry_after,header);
+    assert.equal(reads.length,valid?4:6);
+    assert.equal(env.nativeAttempts.length,0);
+  }
+});
+
+test("stage2 account rejection never borrows a valid display header or arms a local mismatch", async () => {
+  const me="/backend-api/me", check="/backend-api/accounts/check/v4-2023-04-27";
+  for (const scenario of ["ambiguous","empty","membership","scoped","alias","local-pin"]) {
+    for (const status of [false,true]) {
+      if (status && scenario==="local-pin") continue;
+      const reads=[];
+      const pin=opts=>opts.headers?.["X-OpenAI-Expected-Account-Id"];
+      const env=createMockEnv({electron:scenario!=="local-pin",afterBackendCall:url=>reads.push(url),apiMap:{
+        ["GET "+me]:{status:200,headers:opts=>pin(opts)?(scenario==="scoped"?{"retry-after":"7"}:{}):{"retry-after":"17"},
+          body:opts=>pin(opts)?{id:scenario==="scoped"?"wrong":"display",account_id:pin(opts)}:
+            {id:"display",...(scenario==="alias"?{account_id:"default"}:scenario==="local-pin"?{account_id:"a"}:{})}},
+        ["GET "+check]:{status:200,body:{accounts:scenario==="membership"?[]:scenario==="empty"?{}:
+          scenario==="ambiguous"?{a:{account:{}},b:{account:{}}}:{a:{account:{}}}}},
+      }});
+      const result=status?await env.driver.status({account_only:true}):await env.driver.sendMessage({
+        ...(scenario==="local-pin"?{expected_account_id:"b"}:{}),model:"fixture-thinking",prompt:"fixture",wait_ms:1000});
+      const code=scenario==="membership"?"account_membership_invalid":scenario==="local-pin"?"pinned_account_mismatch":"pinned_account_unavailable";
+      if(status) {
+        assert.match(result.backend_error,new RegExp("^"+code+":"));
+        assert.equal(result.account.account_id,null);
+      } else {
+        assert.equal(result.state,"rejected");
+        assert.equal(result.error,code);
+        assert.equal(result.executed,false);
+      }
+      assert.equal(result.retry_after,scenario==="scoped"?"7":scenario==="alias"?"17":undefined,scenario);
+      assert.equal(env.nativeAttempts.length,0);
+    }
+  }
+});
+
+test("stage2 malformed graph and project shapes propagate actual headers but valid local mismatches do not", async () => {
+  const graphPath="/backend-api/conversation/chat", projectPath="/backend-api/gizmos/project";
+  for (const scenario of ["missing-node","missing-mapping","ready-missing-mapping","metadata","expected-head","expected-project","busy","future"]) {
+    const reads=[];
+    const env=createMockEnv({electron:true,now:()=>100000,nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",
+      afterBackendCall:url=>reads.push(url),apiMap:{
+        ["GET "+graphPath]:{status:200,headers:{"retry-after":"17"},body:{conversation_id:"chat",gizmo_id:"other-project",
+          ...(scenario==="missing-node"?{}:{current_node:"head"}),mapping:["missing-mapping","ready-missing-mapping"].includes(scenario)?{}:
+          {head:{parent:null,message:{status:scenario==="busy"?"in_progress":"finished_successfully",author:{role:"assistant"}}}}}},
+        ["GET "+graphPath+"/stream_status"]:{status:200,headers:{"retry-after":"17"},body:{status:scenario==="future"?"FUTURE":"IDLE"}},
+        ["GET "+projectPath]:{status:200,headers:{"retry-after":"17"},body:{gizmo:{id:"wrong",display:{name:"Project"}}}},
+      }});
+    const result=scenario==="metadata"?await env.driver.readProject({project_id:"project",metadata_only:true}):
+      ["ready-missing-mapping","future"].includes(scenario)?await env.driver.observeChat({chat_id:"chat",account_id:"a"}):
+      await env.driver.sendMessage({chat_id:"chat",expected_account_id:"a",model:"fixture-thinking",prompt:"fixture",wait_ms:1000,
+        ...(scenario==="expected-head"?{expected_head:"old"}:scenario==="expected-project"?{project_id:"project"}:{})});
+    const shape=["missing-node","missing-mapping","ready-missing-mapping","metadata"].includes(scenario);
+    const expected={"metadata":"project_identity_unavailable","expected-head":"expected_head_mismatch","expected-project":"pinned_project_mismatch",busy:"generation_already_active",future:"stream_status_unknown"};
+    assert.equal(result.error,expected[scenario]||"remote_head_unavailable",scenario);
+    assert.equal(result.retry_after,shape?"17":undefined,scenario);
+    assert.equal((await env.driver.status({account_only:true})).retry_after,shape?"17":undefined,scenario);
+    if (["ready-missing-mapping","metadata","future"].includes(scenario)) assert.equal(result.detail,undefined);
+    assert.deepEqual(reads,scenario==="metadata"?[projectPath]:["ready-missing-mapping","future"].includes(scenario)?
+      [graphPath+"/stream_status",...(scenario==="future"?[]:[graphPath])]:[graphPath]);
+    assert.equal(env.nativeAttempts.length,0);
+  }
+});
+
+test("stage2 shared malformed graph has one response deadline and no native start before expiry", async () => {
+  let now=100000;
+  const path="/backend-api/conversation/chat", reads=[];
+  const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",
+    now:()=>now,afterBackendCall:url=>reads.push(url),apiMap:{
+      ["GET "+path+"/stream_status"]:{status:200,body:{status:"IDLE"}},
+      ["GET "+path]:{status:200,headers:{"retry-after":"17"},body:{current_node:"missing",mapping:{}}},
+    }});
+  const results=await Promise.all([1,2].map(()=>env.driver.observeChat({chat_id:"chat",account_id:"a"})));
+  for(const result of results) {
+    assert.equal(result.state,"unknown");
+    assert.equal(result.error,"remote_head_unavailable");
+    assert.equal(result.retry_after,"17");
+    assert.equal(result.detail,undefined);
+  }
+  assert.equal(reads.filter(url=>url===path).length,1);
+  assert.equal(reads.filter(url=>url===path+"/stream_status").length,2);
+  now+=16999;
+  const send=()=>env.driver.sendMessage({expected_account_id:"a",model:"fixture-thinking",prompt:"fixture",wait_ms:1000});
+  const blocked=await send();
+  assert.equal(blocked.error,"backend_http_429");
+  assert.equal(blocked.retry_after,"1");
+  assert.equal(blocked.executed,false);
+  assert.equal(env.nativeAttempts.length,0);
+  now++;
+  assert.equal((await send()).state,"settled");
+  assert.deepEqual(env.nativeAttempts,["a"]);
+  assert.equal(reads.length,3);
+});
+
+test("stage2 Retry-After accepts only delay-seconds or calendar-valid HTTP dates", async () => {
+  const epoch=Date.UTC(2026,11,3);
+  const me="/backend-api/me", check="/backend-api/accounts/check/v4-2023-04-27";
+  const obsolete = ms => {
+    const date=new Date(ms);
+    const weekday=["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"][date.getUTCDay()];
+    const [,day,month,year,time]=date.toUTCString().split(" ");
+    return weekday+", "+day+"-"+month+"-"+year.slice(-2)+" "+time+" GMT";
+  };
+  const valid=[
+    ["17",17],["00017",17],["0",0],
+    ["Thu, 03 Dec 2026 00:00:17 GMT",17],
+    ["Thursday, 03-Dec-26 00:00:17 GMT",17],
+    ["Thu Dec  3 00:00:17 2026",17],
+    ["Wed, 02 Dec 2026 23:59:59 GMT",0],
+    ["Tue, 29 Feb 2028 00:00:00 GMT",17,Date.UTC(2028,1,29)-17000],
+    ["Thu Dec 10 00:00:17 2026",17,Date.UTC(2026,11,10)],
+    ["Friday, 01-Jan-00 00:00:00 GMT",17,Date.UTC(2100,0,1)-17000],
+    [obsolete(Date.UTC(1977,0,1)),0],
+    [obsolete(Date.UTC(2076,11,3)),(Date.UTC(2076,11,3)-epoch)/1000],
+    [obsolete(Date.UTC(1976,11,3,0,0,1)),0],
+    ["Sat, 31 Dec 2016 23:59:60 GMT",17,Date.UTC(2017,0,1)-17000],
+  ];
+  const invalid=[
+    undefined,"2099-01-01","2099-01-01T00:00:00Z","17.0","+17","-17","1e2",
+    "Thu, 3 Dec 2026 00:00:17 GMT","Thu, 03 Dec 2026 00:00:17 UTC",
+    "thu, 03 Dec 2026 00:00:17 GMT","Wed, 03 Dec 2026 00:00:17 GMT",
+    "Thu, 03 Dec 2026 24:00:00 GMT","Thu, 03 Dec 2026 00:60:00 GMT",
+    "Thu, 03 Dec 2026 00:00:60 GMT","Thu, 03 Dec 2026 23:59:61 GMT",
+    "Mon, 31 Feb 2099 00:00:00 GMT","Mon, 29 Feb 2100 00:00:00 GMT",
+    "Thu, 00 Dec 2026 00:00:17 GMT","Thu, 03 Xxx 2026 00:00:17 GMT",
+    "Thu, 03  Dec 2026 00:00:17 GMT","Thu Dec 3 00:00:17 2026",
+    "Thurs, 03-Dec-26 00:00:17 GMT","Thursday, 03-Dec-26 00:00:17 UTC",
+    "Thursday, 03-Dec-26 00:00:17 GMT, 17",
+  ];
+  for(const status of [200,429]) {
+    for(const [header,seconds,initial=epoch,isValid=true] of [
+      ...valid, ...invalid.map(header=>[header,status===429?60:0,epoch,false]),
+    ]) {
+      let now=initial, active=null;
+      const reads=[], label=JSON.stringify({status,header,initial});
+      const env=createMockEnv({electron:true,now:()=>now,nativeIdentity:()=>active,
+        nativeGuard:()=>active?.id,afterBackendCall:url=>reads.push(url),apiMap:{
+          ["GET "+me]:{status:200,body:{id:"display"}},
+          ["GET "+check]:{status,headers:header===undefined?{}:{"retry-after":header},body:{accounts:[]}},
+        }});
+      const first=await env.driver.sendMessage({model:"fixture-thinking",prompt:"bad membership",wait_ms:1000});
+      assert.equal(first.state,"rejected",label);
+      assert.equal(first.executed,false,label);
+      assert.equal(first.error,status===429?"backend_http_429":"account_membership_invalid",label);
+      assert.equal(first.retry_after,status===429&&!isValid?"60":header,label);
+      assert.deepEqual(reads,[me,check],label);
+      assert.equal(env.nativeAttempts.length,0,label);
+      active={id:"healthy-account",userId:"display"};
+      const send=()=>env.driver.sendMessage({expected_account_id:active.id,model:"fixture-thinking",prompt:"unrelated healthy",wait_ms:1000});
+      assert.equal((await env.driver.status({account_only:true})).retry_after,seconds?String(seconds):undefined,label);
+      if(seconds) {
+        for(const offset of [0,seconds*1000-1]) {
+          now=initial+offset;
+          const blocked=await send();
+          assert.equal(blocked.state,"rejected",label);
+          assert.equal(blocked.executed,false,label);
+          assert.equal(blocked.error,"backend_http_429",label);
+          assert.equal(blocked.retry_after,offset?"1":String(seconds),label);
+          assert.equal(env.nativeAttempts.length,0,label);
+          assert.equal(env.startCalls.length,0,label);
+        }
+        now=initial+seconds*1000;
+      }
+      assert.equal((await send()).state,"settled",label);
+      assert.deepEqual(env.nativeAttempts,["healthy-account"],label);
+      assert.equal(env.startCalls.length,1,label);
+      assert.deepEqual(reads,[me,check],label);
+    }
+  }
+});
+
+test("stage2 selected head shape failure precedes local head and project mismatches", async () => {
+  const path="/backend-api/conversation/chat";
+  for(const mismatch of [{expected_head:"old"},{project_id:"old"},{expected_head:"old",project_id:"old"}]) {
+    for(const mapped of [false,true]) {
+      for(const header of ["17",undefined,"2099-01-01"]) {
+        let now=Date.UTC(2026,11,3);
+        const reads=[], label=JSON.stringify({mismatch,mapped,header});
+        const env=createMockEnv({electron:true,now:()=>now,
+          nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",
+          afterBackendCall:url=>reads.push(url),apiMap:{
+            ["GET "+path]:{status:200,headers:header?{"retry-after":header}:{},body:{
+              conversation_id:"chat",current_node:"head",gizmo_id:"other",
+              mapping:mapped?{head:{parent:null,message:{author:{role:"assistant"},status:"finished_successfully"}}}:{},
+            }},
+          }});
+        const send=()=>env.driver.sendMessage({chat_id:"chat",expected_account_id:"a",model:"fixture-thinking",prompt:"fixture",wait_ms:1000,...mismatch});
+        const shapeError="remote_head_unavailable";
+        const expected=mapped?(mismatch.expected_head?"expected_head_mismatch":"pinned_project_mismatch"):shapeError;
+        const first=await send();
+        assert.equal(first.state,"rejected",label);
+        assert.equal(first.executed,false,label);
+        assert.equal(first.error,expected,label);
+        assert.equal(first.retry_after,mapped?undefined:header,label);
+        if(!mapped) assert.equal(first.detail,"selected conversation head is absent from its graph",label);
+        const deadline=!mapped&&header==="17";
+        assert.equal((await env.driver.status({account_only:true})).retry_after,deadline?"17":undefined,label);
+        now+=16999;
+        const before=await send();
+        assert.equal(before.state,"rejected",label);
+        assert.equal(before.executed,false,label);
+        assert.equal(before.error,deadline?"backend_http_429":expected,label);
+        assert.equal(before.retry_after,deadline?"1":mapped?undefined:header,label);
+        assert.equal(reads.length,deadline?1:2,label);
+        now++;
+        const boundary=await send();
+        assert.equal(boundary.state,"rejected",label);
+        assert.equal(boundary.executed,false,label);
+        assert.equal(boundary.error,expected,label);
+        assert.equal(boundary.retry_after,mapped?undefined:header,label);
+        assert.deepEqual(reads,Array(deadline?2:3).fill(path),label);
+        assert.equal(env.nativeAttempts.length,0,label);
+        assert.equal(env.startCalls.length,0,label);
+      }
+    }
+  }
+});
+
+test("stage2 send and readiness require own mapped graph records, not inherited or scalar values", async () => {
+  const path="/backend-api/conversation/chat";
+  const root={parent:null,message:null};
+  const cases=[
+    ...["constructor","toString","__proto__"].map(key=>[key,{},false]),
+    ...[null,false,true,0,1,"node",[],[root]].map(value=>["head",{head:value},false]),
+    ...[null,false,"node",[],[root]].map(mapping=>["0",mapping,false]),
+    ...["constructor","toString","__proto__","head"].map(key=>[key,{[key]:root},true]),
+  ];
+  for (const [current_node,mapping,valid] of cases) {
+    for (const mode of ["send","mismatch","observe"]) {
+      let now=100000;
+      const reads=[], label=JSON.stringify({current_node,mapping,mode});
+      const env=createMockEnv({electron:true,now:()=>now,
+        nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",
+        afterBackendCall:url=>reads.push(url),apiMap:{
+          ["GET "+path]:{status:200,headers:{"retry-after":"17"},body:{conversation_id:"chat",current_node,mapping}},
+          ["GET "+path+"/stream_status"]:{status:200,body:{status:"IDLE"}},
+        }});
+      const invoke=()=>mode==="observe"?env.driver.observeChat({chat_id:"chat",account_id:"a"}):
+        env.driver.sendMessage({chat_id:"chat",expected_account_id:"a",model:"fixture-thinking",prompt:"fixture",wait_ms:1000,
+          ...(mode==="mismatch"?{expected_head:"old",project_id:"other"}:{})});
+      const result=await invoke();
+      const graphReads=()=>reads.filter(url=>url===path).length;
+      assert.equal(graphReads(),1,label);
+      if (valid) {
+        assert.equal(result.state,mode==="observe"?"ready":mode==="send"?"settled":"rejected",label);
+        assert.equal(result.error,mode==="mismatch"?"expected_head_mismatch":undefined,label);
+        assert.equal(result.retry_after,undefined,label);
+        assert.equal((await env.driver.status({account_only:true})).retry_after,undefined,label);
+        assert.equal(env.startCalls.length,mode==="send"?1:0,label);
+        if(mode==="send") {
+          assert.equal(env.startCalls[0].request.parent_message_id,current_node,label);
+          assert.equal(env.identityUpdates.find(event=>event.kind==="admission")?.identity?.parent_message_id,current_node,label);
+        }
+        continue;
+      }
+      assert.equal(result.state,mode==="observe"?"unknown":"rejected",label);
+      if(mode!=="observe") assert.equal(result.executed,false,label);
+      assert.equal(result.error,"remote_head_unavailable",label);
+      assert.equal(result.detail,mode==="observe"?undefined:"selected conversation head is absent from its graph",label);
+      assert.equal(result.retry_after,"17",label);
+      now+=16999;
+      assert.equal((await invoke()).error,"backend_http_429",label);
+      assert.equal(graphReads(),1,label);
+      now++;
+      assert.equal((await invoke()).error,"remote_head_unavailable",label);
+      assert.equal(graphReads(),2,label);
+      assert.equal(env.nativeAttempts.length,0,label);
+      assert.equal(env.startCalls.length,0,label);
+      assert.equal(env.identityUpdates.some(event=>event.kind==="admission"),false,label);
+    }
+  }
+});
+
+// AppHost recovery classifies a final assistant result independently of a
+// completed tool error earlier in the exact turn (native recovery A in
+// 49792.2797e14fe9.js). An error result is not unfinished execution, but
+// only an explicit subsequent terminal can resolve it. No inference from
+// stream idleness, elapsed time, visibility or a later user anchor.
+test("completed tool error does not poison a later explicit original terminal", async () => {
+  const msg = (id, role, channel, status, end_turn, metadata = {}) => ({
+    id, author: {role}, channel, status, end_turn, metadata,
+    content: {content_type: "text", parts: [id]},
+  });
+  const complete = "finished_successfully";
+  const partial = msg("partial-report", "assistant", "final", complete, false);
+  const progress = msg("progress", "assistant", "commentary", complete, false);
+  const toolError = msg("tool-error", "tool", "commentary", complete, false, {is_error: true});
+  const final = msg("answer", "assistant", "final", complete, true);
+  const hidden = msg("bookkeeping", "tool", null, complete, false, {is_visually_hidden_from_conversation: true});
+  const stopped = msg("stopped", "assistant", "final", "finished_partial_completion", true,
+    {finish_details: {type: "interrupted", reason: "client_stopped"}});
+  const cases = [
+    ["success", [partial, progress, toolError, final, hidden], "done", "settled", "settled"],
+    ["stopped", [progress, toolError, stopped], "done", "stopped", "stopped"],
+    ["stopped-success-shape", [progress, toolError, {...stopped,status:complete}], "done", "stopped", "stopped"],
+    ["absent-channel", [progress, toolError, {...final, channel:undefined}], "done", "settled", "settled"],
+    ["default-recipient", [progress, toolError, {...final, recipient:null}], "done", "settled", "settled"],
+    ["empty-final", [progress, toolError, {...final,content:{content_type:"text",parts:[]}}], "done", "settled", "settled", ""],
+    ["unavailable-final", [progress, toolError, {...final,content:{content_type:"multimodal_text",parts:[]}}], "eof", "unknown", "settled", ""],
+    ["unavailable-live", [progress, toolError, {...final,content:undefined}], "done", "settled", "settled", ""],
+    ["analysis-terminal", [progress, toolError, {...final,channel:"analysis"}], "done", "unknown", "unknown"],
+    ["tool-recipient-terminal", [progress, toolError, {...final,recipient:"tool"}], "done", "unknown", "unknown"],
+    ["empty-recipient-terminal", [progress, toolError, {...final,recipient:""}], "done", "unknown", "unknown"],
+    ["commentary-terminal", [progress, toolError, {...final,channel:"commentary"}], "done", "unknown", "unknown"],
+    ["hidden-terminal", [progress, toolError, {...final,metadata:{is_visually_hidden_from_conversation:true}}], "done", "unknown", "unknown"],
+    ["hidden-reasoning-terminal", [progress, toolError, {...final,metadata:{is_visually_hidden_reasoning_group:true}}], "done", "unknown", "unknown"],
+    ["client-only-terminal", [progress, toolError, {...final,metadata:{clientOnlyMessage:{}}}], "done", "unknown", "unknown"],
+    ["feedback-terminal", [progress, toolError, {...final,metadata:{post_response_feedback:{}}}], "done", "unknown", "unknown"],
+    ["skip-completion-terminal", [progress, toolError, {...final,content:{content_type:"text",parts:[":: SKIP_","COMPLETION ::"]}}], "done", "unknown", "unknown"],
+    ["skip-notification-terminal", [progress, toolError, {...final,content:{content_type:"text",text:"skip_notification"}}], "done", "unknown", "unknown"],
+    ["skip-notification-json-terminal", [progress, toolError, {...final,content:{content_type:"text",parts:['{"type":"skip_notification"}']}}], "done", "unknown", "unknown"],
+    ["thoughts-terminal", [progress, toolError, {...final,content:{content_type:"thoughts",parts:[]}}], "done", "unknown", "unknown"],
+    ["recap-terminal", [progress, toolError, {...final,content:{content_type:"reasoning_recap"}}], "done", "unknown", "unknown"],
+    ["error-content-terminal", [progress, toolError, {...final,content:{content_type:"error"}}], "done", "unknown", "unknown"],
+    ["system-error-terminal", [progress, toolError, {...final,content:{content_type:"system_error"}}], "done", "unknown", "unknown"],
+    ["cancelled-terminal", [progress, toolError, {...final,metadata:{reasoning_status:"reasoning_cancelled"}}], "done", "unknown", "unknown"],
+    ["hidden-stop", [progress, toolError, {...stopped,channel:"analysis",metadata:{...stopped.metadata,is_visually_hidden_from_conversation:true}}], "done", "unknown", "unknown"],
+    ["absent-channel-stop", [progress, toolError, {...stopped,channel:undefined}], "done", "unknown", "unknown"],
+    ["error-content-stop", [progress, toolError, {...stopped,content:{content_type:"error"}}], "done", "unknown", "unknown"],
+    ["cancelled-stop", [progress, toolError, {...stopped,metadata:{...stopped.metadata,reasoning_status:"reasoning_cancelled"}}], "done", "unknown", "unknown"],
+    ["standalone-error-done", [{...final,content:{content_type:"system_error"},end_turn:false}], "done", "unknown", "unknown"],
+    ["standalone-cancelled-done", [{...final,metadata:{reasoning_status:"reasoning_cancelled"},end_turn:false}], "done", "unknown", "unknown"],
+    ["no-terminal", [progress, toolError], "done", "unknown", "unknown"],
+    ["nonterminal-final", [progress, toolError, {...final, end_turn:false}], "done", "unknown", "unknown"],
+    ["unfinished-tool", [progress, {...toolError, status:"in_progress"}, final], "done", "unknown", "unknown"],
+    ["partial-tool", [progress, {...toolError, status:"finished_partial_completion"}, final], "done", "unknown", "unknown"],
+    ["unknown-tool", [progress, {...toolError, status:"future_status"}, final], "done", "unknown", "unknown"],
+    ["interrupted-tool", [progress, {...toolError,metadata:{is_error:true,finish_details:{type:"interrupted"}}}, final], "done", "unknown", "unknown"],
+    ["terminal-tool", [progress, {...toolError,end_turn:true}, final], "done", "unknown", "unknown"],
+    ["assistant-error", [progress, {...toolError, author:{role:"assistant"}}, final], "done", "unknown", "unknown"],
+    ["distinct-unresolved", [progress, toolError, {...progress,id:"unresolved",status:"in_progress"}, final], "done", "unknown", "unknown"],
+    ["error-after-terminal", [progress, final, {...toolError,metadata:{is_error:true,is_visually_hidden_from_conversation:true}}], "done", "unknown", "unknown"],
+    ["contradictory-terminal", [progress, toolError, final, stopped], "done", "unknown", "unknown"],
+    ["visible-after-terminal", [progress, toolError, final, {...progress,id:"late"}], "done", "unknown", "unknown"],
+    ["eof", [progress, toolError, final], "eof", "unknown", "settled"],
+    ["abort", [progress, toolError, final], "aborted", "unknown", "settled"],
+  ];
+  for (const [label, messages, reason, expectedLive, expectedGraph, expectedText = "answer"] of cases) {
+    let graph, originalCallbacks, status = "COMPLETE", graphReads = 0, time = 100000;
+    const chat = "delivery-chat", lane = `original-${label}`;
+    const env = createMockEnv({now:()=>time, apiMap:{
+      "GET /backend-api/me": {status:200,body:{account_id:"account"}},
+      [`GET /backend-api/conversation/${chat}/stream_status`]:{status:200,body:()=>({status})},
+      [`GET /backend-api/conversation/${chat}`]:{status:200,body:()=>{graphReads++;return graph;}},
+    }, completionBehavior(args){
+      args.onEarlyStreamHandoff(chat);
+      if (args.request.conversation_id === chat) {
+        args.onUpdate({type:"message",conversationId:chat,message:{...final,id:"successor-answer"}});
+        args.onComplete({reason:"done"});
+        return {streamRequestId:"successor-stream"};
+      }
+      originalCallbacks=args;
+      for (const message of messages) {
+        const update={type:"message",conversationId:chat,message};
+        args.onDecodedEvent({update}); args.onUpdate(update);
+      }
+      args.onComplete({reason});
+      return {streamRequestId:"original-stream"};
+    }});
+    const live=await env.driver.sendMessage({lane_id:lane,prompt:"original",wait_ms:1000});
+    const original={lane_id:lane,chat_id:chat,account_id:"account",project_id:null,
+      user_message_id:live.user_message_id,parent_message_id:live.parent_message_id};
+    assert.equal(env.startCalls.length,1,label);
+    assert.equal(live.user_message_id,env.startCalls[0].request.messages[0].id,label);
+    const root=live.parent_message_id, user=live.user_message_id;
+    graph={conversation_id:chat,gizmo_id:null,current_node:user,mapping:{
+      [root]:{id:root,parent:null,message:null},
+      [user]:{id:user,parent:root,message:msg(user,"user",null,complete,false)},
+    }};
+    for(const message of messages){
+      graph.mapping[message.id]={id:message.id,parent:graph.current_node,message};
+      graph.current_node=message.id;
+    }
+    // Cold graph recovery cannot use a live callback or a later user's answer.
+    const cold=createMockEnv({apiMap:{
+      "GET /backend-api/me":{status:200,body:{account_id:"account"}},
+      [`GET /backend-api/conversation/${chat}/stream_status`]:{status:200,body:()=>({status})},
+      [`GET /backend-api/conversation/${chat}`]:{status:200,body:()=>graph},
+    }});
+    const proof=await cold.driver.observeChat(original);
+    assert.deepEqual([live.state,proof.state],[expectedLive,expectedGraph],`${label} live and cold graph`);
+    assert.equal(cold.startCalls.length,0,label);
+    if(expectedGraph==="settled"){
+      assert.equal(proof.message_id,"answer",label);
+      assert.equal(proof.assistant_text,expectedText,label);
+      assert.equal(proof.output_unavailable,!expectedText,label);
+      if (expectedLive === "settled" && !expectedText) {
+        assert.equal(live.assistant_text,"",label);
+        assert.equal(live.output_unavailable,true,label);
+      }
+    }
+    if(expectedLive==="unknown"){
+      const blocked=await env.driver.sendMessage({lane_id:"successor",chat_id:chat,prompt:"successor"});
+      assert.equal(blocked.state,"rejected",label);
+      assert.equal(blocked.error,"response_pending_unknown",label);
+      assert.equal(blocked.executed,false,label);
+      assert.equal(env.startCalls.length,1,label);
+      assert.equal(graphReads,0,"unknown fence must not auto-query or resend");
+      time+=6000;
+      status="IS_STREAMING";
+      assert.equal((await env.driver.observeChat(original)).state,"unknown",label);
+      assert.equal(env.startCalls.length,1,label);
+      status="COMPLETE";
+      time+=6000;
+      const recovered=await env.driver.observeChat(original);
+      assert.equal(recovered.state,expectedGraph,`${label} original recovery`);
+      assert.equal(env.startCalls.length,1,label);
+      if(expectedGraph==="unknown"){
+        const before=graphReads;
+        const stillBlocked=await env.driver.sendMessage({lane_id:"successor-after-observe",chat_id:chat,prompt:"successor"});
+        assert.equal(stillBlocked.state,"rejected",label);
+        assert.equal(stillBlocked.error,"response_pending_unknown",label);
+        assert.equal(stillBlocked.executed,false,label);
+        assert.equal(env.startCalls.length,1,label);
+        assert.equal(graphReads,before,label);
+      }
+      if(expectedGraph==="settled"){
+        assert.equal(recovered.user_message_id,user,label);
+        assert.equal(recovered.assistant_text,expectedText,label);
+        assert.equal(Boolean(recovered.output_unavailable),!expectedText,label);
+        assert.equal(recovered.parent_message_id,root,label);
+        assert.equal(recovered.message_id,"answer",label);
+        // A lost stream can release only the same original operation. A
+        // late callback cannot reopen it or poison its distinct successor.
+        originalCallbacks.onError({responseStatus:429,message:"late original error"});
+        originalCallbacks.onComplete({reason:"eof"});
+        assert.equal((await env.driver.observeChat({...original,local_only:true})).state,"settled",label);
+        time+=6000;
+        const successor=await env.driver.sendMessage({lane_id:"safe-successor",chat_id:chat,
+          expected_head:recovered.remote_head,prompt:"distinct successor",wait_ms:1000});
+        assert.equal(successor.state,"settled",label);
+        assert.equal(env.startCalls.length,2,label);
+        assert.equal(env.startCalls[1].request.parent_message_id,graph.current_node,label);
+        assert.notEqual(successor.user_message_id,user,label);
+        originalCallbacks.onUpdate({type:"message",conversationId:chat,message:{...final,id:"foreign-late"}});
+        assert.equal((await env.driver.observeChat({...original,local_only:true})).message_id,"answer",label);
+        assert.equal((await env.driver.observeChat({lane_id:"safe-successor",chat_id:chat,local_only:true})).message_id,"successor-answer",label);
+      }
+    }
+  }
+});
+
+// D3: public eligibility is common to exact terminal, live publication, cold
+// original graph and history. All bodies/metadata are synthetic. Preserve the
+// actual native callback pair and exact admitted original identity.
+const deliveryMessage = (id, extra = {}) => ({id, author:{role:"assistant"}, recipient:"all", channel:"final",
+  status:"finished_successfully", end_turn:undefined, metadata:{}, content:{content_type:"text",parts:[id]}, ...extra});
+const deliveryToolError = deliveryMessage("tool-error", {author:{role:"tool"}, channel:"commentary", end_turn:false, metadata:{is_error:true}});
+const deliveryTerminal = deliveryMessage("qualified-final", {end_turn:true});
+const deliveryEmpty = deliveryMessage("qualified-empty", {end_turn:true, content:{content_type:"text",parts:[" "]}});
+const deliveryExcluded = [
+  deliveryMessage("feedback", {end_turn:true, metadata:{post_response_feedback:null, rich_reasoning_titles:["EXCLUDED_TITLE"]}}),
+  deliveryMessage("client-only", {end_turn:true, metadata:{clientOnlyMessage:false, rich_reasoning_titles:["EXCLUDED_TITLE"]}}),
+  deliveryMessage("split-skip", {end_turn:true, content:{content_type:"text",parts:[":: SKIP_","COMPLETION ::"]}, metadata:{reasoning_title:"EXCLUDED_TITLE"}}),
+  deliveryMessage("text-skip", {end_turn:true, content:{content_type:"text",text:"skip_notification",parts:["EXCLUDED_PAYLOAD"]}}),
+  deliveryMessage("json-skip", {end_turn:true, content:{content_type:"text",parts:['{"type":"skip_notification"}']}}),
+  deliveryMessage("commentary-skip", {channel:"commentary", content:{content_type:"text",parts:[":: SKIP_COMPLETION ::"]}}),
+  deliveryMessage("commentary-feedback", {channel:"commentary", metadata:{post_response_feedback:{}}}),
+  deliveryMessage("client-recap", {content:{content_type:"reasoning_recap",content:"EXCLUDED_RECAP"}, metadata:{clientOnlyMessage:{}}}),
+  deliveryMessage("feedback-thought", {content:{content_type:"thoughts",thoughts:[{summary:"EXCLUDED_THOUGHT",finished:true}]}, metadata:{post_response_feedback:{}}}),
+  deliveryMessage("client-analysis", {channel:"analysis",metadata:{clientOnlyMessage:{}}}),
+  deliveryMessage("client-mcp", {recipient:"TermuxFixture.example",metadata:{clientOnlyMessage:{},chatgpt_sdk:{}}}),
+];
+
+async function deliveryProjection(updates, {preserveText=false, reason="done", graphMessages=null, nativeCandidate=null}={}) {
+  const chat="d3-synthetic-chat", lane="d3-original";
+  let graph, callback, reads=0, coldReads=0, statusReads=0, graphReads=0;
+  let accountId = "d3-account";
+  const perUpdate=[];
+  const apiMap={
+    "GET /backend-api/me":{status:200,body:()=>({account_id:accountId})},
+    [`GET /backend-api/conversation/${chat}/stream_status`]:{status:200,body:()=>{statusReads++;return {status:"COMPLETE"};}},
+    [`GET /backend-api/conversation/${chat}`]:{status:200,body:()=>{graphReads++;return graph;}},
+  };
+  const env=createMockEnv({apiMap,afterBackendCall(){reads++;},completionBehavior(args){
+    callback=args; args.onEarlyStreamHandoff(chat);
+    if(typeof updates==="function") updates=updates(args.request);
+    for(const message of updates){
+      const before=env.streamUpdates.length;
+      const update={type:"message",conversationId:chat,message};
+      args.onDecodedEvent({update});args.onUpdate(update);
+      perUpdate.push(env.streamUpdates.slice(before));
+    }
+    args.onComplete({reason});return {streamRequestId:"d3-original-request"};
+  }});
+  const live=await env.driver.sendMessage({lane_id:lane,prompt:"synthetic",push_events:true,preserve_text:preserveText,
+    ...(nativeCandidate?{native_candidate:nativeCandidate}:{})});
+  const root=live.parent_message_id,user=live.user_message_id;
+  graph={conversation_id:chat,gizmo_id:null,current_node:root,mapping:{
+    [root]:{id:root,parent:null,message:null},
+  }};
+  for(const input of callback.request.messages){
+    graph.mapping[input.id]={id:input.id,parent:graph.current_node,message:{...deliveryMessage(input.id),...input}};
+    graph.current_node=input.id;
+  }
+  // Graph contains the latest revision of each native message, not the callback log.
+  for(const message of graphMessages ?? new Map(updates.map(m=>[m.id,m])).values()){
+    if(callback.request.messages.some(input=>input.id===message.id)){graph.mapping[message.id].message=message;continue;}
+    graph.mapping[message.id]={id:message.id,parent:graph.current_node,message};graph.current_node=message.id;
+  }
+  const coldEnv=createMockEnv({apiMap,afterBackendCall(){coldReads++;}});
+  const origin={lane_id:lane,chat_id:chat,account_id:"d3-account",project_id:null,user_message_id:user,parent_message_id:root};
+  const cold=await coldEnv.driver.observeChat(origin);
+  assert.equal(env.startCalls.length,1);assert.equal(reads,1);assert.equal(coldEnv.startCalls.length,0);assert.equal(coldReads,3);
+  assert.equal(statusReads,1);assert.equal(graphReads,1);assert.equal(env.stopCalls.length,0);
+  if(cold.state==="unknown") {
+    assert.equal(cold.user_message_id,undefined);assert.equal(cold.parent_message_id,undefined);
+  } else {
+    assert.equal(cold.user_message_id,user);assert.equal(cold.parent_message_id,root);
+  }
+  const history=await coldEnv.driver.readChat({chat_id:chat});
+  assert.equal(coldReads,4);assert.equal(graphReads,2); // explicit history call only
+  return {live,cold,history,events:env.streamUpdates,perUpdate,callback,graph,env,origin,
+    setAccount: id => { accountId = id; },
+    counts:()=>({reads,coldReads,statusReads,graphReads,starts:env.startCalls.length,stops:env.stopCalls.length})};
+}
+
+function assertDeliveryOutput(h, text, terminal) {
+  assert.deepEqual([h.live.state,h.cold.state],["settled","settled"]);
+  assert.equal(h.live.assistant_text,text);assert.equal(h.cold.assistant_text,text);
+  assert.equal(!!h.live.output_unavailable,!text);assert.equal(!!h.cold.output_unavailable,!text);
+  assert.equal(h.live.message_id,terminal);assert.equal(h.cold.message_id,terminal);
+  assert.equal(h.live.remote_head,undefined);assert.equal(h.cold.remote_head,h.graph.current_node);
+  assert.equal(h.live.items.filter(i=>i.kind==="answer").map(i=>i.text).join("\n\n"),text);
+  assert.equal(h.events.filter(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed).map(e=>e.text).join("\n\n"),text);
+}
+
+test("D3 excluded native records never publish answers, progress or history", async () => {
+  for(const bad of deliveryExcluded){
+    for(const terminal of [deliveryTerminal,deliveryEmpty]){
+      const h=await deliveryProjection([deliveryToolError,bad,terminal]);
+      assertDeliveryOutput(h,terminal===deliveryTerminal?"qualified-final":"",terminal.id);
+      assert.ok(!h.history.messages.some(m=>m.id===bad.id),bad.id);
+      assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&(e.text.includes("EXCLUDED_")||e.text.includes(bad.id)||e.text.includes("TermuxFixture")||e.text.includes("SKIP_COMPLETION")||e.text.includes("skip_notification"))),bad.id);
+      assert.ok(!h.live.items.some(i=>i.id.includes(bad.id)),bad.id);
+    }
+  }
+});
+
+test("D3 same-ID visibility revisions remove pending answers and progress", async () => {
+  for(const bad of deliveryExcluded.slice(0,6)){
+    const visible=deliveryMessage(bad.id,{status:"in_progress",content:{content_type:"text",parts:["VISIBLE_DRAFT"]}});
+    const h=await deliveryProjection([deliveryToolError,visible,bad,deliveryEmpty]);
+    assertDeliveryOutput(h,"",deliveryEmpty.id);
+    assert.ok(h.events.some(e=>e.kind==="item_upsert"&&e.item_id==="answer:live"&&e.text==="VISIBLE_DRAFT"&&!e.committed));
+    assert.ok(h.events.some(e=>e.kind==="item_remove"&&e.item_id==="answer:live"));
+    assert.ok(!h.history.messages.some(m=>m.id===bad.id));
+    const reverse=await deliveryProjection([deliveryToolError,bad,{...visible,status:"finished_successfully",end_turn:true,content:{content_type:"text",parts:["VISIBLE_FINAL"]}}]);
+    assertDeliveryOutput(reverse,"VISIBLE_FINAL",bad.id);
+    assert.ok(!reverse.events.some(e=>e.kind==="item_upsert"&&(e.text.includes("EXCLUDED_")||e.text.includes("SKIP_COMPLETION")||e.text.includes("skip_notification")||e.text.includes(bad.id))));
+  }
+  for(const draft of [
+    deliveryMessage("progress-revision",{status:"in_progress",channel:"commentary",content:{content_type:"text",parts:["VISIBLE_PROGRESS_DRAFT"]}}),
+    deliveryMessage("progress-revision",{status:"in_progress",content:{content_type:"thoughts",thoughts:[{summary:"VISIBLE_PROGRESS_DRAFT"}]}}),
+    deliveryMessage("progress-revision",{status:"in_progress",content:{content_type:"reasoning_recap",content:"VISIBLE_PROGRESS_DRAFT"}}),
+  ]){
+    const bad={...draft,status:"finished_successfully",metadata:{clientOnlyMessage:{}}};
+    const h=await deliveryProjection([deliveryToolError,draft,bad,deliveryEmpty]);
+    assertDeliveryOutput(h,"",deliveryEmpty.id);
+    const event=h.events.find(e=>e.kind==="item_upsert"&&e.text==="VISIBLE_PROGRESS_DRAFT");assert.ok(event);assert.equal(event.committed,false);
+    assert.ok(h.events.some(e=>e.kind==="item_remove"&&e.item_id===event.item_id));
+    assert.ok(!h.live.items.some(i=>i.id===event.item_id));
+    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_id===event.item_id&&e.committed));
+  }
+});
+
+test("D3 exact native skip forms do not suppress ordinary literal text", async () => {
+  for(const text of ["SKIP_COMPLETION", "skip_completion", ":: SKIP_COMPLETION :: followed by explanation", "skip_notification is a marker", '{"type":"skip_notification","reason":"public explanation"}', '{"type":"skip_notification","reason":null}', '{"type":"skip_notification","reason":""}', '```json\n{"type":"skip_notification"}\n```']){
+    const terminal={...deliveryTerminal,content:{content_type:"text",parts:[text]}};
+    const h=await deliveryProjection([deliveryToolError,terminal]);assertDeliveryOutput(h,text,terminal.id);
+    assert.equal(h.history.messages.at(-1).text,text);
+  }
+  const commentary=deliveryMessage("literal-commentary",{channel:"commentary",end_turn:false,content:{content_type:"text",parts:["skip_notification"]}});
+  const h=await deliveryProjection([deliveryToolError,commentary,deliveryTerminal]);assertDeliveryOutput(h,"qualified-final",deliveryTerminal.id);
+  assert.ok(h.live.items.some(i=>i.kind==="commentary"&&i.text==="skip_notification"));
+  assert.ok(h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="commentary"&&e.text==="skip_notification"));
+});
+
+test("D3 exact original multipart and nontext terminal projection", async () => {
+  const parts=[deliveryMessage("first-part",{content:{content_type:"text",parts:["repeat"]}}),
+    deliveryMessage("second-part",{content:{content_type:"text",parts:["repeat"]}}),
+    {...deliveryTerminal,content:{content_type:"text",parts:["last","line"]}}];
+  for(const preserveText of [false,true]){
+    const h=await deliveryProjection([deliveryToolError,...parts],{preserveText});
+    assertDeliveryOutput(h,"repeat\n\nrepeat\n\nlast\nline",deliveryTerminal.id);
+    assert.equal(h.history.messages.filter(m=>m.text==="repeat").length,2);
+  }
+  for(const content of [undefined,{content_type:"text",parts:[]},{content_type:"multimodal_text",parts:[{content_type:"image_asset_pointer",asset_pointer:"fixture-asset"}]},{content_type:"code",parts:["NONANSWER_CODE"]}]){
+    const terminal={...deliveryEmpty,content};
+    const h=await deliveryProjection([deliveryToolError,...deliveryExcluded.slice(0,5),terminal]);assertDeliveryOutput(h,"",terminal.id);
+    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"));
+  }
+  const multimodal={...deliveryTerminal,content:{content_type:"multimodal_text",parts:["public text",{content_type:"image_asset_pointer"}]}};
+  assertDeliveryOutput(await deliveryProjection([deliveryToolError,multimodal]),"public text",multimodal.id);
+  const unsupported=deliveryMessage("unsupported-channel",{channel:"future_channel",end_turn:true});
+  assertDeliveryOutput(await deliveryProjection([deliveryToolError,unsupported,deliveryTerminal]),"qualified-final",deliveryTerminal.id);
+});
+
+test("D3 done without public output and qualified stop preserve outcome, not visibility", async () => {
+  // Exact done is valid end evidence when no earlier item error requires an
+  // explicit terminal; cold recovery cannot infer the same proof.
+  for(const bad of deliveryExcluded.slice(0,5)){
+    const h=await deliveryProjection([bad]);
+    assert.equal(h.live.state,"settled");assert.equal(h.live.assistant_text,"");assert.equal(h.live.output_unavailable,true);
+    assert.equal(h.cold.state,"unknown");assert.ok(!h.events.some(e=>e.kind==="item_upsert"));
+  }
+  const stopped=deliveryMessage("qualified-stop",{end_turn:true,status:"finished_partial_completion",metadata:{finish_details:{type:"interrupted",reason:"client_stopped"}}});
+  const h=await deliveryProjection([deliveryToolError,deliveryExcluded[0],stopped]);
+  assert.deepEqual([h.live.state,h.cold.state],["stopped","stopped"]);
+  assert.equal(h.live.message_id,stopped.id);assert.equal(h.cold.message_id,stopped.id);
+  assert.equal(h.live.assistant_text,"");assert.equal(h.cold.assistant_text,"");
+  assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"));
+});
+
+test("D3 EOF keeps the original fence until exact graph recovery", async () => {
+  for(const terminal of [deliveryTerminal,deliveryEmpty]){
+    const h=await deliveryProjection([deliveryToolError,deliveryExcluded[0],terminal],{reason:"eof"});
+    assert.equal(h.live.state,"unknown");assert.equal(h.cold.state,"settled");
+    const before=h.counts();
+    const blocked=await h.env.driver.sendMessage({lane_id:"blocked-successor",chat_id:h.origin.chat_id,prompt:"synthetic"});
+    assert.equal(blocked.executed,false);assert.equal(blocked.error,"response_pending_unknown");assert.deepEqual(h.counts(),before);
+    h.setAccount("other-account");
+    const mismatch = await h.env.driver.observeChat(h.origin);
+    assert.equal(mismatch.state, "unknown");
+    assert.equal(mismatch.error, "pinned_account_mismatch");
+    assert.deepEqual(h.counts(), {...before, reads:before.reads+1});
+    const stillBlocked = await h.env.driver.sendMessage({lane_id:"wrong-account-successor",chat_id:h.origin.chat_id,prompt:"synthetic"});
+    assert.equal(stillBlocked.executed, false);
+    assert.equal(stillBlocked.error, "response_pending_unknown");
+    assert.deepEqual(h.counts(), {...before, reads:before.reads+1});
+
+    h.setAccount(h.origin.account_id);
+    const recovered=await h.env.driver.observeChat(h.origin);
+    assert.equal(recovered.state,"settled");assert.equal(recovered.message_id,terminal.id);
+    assert.equal(recovered.assistant_text,h.cold.assistant_text);assert.equal(!!recovered.output_unavailable,!!h.cold.output_unavailable);
+    assert.equal(recovered.remote_head,h.cold.remote_head);
+    assert.deepEqual(h.counts(), {...before, reads:before.reads+4,
+      statusReads:before.statusReads+1, graphReads:before.graphReads+1});
+    h.callback.onError({responseStatus:429,message:"late synthetic"});h.callback.onComplete({reason:"eof"});
+    h.callback.onUpdate({type:"message",conversationId:h.origin.chat_id,message:deliveryMessage("LATE_MUST_NOT_PUBLISH")});
+    const local=await h.env.driver.observeChat({...h.origin,local_only:true});
+    assert.deepEqual(JSON.parse(JSON.stringify(local)),JSON.parse(JSON.stringify(recovered)));
+    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&(e.text.includes("feedback")||e.text.includes("LATE_MUST_NOT_PUBLISH"))));
+    console.log("D3_RECOVERY_COUNTS",terminal.id,JSON.stringify({before,after:h.counts()}));
+  }
+});
+
+test("D4 one ordered identity owner retains first slot through eligibility and nonterminal revisions", async () => {
+  const a=deliveryMessage("first",{content:{content_type:"text",parts:["FIRST"]}});
+  const b=deliveryMessage("second",{content:{content_type:"text",parts:["SECOND"]}});
+  const expected="FIRST\n\nSECOND\n\nqualified-final";
+  const excluded=[
+    {...a,metadata:{clientOnlyMessage:{}}},
+    {...a,metadata:{post_response_feedback:null}},
+    {...a,metadata:{is_visually_hidden_from_conversation:true}},
+    {...a,metadata:{is_visually_hidden_reasoning_group:true}},
+    {...a,content:{content_type:"text",parts:[":: SKIP_COMPLETION ::"]}},
+    {...a,channel:"future_channel"},
+  ];
+  for(const preserveText of [false,true]) {
+    for(const bad of excluded) {
+      for(const updates of [[deliveryToolError,a,b,bad,a,deliveryTerminal], [deliveryToolError,bad,b,a,deliveryTerminal]]) {
+        const h=await deliveryProjection(updates,{preserveText});
+        assertDeliveryOutput(h,expected,deliveryTerminal.id);
+        assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.text.includes("SKIP_COMPLETION")));
+      }
+      const h=await deliveryProjection([deliveryToolError,a,b,bad,deliveryTerminal],{preserveText});
+      assertDeliveryOutput(h,"SECOND\n\nqualified-final",deliveryTerminal.id);
+    }
+    const h=await deliveryProjection([deliveryToolError,{...a,status:"in_progress"},b,a,deliveryTerminal],{preserveText});
+    assertDeliveryOutput(h,expected,deliveryTerminal.id);
+    const revised={...a,content:{content_type:"text",parts:["FIRST REVISED"]}};
+    assertDeliveryOutput(await deliveryProjection([deliveryToolError,a,b,revised,deliveryTerminal],{preserveText}),"FIRST REVISED\n\nSECOND\n\nqualified-final",deliveryTerminal.id);
+  }
+});
+
+test("D4 exact-stream resumed terminal and observed native tail rotation use same proof and answer order", async () => {
+  const a=deliveryMessage("first",{status:"in_progress",content:{content_type:"text",parts:["FIRST"]}});
+  const b=deliveryMessage("second",{content:{content_type:"text",parts:["SECOND"]}});
+  const terminal={...a,status:"finished_successfully",end_turn:true};
+  const bRev={...b,content:{content_type:"text",parts:["SECOND REVISED"]}};
+  for(const preserveText of [false,true]) {
+    const h=await deliveryProjection([deliveryToolError,a,b,terminal,terminal,bRev],{preserveText,graphMessages:[deliveryToolError,bRev,terminal]});
+    assertDeliveryOutput(h,"SECOND REVISED\n\nFIRST",a.id);
+    // Explicit parent_id rotation from native PF: first->second becomes
+    // second->first; second inherits first's former parent. A later absent
+    // hint is a same-ID update, not a fresh placement.
+    const pa={...a,metadata:{parent_id:deliveryToolError.id}};
+    const pb={...b,metadata:{parent_id:a.id}};
+    const pt={...terminal,metadata:{parent_id:b.id}};
+    const h2=await deliveryProjection([deliveryToolError,pa,pb,pt,pt,{...bRev,metadata:{}}],{preserveText,graphMessages:[deliveryToolError,bRev,pt]});
+    assertDeliveryOutput(h2,"SECOND REVISED\n\nFIRST",a.id);
+  }
+});
+
+test("D4 conflicting observed ancestry fails closed instead of guessing a selected branch", async () => {
+  const a=deliveryMessage("first",{content:{content_type:"text",parts:["FIRST"]},metadata:{parent_id:deliveryToolError.id}});
+  const b=deliveryMessage("second",{content:{content_type:"text",parts:["SECOND"]},metadata:{parent_id:deliveryToolError.id}});
+  const terminal={...deliveryTerminal,metadata:{parentId:b.id}};
+  for(const preserveText of [false,true]) {
+    const h=await deliveryProjection([deliveryToolError,a,b,terminal],{preserveText,graphMessages:[deliveryToolError,b,terminal]});
+    assert.equal(h.live.state,"unknown");assert.equal(h.live.error,"completion_outcome_unknown");
+    assert.equal(h.live.assistant_text,"");assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assert.equal(h.cold.state,"settled");assert.equal(h.cold.message_id,terminal.id);assert.equal(h.cold.assistant_text,"SECOND\n\nqualified-final");
+    const before=h.counts();
+    const blocked=await h.env.driver.sendMessage({lane_id:"blocked-ancestry",chat_id:h.origin.chat_id,prompt:"synthetic"});
+    assert.equal(blocked.executed,false);assert.equal(blocked.error,"response_pending_unknown");assert.deepEqual(h.counts(),before);
+    const recovered=await h.env.driver.observeChat(h.origin);
+    assert.equal(recovered.state,"settled");assert.equal(recovered.message_id,terminal.id);assert.equal(recovered.assistant_text,h.cold.assistant_text);
+    assert.deepEqual(h.counts(), {...before, reads:before.reads+3,
+      statusReads:before.statusReads+1, graphReads:before.graphReads+1});
+    // Reinclusion of an already ended record is not a resumed terminal.
+    for (const stop of [false,true]) {
+      const ended={...a,end_turn:true,...(stop?{status:"finished_partial_completion",metadata:{...a.metadata,finish_details:{type:"interrupted",reason:"client_stopped"}}}:{})};
+      const excluded={...ended,metadata:{...ended.metadata,clientOnlyMessage:{}}};
+      const revised=await deliveryProjection([deliveryToolError,excluded,{...b,metadata:{}},ended],{preserveText,graphMessages:[deliveryToolError,ended,{...b,metadata:{}}]});
+      assert.equal(revised.live.state,"unknown");assert.equal(revised.cold.state,"unknown");
+      assert.ok(!revised.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    }
+    // The repeated raw hint now really rotates the child back after the
+    // terminal. This is still contradictory completion evidence: a visible
+    // nonterminal follows the explicit end.
+    const pa={...a,status:"in_progress"};const pb={...b,metadata:{parent_id:a.id}};
+    const pt={...a,end_turn:true,metadata:{parent_id:b.id}};
+    const stale=await deliveryProjection([deliveryToolError,pa,pb,pt,pb],{preserveText,graphMessages:[deliveryToolError,pt,pb]});
+    assert.equal(stale.live.state,"unknown");assert.equal(stale.cold.state,"unknown");
+    assert.ok(!stale.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+  }
+});
+
+test("D4 one joined UTF-8 bound includes separators in live, preserve_text and cold graph", async () => {
+  const limit=1024*1024;
+  const pairs=[
+    ["a".repeat(524287),"b".repeat(524286),limit-1],
+    ["a".repeat(524287),"b".repeat(524287),limit],
+    ["a".repeat(524287),"b".repeat(524288),limit+1],
+    ["a".repeat(524288),"b".repeat(524288),limit+2],
+    ["\uD55C".repeat(174762),"\u{1F600}".repeat(131072),limit],
+    ["\uD55C".repeat(174762),"\u{1F600}".repeat(131072)+"x",limit+1],
+  ];
+  for(const preserveText of [false,true]) for(const [first,last,bytes] of pairs) {
+    const a=deliveryMessage("bound-a",{content:{content_type:"text",parts:[first]}});
+    const b={...deliveryTerminal,id:"bound-b",content:{content_type:"text",parts:[last]}};
+    const joined=first+"\n\n"+last;assert.equal(Buffer.byteLength(joined),bytes);
+    const h=await deliveryProjection([deliveryToolError,a,b],{preserveText});
+    assertDeliveryOutput(h,bytes<=limit?joined:"",b.id);
+    if(bytes>limit){assert.equal(h.live.error,"native_content_bound");assert.ok(!h.live.items.some(i=>i.kind==="answer"));}
+  }
+});
+
+test("D5 effective parent uses current knownness, not remembered raw hints", async () => {
+  const a=deliveryMessage("a",{status:"in_progress",metadata:{parent_id:"x"}});
+  const b=deliveryMessage("b",{metadata:{parent_id:deliveryToolError.id}});
+  const x=deliveryMessage("x",{metadata:{parentId:b.id}});
+  const absent={...a,status:"finished_successfully",end_turn:true,metadata:{}};
+  const explicit={...absent,metadata:{parent_id:x.id}};
+  for(const preserveText of [false,true]){
+    const bad=await deliveryProjection([deliveryToolError,a,b,x,absent],{preserveText,graphMessages:[deliveryToolError,absent]});
+    assert.equal(bad.live.state,"unknown");assert.equal(bad.cold.assistant_text,"a");
+    assert.ok(!bad.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assertDeliveryOutput(await deliveryProjection([deliveryToolError,a,b,x,explicit],{preserveText,graphMessages:[deliveryToolError,b,x,explicit]}),"b\n\nx\n\na",a.id);
+    const child={...b,metadata:{parent_id:a.id}};
+    const hidden={...explicit,end_turn:false,metadata:{parent_id:x.id,clientOnlyMessage:{}}};
+    const h=await deliveryProjection([deliveryToolError,a,child,x,hidden,hidden,absent],{preserveText,graphMessages:[deliveryToolError,child,x,absent]});
+    assertDeliveryOutput(h,"b\n\nx\n\na",a.id);
+  }
+});
+
+test("D5 repeated effective placements and revoked no-hint end keep one source order", async () => {
+  const a=deliveryMessage("a",{metadata:{parent_id:deliveryToolError.id}});
+  const b=deliveryMessage("b",{metadata:{parent_id:a.id}});
+  const x=deliveryMessage("x",{metadata:{parent_id:b.id}});
+  const rotate={...a,metadata:{parentId:x.id}},end={...b,end_turn:true};
+  const draft=deliveryMessage("draft",{status:"in_progress"});
+  const interim=deliveryMessage("interim"),draftEnd={...draft,status:"finished_successfully",end_turn:true};
+  const revoked={...draftEnd,end_turn:false};
+  for(const preserveText of [false,true]){
+    assertDeliveryOutput(await deliveryProjection([deliveryToolError,a,b,x,rotate,rotate,end,end],{preserveText,graphMessages:[deliveryToolError,x,rotate,end]}),"x\n\na\n\nb",b.id);
+    const confirmed={...interim,metadata:{parent_id:draft.id}};
+    const bad=await deliveryProjection([deliveryToolError,draft,interim,draftEnd,confirmed],{preserveText,graphMessages:[deliveryToolError,draftEnd]});
+    assert.equal(bad.live.state,"unknown");assert.ok(!bad.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assertDeliveryOutput(await deliveryProjection([deliveryToolError,draft,interim,draftEnd,revoked,deliveryTerminal],{preserveText,graphMessages:[deliveryToolError,revoked,interim,deliveryTerminal]}),"interim\n\nqualified-final",deliveryTerminal.id);
+    const omitted={...revoked,end_turn:undefined};
+    assertDeliveryOutput(await deliveryProjection([deliveryToolError,draft,interim,draftEnd,omitted,deliveryTerminal],{preserveText,graphMessages:[deliveryToolError,omitted,interim,deliveryTerminal]}),"draft\n\ninterim\n\nqualified-final",deliveryTerminal.id);
+  }
+});
+
+test("D6 original anchor requires a non-null effective parent, including non-input developers", async () => {
+  const dev=deliveryMessage("developer",{author:{role:"developer"},channel:null,metadata:{}});
+  const end={...deliveryTerminal,metadata:{parent_id:dev.id}};
+  const anchored={...dev,metadata:{parent_id:deliveryToolError.id}};
+  for(const preserveText of [false,true]){
+    const h=await deliveryProjection([deliveryToolError,dev,end],{preserveText,graphMessages:[deliveryToolError]});
+    assert.equal(h.live.state,"unknown");assert.equal(h.cold.state,"unknown");
+    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assertDeliveryOutput(await deliveryProjection([deliveryToolError,anchored,end],{preserveText}),"qualified-final",end.id);
+    assertDeliveryOutput(await deliveryProjection([deliveryToolError,dev,anchored,end],{preserveText,graphMessages:[deliveryToolError,anchored,end]}),"qualified-final",end.id);
+  }
+});
+
+test("D6 matching merged continuation retains its current parent ahead of a conflicting hint", async () => {
+  const merged={...deliveryTerminal,id:"merged",metadata:{parent_id:deliveryToolError.id,is_merged_message:true,continuation_message_id:"fragment",source_message_ids:["fragment"]}};
+  const fragment=deliveryMessage("fragment",{metadata:{parent_id:merged.id,is_message_fragment:true,is_visually_hidden_from_conversation:true,merged_message_id:merged.id}});
+  const branch=deliveryMessage("branch",{metadata:{parent_id:merged.id}});
+  const f={...fragment,metadata:{...fragment.metadata,parent_id:branch.id}};
+  const end={...merged,metadata:{...merged.metadata,parent_id:fragment.id}};
+  for(const preserveText of [false,true]){
+    const h=await deliveryProjection([deliveryToolError,merged,fragment,branch,f,end],{preserveText,graphMessages:[deliveryToolError,fragment,end]});
+    assert.equal(h.live.state,"unknown");assert.equal(h.cold.assistant_text,"qualified-final");
+    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    const noGuard={...merged,metadata:{...merged.metadata,source_message_ids:[]}};
+    assertDeliveryOutput(await deliveryProjection([deliveryToolError,noGuard,fragment,branch,f,end],{preserveText,graphMessages:[deliveryToolError,branch,fragment,end]}),"branch\n\nqualified-final",end.id);
+    const conflicting={...fragment,metadata:{...fragment.metadata,parent_id:deliveryToolError.id}};
+    assertDeliveryOutput(await deliveryProjection([deliveryToolError,merged,fragment,conflicting,end],{preserveText,graphMessages:[deliveryToolError,fragment,end]}),"qualified-final",end.id);
+  }
+});
+
+test("D7 non-input hidden user retains unavailable raw parent until actual reanchor", async () => {
+  const user=deliveryMessage("hidden-user",{author:{role:"user"},channel:null,end_turn:false,
+    metadata:{is_visually_hidden_from_conversation:true,parent_id:"absent-parent"}});
+  const known={...user,metadata:{...user.metadata,parent_id:deliveryToolError.id}};
+  const end={...deliveryTerminal,metadata:{parent_id:user.id}};
+  for(const preserveText of [false,true]){
+    const h=await deliveryProjection([deliveryToolError,user,end],{preserveText,graphMessages:[deliveryToolError]});
+    assert.equal(h.live.state,"unknown");assert.equal(h.cold.state,"unknown");
+    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assertDeliveryOutput(await deliveryProjection([deliveryToolError,known,end],{preserveText}),"qualified-final",end.id);
+    assertDeliveryOutput(await deliveryProjection([deliveryToolError,user,known,end],{preserveText,graphMessages:[deliveryToolError,known,end]}),"qualified-final",end.id);
+  }
+});
+
+test("D7 live original segment ends at latest public user visibility, not later terminal or done", async () => {
+  const later=deliveryMessage("later-user",{author:{role:"user"},channel:null,end_turn:false});
+  const hidden={...later,metadata:{is_visually_hidden_from_conversation:true}};
+  const next={...deliveryTerminal,id:"later-terminal",content:{content_type:"text",parts:["LATER"]}};
+  const plain=deliveryMessage("original-no-end");
+  for(const preserveText of [false,true]){
+    for(const updates of [[deliveryToolError,later,next],[plain,later,next],[plain,later],[deliveryToolError,hidden,next,later]]){
+      const h=await deliveryProjection(updates,{preserveText});
+      assert.deepEqual([h.live.state,h.cold.state],["unknown","unknown"]);
+      assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    }
+    const original=await deliveryProjection([deliveryToolError,deliveryTerminal,later,next],{preserveText});
+    assert.deepEqual([original.live.state,original.cold.state],["settled","settled"]);
+    for(const outcome of [original.live,original.cold]){
+      assert.equal(outcome.message_id,deliveryTerminal.id);assert.equal(outcome.assistant_text,"qualified-final");
+    }
+    assert.equal(original.cold.remote_head,null);
+    assert.ok(!original.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.text.includes("LATER")));
+    assertDeliveryOutput(await deliveryProjection([deliveryToolError,later,hidden,next],{preserveText}),"LATER",next.id);
+  }
+});
+
+test("D8 ordinary original anchor revision is not a successor; contradictory identity is unresolved", async () => {
+  const draft=deliveryMessage("anchor-draft",{status:"in_progress"});
+  const end={...draft,status:"finished_successfully",end_turn:true};
+  const anchor=(request,extra={})=>deliveryMessage(request.messages.at(-1).id,{
+    author:{role:"user"},channel:null,end_turn:false,metadata:{parent_id:request.parent_message_id},...extra});
+  for(const preserveText of [false,true]){
+    for(const extra of [{},{metadata:{}}]){
+      const h=await deliveryProjection(r=>[deliveryToolError,draft,anchor(r,extra),end],{preserveText});
+      assertDeliveryOutput(h,"anchor-draft",end.id);
+      assert.ok(!h.perUpdate[2].some(e=>e.kind==="item_remove"&&e.item_id==="answer:live"));
+    }
+    for(const extra of [
+      {author:{role:"assistant"},channel:"final",end_turn:true},
+      {metadata:{is_visually_hidden_from_conversation:true}},
+      {metadata:{parent_id:"unqualified-anchor-parent"}},
+    ]){
+      const h=await deliveryProjection(r=>[deliveryToolError,draft,anchor(r,extra),end],{preserveText});
+      assert.equal(h.live.state,"unknown");assert.equal(h.live.error,"completion_outcome_unknown");
+      assert.equal(h.live.assistant_text,"");
+      assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+      if(!preserveText) assert.ok(h.perUpdate[2].some(e=>e.kind==="item_remove"&&e.item_id==="answer:live"));
+    }
+  }
+});
+
+test("D8 live draft uses qualified original placement across visibility and resumed terminal revisions", async () => {
+  const user=deliveryMessage("d8-user",{author:{role:"user"},channel:null,end_turn:false});
+  const hidden={...user,metadata:{is_visually_hidden_from_conversation:true}};
+  const draft=deliveryMessage("d8-draft",{status:"in_progress",content:{content_type:"text",parts:["DRAFT"]}});
+  const end={...draft,status:"finished_successfully",end_turn:true};
+  const later=deliveryMessage("d8-later",{end_turn:true,content:{content_type:"text",parts:["LATER"]}});
+  const upsert=(h,i,text)=>h.perUpdate[i].some(e=>e.kind==="item_upsert"&&e.item_id==="answer:live"&&e.text===text);
+  const remove=(h,i)=>h.perUpdate[i].some(e=>e.kind==="item_remove"&&e.item_id==="answer:live");
+  for(const preserveText of [false,true]){
+    const restored=await deliveryProjection([deliveryToolError,user,draft,hidden,user,hidden,end],{preserveText});
+    assertDeliveryOutput(restored,"DRAFT",end.id);
+    if(!preserveText){
+      assert.ok(!upsert(restored,2,"DRAFT"));assert.ok(upsert(restored,3,"DRAFT"));
+      assert.ok(remove(restored,4));assert.ok(upsert(restored,5,"DRAFT"));
+    }
+    const resumed=await deliveryProjection([deliveryToolError,draft,user,later,end],{preserveText});
+    assert.deepEqual([resumed.live.state,resumed.cold.state],["settled","settled"]);
+    for(const result of [resumed.live,resumed.cold]){
+      assert.equal(result.assistant_text,"DRAFT");assert.equal(result.message_id,end.id);
+    }
+    assert.ok(!resumed.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.text.includes("LATER")));
+    if(!preserveText){assert.ok(upsert(resumed,1,"DRAFT"));assert.ok(!remove(resumed,4));}
+    else assert.ok(![...restored.events,...resumed.events].some(e=>e.item_id==="answer:live"));
+  }
+});
+
+test("D9 submitted bundle IDs qualify placement but never become response evidence", async () => {
+  const nativeCandidate={parent_message_id:"d9-root",messages:[
+    {id:"d9-dev",role:"developer",parts:["synthetic"]},
+    {id:"d9-hidden",role:"user",hidden:true,parts:["synthetic"]},
+    {id:"d9-user",role:"user",parts:["synthetic"]},
+  ]};
+  const draft=deliveryMessage("d9-draft",{status:"in_progress"});
+  const end={...draft,status:"finished_successfully",end_turn:true};
+  const revised=(r,i,extra={})=>deliveryMessage(r.messages[i].id,{author:r.messages[i].author,
+    channel:null,end_turn:false,metadata:r.messages[i].metadata,...extra});
+  for(const preserveText of [false,true]){
+    const opts={preserveText,nativeCandidate};
+    const valid=await deliveryProjection(r=>[deliveryToolError,draft,
+      revised(r,0,{metadata:{...r.messages[0].metadata,parent_id:r.parent_message_id}}),
+      revised(r,1,{metadata:{...r.messages[1].metadata,parent_id:r.messages[0].id}}),end],opts);
+    assertDeliveryOutput(valid,"d9-draft",end.id);
+    for(const updates of [
+      r=>[deliveryToolError,draft,{...end,metadata:{parent_id:r.messages[0].id}}],
+      r=>[deliveryToolError,draft,revised(r,1,{metadata:{...r.messages[1].metadata,parent_id:r.parent_message_id}}),end],
+      r=>[deliveryToolError,draft,revised(r,2,{metadata:{parent_id:r.parent_message_id}}),end],
+    ]){
+      const h=await deliveryProjection(updates,opts);
+      assert.equal(h.live.state,"unknown");assert.equal(h.live.error,"completion_outcome_unknown");
+      assert.equal(h.live.assistant_text,"");
+      assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+      if(!preserveText)assert.ok(h.perUpdate[2].some(e=>e.kind==="item_remove"&&e.item_id==="answer:live"));
+    }
+  }
+});
+
+test("D9 resumed terminal eligibility roundtrip restores provisional answer from empty", async () => {
+  const draft=deliveryMessage("d9-draft",{status:"in_progress"});
+  const middle=deliveryMessage("d9-middle");
+  const end={...draft,status:"finished_successfully",end_turn:true};
+  const excluded={...end,metadata:{clientOnlyMessage:{}}};
+  for(const preserveText of [false,true]){
+    const h=await deliveryProjection([deliveryToolError,draft,middle,end,excluded,end],
+      {preserveText,graphMessages:[deliveryToolError,middle,end]});
+    assertDeliveryOutput(h,"d9-middle\n\nd9-draft",end.id);
+    const event=(i,kind,text)=>h.perUpdate[i].some(e=>e.item_id==="answer:live"&&e.kind===kind&&(text===undefined||e.text===text));
+    if(!preserveText){
+      assert.ok(event(3,"item_upsert","d9-middle\n\nd9-draft"));assert.ok(event(4,"item_remove"));
+      assert.ok(event(5,"item_upsert","d9-middle\n\nd9-draft"));
+    }else assert.ok(!h.events.some(e=>e.item_id==="answer:live"));
+    const initial=await deliveryProjection([deliveryTerminal],{preserveText});
+    assertDeliveryOutput(initial,"qualified-final",deliveryTerminal.id);
+    assert.ok(!initial.events.some(e=>e.item_id==="answer:live"));
+  }
+});
+
+
+test("D10 original parent revisions never supply post-anchor evidence", async () => {
+  const draft=deliveryMessage("d10-current",{status:"in_progress"});
+  const end={...draft,status:"finished_successfully",end_turn:true};
+  for(const preserveText of [false,true]){
+    for(const nativeCandidate of [null,{parent_message_id:"d10-prior",messages:[
+      {id:"d10-dev",role:"developer",parts:["rule"]},{id:"d10-user",role:"user",parts:["prompt"]},
+    ]}]){
+      const opts={preserveText,nativeCandidate};
+      const prior=(r,extra={})=>deliveryMessage(r.parent_message_id,{content:{content_type:"text",parts:["OLD_RESPONSE"]},...extra});
+      const historical=await deliveryProjection(r=>[prior(r,{status:"in_progress"}),prior(r,{end_turn:true})],
+        {...opts,graphMessages:[]});
+      assert.equal(historical.live.state,"unknown");assert.equal(historical.cold.state,"unknown");
+      assert.ok(!historical.events.some(e=>e.item_kind==="answer"));
+      const current=await deliveryProjection(r=>[prior(r,{end_turn:true}),draft,prior(r,{status:"in_progress"}),end],
+        {...opts,graphMessages:[end]});
+      assertDeliveryOutput(current,"d10-current",end.id);
+      assert.ok(!current.events.some(e=>e.item_kind==="answer"&&e.text?.includes("OLD_RESPONSE")));
+      const contradictory=await deliveryProjection(r=>[draft,prior(r,{end_turn:true,metadata:{parent_id:draft.id}}),end],
+        {...opts,graphMessages:[end]});
+      assert.equal(contradictory.live.state,"unknown");assert.equal(contradictory.live.error,"completion_outcome_unknown");
+      assert.ok(!contradictory.events.some(e=>e.item_kind==="answer"&&e.committed));
+      if(!preserveText)assert.ok(contradictory.perUpdate[1].some(e=>e.kind==="item_remove"&&e.item_id==="answer:live"));
+      else assert.ok(!contradictory.events.some(e=>e.item_id==="answer:live"));
+    }
+  }
 });

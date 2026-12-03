@@ -184,6 +184,7 @@
           status,
           json: null,
           text: truncate(String(result.error || result.errorCode || "fetch_error"), 1024),
+          ...(typeof result.errorCode === "string" ? {native_error_code: result.errorCode} : {}),
           ...(retry_after ? { retry_after } : {}),
         };
       }
@@ -220,9 +221,8 @@
     }
   }
   let cachedCompletionClient = null;
-  let cachedAccountId = null;
-  let cachedAccountVerifiedAt = 0;
-  const ACCOUNT_CACHE_TTL_MS = 10 * 60 * 1000;
+  // Cache only immutable native export descriptors, never an account value.
+  let nativeAuthOwner = null;
   const activeTurns = new Map(); // laneId -> turn state (supports multi-lane parallel execution)
   const MAX_TRACKED_TURNS = 32;
   const MAX_CONCURRENT_GENERATING = 8;
@@ -296,14 +296,44 @@
     return Math.max(1, Math.ceil((retryAfterUntil - Date.now()) / 1000));
   }
 
-  function noteRetryAfter(source, isRateLimited = false) {
+  // RFC 9110 HTTP-date, including both obsolete wire formats. Do not let
+  // Date.parse normalize invalid calendar dates or accept non-HTTP dates.
+  function httpDateDeadline(value, receivedAt) {
+    const imf = /^(?<weekday>[A-Z][a-z]{2}), (?<day>\d{2}) (?<month>[A-Z][a-z]{2}) (?<year>\d{4}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/.exec(value);
+    const rfc850 = !imf && /^(?<weekday>[A-Z][a-z]+), (?<day>\d{2})-(?<month>[A-Z][a-z]{2})-(?<year>\d{2}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/.exec(value);
+    const parts = (imf || rfc850 || /^(?<weekday>[A-Z][a-z]{2}) (?<month>[A-Z][a-z]{2}) (?<day>\d{2}| \d) (?<time>\d{2}:\d{2}:\d{2}) (?<year>\d{4})$/.exec(value))?.groups;
+    if (!parts) return NaN;
+    const month = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"].indexOf(parts.month);
+    const day = Number(parts.day);
+    const [hour, minute, second] = parts.time.split(":").map(Number);
+    if (month < 0 || day < 1 || hour > 23 || minute > 59 || second > 60 ||
+        (second === 60 && (hour !== 23 || minute !== 59))) return NaN;
+    let year = Number(parts.year);
+    const dateFor = y => new Date(Date.UTC(y, month, day, hour, minute, Math.min(second, 59)));
+    if (rfc850) {
+      const limit = new Date(receivedAt);
+      limit.setUTCFullYear(limit.getUTCFullYear() + 50);
+      year += Math.floor(limit.getUTCFullYear() / 100) * 100;
+      if (dateFor(year).getTime() + (second === 60 ? 1000 : 0) > limit.getTime()) year -= 100;
+    }
+    const date = dateFor(year);
+    const weekday = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"][date.getUTCDay()];
+    if (year < 1900 || date.getUTCFullYear() !== year || date.getUTCMonth() !== month ||
+        date.getUTCDate() !== day || parts.weekday !== (rfc850 ? weekday : weekday?.slice(0, 3))) return NaN;
+    // JS has no leap-second representation; the next UTC second is its deadline.
+    return date.getTime() + (second === 60 ? 1000 : 0);
+  }
+
+  function noteRetryAfter(source, isRateLimited = false, receivedAt = Date.now()) {
     const retryAfter = extractRetryAfter(source);
     if (retryAfter) {
       const deadline = /^\d+$/.test(retryAfter)
-        ? Date.now() + Number(retryAfter) * 1000
-        : Date.parse(retryAfter);
-      if (Number.isFinite(deadline)) retryAfterUntil = Math.max(retryAfterUntil, deadline);
-      return retryAfter;
+        ? receivedAt + Number(retryAfter) * 1000
+        : httpDateDeadline(retryAfter, receivedAt);
+      if (Number.isFinite(deadline)) {
+        retryAfterUntil = Math.max(retryAfterUntil, deadline);
+        return retryAfter;
+      }
     }
     if (isRateLimited) {
       const deadline = Date.now() + DEFAULT_429_COOLDOWN_SECS * 1000;
@@ -313,13 +343,13 @@
     return null;
   }
 
-  function requestBudget(burst, refillMs, minute, maxPaceMs = 1500, maxWaiters = 4) {
+  function requestBudget(burst, refillMs, minute, maxPaceMs = 1500) {
     const time = () => globalThis.performance?.now() ?? Date.now();
     let tokens = burst;
     let updated = time();
     const admitted = [];
     let waited = 0;
-    let waiters = 0;
+    let pacing = false;
     let rejected = 0;
     const inspect = () => {
       const now = Math.max(updated, time());
@@ -342,36 +372,35 @@
         retry_after: String(Math.ceil(wait / 1000)),
       };
     };
-    const take = () => {
-      const { now, wait } = inspect();
-      if (wait > 0) return reject(wait);
-      tokens--;
-      admitted.push(now);
-      return null;
-    };
     const acquire = async (isCancelled = null) => {
-      const { now, minuteWait, wait } = inspect();
-      if (wait <= 0) {
-        if (isCancelled && isCancelled()) return { state: "stopped", cancelled: true };
-        tokens--;
-        admitted.push(now);
-        return null;
-      }
-      if (minuteWait <= 0 && wait <= maxPaceMs && waiters < maxWaiters) {
-        waiters++;
+      const cancelled = () => isCancelled && isCancelled();
+      let admission = inspect();
+      if (cancelled()) return { state: "stopped", cancelled: true };
+      // One refill fits the pacing window. Reserve that opportunity instead of
+      // waking several callers for the same token or allowing a later steal.
+      if (pacing) return reject(Math.max(1, admission.wait + refillMs));
+      if (admission.wait > 0) {
+        if (admission.minuteWait > 0 || admission.wait > maxPaceMs) return reject(admission.wait);
+        pacing = true;
         waited++;
         try {
-          await new Promise((resolve) => setTimeout(resolve, Math.ceil(wait)));
+          await new Promise(resolve => setTimeout(resolve, Math.ceil(admission.wait)));
+          admission = inspect();
+          if (cancelled()) return { state: "stopped", cancelled: true };
+          if (admission.wait > 0) return reject(admission.wait);
         } finally {
-          waiters--;
+          pacing = false;
         }
-        if (isCancelled && isCancelled()) return { state: "stopped", cancelled: true };
-        return take();
       }
-      return reject(wait);
+      if (Date.now() < retryAfterUntil) return {
+        ok: false, status: 429, error: "backend_http_429", json: null,
+        text: "Retry-After cooldown", retry_after: String(remainingRetryAfterSecs()),
+      };
+      tokens--;
+      admitted.push(admission.now);
+      return null;
     };
     return {
-      take,
       acquire,
       status: () => ({ burst, refill_per_sec: 1000 / refillMs, per_minute: minute, waited, rejected }),
     };
@@ -381,28 +410,27 @@
   // fail solely because it exhausted the initial burst.
   const readBudget = requestBudget(5, 2000, 25, 2000);
   const sendBudget = requestBudget(3, 5000, 10);
-  const conversationReads = new Map();
+  const sharedReads = new Map();
   const accountCheckPath = "/accounts/check/v4-2023-04-27";
-  let accountCheck;
-  let accountCheckPending;
 
   function apiFetch(path, options = {}, timeoutMs = 15000) {
     const method = (options.method || "GET").toUpperCase();
     const exempt = path === "/me" || path === "/stop_conversation";
-    if (!exempt && Date.now() < retryAfterUntil) {
+    if (path !== "/stop_conversation" && Date.now() < retryAfterUntil) {
       return Promise.resolve({
         ok: false, status: 429, error: "backend_http_429", json: null,
         text: "Retry-After cooldown", retry_after: String(remainingRetryAfterSecs()),
       });
     }
-    const unscopedGet = method === "GET" && !options.headers && options.body == null;
-    const cachedAccountCheck = unscopedGet && path === accountCheckPath;
-    if (cachedAccountCheck) {
-      if (accountCheck?.until > Date.now()) return Promise.resolve(accountCheck.result);
-      if (accountCheckPending) return accountCheckPending;
-    }
-    const coalesce = unscopedGet && /^\/conversation\/[^/]+$/.test(path);
-    if (coalesce && conversationReads.has(path)) return conversationReads.get(path);
+    const scope = options.headers?.["X-OpenAI-Expected-Account-Id"];
+    const coalesce = method === "GET" && options.body == null &&
+      (!options.headers || Object.keys(options.headers).length === 1 && scope) &&
+      (/^\/conversation\/[^/]+$/.test(path) ||
+        Boolean(scope) && (path === modelPath(false) || path === modelPath(true)));
+    // Only identical in-flight graph/catalog reads share one request.
+    // Project absence must be fresh after the name lock, never shared here.
+    const key = JSON.stringify([scope || null, path]);
+    if (coalesce && sharedReads.has(key)) return sharedReads.get(key);
     const readOnly = method === "GET" || path === "/aip/connectors/links/list_accessible" ||
       path === "/ecosystem/call_mcp";
     const run = async () => {
@@ -419,21 +447,18 @@
       return fetchBackend(path, options, timeoutMs);
     };
     const request = run();
-    if (cachedAccountCheck) {
-      accountCheckPending = request.then((result) => {
-        if (result.ok) accountCheck = { until: Date.now() + 30000, result };
-        return result;
-      }).finally(() => { accountCheckPending = null; });
-      return accountCheckPending;
-    }
     if (!coalesce) return request;
-    const shared = request.finally(() => conversationReads.delete(path));
-    conversationReads.set(path, shared);
+    const shared = request.finally(() => sharedReads.delete(key));
+    sharedReads.set(key, shared);
     return shared;
   }
 
-  function backendFailure(res) {
-    return { state: "error", error: res.error || `backend_http_${res.status}`, detail: res.text,
+  function backendFailure(res, error = res.error || `backend_http_${res.status}`, detail = res.text) {
+    // HTTP failures and error envelopes are handled by fetchBackend; shape
+    // failures discovered by the response owner honor the same server deadline.
+    if (res.ok) noteRetryAfter(res, false, res.received_at);
+    return { state: "error", error, ...(detail === null ? {} : {detail}),
+      ...(res.native_error_code ? {native_error_code: res.native_error_code} : {}),
       ...(res.retry_after ? { retry_after: res.retry_after } : {}) };
   }
 
@@ -485,9 +510,19 @@
       }
     }
 
-    if (result && result.status === 429) {
-      const ra = noteRetryAfter(result, true);
-      if (ra && !result.retry_after) result.retry_after = ra;
+    // Keep transport success distinct from evidence of semantic success.
+    result.http_ok = result.ok;
+    // Shared successful responses retain the original header receipt time.
+    if (result.ok && result.retry_after) result.received_at = Date.now();
+    const original = result.json?.error;
+    if (result.ok && original != null) {
+      result.ok = false;
+      result.error = "backend_semantic_error";
+      result.text = truncate(typeof original === "string" ? original : JSON.stringify(original), 512);
+    }
+    if (!result.ok) {
+      const ra = noteRetryAfter(result, result.status === 429);
+      if (ra) result.retry_after = ra;
     }
     return result;
   }
@@ -705,6 +740,135 @@
     return { ok: true, wire: mapped };
   }
 
+  function graphSelection(graph) {
+    const branch = selectedBranch(graph);
+    if (!branch.reached) return {};
+    const metadata = [...branch.nodes].reverse()
+      .filter(({message}) => message?.author?.role === "assistant" && !message.metadata?.is_error)
+      .map(({message}) => message.metadata).filter(Boolean);
+    const selection = m => m.requested_model_slug || m.default_model_slug || m.model_slug;
+    const selected = graph.default_model_slug || metadata.map(selection).find(Boolean);
+    const last = metadata.find(m => selection(m));
+    const priorEffort = selection(last || {}) === selected ? last?.thinking_effort ?? last?.reasoning_effort : null;
+    return { model: typeof selected === "string" && selected.trim() ? selected : null,
+      effort: priorEffort };
+  }
+
+  function modelPath(project) {
+    return `/models?iim=false&include_icons=false&is_gizmo=${project}`;
+  }
+
+  function modelCatalogFailure(res) {
+    if (!res.ok) return backendFailure(res, res.http_ok ? "model_catalog_invalid" : undefined);
+    if (!Array.isArray(res.json?.models) ||
+        res.json.models.some(m => typeof m?.slug !== "string" || !m.slug.trim())) {
+      return backendFailure(res, "model_catalog_invalid", "invalid model inventory");
+    }
+    return null;
+  }
+
+  function eligibleModels(catalog) {
+    const categories = Array.isArray(catalog.categories) ? catalog.categories : [];
+    const disabled = (Array.isArray(catalog.versions) ? catalog.versions : [])
+      .filter(v => v && (v.disabled === true || v.enabled === false));
+    return (Array.isArray(catalog.models) ? catalog.models : []).filter(m =>
+      m && typeof m.slug === "string" && !(Array.isArray(m.tags) && m.tags.some(t => typeof t === "string" && t.toLowerCase() === "hidden")) &&
+      !categories.some(c => c?.disabled_by_admin === true &&
+        (c.default_model === m.slug || Array.isArray(c.supported_models) && c.supported_models.includes(m.slug))) &&
+      !disabled.some(v => Array.isArray(v.slugs) && v.slugs.includes(m.slug) || Array.isArray(v.intelligence_presets) && v.intelligence_presets.some(p => p?.model_slug === m.slug)));
+  }
+
+  function modelFamily(slug) {
+    return slug?.replace(/-(instant|thinking)$/, "").replace(/-t-mini$/, "-mini");
+  }
+
+  // Keep the native picker selection as a model/lane/effort tuple. Model
+  // defaults are preferences, not evidence that an effort is available.
+  function pickerSelection(catalog, models, {family, lane, effort, latest = false, utility = false}) {
+    const versions = (Array.isArray(catalog.versions) ? catalog.versions : [])
+      .filter(v => v && v.disabled !== true && v.enabled !== false &&
+        (!latest || v.picker_group !== "older") && Array.isArray(v.intelligence_presets) &&
+        v.intelligence_presets.some(Boolean));
+    const candidates = p => {
+      const m = models.get(p?.model_slug);
+      return m && (p.lane === lane || lane === "thinking" && family?.endsWith("-mini") && p.lane === "thinking_mini") &&
+        (!family || modelFamily(m.slug) === family) &&
+        (lane === "instant" ? m.reasoning_type !== "auto" && m.reasoning_type !== "reasoning" &&
+          m.reasoning_type !== "pro" && (m.slug.endsWith("-instant") || !utility && m.slug.endsWith("-mini")) :
+          !["none", "auto", "pro"].includes(m.reasoning_type));
+    };
+    // Native order, not a guessed numeric/lexical version rank.
+    const version = latest ? versions[0] : versions.find(v => v.intelligence_presets.some(candidates));
+    if (!version) return null;
+    const presets = version.intelligence_presets.filter(candidates);
+    const available = p => p.preset_type == null || p.preset_type === "available";
+    const blocked = (slug, e) => presets.some(p => p.model_slug === slug &&
+      (p.thinking_effort ?? null) === e && !available(p));
+    const choices = presets.filter(available).flatMap(p => {
+      const m = models.get(p.model_slug);
+      const e = p.thinking_effort ?? null;
+      if (blocked(m.slug, e) || (e !== null && !["standard","extended","min","max","ultra","xhigh","zero"].includes(e))) return [];
+      if (lane === "instant") return e == null || e === "zero" ? [{model:m.slug, effort:null}] : [];
+      if (e === "zero") return [];
+      if (effort != null) {
+        // An explicit preset effort, or a native configurable effort on an
+        // effort-omitting preset, must be positively supported.
+        const configurable = e == null && m.configurable_thinking_effort === true &&
+          m.thinking_efforts?.some?.(v => v?.thinking_effort === effort);
+        return (e === effort || configurable) && !blocked(m.slug, effort) ?
+          [{model:m.slug, effort}] : [];
+      }
+      if (e == null && blocked(m.slug, m.default_thinking_effort ?? null)) return [];
+      return [{model:m.slug, effort:e}];
+    });
+    if (new Set(choices.map(c => c.model)).size !== 1) return null;
+    return choices.find(c => c.effort === (models.get(c.model).default_thinking_effort ?? null)) || choices[0];
+  }
+
+  // Explicit native choices and observed continuation intent need no picker
+  // lookup. Bare slugs may instead be Core's synthetic family identifiers.
+  async function selectModel(opts, prior, chatId, accountId, projectId) {
+    if (opts.model != null && (typeof opts.model !== "string" || !opts.model.trim())) return {error:"invalid_model",detail:"explicit model must be a nonempty string"};
+    if (opts.reasoning_effort != null && (typeof opts.reasoning_effort !== "string" || !opts.reasoning_effort.trim())) return {error:"invalid_reasoning_effort",detail:"explicit effort must be a nonempty string"};
+    const explicit = typeof opts.model === "string" && opts.model.trim() || null;
+    let model = explicit || prior.model;
+    let effort = typeof opts.reasoning_effort === "string" && opts.reasoning_effort.trim() || null;
+    const normalized = normalizeThinkingEffort("", effort);
+    if (!normalized.ok) return {error: "invalid_reasoning_effort", detail: normalized.detail};
+    const unavailable = detail => ({error: "model_selection_unavailable", detail});
+    if (!model && chatId) return unavailable("existing conversation has no verified selected model");
+    const family = explicit && !/-(instant|thinking|t-mini|pro|wm)$|^(auto|research)$/.test(explicit);
+    if (!effort && family && explicit === modelFamily(prior.model)) model = prior.model;
+    if (!effort && model === prior.model && model !== "auto") effort = prior.effort;
+    if (!opts.utility && model && !(family && model === explicit && model !== prior.model)) {
+      return {model, effort};
+    }
+    const result = await apiFetch(modelPath(Boolean(projectId)), accountScope(accountId));
+    const failure = modelCatalogFailure(result);
+    if (failure) return failure;
+    const catalog = result.json;
+    const models = new Map(eligibleModels(catalog).map(m => [m.slug, m]));
+    const choose = args => pickerSelection(catalog, models, args);
+    if (opts.utility) {
+      const preferred = explicit && choose({family:modelFamily(explicit), lane:"instant", utility:true});
+      return preferred || choose({lane:"instant", latest:true, utility:true}) ||
+        unavailable("no eligible utility instant model");
+    }
+    const zero = normalized.wire === "zero";
+    const lane = zero ? "instant" : "thinking";
+    if (!model) return choose({lane, effort:normalized.wire, latest:true}) ||
+      unavailable("no eligible latest native picker selection");
+    // A bare native slug that is not a synthesized family remains explicit.
+    // The same canonicalization as the Core catalog identifies actual aliases.
+    const variants = (Array.isArray(catalog.models) ? catalog.models : [])
+      .filter(m => typeof m?.slug === "string" && m.slug !== model && modelFamily(m.slug) === model);
+    if (!variants.length && models.has(model)) return {model, effort};
+    const instantOnly = !effort && variants.length > 0 &&
+      variants.every(m => m.slug.endsWith("-instant"));
+    return choose({family:model, lane:instantOnly ? "instant" : lane, effort:normalized.wire}) ||
+      unavailable("requested family/effort has no eligible native picker selection");
+  }
+
   function currentChatIdFromUrl() {
     const combined = `${location?.pathname || ""} ${location?.hash || ""}`;
     const m = combined.match(/\/c\/([0-9a-fA-F-]{8,})/);
@@ -721,27 +885,40 @@
     return false;
   }
 
+  // Native public eligibility is independent of completion and content kind.
+  // Use the same exclusions before terminal, history, answer or progress projection.
+  function isPublicMessage(msg) {
+    if (!msg || msg.metadata?.is_visually_hidden_from_conversation ||
+        msg.metadata?.is_visually_hidden_reasoning_group || msg.metadata?.summary_type === "raw_cot") return false;
+    if (msg.author?.role !== "assistant") return true;
+    if (msg.metadata?.clientOnlyMessage != null ||
+        (msg.metadata && Object.hasOwn(msg.metadata, "post_response_feedback"))) return false;
+    // Native uk hides exact bare skip_completion on any assistant text;
+    // native u additionally recognizes skip_notification on final/default text.
+    if (msg.content?.content_type === "text") {
+      const text = (typeof msg.content.text === "string" ? msg.content.text :
+        (Array.isArray(msg.content.parts) ? msg.content.parts.filter(p => typeof p === "string").join("") : "")).trim();
+      if (/^::\s*SKIP_COMPLETION\s*::$/.test(text)) return false;
+      if ((msg.channel == null || msg.channel === "final") && (msg.recipient ?? "all") === "all") {
+        if (text === "skip_notification") return false;
+        if (text.startsWith("{") && text.endsWith("}") && text.length <= MAX_FINAL_BYTES) {
+          try {
+            const marker = JSON.parse(text);
+            if (marker?.type === "skip_notification" && !Object.hasOwn(marker, "reason")) return false;
+          } catch { /* Ordinary text, not a native skip control. */ }
+        }
+      }
+    }
+    return true;
+  }
+
   function isVisibleAssistantMessage(msg) {
-    const meta = msg.metadata;
-    return msg.author?.role === "assistant" &&
-      (!msg.recipient || msg.recipient === "all") &&
-      !meta?.is_visually_hidden_from_conversation &&
-      !meta?.is_visually_hidden_reasoning_group &&
-      meta?.summary_type !== "raw_cot";
+    return msg?.author?.role === "assistant" && (msg.recipient ?? "all") === "all" && isPublicMessage(msg);
   }
 
   function canExposeReasoning(msg) {
-    const role = msg?.author?.role;
-    const meta = msg?.metadata;
-    return Boolean(
-      msg &&
-      (role === "assistant" || role === "tool") &&
-      (!msg.recipient || msg.recipient === "all") &&
-      !meta?.is_visually_hidden_from_conversation &&
-      !meta?.is_visually_hidden_reasoning_group &&
-      meta?.summary_type !== "raw_cot" &&
-      meta?.reasoning_recap_type !== "hide_all"
-    );
+    return ["assistant", "tool"].includes(msg?.author?.role) && (msg.recipient ?? "all") === "all" &&
+      isPublicMessage(msg) && msg.metadata?.reasoning_recap_type !== "hide_all";
   }
 
   function formatThoughtEntry(thought) {
@@ -800,6 +977,18 @@
     return strs.length > 0 ? strs.join("\n") : null;
   }
 
+  function isCommentaryMessage(msg) {
+    return msg.channel === "commentary" || msg.metadata?.is_thinking_preamble_message === true ||
+      msg.status === "finished_partial_completion" || (msg.status === "finished_successfully" && msg.end_turn === false);
+  }
+
+  function publicAnswerText(msg) {
+    if (!isVisibleAssistantMessage(msg) || (msg.channel != null && msg.channel !== "final") ||
+        isCommentaryMessage(msg) || !["text", "multimodal_text"].includes(msg.content?.content_type) || messageError(msg)) return null;
+    const text = extractRawPartsText(msg);
+    return text?.trim() ? text : null;
+  }
+
   function extractTextFromMessage(msg) {
     if (!msg || typeof msg !== "object") return null;
     const role = msg.author && msg.author.role ? msg.author.role : "unknown";
@@ -819,6 +1008,13 @@
     };
   }
 
+  function mappedNode(mapping, nodeId) {
+    if (!mapping || typeof mapping !== "object" || Array.isArray(mapping) ||
+        typeof nodeId !== "string" || !nodeId || !Object.hasOwn(mapping, nodeId)) return null;
+    const node = mapping[nodeId];
+    return node && typeof node === "object" && !Array.isArray(node) ? node : null;
+  }
+
   // All history, ancestry and original-operation recovery use the same
   // bounded selected-branch walk. A partial walk is never terminal evidence.
   function selectedBranch(conv, ancestor = null) {
@@ -828,7 +1024,7 @@
     const messageIds = new Set();
     let nodeId = conv?.current_node;
     while (typeof nodeId === "string" && nodeId && nodes.length < 4096 && !seen.has(nodeId)) {
-      const node = mapping?.[nodeId];
+      const node = mappedNode(mapping, nodeId);
       if (!node || (node.id != null && node.id !== nodeId)) break;
       seen.add(nodeId);
       if (node.message?.id) {
@@ -862,18 +1058,27 @@
     return msg?.author?.role === "user" && msg.metadata?.is_visually_hidden_from_conversation !== true;
   }
 
+  function messageError(msg) {
+    return msg?.metadata?.is_error === true || (msg?.author?.role === "assistant" &&
+      (["error", "system_error"].includes(msg.content?.content_type) ||
+        msg.metadata?.reasoning_status === "reasoning_cancelled"));
+  }
+
   function terminalMessage(msg) {
-    if (msg?.author?.role !== "assistant" || msg.end_turn !== true || msg.metadata?.is_error === true) return null;
+    if (msg?.end_turn !== true || !isVisibleAssistantMessage(msg) ||
+        ["thoughts", "reasoning_recap"].includes(msg.content?.content_type) || messageError(msg) ||
+        (msg.channel != null && msg.channel !== "final")) return null;
     const finish = msg.metadata?.finish_details;
-    // Native AppHost recognizes this explicit interrupted/client_stopped marker.
-    if (["finished_successfully", "finished_partial_completion"].includes(msg.status) &&
+    // Only an explicit final can prove client stop; native recovery allows
+    // absent channel for successful completion, not for unsuccessful ends.
+    if (msg.channel === "final" && ["finished_successfully", "finished_partial_completion"].includes(msg.status) &&
         finish?.type === "interrupted" && finish.reason === "client_stopped") return "stopped";
-    if (msg.status !== "finished_successfully" || finish?.type === "interrupted") return null;
+    if (incompleteMessage(msg)) return null;
     return "settled";
   }
 
   function incompleteMessage(msg) {
-    return msg?.metadata?.is_error === true ||
+    return messageError(msg) ||
       (msg?.author?.role === "assistant"
         ? msg.status !== "finished_successfully" || msg.metadata?.finish_details?.type === "interrupted"
         : ["in_progress", "finished_partial_completion"].includes(msg?.status));
@@ -882,23 +1087,38 @@
   // One ordered evidence predicate for live completion and graph recovery.
   // Retain metadata only, never message content or private reasoning.
   function completionEvidence(msg) {
-    return { terminal: terminalMessage(msg), incomplete: incompleteMessage(msg),
+    // A completed tool's error result is not an unfinished remote turn.
+    // Native recovery can accept a later explicit terminal after this item.
+    const toolError = msg?.author?.role === "tool" && msg.status === "finished_successfully" &&
+      msg.metadata?.is_error === true && msg.end_turn !== true &&
+      msg.metadata?.finish_details?.type !== "interrupted";
+    return { terminal: terminalMessage(msg),
+      incomplete: toolError ? "completed_tool_error" : incompleteMessage(msg) ? "unresolved" : null,
       hidden: !msg || msg.metadata?.is_visually_hidden_from_conversation === true,
-      assistant: msg?.author?.role === "assistant" };
+      assistant: msg?.author?.role === "assistant", publicUser: isPublicUser(msg) };
   }
 
   function consistentCompletion(evidence, nativeDone = false) {
-    let index = -1;
+    let index = -1, requiresTerminal = false;
     for (let i = 0; i < evidence.length; i++) {
       const e = evidence[i];
       if (index >= 0 && (!e.hidden || e.terminal)) return null;
       if (e.terminal) index = i;
+      else if (e.incomplete === "completed_tool_error" && index < 0) requiresTerminal = true;
       else if (e.incomplete) return null;
     }
     if (index >= 0) return { state: evidence[index].terminal, index };
     // Exact native done supplies end evidence even when the native
-    // message omits end_turn. A recovered graph alone cannot do this.
-    return nativeDone && evidence.some(e => e.assistant) ? { state: "settled", index } : null;
+    // message omits end_turn, but never resolves an earlier tool error.
+    // A recovered graph alone cannot substitute for an explicit terminal.
+    return nativeDone && !requiresTerminal && evidence.some(e => e.assistant) ? { state: "settled", index } : null;
+  }
+
+  // Both exact-stream settlement and selected-graph recovery use the same
+  // joined UTF-8 bound, including the separators between native answer IDs.
+  function boundedAnswerText(parts) {
+    const text = parts.join("\n\n");
+    return new TextEncoder().encode(text).byteLength <= MAX_FINAL_BYTES ? text : null;
   }
 
   function segmentOutcome(nodes) {
@@ -906,11 +1126,9 @@
     if (!proof) return null;
     const { state, index } = proof;
     const terminal = nodes[index];
-    const text = state === "settled" && isVisibleAssistantMessage(terminal.message) &&
-      !["analysis", "commentary"].includes(terminal.message.channel) &&
-      terminal.message.content?.content_type === "text"
-      ? extractRawPartsText(terminal.message) || "" : "";
-    return { state, terminal, text: new TextEncoder().encode(text).byteLength <= MAX_FINAL_BYTES ? text : "" };
+    const text = state === "settled" ? boundedAnswerText(nodes.slice(0, index + 1)
+      .map(n => publicAnswerText(n.message)).filter(text => text !== null)) : "";
+    return { state, terminal, text: text ?? "" };
   }
 
   function originalSegment(conv, origin) {
@@ -1018,30 +1236,53 @@
     let models = [];
     let backendError = null;
     let retryAfter = null;
+    const reportFailure = failure => {
+      backendError = `${failure.error}${failure.native_error_code ? " (" + failure.native_error_code + ")" : ""}: ${truncate(failure.detail || "", 200)}`;
+      retryAfter = failure.retry_after || null;
+    };
 
+    const completionClient = await ensureCompletionClient();
+    const completionReady = Boolean(completionClient);
     if (!loginReq) {
-      const me = await apiFetch("/me");
-      retryAfter = me.retry_after || null;
-      if (me.ok && me.json) {
+      const native = await nativeAccountIdentity();
+      if ((opts.account_only || opts.catalog_only) && native) {
         authState = "authenticated";
-        const orgs = me.json.orgs && Array.isArray(me.json.orgs.data) ? me.json.orgs.data : [];
-        const personalOrg = orgs.find((o) => o.is_personal) || orgs[0] || null;
-        const verified = await resolveNativeAccount(null, true, me);
-        account = {
-          id: me.json.id || null,
-          account_id: verified.id || null,
-          name: me.json.name || null,
-          plan: personalOrg?.title || null,
-        };
-      } else if (me.status === 401 || me.status === 403 || me.status === 432) {
-        authState = "login_required";
+        account = {id:native.userId, account_id:native.id, name:null, plan:null};
       } else {
-        backendError = `${me.error || `backend_http_${me.status}`}: ${truncate(me.text, 200)}`;
+        const me = await apiFetch("/me", native ? accountScope(native.id) : undefined);
+        retryAfter = me.retry_after || null;
+        if (me.ok && me.json) {
+          authState = "authenticated";
+          const orgs = me.json.orgs && Array.isArray(me.json.orgs.data) ? me.json.orgs.data : [];
+          const personalOrg = orgs.find((o) => o.is_personal) || orgs[0] || null;
+          const verified = native || await resolveNativeAccount(null, me);
+          if (verified.error) reportFailure(verified);
+          account = {
+            id: me.json.id || null,
+            account_id: verified.id || null,
+            name: me.json.name || null,
+            plan: personalOrg?.title || null,
+          };
+        } else if (me.status === 401 || me.status === 403 || me.status === 432) {
+          authState = "login_required";
+        } else {
+          // A failed remote metadata read cannot disprove independently
+          // observed native authentication, nor supply remote account data.
+          if (native && me.http_ok) {
+            authState = "authenticated";
+            account = {id:native.userId, account_id:native.id, name:null, plan:null};
+          }
+          reportFailure(backendFailure(me));
+        }
       }
 
-      if (authState === "authenticated" && !opts.account_only) {
-        const mRes = await apiFetch("/models");
-        if (mRes.ok && mRes.json && Array.isArray(mRes.json.models)) {
+      if (!backendError && authState === "authenticated" && account?.account_id && !opts.account_only) {
+        const mRes = await apiFetch(modelPath(false), accountScope(account.account_id));
+        retryAfter = mRes.retry_after || retryAfter;
+        const failure = modelCatalogFailure(mRes);
+        if (failure) {
+          reportFailure(failure);
+        } else {
           models = mRes.json.models.map((m) => ({
             slug: m.slug,
             title: m.title || m.slug,
@@ -1061,8 +1302,6 @@
       }
     }
 
-    const completionClient = await ensureCompletionClient();
-    const completionReady = Boolean(completionClient);
     const onboarding = isOnboardingVisible();
     const uiState =
       authState === "login_required"
@@ -1143,27 +1382,70 @@
     };
   }
 
-  async function resolveNativeAccount(expected = null, force = false, meResponse = null) {
-    if (!force && cachedAccountId && Date.now() - cachedAccountVerifiedAt < ACCOUNT_CACHE_TTL_MS &&
-        (!expected || expected === cachedAccountId)) return { id: cachedAccountId };
+  function validAccountId(id) {
+    return typeof id === "string" && id.length > 0 && id.length <= 128 &&
+      id !== "." && id !== ".." && id !== "default" && !/[\s\x00-\x1f\x7f/\\?#]/.test(id);
+  }
+
+  // The renderer's named authenticated identity atoms are native state,
+  // not /me results, membership order, or a Provider-owned identity cache.
+  // The AppHost still guards the actual authenticated request against this pin.
+  async function nativeAccountIdentity() {
+    if (!isElectronAppOrigin()) return null;
+    try {
+      const scope = cachedCompletionClient?.scope || findAppScope();
+      if (typeof scope?.get !== "function") return null;
+      if (!nativeAuthOwner) {
+        const wpReq = await findWebpackRequire();
+        const matches = Object.entries(wpReq?.m || {}).filter(([, factory]) => {
+          if (typeof factory !== "function") return false;
+          const source = Function.prototype.toString.call(factory);
+          return /chatGptAuthenticatedAccountId\$\s*:\s*\(\)\s*=>/.test(source) &&
+            /chatGptAuthenticatedUserId\$\s*:\s*\(\)\s*=>/.test(source);
+        });
+        if (matches.length !== 1) return null;
+        const owner = wpReq(matches[0][0]);
+        if (!owner?.chatGptAuthenticatedAccountId$ || !owner?.chatGptAuthenticatedUserId$) return null;
+        nativeAuthOwner = owner;
+      }
+      const id = scope.get(nativeAuthOwner.chatGptAuthenticatedAccountId$);
+      const userId = scope.get(nativeAuthOwner.chatGptAuthenticatedUserId$);
+      return validAccountId(id) ? {id, userId: typeof userId === "string" ? userId : null} : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function resolveNativeAccount(expected = null, meResponse = null, memberships = null) {
+    if (expected != null && !validAccountId(expected)) {
+      return {error:"invalid_expected_account_id", detail:"invalid account pin"};
+    }
+    const native = meResponse ? null : await nativeAccountIdentity();
+    // An explicit pin is immutable. On the AppHost path every scoped REST
+    // request and native prepare/send verifies it at the effect boundary.
+    // No standalone /me is needed to authorize that exact same pin.
+    if (native) {
+      return expected && expected !== native.id ?
+        {error:"pinned_account_mismatch", detail:"native ChatGPT account changed"} : native;
+    }
+    if (expected && isElectronAppOrigin()) return {id:expected};
     const me = meResponse ?? await apiFetch("/me");
-    if (!me.ok || !me.json) {
-      cachedAccountId = null;
-      cachedAccountVerifiedAt = 0;
-      return backendFailure(me);
-    }
+    if (!me.ok || !me.json) return backendFailure(me);
     const orgs = Array.isArray(me.json.orgs?.data) ? me.json.orgs.data : [];
-    let id = me.json.account_id || (orgs.length === 1 ? orgs[0]?.id : null);
-    if (!id && me.json.id) id = await verifiedNativeAccountForUser(me.json.id);
-    if (!id || (expected && expected !== id && expected !== me.json.id)) {
-      cachedAccountId = null;
-      cachedAccountVerifiedAt = 0;
-      return { error: id ? "pinned_account_mismatch" : "pinned_account_unavailable",
-        detail: "native ChatGPT account identity could not be verified" };
+    const userId = typeof me.json.id === "string" && me.json.id.trim() ? me.json.id : null;
+    let id = me.json.account_id ?? (orgs.length === 1 ? orgs[0]?.id : null);
+    const detail = "native ChatGPT account identity could not be verified";
+    if (id == null && userId) {
+      const resolved = await verifiedNativeAccountForUser(userId, memberships);
+      if (resolved.error) return resolved;
+      id = resolved.id;
+      // A valid display-only /me cannot supply a header for ambiguity.
+      if (!validAccountId(id)) return {error:"pinned_account_unavailable", detail};
+    } else if (!validAccountId(id)) {
+      return backendFailure(me, "pinned_account_unavailable", detail);
     }
-    cachedAccountId = id;
-    cachedAccountVerifiedAt = Date.now();
-    return { id };
+    if (expected && expected !== id) return {error:"pinned_account_mismatch", detail};
+    return {id, userId};
   }
 
   function accountScope(id) {
@@ -1176,7 +1458,7 @@
     if (!chatId) {
       return { state: "error", error: "chat_id_required", detail: "no chat_id provided or active" };
     }
-    const account = opts.verify_account ? await resolveNativeAccount(opts.expected_account_id || null) : null;
+    const account = opts.verify_account || opts.expected_account_id != null ? await resolveNativeAccount(opts.expected_account_id ?? null) : null;
     if (account && !account.id) return { ...account, state: "error" };
     const accountId = account?.id || null;
     const res = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`, accountId ? accountScope(accountId) : undefined);
@@ -1218,26 +1500,42 @@
     return { state: "ok", chat_id, title };
   }
 
+  // Match Control is_safe_control_id: UTF-8 bytes, Unicode whitespace/control,
+  // and path delimiters, not a guessed native project prefix.
+  function validProjectId(id) {
+    return typeof id === "string" && id.length > 0 && id !== "." && id !== ".." &&
+      new TextEncoder().encode(id).length <= 128 && !/[\p{Cc}\p{White_Space}\p{Cs}\/\\?#]/u.test(id);
+  }
+
   async function listProjects(opts = {}) {
-    const limit = Math.max(1, Math.min(100, Number(opts.limit) || DEFAULT_LIMIT));
+    // AppHost sidebar accepts at most 50; the internal name resolver asks
+    // for the maximum by omitting limit, while Control supplies its own default.
+    const limit = Math.max(1, Math.min(50, Number(opts.limit) || 50));
+    const account = await resolveNativeAccount(opts.expected_account_id ?? null);
+    if (!account.id) return { ...account, state: "error" };
     const cursor = opts.cursor ? `&cursor=${encodeURIComponent(opts.cursor)}` : "";
-    const res = await apiFetch(`/gizmos/snorlax/sidebar?conversations_per_gizmo=0${cursor}`);
-    if (!res.ok || !res.json) {
-      return backendFailure(res);
+    const res = await apiFetch(`/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=${limit}${cursor}`, accountScope(account.id));
+    if (!res.ok) return backendFailure(res, res.http_ok ? "project_list_invalid" : undefined);
+    if (!res.json) return backendFailure(res);
+    const items = res.json.items;
+    const next = res.json.cursor;
+    // Native sidebar uses the server limit and nullable cursor. Missing cursor
+    // is accepted only on a short page; an oversized page cannot be truncated.
+    if (!Array.isArray(items) || items.length > limit ||
+        (next === undefined && items.length === limit) ||
+        (next != null && (typeof next !== "string" || !next.trim()))) {
+      return backendFailure(res, "project_list_invalid", "invalid or truncated project page");
     }
-    if (!Array.isArray(res.json.items) ||
-        (res.json.cursor != null && typeof res.json.cursor !== "string")) {
-      return { state: "error", error: "project_list_invalid", detail: "invalid project page" };
+    const projects = [];
+    for (const item of items) {
+      const g = item?.gizmo?.gizmo || item?.gizmo || item;
+      const name = g?.display?.name || g?.name;
+      if (!validProjectId(g?.id) || typeof name !== "string" || !name.trim()) {
+        return backendFailure(res, "project_list_invalid", "invalid project item");
+      }
+      projects.push({ id: g.id, name, updated_at: g.updated_at || null });
     }
-    const projects = res.json.items.slice(0, limit).map((item) => {
-      const g = (item.gizmo && item.gizmo.gizmo) || item.gizmo || item;
-      return {
-        id: g.id || null,
-        name: (g.display && g.display.name) || g.name || "",
-        updated_at: g.updated_at || null,
-      };
-    });
-    return { state: "ok", projects, next_cursor: res.json.cursor || null };
+    return { state: "ok", account_id: account.id, projects, next_cursor: next ?? null };
   }
 
   async function readProject(opts = {}) {
@@ -1245,19 +1543,22 @@
     if (!project_id) {
       return { state: "error", error: "project_id_required", detail: "project_id is required" };
     }
+    const account = await resolveNativeAccount(opts.expected_account_id ?? null);
+    if (!account.id) return { ...account, state: "error" };
+    const scope = accountScope(account.id);
     if (opts.metadata_only) {
-      const res = await apiFetch(`/gizmos/${encodeURIComponent(project_id)}`);
+      const res = await apiFetch(`/gizmos/${encodeURIComponent(project_id)}`, scope);
       if (!res.ok || !res.json) return backendFailure(res);
       const gizmo = res.json.gizmo?.gizmo || res.json.gizmo;
       const name = gizmo?.display?.name || gizmo?.name;
       if (gizmo?.id !== project_id || typeof name !== "string" || !name) {
-        return { state: "error", error: "project_identity_unavailable" };
+        return backendFailure(res, "project_identity_unavailable", null);
       }
-      return { state: "ok", project_id, name };
+      return { state: "ok", account_id: account.id, project_id, name };
     }
     const cursor = opts.cursor ? `&cursor=${encodeURIComponent(opts.cursor)}` : "";
     const res = await apiFetch(
-      `/gizmos/${encodeURIComponent(project_id)}/conversations?limit=${Math.max(1, Math.min(100, Number(opts.limit) || DEFAULT_LIMIT))}${cursor}`
+      `/gizmos/${encodeURIComponent(project_id)}/conversations?limit=${Math.max(1, Math.min(100, Number(opts.limit) || DEFAULT_LIMIT))}${cursor}`, scope
     );
     if (!res.ok || !res.json) {
       return backendFailure(res);
@@ -1265,6 +1566,7 @@
     const items = Array.isArray(res.json.items) ? res.json.items : [];
     return {
       state: "ok",
+      account_id: account.id,
       project_id,
       chats: items.map((c) => ({
         id: c.id,
@@ -1281,6 +1583,8 @@
     if (!name) {
       return { state: "error", error: "project_name_required", detail: "non-empty name required" };
     }
+    const account = await resolveNativeAccount(opts.expected_account_id ?? null);
+    if (!account.id) return { ...account, state: "error" };
     const payload = {
       name,
       instructions: typeof opts.instructions === "string" ? opts.instructions : "",
@@ -1289,29 +1593,37 @@
         : {}),
     };
     const res = await apiFetch("/projects", {
-      method: "POST",
-      body: JSON.stringify(payload),
+      ...accountScope(account.id), method: "POST", body: JSON.stringify(payload),
     });
     if (!res.ok || !res.json) {
-      return backendFailure(res);
+      const failure = backendFailure(res, res.http_ok && !res.ok ? "project_create_unknown" : undefined);
+      // No automatic replay of a possibly committed creation. A subsequent
+      // get-or-create must first resolve the original name live.
+      return { ...failure, ...((res.status === 0 && res.error !== "local_rate_limit") || res.status >= 500 || res.http_ok
+        ? { creation_outcome: "unknown" } : {}) };
     }
-    if (res.json.error) {
-      return {
-        state: "error",
-        error: "project_create_failed",
-        detail: truncate(String(res.json.error), 512),
-      };
-    }
+    const unknown = detail => ({...backendFailure(res, "project_create_unknown", detail), creation_outcome: "unknown"});
     const g =
       (res.json.resource && res.json.resource.gizmo) ||
       res.json.gizmo ||
       res.json.resource ||
       res.json;
+    if (!validProjectId(g?.id)) {
+      return unknown("project creation returned no valid identity");
+    }
+    // Native create trims its input and consumes resource.gizmo.id. A missing
+    // name is not a contradiction, but any returned name must agree.
+    if ([g.display?.name, g.name].some(n => n != null &&
+        (typeof n !== "string" || n.trim() !== name))) {
+      return unknown("project creation returned a contradictory name");
+    }
     return {
       state: "ok",
-      project_id: g.id || null,
-      name: (g.display && g.display.name) || g.name || name,
+      account_id: account.id,
+      project_id: g.id,
+      name,
       memory_scope: g.memory_scope || null,
+      ...(res.retry_after ? {retry_after: res.retry_after} : {}),
     };
   }
 
@@ -1329,6 +1641,8 @@
       chat_id: turn.chatId,
       account_id: turn.accountId,
       project_id: turn.projectId,
+      selected_model: turn.model || null,
+      selected_effort: turn.thinkingEffort || null,
       user_message_id: turn.admissionGranted || turn.state === "rejected" ? turn.userMessageId : null,
       parent_message_id: turn.admissionGranted || turn.state === "rejected" ? turn.parentMessageId : null,
       message_id: turn.messageId,
@@ -1361,8 +1675,10 @@
     }
     const res = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`, scope);
     if (!res.ok || !res.json) return { ...backendFailure(res), state: "unknown", chat_id: chatId };
-    const head = res.json.mapping?.[res.json.current_node];
-    if (!head || ["in_progress", "finished_partial_completion"].includes(head.message?.status) &&
+    const current = res.json.current_node;
+    const head = mappedNode(res.json.mapping, current);
+    if (!head) return { ...backendFailure(res, "remote_head_unavailable", null), state: "unknown", chat_id: chatId };
+    if (["in_progress", "finished_partial_completion"].includes(head.message?.status) &&
         !terminalMessage(head.message)) {
       return { state: "unknown", chat_id: chatId, error: "remote_head_unavailable" };
     }
@@ -1394,15 +1710,21 @@
         return local || { state: "not_found", lane_id: laneId, chat_id: chatId };
       }
       const account = await resolveNativeAccount(origin.account_id);
-      const unknown = (error, retry_after) => ({ ...local, state: "unknown", lane_id: laneId, chat_id: origin.chat_id,
-        error, ...(retry_after ? { retry_after } : {}) });
-      if (account.id !== origin.account_id) return unknown(account.error || "pinned_account_mismatch", account.retry_after);
+      // Keep the original local snapshot intact, but replace its entire error
+      // projection with the current observation, including absent fields.
+      const { error: _error, detail: _detail, native_error_code: _nativeErrorCode,
+        retry_after: _retryAfter, ...localSnapshot } = local || {};
+      const unknown = (error, failure = {}) => ({ ...localSnapshot, state: "unknown", lane_id: laneId, chat_id: origin.chat_id,
+        error, ...(failure.detail != null ? {detail: failure.detail} : {}),
+        ...(failure.native_error_code ? {native_error_code: failure.native_error_code} : {}),
+        ...(failure.retry_after ? {retry_after: failure.retry_after} : {}) });
+      if (account.id !== origin.account_id) return unknown(account.error || "pinned_account_mismatch", account);
       const rd = await readyGraph(origin.chat_id, account.id);
       if (turn && isTerminalTurn(turn)) return turnSnapshot(turn);
       if (rd.state !== "ready" || (rd.graph.gizmo_id || null) !== (origin.project_id || null) ||
           (rd.graph.conversation_id && rd.graph.conversation_id !== origin.chat_id) ||
           [...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t))) {
-        return unknown(rd.error || "response_pending_unknown", rd.retry_after);
+        return unknown(rd.error || "response_pending_unknown", rd);
       }
       const proof = originalSegment(rd.graph, origin);
       if (!proof) return unknown("response_pending_unknown");
@@ -1426,7 +1748,7 @@
     if (local.some(t => t.state === "in_progress")) return { state: "busy", chat_id: chatId, generating: true };
     if (local.length) return { state: "unknown", chat_id: chatId, error: "response_pending_unknown" };
     if (opts.local_only) return { state: "not_found", chat_id: chatId };
-    const account = await resolveNativeAccount(opts.account_id || null);
+    const account = await resolveNativeAccount(opts.account_id ?? null);
     if (!account.id) return { ...account, state: "unknown", chat_id: chatId };
     const { graph, ...rd } = await readyGraph(chatId, account.id);
     if ([...activeTurns.values()].some(t => t.chatId === chatId && !isTerminalTurn(t))) {
@@ -1566,11 +1888,11 @@
       if (chatId) {
         const sameChat = [...activeTurns.values()].find(t => t.chatId === chatId && !isTerminalTurn(t));
         if (sameChat) {
+          const active = sameChat.state === "in_progress";
           return preErr({
-            state: "error",
-            error: "generation_already_active",
-            detail: "conversation already has an active response (cannot send to the currently generating chat; omit chat_id for a new chat or target a different chat_id)",
-            lane_id: sameChat.laneId,
+            error: active ? "generation_already_active" : "response_pending_unknown",
+            detail: active ? "conversation already has an active response" :
+              "conversation has an unresolved original response; observe the original operation before a successor",
             chat_id: chatId,
           });
         }
@@ -1589,8 +1911,9 @@
     };
     const initialBlock = blockedLane();
     if (initialBlock) return initialBlock;
-    let resolveDone;
+    let resolveDone, resolveAdmission;
     const donePromise = new Promise(resolve => { resolveDone = resolve; });
+    const admissionPromise = new Promise(resolve => { resolveAdmission = resolve; });
     turn = {
       dispatched: false,
       laneId, chatId, admissionToken,
@@ -1636,8 +1959,8 @@
       });
     }
 
-    const expectedAccountId = typeof opts.expected_account_id === "string" && opts.expected_account_id.trim() || null;
-    const resolved = await resolveNativeAccount(expectedAccountId, !candidate && (opts.verify_identity === true || !!expectedAccountId));
+    const expectedAccountId = opts.expected_account_id ?? null;
+    const resolved = await resolveNativeAccount(expectedAccountId);
     if (!resolved.id) return preErr(resolved);
     const dispatchAccountId = resolved.id;
 
@@ -1646,6 +1969,7 @@
     let parentMessageId = candidate ? candidate.parent_message_id : newUuid();
     let missedRemoteSyncText = "";
     let syncedRemoteNode = null;
+    let priorSelection = {};
 
     // Resolve the live server `current_node` on continuations so turns sent from
     // ChatGPT Web/Mobile App between Codex TUI turns are never forked/orphaned,
@@ -1657,24 +1981,21 @@
           : null;
       const convRes = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`, accountScope(dispatchAccountId));
       if (!convRes.ok || !convRes.json) {
-        return preErr({
-          ...backendFailure(convRes),
-          detail: convRes.text || "failed to load target conversation",
-        });
+        return preErr(backendFailure(convRes));
       }
       const remoteNode =
         typeof convRes.json.current_node === "string" && convRes.json.current_node
           ? convRes.json.current_node
           : null;
       if (!remoteNode || (convRes.json.conversation_id && convRes.json.conversation_id !== chatId)) {
-        return preErr({
-          state: "error",
-          error: "remote_head_unavailable",
-          detail: "target conversation current_node is missing",
-          chat_id: chatId,
-        });
+        return preErr({ ...backendFailure(convRes, "remote_head_unavailable",
+          "target conversation current_node is missing"), chat_id: chatId });
       }
-      const headMessage = convRes.json.mapping?.[remoteNode]?.message;
+      const head = mappedNode(convRes.json.mapping, remoteNode);
+      if (!head) {
+        return preErr(backendFailure(convRes, "remote_head_unavailable", "selected conversation head is absent from its graph"));
+      }
+      const headMessage = head.message;
       if (["in_progress", "finished_partial_completion"].includes(headMessage?.status) && !terminalMessage(headMessage)) {
         return preErr({
           state: "error",
@@ -1691,13 +2012,11 @@
           current_node: remoteNode,
         });
       }
-      if ((opts.strict_project || candidate || (expectedAccountId && projectId)) &&
+      if ((opts.strict_project || candidate || projectId) &&
           (convRes.json.gizmo_id || null) !== projectId) {
         return preErr({ state: "error", error: "pinned_project_mismatch", detail: "target conversation belongs to a different project" });
       }
-      if (!convRes.json.mapping?.[remoteNode]) {
-        return preErr({ error: "remote_head_unavailable", detail: "selected conversation head is absent from its graph" });
-      }
+      priorSelection = graphSelection(convRes.json);
       if (!candidate) {
         parentMessageId = remoteNode;
         if (!projectId && typeof convRes.json.gizmo_id === "string" && convRes.json.gizmo_id) {
@@ -1734,12 +2053,9 @@
       }
     }
 
-    const modelSlug =
-      typeof opts.model === "string" && opts.model.trim() ? opts.model.trim() : "auto";
-    const rawEffort =
-      typeof opts.reasoning_effort === "string" && opts.reasoning_effort.trim()
-        ? opts.reasoning_effort.trim()
-        : null;
+    const selection = await selectModel(opts, priorSelection, chatId, dispatchAccountId, projectId);
+    if (selection.error) return preErr(selection);
+    const {model: modelSlug, effort: rawEffort} = selection;
     const normalizedEffort = normalizeThinkingEffort(modelSlug, rawEffort);
     if (!normalizedEffort.ok) {
       return preErr({
@@ -1791,7 +2107,7 @@
 
     if (isTerminalTurn(turn)) return turnSnapshot(turn);
     Object.assign(turn, {
-      accountId: dispatchAccountId, projectId, model: modelSlug, parentMessageId,
+      accountId: dispatchAccountId, projectId, model: modelSlug, thinkingEffort, parentMessageId,
       userMessageId: candidate
         ? [...wireMessages].reverse().find(m => m.author?.role === "user" && !m.metadata?.is_visually_hidden_from_conversation)?.id
         : userMsgId,
@@ -1828,6 +2144,7 @@
         turn.admissionAck = () => {
           cleanup();
           turn.admissionGranted = true;
+          resolveAdmission();
           resolve();
           if (!chatId && turn.chatId) emitIdentity({ kind: "conversation_identity", chat_id: turn.chatId });
         };
@@ -1884,17 +2201,84 @@
     };
 
     const preserveText = opts.preserve_text === true;
-    const utf8Bytes = (str) => new TextEncoder().encode(str).byteLength;
-    const latestAnswers = new Map(); // msgKey -> { id, msgKey, text }
-    const messageEvidence = new Map(); // message ID -> ordered, latest native outcome evidence
-    const joinedAnswer = (liveOnly = false) => Array.from(new Set(
-      Array.from(latestAnswers.values()).filter((a) => !liveOnly || a.visibleFinal).map((a) => a.text)
-    )).join("\n\n");
+    // One bounded ordered owner per native ID: outcome evidence, effective
+    // placement and the latest eligible public answer (never raw content).
+    const messageEvidence = new Map();
+    // Local placement fallback, not a read of the native selected head.
+    let placementTail = turn.userMessageId;
+    const orderedAnswers = (entries, liveOnly = false) => Array.from(entries)
+      .flatMap(([id, e]) => e.answer && (!liveOnly || e.answer.visibleFinal)
+        ? [{ id: `answer:${id}`, msgKey: id, text: e.answer.text }] : []);
+    // A PF placeholder is placement-only, not an observed message. Any
+    // observed child still attached to it must fail the original-anchor proof.
+    const observedEvidence = () => [...messageEvidence.entries()].filter(([, e]) => !e.placeholder);
+    const originalEntries = entries => {
+      const boundary = entries.findIndex(([, e]) => e.publicUser);
+      return boundary < 0 ? entries : entries.slice(0, boundary);
+    };
+    const ancestryConsistent = (entries, allowResumedEnd = true) => {
+      const resumed = allowResumedEnd && entries.find(([, e]) => e.terminal && e.streamEndChild);
+      let predecessor = turn.userMessageId, resumedQualified = false;
+      for (const [id, e] of entries) {
+        if (!id || !e.parent) return false;
+        if (e.parent !== predecessor) {
+          // The exact-stream exception is tied to the still-qualified end
+          // and its original inferred child, not a permanent ignored edge.
+          if (resumed && id === resumed[1].streamEndChild && e.parent === resumed[0] &&
+              !e.parentKnown && !resumed[1].parentKnown && resumed[1].parent === predecessor) {
+            resumedQualified = true;
+          } else if (!resumedQualified || id !== resumed[0]) return false;
+        }
+        predecessor = id;
+      }
+      return true;
+    };
+    const linearPlacementOrder = entries => {
+      // Derive a linear placement only from the single evidence owner.
+      // Forks, cycles and disconnected nodes have no qualified ordering.
+      const children = new Map();
+      for (const [id, e] of entries) {
+        if (!e.parent || children.has(e.parent)) return null;
+        children.set(e.parent, id);
+      }
+      const ordered = [];
+      let parent = turn.userMessageId;
+      while (children.has(parent) && ordered.length < entries.length) {
+        const id = children.get(parent);
+        ordered.push([id, messageEvidence.get(id)]);
+        parent = id;
+      }
+      if (ordered.length !== entries.length || children.has(parent)) return null;
+      return ordered;
+    };
+    const qualifyPlacementOrder = () => {
+      const ordered = linearPlacementOrder(observedEvidence());
+      if (!ordered) return;
+      const placeholders = [...messageEvidence.entries()].filter(([, e]) => e.placeholder);
+      messageEvidence.clear();
+      for (const [id, e] of ordered) messageEvidence.set(id, e);
+      for (const [id, e] of placeholders) messageEvidence.set(id, e);
+    };
+    const originalProjection = () => {
+      let entries = observedEvidence();
+      const laterUser = entries.some(([, e]) => e.publicUser);
+      // The resumed-end exception is exact-stream evidence, not native
+      // placement. A public successor requires actual placement immediately,
+      // for both the revisable draft and completion, without destroying the
+      // still-qualified no-boundary stream order on a visibility revision.
+      if (laterUser) entries = linearPlacementOrder(entries);
+      return {
+        anchored: entries !== null && ancestryConsistent(entries, !laterUser),
+        entries: entries ? originalEntries(entries) : [],
+        laterUser,
+      };
+    };
     let lastLiveAnswer = "";
     const publishAnswerSnapshot = () => {
       if (preserveText || opts.push_events !== true) return;
-      const joined = joinedAnswer(true);
-      const text = utf8Bytes(joined) <= MAX_FINAL_BYTES ? joined : "";
+      const projection = originalProjection();
+      const text = projection.anchored
+        ? boundedAnswerText(orderedAnswers(projection.entries, true).map(a => a.text)) ?? "" : "";
       if (text === lastLiveAnswer) return;
       lastLiveAnswer = text;
       emitStream(text ? {
@@ -1903,7 +2287,11 @@
       } : { kind: "item_remove", item_id: "answer:live" });
     };
     const removeAnswer = (key) => {
-      if (latestAnswers.delete(key) && lastLiveAnswer) publishAnswerSnapshot();
+      const entry = messageEvidence.get(key);
+      if (entry?.answer) {
+        entry.answer = null;
+        if (lastLiveAnswer) publishAnswerSnapshot();
+      }
     };
     const releasedCommentary = new Set();
 
@@ -1917,9 +2305,9 @@
         streamable: Boolean(item.streamable),
       });
 
-    const removeDraft = (item) => {
+    const removeDraft = (item, commitStreamable = true) => {
       if (!item || item.committed) return;
-      if (item.streamable) {
+      if (item.streamable && commitStreamable) {
         item.committed = true;
         if (item.kind === "reasoning_summary") noteCommittedReasoning(item.text);
         publishProgress(item);
@@ -1970,24 +2358,179 @@
     const recordMessage = (msg) => {
       if (!msg || typeof msg !== "object" || isTerminalTurn(turn)) return;
       const id = typeof msg.id === "string" && msg.id ? msg.id : null;
+      const rawHint = msg.metadata?.parent_id ?? msg.metadata?.parentId;
+      const hint = typeof rawHint === "string" && rawHint ? rawHint : null;
+      // Submitted input IDs are known placement nodes, never observed
+      // post-anchor evidence. An ordinary revision must retain the submitted
+      // role and its exact lineage edge, including earlier bundle members.
+      const submittedIndex = requestPayload.messages.findIndex(m => m.id === id);
+      if (submittedIndex >= 0) {
+        const submitted = requestPayload.messages[submittedIndex];
+        const predecessor = requestPayload.messages[submittedIndex - 1]?.id ?? turn.parentMessageId;
+        if (msg.author?.role !== submitted.author.role || incompleteMessage(msg) ||
+            isPublicUser(msg) !== isPublicUser(submitted) ||
+            (id === turn.userMessageId && !isPublicMessage(msg)) ||
+            (hint !== null && (hint === id || hint !== predecessor))) {
+          messageEvidence.set(null, { incomplete: "unresolved" });
+          publishAnswerSnapshot();
+        }
+        return;
+      }
+      // The original parent is also pre-anchor. PF retains its former
+      // edge on a hint-less revision; its own predecessor is not proved by
+      // the original input bundle. Never infer a post-anchor slot for it.
+      if (id === turn.parentMessageId) {
+        if (hint !== null) {
+          messageEvidence.set(null, { incomplete: "unresolved" });
+          publishAnswerSnapshot();
+        }
+        return;
+      }
       if (!id || (!messageEvidence.has(id) && messageEvidence.size >= 4096)) {
-        messageEvidence.set(null, { incomplete: true });
-      } else {
-        const evidence = completionEvidence(msg);
-        const previous = messageEvidence.get(id);
-        // Changed completion evidence can finish a resumed message after
-        // intervening commentary. Repeated evidence cannot reorder it.
-        if (!previous || previous.terminal !== evidence.terminal ||
-            previous.incomplete !== evidence.incomplete || previous.hidden !== evidence.hidden ||
-            previous.assistant !== evidence.assistant) {
-          messageEvidence.delete(id);
-          messageEvidence.set(id, evidence);
+        messageEvidence.set(null, { incomplete: "unresolved" });
+        publishAnswerSnapshot();
+        return;
+      }
+      const evidence = completionEvidence(msg);
+      const previous = messageEvidence.get(id);
+      // Qualify an original-lane hint only when its target is available now.
+      // PF ignores unavailable hints on anchored non-input nodes; the same
+      // hint can later change their effective parent.
+      const knownHint = hint !== null && (messageEvidence.has(hint) ||
+        hint === turn.parentMessageId || requestPayload.messages.some(m => m.id === hint));
+      // PF's merged-continuation guard takes precedence over a usable hint.
+      // Keep only the qualifying continuation ID of the latest parent revision,
+      // not a second copy of the message or graph.
+      const metadata = msg.metadata;
+      const fragment = metadata?.is_message_fragment === true &&
+        metadata?.is_visually_hidden_from_conversation === true;
+      const currentParent = messageEvidence.get(previous?.parent);
+      const matchingFragment = previous?.parent && fragment &&
+        metadata.merged_message_id === previous.parent;
+      const keepMergedParent = matchingFragment &&
+        (currentParent?.mergedContinuation === id ||
+          ((!currentParent || currentParent.placeholder) && previous.parent !== turn.userMessageId));
+      // A known placement-only placeholder has no qualified former message.
+      // Do not infer re-anchoring of a fragment whose old merged parent is
+      // unobserved; an exact matching guard cannot be excluded there.
+      const unobservedFormerParent = previous?.placeholder || previous?.unobservedFormerParent;
+      const uncertainPlaceholder = unobservedFormerParent && (!knownHint ||
+        (fragment && metadata.merged_message_id && metadata.merged_message_id !== turn.userMessageId));
+      const appliedHint = !keepMergedParent && !uncertainPlaceholder &&
+        hint !== null && (knownHint || (previous && !previous.parent));
+      // PF preserves a new developer's raw parent (including null) and a
+      // new user's non-null raw parent even when that target is unavailable.
+      const rawParentRequired = msg.author?.role === "developer" ||
+        (msg.author?.role === "user" && hint !== null);
+      let parent = appliedHint ? hint : previous ? previous.parent :
+        rawParentRequired ? hint : placementTail;
+      let usedRawHint = !previous && rawParentRequired && hint !== null;
+      // A new node cannot use a fallback descending from its own ID, even
+      // when that ID was previously only a dangling raw parent hint.
+      if (!previous && !appliedHint && !rawParentRequired) {
+        for (let cursor = parent, remaining = messageEvidence.size + 1;
+             cursor && remaining-- > 0; cursor = messageEvidence.get(cursor)?.parent) {
+          if (cursor === id) { parent = hint; usedRawHint = hint !== null; break; }
         }
       }
+      const parentKnown = Boolean(appliedHint || keepMergedParent ||
+        previous?.parentKnown || usedRawHint);
+      const reparent = previous && parent !== previous.parent;
+      const explicitEnd = msg.end_turn === true &&
+        ["finished_successfully", "finished_partial_completion"].includes(msg.status);
+      const continuation = metadata?.continuation_message_id;
+      const mergedContinuation = explicitEnd && metadata?.is_merged_message === true &&
+        typeof continuation === "string" && continuation &&
+        Array.isArray(metadata.source_message_ids) && metadata.source_message_ids.includes(continuation)
+        ? continuation : null;
+      const revokedEnd = previous?.streamEndChild && !explicitEnd;
+      let streamEndChild = appliedHint || keepMergedParent || revokedEnd ? null : previous?.streamEndChild ?? null;
+      const resumedTerminal = previous && !previous.placeholder && !previous.explicitEnd && evidence.terminal;
+      // PF may create a message-less parent when an existing null-parent
+      // node gets an unavailable hint. Retain that unresolved placement in
+      // this owner, so a later hint-less update of the placeholder cannot
+      // become a new inferred child of the local fallback.
+      if (uncertainPlaceholder && hint !== null && !knownHint) {
+        // The unavailable target may itself become a placeholder, or the
+        // native hint may be ignored on an unobserved non-null former edge.
+        // Neither possibility establishes a qualified subsequent placement.
+        messageEvidence.set(null, { incomplete: "unresolved" });
+      }
+      if (previous && !previous.parent && appliedHint && !knownHint) {
+        if (messageEvidence.size >= 4096) {
+          messageEvidence.set(null, { incomplete: "unresolved" });
+          publishAnswerSnapshot();
+          return;
+        }
+        messageEvidence.set(hint, { placeholder: true, parent: null, parentKnown: true });
+      }
+      const resolvesDangling = !previous &&
+        [...messageEvidence.values()].some(e => e.parent === id);
+      if (!previous) {
+        if (msg.author?.role !== "developer" || parent) placementTail = id;
+      } else if (reparent) {
+        // PF rotates the actual immediate child on the path to a descendant,
+        // even when a repeated raw hint becomes newly effective. Walk only
+        // bounded observed parents, never invent an external graph.
+        for (let cursor = parent, remaining = messageEvidence.size;
+             cursor !== id && remaining-- > 0;) {
+          const child = messageEvidence.get(cursor);
+          if (!child) break;
+          if (child.parent === id) {
+            child.parent = previous.parent;
+            child.parentKnown = true;
+            child.streamEndChild = null;
+            placementTail = id;
+            break;
+          }
+          cursor = child.parent;
+        }
+      } else if (resumedTerminal && !hint && !parentKnown) {
+        const entries = observedEvidence();
+        // Keep the exact-stream resumed-end rule, not an invented PF rotation.
+        // It may bypass only the two inferred edges disrupted by moving this
+        // slot; a prior contradictory placement or known edge is not erased.
+        if (entries.at(-1)?.[0] !== id && ancestryConsistent(entries, false)) {
+          const next = entries[entries.findIndex(([key]) => key === id) + 1];
+          if (next?.[1].parent === id && !next[1].parentKnown) {
+            streamEndChild = next[0];
+            messageEvidence.delete(id);
+          }
+        }
+      }
+      // Eligibility/text/hidden revisions preserve the existing source slot
+      // and effective parent. A later known hint requalifies its actual edge.
+      messageEvidence.set(id, { ...evidence, parent, parentKnown, streamEndChild, explicitEnd,
+        mergedContinuation, unobservedFormerParent: Boolean(uncertainPlaceholder), answer: previous?.answer ?? null });
+      if (reparent || revokedEnd || resolvesDangling) qualifyPlacementOrder();
+      const placementChanged = reparent || revokedEnd || resolvesDangling ||
+        Boolean(previous?.publicUser) !== evidence.publicUser ||
+        (!previous && lastLiveAnswer) || (previous &&
+          (previous.parentKnown !== parentKnown || previous.streamEndChild !== streamEndChild ||
+            (streamEndChild && previous.terminal !== evidence.terminal)));
+      projectMessage(msg, id);
+      // Reproject after every relevant boundary/placement revision, even
+      // when the previous snapshot was empty or projection returned early.
+      if (placementChanged || (messageEvidence.has(null) && lastLiveAnswer)) publishAnswerSnapshot();
+    };
+
+    const projectMessage = (msg, msgKey) => {
       const content = msg.content;
       const contentType = content?.content_type;
-      const msgKey = String(msg.id || turn.messageId || `anon_${turn.items.size}`);
       const msgCommitted = isMessageCommitted(msg);
+
+      if (msg.author?.role === "assistant" && !isPublicMessage(msg)) {
+        removeAnswer(msgKey);
+        // An excluded revision must not be promoted from an existing draft.
+        // Already published, committed progress is append-only (Stage 3).
+        for (const item of turn.items.values()) {
+          if (["mcp", "analysis", "recap", "commentary", "thought"].some(k => item.id === `${k}:${msgKey}`) ||
+              ["thought", "title"].some(k => item.id.startsWith(`${k}:${msgKey}:`))) {
+            removeDraft(item, false);
+          }
+        }
+        return;
+      }
 
       const mcpProgress = extractMcpProgressLabel(msg);
       if (mcpProgress) {
@@ -2068,26 +2611,21 @@
         removeAnswer(msgKey);
         return;
       }
-      const raw = extractRawPartsText(msg);
-      if (raw === null || !raw.trim()) {
+      if (isCommentaryMessage(msg)) {
         removeAnswer(msgKey);
+        const raw = extractRawPartsText(msg);
+        if (raw?.trim()) upsertProgressItem(`commentary:${msgKey}`, "commentary", raw, msgCommitted, false);
         return;
       }
-      const isCommentary =
-        msg.channel === "commentary" ||
-        msg.metadata?.is_thinking_preamble_message === true ||
-        msg.status === "finished_partial_completion" ||
-        (msg.status === "finished_successfully" && msg.end_turn === false);
-      if (isCommentary) {
+      const raw = publicAnswerText(msg);
+      if (raw === null) {
         removeAnswer(msgKey);
-        upsertProgressItem(`commentary:${msgKey}`, "commentary", raw, msgCommitted, false);
         return;
       }
       // Publish revisable visible snapshots; remote settlement remains authoritative.
-      latestAnswers.set(msgKey, {
-        id: `answer:${msgKey}`, msgKey, text: raw,
-        visibleFinal: msg.channel === "final" || msgCommitted,
-      });
+      messageEvidence.get(msgKey).answer = {
+        text: raw, visibleFinal: msg.channel === "final" || msgCommitted,
+      };
       if (!msgCommitted || lastLiveAnswer) publishAnswerSnapshot();
     };
 
@@ -2153,7 +2691,7 @@
       },
     };
 
-    const settleItems = () => {
+    const settleItems = (evidence, proof) => {
       for (const item of Array.from(turn.items.values())) {
         if (!item.committed && item.kind !== "answer") {
           item.committed = true;
@@ -2161,27 +2699,16 @@
           publishProgress(item);
         }
       }
-      const rawAnswers = Array.from(latestAnswers.values()).filter((a) => a.text && a.text.trim());
+      const rawAnswers = orderedAnswers(proof.index >= 0 ? evidence.slice(0, proof.index + 1) : evidence);
+      const joined = boundedAnswerText(rawAnswers.map(a => a.text));
       let finalAnswerItems = [];
-      if (rawAnswers.length > 0) {
-        if (preserveText) {
-          const totalBytes = rawAnswers.reduce((sum, a) => sum + utf8Bytes(a.text), 0);
-          if (totalBytes > MAX_FINAL_BYTES) {
-            turn.error = { code: "native_content_bound", detail: "final answer exceeds 1 MiB UTF-8 limit" };
-          } else {
-            finalAnswerItems = rawAnswers.map((a) => ({ id: a.id, kind: "answer", text: a.text, committed: true }));
-            turn.messageId = rawAnswers[rawAnswers.length - 1].msgKey;
-          }
-        } else {
-          const joined = joinedAnswer();
-          const lastKey = rawAnswers[rawAnswers.length - 1].msgKey;
-          if (utf8Bytes(joined) > MAX_FINAL_BYTES) {
-            turn.error = { code: "native_content_bound", detail: "final answer exceeds 1 MiB UTF-8 limit" };
-          } else {
-            finalAnswerItems = [{ id: rawAnswers[0].id, kind: "answer", text: joined, committed: true }];
-            turn.messageId = lastKey;
-          }
-        }
+      if (joined === null) {
+        turn.error = { code: "native_content_bound", detail: "final answer exceeds 1 MiB UTF-8 limit" };
+      } else if (rawAnswers.length > 0) {
+        finalAnswerItems = preserveText
+          ? rawAnswers.map(a => ({ id: a.id, kind: "answer", text: a.text, committed: true }))
+          : [{ id: rawAnswers[0].id, kind: "answer", text: joined, committed: true }];
+        turn.messageId = rawAnswers.at(-1).msgKey;
       }
       for (const ans of finalAnswerItems) {
         turn.items.set(ans.id, ans);
@@ -2235,18 +2762,21 @@
         onComplete: (result) => {
           if (isTerminalTurn(turn) || turn.error?.code === "native_chat_changed") return;
           const exactEnd = turn.admissionGranted && result?.reason === "done" && turn.chatId;
-          const proof = exactEnd && consistentCompletion([...messageEvidence.values()], true);
+          const { entries: evidence, anchored, laterUser } = originalProjection();
+          const proof = exactEnd && anchored && consistentCompletion(evidence.map(([, value]) => value), !laterUser);
           if (!proof) {
             turn.finish("unknown", turn.error || { code: "completion_outcome_unknown", detail: "native completion lacks consistent terminal evidence" });
             return;
           }
           if (proof.state === "stopped") {
+            turn.messageId = evidence[proof.index][0];
             turn.finish("stopped");
             return;
           }
           turn.error = null;
           observeUsage(result?.usage);
-          settleItems();
+          settleItems(evidence, proof);
+          if (proof.index >= 0) turn.messageId = evidence[proof.index][0];
           turn.finish("settled", turn.error);
         },
         onError: transportFailure,
@@ -2271,6 +2801,13 @@
       }
     }
 
+    // A native stream handle can precede the awaited first-dispatch hook.
+    // Control's progress wait starts only after admission or an outcome;
+    // the existing CDP request deadline still bounds the whole exchange.
+    // Returning in_progress without admission would discard the ACK route.
+    if (turn.state === "in_progress" && !turn.admissionGranted) {
+      await Promise.race([admissionPromise, donePromise]);
+    }
     const waitMs = Math.max(0, Math.min(300000, Number(opts.wait_ms ?? 30000)));
     if (opts.push_events) {
       await turn.donePromise;
@@ -2321,53 +2858,72 @@
     });
   }
 
-  async function resolveChatGptAccounts(preferredAccountId) {
-    const accounts = [];
-    let ordering = [];
+  async function accountMemberships() {
     const check = await apiFetch(accountCheckPath);
-    if (check.ok && check.json && typeof check.json === "object") {
-      if (Array.isArray(check.json.account_ordering)) {
-        ordering = check.json.account_ordering.filter((x) => typeof x === "string" && x);
+    const invalid = () => ({accounts: [], ordering: [], error: backendFailure(check,
+      "account_membership_invalid", "native membership inventory is incomplete or inconsistent")});
+    if (!check.ok) return {accounts: [], ordering: [], error: backendFailure(check)};
+    const record = value => value && typeof value === "object" && !Array.isArray(value);
+    const map = check.json?.accounts;
+    const ordering = check.json?.account_ordering === undefined ? [] : check.json.account_ordering;
+    if (!record(map) || !Array.isArray(ordering) ||
+        new Set(ordering).size !== ordering.length ||
+        ordering.some(id => !validAccountId(id) || !Object.hasOwn(map,id))) return invalid();
+    const accounts = [];
+    for (const [key, entry] of Object.entries(map)) {
+      const acc = entry?.account;
+      if (!record(entry) || !record(acc) ||
+          (acc.account_id != null && !validAccountId(acc.account_id)) ||
+          (acc.is_deactivated !== undefined && typeof acc.is_deactivated !== "boolean") ||
+          (entry.can_access_with_session !== undefined && typeof entry.can_access_with_session !== "boolean")) return invalid();
+      if (key === "default") {
+        // Native inventory's default is an alias, never a candidate pin.
+        if (acc.account_id != null && !Object.hasOwn(map,acc.account_id)) return invalid();
+        continue;
       }
-      const map = check.json.accounts && typeof check.json.accounts === "object" ? check.json.accounts : {};
-      for (const [key, entry] of Object.entries(map)) {
-        if (key === "default" || !entry || typeof entry !== "object") continue;
-        const acc = entry.account && typeof entry.account === "object" ? entry.account : {};
-        const id = acc.account_id || key;
-        if (!id || typeof id !== "string") continue;
-        accounts.push({
-          id,
-          name: acc.name || null,
-          structure: acc.structure || null,
-          plan_type: acc.plan_type || (entry.entitlement && entry.entitlement.subscription_plan) || null,
-          is_deactivated: Boolean(acc.is_deactivated),
-        });
-      }
+      if (!validAccountId(key) || (acc.account_id != null && acc.account_id !== key)) return invalid();
+      accounts.push({
+        id: key,
+        name: acc.name || null,
+        structure: acc.structure || null,
+        plan_type: acc.plan_type || entry.entitlement?.subscription_plan || null,
+        is_deactivated: acc.is_deactivated === true,
+        can_access_with_session: entry.can_access_with_session,
+      });
     }
-    const explicit =
-      typeof preferredAccountId === "string" && preferredAccountId.trim()
-        ? preferredAccountId.trim()
-        : null;
-    const selected =
-      explicit ||
-      ordering.find((id) => accounts.some((a) => a.id === id && !a.is_deactivated)) ||
-      (accounts.find((a) => !a.is_deactivated) && accounts.find((a) => !a.is_deactivated).id) ||
-      cachedAccountId ||
-      null;
-    return { accountId: selected, accounts, ordering };
+    return {accounts, ordering};
   }
 
-  async function verifiedNativeAccountForUser(userId) {
-    // Membership and ordering alone do not identify the AppHost account.
-    const { accounts } = await resolveChatGptAccounts();
-    const candidates = new Set(accounts.filter(account => !account.is_deactivated).map(account => account.id));
-    const verified = (await Promise.all(Array.from(candidates, async id => {
-      const scoped = await apiFetch("/me", {
-        headers: { "X-OpenAI-Expected-Account-Id": id },
-      });
-      return scoped.ok && scoped.json?.id === userId ? id : null;
-    }))).filter(Boolean);
-    return verified.length === 1 ? verified[0] : null;
+  async function resolveChatGptAccounts(preferredAccountId) {
+    const explicit = typeof preferredAccountId === "string" && preferredAccountId.trim();
+    const memberships = await accountMemberships();
+    const resolved = explicit ? {id: explicit} : await resolveNativeAccount(null, null, memberships);
+    const {accounts, ordering} = memberships;
+    return {accountId: resolved.id || null, accounts, ordering, error: resolved.id ? null : resolved};
+  }
+
+  async function verifiedNativeAccountForUser(userId, memberships) {
+    // Membership/order proves neither active account nor a negative identity.
+    const { accounts, error } = memberships || await accountMemberships();
+    if (error) return error;
+    const candidates = accounts.filter(account => !account.is_deactivated && account.can_access_with_session !== false);
+    const results = await Promise.all(candidates.map(async ({id}) => {
+      const scoped = await apiFetch("/me", accountScope(id));
+      return {id, scoped};
+    }));
+    const limited = results.find(({scoped}) => !scoped.ok && (scoped.status === 429 || scoped.retry_after));
+    if (limited) return backendFailure(limited.scoped);
+    const verified = [];
+    for (const {id, scoped} of results) {
+      // Only the AppHost's typed pre-request guard proves a nonmatching pin.
+      if (!scoped.ok && scoped.status === 409 && scoped.native_error_code === "account_changed") continue;
+      if (!scoped.ok) return backendFailure(scoped);
+      if (scoped.json?.id !== userId || (scoped.json.account_id != null && scoped.json.account_id !== id)) {
+        return backendFailure(scoped, "pinned_account_unavailable", "scoped account identity is missing or inconsistent");
+      }
+      verified.push(id);
+    }
+    return {id:verified.length === 1 ? verified[0] : null};
   }
 
   function connectorHeaders(accountId, sku) {
@@ -2471,7 +3027,8 @@
   }
 
   async function listConnectors(opts = {}) {
-    const { accountId, accounts } = await resolveChatGptAccounts(opts.account_id);
+    const { accountId, accounts, error } = await resolveChatGptAccounts(opts.account_id);
+    if (error) return {state: "error", ...error};
     const sku = typeof opts.sku === "string" && opts.sku.trim() ? opts.sku.trim() : "CONNECTOR_SETTING";
     const headers = connectorHeaders(accountId, sku);
 
@@ -2583,7 +3140,8 @@
       return { state: "error", error: "invalid_tunnel_id", detail: "tunnel_id must match tunnel_[xxxx_]<32-alnum>" };
     }
 
-    const { accountId } = await resolveChatGptAccounts(opts.account_id);
+    const { accountId, error } = await resolveChatGptAccounts(opts.account_id);
+    if (error) return {state: "error", ...error};
     const sku = typeof opts.sku === "string" && opts.sku.trim() ? opts.sku.trim() : "CONNECTOR_SETTING";
     const headers = connectorHeaders(accountId, sku);
 
@@ -2738,7 +3296,8 @@
     if (!connectorId) {
       return { state: "error", error: "connector_id_required", detail: "connector_id is required" };
     }
-    const { accountId } = await resolveChatGptAccounts(opts.account_id);
+    const { accountId, error } = await resolveChatGptAccounts(opts.account_id);
+    if (error) return {state: "error", ...error};
     const sku = typeof opts.sku === "string" && opts.sku.trim() ? opts.sku.trim() : "CONNECTOR_SETTING";
     const headers = connectorHeaders(accountId, sku);
 

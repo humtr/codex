@@ -111,15 +111,90 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     `eof`/`aborted` or an unrecognized reason alone does not. Require consistent
     original identity and positive terminal evidence, not a callback name.
     Use one ordered completion-evidence predicate for live and recovered
-    outcomes. Track bounded metadata by message ID in the original lane;
-    changed completion evidence takes its latest position, unchanged
-    repeated evidence cannot reorder it, and distinct unresolved evidence
-    cannot be overwritten. Reject visible evidence after a terminal and
-    contradictory terminals. Exact native done may supply the end evidence;
-    a recovered graph requires an explicit terminal. Both callbacks
+    outcomes. Track bounded outcome evidence and eligible public answers in
+    one ordered native-message-ID owner in the original lane. Visibility,
+    text and nonterminal revisions retain the original slot. A newly
+    explicit resumed terminal without a parent hint can take the latest
+    position for exact-stream evidence only from consistent observed placement
+    (reinclusion of an already ended record does not). This end ordering
+    may bypass the affected inferred edges, not change effective parents or
+    override known edges. An anchored non-input node ignores an unavailable
+    parent hint at that update; an ignored hint is not retroactive. A new
+    non-input developer may have a null or unavailable parent; a new
+    non-input user retains a non-null raw parent even when unavailable.
+    An existing null-parent node may refer to a message-less placeholder.
+    Neither qualifies an original-anchor edge; an actual later anchored
+    placement can qualify it. Placement-only placeholders are not observed
+    outcome messages. Never infer their parent from callback order. A further
+    unavailable hint while a placeholder's former edge is unqualified leaves
+    unresolved placement evidence rather than assuming another native node.
+    A matching native merged-continuation fragment retains its current
+    merged parent ahead of any conflicting hint. Qualify the guard from
+    the latest explicit successful/partial merged end, continuation/source
+    IDs and matching hidden fragment metadata; unobserved parent metadata
+    cannot establish a contradictory replacement edge.
+    Compare a usable hint with the effective parent, including a child
+    rotated to its former parent's parent. A repeated raw hint can therefore
+    qualify a new placement. Derive a linear order from the same bounded
+    owner only when every observed effective parent establishes one chain
+    from the original user; null, unavailable or disconnected edges cannot
+    prove ancestry. An unchanged effective edge does not reorder it.
+    Contradictory observed ancestry or distinct unresolved evidence prevents
+    live settlement; callback order and the local placement fallback do not
+    prove arbitrary selected-graph ancestry.
+    A successfully completed tool result carrying an error is an item outcome, not an unresolved turn: it is consistent only
+    with a subsequent explicit terminal in the same original segment. It
+    cannot itself prove termination or use native done as a substitute for
+    that terminal. Both live and recovered outcomes end the original segment
+    at the next non-hidden user, using the latest visibility of that ID.
+    Submitted input IDs are known placement nodes, not post-anchor
+    evidence. An ordinary revision of any submitted input must retain its
+    role, public-user classification and exact submitted predecessor when
+    a parent hint is supplied; the original user must remain publicly
+    eligible. An unqualified revision leaves unresolved evidence; it
+    cannot supply an answer or be silently discarded to prove completion.
+    The known original parent is likewise pre-anchor: a hint-less ordinary
+    revision never becomes response evidence or advances local placement.
+    Its own predecessor is not qualified by the submitted input bundle;
+    an explicit parent hint leaves unresolved evidence and retracts the
+    draft rather than assuming unchanged original ancestry.
+    Input-message envelopes remain excluded from post-anchor evidence.
+    When a later public user exists, require the observed native placement
+    order and an explicit original terminal before that boundary; neither
+    later terminal nor exact-stream done/resumed-end inference can prove it.
+    Derive the same qualified original segment for live answer snapshots
+    and settlement. Refresh it after effective placement, public-user
+    visibility or resumed-terminal qualification revisions, even from an
+    empty prior snapshot. Actual placement
+    while a public boundary exists does not erase the separately qualified
+    no-boundary exact-stream ordering or its revocation.
+    Reject visible evidence after a terminal within the original segment and
+    contradictory terminals. An explicit terminal must be an assistant
+    end_turn addressed to all (or default), publicly eligible, not private
+    reasoning, and on the final channel (absent channel is accepted only
+    for successful completion). Apply the same native public eligibility
+    (excluding client-only, feedback, hidden/raw reasoning and exact bare
+    skip controls) before terminal qualification, answer, progress and
+    history projection; public eligibility alone does not prove completion.
+    Excluded revisions remove pending answer and progress drafts. Error content, is_error,
+    cancelled reasoning and unsupported interruption do not prove success;
+    only the qualified final client_stopped marker proves stop. Exact native
+    done may supply end evidence independently of an explicit terminal
+    when the ordered evidence is consistent; it does not qualify an item
+    error or unresolved assistant failure. A recovered graph requires an
+    explicit terminal. A valid terminal does not require publishable text;
+    retain its original message ID even when output is unavailable. Recover
+    eligible final text parts in the proved segment's order, never substitute
+    excluded records or interim progress. The existing selected-graph walk
+    is authoritative for recovery. Apply the same joined UTF-8 limit,
+    including separators, before publishing any committed final part in
+    either text-preservation mode or graph recovery. Both callbacks
     contribute, suppressing only duplicate delivery of the same update object.
     Unknown results preserve actual errors and Retry-After without
-    fabricating admission identity. No separate terminal notification or
+    fabricating admission identity. A fresh observation replaces the whole
+    error projection (code, detail, native guard and Retry-After); absent
+    fields must not inherit an older local cause. Local-only snapshots and
+    the shared transport deadline remain unchanged. No separate terminal notification or
     stored outcome is needed to duplicate that evidence.
     Reuse the AppHost's original-stream recovery; no Provider resend.
     Message completion, partial completion, an interim
@@ -217,8 +292,31 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     exact-generation/lane acknowledgement. No initial fetch before the
     required durable acknowledgement on a qualified native path; missing
     or violated hooks leave effects unresolved, never authorize replay.
+    A native stream handle is not admission. Control's progress wait begins
+    after the actual ACK or an outcome, within the existing CDP deadline.
     Account status and native dispatch use the same verified account
     resolver. A display user ID or an ambiguous membership cannot supply a pin.
+    Read the AppHost's authenticated native account identity when available,
+    without caching its value. An existing canonical pin is passed unchanged
+    to the native request guard, including prepare and completion; a separate
+    verification REST read of the same pin is not required. If native identity
+    is absent, resolve an unbound account from authenticated evidence, never
+    replace a supplied pin. Fallback membership must be structurally valid;
+    only the typed native account-mismatch guard excludes a queried candidate.
+    Backend errors and missing or inconsistent identity are not negative proof.
+    Status separates authentication from canonical identity and preserves
+    resolution errors and Retry-After. Account-only status uses native identity when
+    available (local authentication evidence, not a backend readiness probe);
+    model-catalog discovery does not read remote account display metadata.
+    Full status retains explicitly requested remote account/catalog metadata.
+    A failed or malformed catalog read reports `backend_error` and any
+    Retry-After without changing independently observed authentication or UI
+    readiness. Only a successful, valid inventory can refresh the persisted
+    catalog or authorize picker-dependent selection; failure retains the
+    existing `/v1/models` configured fallback.
+    Identical scoped model/graph reads may share an in-flight result, never
+    a settled cache; project name absence must be read after its name lock.
+    Account REST reads count as remote calls and honor shared Retry-After.
     A lost ACK reply preserves observation of that original operation,
     not another ACK or send. Explicit ACK refusal is not a lost reply;
     contradictory execution results cannot settle through that exchange.
@@ -286,11 +384,27 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     only on proven nonexecution at the common admission boundary.
   - **Shared transport admission:** One existing transport gate owns
     bounded read/send admission and server `429`/`Retry-After` deadlines
-    (60s default cooldown if omitted); callers propagate real errors and
-    never replay uncertain effects. Eliminate nonessential calls before
-    adjusting pacing. Scope account/model freshness and reuse to their
-    verified source/identity. Health/status must not amplify backend
-    traffic. Do not add another quota controller or generic cache.
+    (60s default cooldown on actual 429 if absent or invalid); callers
+    propagate real errors and never replay uncertain effects. One reserved pacing opportunity per
+    budget prevents competing waiters from spending the same refill; a
+    cancelled or cooldown-blocked waiter spends no token. Honor Retry-After
+    on backend errors. The shared response owner distinguishes HTTP success
+    from semantic success: a nonnull JSON error is failure, not account,
+    catalog, project or graph evidence. Preserve the original bounded error
+    and Retry-After, including structurally invalid account, project and graph
+    evidence. Only delay-seconds or a valid HTTP-date can supply a server
+    deadline; malformed headers on non-429 errors do not arm a cooldown.
+    Apply relative deadlines at receipt time, never to valid success, valid
+    local identity mismatches or an unrelated earlier response. Validate the
+    selected graph head before classifying local head/project mismatches or
+    reporting readiness: an opaque selected key must name an own, nonnull
+    object node in a non-array object mapping. An own valid root may have
+    a null message.
+    An HTTP-success error after possible project creation remains creation
+    unknown. Reuse only identical
+    account-scoped in-flight graph and catalog reads. Read current native
+    account identity without retaining its value; /me retains its existing
+    health admission exemption, but not a shared Retry-After exemption. Do not add another quota controller or generic cache.
   - Account, project, remote head presence (`remote_head_unavailable`), remote
     generation activity (`generation_already_active` when `current_node` is
     `in_progress`), and conversation-graph ancestry (`current_node -> parent`
@@ -367,17 +481,42 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     control and Orch. Continuing chats retain verified bound identity.
     Fresh chats prefer explicit `turn_metadata.project_id` /
     `history.project_id` / `history.project_name`, then the cwd-derived
-    name (`/tmp`, `$PREFIX/tmp`, `$HOME`, `/` collapse to `Codex`), and
-    create only on a verified absence when `history.auto_project = true`.
-    Complete `next_cursor` pagination within the admission bound before
-    selecting a unique exact-case match or unique case-insensitive fallback;
-    fail closed on ambiguity, truncation, invalid pages or backend errors,
-    preserving error and Retry-After. No stale cross-account cache, competing
-    creation authority or unprojected fallback. Reconcile uncertain creation
-    at the original owner before retry. Preserve explicit model/effort and
-    existing session intent, selecting the eligible latest reasoning model
-    only when genuinely omitted; request metadata is not actual picker/engine
-    proof. Background utilities keep their separately contracted policy.
+    name (`/tmp`, `$PREFIX/tmp`, `$HOME`, `/` collapse to `Codex`) when
+    `history.auto_project = true`. Name lookup creates only on verified
+    absence; explicit Control creation is unconditional but serialized by
+    the same name lock. Complete `next_cursor` pagination (at most eight
+    pages; native sidebar limit at most 50) under the original account pin
+    before selecting a unique exact-case match or unique case-insensitive
+    fallback. Fail closed on ambiguity, truncation, invalid pages, changed
+    account, inconsistent project identities or backend errors, preserving
+    error and Retry-After. Listed and created project IDs follow the same
+    validity rules as explicit Control IDs. Creation accepts an omitted
+    returned name with a valid new identity, but an explicit returned name
+    must match the trimmed request. A name lookup must not accept an
+    already-listed unrelated ID as the result of creation. A missing or
+    contradictory account or project identity after possible creation
+    leaves creation unknown, preserving the actual error and Retry-After.
+    A pin is the canonical native account ID, never the `default` alias or
+    the display user ID; membership discovery resolves missing identity,
+    never replaces a caller pin. No stale cross-account cache or unprojected
+    fallback. An uncertain creation must not be automatically replayed;
+    inspect the original effect before a manual retry. A later name lookup
+    must exhaust a fresh pinned listing; listing visibility is not a durable
+    exactly-once receipt for a prior uncertain creation.
+    Preserve explicit native model/effort and Auto. A genuinely omitted
+    continuation uses the selected native graph, while a genuinely omitted
+    fresh chat selects from the live account-scoped picker versions and
+    eligible reasoning presets, in native version/preset order. Resolve a
+    virtual Core family against the same live picker, including omitted
+    effort; an explicit family effort must be supported by the native
+    model/lane/effort selection, not an unavailable preset. Omitted effort
+    may use an eligible preset (including native omission), not an
+    unavailable model default. Unknown selection fails closed rather than
+    guessing version order. Catalog display metadata is not dispatch authority.
+    Wire selected model/effort is distinct from observed graph evidence and
+    neither establishes unobserved engine details. Background utilities keep
+    their separately contracted eligible instant-only policy; Auto is not
+    an instant substitute.
 - **Local authenticated `/control/*` plane (for Slice 6 `@TermuxChatGPT`):**
   Every `/control/*` endpoint requires constant-time `Authorization: Bearer`
   authentication against `<state_dir>/control.token` (`0600`):
@@ -389,7 +528,9 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     binding under a single lock hold; idempotent for the same UUID or HTTP 409
     on conflict/precondition mismatch), `POST /control/chats/{id}/rename`
   - `GET /control/projects`, `GET /control/projects/{id}`, `POST /control/projects`
-    (optional `memory_scope`: `"unset"` or `"project_v2"` for project-only memory)
+    (optional `memory_scope`: `"unset"` or `"project_v2"` for project-only memory).
+    Project operations accept `expected_account_id`; listing returns the
+    verified `account_id`, required with subsequent nonempty cursors.
   - `POST /control/send`, `POST /control/observe`, `POST /control/stop`
     use the lifecycle/identity contract above. Only proven pre-dispatch
     rejections report `executed: false`. A chat-only readiness observation
@@ -402,7 +543,10 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     record. Internal Core Responses and compaction recovery use their own
     recorded admission identities, not the Control UUID rule.
     Stop requires an exact target or explicit all. Retain independent
-    multi-lane execution (up to 8) and per-chat collision guard.
+    multi-lane execution (up to 8) and per-chat collision guard. Distinguish
+    a locally in-progress lane (`generation_already_active`) from an
+    unresolved original lane (`response_pending_unknown`); both reject a
+    new admission without executing it.
   - `GET /control/connectors`, `POST /control/connectors`,
     `POST /control/connectors/{id}/refresh` (programmatic zero-DOM custom MCP
     tunnel connector discovery, creation, noauth linking, action refresh,

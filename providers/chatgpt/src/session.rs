@@ -627,6 +627,59 @@ fn remove_row_file(bindings_dir: &Path, key: &str) -> Result<()> {
         .map_err(|err| ProviderError::internal("response_thread_map_write", err.to_string()))
 }
 
+fn project_account(res: &Value, expected: Option<&str>) -> Result<String> {
+    let account = res["account_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            ProviderError::unavailable(
+                "pinned_account_unavailable",
+                "project response has no verified account",
+            )
+            .with_retry_after(res["retry_after"].as_str().map(str::to_owned))
+        })?;
+    if expected.is_some_and(|id| id != account) {
+        return Err(conflict(
+            "pinned_account_mismatch",
+            "project response changed account",
+        ));
+    }
+    Ok(account.to_owned())
+}
+
+fn project_driver_error(res: &Value, operation: &str) -> ProviderError {
+    let code = res["error"]
+        .as_str()
+        .unwrap_or("project_lookup_unavailable");
+    let detail = res["detail"]
+        .as_str()
+        .unwrap_or("unknown project operation error");
+    if res["creation_outcome"] == "unknown" {
+        return ProviderError::unavailable(
+            "project_create_unknown",
+            format!("{operation}: {code}: {detail}; resolve the original project before retry"),
+        )
+        .with_retry_after(res["retry_after"].as_str().map(str::to_owned));
+    }
+    match code {
+        "project_list_invalid" => {
+            return ProviderError::unavailable("project_list_invalid", detail)
+                .with_retry_after(res["retry_after"].as_str().map(str::to_owned))
+        }
+        "pinned_account_mismatch" => return conflict("pinned_account_mismatch", detail),
+        "pinned_account_unavailable" => {
+            return ProviderError::unavailable("pinned_account_unavailable", detail)
+                .with_retry_after(res["retry_after"].as_str().map(str::to_owned))
+        }
+        _ => {}
+    }
+    crate::stream::classify_driver_error(
+        code,
+        &format!("{operation}: {detail}"),
+        res["retry_after"].as_str().map(str::to_owned),
+    )
+}
+
 impl ResponseThreadMap {
     pub fn lease(self: &Arc<Self>, key: &str) -> Result<ThreadLease> {
         let mut active = self.active.lock().map_err(|_| {
@@ -971,19 +1024,10 @@ impl ResponseThreadMap {
         open().map_err(|err| ProviderError::internal("response_thread_map_open", err.to_string()))
     }
 
-    /// Resolve a ChatGPT Project ID by name live from the active account (no stale in-memory
-    /// positive cache, eliminating cross-account leakage and rename/delete drift).
-    pub async fn resolve_project_by_name(
-        &self,
-        driver: &Arc<dyn DriverBackend>,
-        name: &str,
-        memory_scope: Option<&str>,
-    ) -> Result<Option<String>> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() || trimmed.len() > 256 {
-            return Ok(None);
-        }
-        let lower = trimmed.to_ascii_lowercase();
+    // Serialize explicit creation and lookup/create for the same name. Explicit
+    // Control creation is unconditional; only lookup/create requires absence.
+    async fn project_name_guard(&self, name: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let lower = name.trim().to_ascii_lowercase();
         let name_lock = {
             let mut locks = self.project_locks.lock().await;
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
@@ -995,71 +1039,92 @@ impl ResponseThreadMap {
             }
             Arc::clone(
                 locks
-                    .entry(lower.clone())
+                    .entry(lower)
                     .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
             )
         };
-        let _name_guard = name_lock.lock().await;
+        Ok(name_lock.lock_owned().await)
+    }
+
+    pub async fn create_project(
+        &self,
+        driver: &Arc<dyn DriverBackend>,
+        params: Value,
+    ) -> Result<Value> {
+        let _guard = self
+            .project_name_guard(params["name"].as_str().unwrap_or_default())
+            .await?;
+        driver.create_project(params).await
+    }
+
+    /// Resolve once within a verified account. Every subsequent page, create
+    /// and turn carries the original pin; no absence can be inferred from an
+    /// incomplete page or an uncertain response.
+    pub async fn resolve_project_by_name(
+        &self,
+        driver: &Arc<dyn DriverBackend>,
+        name: &str,
+        memory_scope: Option<&str>,
+    ) -> Result<(String, String)> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            return Err(ProviderError::bad_request(
+                "invalid_project_name",
+                "invalid project name",
+            ));
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let _guard = self.project_name_guard(trimmed).await?;
         let mut cursor: Option<String> = None;
+        let mut account: Option<String> = None;
         let mut seen_cursors = HashSet::new();
-        let mut exact_matched: Vec<String> = Vec::new();
-        let mut ci_matched: Vec<String> = Vec::new();
+        let mut projects: HashMap<String, String> = HashMap::new();
         for _ in 0..8 {
-            let mut req = json!({ "limit": 100 });
-            if let Some(c) = &cursor {
-                req["cursor"] = json!(c);
-            }
-            let res = driver.list_projects(req).await?;
-            if res.get("state").and_then(Value::as_str) != Some("ok") {
-                let code = res["error"]
-                    .as_str()
-                    .unwrap_or("project_lookup_unavailable");
-                let detail = res["detail"]
-                    .as_str()
-                    .unwrap_or("unknown project lookup error");
-                return Err(crate::stream::classify_driver_error(
-                    code,
-                    &format!("project lookup before generation: {detail}"),
-                    res["retry_after"].as_str().map(str::to_owned),
+            let res = driver
+                .list_projects(json!({"cursor":cursor,"expected_account_id":account}))
+                .await?;
+            if res["state"] != "ok" {
+                return Err(project_driver_error(
+                    &res,
+                    "project lookup before generation",
                 ));
             }
-            let arr = res["projects"].as_array().ok_or_else(|| {
-                ProviderError::unavailable("project_list_invalid", "missing project list")
-            })?;
-            {
-                for project in arr {
-                    let pid = project
-                        .get("project_id")
-                        .or_else(|| project.get("id"))
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.is_empty());
-                    let pname = project
-                        .get("name")
-                        .or_else(|| project.get("title"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|n| !n.is_empty());
-                    if let (Some(pid), Some(pname)) = (pid, pname) {
-                        if pname == trimmed && !exact_matched.iter().any(|m| m == pid) {
-                            exact_matched.push(pid.to_owned());
-                        }
-                        if pname.to_ascii_lowercase() == lower
-                            && !ci_matched.iter().any(|m| m == pid)
-                        {
-                            ci_matched.push(pid.to_owned());
-                        }
-                    }
-                }
-            }
-            cursor = match &res["next_cursor"] {
-                Value::Null => None,
-                Value::String(c) if !c.trim().is_empty() => Some(c.clone()),
-                _ => {
+            let pin = project_account(&res, account.as_deref())?;
+            account = Some(pin);
+            let invalid = |detail| {
+                ProviderError::unavailable("project_list_invalid", detail)
+                    .with_retry_after(res["retry_after"].as_str().map(str::to_owned))
+            };
+            let arr = res["projects"]
+                .as_array()
+                .ok_or_else(|| invalid("missing project list"))?;
+            for project in arr {
+                let pid = project
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| crate::control::is_safe_control_id(id));
+                let pname = project
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty());
+                let (Some(pid), Some(pname)) = (pid, pname) else {
+                    return Err(invalid("invalid project identity"));
+                };
+                if projects
+                    .insert(pid.to_owned(), pname.to_owned())
+                    .is_some_and(|old| old != pname)
+                {
                     return Err(ProviderError::unavailable(
                         "project_list_invalid",
-                        "invalid project page cursor",
-                    ))
+                        "project identity changed during pagination",
+                    ));
                 }
+            }
+            cursor = match res.get("next_cursor") {
+                Some(Value::Null) => None,
+                Some(Value::String(c)) if !c.trim().is_empty() => Some(c.clone()),
+                _ => return Err(invalid("invalid project page cursor")),
             };
             let Some(next) = &cursor else { break };
             if !seen_cursors.insert(next.clone()) {
@@ -1075,35 +1140,61 @@ impl ResponseThreadMap {
                 "project list exceeded pagination bound; specify project_id explicitly",
             ));
         }
-        if exact_matched.len() == 1 {
-            return Ok(Some(exact_matched.remove(0)));
+        let account = account.expect("successful first page has a verified account");
+        let exact: Vec<_> = projects
+            .iter()
+            .filter(|(_, n)| n.as_str() == trimmed)
+            .map(|(id, _)| id)
+            .collect();
+        let matches = if exact.is_empty() {
+            projects
+                .iter()
+                .filter(|(_, n)| n.to_ascii_lowercase() == lower)
+                .map(|(id, _)| id)
+                .collect()
+        } else {
+            exact
+        };
+        match matches.as_slice() {
+            [id] => return Ok(((*id).clone(), account)),
+            [] => {}
+            _ => {
+                return Err(conflict(
+                    "project_name_ambiguous",
+                    "multiple ChatGPT projects share this name; specify project_id explicitly",
+                ))
+            }
         }
-        if exact_matched.len() > 1 || (exact_matched.is_empty() && ci_matched.len() > 1) {
-            return Err(conflict(
-                "project_name_ambiguous",
-                "multiple ChatGPT projects share this name; specify project_id explicitly",
+        let created = driver.create_project(json!({"name":trimmed,"instructions":"","memory_scope":memory_scope,"expected_account_id":account})).await?;
+        if created["state"] != "ok" {
+            return Err(project_driver_error(
+                &created,
+                "project creation before generation",
             ));
         }
-        if exact_matched.is_empty() && ci_matched.len() == 1 {
-            return Ok(Some(ci_matched.remove(0)));
+        let unknown = |detail: &str| {
+            ProviderError::unavailable(
+                "project_create_unknown",
+                format!("{detail}; resolve the original project before retry"),
+            )
+            .with_retry_after(created["retry_after"].as_str().map(str::to_owned))
+        };
+        project_account(&created, Some(&account)).map_err(|err| unknown(&err.to_string()))?;
+        let pid = created["project_id"]
+            .as_str()
+            .filter(|id| crate::control::is_safe_control_id(id))
+            .ok_or_else(|| unknown("ChatGPT did not return a valid project_id"))?;
+        // Complete lookup proved there was no matching name. An already
+        // listed ID is unrelated, even if create now claims the requested name.
+        if projects.contains_key(pid)
+            || (!created["name"].is_null()
+                && !created["name"]
+                    .as_str()
+                    .is_some_and(|name| name.trim() == trimmed))
+        {
+            return Err(unknown("ChatGPT returned a contradictory project identity"));
         }
-        let mut req = json!({ "name": trimmed, "instructions": "" });
-        if let Some(scope) = memory_scope {
-            req["memory_scope"] = json!(scope);
-        }
-        let created = driver.create_project(req).await?;
-        let pid = created
-            .get("project_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                ProviderError::unavailable(
-                    "project_create_failed",
-                    "ChatGPT did not return a project_id",
-                )
-            })?
-            .to_owned();
-        Ok(Some(pid))
+        Ok((pid.to_owned(), account))
     }
 
     #[cfg(test)]

@@ -708,16 +708,14 @@ pub fn classify_driver_error(
     let code_lc = code.to_ascii_lowercase();
     let detail_lc = detail.to_ascii_lowercase();
     let message = format!("{code}: {detail}");
-    if code_lc == "backend_http_429"
+    let error = if code_lc == "backend_http_429"
         || code_lc.contains("too_many_requests")
         || code_lc.contains("rate_limit")
         || detail_lc.contains("too many requests")
         || detail_lc.contains("rate limit")
     {
-        return ProviderError::rate_limited("rate_limit_exceeded", message)
-            .with_retry_after(retry_after);
-    }
-    if matches!(
+        ProviderError::rate_limited("rate_limit_exceeded", message)
+    } else if matches!(
         code_lc.as_str(),
         "backend_http_502"
             | "backend_http_503"
@@ -726,20 +724,19 @@ pub fn classify_driver_error(
             | "policy_capacity_unavailable"
             | "too_many_active_generations"
     ) {
-        return ProviderError::unavailable("server_is_overloaded", message)
-            .with_retry_after(retry_after);
-    }
-    if code_lc.contains("insufficient_quota")
+        ProviderError::unavailable("server_is_overloaded", message)
+    } else if code_lc.contains("insufficient_quota")
         || code_lc.contains("credit_balance_exhausted")
         || code_lc.contains("usage_limit")
     {
-        return ProviderError::unavailable("insufficient_quota", message);
-    }
-    if matches!(
+        ProviderError::unavailable("insufficient_quota", message)
+    } else if matches!(
         code_lc.as_str(),
         "invalid_prompt" | "backend_http_400" | "backend_http_422"
     ) {
-        return ProviderError::bad_request("invalid_prompt", message);
-    }
-    ProviderError::unavailable("chatgpt_driver_failed", message).with_retry_after(retry_after)
+        ProviderError::bad_request("invalid_prompt", message)
+    } else {
+        ProviderError::unavailable("chatgpt_driver_failed", message)
+    };
+    error.with_retry_after(retry_after)
 }

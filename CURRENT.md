@@ -81,6 +81,15 @@ attempted. No legacy behavior is restored merely to satisfy an old gate.
 
 ## Recent Verified Evidence (Newest-First)
 
+- **2026-12-03 — W11 and D10 integrated in an isolated Provider candidate.**
+  The candidate based on `77498e4b` combines scoped account/model admission
+  with original-turn delivery and recovery. Local checks passed 107 maintained
+  and 109 W11 Node cases, 327 accepted D10 cases and 123 Rust cases under each
+  respective tested umask, plus HTTP–Page Driver and official Core loopback.
+  Two historical V5 failures reproduced identically on D10 and the combined
+  candidate. Authenticated combined qualification and release remain open.
+  The live Provider selection remains sequence 92.
+
 - **2026-12-03 06:59 KST — Provider sequence 92 activated and verified.**
   The previously signed and staged exact subject `cd3cb1e6` was activated
   through the installed sequence-25 supervisor with the reader guard and a

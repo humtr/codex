@@ -1,6 +1,5 @@
 //! ChatGPT Desktop model catalog normalization, Codex `model-catalog.json`
-//! generation with server-owned context, and
-//! reasoning-effort variant routing.
+//! generation with server-owned context (not dispatch authority).
 
 use crate::config::{ensure_private_dir, random_hex, ModelConfig};
 use serde_json::{json, Value};
@@ -9,55 +8,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
-
-pub type LiveModelSet = Arc<RwLock<HashSet<String>>>;
-
-pub fn new_live_model_set<I>(initial: I, catalog_path: Option<&Path>) -> LiveModelSet
-where
-    I: IntoIterator<Item = String>,
-{
-    let mut slugs: HashSet<String> = initial
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if let Some(path) = catalog_path {
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
-                if let Some(arr) = doc.get("models").and_then(Value::as_array) {
-                    for entry in arr {
-                        if let Some(slug) = entry.get("slug").and_then(Value::as_str) {
-                            let trimmed = slug.trim();
-                            if !trimmed.is_empty() {
-                                slugs.insert(trimmed.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Arc::new(RwLock::new(slugs))
-}
-
-fn update_live_models(set: Option<&LiveModelSet>, models: &[CatalogModel]) {
-    let Some(lock) = set else {
-        return;
-    };
-    let fresh: HashSet<String> = models
-        .iter()
-        .map(|m| m.slug.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    if fresh.is_empty() {
-        return;
-    }
-    if let Ok(mut guard) = lock.write() {
-        *guard = fresh;
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogModel {
@@ -68,6 +18,9 @@ pub struct CatalogModel {
 }
 
 pub fn catalog_models_from_status(st: &Value) -> Vec<CatalogModel> {
+    if st["state"] != "ok" || st["backend_error"].is_string() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if let Some(arr) = st.get("models").and_then(Value::as_array) {
         for m in arr {
@@ -355,6 +308,32 @@ fn make_catalog_entry(spec: CatalogEntrySpec<'_>) -> Value {
     })
 }
 
+/// Validate explicit HTTP intent without converting missing values to defaults.
+pub fn selection_intent(
+    model: &Value,
+    effort: &Value,
+) -> crate::error::Result<(Option<String>, Option<String>)> {
+    fn field<'a>(value: &'a Value, code: &'static str) -> crate::error::Result<Option<&'a str>> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Some)
+            .ok_or_else(|| {
+                crate::error::ProviderError::bad_request(
+                    code,
+                    "explicit selection must be a nonempty string",
+                )
+            })
+    }
+    let model = field(model, "invalid_model")?.map(str::to_owned);
+    let effort = validate_reasoning_effort(field(effort, "invalid_reasoning_effort")?)?;
+    Ok((model, effort))
+}
+
 pub fn validate_reasoning_effort(raw: Option<&str>) -> crate::error::Result<Option<String>> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -384,87 +363,6 @@ pub fn validate_reasoning_effort(raw: Option<&str>) -> crate::error::Result<Opti
     }
 }
 
-pub fn resolve_dispatch_model_and_effort(
-    requested_model: &str,
-    requested_effort: Option<&str>,
-    known_slugs: &HashSet<String>,
-) -> (String, Option<String>) {
-    let model = requested_model.trim();
-    let lower = model.to_ascii_lowercase();
-    let clean_effort = requested_effort
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    if lower.ends_with("-instant")
-        || lower.ends_with("-thinking")
-        || lower.ends_with("-t-mini")
-        || lower.ends_with("-pro")
-        || lower.ends_with("-wm")
-        || matches!(lower.as_str(), "auto" | "research")
-    {
-        return (model.to_owned(), clean_effort);
-    }
-
-    let effort_key = clean_effort.as_deref().map(str::to_ascii_lowercase);
-    let is_none = matches!(effort_key.as_deref(), Some("none" | "zero"));
-    let is_thinking = matches!(
-        effort_key.as_deref(),
-        Some(
-            "minimal"
-                | "min"
-                | "low"
-                | "medium"
-                | "standard"
-                | "high"
-                | "extended"
-                | "xhigh"
-                | "max"
-                | "ultra"
-        )
-    );
-
-    if let Some(prefix) = lower.strip_suffix("-mini") {
-        if is_none {
-            let target = if known_slugs.is_empty() || known_slugs.contains(&lower) {
-                model.to_owned()
-            } else {
-                let fallback = format!("{prefix}-t-mini");
-                if known_slugs.contains(&fallback) {
-                    fallback
-                } else {
-                    model.to_owned()
-                }
-            };
-            return (target, None);
-        }
-        if is_thinking {
-            let candidate = format!("{prefix}-t-mini");
-            if known_slugs.contains(&candidate) {
-                return (candidate, clean_effort);
-            }
-        }
-        return (model.to_owned(), clean_effort);
-    }
-
-    if is_none {
-        let candidate = format!("{lower}-instant");
-        if known_slugs.contains(&candidate) {
-            return (candidate, None);
-        }
-        return (model.to_owned(), clean_effort);
-    }
-
-    if is_thinking {
-        let candidate = format!("{lower}-thinking");
-        if known_slugs.contains(&candidate) {
-            return (candidate, clean_effort);
-        }
-    }
-
-    (model.to_owned(), clean_effort)
-}
-
 pub fn build_codex_model_catalog(
     models: &[CatalogModel],
     model_cfg: &ModelConfig,
@@ -474,7 +372,6 @@ pub fn build_codex_model_catalog(
         title: Option<String>,
         description: Option<String>,
         has_non_instant: bool,
-        has_bare_or_base: bool,
     }
 
     let mut families: BTreeMap<String, FamilyGroup> = BTreeMap::new();
@@ -504,7 +401,6 @@ pub fn build_codex_model_catalog(
                 title: m.title.clone(),
                 description: m.description.clone(),
                 has_non_instant: non_instant,
-                has_bare_or_base: slug.eq_ignore_ascii_case(&family),
             });
         if group.title.is_none() && m.title.is_some() {
             group.title = m.title.clone();
@@ -513,11 +409,8 @@ pub fn build_codex_model_catalog(
             group.description = m.description.clone();
         }
         group.has_non_instant |= non_instant;
-        if slug.eq_ignore_ascii_case(&family) {
-            group.has_bare_or_base = true;
-            if m.description.is_some() {
-                group.description = m.description.clone();
-            }
+        if slug.eq_ignore_ascii_case(&family) && m.description.is_some() {
+            group.description = m.description.clone();
         }
     }
 
@@ -665,25 +558,33 @@ pub fn sync_catalog_from_status(
     catalog_path: Option<&Path>,
     st: &Value,
     model_cfg: &ModelConfig,
-    live_models: Option<&LiveModelSet>,
     parallel_tool_calls: bool,
 ) {
-    if st.get("host_running").and_then(Value::as_bool) == Some(false) {
-        return;
+    if catalog_path.is_some() && st["host_running"] != false {
+        let _ = catalog_from_status(catalog_path, st, model_cfg, parallel_tool_calls);
     }
+}
+
+// Display and persistence use the same normalized live catalog, even when
+// persistence is unavailable or the stopped host supplied fallback models.
+pub fn catalog_from_status(
+    catalog_path: Option<&Path>,
+    st: &Value,
+    model_cfg: &ModelConfig,
+    parallel_tool_calls: bool,
+) -> Option<Value> {
     let models = catalog_models_from_status(st);
     if models.is_empty() {
-        return;
+        return None;
     }
-    update_live_models(live_models, &models);
-    let Some(path) = catalog_path else {
-        return;
-    };
     let catalog = build_codex_model_catalog(&models, model_cfg, parallel_tool_calls);
-    if let Err(err) = sync_model_catalog_file(path, &catalog) {
-        eprintln!(
-            "chatgpt-provider: warning: failed to update {}: {err}",
-            path.display()
-        );
+    if let Some(path) = catalog_path.filter(|_| st["host_running"] != false) {
+        if let Err(err) = sync_model_catalog_file(path, &catalog) {
+            eprintln!(
+                "chatgpt-provider: warning: failed to update {}: {err}",
+                path.display()
+            );
+        }
     }
+    Some(catalog)
 }

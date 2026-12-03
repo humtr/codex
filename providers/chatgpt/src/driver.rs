@@ -33,6 +33,9 @@ pub trait DriverBackend: Send + Sync {
     fn account_status(&self) -> BoxFuture<'_, Result<Value>> {
         self.status()
     }
+    fn catalog_status(&self) -> BoxFuture<'_, Result<Value>> {
+        self.status()
+    }
     fn list_chats(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn read_chat(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn rename_chat(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
@@ -53,6 +56,13 @@ pub trait DriverBackend: Send + Sync {
     fn list_connectors(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn register_connector(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn refresh_connector(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
+}
+
+#[derive(Clone, Copy)]
+enum StatusScope {
+    Full,
+    Account,
+    Catalog,
 }
 
 struct LiveHostState {
@@ -91,7 +101,7 @@ impl CdpDriver {
         })
     }
 
-    async fn driver_status(&self, account_only: bool) -> Result<Value> {
+    async fn driver_status(&self, scope: StatusScope) -> Result<Value> {
         let running_meta = {
             let guard = self.state.lock().await;
             guard.host.as_ref().filter(|_| self.running()).map(|h| {
@@ -118,7 +128,7 @@ impl CdpDriver {
         let mut st = self
             .ensure_ready_and_call(
                 "status",
-                json!({"account_only": account_only}),
+                json!({"account_only": matches!(scope, StatusScope::Account), "catalog_only": matches!(scope, StatusScope::Catalog)}),
                 Duration::from_secs(30),
             )
             .await?;
@@ -388,11 +398,15 @@ impl DriverBackend for CdpDriver {
     }
 
     fn status(&self) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(self.driver_status(false))
+        Box::pin(self.driver_status(StatusScope::Full))
     }
 
     fn account_status(&self) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(self.driver_status(true))
+        Box::pin(self.driver_status(StatusScope::Account))
+    }
+
+    fn catalog_status(&self) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(self.driver_status(StatusScope::Catalog))
     }
 
     fn list_chats(&self, params: Value) -> BoxFuture<'_, Result<Value>> {

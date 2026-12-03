@@ -6,10 +6,7 @@
 use crate::config::{constant_time_eq, ModelConfig};
 use crate::driver::DriverBackend;
 use crate::error::{ProviderError, Result};
-use crate::responses::{
-    resolve_dispatch_model_and_effort, sync_catalog_from_status, validate_reasoning_effort,
-    LiveModelSet, ResponseThreadMap,
-};
+use crate::responses::{sync_catalog_from_status, ResponseThreadMap};
 use crate::session::ThreadEntry;
 use axum::{
     extract::{Path, Query, State},
@@ -29,7 +26,6 @@ pub struct ControlState {
     pub threads: Arc<ResponseThreadMap>,
     pub catalog_path: Option<PathBuf>,
     pub model_cfg: Arc<ModelConfig>,
-    pub live_models: LiveModelSet,
     pub parallel_tool_calls: bool,
 }
 
@@ -101,6 +97,7 @@ struct RenameBody {
 
 #[derive(Deserialize)]
 struct ListProjectsQuery {
+    expected_account_id: Option<String>,
     metadata_only: Option<bool>,
     limit: Option<u64>,
     cursor: Option<String>,
@@ -108,6 +105,7 @@ struct ListProjectsQuery {
 
 #[derive(Deserialize)]
 struct CreateProjectBody {
+    expected_account_id: Option<String>,
     name: String,
     instructions: Option<String>,
     #[serde(default)]
@@ -133,7 +131,6 @@ async fn get_status(
         st.catalog_path.as_deref(),
         &status,
         &st.model_cfg,
-        Some(&st.live_models),
         st.parallel_tool_calls,
     );
     Ok(Json(status))
@@ -325,10 +322,11 @@ async fn list_projects(
     Query(q): Query<ListProjectsQuery>,
 ) -> Result<Json<Value>> {
     require_bearer(&headers, &st.token)?;
-    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    validate_project_page_pin(&q)?;
+    let limit = q.limit.unwrap_or(20);
     Ok(Json(
         st.driver
-            .list_projects(json!({ "limit": limit, "cursor": q.cursor }))
+            .list_projects(json!({ "limit": limit, "cursor": q.cursor, "expected_account_id": q.expected_account_id }))
             .await?,
     ))
 }
@@ -346,10 +344,11 @@ async fn read_project(
             "invalid project id",
         ));
     }
+    validate_project_page_pin(&q)?;
     let limit = q.limit.unwrap_or(20).clamp(1, 100);
     Ok(Json(
         st.driver
-            .read_project(json!({ "project_id": id, "limit": limit, "cursor": q.cursor, "metadata_only": q.metadata_only }))
+            .read_project(json!({ "project_id": id, "limit": limit, "cursor": q.cursor, "metadata_only": q.metadata_only, "expected_account_id": q.expected_account_id }))
             .await?,
     ))
 }
@@ -375,11 +374,35 @@ async fn create_project(
             ));
         }
     }
-    let mut params = json!({ "name": name, "instructions": body.instructions });
+    validate_account_pin(body.expected_account_id.as_deref())?;
+    let mut params = json!({ "name": name, "instructions": body.instructions, "expected_account_id": body.expected_account_id });
     if let Some(ref scope) = body.memory_scope {
         params["memory_scope"] = json!(scope);
     }
-    Ok(Json(st.driver.create_project(params).await?))
+    Ok(Json(st.threads.create_project(&st.driver, params).await?))
+}
+
+fn validate_project_page_pin(q: &ListProjectsQuery) -> Result<()> {
+    validate_account_pin(q.expected_account_id.as_deref())?;
+    if q.cursor.as_deref().is_some_and(|cursor| !cursor.is_empty())
+        && q.expected_account_id.is_none()
+    {
+        return Err(ProviderError::bad_request(
+            "project_account_pin_required",
+            "subsequent project pages require the original account_id",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_account_pin(pin: Option<&str>) -> Result<()> {
+    if pin.is_some_and(|id| !is_safe_control_id(id)) {
+        return Err(ProviderError::bad_request(
+            "invalid_expected_account_id",
+            "invalid account id",
+        ));
+    }
+    Ok(())
 }
 
 fn pre_dispatch_bad_request(code: &str, detail: &str) -> (StatusCode, Json<Value>) {
@@ -412,20 +435,16 @@ async fn send_message(
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
     require_bearer(&headers, &st.token)?;
-    if let Some(cid) = body.get("chat_id").and_then(Value::as_str) {
-        if !is_safe_control_id(cid) {
-            return Ok(pre_dispatch_bad_request(
-                "invalid_chat_id",
-                "invalid chat_id",
-            ));
-        }
-    }
-    if let Some(pid) = body.get("project_id").and_then(Value::as_str) {
-        if !is_safe_control_id(pid) {
-            return Ok(pre_dispatch_bad_request(
-                "invalid_project_id",
-                "invalid project_id",
-            ));
+    for (field, code) in [
+        ("chat_id", "invalid_chat_id"),
+        ("project_id", "invalid_project_id"),
+    ] {
+        if body
+            .get(field)
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.as_str().is_some_and(is_safe_control_id))
+        {
+            return Ok(pre_dispatch_bad_request(code, "invalid identifier"));
         }
     }
     if let Some(lid) = body.get("lane_id").and_then(Value::as_str) {
@@ -455,9 +474,9 @@ async fn send_message(
             ));
         }
     }
-    let requested_effort =
-        match validate_reasoning_effort(body.get("reasoning_effort").and_then(Value::as_str)) {
-            Ok(eff) => eff,
+    let (requested_model, requested_effort) =
+        match crate::catalog::selection_intent(&body["model"], &body["reasoning_effort"]) {
+            Ok(intent) => intent,
             Err(err) => return Ok(pre_dispatch_bad_request(err.code, &err.detail)),
         };
     let Some(prompt) = body
@@ -475,37 +494,45 @@ async fn send_message(
         .and_then(Value::as_u64)
         .unwrap_or(30_000)
         .min(300_000);
-    let requested_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let (wire_model, wire_effort) = if let Some(req_model) = requested_model {
-        let known = st
-            .live_models
-            .read()
-            .ok()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let (wm, we) =
-            resolve_dispatch_model_and_effort(req_model, requested_effort.as_deref(), &known);
-        (Some(wm), we)
-    } else {
-        (None, requested_effort)
-    };
     let lane = match body["lane_id"].as_str() {
         Some(lane) => lane.to_owned(),
         None => format!("lane_{}", crate::config::random_hex(16)?),
     };
+    let mut account = body["expected_account_id"].as_str();
+    let mut project = body["project_id"].as_str();
+    let bound = body["chat_id"]
+        .as_str()
+        .and_then(|chat| st.threads.find_by_chat(None, chat))
+        .filter(|(_, entry)| entry.account_id.is_some());
+    if let Some((_, entry)) = &bound {
+        if account
+            .zip(entry.account_id.as_deref())
+            .is_some_and(|(a, b)| a != b)
+        {
+            return Ok(pre_dispatch_bad_request(
+                "pinned_account_mismatch",
+                "target has a different bound account",
+            ));
+        }
+        if project.is_some() && project != entry.project_id.as_deref() {
+            return Ok(pre_dispatch_bad_request(
+                "pinned_project_mismatch",
+                "target has a different bound project",
+            ));
+        }
+        account = account.or(entry.account_id.as_deref());
+        project = entry.project_id.as_deref();
+    }
     let mut payload = json!({
         "lane_id": lane,
         "user_message_id": control_user_uuid(&lane),
         "chat_id": body.get("chat_id"),
-        "project_id": body.get("project_id"),
-        "expected_account_id": body.get("expected_account_id"),
+        "project_id": project,
+        "expected_account_id": account,
+        "strict_project": bound.is_some(),
         "prompt": prompt,
-        "model": wire_model,
-        "reasoning_effort": wire_effort,
+        "model": requested_model,
+        "reasoning_effort": requested_effort,
         "wait_ms": wait_ms
     });
     if let Some(eh) = body.get("expected_head").and_then(Value::as_str) {
