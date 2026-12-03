@@ -96,5 +96,7 @@ authenticated `/control/*` plane of
   `@TermuxChatGPT` leaves the `started` receipt unsettled and returns
   `state: "delivery_unknown"` — never silently resending a potentially accepted
   ChatGPT turn.
-- Settled receipts are pruned automatically beyond `512` entries while
-  preserving unsettled (`started`) receipts.
+- Retention keeps the latest `512` scoped settlements and preserves unsettled
+  and legacy unscoped receipts. A legacy settlement without original turn
+  identity remains uncertain. Only evidence from the original Provider lane
+  can repair it, and recovery issues no additional send.

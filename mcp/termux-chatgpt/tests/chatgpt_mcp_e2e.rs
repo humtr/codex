@@ -534,6 +534,94 @@ fn lost_send_first_identity_requires_original_local_evidence() {
 }
 
 #[test]
+fn legacy_settlement_requires_original_proof_before_replay_or_pruning() {
+    let root = temp_dir("mcp-legacy-settlement");
+    let fixture_token = "legacy-fixture-token-".repeat(4);
+    let token = write_private_token(&root, &fixture_token);
+    let receipts = root.join("receipts");
+    let sends = Arc::new(AtomicUsize::new(0));
+    let mode = Arc::new(AtomicUsize::new(5));
+    let (url, server) =
+        start_mock_provider(fixture_token, Arc::clone(&sends), Some(Arc::clone(&mode)));
+    let store =
+        mcp_kit::ReceiptStore::open(receipts.clone(), "termux-chatgpt-mcp-receipt", "conflict")
+            .unwrap();
+    let fingerprint = mcp_kit::sha256_hex(
+        json!([
+            "chatgpt-send",
+            url,
+            "expected-chat",
+            null,
+            "original",
+            null,
+            null
+        ])
+        .to_string()
+        .as_bytes(),
+    );
+    let path = store.receipt_path("legacy-origin");
+    assert!(store.write_intent(&path, &fingerprint).unwrap());
+    store
+        .commit(
+            &path,
+            &fingerprint,
+            &json!({"state":"error","http_status":503,"assistant_text":"UNPROVED"}),
+        )
+        .unwrap();
+    for id in ["new-1", "new-2"] {
+        let mcp_kit::ReceiptClaim::Acquired(path) =
+            store.claim_scoped(id, id, &[id], Some("default:route"))
+        else {
+            panic!("fresh fixture receipt was not acquired");
+        };
+        store
+            .commit(&path, id, &json!({"state":"settled"}))
+            .unwrap();
+    }
+    store.prune_scoped_settled(1);
+    assert!(path.is_file(), "legacy uncertainty must survive retention");
+    assert_eq!(
+        ["new-1", "new-2"]
+            .into_iter()
+            .filter(|id| store.receipt_path(id).exists())
+            .count(),
+        1
+    );
+
+    let request = |arguments: Value| {
+        let replies = run_mcp_session(
+            &url,
+            &token,
+            &receipts,
+            &[json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"chatgpt_send","arguments":arguments}
+            })],
+        );
+        tool_payload(&replies[0]).0
+    };
+    let send = json!({"action":"send","call_id":"legacy-origin","chat_id":"expected-chat","prompt":"original"});
+    let observe = json!({"action":"observe","call_id":"legacy-origin"});
+    let before = fs::read(&path).unwrap();
+    for result in [request(send.clone()), request(observe.clone())] {
+        assert_eq!(result["state"], "delivery_unknown", "{result}");
+        assert!(result.get("assistant_text").is_none(), "{result}");
+    }
+    assert_eq!(before, fs::read(&path).unwrap());
+    mode.store(6, Ordering::SeqCst);
+    let confirmed = request(observe);
+    assert_eq!(confirmed["assistant_text"], "ORIGINAL_RESULT");
+    assert_ne!(before, fs::read(&path).unwrap());
+    mode.store(0, Ordering::SeqCst);
+    let replay = request(send);
+    assert_eq!(replay["replayed_from_receipt"], true);
+    assert_eq!(replay["assistant_text"], "ORIGINAL_RESULT");
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+    stop_mock_provider(&url, server);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn end_to_end_stdio_bridge_covers_all_six_tools_and_all_five_extensions() {
     let root = temp_dir("cg-mcp-e2e");
     let token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";

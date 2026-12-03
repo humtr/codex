@@ -453,6 +453,18 @@ impl ReceiptStore {
         fingerprint: &str,
         update: impl FnOnce(Option<&Value>) -> Option<(Value, bool)>,
     ) -> Result<Option<Value>, &'static str> {
+        self.update_receipt(path, fingerprint, |_| true, update)
+    }
+
+    /// Keep proved settlements immutable, while allowing a caller to repair an
+    /// older unscoped settlement once it has independently proved the original effect.
+    pub fn update_receipt(
+        &self,
+        path: &Path,
+        fingerprint: &str,
+        proved_legacy_settlement: impl FnOnce(&Value) -> bool,
+        update: impl FnOnce(Option<&Value>) -> Option<(Value, bool)>,
+    ) -> Result<Option<Value>, &'static str> {
         let _lock = Self::lock_parent(path)?;
         let current = self.read_record(path)?.ok_or("receipt_original_missing")?;
         if current["schema"] != self.schema || current["fingerprint"] != fingerprint {
@@ -464,10 +476,11 @@ impl ReceiptStore {
             if !outcome.is_object() {
                 return Err("receipt_invalid");
             }
-            outcome["replayed_from_receipt"] = json!(true);
-            return Ok(Some(outcome));
-        }
-        if current["state"] != "started" {
+            if current.get("scope").is_some() || proved_legacy_settlement(&outcome) {
+                outcome["replayed_from_receipt"] = json!(true);
+                return Ok(Some(outcome));
+            }
+        } else if current["state"] != "started" {
             return Err("receipt_original_changed");
         }
         let Some((outcome, terminal)) = update(current.get("outcome")) else {
@@ -514,10 +527,14 @@ impl ReceiptStore {
 
     fn lock_parent(path: &Path) -> Result<File, &'static str> {
         let parent = path.parent().ok_or("receipt_path_invalid")?;
+        Self::lock_dir(parent)
+    }
+
+    fn lock_dir(path: &Path) -> Result<File, &'static str> {
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(parent)
+            .open(path)
             .map_err(|_| "receipt_directory_unavailable")?;
         if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&dir), libc::LOCK_EX) } != 0 {
             return Err("receipt_lock_failed");
@@ -528,9 +545,21 @@ impl ReceiptStore {
     /// Best-effort bounded retention: remove oldest *settled* receipts when count exceeds `max_settled`.
     /// Never removes `started` (unsettled) or unreadable/corrupt receipts so uncertainty is preserved.
     pub fn prune_settled(&self, max_settled: usize) {
+        self.prune(max_settled, |_| true);
+    }
+
+    /// Preserve pre-scope records that may claim settlement without owner evidence.
+    pub fn prune_scoped_settled(&self, max_settled: usize) {
+        self.prune(max_settled, |record| record["scope"].is_string());
+    }
+
+    fn prune(&self, max_settled: usize, eligible: impl Fn(&Value) -> bool) {
         if max_settled == 0 {
             return;
         }
+        let Ok(_lock) = Self::lock_dir(&self.root) else {
+            return;
+        };
         let Ok(entries) = fs::read_dir(&self.root) else {
             return;
         };
@@ -541,7 +570,11 @@ impl ReceiptStore {
                 continue;
             }
             if let Ok(Some(record)) = self.read_record(&path) {
-                if record["schema"] == self.schema && record["state"] == "settled" {
+                if record["schema"] == self.schema
+                    && record["state"] == "settled"
+                    && record["outcome"].is_object()
+                    && eligible(&record)
+                {
                     let mtime = entry
                         .metadata()
                         .and_then(|m| m.modified())

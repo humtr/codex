@@ -1022,6 +1022,11 @@ impl TermuxChatGptServer {
                 None => result,
             };
         }
+        if receipt.is_some() {
+            return json!({"state":"delivery_unknown","executed":"unknown","lane_id":lane,
+                "error":result["error"].as_str().unwrap_or("original_effect_unsettled_check_before_new_call"),
+                "retry_after":result["retry_after"]});
+        }
         if matches!(
             result["state"].as_str(),
             Some("not_found" | "unknown" | "error")
@@ -1043,19 +1048,27 @@ impl TermuxChatGptServer {
     ) -> Value {
         outcome["replay_safe"] = json!(true);
         let terminal = TurnOutcome::parse(&outcome).is_ok_and(TurnOutcome::terminal);
-        match store.update_started(&store.receipt_path(call_id), fingerprint, |current| {
-            let agrees = current
-                .and_then(|result| DispatchIdentity::from_result(result, lane))
-                .is_none_or(|original| identity.agrees_with(&original));
-            agrees.then(|| (outcome.clone(), terminal))
-        }) {
+        match store.update_receipt(
+            &store.receipt_path(call_id),
+            fingerprint,
+            |saved| {
+                TurnOutcome::parse(saved).is_ok_and(TurnOutcome::terminal)
+                    && DispatchIdentity::from_result(saved, lane).is_some()
+            },
+            |current| {
+                let agrees = current
+                    .and_then(|result| DispatchIdentity::from_result(result, lane))
+                    .is_none_or(|original| identity.agrees_with(&original));
+                agrees.then(|| (outcome.clone(), terminal))
+            },
+        ) {
             Ok(Some(saved)) => {
                 if DispatchIdentity::from_result(&saved, lane).is_none() {
                     return json!({"state":"delivery_unknown","executed":"unknown","lane_id":lane,
                         "error":"legacy_receipt_identity_unconfirmed"});
                 }
                 if terminal {
-                    store.prune_settled(512);
+                    store.prune_scoped_settled(512);
                 }
                 saved
             }
@@ -1196,9 +1209,8 @@ impl TermuxChatGptServer {
             if saved_fingerprint != fp {
                 return json!({"state":"rejected","executed":false,"error":"chatgpt_call_id_payload_conflict"});
             }
-            if existing["state"] == "rejected"
-                || (TurnOutcome::parse(&existing).is_ok_and(TurnOutcome::terminal)
-                    && DispatchIdentity::from_result(&existing, &lane_id).is_some())
+            if TurnOutcome::parse(&existing).is_ok_and(TurnOutcome::terminal)
+                && DispatchIdentity::from_result(&existing, &lane_id).is_some()
             {
                 return existing;
             }
@@ -1217,6 +1229,9 @@ impl TermuxChatGptServer {
                 route.observe_operation(query, Some((&store, call_id, &fp, &existing)));
             if DispatchIdentity::from_result(&observed, &lane_id).is_some() {
                 observed["replayed_from_receipt"] = json!(true);
+                return observed;
+            }
+            if observed["state"] == "delivery_unknown" {
                 return observed;
             }
             return json!({"state":"delivery_unknown","executed":"unknown","lane_id":lane_id,
