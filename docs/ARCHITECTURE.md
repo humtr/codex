@@ -10,10 +10,10 @@ This is the active source-to-feature ownership map on `main`, not a new normativ
 specification or a fresh qualification report. For verified source SHA, device
 hashes, CI runs and open boundaries consult [CURRENT](../CURRENT.md). For
 required policy consult [SPEC](../SPEC.md) and the [documentation map](INDEX.md).
-The 2026-12-02 Provider simplification contract is ahead of the running
-implementation; the current map below describes existing code, not the new
-lifecycle/progress behavior. See [ROADMAP](ROADMAP.md#1-current-development-priority)
-for the next implementation closure.
+Stages 1 and 2 of the Provider simplification largely shipped in sequences 92
+and 93 (`71cbbf65`); remaining network-minimality follow-ups, `PF` shadow-graph
+slimming, streaming cleanup, and Stage 4 presentation fixes are tracked in
+[ROADMAP](ROADMAP.md#1-current-development-priority).
 
 **Four independent facts must not be conflated:**
 (1) source compiled, (2) behavior qualified, (3) artifact publicly published,

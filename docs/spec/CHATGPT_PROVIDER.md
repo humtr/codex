@@ -91,7 +91,7 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   and routes `/v1/responses` dispatches to the
   corresponding ChatGPT variant slug according to the requested reasoning
   effort.
-- **Single-adapter lifecycle and progress-first output:** Both
+- **Single-adapter lifecycle and live streaming output:** Both
   `/v1/responses` formats and the authenticated control plane use the same
   remote execution/observation contract. ChatGPT owns the remote outcome and
   conversation head; official Codex owns local history. The Provider is a
@@ -105,116 +105,48 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     rejection, active execution, confirmed completion, confirmed stop/failure,
     and an unresolved outcome after possible dispatch. Cancellation intent and
     local transport/publication state do not determine remote outcome.
-    Use one typed owner outcome across send/observe/stop, distinguishing
-    rejected, in-progress, settled, stopped, failed and unknown. The installed
-    native completion reason `done` supplies exact-stream end evidence;
-    `eof`/`aborted` or an unrecognized reason alone does not. Require consistent
-    original identity and positive terminal evidence, not a callback name.
-    Use one ordered completion-evidence predicate for live and recovered
-    outcomes. Track bounded outcome evidence and eligible public answers in
-    one ordered native-message-ID owner in the original lane. Visibility,
-    text and nonterminal revisions retain the original slot. A newly
-    explicit resumed terminal without a parent hint can take the latest
-    position for exact-stream evidence only from consistent observed placement
-    (reinclusion of an already ended record does not). This end ordering
-    may bypass the affected inferred edges, not change effective parents or
-    override known edges. An anchored non-input node ignores an unavailable
-    parent hint at that update; an ignored hint is not retroactive. A new
-    non-input developer may have a null or unavailable parent; a new
-    non-input user retains a non-null raw parent even when unavailable.
-    An existing null-parent node may refer to a message-less placeholder.
-    Neither qualifies an original-anchor edge; an actual later anchored
-    placement can qualify it. Placement-only placeholders are not observed
-    outcome messages. Never infer their parent from callback order. A further
-    unavailable hint while a placeholder's former edge is unqualified leaves
-    unresolved placement evidence rather than assuming another native node.
-    A matching native merged-continuation fragment retains its current
-    merged parent ahead of any conflicting hint. Qualify the guard from
-    the latest explicit successful/partial merged end, continuation/source
-    IDs and matching hidden fragment metadata; unobserved parent metadata
-    cannot establish a contradictory replacement edge.
-    Compare a usable hint with the effective parent, including a child
-    rotated to its former parent's parent. A repeated raw hint can therefore
-    qualify a new placement. Derive a linear order from the same bounded
-    owner only when every observed effective parent establishes one chain
-    from the original user; null, unavailable or disconnected edges cannot
-    prove ancestry. An unchanged effective edge does not reorder it.
-    Contradictory observed ancestry or distinct unresolved evidence prevents
-    live settlement; callback order and the local placement fallback do not
-    prove arbitrary selected-graph ancestry.
-    A successfully completed tool result carrying an error is an item outcome, not an unresolved turn: it is consistent only
-    with a subsequent explicit terminal in the same original segment. It
-    cannot itself prove termination or use native done as a substitute for
-    that terminal. Both live and recovered outcomes end the original segment
-    at the next non-hidden user, using the latest visibility of that ID.
-    Submitted input IDs are known placement nodes, not post-anchor
-    evidence. Match ordinary input revisions to the submitted role,
-    public-user classification and exact predecessor when a parent hint is
-    supplied. Native can echo a hidden submitted developer as a hidden
-    system record under that exact input ID. The original user must remain
-    publicly eligible. An unqualified revision leaves unresolved evidence; it
-    cannot supply an answer or be silently discarded to prove completion.
-    An ordinary update confirming the exact original user can qualify a
-    preceding sequence of otherwise unanchored, hidden, successfully
-    completed nonterminal system records as pre-input bookkeeping. They
-    cannot validate a post-input edge. A contradictory revision of a
-    qualified record leaves the outcome unresolved.
-    The known original parent is likewise pre-anchor: a hint-less ordinary
-    revision never becomes response evidence or advances local placement.
-    Its own predecessor is not qualified by the submitted input bundle;
-    an explicit parent hint leaves unresolved evidence and retracts the
-    draft rather than assuming unchanged original ancestry.
-    Input-message envelopes remain excluded from post-anchor evidence.
-    When a later public user exists, require the observed native placement
-    order and an explicit original terminal before that boundary; neither
-    later terminal nor exact-stream done/resumed-end inference can prove it.
-    Derive the same qualified original segment for live answer snapshots
-    and settlement. Refresh it after effective placement, public-user
-    visibility or resumed-terminal qualification revisions, even from an
-    empty prior snapshot. Actual placement
-    while a public boundary exists does not erase the separately qualified
-    no-boundary exact-stream ordering or its revocation.
-    Reject visible evidence after a terminal within the original segment and
-    contradictory terminals. An explicit terminal must be an assistant
-    end_turn addressed to all (or default), publicly eligible, not private
-    reasoning, and on the final channel (absent channel is accepted only
-    for successful completion). Apply the same native public eligibility
-    (excluding client-only, feedback, hidden/raw reasoning and exact bare
-    skip controls) before terminal qualification, answer, progress and
-    history projection; public eligibility alone does not prove completion.
-    Excluded revisions remove pending answer and progress drafts. Error content, is_error,
-    cancelled reasoning and unsupported interruption do not prove success;
-    only the qualified final client_stopped marker proves stop. Exact native
-    done may supply end evidence independently of an explicit terminal
-    when the ordered evidence is consistent; it does not qualify an item
-    error or unresolved assistant failure. A recovered graph requires an
+    Use one typed owner outcome across send/observe/stop (`rejected`,
+    `in_progress`, `settled`, `stopped`, `failed`, `unknown`). The installed
+    native completion reason `done` supplies exact-stream end evidence only
+    when consistent with the original operation's identity and ordered segment
+    evidence; `eof`, `aborted`, unknown reasons, transport errors, partial
+    messages, or UI labels alone never prove terminal completion.
+    Use one ordered completion-evidence predicate and one native
+    public-eligibility predicate (excluding client-only, feedback, hidden/raw
+    reasoning, and exact bare skip controls) across live streaming, settlement,
+    and recovery. Exclude submitted input envelopes/echoes (including hidden
+    submitted developers echoed as hidden system records) and pre-input hidden
+    bookkeeping from post-anchor evidence. Both live and recovered outcomes
+    end the original segment at the next public user boundary.
+    **Fast-path vs. fail-closed boundary:** On a normal linear original turn,
+    settle directly from exact-stream evidence with **zero extra REST reads**.
+    Do **not** mirror AppHost's private internal graph reducer (tree rotations,
+    synthetic placeholders, or fragment-merge heuristics) inside the Page
+    Driver. If live stream evidence is contradictory, ambiguous, or non-linear
+    (e.g., conflicting ancestry, later public user without a prior explicit
+    terminal, or unresolved error/partial state), fail closed to `unknown` and
+    defer authoritative resolution to the existing single on-demand
+    selected-graph recovery (`selectedBranch` / `originalSegment`).
+    A completed tool result carrying an error is consistent only with a
+    subsequent explicit terminal in the same original segment; native `done`
+    alone cannot resolve it. Reject visible evidence after a terminal within
+    the original segment and contradictory terminals. Only a qualified final
+    `client_stopped` marker proves `stopped`. A recovered graph requires an
     explicit terminal. A valid terminal does not require publishable text;
-    retain its original message ID even when output is unavailable. Recover
-    eligible final text parts in the proved segment's order, never substitute
-    excluded records or interim progress. The existing selected-graph walk
-    is authoritative for recovery. Apply the same joined UTF-8 limit,
-    including separators, before publishing any committed final part in
-    either text-preservation mode or graph recovery. Both callbacks
+    retain its message ID and report `output_unavailable` when final text is
+    absent. Apply the same 1 MiB joined UTF-8 bound (including separators)
+    across live settlement and recovery. Both `onDecodedEvent` and `onUpdate`
     contribute, suppressing only duplicate delivery of the same update object.
-    Unknown results preserve actual errors and Retry-After without
-    fabricating admission identity. A fresh observation replaces the whole
-    error projection (code, detail, native guard and Retry-After); absent
-    fields must not inherit an older local cause. Local-only snapshots and
-    the shared transport deadline remain unchanged. No separate terminal notification or
-    stored outcome is needed to duplicate that evidence.
-    Reuse the AppHost's original-stream recovery; no Provider resend.
-    Message completion, partial completion, an interim
-    report, recap, `Worked`/`Stopped thinking`, an inactive conversation stream,
-    missing events or a generic transport error alone is not terminal evidence.
-    `onError` is an execution failure only when the owner proves it; otherwise
-    retain uncertainty. No routine backend polling to mirror app display.
+    Fresh observations replace the whole error projection (`code`, `detail`,
+    `native_error_code`, `retry_after`) without inheriting stale local causes.
+    Reuse the AppHost's original-stream recovery; no Provider resend, and no
+    routine backend polling to mirror app display.
     Observation of chat readiness is distinct from settlement of an identified
-    request. Bind settlement to account, chat, submitted user/parent and
+    request. Bind settlement to account, chat, submitted user/parent, and
     original lane/operation; the actual graph head is not the last visible
     assistant message. Never use a previous turn or an interim report as the
-    requested outcome. Preserve a proven remote completion even when its
-    final output is unavailable. Unknown/conflicting status cannot authorize
-    a successor, new chat, or replay.
+    requested outcome. Unknown/conflicting status cannot authorize a
+    successor, new chat, or replay.
   - **Cancellation boundary:** An explicit stop must identify the original
     lane or uniquely owned active chat; only explicit `all=true` may stop all.
     Never select a recent turn implicitly. HTTP Responses SSE has no distinct
@@ -260,20 +192,24 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     string equality or discard revised authoritative content. The encoder's
     emission bookkeeping is not a second semantic reducer. Native transcript
     and Ctrl+T supply local work history; no extra transcript store.
-  - **Final output:** Buffer mutable final candidates; at genuine remote
-    completion emit the authoritative final answer once, after public
-    progress. Preserve exact content and ordering of confirmed final parts;
-    no provisional final completion, forced correction notice, substring
-    stripping, or summary-as-answer fallback. A completed turn without a
-    publishable final answer reports `chatgpt_output_unavailable`. Bound raw
-    final content to 1 MiB UTF-8 and retain explicit output-unavailable
-    outcomes rather than invent text. Utility, explicit compaction and
-    structured/JSON output bypass display projection and remain exact;
-    no additional schema-enforcement claim. SSE and JSON share settlement
-    and commit. Persist verified remote binding before final publication,
-    without asserting that Core has consumed that publication. Reconcile the
-    actual native prefix after uncertain delivery; preserve the submitted
-    input digest and remote head even when local output is unavailable.
+  - **Live streaming and final output:** Ordinary visible answers stream live
+    extending projected prefixes in Codex TUI alongside real-time public
+    progress (commentary, public reasoning summaries, and observed remote tool
+    activity). Late progress interrupts an open provisional answer cleanly so
+    progress appears immediately while keeping the settled authoritative answer
+    as the final native item. If remote settlement revises an already-published
+    answer prefix, preserve the published transcript and append a clear
+    correction; never synthesize a final answer from a reasoning summary. A
+    completed turn without a publishable final answer reports
+    `chatgpt_output_unavailable`. Bound raw final content to 1 MiB UTF-8 and
+    retain explicit output-unavailable outcomes rather than invent text.
+    Utility, explicit compaction, and structured/JSON output bypass display
+    projection and buffer until settlement; no additional schema-enforcement
+    claim. SSE and JSON share settlement and commit. Persist verified remote
+    binding before final publication, without asserting that Core has consumed
+    that publication. Reconcile the actual native prefix after uncertain
+    delivery; preserve the submitted input digest and remote head even when
+    local output is unavailable.
   - **Native-first presentation:** `presentation.rs` is a pure, bounded,
     context-aware projection for visible commentary/final text. Preserve
     ordinary Markdown, code, intentional literals, unknown non-display
@@ -388,7 +324,18 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     summarizer's own input and output limits still apply. A downstream
     message-length error cannot authorize fresh chat creation. Clear pending
     only on proven nonexecution at the common admission boundary.
-  - **Shared transport admission:** One existing transport gate owns
+  - **Shared transport admission and minimal network traffic:** Minimize remote
+    REST traffic on ordinary turns. Prefer live in-memory AppHost state
+    (authenticated native account atoms and already-hydrated native picker/model
+    or project state where cleanly readable without mutating app files) over
+    redundant REST reads, falling back to account-scoped REST only when native
+    state is unavailable or fresh server proof is required. Continuing turns
+    that preserve the bound model family and lane (including explicit
+    reasoning-effort updates within that lane) must not issue per-turn
+    `/models` REST reads; fallback account-membership discovery must run
+    sequentially under the shared read budget rather than issuing unthrottled
+    parallel `/me` bursts.
+    One existing transport gate owns
     bounded read/send admission and server `429`/`Retry-After` deadlines
     (60s default cooldown on actual 429 if absent or invalid); callers
     propagate real errors and never replay uncertain effects. One reserved pacing opportunity per
@@ -409,8 +356,10 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     An HTTP-success error after possible project creation remains creation
     unknown. Reuse only identical
     account-scoped in-flight graph and catalog reads. Read current native
-    account identity without retaining its value; /me retains its existing
-    health admission exemption, but not a shared Retry-After exemption. Do not add another quota controller or generic cache.
+    account identity without retaining its value; `/stop_conversation` remains
+    exempt from read/send budgets while `/me` honors shared `Retry-After` and
+    fallback probing stays budget-governed. Do not add another quota controller
+    or generic cache.
   - Account, project, remote head presence (`remote_head_unavailable`), remote
     generation activity (`generation_already_active` when `current_node` is
     `in_progress`), and conversation-graph ancestry (`current_node -> parent`
@@ -512,10 +461,17 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     Preserve explicit native model/effort and Auto. A genuinely omitted
     continuation uses the selected native graph, while a genuinely omitted
     fresh chat selects from the live account-scoped picker versions and
-    eligible reasoning presets, in native version/preset order. Resolve a
-    virtual Core family against the same live picker, including omitted
-    effort; an explicit family effort must be supported by the native
-    model/lane/effort selection, not an unavailable preset. Omitted effort
+    eligible reasoning presets, in native version/preset order. Continuing turns
+    that preserve the graph-proven native variant family and lane (including
+    explicit recognized `reasoning_effort` updates within that lane) reuse that
+    native variant and forward the normalized effort directly to the native
+    owner without an extra `/models` read, preserving any native refusal
+    without replay. Resolve a
+    virtual Core family against the same live picker for fresh chats, lane
+    switches (`zero`↔`thinking`), or unresolved graph lanes, including omitted
+    effort; an explicit family effort on a picker-resolved dispatch must be
+    supported by the native model/lane/effort selection, not an unavailable
+    preset. Omitted effort
     may use an eligible preset (including native omission), not an
     unavailable model default. Unknown selection fails closed rather than
     guessing version order. Catalog display metadata is not dispatch authority.
