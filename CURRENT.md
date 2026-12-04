@@ -11,25 +11,29 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-**Observed 2026-12-04 15:28 KST, after the signed Provider sequence-159 activation.**
-Provider sequence 159 from `552c8977` (`552c8977544435794bbdfbbe90c09183de23e00f`)
-is published, Ed25519 signature-verified, and running on ports 4319, 4320 and
-4321. The `previous` symlink points to sequence 157 (`0.1.0-f985f4ea`), and
-sequences 96 (`0.1.0-f53f61a3`) and 93 (`0.1.0-71cbbf65`) remain retained on
-disk at binding reader level 1 (the same level as sequence 159). The local
-canonical checkout is `~/prj/codex`.
+**Observed 2026-12-04 18:52 KST, after signed Provider sequence-161, Tunnel Client `v0.0.22` sequence-75, and parallel UDS MCP (`25e85156`) activations.**
+Provider sequence 161 from `b78eaa4c` (`b78eaa4ccea92f77f676e97e175955d9e682e1b6`,
+binding reader level 2) is published, Ed25519 signature-verified, and running on
+ports 4319, 4320, and 4321 (`previous -> 0.1.0-552c8977`). All four MCP workers
+(`termux-shell-mcp`, `termux-codex-mcp`, `termux-chatgpt-mcp`, `termux-orch` +
+`termux-orch-relay`) run signed `0.1.0-25e85156` serving stateless parallel
+Streamable HTTP over private `0600` Unix domain sockets (`mcp.sock`), fronted by
+signed `tunnel-client` `v0.0.22-e461c7a1` (`sequence=75`, zero upstream
+`pkg/mcpclient`/`pkg/dispatcher` patch, `previous -> v0.0.21-cd3cb1e6`) using
+native upstream `http-streamable` on all four `termux-*-tunnel` services. The
+local canonical checkout is `~/prj/codex`.
 
 | Component | Selected / running observation | Installed sequence |
 | --- | --- | ---: |
 | Standalone Wrapper | `$PREFIX/bin/codex`, SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a` | 161 (local receipt) |
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
-| ChatGPT Provider | `0.1.0-552c8977` selected/running on three profiles (`4319`/`4320`/`4321`); `previous` `0.1.0-f985f4ea`; `0.1.0-f53f61a3`/`71cbbf65` retained | 159 |
+| ChatGPT Provider | `0.1.0-b78eaa4c` (reader level 2, SHA `f07eee6c...`) selected/running on three profiles (`4319`/`4320`/`4321`); `previous` `0.1.0-552c8977` | 161 |
 | codex-ext / cdx | `0.1.0-a7306fe2` selected; previous `e99f1fe8` | 28 |
-| TermuxShell MCP | `0.1.0-47e1597c` selected/running; previous `7c13743c` | 22 |
-| TermuxCodex MCP | `0.1.0-47e1597c` selected/running; previous `7c13743c` | 17 |
-| TermuxChatGPT MCP | `0.1.0-47e1597c` selected/running; previous `b2478961` | 14 |
-| TermuxOrch relay and MCP | Both `0.1.0-e99f1fe8` selected/running; previous `97dbb049` | 55 |
-| Tunnel Client | `v0.0.21-cd3cb1e6` selected and running for Shell, Codex and ChatGPT. Orch runs `f0d0776d`, with identical binary bytes. | 25 |
+| TermuxShell MCP | `0.1.0-25e85156` (SHA `df48d569...`) direct UDS service `termux-shell-mcp` (`mcp.sock` `0600`); previous `0.1.0-47e1597c` | 79 |
+| TermuxCodex MCP | `0.1.0-25e85156` (SHA `0066954e...`) direct UDS service `termux-codex-mcp` (`mcp.sock` `0600`); previous `0.1.0-47e1597c` | 75 |
+| TermuxChatGPT MCP | `0.1.0-25e85156` (SHA `a8f4f7fb...`) direct UDS service `termux-chatgpt-mcp` (`mcp.sock` `0600`); previous `0.1.0-47e1597c` | 72 |
+| TermuxOrch relay and MCP | `0.1.0-25e85156` (SHA `2a7b67bc...`) coordinated across `termux-orch-mcp` (`mcp.sock` `0600`) and `termux-orch-relay`; previous `0.1.0-e99f1fe8` | 113 |
+| Tunnel Client | `v0.0.22-e461c7a1` (SHA `ca16ad22...`, upstream `a6b182091155`) selected and running on all 4 `termux-*-tunnel` services (`http-streamable`, `readyz=ready`); previous `v0.0.21-cd3cb1e6` | 75 |
 | ChatGPT AppHost | `26.1120.50957` selected; Electron processes observed | upstream package |
 
 Historical observations before the sequence-91 Provider cutover: `codex doctor --json` healthy; `codex wrapper status --verify
@@ -52,6 +56,72 @@ process identities, unrelated selections and Wrapper bytes were preserved
 across activation. The two prior Provider process identities were replaced
 by the expected new Provider generation. The supervisor staging evidence
 retains its own earlier protection observations.
+
+### Provider sequence 161 (`b78eaa4c`) unified project routing deadlines, presentation decoupling, and doc sync
+
+Provider release `chatgpt-provider` sequence 161 (`b78eaa4ccea92f77f676e97e175955d9e682e1b6`,
+[CI run 47303715587](https://github.com/humtr/codex/actions/runs/47303715587),
+tarball SHA-256 `bfe06624e246bf8e75369037a40597ec7cf86276c7b56831c02ba9e403133a97`,
+binary SHA-256 `f07eee6c76fd26c6cd0e982c3dda82c8d5acb85194376e9339505ddcdd47461e`,
+`BINDING_READER_LEVEL=2`) shipped after two `gpt-6.2-sol (xhigh)` worker/auditor
+rounds plus Lead final review:
+- **Project routing deadline & recovery (`cdp.rs`, `driver.rs`, `page_driver.js`, `session.rs`)**:
+  Unified 30s project budget across Rust monotonic CDP deadlines (with 2s reply
+  headroom and first-byte `cdp_queue_timeout` / `cdp_queue_closed` vs
+  `cdp_read_timeout` classification) and in-page `performance.now()` deadlines,
+  released pacing reservations on abort, scoped `Retry-After` evidence per fetch,
+  and persisted unresolved automatic project creation intents in `RowStore`
+  (`BINDING_READER_LEVEL=2`) across restarts to prevent duplicate `POST /projects`.
+- **Presentation & stream decoupling (`presentation.rs`, `presentation/render.rs`, `stream.rs`, `responses.rs`)**:
+  Removed decorative badge brackets and string-equality commentary dedup (restoring
+  O(1) committed source-ID lookup, `stream.rs` −35 net prod lines), unified
+  spaced/compact expression parsing with bounded 1 MiB incremental charging and
+  suppressed-element preservation during panic recovery, decoupled projection from
+  remote binding commit, and prevented empty projected progress from interrupting
+  live drafts.
+- **Verification**: Offline `node --test` `131/131`, `cargo fmt`/`clippy -D warnings`,
+  `cargo test` `179/179` + `exact-graph` `1/1`, host Python `8/8`, `check_doc_links`
+  24 docs. Activated via guarded `runit_service.py --require-provider-reader-guard`
+  on `4319` (PID `12059`), `4320` (PID `12253`), `4321` (PID `12493`). Live SSE
+  (`gpt-6-2/max`): `szob` 2-turn continuation (`resp_c788baedd39f3049` 34.84s →
+  `resp_e80498f46005bde1` 7.21s, HTTP 200, 0 leaks) and `janmori101` cold
+  `auto_project=true` fresh turn (`resp_c434dfa4f752ac6b` 41.97s, HTTP 200, 0
+  `503 cdp_timeout`, 0 leaks).
+
+### Parallel UDS Streamable HTTP MCP (`25e85156`) + minimal `tunnel-client` `v0.0.22` (`e461c7a1`, seq 75)
+
+Instead of patching upstream `openai/tunnel-client`'s `pkg/mcpclient` or
+`pkg/dispatcher`, all four MCP workers (`crates/mcp-kit` + `termux-{shell,codex,chatgpt,orch}`)
+now serve stateless parallel Streamable HTTP over private `0600` Unix domain
+sockets (`--unix-socket`), consumed by upstream `tunnel-client` `v0.0.22`
+(`a6b1820911559da47f763c0b5e3651eb63702288`) native `http-streamable` (`max_concurrent_requests: 10`,
+`oauth_discovery: disabled`, `startup_wait_timeout: 30s`):
+- **Signed releases (all Ed25519-verified against pinned key `0df170da...`)**:
+  - `tunnel-client` seq 75 (`e461c7a1`, [CI 47308658305](https://github.com/humtr/codex/actions/runs/47308658305), bin SHA `ca16ad22d0854591605db04a37d5cb068863b62264fc06deac522d39f3ba0017`)
+  - `termux-shell-mcp` seq 79 (`25e85156`, [CI 47309556156](https://github.com/humtr/codex/actions/runs/47309556156), bin SHA `df48d5698127fd0c335a06254ebeb36fef5955e87aae44c1ad9eaa34546f4d97`)
+  - `termux-codex-mcp` seq 75 (`25e85156`, [CI 47309561990](https://github.com/humtr/codex/actions/runs/47309561990), bin SHA `0066954ee3a40b78edd73baceacf2895ddc0785276d2ff57ba9f27b84c879c7a`)
+  - `termux-chatgpt-mcp` seq 72 (`25e85156`, [CI 47309567208](https://github.com/humtr/codex/actions/runs/47309567208), bin SHA `a8f4f7fbaac2dda38034a33110904a7b120f98b9a536a00b489570b824f581cc`)
+  - `termux-orch` seq 113 (`25e85156`, [CI 47309573518](https://github.com/humtr/codex/actions/runs/47309573518), bin SHA `2a7b67bceaef69aa0b79db5566547c0b9c88230b1c84f88fb0d4bdecdcf119b7`)
+- **Installer & supervision hardening**: `install.sh` derives `tunnel-client`
+  generation version from signed `build.json` (`upstream_version`, removing the
+  hardcoded `v0.0.21`), refreshes enrolled `termux-*-tunnel` services atomically
+  on standalone `tunnel-client` updates via `--companion-service`, and defaults
+  new tunnels to UDS `http-streamable` while retaining legacy stdio compatibility;
+  `scripts/build_tunnel_client.py --check-upstream` checks upstream drift fail-closed.
+- **Live Android verification (2026-12-04 18:51 KST)**:
+  - All 4 direct UDS MCP services (`termux-shell-mcp` PID `8544`, `termux-codex-mcp`
+    PID `8608`, `termux-chatgpt-mcp` PID `8604`, `termux-orch-mcp` PID `8724`) +
+    `termux-orch-relay` (PID `8635`) running `0.1.0-25e85156` with `0600` `mcp.sock`.
+  - All 4 `termux-*-tunnel` services (`shell` PID `12953`, `codex` PID `12907`,
+    `chatgpt` PID `12892`, `orch` PID `12853`) atomically activated to `v0.0.22-e461c7a1`,
+    logging `transport=http-streamable`, `mcp session initialized`, and returning
+    `/readyz` = `ready`.
+  - Live parallel overlap proof on supervised `termux-shell-mcp` (`mcp.sock`):
+    `sleep 1.2` (`0.817s -> 2.185s`, `1.368s`) overlapped with concurrent fast
+    command (`0.918s -> 1.071s`, **`153 ms`**, finishing **1.114 s before** the slow
+    call). Unrelated `$PREFIX/bin/codex`, `tdev-tunnel*`, and all 3 Provider services
+    remained untouched. Remote ChatGPT connector round-trip concurrency remains an
+    external cloud boundary.
 
 ### Provider sequence 159 (`552c8977`) stream-lifecycle simplification and isolated do-no-harm presentation
 
