@@ -199,21 +199,23 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     publish public progress promptly without blocking behind an indefinitely
     open item or mutable final candidate. Use native same-item consolidation
     only where verified, not unsupported concurrent item interleaving.
-    Revisions are source changes, not new executions; never deduplicate by
-    string equality or discard revised authoritative content. The encoder's
+    Track progress by source item ID through assembly and encoding. Preserve
+    independent equal-text commentary and any matching text in the final
+    answer. Revisions are source changes, not new executions. The encoder's
     emission bookkeeping is not a second semantic reducer. Native transcript
     and Ctrl+T supply local work history; no extra transcript store.
   - **Live streaming and final output:** Ordinary visible answers stream live
     extending projected prefixes in Codex TUI alongside real-time public
     progress (commentary, public reasoning summaries, and observed remote tool
-    activity). Late progress interrupts an open provisional answer cleanly so
-    progress appears immediately while keeping the settled authoritative answer
-    as the final native item. If remote settlement revises an already-published
+    activity). Late progress with visible projected content interrupts an open
+    provisional answer so progress appears immediately while keeping the
+    settled authoritative answer as the final native item. If remote settlement revises an already-published
     answer prefix, preserve the published transcript and append a clear
-    correction; never synthesize a final answer from a reasoning summary. A
-    completed turn without a publishable final answer reports
-    `chatgpt_output_unavailable`. Bound raw final content to 1 MiB UTF-8 and
-    retain explicit output-unavailable outcomes rather than invent text.
+    correction. A draft whose settled projection is omitted closes as
+    commentary in SSE. JSON omits the same settled projection. Never
+    synthesize a final answer from a reasoning summary. A remote settlement
+    missing usable final text reports `chatgpt_output_unavailable`. Bound raw
+    final content to 1 MiB UTF-8.
     Utility, explicit compaction, and structured/JSON output bypass display
     projection and buffer until settlement; no additional schema-enforcement
     claim. SSE and JSON share settlement and commit. Persist verified remote
@@ -223,13 +225,24 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     local output is unavailable.
   - **Native-first presentation (isolated & do-no-harm):** `presentation.rs` is
     a pure, panic-isolated, bounded, context-aware projection for visible
-    commentary/final text. Projection panics or prefix drift on projected
-    commentary must **never** fail or disconnect the SSE stream. Preserve
-    ordinary Markdown, code, intentional literals, unknown non-display markup,
-    data, labels, values, units, links and order; remove unsafe terminal
-    controls at the display boundary. Strip layout-container indentation outside
-    fenced code blocks so nested display cards/grids never degrade into
-    CommonMark 4-space code blocks, and collapse excess blank lines. Recognized
+    commentary/final text. The source parser distinguishes literal Markdown
+    and code, layout separators, and interpolated values. Display frames
+    establish source layout indentation before classifying relative code.
+    A fence ends at its matching closer or at the end of its Markdown
+    container. Render inline text and interpolation in the same run. Remove layout indentation and excess layout blank lines
+    while preserving literal code, ordinary Markdown, unknown non-display
+    markup, data, labels, values, units, links and order. Remove unsafe terminal controls
+    at the display boundary. Render badges as bold labels with any supported
+    status symbol (for example, `**✓ 정상**`). Each streamed projection is a
+    prefix of the settled projection at UTF-8 scalar boundaries. After a
+    panic retain the stable projection. Settled recovery uses the source
+    parser's literal and display spans with evaluation disabled, omitting
+    recognized tags, directives, and interpolations. Normal rendering and
+    recovery both omit citation and follow-up elements with their children.
+    Projection panics, projected prefix drift and display bounds cannot fail
+    the stream or determine remote binding settlement. Empty projected items are omitted from delivery
+    and from the recorded Core prefix. That prefix includes any draft
+    closed and delivered as commentary. Recognized
     and future unknown display elements follow a **do-no-harm** rule: pass
     through rendered children cleanly without injecting English bracketed
     placeholder noise (`[Presentation unavailable]`, `[Unavailable: ...]`,
@@ -238,8 +251,11 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     exposes display syntax or swallows unrelated following prose. Deterministic
     local literal-array iteration (index/empty branches), safe expression
     evaluation (including `.toFixed(n)`, `.toLocaleString()`, bounded `Math.*`,
-    template strings, comparisons, ternary, and arithmetic), and payload bounds
-    remain capped (1 MiB). No arbitrary code, callbacks, network, tool
+    template strings, comparisons, ternary, and arithmetic) uses one bounded
+    tokenizer and precedence parser. Operators work with or without whitespace.
+    Unsupported runtime references contribute empty text. Expression expansion
+    and projected output are bounded to 1 MiB. Charge generated values as
+    they are produced and append only complete UTF-8 scalars. No arbitrary code, callbacks, network, tool
     invocation or UI effects. No second renderer or modification of official
     client files. Raw remote history is unchanged; projection failure is not
     remote failure.
@@ -470,16 +486,36 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     validity rules as explicit Control IDs. Creation accepts an omitted
     returned name with a valid new identity, but an explicit returned name
     must match the trimmed request. A name lookup must not accept an
-    already-listed unrelated ID as the result of creation. A missing or
-    contradictory account or project identity after possible creation
-    leaves creation unknown, preserving the actual error and Retry-After.
-    A pin is the canonical native account ID, never the `default` alias or
-    the display user ID; membership discovery resolves missing identity,
-    never replaces a caller pin. No stale cross-account cache or unprojected
-    fallback. An uncertain creation must not be automatically replayed;
-    inspect the original effect before a manual retry. A later name lookup
-    must exhaust a fresh pinned listing; listing visibility is not a durable
-    exactly-once receipt for a prior uncertain creation.
+    already-listed unrelated ID as the result of creation. A pin is the
+    canonical native account ID, never the `default` alias or the display user
+    ID. Membership discovery resolves missing identity and preserves caller pins.
+    After host attachment each project operation has a 30-second budget.
+    Driver sends its absolute expiration on the host clock. The page derives
+    a monotonic deadline from it and checks expiration before token debit,
+    dispatch and result acceptance. Queueing, pipe writes, renderer scheduling,
+    account resolution, shared pacing, AppHost hydration, fetch and body reads
+    spend the same budget. CDP uses a monotonic deadline with two seconds
+    reserved for the structured reply. A command that expires before its first
+    pipe byte reports `cdp_queue_timeout`. A broken writer before the first byte
+    reports `cdp_queue_closed`. Expiry after a write begins reports
+    `cdp_read_timeout` if there is no reply. An intact shared pipe stays open
+    on request expiry. A broken transport or potentially partial frame
+    fails the pipe.
+    In-page expiry reports `project_deadline_exceeded` in the account,
+    listing, read, pre-create, or create phase. Cancellation releases a shared
+    pacing reservation. Each fetch owns its HTTP status and Retry-After
+    evidence from header receipt through body consumption. Pre-POST expiration
+    establishes rejection. Loss of a reply after possible creation or a
+    contradictory creation identity leaves the outcome unknown.
+    Before a POST, automatic routing durably records the account/name intent
+    and the pre-create IDs in the binding store. Under the original account
+    pin and name lock it observes uncertain creation with a fresh, complete
+    listing. It may use a unique matching ID absent from the pre-create
+    listing. Negative or inconclusive observations leave the intent unresolved
+    across restart and fence subsequent automatic POSTs. Binding reader level 2
+    preserves these intents in addition to earlier binding rows. Resolve with
+    a later listing or specify a project ID explicitly. Explicit Control
+    creation reports uncertainty for caller reconciliation.
     Preserve explicit native model/effort and Auto. A genuinely omitted
     continuation uses the selected native graph, while a genuinely omitted
     fresh chat selects from the live account-scoped picker versions and

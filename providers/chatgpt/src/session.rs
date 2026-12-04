@@ -17,10 +17,13 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub const MAX_RESPONSE_THREADS: usize = 256;
 pub const THREAD_SCHEMA_VERSION: u32 = 4;
-// First reader that understands terminal handoff failures and checked admission.
-pub const BINDING_READER_LEVEL: u32 = 1;
+// First reader that preserves unresolved automatic project creation.
+pub const BINDING_READER_LEVEL: u32 = 2;
 const MAX_ROW_BYTES: usize = 16 * 1024;
 const MAX_TOTAL_BYTES: usize = 1_048_576;
+// Eight pages of fifty 128-byte IDs, including JSON escaping.
+const MAX_PROJECT_INTENT_BYTES: usize = 128 * 1024;
+const PROJECT_KEY_PREFIX: &str = "project:";
 
 pub use crate::chatgpt_control::DispatchIdentity;
 
@@ -120,6 +123,8 @@ pub struct ThreadEntry {
     pub sending: Option<PendingSend>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<HandoffResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_creation: Option<UnresolvedCreation>,
 }
 
 impl ThreadEntry {
@@ -176,6 +181,21 @@ impl Drop for RowStore {
         // End this owner's lease even if a transient child inherited the
         // open file description during fork before close-on-exec.
         unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct UnresolvedCreation {
+    name: String,
+    prior_ids: HashSet<String>,
+}
+
+impl UnresolvedCreation {
+    fn observed_id<'a>(&self, projects: &'a HashMap<String, String>) -> Option<&'a str> {
+        matching_project(projects, &self.name)
+            .ok()
+            .flatten()
+            .filter(|id| !self.prior_ids.contains(*id))
     }
 }
 
@@ -416,6 +436,7 @@ impl ThreadLease {
             }),
             sending: None,
             handoff,
+            project_creation: None,
         };
         store.persist_locked(&mut guard, key, Some(next.clone()), |path| {
             File::open(path)?.sync_all()
@@ -563,10 +584,10 @@ fn write_row_atomic(bindings_dir: &Path, key: &str, entry: &ThreadEntry) -> Resu
         entry: entry.clone(),
     })
     .map_err(|err| ProviderError::internal("response_thread_map_write", err.to_string()))?;
-    if bytes.len() > MAX_ROW_BYTES {
+    if bytes.len() > row_byte_limit(key) {
         return Err(ProviderError::unavailable(
             "response_thread_row_too_large",
-            "session binding row exceeds 16 KiB limit",
+            "binding row exceeds its size limit",
         ));
     }
     let stem = sha256_hex(key.as_bytes());
@@ -601,6 +622,14 @@ fn conflict(code: &'static str, detail: impl Into<String>) -> ProviderError {
     err
 }
 
+fn row_byte_limit(key: &str) -> usize {
+    if key.starts_with(PROJECT_KEY_PREFIX) {
+        MAX_PROJECT_INTENT_BYTES
+    } else {
+        MAX_ROW_BYTES
+    }
+}
+
 fn serialized_row_size(key: &str, entry: &ThreadEntry) -> usize {
     serde_json::to_vec(&RowFile {
         schema_version: THREAD_SCHEMA_VERSION,
@@ -608,7 +637,7 @@ fn serialized_row_size(key: &str, entry: &ThreadEntry) -> usize {
         entry: entry.clone(),
     })
     .map(|b| b.len())
-    .unwrap_or(MAX_ROW_BYTES + 1)
+    .unwrap_or(MAX_TOTAL_BYTES + 1)
 }
 
 fn row_usage(bindings_dir: &Path, exclude_key: &str) -> io::Result<(usize, usize)> {
@@ -655,6 +684,32 @@ fn project_account(res: &Value, expected: Option<&str>) -> Result<String> {
     Ok(account.to_owned())
 }
 
+fn matching_project<'a>(
+    projects: &'a HashMap<String, String>,
+    name: &str,
+) -> Result<Option<&'a str>> {
+    for exact in [true, false] {
+        let mut matches = projects.iter().filter(|(_, candidate)| {
+            if exact {
+                *candidate == name
+            } else {
+                candidate.eq_ignore_ascii_case(name)
+            }
+        });
+        if let Some((id, _)) = matches.next() {
+            return if matches.next().is_none() {
+                Ok(Some(id))
+            } else {
+                Err(conflict(
+                    "project_name_ambiguous",
+                    "multiple ChatGPT projects share this name; specify project_id explicitly",
+                ))
+            };
+        }
+    }
+    Ok(None)
+}
+
 fn project_driver_error(res: &Value, operation: &str) -> ProviderError {
     let code = res["error"]
         .as_str()
@@ -662,14 +717,22 @@ fn project_driver_error(res: &Value, operation: &str) -> ProviderError {
     let detail = res["detail"]
         .as_str()
         .unwrap_or("unknown project operation error");
+    let phase = res["phase"].as_str().unwrap_or("unknown");
     if res["creation_outcome"] == "unknown" {
         return ProviderError::unavailable(
             "project_create_unknown",
-            format!("{operation}: {code}: {detail}; resolve the original project before retry"),
+            format!("{operation} ({phase}): {code}: {detail}; resolve the original project before retry"),
         )
         .with_retry_after(res["retry_after"].as_str().map(str::to_owned));
     }
     match code {
+        "project_deadline_exceeded" => {
+            return ProviderError::unavailable(
+                "project_deadline_exceeded",
+                format!("{operation} ({phase}): {detail}"),
+            )
+            .with_retry_after(res["retry_after"].as_str().map(str::to_owned))
+        }
         "project_list_invalid" => {
             return ProviderError::unavailable("project_list_invalid", detail)
                 .with_retry_after(res["retry_after"].as_str().map(str::to_owned))
@@ -683,7 +746,7 @@ fn project_driver_error(res: &Value, operation: &str) -> ProviderError {
     }
     crate::stream::classify_driver_error(
         code,
-        &format!("{operation}: {detail}"),
+        &format!("{operation} ({phase}): {detail}"),
         res["retry_after"].as_str().map(str::to_owned),
     )
 }
@@ -989,9 +1052,11 @@ impl ResponseThreadMap {
                         .open(&path)?;
                     check_private_file(&file)?;
                     let mut data = Vec::new();
-                    file.take((MAX_ROW_BYTES + 1) as u64)
+                    file.take((MAX_PROJECT_INTENT_BYTES + 1) as u64)
                         .read_to_end(&mut data)?;
-                    if data.len() > MAX_ROW_BYTES || total_bytes + data.len() > MAX_TOTAL_BYTES {
+                    if data.len() > MAX_PROJECT_INTENT_BYTES
+                        || total_bytes + data.len() > MAX_TOTAL_BYTES
+                    {
                         return Err(io::Error::other("binding row exceeds size budget"));
                     }
                     let row: RowFile = serde_json::from_slice(&data).map_err(io::Error::other)?;
@@ -1001,12 +1066,21 @@ impl ResponseThreadMap {
                     if sha256_hex(row.key.as_bytes()) != stem {
                         return Err(io::Error::other("binding key hash mismatch"));
                     }
+                    if data.len() > row_byte_limit(&row.key)
+                        || row.key.starts_with(PROJECT_KEY_PREFIX)
+                            != row.entry.project_creation.is_some()
+                    {
+                        return Err(io::Error::other("invalid binding row"));
+                    }
                     total_bytes += data.len();
                     Ok(row)
                 };
                 match load_row() {
                     Ok(row) => {
-                        if !row.entry.chat_id.is_empty() || row.entry.sending.is_some() {
+                        if !row.entry.chat_id.is_empty()
+                            || row.entry.sending.is_some()
+                            || row.entry.project_creation.is_some()
+                        {
                             if entries.iter().any(|(_, entry): &(String, ThreadEntry)| {
                                 row.entry.conflicts_with(entry)
                             }) {
@@ -1043,13 +1117,13 @@ impl ResponseThreadMap {
             if !locks.contains_key(&lower) && locks.len() >= 256 {
                 return Err(ProviderError::unavailable(
                     "project_lock_table_full",
-                    "too many concurrent project lookups",
+                    "too many active project lookups",
                 ));
             }
             Arc::clone(
                 locks
                     .entry(lower)
-                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+                    .or_insert_with(|| Arc::new(AsyncMutex::default())),
             )
         };
         Ok(name_lock.lock_owned().await)
@@ -1082,10 +1156,113 @@ impl ResponseThreadMap {
                 "invalid project name",
             ));
         }
-        let lower = trimmed.to_ascii_lowercase();
         let _guard = self.project_name_guard(trimmed).await?;
+        let (account, projects) = Self::list_project_names(driver, None).await?;
+        let key = format!(
+            "{PROJECT_KEY_PREFIX}{account}\0{}",
+            trimmed.to_ascii_lowercase()
+        );
+        let clear = || self.update_key(&key, |_| Ok(None), |dir| File::open(dir)?.sync_all());
+        let unknown = |detail: &str| {
+            ProviderError::unavailable(
+                "project_create_unknown",
+                format!("{detail}; resolve the original project or specify project_id explicitly"),
+            )
+        };
+        self.check_key_health(&key)?;
+        if let Some(pending) = self.get(&key).and_then(|entry| entry.project_creation) {
+            let id = pending
+                .observed_id(&projects)
+                .ok_or_else(|| unknown("the original project creation has no verified outcome"))?;
+            clear()?;
+            return Ok((id.to_owned(), account));
+        }
+        if let Some(id) = matching_project(&projects, trimmed)? {
+            return Ok((id.to_owned(), account));
+        }
+        let pending = UnresolvedCreation {
+            name: trimmed.to_owned(),
+            prior_ids: projects.keys().cloned().collect(),
+        };
+        self.update_key(
+            &key,
+            |_| {
+                Ok(Some(ThreadEntry {
+                    project_creation: Some(pending.clone()),
+                    ..ThreadEntry::default()
+                }))
+            },
+            |dir| File::open(dir)?.sync_all(),
+        )?;
+        let created = match driver
+            .create_project(json!({"name":trimmed,"instructions":"","memory_scope":memory_scope,"expected_account_id":account}))
+            .await
+        {
+            Ok(created) => created,
+            Err(error) => {
+                clear()?;
+                return Err(error);
+            }
+        };
+        let creation = if created["state"] == "ok" {
+            let unknown = |detail: String| {
+                unknown(&detail)
+                    .with_retry_after(created["retry_after"].as_str().map(str::to_owned))
+            };
+            project_account(&created, Some(&account))
+                .map_err(|error| unknown(error.to_string()))
+                .and_then(|_| {
+                    created["project_id"]
+                        .as_str()
+                        .filter(|id| {
+                            crate::control::is_safe_control_id(id) && !projects.contains_key(*id)
+                        })
+                        .filter(|_| {
+                            created["name"].is_null()
+                                || created["name"]
+                                    .as_str()
+                                    .is_some_and(|name| name.trim() == trimmed)
+                        })
+                        .ok_or_else(|| {
+                            unknown(
+                                "ChatGPT returned an invalid or contradictory project identity"
+                                    .to_owned(),
+                            )
+                        })
+                })
+        } else {
+            Err(project_driver_error(
+                &created,
+                "project creation before generation",
+            ))
+        };
+        match creation {
+            Ok(id) => {
+                clear()?;
+                Ok((id.to_owned(), account))
+            }
+            Err(error) if error.code == "project_create_unknown" => {
+                if let Ok((_, observed)) = Self::list_project_names(driver, Some(&account)).await {
+                    if let Some(id) = pending.observed_id(&observed) {
+                        clear()?;
+                        return Ok((id.to_owned(), account));
+                    }
+                }
+                Err(error)
+            }
+            Err(error) => {
+                clear()?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn list_project_names(
+        driver: &Arc<dyn DriverBackend>,
+        account: Option<&str>,
+    ) -> Result<(String, HashMap<String, String>)> {
         let mut cursor: Option<String> = None;
-        let mut account: Option<String> = None;
+        let mut account = account.map(str::to_owned);
         let mut seen_cursors = HashSet::new();
         let mut projects: HashMap<String, String> = HashMap::new();
         for _ in 0..8 {
@@ -1149,61 +1326,10 @@ impl ResponseThreadMap {
                 "project list exceeded pagination bound; specify project_id explicitly",
             ));
         }
-        let account = account.expect("successful first page has a verified account");
-        let exact: Vec<_> = projects
-            .iter()
-            .filter(|(_, n)| n.as_str() == trimmed)
-            .map(|(id, _)| id)
-            .collect();
-        let matches = if exact.is_empty() {
-            projects
-                .iter()
-                .filter(|(_, n)| n.to_ascii_lowercase() == lower)
-                .map(|(id, _)| id)
-                .collect()
-        } else {
-            exact
-        };
-        match matches.as_slice() {
-            [id] => return Ok(((*id).clone(), account)),
-            [] => {}
-            _ => {
-                return Err(conflict(
-                    "project_name_ambiguous",
-                    "multiple ChatGPT projects share this name; specify project_id explicitly",
-                ))
-            }
-        }
-        let created = driver.create_project(json!({"name":trimmed,"instructions":"","memory_scope":memory_scope,"expected_account_id":account})).await?;
-        if created["state"] != "ok" {
-            return Err(project_driver_error(
-                &created,
-                "project creation before generation",
-            ));
-        }
-        let unknown = |detail: &str| {
-            ProviderError::unavailable(
-                "project_create_unknown",
-                format!("{detail}; resolve the original project before retry"),
-            )
-            .with_retry_after(created["retry_after"].as_str().map(str::to_owned))
-        };
-        project_account(&created, Some(&account)).map_err(|err| unknown(&err.to_string()))?;
-        let pid = created["project_id"]
-            .as_str()
-            .filter(|id| crate::control::is_safe_control_id(id))
-            .ok_or_else(|| unknown("ChatGPT did not return a valid project_id"))?;
-        // Complete lookup proved there was no matching name. An already
-        // listed ID is unrelated, even if create now claims the requested name.
-        if projects.contains_key(pid)
-            || (!created["name"].is_null()
-                && !created["name"]
-                    .as_str()
-                    .is_some_and(|name| name.trim() == trimmed))
-        {
-            return Err(unknown("ChatGPT returned a contradictory project identity"));
-        }
-        Ok((pid.to_owned(), account))
+        Ok((
+            account.expect("successful first page has a verified account"),
+            projects,
+        ))
     }
 
     #[cfg(test)]

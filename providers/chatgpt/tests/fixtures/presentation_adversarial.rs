@@ -89,6 +89,58 @@ fn main() {
         results.push(check(name, raw, true, |out| out == raw));
     }
 
+    for (name, input, expected) in [
+        (
+            "ordered_paren_fence",
+            "1) ```xml\n   <badge>literal</badge>\n   ```\n끝",
+            "1) ```xml\n   <badge>literal</badge>\n   ```\n끝",
+        ),
+        (
+            "fence_container_close",
+            "```xml\n    > ```\n<badge>literal</badge>\n```\n끝",
+            "```xml\n    > ```\n<badge>literal</badge>\n```\n끝",
+        ),
+        (
+            "unclosed_quote_fence_ends_at_container_boundary",
+            "> ```xml\n> <badge>literal</badge>\n\n<badge color='success'>정상</badge>\nAfter quote.",
+            "> ```xml\n> <badge>literal</badge>\n\n**✓ 정상**\nAfter quote.",
+        ),
+        (
+            "unclosed_list_fence_ends_at_container_boundary",
+            "1. ```xml\n   <text>literal</text>\n\n<text>계속</text>",
+            "1. ```xml\n   <text>literal</text>\n\n계속",
+        ),
+        (
+            "first_padded_child_after_blank",
+            "<box>\n  <card>\n\n      <text>첫 항목</text>\n\n          <text>literal code</text>\n  </card>\n</box>\n끝",
+            "\n\n첫 항목\n\n          <text>literal code</text>\n\n\n\n끝",
+        ),
+        (
+            "layout_siblings",
+            "<box>\n    <text>하나</text>\n\n    <text>둘</text>\n</box>",
+            "\n하나\n\n둘\n",
+        ),
+        ("inline_tokens", "<row>Count {1+2}</row>", "Count 3"),
+        ("grid_inline_tokens", "<grid>Count {1+2} total</grid>", "\nCount 3 total\n"),
+        (
+            "inactive_runtime_branch",
+            r#"<text>{true ? "Visible" : runtimeCall()} {false?runtime?.call({x: 2}):"계속"}</text>"#,
+            "Visible 계속",
+        ),
+        (
+            "escape_in_link",
+            "<Link href='https://example.com' title='설명'><escape>literal</escape></Link>",
+            "[설명](https://example.com)",
+        ),
+        (
+            "escaped_link_label",
+            "<Link href='https://example.com'><escape>a[b]</escape></Link>",
+            "[a\\[b\\]](https://example.com)",
+        ),
+    ] {
+        results.push(check(name, input, true, |out| out == expected));
+    }
+
     let selector = r#"<segmented-control options={[{"label":"요약 보기","value":"summary"},{"label":"상세 보기","value":"detail"}]} value={view} onChange={setView}/>"#;
     results.push(check("historical_selector_ko", selector, false, |out| {
         contains_all(out, &["요약 보기", "상세 보기"])
@@ -165,11 +217,11 @@ fn main() {
     ];
     let mut seed = 0x69e7_52c4_u32;
     let mut prefix_failures = 0;
-    for case in 0..48 {
+    for case in 0..256 {
         let mut raw = String::new();
         for _ in 0..18 {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            raw.push_str(tokens[(seed as usize) % tokens.len()]);
+            raw.push_str(tokens[((seed >> 16) as usize) % tokens.len()]);
         }
         let settled = render_for_codex_tui(&raw);
         if let Some(i) = prefix_check(&raw, &settled) {
@@ -177,8 +229,20 @@ fn main() {
             println!("FAIL deterministic_prefix_{case} at {i}: {raw:?}");
         }
     }
-    println!("deterministic_prefix: {}/48 stable", 48 - prefix_failures);
+    println!("deterministic_prefix: {}/256 stable", 256 - prefix_failures);
     results.push(prefix_failures == 0);
+
+    let expanded = format!("<text>{}끝</text>", "{1e308.toFixed(0)}".repeat(10_000));
+    let projected = render_for_codex_tui(&expanded);
+    let number = format!("{:.0}", 1e308_f64);
+    assert_eq!(
+        projected,
+        format!("{}끝", number.repeat((1024 * 1024) / number.len()))
+    );
+    let ascii = "a".repeat(1024 * 1024 - 1);
+    let utf8 = format!("{ascii}한b");
+    assert_eq!(render_for_codex_tui(&utf8), ascii);
+    assert_eq!(render_stream_prefix(&utf8), ascii);
 
     // Measure deep/large cases before choosing limits. Avoid quadratic testing
     // every byte of large input; verify representative checkpoints instead.

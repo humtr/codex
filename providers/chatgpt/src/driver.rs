@@ -13,10 +13,12 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Mutex};
 
 pub const PAGE_DRIVER_JS: &str = include_str!("page_driver.js");
+const PROJECT_BUDGET: Duration = Duration::from_secs(30);
+const PROJECT_REPLY_HEADROOM: Duration = Duration::from_secs(2);
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -41,6 +43,8 @@ pub trait DriverBackend: Send + Sync {
     fn rename_chat(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn list_projects(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn read_project(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
+    /// `Err` proves the create did not dispatch. An uncertain effect is a
+    /// page outcome with `creation_outcome: unknown`.
     fn create_project(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn send_message<'a>(
         &'a self,
@@ -284,7 +288,7 @@ impl CdpDriver {
                         {
                             Ok(Value::Bool(true)) => break,
                             Ok(_) => {}
-                            Err(e) if e.code == "cdp_disconnected" => {
+                            Err(e) if matches!(e.code, "cdp_disconnected" | "cdp_queue_closed") => {
                                 let _ = self.stop_host(&mut guard).await;
                                 return Err(e);
                             }
@@ -310,6 +314,19 @@ impl CdpDriver {
             } else {
                 None
             };
+            let project = matches!(method, "listProjects" | "readProject" | "createProject");
+            let deadline = tokio::time::Instant::now() + timeout;
+            let (expires_at, headroom) = if project {
+                // The renderer and the pipe spend the same budget even if
+                // the evaluation waits in transit or on the renderer thread.
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|err| {
+                    ProviderError::internal("project_clock_unavailable", err.to_string())
+                })?;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                (format!(", {}", (now + remaining).as_millis()), PROJECT_REPLY_HEADROOM)
+            } else {
+                (String::new(), Duration::ZERO)
+            };
             let arg_json = serde_json::to_string(&arg)
                 .map_err(|e| ProviderError::internal("driver_encode_failed", e.to_string()))?;
             // Ensure page_driver.js is installed and invoke the requested method atomically
@@ -319,20 +336,21 @@ impl CdpDriver {
                     if (!globalThis.__termuxChatGptDriver) {{\
                         {PAGE_DRIVER_JS};\
                     }}\
-                    return await globalThis.__termuxChatGptDriver.{method}({arg_json});\
+                    return await globalThis.__termuxChatGptDriver.{method}({arg_json}{expires_at});\
                 }})()"
             );
-            Ok((client, sid, route, identity_rx, admission_token, expr))
+            Ok((client, sid, route, identity_rx, admission_token, expr, deadline, headroom))
         }).await;
-        let (client, sid, _route, identity_rx, admission_token, expr) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                if let Some(binding) = binding {
-                    binding.reject_pending(&lane, &rejected())?;
+        let (client, sid, _route, identity_rx, admission_token, expr, deadline, headroom) =
+            match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    if let Some(binding) = binding {
+                        binding.reject_pending(&lane, &rejected())?;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         if method == "sendMessage" && stop.as_ref().is_some_and(|rx| *rx.borrow()) {
             let mut value = rejected();
             value["error"] = json!("chatgpt_generation_stopped");
@@ -356,31 +374,58 @@ impl CdpDriver {
             )
             .await
         } else {
-            self.while_serving(client.evaluate_json(&sid, &expr, timeout))
+            self.while_serving(client.evaluate_json_until(&sid, &expr, deadline, headroom))
                 .await
         };
         match result {
+            Ok(val)
+                if method == "createProject"
+                    && val["state"] != "ok"
+                    && !(val["state"] == "error"
+                        && matches!(
+                            val["creation_outcome"].as_str(),
+                            Some("rejected" | "unknown")
+                        )) =>
+            {
+                Ok(json!({"state":"error", "error":"project_create_unknown",
+                    "detail":"page driver returned no creation outcome", "phase":"cdp_reply",
+                    "creation_outcome":"unknown"}))
+            }
             Ok(val) => Ok(val),
             Err(err) => {
-                // Re-acquire lock only for cleanup and verify matching host generation so a
-                // stale failure can never tear down a newly restarted host.
-                let mut guard = self.state.lock().await;
-                let same_generation = guard
-                    .host
-                    .as_ref()
-                    .is_some_and(|h| Arc::ptr_eq(&h.client.generation, &client.generation));
-                if same_generation {
-                    if err.code == "cdp_disconnected" {
-                        let _ = self.stop_host(&mut guard).await;
-                    } else if (err.code == "cdp_operation_rejected"
-                        || err.detail.contains("Execution context was destroyed")
-                        || err.detail.contains("Session with given id not found"))
-                        && guard.session_id.as_deref() == Some(sid.as_str())
-                    {
-                        guard.session_id = None;
+                let disconnected = matches!(err.code, "cdp_disconnected" | "cdp_queue_closed");
+                let detached = err.code == "cdp_operation_rejected"
+                    || err.detail.contains("Execution context was destroyed")
+                    || err.detail.contains("Session with given id not found");
+                if disconnected || detached {
+                    // A stale reply cannot tear down a replacement host.
+                    let mut guard = self.state.lock().await;
+                    if guard.host.as_ref().is_some_and(|host| {
+                        Arc::ptr_eq(&host.client.generation, &client.generation)
+                    }) {
+                        if disconnected {
+                            let _ = self.stop_host(&mut guard).await;
+                        } else if guard.session_id.as_deref() == Some(sid.as_str()) {
+                            guard.session_id = None;
+                        }
                     }
                 }
-                Err(err)
+                if method == "createProject"
+                    && !matches!(
+                        err.code,
+                        "cdp_queue_timeout"
+                            | "cdp_queue_closed"
+                            | "cdp_queue_full"
+                            | "cdp_request_too_large"
+                    )
+                {
+                    Ok(
+                        json!({"state":"error", "error":err.code, "detail":err.detail,
+                        "phase":"cdp_reply", "creation_outcome":"unknown"}),
+                    )
+                } else {
+                    Err(err)
+                }
             }
         }
     }
@@ -432,21 +477,21 @@ impl DriverBackend for CdpDriver {
 
     fn list_projects(&self, params: Value) -> BoxFuture<'_, Result<Value>> {
         Box::pin(async move {
-            self.ensure_ready_and_call("listProjects", params, Duration::from_secs(20))
+            self.ensure_ready_and_call("listProjects", params, PROJECT_BUDGET)
                 .await
         })
     }
 
     fn read_project(&self, params: Value) -> BoxFuture<'_, Result<Value>> {
         Box::pin(async move {
-            self.ensure_ready_and_call("readProject", params, Duration::from_secs(20))
+            self.ensure_ready_and_call("readProject", params, PROJECT_BUDGET)
                 .await
         })
     }
 
     fn create_project(&self, params: Value) -> BoxFuture<'_, Result<Value>> {
         Box::pin(async move {
-            self.ensure_ready_and_call("createProject", params, Duration::from_secs(20))
+            self.ensure_ready_and_call("createProject", params, PROJECT_BUDGET)
                 .await
         })
     }

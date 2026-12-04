@@ -11,7 +11,7 @@ const DRIVER_SRC = fs.readFileSync(
   "utf8"
 );
 
-function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, afterBackendCall = () => {}, admissionBehavior, startupBehavior, ignoreAdmission = false, deferredAdmission = false, preserveOmission = false, electron = false, nativeIdentity, nativeGuard } = {}) {
+function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, monotonic = now, afterBackendCall = () => {}, admissionBehavior, startupBehavior, ignoreAdmission = false, deferredAdmission = false, preserveOmission = false, electron = false, nativeIdentity, nativeGuard } = {}) {
   const startCalls = [];
   const cancelCalls = [];
   const stopCalls = [];
@@ -149,18 +149,22 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
       if (!hit) {
         return { ok: false, status: 404, text: async () => JSON.stringify({ error: "not_found" }) };
       }
+      if (hit.wait) await hit.wait;
       const status = typeof hit.status === "function" ? hit.status(opts) : hit.status;
       const body = typeof hit.body === "function" ? hit.body(opts) : hit.body;
       return {
         ok: status >= 200 && status < 300,
         status,
         headers: (typeof hit.headers === "function" ? hit.headers(opts) : hit.headers) || {},
-        text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
+        text: async () => {
+          if (hit.bodyWait) await hit.bodyWait;
+          return typeof body === "string" ? body : JSON.stringify(body);
+        },
       };
     },
-    setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms || 0, 50)),
+    setTimeout: (fn, ms) => setTimeout(fn, ms >= 30000 ? ms : Math.min(ms || 0, 50)),
     clearTimeout,
-    AbortController,
+    AbortController, performance: {now:monotonic},
     Intl,
     URL,
     Date: class extends Date { static now() { return now(); } },
@@ -175,10 +179,16 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
           return {responseType:"error",responseStatus:409,errorCode:"account_changed"};
         }
         const response=await sandbox.fetch("/backend-api"+init.url,init);
-        const bytes=new TextEncoder().encode(await response.text());
         let sent=false;
         return {response:{status:response.status,headers:new Headers(response.headers || {}),
-          body:{getReader(){return {async read(){if(sent)return {done:true};sent=true;return {done:false,value:bytes};},async cancel(){},releaseLock(){}};}}}};
+          body:{getReader(){return {
+            async read(){
+              if(sent)return {done:true};
+              sent=true;
+              return {done:false,value:new TextEncoder().encode(await response.text())};
+            },
+            async cancel(){},releaseLock(){}
+          };}}}};
       },
       async cancel(){},
     };
@@ -192,6 +202,10 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
   sandbox.globalThis = sandbox;
   vm.runInNewContext(DRIVER_SRC, sandbox);
   const driver = sandbox.__termuxChatGptDriver;
+  for (const method of ["listProjects", "readProject", "createProject"]) {
+    const project = driver[method];
+    driver[method] = (opts, expiresAt = now() + 30_000) => project(opts, expiresAt);
+  }
   const send = driver.sendMessage;
   let gate = 0;
   driver.sendMessage = (opts = {}) => send({ ...(preserveOmission ? {} : {model:"auto"}), ...opts, admission_token: `fixture-gate-${++gate}` });
@@ -577,6 +591,7 @@ test("page_driver on app://- Electron origin uses appServices.httpFetch with per
     Intl,
     URL,
     Date: class extends Date { static now() { return now; } },
+    AbortController, performance: {now:() => now},
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(DRIVER_SRC, sandbox);
@@ -2525,7 +2540,7 @@ test("Audit fixes: 70k final & revised draft, observeChat strictness, pre-dispat
   };
   const coldSandbox = {
     console,
-    Date,
+    Date, AbortController, performance,
     Math,
     JSON,
     Map,
@@ -2554,7 +2569,7 @@ test("Audit fixes: 70k final & revised draft, observeChat strictness, pre-dispat
   coldSandbox.globalThis = coldSandbox;
   vm.createContext(coldSandbox);
   vm.runInContext(DRIVER_SRC, coldSandbox);
-  const coldProj = await coldSandbox.__termuxChatGptDriver.listProjects({ limit: 10 });
+  const coldProj = await coldSandbox.__termuxChatGptDriver.listProjects({ limit: 10 }, Date.now() + 30_000);
   assert.equal(coldProj.state, "ok");
   assert.equal(coldProj.projects[0].id, "g-p-cold");
 });
@@ -3386,6 +3401,109 @@ test("stage2 uncertain create and Retry-After never automatically repeat effects
   assert.equal(result.retry_after,"17");
   assert.equal((await env.driver.createProject({name:"other"})).error,"backend_http_429");
   assert.equal(posts,1);
+});
+
+test("project deadline distinguishes account rejection, read timeout and a lost create reply", async () => {
+  let now = 100_000;
+  let releaseAccount;
+  const accountWait = new Promise(resolve => { releaseAccount = resolve; });
+  const noReply = new Promise(() => {});
+  const paths = [];
+  const sidebar = "/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50";
+  const env = createMockEnv({electron:true, now: () => now, monotonic: () => performance.now(), afterBackendCall: url => paths.push(url), apiMap:{
+    "GET /backend-api/me": {status:200, body:{account_id:"account-a"}, wait:accountWait},
+    ["GET " + sidebar]: {status:200, body:{items:[]}, wait:noReply},
+    "POST /backend-api/projects": {status:200, body:{gizmo:{id:"created"}}, wait:noReply},
+  }});
+  const budgetMs = 30;
+  const name = "Fixture";
+  const unpinned = await env.driver.createProject({name}, now + budgetMs);
+  assert.equal(unpinned.error,"project_deadline_exceeded");
+  assert.equal(unpinned.phase,"account");
+  assert.equal(unpinned.creation_outcome,"rejected");
+  releaseAccount();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(paths,["/backend-api/me"],"late account resolution must not start a POST");
+
+  const expected_account_id = "account-a";
+  const listed = await env.driver.listProjects({expected_account_id}, now + budgetMs);
+  assert.equal(listed.error,"project_deadline_exceeded");
+  assert.equal(listed.phase,"list");
+  assert.equal(listed.creation_outcome,undefined);
+
+  const created = await env.driver.createProject({name, expected_account_id}, now + budgetMs);
+  assert.equal(created.error,"project_deadline_exceeded");
+  assert.equal(created.phase,"create");
+  assert.equal(created.creation_outcome,"unknown");
+  assert.deepEqual(paths,["/backend-api/me",sidebar,"/backend-api/projects"]);
+});
+
+test("AppHost stalled 429 body preserves the header and receipt-time cooldown", async () => {
+  let now = 100_000;
+  const paths = [];
+  const sidebar = "/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50";
+  const env = createMockEnv({electron:true, now:() => now, monotonic:() => performance.now(),
+    afterBackendCall: url => paths.push(url), apiMap:{
+      "POST /backend-api/projects": {status:429, bodyWait:new Promise(() => {}),
+        headers:{"Retry-After":"17"}},
+      ["GET " + sidebar]: {status:200, body:{items:[]}},
+    },
+  });
+  const pin = {expected_account_id:"account-a"};
+  const pending = env.driver.createProject({...pin, name:"Fixture"}, now + 35);
+  setTimeout(() => { now += 1_000; }, 15);
+  const result = await pending;
+  assert.equal(result.error, "project_deadline_exceeded");
+  assert.equal(result.creation_outcome, "unknown");
+  assert.equal(result.retry_after, "17");
+  assert.equal((await env.driver.listProjects(pin)).retry_after, "16");
+  assert.deepEqual(paths, ["/backend-api/projects"]);
+  now += 16_000;
+  assert.equal((await env.driver.listProjects(pin)).state, "ok");
+  assert.deepEqual(paths, ["/backend-api/projects", sidebar]);
+});
+
+test("project expiration includes renderer delay and rejects a late browser result", async () => {
+  let now = 100_075, mono = 75;
+  const expiresAt = 100_100;
+  const paths = [];
+  const sidebar = "/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50";
+  const env = createMockEnv({now: () => now, monotonic: () => mono,
+    afterBackendCall: url => paths.push(url), apiMap: {
+      "GET /backend-api/me": {status:200, body:{account_id:"account-a"}},
+      ["GET " + sidebar]: {status:200, body:() => {
+        mono += 26;
+        return {items:[]};
+      }},
+    },
+  });
+  const listed = await env.driver.listProjects({}, expiresAt);
+  assert.equal(listed.error, "project_deadline_exceeded");
+  assert.equal(listed.phase, "list");
+  now = expiresAt;
+  const expired = await env.driver.createProject({name:"Fixture"}, expiresAt);
+  assert.equal(expired.creation_outcome, "rejected");
+  assert.deepEqual(paths, ["/backend-api/me", sidebar]);
+});
+
+test("project pacing abort releases its slot and discards the earlier successful /me header", async () => {
+  let now = 100_000;
+  const paths = [];
+  const sidebar = "/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50";
+  const env = createMockEnv({electron:true, now:() => now, afterBackendCall: url => paths.push(url), apiMap: {
+    "GET /backend-api/me": {status:200, headers:{"Retry-After":"17"}, body:{account_id:"account-a"}},
+    ["GET " + sidebar]: {status:200, body:{items:[]}},
+  }});
+  const pin = {expected_account_id:"account-a"};
+  for (let i = 0; i < 5; i++) assert.equal((await env.driver.listProjects(pin)).state, "ok");
+  const limited = await env.driver.listProjects({}, now + 20);
+  assert.equal(limited.error, "project_deadline_exceeded");
+  assert.equal(limited.phase, "list");
+  assert.equal(limited.retry_after, undefined);
+  assert.deepEqual(paths, [...Array(5).fill(sidebar), "/backend-api/me"]);
+  now += 2000;
+  assert.equal((await env.driver.listProjects(pin)).state, "ok");
+  assert.deepEqual(paths, [...Array(5).fill(sidebar), "/backend-api/me", sidebar]);
 });
 
 test("stage2 account-scoped concurrent graph reads coalesce only identical scope and in-flight", async () => {

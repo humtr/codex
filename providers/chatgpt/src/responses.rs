@@ -154,7 +154,7 @@ pub async fn handle_responses_with_metadata(
         let result = json!({"state":"settled","assistant_text":summary});
         assembly.reconcile_settled(&result)?;
         let mut frames = encoder.start();
-        let (closing, response) = encoder.finish(&mut assembly, &result)?;
+        let (closing, response) = encoder.finish(&mut assembly, &result);
         frames.extend(closing);
         if body["stream"].as_bool().unwrap_or(true) {
             return Ok((
@@ -603,7 +603,7 @@ fn settle_and_commit(
     driver_res: &Value,
     assembly: &mut TurnAssembly,
     encoder: &mut ResponsesEncoder,
-    projection_error: Option<crate::error::ProviderError>,
+    delivery_error: Option<ProviderError>,
     lease: Option<&ThreadLease>,
     lane_id: &str,
 ) -> Result<(Vec<Value>, Value)> {
@@ -639,31 +639,24 @@ fn settle_and_commit(
         )),
         TurnOutcome::Rejected | TurnOutcome::Failed | TurnOutcome::Unknown => Err(owner_error()),
     };
-    let mut finished = match (reconciled, projection_error) {
+    let finished = match (reconciled, delivery_error) {
         (Err(err), _) => Err(err),
         (Ok(()), Some(err)) => Err(err),
-        (Ok(()), None) => encoder.finish(assembly, driver_res),
+        (Ok(()), None) => Ok(encoder.finish(assembly, driver_res)),
     };
     if outcome.terminal() {
         if let Some(lease) = lease {
-            let projected = finished
+            let output = finished
                 .as_ref()
                 .ok()
                 .and_then(|(_, response)| response["output"].as_array())
-                .map(|items| {
+                .and_then(|items| {
                     items
                         .iter()
                         .filter_map(|item| crate::turn::canonical_item(item).transpose())
                         .collect::<Result<Vec<_>>>()
+                        .ok()
                 });
-            let output = match projected {
-                Some(Ok(items)) => Some(items),
-                Some(Err(err)) => {
-                    finished = Err(err);
-                    None
-                }
-                None => None,
-            };
             lease.commit_pending(lane_id, driver_res, output.as_deref())?;
         }
     }
@@ -770,11 +763,9 @@ async fn dispatch_responses_turn(
                         idle.as_mut().reset(tokio::time::Instant::now() + sse_idle);
                         assembly.apply_event(event);
                         if sse.is_some() {
-                            match encoder.flush_ready(&mut assembly) {
-                                Ok(frames) => { pending_frames.extend(frames.iter().map(format_sse_frame)); None }
-                                Err(err) => Some(err),
-                            }
-                        } else { None }
+                            pending_frames.extend(encoder.flush_ready(&mut assembly).iter().map(format_sse_frame));
+                        }
+                        None
                     } else { event_open = false; None }
                 }
                 sent = async {
@@ -795,7 +786,7 @@ async fn dispatch_responses_turn(
                 delivery_error = Some(error.clone());
                 delivery.detach(&mut encoder, error);
                 pending_frames.clear();
-                // No cancellation on idle, projection or write deadline.
+                // Delivery deadlines do not cancel the original turn.
                 // Keep the same owner future and lease until the driver returns.
             }
         };
@@ -1032,7 +1023,7 @@ mod tests {
             committed: false,
             streamable: true,
         });
-        let f1 = enc.flush_ready(&mut assembly).unwrap();
+        let f1 = enc.flush_ready(&mut assembly);
         assert!(f1
             .iter()
             .any(|f| f["type"] == "response.reasoning_summary_text.delta"));
@@ -1044,7 +1035,7 @@ mod tests {
             committed: true,
             streamable: true,
         });
-        let f2 = enc.flush_ready(&mut assembly).unwrap();
+        let f2 = enc.flush_ready(&mut assembly);
         assert!(f2
             .iter()
             .any(|f| f["type"] == "response.reasoning_summary_text.done"));
@@ -1056,12 +1047,10 @@ mod tests {
                 "usage": {"input_tokens": 100, "output_tokens": 25}
             }))
             .unwrap();
-        let (_, final_resp) = enc
-            .finish(
-                &mut assembly,
-                &json!({"usage": {"input_tokens": 100, "output_tokens": 25}}),
-            )
-            .unwrap();
+        let (_, final_resp) = enc.finish(
+            &mut assembly,
+            &json!({"usage": {"input_tokens": 100, "output_tokens": 25}}),
+        );
         assert_eq!(final_resp["usage"]["total_tokens"], 125);
         assert_eq!(final_resp["parallel_tool_calls"], false);
         assert_eq!(final_resp["output"].as_array().unwrap().len(), 2);
@@ -1087,13 +1076,13 @@ mod tests {
                 raw[..end].to_owned(),
                 ContentState::Streaming,
             );
-            frames.extend(enc.flush_ready(&mut assembly).unwrap());
+            frames.extend(enc.flush_ready(&mut assembly));
         }
         assert!(frames
             .iter()
             .any(|f| f["type"] == "response.output_text.delta"));
         assembly.reconcile_settled(&settled).unwrap();
-        let (tail, response) = enc.finish(&mut assembly, &settled).unwrap();
+        let (tail, response) = enc.finish(&mut assembly, &settled);
         frames.extend(tail);
         let delta: String = frames
             .iter()
@@ -1126,8 +1115,7 @@ mod tests {
         nonstream.reconcile_settled(&settled).unwrap();
         let (_, nonstream_response) =
             ResponsesEncoder::new("resp_projection".into(), "gpt-6-2".into())
-                .finish(&mut nonstream, &settled)
-                .unwrap();
+                .finish(&mut nonstream, &settled);
         assert_eq!(response, nonstream_response);
     }
 
@@ -1141,7 +1129,7 @@ mod tests {
             "Draft".into(),
             ContentState::Mutable,
         );
-        let live_frames = enc.flush_ready(&mut assembly).unwrap();
+        let live_frames = enc.flush_ready(&mut assembly);
         assert!(live_frames.is_empty());
 
         let settled = json!({
@@ -1152,7 +1140,7 @@ mod tests {
             ]
         });
         assembly.reconcile_settled(&settled).unwrap();
-        let (frames, response) = enc.finish(&mut assembly, &settled).unwrap();
+        let (frames, response) = enc.finish(&mut assembly, &settled);
         assert!(frames
             .iter()
             .any(|f| f["type"] == "response.output_text.delta" && f["delta"] == "Start **Done**"));
@@ -1176,7 +1164,7 @@ mod tests {
                 committed: false,
                 streamable: true,
             });
-            frames.extend(enc.flush_ready(&mut assembly).unwrap());
+            frames.extend(enc.flush_ready(&mut assembly));
         }
         assert!(frames.iter().any(|f| f["delta"] == "Original"));
         assert!(frames.iter().any(|f| f["delta"] == " text"));
@@ -1184,17 +1172,17 @@ mod tests {
         assembly.apply_event(StreamEvent::ItemRemove {
             item_id: "answer:live".into(),
         });
-        assert!(enc.flush_ready(&mut assembly).unwrap().is_empty());
+        assert!(enc.flush_ready(&mut assembly).is_empty());
         let settled = json!({"state":"settled","items":[{"id":"new-final","kind":"answer","text":"Correct <bold>answer</bold>"}]});
         assembly.reconcile_settled(&settled).unwrap();
-        let (tail, response) = enc.finish(&mut assembly, &settled).unwrap();
+        let (tail, response) = enc.finish(&mut assembly, &settled);
         frames.extend(tail);
         let emitted: String = frames
             .iter()
             .filter(|f| f["type"] == "response.output_text.delta")
             .map(|f| f["delta"].as_str().unwrap())
             .collect();
-        assert_eq!(emitted, "Original text\n\n[Remote reply was revised; corrected answer follows.]\n\nCorrect **answer**");
+        assert_eq!(emitted, "Original text\n\nRemote reply was revised. Corrected answer follows.\n\nCorrect **answer**");
         assert_eq!(response["output"][0]["content"][0]["text"], emitted);
         assert!(frames
             .iter()
@@ -1226,7 +1214,6 @@ mod tests {
         assembly.apply_event(answer("Provisional"));
         assert!(enc
             .flush_ready(&mut assembly)
-            .unwrap()
             .iter()
             .any(|f| f["delta"] == "Provisional"));
         assembly.apply_event(StreamEvent::ItemUpsert {
@@ -1236,19 +1223,19 @@ mod tests {
             committed: true,
             streamable: false,
         });
-        let frames = enc.flush_ready(&mut assembly).unwrap();
+        let frames = enc.flush_ready(&mut assembly);
         assert!(frames.iter().any(|f| f["delta"] == "More work"));
         assert!(frames.iter().any(
             |f| f["type"] == "response.output_item.done" && f["item"]["phase"] == "commentary"
         ));
         assembly.apply_event(answer("Provisional extended"));
-        assert!(enc.flush_ready(&mut assembly).unwrap().is_empty());
+        assert!(enc.flush_ready(&mut assembly).is_empty());
         let settled = json!({"state":"settled","items":[
             {"id":"late","kind":"commentary","text":"More work"},
             {"id":"final","kind":"answer","text":"Authoritative final"}
         ]});
         assembly.reconcile_settled(&settled).unwrap();
-        let (_, response) = enc.finish(&mut assembly, &settled).unwrap();
+        let (_, response) = enc.finish(&mut assembly, &settled);
         let items = response["output"].as_array().unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(items[1]["content"][0]["text"], "More work");
@@ -1266,12 +1253,12 @@ mod tests {
             committed: false,
             streamable: true,
         });
-        assert!(enc.flush_ready(&mut assembly).unwrap().is_empty());
+        assert!(enc.flush_ready(&mut assembly).is_empty());
         let raw = "{\"value\":\"<bold>literal</bold>\"}";
         let settled =
             json!({"state":"settled","items":[{"id":"final","kind":"answer","text":raw}]});
         assembly.reconcile_settled(&settled).unwrap();
-        let (_, response) = enc.finish(&mut assembly, &settled).unwrap();
+        let (_, response) = enc.finish(&mut assembly, &settled);
         assert_eq!(response["output"][0]["content"][0]["text"], raw);
     }
 
@@ -1430,6 +1417,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn per_row_store_isolates_corrupt_rows_persists_pending_and_blocks_duplicate_writer() {
         use crate::session::{
             sha256_hex, PendingSend, ThreadBinding, ThreadEntry, THREAD_SCHEMA_VERSION,
@@ -1445,24 +1433,22 @@ mod tests {
         assert!(ResponseThreadMap::open(&dir).is_err());
 
         // Write healthy session B and pending session P.
-        let entry_b = ThreadEntry {
-            chat_id: "chat-b".into(),
-            account_id: Some("acct-1".into()),
-            project_id: Some("proj-1".into()),
-            input_len: 2,
-            prefix_sha256: [1u8; 32],
-            native: Some(ThreadBinding {
-                response_id: "resp_b".into(),
-                remote_head: Some("msg_b".into()),
-                user_message_id: None,
-                parent_message_id: None,
-                fresh_chat: false,
-                request_input_len: 1,
-                request_input_sha256: [1u8; 32],
-                output_unavailable: false,
-            }),
-            ..ThreadEntry::default()
-        };
+        let mut entry_b = ThreadEntry::default();
+        entry_b.chat_id = "chat-b".into();
+        entry_b.account_id = Some("acct-1".into());
+        entry_b.project_id = Some("proj-1".into());
+        entry_b.input_len = 2;
+        entry_b.prefix_sha256 = [1u8; 32];
+        entry_b.native = Some(ThreadBinding {
+            response_id: "resp_b".into(),
+            remote_head: Some("msg_b".into()),
+            user_message_id: None,
+            parent_message_id: None,
+            fresh_chat: false,
+            request_input_len: 1,
+            request_input_sha256: [1u8; 32],
+            output_unavailable: false,
+        });
         store.record([("session:s_b".into(), entry_b)]).unwrap();
         store
             .lease("session:s_pending")
@@ -1526,11 +1512,10 @@ mod tests {
         // to the owner, but cannot be used to admit a subsequent operation.
         let err = reopened.update_key(
             "session:s_b",
-            |_| {
-                Ok(Some(ThreadEntry {
-                    chat_id: "chat-b-new".into(),
-                    ..ThreadEntry::default()
-                }))
+            |existing| {
+                let mut entry = existing.unwrap().clone();
+                entry.chat_id = "chat-b-new".into();
+                Ok(Some(entry))
             },
             |_| Err(std::io::Error::other("injected fsync failure")),
         );

@@ -7,10 +7,13 @@ use crate::error::{ProviderError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::time::Instant;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_REQUESTS: usize = 128;
@@ -340,11 +343,46 @@ impl Drop for StreamRoute {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum PipeDispatch {
+    Queued,
+    Writing,
+    Expired,
+}
+
 struct CdpCommand {
     method: String,
     params: Value,
     session_id: Option<String>,
+    dispatch_deadline: Instant,
+    dispatch: Arc<Mutex<PipeDispatch>>,
     reply: oneshot::Sender<Result<Value>>,
+}
+
+fn queue_timeout(method: &str) -> ProviderError {
+    ProviderError::unavailable(
+        "cdp_queue_timeout",
+        format!("{method} expired before pipe dispatch"),
+    )
+}
+
+fn queue_closed() -> ProviderError {
+    ProviderError::unavailable(
+        "cdp_queue_closed",
+        "CDP command channel closed before pipe dispatch",
+    )
+}
+
+fn read_timeout(method: &str) -> ProviderError {
+    ProviderError::unavailable("cdp_read_timeout", format!("{method} reply timed out"))
+}
+
+fn disconnected(dispatch: &Mutex<PipeDispatch>) -> ProviderError {
+    if *dispatch.lock().unwrap() == PipeDispatch::Writing {
+        ProviderError::unavailable("cdp_disconnected", "CDP reply channel dropped")
+    } else {
+        queue_closed()
+    }
 }
 
 #[derive(Clone)]
@@ -402,6 +440,11 @@ impl CdpClient {
                 tokio::select! {
                     cmd = rx.recv() => {
                         let Some(cmd) = cmd else { break };
+                        let dispatch_deadline = cmd.dispatch_deadline;
+                        if cmd.reply.is_closed() || Instant::now() >= dispatch_deadline {
+                            let _ = cmd.reply.send(Err(queue_timeout(&cmd.method)));
+                            continue;
+                        }
                         pending.retain(|_, s| !s.is_closed());
                         if pending.len() >= MAX_PENDING_REQUESTS {
                             let _ = cmd.reply.send(Err(ProviderError::unavailable("cdp_queue_full", "too many in-flight CDP requests")));
@@ -422,15 +465,47 @@ impl CdpClient {
                             continue;
                         }
                         raw.push(0);
-                        pending.insert(seq, cmd.reply);
-                        let write_ok = tokio::time::timeout(Duration::from_secs(10), async {
-                            writer.write_all(&raw).await?;
-                            writer.flush().await
-                        })
-                        .await
-                        .is_ok_and(|res| res.is_ok());
-                        if !write_ok {
-                            break;
+                        let write_deadline = dispatch_deadline.min(Instant::now() + Duration::from_secs(10));
+                        let mut unwritten = raw.as_slice();
+                        let written = tokio::time::timeout_at(write_deadline, async {
+                            let first = poll_fn(|cx| {
+                                // Serialize expiry with the first successful byte write.
+                                let mut dispatch = cmd.dispatch.lock().unwrap();
+                                if Instant::now() >= write_deadline || cmd.reply.is_closed()
+                                    || *dispatch == PipeDispatch::Expired
+                                {
+                                    return Poll::Ready(Ok::<_, std::io::Error>(0));
+                                }
+                                Pin::new(&mut writer).poll_write(cx, unwritten).map(|result| {
+                                    let count = result?;
+                                    if count == 0 {
+                                        return Err(std::io::ErrorKind::WriteZero.into());
+                                    }
+                                    *dispatch = PipeDispatch::Writing;
+                                    Ok(count)
+                                })
+                            }).await?;
+                            if first == 0 {
+                                return Ok(false);
+                            }
+                            unwritten = &unwritten[first..];
+                            writer.write_all_buf(&mut unwritten).await?;
+                            writer.flush().await?;
+                            Ok::<_, std::io::Error>(true)
+                        }).await;
+                        match written {
+                            Ok(Ok(true)) => { pending.insert(seq, cmd.reply); }
+                            Ok(Ok(false)) => {
+                                let _ = cmd.reply.send(Err(queue_timeout(&cmd.method)));
+                            }
+                            Err(_) if *cmd.dispatch.lock().unwrap() != PipeDispatch::Writing => {
+                                let _ = cmd.reply.send(Err(queue_timeout(&cmd.method)));
+                            }
+                            _ => {
+                                // A broken writer or partial frame invalidates this pipe.
+                                let _ = cmd.reply.send(Err(disconnected(&cmd.dispatch)));
+                                break;
+                            }
                         }
                     }
                     msg = in_rx.recv() => {
@@ -537,28 +612,61 @@ impl CdpClient {
         session_id: Option<String>,
         timeout: Duration,
     ) -> Result<Value> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let (tx, rx) = oneshot::channel();
+        self.request_until(
+            method,
+            params,
+            session_id,
+            Instant::now() + timeout,
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    async fn request_until(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<String>,
+        dispatch_deadline: Instant,
+        reply_headroom: Duration,
+    ) -> Result<Value> {
+        let (tx, mut rx) = oneshot::channel();
+        let dispatch = Arc::new(Mutex::new(PipeDispatch::Queued));
+        let deadline = dispatch_deadline + reply_headroom;
         tokio::time::timeout_at(
-            deadline,
+            dispatch_deadline,
             self.tx.send(CdpCommand {
                 method: method.to_owned(),
                 params,
                 session_id,
+                dispatch_deadline,
+                dispatch: Arc::clone(&dispatch),
                 reply: tx,
             }),
         )
         .await
-        .map_err(|_| {
-            ProviderError::unavailable("cdp_timeout", format!("{method} queue timed out"))
-        })?
-        .map_err(|_| ProviderError::unavailable("cdp_disconnected", "CDP channel closed"))?;
-        tokio::time::timeout_at(deadline, rx)
-            .await
-            .map_err(|_| ProviderError::unavailable("cdp_timeout", format!("{method} timed out")))?
-            .map_err(|_| {
-                ProviderError::unavailable("cdp_disconnected", "CDP reply channel dropped")
-            })?
+        .map_err(|_| queue_timeout(method))?
+        .map_err(|_| queue_closed())?;
+        let result = tokio::select! {
+            biased;
+            result = &mut rx => result.map_err(|_| disconnected(&dispatch))?,
+            _ = tokio::time::sleep_until(dispatch_deadline) => {
+                {
+                    let mut state = dispatch.lock().unwrap();
+                    if *state == PipeDispatch::Queued {
+                        *state = PipeDispatch::Expired;
+                        return Err(queue_timeout(method));
+                    }
+                }
+                tokio::time::timeout_at(deadline, rx).await
+                    .map_err(|_| read_timeout(method))?
+                    .map_err(|_| disconnected(&dispatch))?
+            }
+        };
+        if result.is_ok() && Instant::now() >= deadline {
+            return Err(read_timeout(method));
+        }
+        result
     }
 
     /// Find the primary ChatGPT page target and attach a flattened CDP session.
@@ -631,8 +739,24 @@ impl CdpClient {
         expression: &str,
         timeout: Duration,
     ) -> Result<Value> {
+        self.evaluate_json_until(
+            session_id,
+            expression,
+            Instant::now() + timeout,
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    pub async fn evaluate_json_until(
+        &self,
+        session_id: &str,
+        expression: &str,
+        deadline: Instant,
+        reply_headroom: Duration,
+    ) -> Result<Value> {
         let res = self
-            .request_with_timeout(
+            .request_until(
                 "Runtime.evaluate",
                 json!({
                     "expression": expression,
@@ -640,7 +764,8 @@ impl CdpClient {
                     "returnByValue": true
                 }),
                 Some(session_id.to_owned()),
-                timeout,
+                deadline,
+                reply_headroom,
             )
             .await?;
         if let Some(exc) = res.get("exceptionDetails") {
@@ -664,6 +789,189 @@ impl CdpClient {
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test(start_paused = true)]
+    async fn cdp_queue_registration_and_reply_deadlines_are_distinct() {
+        let (tx, mut queue) = mpsc::channel(1);
+        let client = CdpClient {
+            tx,
+            generation: "full-queue".into(),
+            streams: StreamRoutes::default(),
+        };
+        let (reply, _reply_rx) = oneshot::channel();
+        client
+            .tx
+            .try_send(CdpCommand {
+                method: "occupied".into(),
+                params: Value::Null,
+                session_id: None,
+                dispatch_deadline: Instant::now() + Duration::from_secs(30),
+                dispatch: Arc::new(Mutex::new(PipeDispatch::Queued)),
+                reply,
+            })
+            .unwrap();
+        let timeout = Duration::from_secs(1);
+        let error = client
+            .evaluate_json("page", "listProjects()", timeout)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "cdp_queue_timeout");
+        assert_eq!(queue.try_recv().unwrap().method, "occupied");
+        assert!(queue.try_recv().is_err());
+
+        let (pipe, peer) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(pipe);
+        let client = CdpClient::from_pipe(reader, writer, "lost-reply".into());
+        let mut peer = BufReader::new(peer);
+        let mut frame = Vec::new();
+        let (result, ()) = tokio::join!(
+            client.evaluate_json("page", "createProject()", timeout),
+            async {
+                peer.read_until(0, &mut frame).await.unwrap();
+                let request: Value = serde_json::from_slice(&frame[..frame.len() - 1]).unwrap();
+                assert_eq!(request["method"], "Runtime.evaluate");
+                assert_eq!(request["params"]["expression"], "createProject()");
+            }
+        );
+        assert_eq!(result.unwrap_err().code, "cdp_read_timeout");
+        assert!(
+            tokio::time::timeout(timeout, peer.read_until(0, &mut Vec::new()))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_and_unwritten_expiry_preserve_other_pipe_requests() {
+        let (pipe, peer) = tokio::io::duplex(256);
+        let (reader, writer) = tokio::io::split(pipe);
+        let client = CdpClient::from_pipe(reader, writer, "pipe-dispatch".into());
+        let mut peer = BufReader::new(peer);
+        let active = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .evaluate_json("page", &"x".repeat(4096), Duration::from_secs(9))
+                    .await
+            }
+        });
+        assert!(!peer.fill_buf().await.unwrap().is_empty());
+        let error = client
+            .evaluate_json_until(
+                "page",
+                "createProject()",
+                Instant::now() + Duration::from_secs(3),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "cdp_queue_timeout");
+        let mut frame = Vec::new();
+        peer.read_until(0, &mut frame).await.unwrap();
+        peer.write_all(b"{\"id\":1,\"result\":{\"result\":{\"value\":true}}}\0")
+            .await
+            .unwrap();
+        assert_eq!(active.await.unwrap().unwrap(), true);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let (observed, ()) = tokio::join!(
+            client.evaluate_json_until(
+                "page",
+                "listProjects({}, 1760000000000)",
+                deadline,
+                Duration::from_secs(2)
+            ),
+            async {
+                frame.clear();
+                peer.read_until(0, &mut frame).await.unwrap();
+                let request: Value = serde_json::from_slice(&frame[..frame.len() - 1]).unwrap();
+                assert_eq!(
+                    request["params"]["expression"],
+                    "listProjects({}, 1760000000000)"
+                );
+                let id = request["id"].as_u64().unwrap();
+                let reply = json!({"id":id,"result":{"result":{"value":true}}});
+                peer.write_all(format!("{reply}\0").as_bytes())
+                    .await
+                    .unwrap();
+            },
+        );
+        assert_eq!(observed.unwrap(), true);
+
+        let (mut pipe, mut peer) = tokio::io::duplex(64);
+        pipe.write_all(&[b'x'; 64]).await.unwrap();
+        let (reader, writer) = tokio::io::split(pipe);
+        let client = CdpClient::from_pipe(reader, writer, "unwritten".into());
+        let error = client
+            .evaluate_json("page", "createProject()", Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "cdp_queue_timeout");
+        let mut occupied = [0; 64];
+        peer.read_exact(&mut occupied).await.unwrap();
+        assert_eq!(occupied, [b'x'; 64]);
+        let (result, ()) = tokio::join!(
+            client.evaluate_json("page", "true", Duration::from_secs(1)),
+            async {
+                let mut peer = BufReader::new(peer);
+                frame.clear();
+                peer.read_until(0, &mut frame).await.unwrap();
+                let request: Value = serde_json::from_slice(&frame[..frame.len() - 1]).unwrap();
+                assert_eq!(request["params"]["expression"], "true");
+                let reply = json!({"id":request["id"],"result":{"result":{"value":true}}});
+                peer.write_all(format!("{reply}\0").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        );
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[tokio::test]
+    async fn broken_writer_reports_whether_a_frame_started() {
+        use std::pin::Pin;
+
+        struct BreakAfter(usize);
+        impl AsyncWrite for BreakAfter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let written = self.0.min(bytes.len());
+                self.0 -= written;
+                Poll::Ready(if written == 0 {
+                    Err(std::io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(written)
+                })
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for (written, expected) in [(0, "cdp_queue_closed"), (1, "cdp_disconnected")] {
+            let (reader, _peer) = tokio::io::duplex(128);
+            let client = CdpClient::from_pipe(reader, BreakAfter(written), "broken".into());
+            let error = client
+                .evaluate_json("page", "createProject()", Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, expected);
+        }
+    }
 
     #[test]
     fn lane_coalesces_streamable_prefixes_without_erasing_revisions() {

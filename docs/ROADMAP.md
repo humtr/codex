@@ -24,12 +24,12 @@ as `Worked` or `Stopped thinking` are not a completion or cancellation signal.
 Stages 1 and 2 landed in sequences 92 and 93 (`71cbbf65`), and sequence 96
 (`f53f61a3`) completed the post-sequence-93 slimming and presentation closure:
 removing the ~335-line `PF` shadow graph reducer from `page_driver.js`,
-eliminating continuation `GET /models` calls, serializing scoped `/me` probes,
+eliminating same-lane continuation `GET /models` calls, serializing scoped `/me` probes,
 removing retired `StreamEvent::ToolCall` dead code, and landing Stage 4
 frame-indentation and construct-local malformed presentation recovery (`D1`/`D2`).
-Remaining open work focuses on live official Codex CLI/TUI qualification on
-sequence 96, tunnel stdio concurrency, and subsequent orchestration/physical
-verification below.
+Sequence 159 simplified turn settlement and isolated display projection.
+Open verification covers subsequent Provider changes in official Codex
+CLI/TUI, tunnel stdio concurrency, and orchestration and physical checks below.
 
 ### 0. Contract and baseline (complete; no runtime changes)
 
@@ -307,90 +307,38 @@ producer/consumer):
   comparison. Preserve the earlier counterexamples and verify their
   intended inversion, not merely their existing PASS counts.
 
-### 2. Admission, identity, selection, and minimal network traffic (mostly shipped in seq 93; REST-minimality follow-up open)
+### 2. Admission, identity, selection, and minimal network traffic (shipped)
 
-Connector discovery removal, native account atom (`chatGptAuthenticatedAccountId$`),
-in-flight `sharedReads`, and live `pickerSelection` landed in sequence 93.
-**Remaining high-priority follow-up (zero live-account churn; prove via exact
-REST-count assertions in synthetic tests):**
-- Eliminate per-turn `GET /models` calls on continuing turns that preserve the
-  graph-proven native model family and lane (including explicit recognized
-  `reasoning_effort` updates within that lane), forwarding normalized effort to
-  the native owner and preserving native refusal without replay; keep live
-  scoped picker reads for true lane switches (`zero`↔`thinking`), unresolved
-  families, fresh omitted selections, and sequential utilities (no speculative
-  renderer cache).
-- Make `verifiedNativeAccountForUser` fallback sequential and governed by the
-  shared read budget rather than firing unthrottled parallel `/me` bursts.
-- Lock exact per-route REST call counts (fresh, continuation, lane switch,
-  utility, status, recovery) in automated JS/Rust tests while retaining
-  complete pinned project-name pagination where required for uniqueness.
+Sequence 93 shipped connector discovery removal, native account resolution,
+shared in-flight reads, and live picker selection. Sequence 96 eliminated
+`GET /models` for graph-proven same-lane continuations, including recognized
+effort changes, and serialized scoped `/me` fallback probes under the shared
+read budget. Exact request-count tests cover fresh, continuation, lane-switch,
+utility, status, and recovery paths. Fresh picker-dependent selection and
+complete pinned project-name pagination retain their required reads.
+The [Provider contract](spec/CHATGPT_PROVIDER.md) defines request budgets and
+the project creation observation boundary.
 
-Original Stage 2 requirements retained for completeness:
+Remaining qualification covers project deadlines during cold AppHost startup,
+burst admission and shared cooldown, and fresh versus resumed request counts
+and latency. The sequence-90 trial recorded 10 paced reads and 42.403 s for
+one fresh start. Compare equivalent workloads.
 
-- Remove nonessential connector discovery from ordinary model admission;
-  do not require management-plane success for a model request. Retain
-  actual connector capability and optional concise guidance without
-  per-turn connector schemas/tunnel enumeration. Eliminate obsolete
-  connector-name cache/fallback policy as appropriate.
-- One Provider account/project-resolution and creation authority for
-  Responses/control and Orch; no duplicated page limits, case matching,
-  creation locks or competing account caches. Reuse a verified bound
-  account/project ID; resolve an unresolved name completely and safely,
-  preserving exact-case preference, ambiguity and error propagation.
-  Do not silently fall back to an unprojected chat. Define freshness and
-  scope at the source rather than add a generic cache or stale fallback.
-- Preserve explicit model/effort, existing-session intent and latest
-  eligible reasoning choice only when genuinely omitted across direct,
-  Responses, daemon and delegated paths. Request slug is not actual
-  picker/engine proof. After eliminating avoidable calls, qualify actual
-  read/send admission under burst/concurrency, full refill, shared
-  Retry-After and account changes. Fix necessary scheduling at the
-  existing transport gate; do not simply increase quotas/timeouts.
-  Compare actual new-session and resume request counts and latency against
-  the sequence-90 evidence (10 paced reads, 42.403 s in one fresh trial);
-  no universal wall-clock target from that one observation.
+### 3. Live streaming consolidation and Provider slimming
 
-### 3. Live streaming consolidation and Provider slimming (landed in seq 96 `f53f61a3`)
+Sequences 96 and 159 shipped single-owner stream normalization, removed the
+retired tool-call route, and restored live answer prefixes alongside public
+progress. Follow-up qualification covers source-ID progress, late-progress
+interruption, final revisions, exact-output bypass and Core continuation
+under the [Provider contract](spec/CHATGPT_PROVIDER.md). See §6 and §8 for
+integrated cases.
 
-**Retain live projected final-answer streaming alongside real-time public
-progress in Codex TUI** (reversing the 2026-12-02 proposal to drop live answer
-streaming). Sequence 96 (`f53f61a3`) landed the Stage 3 structural
-simplifications below (source-identity progress publication, bare `analysis`
-removal, `StreamEvent::ToolCall` dead-code removal, zero-`/models` continuation
-lane reuse, and serialized `/me` probes); live interactive Codex TUI progress
-qualification remains under §6/§8:
-- Keep one normalization boundary across `onDecodedEvent` and `onUpdate`,
-  emitting eligible public commentary, public reasoning summaries/titles,
-  observed remote tool activity (distinguishing request, completed, failed,
-  and unfinished results), and live extending answer prefixes while keeping
-  late-progress interruption and correction behavior coherent and bounded.
-- Remove text-equality progress deduplication (`committedReasoningTexts`,
-  `releasedCommentary`) so distinct equal-text progress items stay preserved by
-  source identity, and remove bare `channel === "analysis"` raw-parts
-  publication.
-- Remove the retired `StreamEvent::ToolCall` dead code in `cdp.rs`/`stream.rs`
-  (and mock test fixture plumbing). Keep `page_driver.js` and `session.rs`
-  unsplit unless a real ownership boundary changes, and retain existing
-  RFC 9110 `Retry-After` date handling.
-- Preserve exact structured/utility/compaction output (buffered, unprojected),
-  `chatgpt_output_unavailable` (never synthesize an answer from a reasoning
-  summary), 1 MiB UTF-8 bounds, and the committed native continuation contract.
+### 4. Native-first presentation
 
-### 4. Native-first presentation (implementation landed in seq 96 `f53f61a3`; live TUI qualification open)
-
-Sequence 96 (`f53f61a3`) landed `D1`/`D2` frame-indentation, context-aware
-closer matching, construct-local malformed recovery, and depth-128 non-evaluating
-bounds in `presentation.rs` (verified offline against adversarial tests and the
-redacted 10,518-char report). Repair the existing projection's grammar/context
-and local failure boundary, not its tag list alone. See
-[presentation follow-up](#11-deferred-codex-presentation-improvements).
-This layer must be pure and bounded, keep code and ordinary Markdown literal
-where appropriate, retain values/labels/links/order, and not block following
-prose or change remote outcome. Use official Codex's existing supported
-Markdown, tables, lists, code, math and diagram rendering after verification
-of the actual native version. No new renderer service, arbitrary script,
-or changes to official client files.
+Sequence 96 shipped frame-aware indentation, construct-local malformed
+recovery, and depth bounds. Sequence 159 isolated projection failures.
+The [presentation follow-up](#11-codex-presentation-qualification) tracks
+remaining verification at the official client boundary.
 
 ### 5. MCP request isolation and measured concurrency (conditional high)
 
@@ -504,36 +452,20 @@ parallel-lane tests. Do not reimplement retired execution paths or claim old
 Native-only thresholds prove the active MCP path.
 [Historical plan](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/docs/ROADMAP.md#10-chatgpt-provider-native-tool-return-and-structured-context).
 
-## 11. Deferred Codex presentation improvements
+## 11. Codex presentation qualification
 
-Sequence 89 restored live projected final-answer streaming and late-progress
-interruption and passed its authenticated CLI/TUI cases (CURRENT). Live
-projected final-answer streaming alongside real-time public progress is
-retained as an active Codex TUI usability requirement; `render_stream_prefix`
-remains part of the presentation boundary alongside `render_for_codex_tui`.
+Sequence 96 shipped frame-aware indentation and construct-local recovery.
+Sequence 159 isolated presentation from remote turn outcomes. The recorded
+`szob` smoke covered fresh and continuing Provider SSE turns (see
+[CURRENT](../CURRENT.md)). Live final-answer streaming and immediate public
+progress remain required.
 
-The real 10,518-character report remained entirely unconverted; an indented
-nested card reproduced the same failure, and equivalent unindented input
-converted. The previous renderer/fixtures from the abandoned refactoring
-did not solve this counterexample. The intended repair is context-aware
-recognition and construct-local recovery: malformed/incomplete or unsupported
-display constructs must not expose internal display source or swallow
-unrelated following text. Preserve intentional literal tags inside code and
-ordinary unknown non-display markup. Use one deterministic, bounded static
-projection, with exact-output bypass and no execution of model code.
-
-Build a comprehensive gallery at the actual producer/consumer boundary:
-text, titles, captions, badges, rows/boxes/cards/grid, dividers/spacers,
-nested blocks/loops/conditionals, tables, lists/checks, values/links,
-charts/SVG/math/diagrams, media/static controls, unknown expressions,
-malformed/incomplete elements and mixed Markdown/code. Include the exact
-failed report and variants of indentation, revisions, escape boundaries
-and output bounds. Preserve all supplied semantic data and explicit
-unsupported/unresolved fallbacks. Check the official installed client's
-native features first. Test real native rendering, not merely absence of tag
-strings. Use static fixture reproduction and minimal authenticated mixed
-output checks on the integrated candidate. Physical display/clipboard and
-richer external UI are separate; no second renderer/executor.
+For subsequent changes, use the synthetic gallery and UTF-8 prefix fixtures
+for nested layout, literal code, expressions, revisions, and exact-output
+bypass. Follow with authorized official CLI/TUI checks that compare screen
+output, saved Core history, `-o`, resume input, and the original remote
+answer. Authenticated coverage beyond the recorded cases, physical screen
+and clipboard checks, and richer external UI remain deferred.
 
 [Historical Phase 1/2 criteria](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/docs/ROADMAP.md#11-deferred-codex-presentation-improvements).
 

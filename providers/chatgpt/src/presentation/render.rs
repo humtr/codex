@@ -1,4 +1,4 @@
-use super::{Node, Value};
+use super::{append_bounded, Node, Value};
 
 type Attrs = [(String, Value)];
 
@@ -17,7 +17,7 @@ fn value(v: &Value) -> String {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
         Value::Number(s) | Value::String(s) => clean(s),
-        Value::Unknown(_) => String::new(),
+        Value::Unknown => String::new(),
         Value::Array(a) => a
             .iter()
             .map(value)
@@ -32,83 +32,48 @@ fn value(v: &Value) -> String {
     }
 }
 
-// Normalize pure-whitespace layout separators between display children so
-// indented markup tags never emit CommonMark 4-space code blocks, while
-// keeping non-whitespace literal text and indented/fenced code verbatim.
-fn collapse_blank_runs(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_fence = false;
-    let mut blank_run = 0usize;
-    for line in s.split('\n') {
-        let trimmed = line.trim_start_matches(' ');
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(line);
-            blank_run = 0;
-            continue;
-        }
-        if in_fence {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(line);
-            continue;
-        }
-        if trimmed.is_empty() {
-            if !out.is_empty() && blank_run == 0 {
-                out.push('\n');
-                blank_run = 1;
-            }
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(line);
-        blank_run = 0;
-    }
-    out.trim_matches('\n').to_owned()
-}
-
+// Only parser-identified layout separators can be collapsed. Rendered
+// content (including interpolation and protected code) is opaque here.
 fn render_container_children(ns: &[Node]) -> String {
     let mut out = String::new();
-    for (idx, n) in ns.iter().enumerate() {
-        match n {
-            Node::Text(t) if t.trim().is_empty() => {
-                if out.is_empty() {
-                    continue;
+    let mut separator: Option<u8> = None;
+    for node in ns {
+        if let Node::Layout(lines) = node {
+            separator = Some((separator.unwrap_or(0) + lines).min(2));
+            continue;
+        }
+        let rendered = render_node(node);
+        if rendered.is_empty() {
+            continue;
+        }
+        if let Some(lines) = separator.take().filter(|_| !out.is_empty()) {
+            if lines == 0 {
+                if !out.ends_with(['\n', ' ']) && !rendered.starts_with(['\n', ' ']) {
+                    out.push(' ');
                 }
-                let newlines = t.bytes().filter(|&b| b == b'\n').count();
-                if newlines >= 2 {
-                    if !out.ends_with("\n\n") {
-                        out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
-                    }
-                } else if newlines == 1 {
-                    if !out.ends_with('\n') {
-                        out.push('\n');
-                    }
-                } else if !t.is_empty() && !out.ends_with(['\n', ' ']) {
-                    let next_non_ws = ns[idx + 1..]
-                        .iter()
-                        .any(|m| !matches!(m, Node::Text(s) if s.trim().is_empty()));
-                    if next_non_ws {
-                        out.push(' ');
-                    }
-                }
-            }
-            Node::Text(t) => out.push_str(&clean(t)),
-            Node::Element { .. } => {
-                let rendered = render_node(n);
-                if !rendered.is_empty() {
-                    out.push_str(&rendered);
-                }
+            } else {
+                let adjacent = usize::from(out.ends_with('\n'))
+                    + usize::from(out.ends_with("\n\n"))
+                    + usize::from(rendered.starts_with('\n'))
+                    + usize::from(rendered.starts_with("\n\n"));
+                out.extend(std::iter::repeat_n(
+                    '\n',
+                    usize::from(lines).saturating_sub(adjacent),
+                ));
             }
         }
+        if !append_bounded(&mut out, &rendered) {
+            break;
+        }
     }
-    collapse_blank_runs(&out)
+    out
+}
+
+fn layout_part(node: &Node) -> String {
+    if matches!(node, Node::Layout(_)) {
+        return String::new();
+    }
+    render_node(node).trim_matches('\n').to_owned()
 }
 
 fn attr(a: &Attrs, k: &str) -> String {
@@ -141,16 +106,45 @@ fn children(n: &Node) -> &[Node] {
 }
 
 fn body(ns: &[Node]) -> String {
-    ns.iter().map(render_node).collect()
+    let mut out = String::new();
+    for node in ns {
+        if !append_bounded(&mut out, &render_node(node)) {
+            break;
+        }
+    }
+    out
+}
+
+fn layout_parts(ns: &[Node]) -> impl Iterator<Item = String> + '_ {
+    ns.chunk_by(|a, b| {
+        let inline = |n: &Node| {
+            matches!(
+                n,
+                Node::Text(_) | Node::Interpolated(_) | Node::Verbatim(_, false) | Node::Layout(0)
+            )
+        };
+        inline(a) && inline(b)
+    })
+    .filter_map(|run| {
+        let text = if let [node] = run {
+            layout_part(node)
+        } else {
+            body(run)
+        };
+        (!text.trim().is_empty()).then_some(text)
+    })
 }
 
 fn grouped(ns: &[Node], sep: &str) -> String {
-    ns.iter()
-        .map(render_node)
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_owned())
-        .collect::<Vec<_>>()
-        .join(sep)
+    let mut out = String::new();
+    for part in layout_parts(ns) {
+        if (!out.is_empty() && !append_bounded(&mut out, sep))
+            || !append_bounded(&mut out, part.trim())
+        {
+            break;
+        }
+    }
+    out
 }
 
 fn cell(s: &str) -> String {
@@ -167,22 +161,30 @@ fn cell(s: &str) -> String {
     out
 }
 
-fn table(header: &[String], rows: &[Vec<String>]) -> String {
-    let row = |r: &[String]| {
-        format!(
-            "| {} |\n",
-            r.iter().map(|s| cell(s)).collect::<Vec<_>>().join(" | ")
-        )
-    };
-    let mut out = format!(
-        "\n{}|{}|\n",
-        row(header),
-        vec!["---"; header.len()].join("|")
-    );
-    for r in rows {
-        out.push_str(&row(r));
+fn table_row(out: &mut String, cells: impl IntoIterator<Item = String>) -> bool {
+    if !append_bounded(out, "| ") {
+        return false;
     }
-    out.push('\n');
+    for (i, text) in cells.into_iter().enumerate() {
+        if (i != 0 && !append_bounded(out, " | ")) || !append_bounded(out, &cell(&text)) {
+            return false;
+        }
+    }
+    append_bounded(out, " |\n")
+}
+
+fn table_header(out: &mut String, header: &[String]) -> bool {
+    append_bounded(out, "\n")
+        && table_row(out, header.iter().cloned())
+        && (0..header.len()).all(|_| append_bounded(out, "|---"))
+        && append_bounded(out, "|\n")
+}
+
+fn table(header: &[String], rows: Vec<Vec<String>>) -> String {
+    let mut out = String::new();
+    if table_header(&mut out, header) && rows.into_iter().all(|r| table_row(&mut out, r)) {
+        append_bounded(&mut out, "\n");
+    }
     out
 }
 
@@ -191,11 +193,12 @@ fn layout_table(ns: &[Node]) -> String {
     fn collect(ns: &[Node], rows: &mut Vec<(bool, Vec<String>)>) -> bool {
         for n in ns {
             match n {
-                Node::Text(t) if t.trim().is_empty() => {}
+                Node::Layout(_) => {}
                 Node::Element {
                     name,
                     attrs,
                     children,
+                    ..
                 } if name == "table-section" => {
                     if get(attrs, "header").is_some() || !collect(children, rows) {
                         return false;
@@ -205,6 +208,7 @@ fn layout_table(ns: &[Node]) -> String {
                     name,
                     attrs,
                     children,
+                    ..
                 } if name == "table-row" => {
                     let header = get(attrs, "header");
                     if get(attrs, "label").is_some()
@@ -217,11 +221,12 @@ fn layout_table(ns: &[Node]) -> String {
                     let mut cells = Vec::new();
                     for cell in children {
                         match cell {
-                            Node::Text(t) if t.trim().is_empty() => {}
+                            Node::Layout(_) => {}
                             Node::Element {
                                 name,
                                 attrs,
                                 children,
+                                ..
                             } if name == "table-cell" => {
                                 if ["rowSpan", "colSpan", "header"]
                                     .iter()
@@ -254,6 +259,7 @@ fn layout_table(ns: &[Node]) -> String {
                 name,
                 attrs,
                 children,
+                ..
             } = n
             {
                 if matches!(name.as_str(), "table-section" | "table-row" | "table-cell") {
@@ -302,16 +308,13 @@ fn layout_table(ns: &[Node]) -> String {
     } else {
         (1..=width).map(|i| format!("Column {i}")).collect()
     };
-    table(
-        &header,
-        &rows.into_iter().map(|(_, r)| r).collect::<Vec<_>>(),
-    )
+    table(&header, rows.into_iter().map(|(_, r)| r).collect())
 }
 
 fn grid(ns: &[Node]) -> String {
     let items: Vec<_> = ns
         .iter()
-        .filter(|n| !matches!(n, Node::Text(t) if t.trim().is_empty()))
+        .filter(|n| !matches!(n, Node::Layout(_)))
         .collect();
     if !items.is_empty()
         && items
@@ -332,22 +335,16 @@ fn grid(ns: &[Node]) -> String {
                 let rest = cs
                     .iter()
                     .filter(|c| !named(c, "caption"))
-                    .map(render_node)
-                    .map(|s| collapse_blank_runs(&s))
+                    .map(layout_part)
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join(" ");
                 vec![captions, rest]
             })
             .collect::<Vec<_>>();
-        table(&["항목".into(), "내용".into()], &rows)
+        table(&["항목".into(), "내용".into()], rows)
     } else {
-        let parts: Vec<String> = items
-            .into_iter()
-            .map(render_node)
-            .map(|s| collapse_blank_runs(&s))
-            .filter(|s| !s.is_empty())
-            .collect();
+        let parts: Vec<_> = layout_parts(ns).collect();
         if parts.is_empty() {
             String::new()
         } else {
@@ -357,12 +354,7 @@ fn grid(ns: &[Node]) -> String {
 }
 
 fn row_group(ns: &[Node]) -> String {
-    let parts: Vec<String> = ns
-        .iter()
-        .map(render_node)
-        .map(|s| collapse_blank_runs(&s))
-        .filter(|s| !s.is_empty())
-        .collect();
+    let parts: Vec<_> = layout_parts(ns).collect();
     if parts.is_empty() {
         return String::new();
     }
@@ -374,7 +366,7 @@ fn row_group(ns: &[Node]) -> String {
         .iter()
         .map(|p| {
             let lines: Vec<&str> = p.lines().filter(|l| !l.trim().is_empty()).collect();
-            if lines.len() <= 2 && p.len() <= 120 && !p.contains("```") {
+            if lines.len() <= 2 && p.len() <= 120 {
                 Some(lines.join(": "))
             } else {
                 None
@@ -442,26 +434,35 @@ fn chart(a: &Attrs) -> String {
         keys.push(key);
         specs.push((String::new(), String::new()));
     }
-    let mut rows = Vec::new();
-    for d in data {
-        let p = object(d);
-        let mut r = vec![get(p, &x).map(value).unwrap_or_else(|| "—".into())];
-        for (k, (prefix, suffix)) in keys.iter().zip(&specs) {
-            r.push(match get(p, k) {
-                Some(Value::Number(n)) => format!("{}{}{}", prefix, clean(n), suffix),
-                Some(v) => value(v),
-                None => "—".into(),
-            });
-        }
-        rows.push(r);
-    }
     let chart_type = attr(o, "chartType");
     let mut out = if chart_type.is_empty() {
         String::new()
     } else {
         format!("\n**Chart ({chart_type})**\n")
     };
-    out.push_str(&table(&header, &rows));
+    if !table_header(&mut out, &header) {
+        return out;
+    }
+    for d in data {
+        let p = object(d);
+        let values = keys
+            .iter()
+            .zip(&specs)
+            .map(|(key, (prefix, suffix))| match get(p, key) {
+                Some(Value::Number(n)) => format!("{}{}{}", prefix, clean(n), suffix),
+                Some(v) => value(v),
+                None => "—".into(),
+            });
+        if !table_row(
+            &mut out,
+            std::iter::once(get(p, &x).map(value).unwrap_or_else(|| "—".into())).chain(values),
+        ) {
+            return out;
+        }
+    }
+    if !append_bounded(&mut out, "\n") {
+        return out;
+    }
     for k in [
         "axisLabel",
         "valueSuffix",
@@ -503,7 +504,7 @@ fn chart(a: &Attrs) -> String {
 }
 
 fn control(_name: &str, a: &Attrs, ns: &[Node]) -> String {
-    let b = collapse_blank_runs(&grouped(ns, " · "));
+    let b = grouped(ns, " · ");
     if !b.is_empty() {
         return b;
     }
@@ -598,10 +599,15 @@ pub(super) fn render_node(node: &Node) -> String {
         name,
         attrs: a,
         children: ns,
+        block,
     } = node
     else {
-        let Node::Text(t) = node else { unreachable!() };
-        return clean(t);
+        return match node {
+            Node::Text(t) | Node::Interpolated(t) | Node::Verbatim(t, _) => clean(t),
+            Node::Layout(0) => " ".into(),
+            Node::Layout(n) => "\n".repeat(usize::from(*n)),
+            Node::Element { .. } => unreachable!(),
+        };
     };
     let b = || body(ns);
     let label = || {
@@ -613,63 +619,6 @@ pub(super) fn render_node(node: &Node) -> String {
         }
     };
     match name.as_str() {
-        "MemoryCite" | "FileCite" | "Cite" | "FollowUp" | "favicon" | "spacer" => String::new(),
-        "divider" => "\n\n---\n\n".into(),
-        "icon" => icon_symbol(&attr(a, "name")).into(),
-        "title" | "bold" => format!("**{}**", label()),
-        "caption" | "italic" => format!("*{}*", label()),
-        "text" if attr(a, "color") == "secondary" => {
-            let s = label();
-            if s.contains('\n') || s.starts_with(['*', '`']) {
-                s
-            } else {
-                format!("*{s}*")
-            }
-        }
-        "text" | "label" | "underline" | "escape" => b(),
-        "strikethrough" => format!("~~{}~~", label()),
-        "badge" => {
-            let p = match attr(a, "color").as_str() {
-                "success" => "✓ ",
-                "warning" => "⚠ ",
-                "danger" | "error" => "✕ ",
-                _ => "",
-            };
-            format!("**[{p}{}]**", label())
-        }
-        "Link" => {
-            let url = get(a, "url").or_else(|| get(a, "href"));
-            let mut title = attr(a, "title");
-            if title.is_empty() {
-                title = label();
-            }
-            if let Some(Value::String(u)) = url {
-                if (u.starts_with("https://") || u.starts_with("http://"))
-                    && u.split_once("://")
-                        .is_some_and(|(_, r)| !r.is_empty() && !r.starts_with('/'))
-                    && !title.chars().any(|c| c.is_control())
-                    && !u.chars().any(|c| {
-                        c.is_whitespace()
-                            || c.is_control()
-                            || matches!(c, '(' | ')' | '<' | '>' | '\\')
-                    })
-                {
-                    if title.is_empty() {
-                        title = u.clone();
-                    }
-                    return format!(
-                        "[{}]({u})",
-                        title
-                            .replace('\\', "\\\\")
-                            .replace('[', "\\[")
-                            .replace(']', "\\]")
-                    );
-                }
-            }
-            title
-        }
-        "row" => row_group(ns),
-        "grid" => grid(ns),
         "grid-item" | "col" | "flow" | "flow-item" | "card" | "box" | "carousel-item" => {
             let title = attr(a, "title");
             let s = render_container_children(ns);
@@ -687,6 +636,84 @@ pub(super) fn render_node(node: &Node) -> String {
                 )
             }
         }
+        "divider" => "\n\n---\n\n".into(),
+        "icon" => icon_symbol(&attr(a, "name")).into(),
+        "title" | "bold" | "caption" | "italic" | "strikethrough" | "badge" | "list-item"
+        | "math"
+            if *block =>
+        {
+            b()
+        }
+        "title" | "bold" => format!("**{}**", label()),
+        "caption" | "italic" => format!("*{}*", label()),
+        "text" if !*block && attr(a, "color") == "secondary" => {
+            let s = label();
+            if s.contains('\n') || s.starts_with(['*', '`']) {
+                s
+            } else {
+                format!("*{s}*")
+            }
+        }
+        "text" | "label" | "underline" if *block => render_container_children(ns),
+        "text" | "label" | "underline" | "escape" => b(),
+        "strikethrough" => format!("~~{}~~", label()),
+        "badge" => {
+            let p = match attr(a, "color").as_str() {
+                "success" => "✓ ",
+                "warning" => "⚠ ",
+                "danger" | "error" => "✕ ",
+                _ => "",
+            };
+            format!("**{p}{}**", label())
+        }
+        "Link" => {
+            let url = get(a, "url").or_else(|| get(a, "href"));
+            let mut title = attr(a, "title");
+            if title.is_empty() && !block {
+                title = label();
+            }
+            if let Some(Value::String(u)) = url {
+                if (u.starts_with("https://") || u.starts_with("http://"))
+                    && u.split_once("://")
+                        .is_some_and(|(_, r)| !r.is_empty() && !r.starts_with('/'))
+                    && !title.chars().any(|c| c.is_control())
+                    && !u.chars().any(|c| {
+                        c.is_whitespace()
+                            || c.is_control()
+                            || matches!(c, '(' | ')' | '<' | '>' | '\\')
+                    })
+                {
+                    if title.is_empty() {
+                        title = u.clone();
+                    }
+                    let link = format!(
+                        "[{}]({u})",
+                        title
+                            .replace('\\', "\\\\")
+                            .replace('[', "\\[")
+                            .replace(']', "\\]")
+                    );
+                    return if *block {
+                        format!("{link}\n\n{}", b())
+                    } else {
+                        link
+                    };
+                }
+            }
+            if *block {
+                b()
+            } else {
+                title
+            }
+        }
+        "row" | "grid" | "list" | "table" | "table-section" | "table-row" | "table-cell"
+        | "radio-group" | "carousel"
+            if *block =>
+        {
+            render_container_children(ns)
+        }
+        "row" => row_group(ns),
+        "grid" => grid(ns),
         "list" => grouped(ns, "\n"),
         "radio-group" | "carousel" => control(name, a, ns),
         "list-item" => format!("- {}\n", label().replace('\n', "\n  ")),
@@ -697,11 +724,22 @@ pub(super) fn render_node(node: &Node) -> String {
                 Some(Value::Bool(false)) | None => " ",
                 _ => "?",
             };
-            format!("- [{mark}] {}\n", label())
+            if *block {
+                format!("- [{mark}]\n\n{}", b())
+            } else {
+                format!("- [{mark}] {}\n", label())
+            }
         }
         "table" => layout_table(ns),
         "table-section" | "table-row" | "table-cell" => grouped(ns, " · "),
-        "Chart" => chart(a),
+        "Chart" => {
+            let mut chart = chart(a);
+            if *block && append_bounded(&mut chart, "\n") {
+                append_bounded(&mut chart, &render_container_children(ns));
+            }
+            chart
+        }
+        "svg" if *block => render_container_children(ns),
         "svg" => diagram(ns),
         "math" => {
             let s = get(a, "value").map(value).unwrap_or_else(b);
@@ -712,6 +750,13 @@ pub(super) fn render_node(node: &Node) -> String {
             } else {
                 format!("${s}$")
             }
+        }
+        "button" | "slider" | "segmented-control" | "select" | "input" | "textarea" | "radio"
+        | "date-picker" | "form" | "pressable" | "popover" | "popover-trigger"
+        | "popover-content"
+            if *block =>
+        {
+            render_container_children(ns)
         }
         "button" | "slider" | "segmented-control" | "select" | "input" | "textarea" | "radio"
         | "date-picker" | "form" | "pressable" | "popover" | "popover-trigger"
@@ -748,6 +793,7 @@ mod tests {
         Node::Element {
             name: name.into(),
             attrs: attrs.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            block: children.iter().any(Node::protected_block),
             children,
         }
     }
@@ -822,7 +868,7 @@ mod tests {
                 e("text", vec![("color", s("secondary"))], vec![t("Now")]),
             ],
         );
-        assert_eq!(render_node(&row), "**[✓ 정상]** · *Now*");
+        assert_eq!(render_node(&row), "**✓ 정상** · *Now*");
         let grid = e(
             "grid",
             vec![],
@@ -902,16 +948,13 @@ mod tests {
     fn static_and_safe_links() {
         let out = render_node(&e(
             "button",
-            vec![("onClick", Value::Unknown("callback".into()))],
+            vec![("onClick", Value::Unknown)],
             vec![t("Details")],
         ));
         assert!(out == "Details" && !out.contains("callback") && !out.contains("static;"));
         let out = render_node(&e(
             "Link",
-            vec![
-                ("url", Value::Unknown("item.url".into())),
-                ("title", s("Details")),
-            ],
+            vec![("url", Value::Unknown), ("title", s("Details"))],
             vec![],
         ));
         assert!(out == "Details" && !out.contains("](item.url)") && !out.contains("unavailable"));
@@ -944,7 +987,7 @@ mod tests {
             "slider",
             vec![
                 ("min", Value::Number("0".into())),
-                ("value", Value::Unknown("idx".into())),
+                ("value", Value::Unknown),
                 ("max", Value::Number("3".into())),
             ],
             vec![],

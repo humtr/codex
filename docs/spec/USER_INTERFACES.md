@@ -115,8 +115,9 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
     `CODEX_HOME` supplies the provider settings. Otherwise `cdx` adds the shared
     copy, when present in `CODEX_SHARED_HOME`, to `CODEX_SHARED_EXTRA_FILES`.
 - **Zero-interruption pre-flight busy check & writer-lock release:**
-  - Upstream default `thread_unload_delay_secs` is preserved (`= 0` is forbidden
-    to prevent `turn_aborted` on disconnect).
+  - Leave `thread_unload_delay_secs` to upstream configuration, preserving
+    explicit user settings and `-c` precedence. The launcher and Wrapper
+    supply no override.
   - Before submitting a handoff to parent `cdx`, `!cdx switch` / `!cdx provider`
     connects to the current daemon's control socket via
     `crates/codex-daemon-client` (RFC 6455 WebSocket-over-UDS using

@@ -72,8 +72,6 @@ const LIVE_ANSWER_ID: &str = "answer:live";
 pub struct TurnAssembly {
     pub items: Vec<AssembledItem>,
     preserve_text: bool,
-    committed_commentaries: HashSet<String>,
-    last_committed_commentary: Option<String>,
     lane_overflowed: bool,
 }
 
@@ -85,24 +83,11 @@ impl TurnAssembly {
         }
     }
 
-    fn strip_duplicate_commentary_prefix(&self, text: &str) -> Option<String> {
-        let prev = self.last_committed_commentary.as_deref()?;
-        if prev.is_empty() {
-            return None;
-        }
-        let rest = text.trim_start().strip_prefix(prev)?;
-        if !rest.is_empty() && !rest.starts_with('\n') {
-            return None;
-        }
-        let remainder = rest.trim_start_matches(['\r', '\n']);
-        (!remainder.is_empty()).then(|| remainder.to_owned())
-    }
-
     pub fn upsert_text(
         &mut self,
         id: String,
         kind: StreamItemKind,
-        mut text: String,
+        text: String,
         mut state: ContentState,
     ) {
         if self.preserve_text && kind == StreamItemKind::Answer && state != ContentState::Committed
@@ -114,37 +99,15 @@ impl TurnAssembly {
             self.remove_mutable(&id);
             return;
         }
-        if self
-            .items
-            .iter()
-            .any(|item| item.id == id && item.state == ContentState::Committed)
-        {
-            return;
-        }
-        if !self.preserve_text && (committed || kind == StreamItemKind::Answer) {
-            match kind {
-                StreamItemKind::Commentary => {
-                    let norm = text.trim().to_owned();
-                    if norm.is_empty() || !self.committed_commentaries.insert(norm.clone()) {
-                        self.remove_mutable(&id);
-                        return;
-                    }
-                    self.last_committed_commentary = Some(norm);
-                }
-                StreamItemKind::Answer => {
-                    if let Some(trimmed) = self.strip_duplicate_commentary_prefix(&text) {
-                        text = trimmed;
-                    }
-                }
-                _ => {}
-            }
-        }
         let next_content = match kind {
             StreamItemKind::ReasoningSummary => AssembledContent::ReasoningSummary(text),
             StreamItemKind::Commentary => AssembledContent::Commentary(text),
             StreamItemKind::Answer => AssembledContent::Answer(text),
         };
         if let Some(index) = self.items.iter().position(|item| item.id == id) {
+            if self.items[index].state == ContentState::Committed {
+                return;
+            }
             if self.items[index].state == ContentState::Mutable && state != ContentState::Mutable {
                 self.items.remove(index);
                 self.items.push(AssembledItem {
@@ -261,15 +224,10 @@ impl TurnAssembly {
                 item.state = ContentState::Committed;
             }
         }
-        let committed_ids: HashSet<String> = self
-            .items
-            .iter()
-            .filter(|item| item.state == ContentState::Committed)
-            .map(|item| item.id.clone())
-            .collect();
-
         let mut settled_answers: Vec<(String, String)> = Vec::new();
         if let Some(items) = driver_res.get("items").and_then(Value::as_array) {
+            let mut source_ids: HashSet<_> =
+                self.items.iter().map(|item| item.id.clone()).collect();
             for entry in items {
                 let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
                 let text = entry.get("text").and_then(Value::as_str).unwrap_or("");
@@ -286,20 +244,19 @@ impl TurnAssembly {
                     settled_answers.push((item_id, text.to_owned()));
                     continue;
                 }
-                if committed_ids.contains(&item_id) {
-                    continue;
-                }
-                let stream_kind = match kind {
-                    "reasoning_summary" => StreamItemKind::ReasoningSummary,
-                    "commentary" => StreamItemKind::Commentary,
+                let content = match kind {
+                    "reasoning_summary" => AssembledContent::ReasoningSummary,
+                    "commentary" => AssembledContent::Commentary,
                     _ => continue,
                 };
-                self.upsert_text(
-                    item_id,
-                    stream_kind,
-                    text.to_owned(),
-                    ContentState::Committed,
-                );
+                if source_ids.insert(item_id.clone()) {
+                    self.items.push(AssembledItem {
+                        id: item_id,
+                        state: ContentState::Committed,
+                        content: content(text.to_owned()),
+                        emitted: false,
+                    });
+                }
             }
         } else {
             let summary = driver_res
@@ -341,14 +298,12 @@ impl TurnAssembly {
                     "final answer exceeds 1 MiB UTF-8 limit",
                 ));
             }
-            if !committed_ids.contains(&item_id) {
-                self.upsert_text(
-                    item_id,
-                    StreamItemKind::Answer,
-                    text,
-                    ContentState::Committed,
-                );
-            }
+            self.upsert_text(
+                item_id,
+                StreamItemKind::Answer,
+                text,
+                ContentState::Committed,
+            );
         }
 
         let has_answer = self.items.iter().any(|item| {
@@ -370,6 +325,7 @@ struct OpenTextItem {
     item: Value,
     part_id: Option<String>,
     text: String,
+    raw_answer: String,
 }
 
 impl OpenTextItem {
@@ -494,44 +450,25 @@ impl ResponsesEncoder {
         open.item[key].as_array_mut().unwrap().push(part);
         open.part_id = None;
         open.text.clear();
+        open.raw_answer.clear();
         if !open.reasoning() {
             self.close_open(frames);
         }
     }
 
-    pub fn flush_ready(&mut self, assembly: &mut TurnAssembly) -> Result<Vec<Value>> {
+    fn complete_provisional_answer(&mut self, frames: &mut Vec<Value>) {
+        // Deltas are append-only. Close the draft as progress in the final
+        // item and transcript so it cannot stand in for a settled answer.
+        self.open.as_mut().unwrap().item["phase"] = json!("commentary");
+        self.complete_part(frames);
+    }
+
+    pub fn flush_ready(&mut self, assembly: &mut TurnAssembly) -> Vec<Value> {
         let mut frames = vec![];
-        // A published answer must yield to real progress, but the native CLI
-        // requires the settled answer to remain its last assistant message.
-        let ready_progress = assembly.items.iter().any(|item| {
-            !item.emitted
-                && item.state != ContentState::Mutable
-                && !matches!(item.content, AssembledContent::Answer(_))
-        });
-        if ready_progress
-            && self
-                .open
-                .as_ref()
-                .is_some_and(|open| open.part_id.is_some() && open.item["phase"] == "final_answer")
-        {
-            let index = self.completed_output.len();
-            let open = self.open.as_mut().unwrap();
-            let notice = "\n\n[Final reply follows subsequent progress.]";
-            frames.push(open.frame(index, "delta", "delta", json!(notice)));
-            open.text.push_str(notice);
-            // The provisional item is published once. Further snapshots of
-            // it stay buffered until the settled answer replaces the draft.
-            for item in &mut assembly.items {
-                if open.part_id.as_ref() == Some(&item.id) && item.state == ContentState::Streaming
-                {
-                    item.emitted = true;
-                }
-            }
-            self.complete_part(&mut frames);
-        }
         let active = self
             .open
             .as_ref()
+            .filter(|open| open.item["phase"] != "final_answer")
             .and_then(|open| open.part_id.as_ref())
             .cloned();
         assembly.items.sort_by_key(|item| {
@@ -543,16 +480,9 @@ impl ResponsesEncoder {
                 1
             }
         });
+        let mut interrupted = None;
         for item in &mut assembly.items {
             if item.emitted || item.state == ContentState::Mutable {
-                continue;
-            }
-            if self
-                .open
-                .as_ref()
-                .and_then(|o| o.part_id.as_ref())
-                .is_some_and(|id| id != &item.id)
-            {
                 continue;
             }
             let (reasoning, phase, text) = match &item.content {
@@ -561,6 +491,22 @@ impl ResponsesEncoder {
                 AssembledContent::Answer(t) => (false, "final_answer", t),
             };
             let committed = item.state == ContentState::Committed;
+            if !committed && interrupted.as_ref() == Some(&item.id) {
+                continue;
+            }
+            let mut preempt = None;
+            if let Some((open, id)) = self
+                .open
+                .as_ref()
+                .and_then(|o| Some((o, o.part_id.as_ref()?)))
+            {
+                if id != &item.id {
+                    if open.item["phase"] != "final_answer" || phase == "final_answer" {
+                        continue;
+                    }
+                    preempt = Some(id);
+                }
+            }
             let rendered = if reasoning || assembly.preserve_text {
                 text.clone()
             } else if committed {
@@ -568,8 +514,45 @@ impl ResponsesEncoder {
             } else {
                 crate::presentation::render_stream_prefix(text)
             };
-            if rendered.is_empty() && !committed {
-                break;
+            if let Some(id) = preempt {
+                if rendered.is_empty() {
+                    item.emitted = committed;
+                    continue;
+                }
+                // Late visible progress closes the draft. Buffer subsequent
+                // snapshots so the settled answer is the final native item.
+                interrupted = Some(id.clone());
+                self.complete_provisional_answer(&mut frames);
+            }
+            const CORRECTION: &str = "\n\nRemote reply was revised. Corrected answer follows.\n\n";
+            let mut revised = false;
+            if let Some(open) = self.open.as_ref().filter(|o| o.part_id.is_some()) {
+                let answer = open.item["phase"] == "final_answer";
+                let same_phase =
+                    open.reasoning() == reasoning && (reasoning || open.item["phase"] == phase);
+                if committed && answer && (!same_phase || !rendered.starts_with(&open.text)) {
+                    revised = same_phase
+                        && !rendered.is_empty()
+                        && !text.starts_with(&open.raw_answer)
+                        && open.text.len() + CORRECTION.len() + rendered.len()
+                            <= MAX_FINAL_ANSWER_BYTES;
+                    if !revised {
+                        self.complete_provisional_answer(&mut frames);
+                    }
+                } else if !same_phase {
+                    self.complete_part(&mut frames);
+                }
+            }
+            if rendered.is_empty() {
+                if !committed {
+                    // An empty projected snapshot has no open item and should
+                    // not delay later source progress.
+                    continue;
+                }
+                if self.open.as_ref().and_then(|open| open.part_id.as_ref()) != Some(&item.id) {
+                    item.emitted = true;
+                    continue;
+                }
             }
             if self
                 .open
@@ -594,6 +577,7 @@ impl ResponsesEncoder {
                     item: output,
                     part_id: None,
                     text: String::new(),
+                    raw_answer: String::new(),
                 };
                 let mut initial = open.item.clone();
                 if !reasoning {
@@ -603,17 +587,6 @@ impl ResponsesEncoder {
                 self.open = Some(open);
             }
             let open = self.open.as_mut().unwrap();
-            if open.part_id.is_some()
-                && (open.reasoning() != reasoning || (!reasoning && open.item["phase"] != phase))
-            {
-                if committed {
-                    return Err(ProviderError::internal(
-                        "chatgpt_output_prefix_inconsistent",
-                        "Settled item changed its published phase",
-                    ));
-                }
-                break;
-            }
             if open.part_id.is_none() {
                 open.part_id = Some(item.id.clone());
                 frames.push(open.frame(index, "added", "part", open.part("")));
@@ -622,27 +595,14 @@ impl ResponsesEncoder {
                 if !suffix.is_empty() {
                     frames.push(open.frame(index, "delta", "delta", json!(suffix)));
                     open.text = rendered;
-                }
-            } else if committed {
-                if !assembly.preserve_text {
-                    if matches!(item.content, AssembledContent::Answer(_)) {
-                        let correction = format!(
-                            "\n\n[Remote reply was revised; corrected answer follows.]\n\n{rendered}"
-                        );
-                        frames.push(open.frame(index, "delta", "delta", json!(correction)));
-                        open.text.push_str(&correction);
-                    } else if !rendered.trim().is_empty() && open.text.trim().is_empty() {
-                        frames.push(open.frame(index, "delta", "delta", json!(rendered)));
-                        open.text = rendered;
+                    if !committed && phase == "final_answer" {
+                        open.raw_answer.clone_from(text);
                     }
-                    // Projected commentary/progress prefix drift must never abort
-                    // the live stream; preserve already-published prefix cleanly.
-                } else {
-                    return Err(ProviderError::internal(
-                        "chatgpt_output_prefix_inconsistent",
-                        "Settled output does not extend the published text prefix",
-                    ));
                 }
+            } else if revised {
+                let correction = format!("{CORRECTION}{rendered}");
+                frames.push(open.frame(index, "delta", "delta", json!(correction)));
+                open.text.push_str(&correction);
             }
             if !committed {
                 break;
@@ -650,15 +610,20 @@ impl ResponsesEncoder {
             item.emitted = true;
             self.complete_part(&mut frames);
         }
-        Ok(frames.into_iter().map(|v| self.stamp(v)).collect())
+        if let Some(id) = interrupted {
+            if let Some(draft) = assembly
+                .items
+                .iter_mut()
+                .find(|item| item.id == id && item.state == ContentState::Streaming)
+            {
+                draft.emitted = true;
+            }
+        }
+        frames.into_iter().map(|v| self.stamp(v)).collect()
     }
 
-    pub fn finish(
-        &mut self,
-        assembly: &mut TurnAssembly,
-        settled: &Value,
-    ) -> Result<(Vec<Value>, Value)> {
-        let mut frames = self.flush_ready(assembly)?;
+    pub fn finish(&mut self, assembly: &mut TurnAssembly, settled: &Value) -> (Vec<Value>, Value) {
+        let mut frames = self.flush_ready(assembly);
         let mut closing = vec![];
         self.close_open(&mut closing);
         let usage = &settled["usage"];
@@ -692,7 +657,7 @@ impl ResponsesEncoder {
         let response = self.response("completed", &self.completed_output);
         closing.push(json!({"type": "response.completed", "response": response}));
         frames.extend(closing.into_iter().map(|v| self.stamp(v)));
-        Ok((frames, response))
+        (frames, response)
     }
 
     pub fn failed(&mut self, err: ProviderError) -> Value {

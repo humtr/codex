@@ -85,33 +85,60 @@
     return service;
   }
 
-  async function waitForAppHttpService(untilMs) {
+  const monotonicNow = () => globalThis.performance.now();
+  const fetchTimeout = message => Object.assign(new Error(message), { deadline: true });
+
+  async function waitForAppHttpService(untilMs, operation) {
     for (;;) {
+      operation?.check();
       const service = await findAppHttpService();
       if (service) return service;
-      const remaining = untilMs - Date.now();
+      const remaining = untilMs - monotonicNow();
       if (remaining <= 0) return null;
       await new Promise((r) => setTimeout(r, Math.min(150, remaining)));
     }
   }
 
-  async function appHostFetch(path, options = {}, timeoutMs = 15000) {
-    const endAt = Date.now() + timeoutMs;
-    let service, requestId, request, result, reader, timer;
+  function responseEvidence(status, headers, operation, failed = status < 200 || status >= 300) {
+    const received_at = Date.now();
+    const headerSource = !Array.isArray(headers) && typeof headers?.entries === "function"
+      ? Array.from(headers.entries()) : headers;
+    const evidence = { status, received_at, retry_after: extractRetryAfter(headerSource) };
+    if (failed) {
+      evidence.retry_after = noteRetryAfter(evidence, status === 429, evidence.received_at) ?? evidence.retry_after;
+    }
+    if (operation) operation.response = evidence;
+    return evidence;
+  }
+
+  function projectTimeout(operation) {
+    const evidence = operation.response;
+    if (evidence?.status >= 200 && evidence.status < 300) {
+      noteRetryAfter(evidence, false, evidence.received_at);
+    }
+    return { ok:false, status:0, error:"project_deadline_exceeded", json:null,
+      text:"AppHost project operation deadline expired", retry_after:evidence?.retry_after };
+  }
+
+  async function appHostFetch(path, options, endAt, operation) {
+    let service, requestId, request, result, reader, timer, evidence;
     const withDeadline = (promise, message) => {
+      if (operation) return Promise.race([
+        promise, operation.expired.then(() => { throw fetchTimeout(message); }),
+      ]);
       clearTimeout(timer);
-      const remaining = endAt - Date.now();
-      if (remaining <= 0) return Promise.reject(new Error(message));
+      const remaining = endAt - monotonicNow();
+      if (remaining <= 0) return Promise.reject(fetchTimeout(message));
       return Promise.race([
         promise,
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error(message)), remaining);
+          timer = setTimeout(() => reject(fetchTimeout(message)), remaining);
         }),
       ]);
     };
     try {
       service = await withDeadline(
-        waitForAppHttpService(Math.min(endAt, Date.now() + 8000)),
+        waitForAppHttpService(Math.min(endAt, monotonicNow() + 8000), operation),
         "app_host_fetch_timeout"
       );
       if (!service) throw new Error("app_host_http_service_unavailable");
@@ -129,11 +156,15 @@
           ? { body: typeof options.body === "string" ? options.body : JSON.stringify(options.body) }
           : {}),
       };
-      requestId = newUuid();
+      const id = newUuid();
+      if (operation) operation.dispatch();
+      else if (monotonicNow() >= endAt) throw fetchTimeout("app_host_fetch_timeout");
+      requestId = id;
       request = service.fetch(requestId, init);
       result = await withDeadline(request, "app_host_fetch_timeout");
       if (result && typeof result === "object" && "response" in result) {
         const response = result.response;
+        evidence = responseEvidence(Number(response.status), response.headers, operation);
         let text = "";
         if (response.body) {
           reader = response.body.getReader();
@@ -143,6 +174,7 @@
               let bytes = 0;
               for (;;) {
                 const part = await reader.read();
+                operation?.check();
                 if (part.done) break;
                 bytes += part.value.byteLength;
                 if (bytes > MAX_RESPONSE_BYTES) throw new Error("response_too_large");
@@ -159,33 +191,17 @@
         } catch (_) {
           json = null;
         }
-        const status = Number(response.status);
-        const headers =
-          typeof response.headers?.entries === "function"
-            ? Array.from(response.headers.entries())
-            : Array.isArray(response.headers)
-              ? response.headers
-              : [];
-        const retry_after = extractRetryAfter(headers);
-        return {
-          ok: status >= 200 && status < 300,
-          status,
-          json,
-          text: truncate(text, 4096),
-          headers,
-          ...(retry_after ? { retry_after } : {}),
-        };
+        return { ...evidence, ok: evidence.status >= 200 && evidence.status < 300,
+          json, text: truncate(text, 4096) };
       }
       if (result && typeof result === "object" && result.responseType === "error") {
-        const status = Number(result.responseStatus ?? result.status ?? 0);
-        const retry_after = extractRetryAfter(result);
+        evidence = responseEvidence(Number(result.responseStatus ?? result.status ?? 0), result, operation, true);
         return {
+          ...evidence,
           ok: false,
-          status,
           json: null,
           text: truncate(String(result.error || result.errorCode || "fetch_error"), 1024),
           ...(typeof result.errorCode === "string" ? {native_error_code: result.errorCode} : {}),
-          ...(retry_after ? { retry_after } : {}),
         };
       }
       return {
@@ -195,9 +211,11 @@
         text: truncate(`unexpected_app_host_response: ${JSON.stringify(result)}`, 512),
       };
     } catch (err) {
+      if (operation && err?.deadline) throw err;
       return {
         ok: false,
         status: 0,
+        retry_after: evidence?.retry_after,
         json: null,
         error:
           err && err.message === "response_too_large"
@@ -336,7 +354,7 @@
       }
     }
     if (isRateLimited) {
-      const deadline = Date.now() + DEFAULT_429_COOLDOWN_SECS * 1000;
+      const deadline = receivedAt + DEFAULT_429_COOLDOWN_SECS * 1000;
       retryAfterUntil = Math.max(retryAfterUntil, deadline);
       return String(DEFAULT_429_COOLDOWN_SECS);
     }
@@ -344,15 +362,14 @@
   }
 
   function requestBudget(burst, refillMs, minute, maxPaceMs = 1500) {
-    const time = () => globalThis.performance?.now() ?? Date.now();
     let tokens = burst;
-    let updated = time();
+    let updated = monotonicNow();
     const admitted = [];
     let waited = 0;
     let pacing = false;
     let rejected = 0;
     const inspect = () => {
-      const now = Math.max(updated, time());
+      const now = Math.max(updated, monotonicNow());
       tokens = Math.min(burst, tokens + (now - updated) / refillMs);
       updated = now;
       while (admitted.length && admitted[0] <= now - 60000) admitted.shift();
@@ -372,7 +389,7 @@
         retry_after: String(Math.ceil(wait / 1000)),
       };
     };
-    const acquire = async (isCancelled = null) => {
+    const acquire = async (isCancelled = null, expired) => {
       const cancelled = () => isCancelled && isCancelled();
       let admission = inspect();
       if (cancelled()) return { state: "stopped", cancelled: true };
@@ -383,12 +400,17 @@
         if (admission.minuteWait > 0 || admission.wait > maxPaceMs) return reject(admission.wait);
         pacing = true;
         waited++;
+        let timer;
         try {
-          await new Promise(resolve => setTimeout(resolve, Math.ceil(admission.wait)));
+          const refill = new Promise(resolve => {
+            timer = setTimeout(resolve, Math.ceil(admission.wait));
+          });
+          await (expired ? Promise.race([refill, expired]) : refill);
           admission = inspect();
           if (cancelled()) return { state: "stopped", cancelled: true };
           if (admission.wait > 0) return reject(admission.wait);
         } finally {
+          clearTimeout(timer);
           pacing = false;
         }
       }
@@ -413,7 +435,8 @@
   const sharedReads = new Map();
   const accountCheckPath = "/accounts/check/v4-2023-04-27";
 
-  function apiFetch(path, options = {}, timeoutMs = 15000) {
+  function apiFetch(path, options = {}, timeoutMs = 15000, operation) {
+    operation?.check();
     const method = (options.method || "GET").toUpperCase();
     const scope = options.headers?.["X-OpenAI-Expected-Account-Id"];
     const exempt = path === "/stop_conversation" || (path === "/me" && !scope);
@@ -435,7 +458,8 @@
       path === "/ecosystem/call_mcp";
     const run = async () => {
       if (!exempt) {
-        const limited = await (readOnly ? readBudget : sendBudget).acquire();
+        const limited = await (readOnly ? readBudget : sendBudget).acquire(operation?.cancelled, operation?.expired);
+        operation?.check();
         if (limited) return limited;
         if (Date.now() < retryAfterUntil) {
           return {
@@ -444,7 +468,7 @@
           };
         }
       }
-      return fetchBackend(path, options, timeoutMs);
+      return fetchBackend(path, options, operation?.deadline ?? monotonicNow() + timeoutMs, operation);
     };
     const request = run();
     if (!coalesce) return request;
@@ -462,68 +486,58 @@
       ...(res.retry_after ? { retry_after: res.retry_after } : {}) };
   }
 
-  async function fetchBackend(path, options, timeoutMs) {
+  async function fetchBackend(path, options, deadline, operation) {
     let result;
     if (isElectronAppOrigin()) {
-      result = await appHostFetch(path, options, timeoutMs);
+      result = await appHostFetch(path, options, deadline, operation);
     } else {
       const apiBase =
         location && location.protocol === "https:"
           ? "/backend-api"
           : "https://chatgpt.com/backend-api";
-      const controller = typeof AbortController === "function" ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      const controller = operation?.controller ?? new AbortController();
+      const timer = operation ? null : setTimeout(() => controller.abort(), Math.max(0, deadline - monotonicNow()));
+      let evidence;
       try {
+        operation?.dispatch();
         const resp = await fetch(`${apiBase}${path}`, {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
             ...(options.headers || {}),
           },
-          signal: controller ? controller.signal : undefined,
           ...options,
+          signal: controller.signal,
         });
+        evidence = responseEvidence(resp.status, resp.headers, operation);
         const text = await resp.text();
         let json = null;
         try {
           json = text ? JSON.parse(text) : null;
-        } catch (_) {
-          json = null;
-        }
-        const retry_after = extractRetryAfter(resp.headers);
-        result = {
-          ok: resp.ok,
-          status: resp.status,
-          json,
-          text: truncate(text, 4096),
-          ...(retry_after ? { retry_after } : {}),
-        };
+        } catch (_) {}
+        result = { ...evidence, ok: resp.ok, json, text: truncate(text, 4096) };
       } catch (err) {
+        operation?.check();
         result = {
-          ok: false,
-          status: 0,
-          json: null,
+          ok: false, status: 0, json: null, retry_after: evidence?.retry_after,
           text: truncate(String(err && err.message ? err.message : err), 512),
         };
       } finally {
-        if (timer) clearTimeout(timer);
+        clearTimeout(timer);
       }
     }
 
+    operation?.check();
     // Keep transport success distinct from evidence of semantic success.
     result.http_ok = result.ok;
-    // Shared successful responses retain the original header receipt time.
-    if (result.ok && result.retry_after) result.received_at = Date.now();
     const original = result.json?.error;
     if (result.ok && original != null) {
       result.ok = false;
       result.error = "backend_semantic_error";
       result.text = truncate(typeof original === "string" ? original : JSON.stringify(original), 512);
+      noteRetryAfter(result, false, result.received_at);
     }
-    if (!result.ok) {
-      const ra = noteRetryAfter(result, result.status === 429);
-      if (ra) result.retry_after = ra;
-    }
+    if (operation) operation.response = undefined;
     return result;
   }
 
@@ -1530,7 +1544,7 @@
     }
   }
 
-  async function resolveNativeAccount(expected = null, meResponse = null, memberships = null) {
+  async function resolveNativeAccount(expected = null, meResponse = null, memberships = null, operation) {
     if (expected != null && !validAccountId(expected)) {
       return {error:"invalid_expected_account_id", detail:"invalid account pin"};
     }
@@ -1543,14 +1557,14 @@
         {error:"pinned_account_mismatch", detail:"native ChatGPT account changed"} : native;
     }
     if (expected && isElectronAppOrigin()) return {id:expected};
-    const me = meResponse ?? await apiFetch("/me");
+    const me = meResponse ?? await apiFetch("/me", undefined, undefined, operation);
     if (!me.ok || !me.json) return backendFailure(me);
     const orgs = Array.isArray(me.json.orgs?.data) ? me.json.orgs.data : [];
     const userId = typeof me.json.id === "string" && me.json.id.trim() ? me.json.id : null;
     let id = me.json.account_id ?? (orgs.length === 1 ? orgs[0]?.id : null);
     const detail = "native ChatGPT account identity could not be verified";
     if (id == null && userId) {
-      const resolved = await verifiedNativeAccountForUser(userId, memberships);
+      const resolved = await verifiedNativeAccountForUser(userId, memberships, operation);
       if (resolved.error) return resolved;
       id = resolved.id;
       // A valid display-only /me cannot supply a header for ambiguity.
@@ -1621,14 +1635,58 @@
       new TextEncoder().encode(id).length <= 128 && !/[\p{Cc}\p{White_Space}\p{Cs}\/\\?#]/u.test(id);
   }
 
-  async function listProjects(opts = {}) {
+  async function projectOperation(run, opts, expiresAt, creates = false) {
+    const remaining = Number.isSafeInteger(expiresAt) ? Math.max(0, expiresAt - Date.now()) : 0;
+    const deadline = monotonicNow() + remaining;
+    const controller = new AbortController();
+    const expire = () => controller.abort();
+    const cancelled = () => {
+      if (monotonicNow() >= deadline || Date.now() >= expiresAt) expire();
+      return controller.signal.aborted;
+    };
+    const operation = {
+      deadline, controller, cancelled, phase:"account",
+      expired: new Promise(resolve => controller.signal.addEventListener("abort", resolve, {once:true})),
+      check() {
+        if (cancelled()) throw fetchTimeout("project_deadline_exceeded");
+      },
+      dispatch() {
+        this.check();
+        if (this.phase === "pre_create") this.phase = "create";
+      },
+    };
+    const timer = setTimeout(expire, remaining);
+    let result;
+    try {
+      operation.check();
+      result = await Promise.race([
+        run(opts, operation),
+        operation.expired.then(() => { throw fetchTimeout("project_deadline_exceeded"); }),
+      ]);
+      operation.check();
+    } catch (_) {
+      result = cancelled() ? backendFailure(projectTimeout(operation)) :
+        { state:"error", error:"project_operation_failed", detail:"AppHost project operation failed" };
+    } finally {
+      clearTimeout(timer);
+    }
+    if (result.state !== "error") return result;
+    return { ...result, phase: operation.phase, ...(creates ? {
+      creation_outcome: result.creation_outcome ??
+        (operation.phase === "create" ? "unknown" : "rejected"),
+    } : {}) };
+  }
+
+  async function listProjects(opts, operation) {
     // AppHost sidebar accepts at most 50; the internal name resolver asks
     // for the maximum by omitting limit, while Control supplies its own default.
     const limit = Math.max(1, Math.min(50, Number(opts.limit) || 50));
-    const account = await resolveNativeAccount(opts.expected_account_id ?? null);
+    const account = await resolveNativeAccount(opts.expected_account_id ?? null, null, null, operation);
     if (!account.id) return { ...account, state: "error" };
     const cursor = opts.cursor ? `&cursor=${encodeURIComponent(opts.cursor)}` : "";
-    const res = await apiFetch(`/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=${limit}${cursor}`, accountScope(account.id));
+    operation.phase = "list";
+    const res = await apiFetch(`/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=${limit}${cursor}`,
+      accountScope(account.id), undefined, operation);
     if (!res.ok) return backendFailure(res, res.http_ok ? "project_list_invalid" : undefined);
     if (!res.json) return backendFailure(res);
     const items = res.json.items;
@@ -1652,16 +1710,17 @@
     return { state: "ok", account_id: account.id, projects, next_cursor: next ?? null };
   }
 
-  async function readProject(opts = {}) {
+  async function readProject(opts, operation) {
     const { project_id } = opts;
     if (!project_id) {
       return { state: "error", error: "project_id_required", detail: "project_id is required" };
     }
-    const account = await resolveNativeAccount(opts.expected_account_id ?? null);
+    const account = await resolveNativeAccount(opts.expected_account_id ?? null, null, null, operation);
     if (!account.id) return { ...account, state: "error" };
     const scope = accountScope(account.id);
+    operation.phase = "read";
     if (opts.metadata_only) {
-      const res = await apiFetch(`/gizmos/${encodeURIComponent(project_id)}`, scope);
+      const res = await apiFetch(`/gizmos/${encodeURIComponent(project_id)}`, scope, undefined, operation);
       if (!res.ok || !res.json) return backendFailure(res);
       const gizmo = res.json.gizmo?.gizmo || res.json.gizmo;
       const name = gizmo?.display?.name || gizmo?.name;
@@ -1672,7 +1731,8 @@
     }
     const cursor = opts.cursor ? `&cursor=${encodeURIComponent(opts.cursor)}` : "";
     const res = await apiFetch(
-      `/gizmos/${encodeURIComponent(project_id)}/conversations?limit=${Math.max(1, Math.min(100, Number(opts.limit) || DEFAULT_LIMIT))}${cursor}`, scope
+      `/gizmos/${encodeURIComponent(project_id)}/conversations?limit=${Math.max(1, Math.min(100, Number(opts.limit) || DEFAULT_LIMIT))}${cursor}`,
+      scope, undefined, operation
     );
     if (!res.ok || !res.json) {
       return backendFailure(res);
@@ -1692,12 +1752,12 @@
     };
   }
 
-  async function createProject(opts = {}) {
+  async function createProject(opts, operation) {
     const name = typeof opts.name === "string" ? opts.name.trim() : "";
     if (!name) {
       return { state: "error", error: "project_name_required", detail: "non-empty name required" };
     }
-    const account = await resolveNativeAccount(opts.expected_account_id ?? null);
+    const account = await resolveNativeAccount(opts.expected_account_id ?? null, null, null, operation);
     if (!account.id) return { ...account, state: "error" };
     const payload = {
       name,
@@ -1706,15 +1766,16 @@
         ? { memory_scope: opts.memory_scope.trim() }
         : {}),
     };
+    operation.phase = "pre_create";
     const res = await apiFetch("/projects", {
       ...accountScope(account.id), method: "POST", body: JSON.stringify(payload),
-    });
+    }, undefined, operation);
     if (!res.ok || !res.json) {
       const failure = backendFailure(res, res.http_ok && !res.ok ? "project_create_unknown" : undefined);
       // No automatic replay of a possibly committed creation. A subsequent
       // get-or-create must first resolve the original name live.
-      return { ...failure, ...((res.status === 0 && res.error !== "local_rate_limit") || res.status >= 500 || res.http_ok
-        ? { creation_outcome: "unknown" } : {}) };
+      return { ...failure, creation_outcome: operation.phase === "create" &&
+        (res.status === 0 || res.status >= 500 || res.http_ok) ? "unknown" : "rejected" };
     }
     const unknown = detail => ({...backendFailure(res, "project_create_unknown", detail), creation_outcome: "unknown"});
     const g =
@@ -2768,8 +2829,8 @@
     });
   }
 
-  async function accountMemberships() {
-    const check = await apiFetch(accountCheckPath);
+  async function accountMemberships(operation) {
+    const check = await apiFetch(accountCheckPath, undefined, undefined, operation);
     const invalid = () => ({accounts: [], ordering: [], error: backendFailure(check,
       "account_membership_invalid", "native membership inventory is incomplete or inconsistent")});
     if (!check.ok) return {accounts: [], ordering: [], error: backendFailure(check)};
@@ -2812,14 +2873,14 @@
     return {accountId: resolved.id || null, accounts, ordering, error: resolved.id ? null : resolved};
   }
 
-  async function verifiedNativeAccountForUser(userId, memberships) {
+  async function verifiedNativeAccountForUser(userId, memberships, operation) {
     // Membership/order proves neither active account nor a negative identity.
-    const { accounts, error } = memberships || await accountMemberships();
+    const { accounts, error } = memberships || await accountMemberships(operation);
     if (error) return error;
     const candidates = accounts.filter(account => !account.is_deactivated && account.can_access_with_session !== false);
     let verifiedId = null;
     for (const {id} of candidates) {
-      const scoped = await apiFetch("/me", accountScope(id));
+      const scoped = await apiFetch("/me", accountScope(id), undefined, operation);
       // Only the AppHost's typed pre-request guard proves a nonmatching pin.
       if (!scoped.ok && scoped.status === 409 && scoped.native_error_code === "account_changed" && !scoped.retry_after) continue;
       if (!scoped.ok) return backendFailure(scoped);
@@ -3291,9 +3352,9 @@
     listChats,
     readChat,
     renameChat,
-    listProjects,
-    readProject,
-    createProject,
+    listProjects: (opts = {}, expiresAt) => projectOperation(listProjects, opts, expiresAt),
+    readProject: (opts = {}, expiresAt) => projectOperation(readProject, opts, expiresAt),
+    createProject: (opts = {}, expiresAt) => projectOperation(createProject, opts, expiresAt, true),
     sendMessage,
     observeChat,
     stopGeneration,

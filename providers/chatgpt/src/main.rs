@@ -1637,7 +1637,7 @@ wire_api = "responses"
         assert_eq!(
             agent_messages,
             [
-                "VISIBLE_FIXTURE_DRAFT\n\n[Final reply follows subsequent progress.]",
+                "VISIBLE_FIXTURE_DRAFT",
                 "LATE_PUBLIC_PROGRESS",
                 expected_rendered.as_str(),
             ],
@@ -3317,7 +3317,7 @@ wire_api = "responses"
             .as_str()
             .unwrap();
         assert!(projected.contains("Ready") && !projected.contains("<badge"));
-        assert!(projected.starts_with("Provisional result\n\n[Remote reply was revised;"));
+        assert!(projected.starts_with("Provisional result\n\nRemote reply was revised."));
         assert_ne!(projected, raw);
         let mut input = vec![user];
         input.extend(response["output"].as_array().unwrap().iter().cloned());
@@ -3346,9 +3346,127 @@ wire_api = "responses"
     }
 
     #[tokio::test]
-    async fn responses_dedup_commentary_and_render_dil_equivalently_across_stream_and_json() {
+    async fn projection_fallback_and_omission_commit_the_delivered_core_prefix() {
+        for (raw, snapshot, phase, text, stream) in [
+            (
+                "<MemoryCite id='private'/>",
+                "Original",
+                "commentary",
+                "Original",
+                true,
+            ),
+            ("<MemoryCite id='private'/>", "", "", "", false),
+            ("<MemoryCite id='private'/>", "", "", "", true),
+            ("Draft continues", "Draft", "final_answer", "Draft continues", true),
+            (
+                "Stable <box audit-panic><text>한국어 {user.secret}</text></box><MemoryCite>private citation</MemoryCite><FileCite>private file</FileCite><Cite>private source</Cite><FollowUp>private followup</FollowUp> after",
+                "Stable ",
+                "final_answer",
+                "Stable 한국어  after",
+                true,
+            ),
+            (
+                "Stable <box audit-panic><b\0adge>OK</badge> <Chart content={{\n\nFollowing prose.",
+                "Stable ",
+                "final_answer",
+                "Stable OK \n\nFollowing prose.",
+                true,
+            ),
+        ] {
+            let mut snapshots = vec![json!({"item_id":"draft","kind":"answer","text":snapshot,
+                "committed":false,"streamable":true})];
+            if snapshot == "Draft" {
+                snapshots.push(json!({"item_id":"citation","kind":"commentary","text":"<MemoryCite id='private'/>"}));
+                snapshots.push(json!({"item_id":"draft","kind":"answer","text":raw,"committed":false,"streamable":true}));
+            }
+            let driver = MockDriver::new(json!({
+                "state":"settled", "chat_id":"conv-projected", "account_id":"acct-projected",
+                "remote_head":"head-projected", "assistant_text":raw, "test_delay_ms":5,
+                "test_snapshots":snapshots
+            }));
+            let threads = Arc::new(crate::responses::ResponseThreadMap::default());
+            let response = crate::responses::handle_responses_with_metadata(
+                driver,
+                &Default::default(),
+                &config::HistoryConfig {
+                    auto_project: false,
+                    ..Default::default()
+                },
+                &Default::default(),
+                threads.clone(),
+                Some("empty-projection".into()),
+                None,
+                Duration::from_secs(30),
+                json!({"input":"Check","stream":stream}),
+            )
+            .await
+            .unwrap();
+            let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            assert!(
+                !body.contains("private")
+                    && !body.contains("MemoryCite")
+                    && !body.contains("user.secret")
+                    && !body.contains("audit-panic")
+                    && !body.contains("<badge")
+                    && !body.contains("<Chart")
+            );
+            let completed: Value = if stream {
+                assert!(!body.contains("response.failed"));
+                let events: Vec<Value> = body
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|event| serde_json::from_str(event).unwrap())
+                    .collect();
+                let completed = events
+                    .iter()
+                    .find(|event| event["type"] == "response.completed")
+                    .unwrap();
+                let done: Vec<_> = events
+                    .iter()
+                    .filter(|event| event["type"] == "response.output_item.done")
+                    .map(|event| event["item"].clone())
+                    .collect();
+                assert_eq!(completed["response"]["output"], json!(done));
+                if snapshot == "Draft" {
+                    let added: Vec<_> = events.iter().filter(|event| event["type"] == "response.output_item.added").collect();
+                    assert_eq!(added.len(), 1);
+                    assert_eq!(added[0]["item"]["phase"], "final_answer");
+                    let deltas: Vec<_> = events.iter().filter(|event| event["type"] == "response.output_text.delta").map(|event| event["delta"].as_str().unwrap()).collect();
+                    assert_eq!(deltas, ["Draft", " continues"]);
+                }
+                completed["response"].clone()
+            } else {
+                serde_json::from_str(body).unwrap()
+            };
+            let delivered = completed["output"].as_array().unwrap();
+            let expected = if phase.is_empty() {
+                assert!(delivered.is_empty());
+                vec![]
+            } else {
+                assert_eq!(delivered.len(), 1, "{body}");
+                assert_eq!(delivered[0]["phase"], phase, "{body}");
+                assert_eq!(delivered[0]["content"][0]["text"], text, "{body}");
+                vec![json!({"type":"message","role":"assistant","phase":phase,"parts":[text]})]
+            };
+            let entry = threads.get("session:empty-projection").unwrap();
+            assert!(entry.sending.is_none());
+            assert_eq!(entry.chat_id, "conv-projected");
+            let binding = entry.native.unwrap();
+            assert_eq!(binding.remote_head.as_deref(), Some("head-projected"));
+            assert!(!binding.output_unavailable);
+            assert_eq!(entry.input_len, binding.request_input_len + expected.len());
+            assert_eq!(
+                entry.prefix_sha256,
+                crate::session::prefix_extend(binding.request_input_sha256, &expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_preserve_equal_text_source_items_across_stream_and_json() {
         let dil_commentary = "## 저장소 상태\n\n<row align=\"center\" gap={2}>\n  <badge color=\"success\">정상</badge>\n  <text color=\"secondary\" size=\"sm\">실제 조회 기준</text>\n</row>";
-        let dup_answer = format!(
+        let answer = format!(
             "{dil_commentary}\n\nGitHub: <Link url=\"https://github.com/humtr/codex\" title=\"humtr/codex\"/>"
         );
         let reply = json!({
@@ -3359,12 +3477,12 @@ wire_api = "responses"
             "items": [
                 {"id": "commentary:m1", "kind": "commentary", "text": dil_commentary},
                 {"id": "commentary:m2", "kind": "commentary", "text": dil_commentary},
-                {"id": "answer:m3", "kind": "answer", "text": dup_answer}
+                {"id": "answer:m3", "kind": "answer", "text": answer}
             ],
             "test_snapshots": [
                 {"item_id": "commentary:m1", "kind": "commentary", "text": dil_commentary, "committed": true},
                 {"item_id": "commentary:m2", "kind": "commentary", "text": dil_commentary, "committed": true},
-                {"item_id": "answer:m3", "kind": "answer", "text": dup_answer, "committed": true}
+                {"item_id": "answer:m3", "kind": "answer", "text": answer, "committed": true}
             ]
         });
         let driver = MockDriver::new(reply);
@@ -3417,20 +3535,22 @@ wire_api = "responses"
 
         let stream_out = completed_data["response"]["output"].as_array().unwrap();
         let json_out = json_val["output"].as_array().unwrap();
-        assert_eq!(stream_out.len(), 2);
-        assert_eq!(json_out.len(), 2);
+        assert_eq!(stream_out.len(), 3);
+        assert_eq!(json_out.len(), 3);
         assert_eq!(stream_out[0]["phase"], "commentary");
-        assert_eq!(stream_out[1]["phase"], "final_answer");
+        assert_eq!(stream_out[1]["phase"], "commentary");
+        assert_eq!(stream_out[2]["phase"], "final_answer");
         let c_text = stream_out[0]["content"][0]["text"].as_str().unwrap();
-        let a_text = stream_out[1]["content"][0]["text"].as_str().unwrap();
-        assert!(c_text.contains("**[✓ 정상]** · *실제 조회 기준*"));
+        let a_text = stream_out[2]["content"][0]["text"].as_str().unwrap();
+        assert!(c_text.contains("**✓ 정상** · *실제 조회 기준*"));
         assert!(!c_text.contains("<row"));
-        assert_eq!(
-            a_text,
-            "GitHub: [humtr/codex](https://github.com/humtr/codex)"
-        );
-        assert_eq!(json_out[0]["content"][0]["text"].as_str().unwrap(), c_text);
-        assert_eq!(json_out[1]["content"][0]["text"].as_str().unwrap(), a_text);
+        assert_eq!(stream_out[1]["content"][0]["text"], c_text);
+        assert!(a_text.starts_with(c_text));
+        assert!(a_text.ends_with("GitHub: [humtr/codex](https://github.com/humtr/codex)"));
+        for (sse, json) in stream_out.iter().zip(json_out) {
+            assert_eq!(sse["content"], json["content"]);
+            assert_eq!(sse["phase"], json["phase"]);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -4009,7 +4129,12 @@ wire_api = "responses"
                         .as_deref()
                         .map(|s| s.parse::<usize>().unwrap())
                         .unwrap_or(0);
-                    Ok(self.pages[index].clone())
+                    let page = &self.pages[index];
+                    Ok(if req["expected_account_id"].is_string() {
+                        page.get("observed").unwrap_or(page).clone()
+                    } else {
+                        page.clone()
+                    })
                 })
             }
             fn read_project(&self, _: Value) -> BoxFuture<'_, Result<Value>> {
@@ -4340,6 +4465,7 @@ wire_api = "responses"
             ("new-project", "requested"),
             ("new-project", ""),
         ] {
+            let map = crate::responses::ResponseThreadMap::default();
             let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
                 pages: vec![
                     json!({"state":"ok","account_id":"fixture-account","projects":[{"id":"unrelated-project","name":"Unrelated"}],"next_cursor":null}),
@@ -4389,6 +4515,7 @@ wire_api = "responses"
             ("new-project".into(), "fixture-account".into())
         );
         for returned_account in [json!("other-account"), Value::Null] {
+            let map = crate::responses::ResponseThreadMap::default();
             let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
                 pages: vec![
                     json!({"state":"ok","account_id":"fixture-account","projects":[],"next_cursor":null}),
@@ -4423,6 +4550,105 @@ wire_api = "responses"
             assert_eq!(err.code, "project_list_invalid");
             assert_eq!(err.retry_after.as_deref(), Some("17"));
         }
+        for (observed, expected) in [
+            (json!([]), None),
+            (
+                json!([{"id":"original-effect","name":"Requested"}]),
+                Some("original-effect"),
+            ),
+            (
+                json!([{"id":"original-effect","name":"Requested"},{"id":"ambiguous","name":"Requested"}]),
+                None,
+            ),
+        ] {
+            let map = crate::responses::ResponseThreadMap::default();
+            take_project_routes();
+            let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+                pages: vec![
+                    json!({"state":"ok","account_id":"fixture-account","projects":[],"next_cursor":null,
+                        "observed":{"state":"ok","account_id":"fixture-account","projects":[],"next_cursor":"1"}}),
+                    json!({"state":"ok","account_id":"fixture-account","projects":observed,"next_cursor":null}),
+                ],
+                creation: std::sync::Mutex::new(Some(json!({
+                    "state":"error","error":"cdp_read_timeout","detail":"Runtime.evaluate reply timed out",
+                    "phase":"cdp_reply","creation_outcome":"unknown","retry_after":"17"
+                }))),
+            });
+            let result = map.resolve_project_by_name(&drv, "Requested", None).await;
+            if let Some(expected) = expected {
+                assert_eq!(result.unwrap(), (expected.into(), "fixture-account".into()));
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, "project_create_unknown");
+                assert_eq!(error.retry_after.as_deref(), Some("17"));
+                assert!(error.detail.contains("cdp_read_timeout"));
+            }
+            assert_eq!(
+                take_project_routes(),
+                vec![
+                    project_read(None),
+                    project_create(),
+                    project_read(None),
+                    project_read(Some("1"))
+                ]
+            );
+        }
+        // An independent request after a negative observation must still
+        // resolve the original effect. A renamed pre-existing ID is insufficient.
+        let root =
+            std::env::temp_dir().join(format!("cgp-project-{}", config::random_hex(6).unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let map = crate::responses::ResponseThreadMap::open(&root).unwrap();
+        let page = |id: &str, name: &str| {
+            json!({"state":"ok","account_id":"fixture-account",
+            "projects":[{"id":id,"name":name}],"next_cursor":null})
+        };
+        let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+            pages: vec![page("prior", "Other")],
+            creation: Mutex::new(Some(json!({"state":"error","error":"cdp_read_timeout",
+                "creation_outcome":"unknown","phase":"cdp_reply"}))),
+        });
+        let (first, waiting) = tokio::join!(
+            map.resolve_project_by_name(&drv, "Requested", None),
+            map.resolve_project_by_name(&drv, "Requested", None),
+        );
+        for result in [first, waiting] {
+            assert_eq!(result.unwrap_err().code, "project_create_unknown");
+        }
+        assert_eq!(
+            take_project_routes(),
+            vec![
+                project_read(None),
+                project_create(),
+                project_read(None),
+                project_read(None),
+            ]
+        );
+        drop(map);
+        let map = crate::responses::ResponseThreadMap::open(&root).unwrap();
+        for (projects, accepted) in [
+            (json!([]), false),
+            (page("prior", "Requested")["projects"].clone(), false),
+            (
+                page("original-effect", "Requested")["projects"].clone(),
+                true,
+            ),
+        ] {
+            let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
+                pages: vec![
+                    json!({"state":"ok","account_id":"fixture-account","projects":projects,"next_cursor":null}),
+                ],
+                creation: Mutex::new(None),
+            });
+            let result = map.resolve_project_by_name(&drv, "Requested", None).await;
+            if accepted {
+                assert_eq!(result.unwrap().0, "original-effect");
+            } else {
+                assert_eq!(result.unwrap_err().code, "project_create_unknown");
+            }
+            assert_eq!(take_project_routes(), vec![project_read(None)]);
+        }
+        assert_eq!(std::fs::read_dir(root.join("bindings")).unwrap().count(), 0);
         // Explicit Control create remains unconditional: no listing, no reuse.
         let drv: Arc<dyn DriverBackend> = Arc::new(CaseProjectsDriver {
             pages: vec![],
@@ -4439,6 +4665,8 @@ wire_api = "responses"
             .unwrap()["project_id"],
             "new-project"
         );
+        drop(map);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
