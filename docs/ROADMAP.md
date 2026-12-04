@@ -27,9 +27,15 @@ removing the ~335-line `PF` shadow graph reducer from `page_driver.js`,
 eliminating same-lane continuation `GET /models` calls, serializing scoped `/me` probes,
 removing retired `StreamEvent::ToolCall` dead code, and landing Stage 4
 frame-indentation and construct-local malformed presentation recovery (`D1`/`D2`).
-Sequence 159 simplified turn settlement and isolated display projection.
-Open verification covers subsequent Provider changes in official Codex
-CLI/TUI, tunnel stdio concurrency, and orchestration and physical checks below.
+Sequence 159 simplified turn settlement and isolated display projection, and
+sequence 161 (`b78eaa4c`) unified project routing deadlines with durable
+unresolved-creation fencing (`BINDING_READER_LEVEL=2`) and completed
+presentation/stream decoupling. Parallel MCP transport shipped in `25e85156` /
+`e461c7a1` (`tunnel-client` `v0.0.22` seq 75) via upstream-preserving native
+`http-streamable` over private `0600` Unix domain sockets (`10` concurrent
+slots per worker, zero upstream transport/dispatcher patch). Remaining open
+work is Slice 7 authenticated orchestration E2E, official Codex CLI/TUI screen
+checks, concurrent session handoff, and physical-device boundaries below.
 
 ### 0. Contract and baseline (complete; no runtime changes)
 
@@ -340,26 +346,26 @@ recovery, and depth bounds. Sequence 159 isolated projection failures.
 The [presentation follow-up](#11-codex-presentation-qualification) tracks
 remaining verification at the official client boundary.
 
-### 5. MCP request isolation and measured concurrency (conditional high)
+### 5. MCP request isolation and measured concurrency (shipped)
 
-The observed long synchronous Shell request blocked another request in the
-same MCP path. Separately, the AppHost work-group transitions reproduced with
-an independent observer and sequential, successful tool calls; therefore
-do not attribute that UI behavior to MCP serialization. Trace and measure
-tunnel ingress, stdio dispatch, effect owner and receipt before any change.
-Remove only unnecessary transport serialization for independent requests;
-retain bounded admission, complete single-writer JSON-RPC frames, stable
-call-ID deduplication and owner-specific effect serialization. No task DB,
-second scheduler or blanket async rewrite. If the upstream tunnel is the
-actual limit, report that boundary rather than adding ineffective parallel
-machinery. Qualify duplicate/unknown delivery, long-plus-short independent
-requests, same-owner conflicts, timeout, restart and isolation across MCPs.
+**Status (2026-12-04): Shipped via upstream-preserving UDS `http-streamable` (`25e85156`, `tunnel-client` `v0.0.22` `e461c7a1` seq 75).**
+All four MCP workers (`termux-{shell,codex,chatgpt,orch}`) now run as direct
+`runit` services serving stateless parallel Streamable HTTP over private `0600`
+Unix domain sockets (`crates/mcp-kit::serve_unix_http`, bounded to `10`
+concurrent `tools/call` slots per worker, returning JSON-RPC `-32001` on
+saturation, zero new external crates), consumed directly by upstream
+`tunnel-client` `v0.0.22` `http-streamable` (`mcp.max_concurrent_requests: 10`)
+with zero patches to upstream `pkg/mcpclient` or `pkg/dispatcher`. Legacy
+standalone stdio (up to 4 concurrent `tools/call` slots) remains supported for
+direct CLI invocation and unmigrated configs.
 
-The standalone workers now admit independent stdio tool requests concurrently.
-The remaining remote concurrency limit is the tunnel's serialized stdio
-forwarding. Any tunnel change must preserve its shared connection handshake
-and retire late responses without delivering them to another request.
-See the direct and tunneled timings in [CURRENT.md](../CURRENT.md#standalone-mcp-update).
+Live Android verification confirmed `peak_overlap=10` on local 10-way UDS
+bursts (`12`-way rejects `2` with `-32001`), `dispatcher_worker_pool_capacity=10`
+and `/readyz=ready` across all four tunnels, and live ChatGPT connector 5/8/10/20-way
+tests completing cleanly (`5`-per-wave external ChatGPT cloud connector fan-out
+boundary observed; see [CURRENT.md](../CURRENT.md)). Retain stable `call_id`
+deduplication, owner-specific effect serialization, and zero task DBs or second
+schedulers.
 
 ### 6. Integrated acceptance (required before publication)
 
@@ -455,10 +461,10 @@ Native-only thresholds prove the active MCP path.
 ## 11. Codex presentation qualification
 
 Sequence 96 shipped frame-aware indentation and construct-local recovery.
-Sequence 159 isolated presentation from remote turn outcomes. The recorded
-`szob` smoke covered fresh and continuing Provider SSE turns (see
-[CURRENT](../CURRENT.md)). Live final-answer streaming and immediate public
-progress remain required.
+Sequences 159 and 161 isolated presentation from remote turn outcomes,
+removed badge-bracket and placeholder leaks, and verified live SSE on `szob`
+and `janmori101` (`auto_project=true`; see [CURRENT](../CURRENT.md)). Live
+final-answer streaming and immediate public progress remain required.
 
 For subsequent changes, use the synthetic gallery and UTF-8 prefix fixtures
 for nested layout, literal code, expressions, revisions, and exact-output

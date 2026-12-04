@@ -45,7 +45,8 @@ retired pre-rewrite (`0.167.x`) history consult
      8 lanes), OpenAI `/v1/responses` adaptation for `codex -p chatgpt`, and
      authenticated local `/control/*` (including programmatic `/control/connectors*`).
    - **Each MCP worker (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`)** is
-     an independent stateless stdio process sharing `crates/mcp-kit`
+     an independent stateless process (serving parallel Streamable HTTP over a
+     private `0600` Unix domain socket or legacy stdio) sharing `crates/mcp-kit`
      (uniform annotations, disjoint `*_catalog`/`*_call`, bounded `call_id`
      transport receipts) and connected via its own opt-in `runit` tunnel. Codex RPC dispatch is shared through `crates/codex-daemon-client`; Provider loopback HTTP is shared through `crates/loopback_http.rs`. Neither is a second executor.
 3. **Fault isolation across the 3 MCP planes:**
@@ -86,9 +87,12 @@ retired pre-rewrite (`0.167.x`) history consult
   work and preserve single-writer complete JSON-RPC frames and owner-specific
   conflicts. A transport limit is not justification for a second scheduler,
   executor or task database.
-  Each of the three standalone stdio workers accepts up to four concurrent
-  tool requests. Further requests receive JSON-RPC error `-32001` before
-  tool execution. Responses carry the original IDs and may arrive out of
+  Over private `0600` Unix domain sockets (`--unix-socket`, paired with
+  upstream `tunnel-client` `http-streamable`), each MCP worker accepts up to
+  ten concurrent `tools/call` requests (`crates/mcp-kit` caps `1..=32`); in
+  legacy standalone stdio mode each worker accepts up to four concurrent
+  `tools/call` requests. Further requests receive JSON-RPC error `-32001`
+  before tool execution. Responses carry the original IDs and may arrive out of
   order. Clients wait for a prerequisite response before sending dependent
   requests.
 - **No secret or private-thought leakage:** No bridge exposes OAuth tokens,

@@ -119,9 +119,15 @@ sockets (`--unix-socket`), consumed by upstream `tunnel-client` `v0.0.22`
   - Live parallel overlap proof on supervised `termux-shell-mcp` (`mcp.sock`):
     `sleep 1.2` (`0.817s -> 2.185s`, `1.368s`) overlapped with concurrent fast
     command (`0.918s -> 1.071s`, **`153 ms`**, finishing **1.114 s before** the slow
-    call). Unrelated `$PREFIX/bin/codex`, `tdev-tunnel*`, and all 3 Provider services
-    remained untouched. Remote ChatGPT connector round-trip concurrency remains an
-    external cloud boundary.
+    call); 10-way simultaneous `sleep 1.0` burst achieved **`peak_overlap=10`**
+    (`2.281s` total wall) and 12-way saturation admitted `10` with `2` immediate
+    JSON-RPC `-32001` rejections (`1.924s` wall). Live ChatGPT connector
+    5/8/10/20-way tests (`55/55` `tools/call` HTTP 200 on `termux-shell-tunnel`,
+    `dispatcher_worker_pool_capacity=10`, `commands_queue_capacity=20`) ran
+    cleanly in waves of `5` (`5`, `5+3`, `5+5`, `5×4`), confirming local
+    10-slot capacity and observing the external ChatGPT cloud connector's
+    5-in-flight batch boundary. Unrelated `$PREFIX/bin/codex`, `tdev-tunnel*`,
+    and all 3 Provider services remained untouched.
 
 ### Provider sequence 159 (`552c8977`) stream-lifecycle simplification and isolated do-no-harm presentation
 

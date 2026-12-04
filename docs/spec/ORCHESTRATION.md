@@ -307,8 +307,10 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
 - **Single binary, two explicit subcommands:**
   - `termux-orch relay` — opt-in `runit` daemon (`termux-orch-relay`, loopback
     `/healthz` readiness endpoint + `termux-wake-lock` guidance).
-  - `termux-orch mcp` — opt-in `runit` tunnel-wrapped stdio MCP (`termux-orch-tunnel`,
-    registered programmatically via `POST /control/connectors` as `@TermuxOrch`).
+  - `termux-orch mcp [--unix-socket <path>]` — opt-in direct UDS
+    `http-streamable` `runit` service (`termux-orch-mcp`, fronted by
+    `termux-orch-tunnel`, or legacy stdio; registered programmatically via
+    `POST /control/connectors` as `@TermuxOrch`).
 - **Asynchronous owner operations.** The MCP process validates obvious local
   argument errors before enqueuing and durably accepts Work creation, promotion,
   Front rebinding, model dispatch and session mutations that require an owner
