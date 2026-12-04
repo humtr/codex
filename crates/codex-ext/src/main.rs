@@ -558,9 +558,7 @@ fn parse_use_and_run(paths: &ExtPaths, raw_args: Vec<OsString>) -> Result<i32, S
     if args_after_use.is_empty() {
         return Err(usage.to_owned());
     }
-    if args_after_use.len() == 1
-        && matches!(args_after_use[0].to_str(), Some("-h" | "--help"))
-    {
+    if args_after_use.len() == 1 && matches!(args_after_use[0].to_str(), Some("-h" | "--help")) {
         print_usage();
         return Ok(0);
     }
@@ -581,9 +579,7 @@ fn parse_use_and_run(paths: &ExtPaths, raw_args: Vec<OsString>) -> Result<i32, S
             )
         }
         UseInvocation::Launch { strip_double_dash } => {
-            let acct = raw_args[1]
-                .to_str()
-                .ok_or_else(|| usage.to_owned())?;
+            let acct = raw_args[1].to_str().ok_or_else(|| usage.to_owned())?;
             let target = resolve_profile(paths, acct)?;
             let skip = if strip_double_dash { 3 } else { 2 };
             let rest: Vec<OsString> = raw_args.into_iter().skip(skip).collect();
@@ -721,7 +717,10 @@ mod tests {
     #[test]
     fn classify_use_args_distinguishes_switch_and_launch() {
         let uuid = "0194a1b2-c3d4-7e5f-8901-23456789abcd";
-        assert_eq!(classify_use_args(&os_vec(&["szob"]), false), UseInvocation::Switch);
+        assert_eq!(
+            classify_use_args(&os_vec(&["szob"]), false),
+            UseInvocation::Switch
+        );
         assert_eq!(
             classify_use_args(&os_vec(&["szob", "--wait"]), false),
             UseInvocation::Switch
@@ -749,31 +748,52 @@ mod tests {
 
         assert!(matches!(
             classify_use_args(&os_vec(&["szob", "login"]), false),
-            UseInvocation::Launch { strip_double_dash: false, .. }
+            UseInvocation::Launch {
+                strip_double_dash: false,
+                ..
+            }
         ));
         assert!(matches!(
             classify_use_args(&os_vec(&["szob", "login"]), true),
-            UseInvocation::Launch { strip_double_dash: false, .. }
+            UseInvocation::Launch {
+                strip_double_dash: false,
+                ..
+            }
         ));
         assert!(matches!(
             classify_use_args(&os_vec(&["szob", "login", "--device-auth"]), false),
-            UseInvocation::Launch { strip_double_dash: false, .. }
+            UseInvocation::Launch {
+                strip_double_dash: false,
+                ..
+            }
         ));
         assert!(matches!(
             classify_use_args(&os_vec(&["szob", "-p", "chatgpt"]), false),
-            UseInvocation::Launch { strip_double_dash: false, .. }
+            UseInvocation::Launch {
+                strip_double_dash: false,
+                ..
+            }
         ));
         assert!(matches!(
             classify_use_args(&os_vec(&["szob", "resume", uuid]), false),
-            UseInvocation::Launch { strip_double_dash: false, .. }
+            UseInvocation::Launch {
+                strip_double_dash: false,
+                ..
+            }
         ));
         assert!(matches!(
             classify_use_args(&os_vec(&["szob", "--"]), false),
-            UseInvocation::Launch { strip_double_dash: true, .. }
+            UseInvocation::Launch {
+                strip_double_dash: true,
+                ..
+            }
         ));
         assert!(matches!(
             classify_use_args(&os_vec(&["szob", "--", "--wait"]), false),
-            UseInvocation::Launch { strip_double_dash: true, .. }
+            UseInvocation::Launch {
+                strip_double_dash: true,
+                ..
+            }
         ));
     }
 

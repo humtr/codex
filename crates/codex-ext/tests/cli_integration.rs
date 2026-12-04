@@ -152,13 +152,7 @@ fn multi_window_disambiguation_and_provider_switch_end_to_end() {
 
     // Targeted `--session <win1>` switches ONLY win1 to szob (`resume tid-1` exits 0)
     let sw1 = Command::new(ext_bin())
-        .args([
-            "use",
-            "szob",
-            "tid-1",
-            "--session",
-            &win1.id().to_string(),
-        ])
+        .args(["use", "szob", "tid-1", "--session", &win1.id().to_string()])
         .current_dir(&work)
         .env("HOME", &root)
         .env("PREFIX", root.join("usr"))
@@ -270,9 +264,7 @@ fn queued_handoff_survives_the_tui_exiting_before_the_launcher_reads_it() {
     let kept_tid = "01940000-0000-7000-8000-000000000001";
     let discarded_tid = "01940000-0000-7000-8000-000000000002";
     let queued = command().args(["use", "fixture", kept_tid]).output();
-    let competing = command()
-        .args(["use", "fixture", discarded_tid])
-        .output();
+    let competing = command().args(["use", "fixture", discarded_tid]).output();
     let released = fs::write(&exit_gate, "");
     let end = std::time::Instant::now() + Duration::from_secs(3);
     let mut child_exited = false;
@@ -293,7 +285,10 @@ fn queued_handoff_survives_the_tui_exiting_before_the_launcher_reads_it() {
     let competing = competing.unwrap();
     assert!(!competing.status.success());
     assert!(String::from_utf8_lossy(&competing.stderr).contains("already pending"));
-    assert_eq!(fs::read_to_string(trace).unwrap(), format!("resume {kept_tid}\n"));
+    assert_eq!(
+        fs::read_to_string(trace).unwrap(),
+        format!("resume {kept_tid}\n")
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1063,7 +1058,11 @@ fn use_switches_before_and_during_tui_and_preserves_codex_args() {
         .env_remove("CODEX_THREAD_ID")
         .output()
         .unwrap();
-    assert!(pre.status.success(), "{}", String::from_utf8_lossy(&pre.stderr));
+    assert!(
+        pre.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pre.stderr)
+    );
 
     // 2. Passthrough `cdx use szob login --device-auth` preserves Codex CLI args.
     let login = Command::new(ext_bin())
@@ -1076,7 +1075,11 @@ fn use_switches_before_and_during_tui_and_preserves_codex_args() {
         .env_remove("CODEX_THREAD_ID")
         .output()
         .unwrap();
-    assert!(login.status.success(), "{}", String::from_utf8_lossy(&login.stderr));
+    assert!(
+        login.status.success(),
+        "{}",
+        String::from_utf8_lossy(&login.stderr)
+    );
 
     // 3. Running `cdx` TUI can be switched via `!cdx use szob` (and `--` forces a new window).
     let mut win = Command::new(ext_bin())
@@ -1108,7 +1111,10 @@ fn use_switches_before_and_during_tui_and_preserves_codex_args() {
         "{}",
         String::from_utf8_lossy(&force_new.stderr)
     );
-    assert!(win.try_wait().unwrap().is_none(), "`--` must not hijack running window");
+    assert!(
+        win.try_wait().unwrap().is_none(),
+        "`--` must not hijack running window"
+    );
 
     // In-TUI `!cdx use szob` switches the running window and resumes CODEX_THREAD_ID.
     let in_tui = Command::new(ext_bin())
