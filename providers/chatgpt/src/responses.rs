@@ -357,6 +357,7 @@ pub async fn handle_responses_with_metadata(
         project_id: effective_project_id.clone(),
         core_thread_id: core_thread_id.clone(),
         admitted: false,
+        fresh_chat: false,
         input_len: plan.input_len,
         input_sha256: plan.input_digest,
         handoff_window: None,
@@ -369,7 +370,7 @@ pub async fn handle_responses_with_metadata(
         .and_then(|binding| {
             Some(
                 json!({ "user_message_id": binding.user_message_id.as_ref()?,
-            "parent_message_id": binding.parent_message_id.as_ref()? }),
+            "parent_message_id": binding.parent_message_id.as_ref()?, "fresh_chat": binding.fresh_chat }),
             )
         });
     let send_payload = json!({
@@ -491,6 +492,7 @@ pub async fn handoff(
         project_id: entry.project_id.clone(),
         core_thread_id: Some(request.thread_id.clone()),
         admitted: false,
+        fresh_chat: false,
         input_len: request.input_len,
         input_sha256: request.input_sha256,
         handoff_window: Some(request.window),
@@ -542,6 +544,9 @@ async fn reconcile_pending_send(
         query["project_id"] = json!(pending.project_id);
         query["user_message_id"] = json!(pending.user_message_id);
         query["parent_message_id"] = json!(pending.parent);
+        if pending.fresh_chat {
+            query["fresh_chat"] = json!(true);
+        }
     }
     let (reason, retry_after) = match driver.observe_chat(query).await {
         Ok(obs) if obs["lane_id"] == pending.lane_id => {
@@ -1360,6 +1365,7 @@ mod tests {
         let lease = store.lease(key).unwrap();
         let pending = lease.entry().unwrap().sending.unwrap();
         assert!(pending.admitted);
+        assert!(pending.fresh_chat);
         assert_eq!(pending.parent.as_deref(), Some("actual-parent"));
         assert_eq!(pending.chat_id.as_deref(), Some("new-chat"));
         let mut result = serde_json::to_value(identity).unwrap();
@@ -1378,6 +1384,7 @@ mod tests {
         assert!(state.remote_head.is_none());
         assert_eq!(state.user_message_id.as_deref(), Some("user-anchor"));
         assert_eq!(state.parent_message_id.as_deref(), Some("actual-parent"));
+        assert!(state.fresh_chat);
         assert!(state.output_unavailable);
         assert!(lease.commit_pending("lane", &result, None).is_err());
 
@@ -1443,6 +1450,7 @@ mod tests {
                 remote_head: Some("msg_b".into()),
                 user_message_id: None,
                 parent_message_id: None,
+                fresh_chat: false,
                 request_input_len: 1,
                 request_input_sha256: [1u8; 32],
                 output_unavailable: false,

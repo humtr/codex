@@ -41,6 +41,8 @@ pub struct PendingSend {
     pub core_thread_id: Option<String>,
     #[serde(default)]
     pub admitted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_chat: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_window: Option<u64>,
     #[serde(default)]
@@ -81,6 +83,8 @@ pub struct ThreadBinding {
     pub user_message_id: Option<String>,
     #[serde(default)]
     pub parent_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_chat: bool,
     #[serde(default)]
     pub request_input_len: usize,
     #[serde(default)]
@@ -250,6 +254,9 @@ impl ThreadLease {
                         "native dispatch differs from original intent",
                     ));
                 }
+                if !p.admitted {
+                    p.fresh_chat = identity.chat_id.is_none();
+                }
                 p.chat_id = identity.chat_id.clone();
                 p.account_id = Some(identity.account_id.clone());
                 p.parent = Some(identity.parent_message_id.clone());
@@ -402,6 +409,7 @@ impl ThreadLease {
                 remote_head,
                 user_message_id: Some(identity.user_message_id),
                 parent_message_id: Some(identity.parent_message_id),
+                fresh_chat: p.fresh_chat,
                 request_input_len: p.input_len,
                 request_input_sha256: p.input_sha256,
                 output_unavailable: output.is_none() && p.handoff_window.is_none(),
@@ -907,6 +915,7 @@ impl ResponseThreadMap {
                 remote_head: live_head.map(str::to_owned),
                 user_message_id: None,
                 parent_message_id: None,
+                fresh_chat: false,
                 request_input_len: 0,
                 request_input_sha256: [0; 32],
                 output_unavailable: false,

@@ -302,6 +302,10 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     through its root, rejecting cycles and intervening completed or
     intervening execution between the original parent and user anchor.
     Only submitted user/developer messages may appear in that input span.
+    Preserve the admitted parent ID. Only a turn admitted without a chat ID
+    may use the selected graph's structural root if its client-created parent
+    is absent from the graph. Responses retains that admission fact in the
+    existing binding for cold recovery and subsequent continuation.
     Both continuations use the same later-turn proof and sync. The first
     continuation after a compaction handoff requires a genuine user message
     beyond the exact saved replacement prefix. A machine abort alone does

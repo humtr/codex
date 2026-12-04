@@ -2673,6 +2673,7 @@ test("native admission waits for its exact single ACK and rejects missing, cance
       assert.equal(env.identityUpdates[2].chat_id,result.chat_id);
     } else if (mode === "ignore") {
       assert.equal(result.state,"unknown");
+      assert.equal(result.detail,"native completion lacks consistent terminal evidence (unadmitted)");
       const replay=await env.driver.sendMessage({lane_id:"gate-lane",prompt:"no replay"});
       assert.equal(replay.error,"original_lane_exists");
     } else {
@@ -3066,14 +3067,14 @@ const b3ModelsPersonal = "/backend-api/models?iim=false&include_icons=false&is_g
 const b3ModelsProject = "/backend-api/models?iim=false&include_icons=false&is_gizmo=true";
 const b3Sidebar = "/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=50";
 
-function createB3Env({apiMap={}, now=()=>100000}={}) {
+function createB3Env({apiMap={}, now=()=>100000, completionBehavior, admissionBehavior}={}) {
   const requests=[];
   const env=createMockEnv({electron:true,preserveOmission:true,now,
     nativeIdentity:()=>({id:"account-a",userId:"display-a"}),nativeGuard:()=>"account-a",
     afterBackendCall:(url,opts)=>requests.push({
       request:`${(opts.method||"GET").toUpperCase()} ${url}`,
       headers:opts.headers?.[b3AccountHeader]==null?[]:[[b3AccountHeader,opts.headers[b3AccountHeader]]],
-    }),apiMap});
+    }),apiMap,completionBehavior,admissionBehavior});
   return {...env,requests};
 }
 
@@ -5377,19 +5378,82 @@ test("native startup system record stays outside a confirmed original input", as
   }
 });
 
-test("native post-anchor startup-shaped hidden system row needs an explicit parent", async () => {
-  const startup=deliveryMessage("ambiguous-post-anchor-startup",{author:{role:"system"},channel:null,
+test("native submitted-user echoes anchor hintless hidden context and stream the linked answer", async () => {
+  const context=deliveryMessage("post-anchor-context",{author:{role:"system"},channel:null,
     status:"finished_successfully",end_turn:false,metadata:{is_visually_hidden_from_conversation:true}});
-  const h=await deliveryProjection(request=>{
-    const user=request.messages.findLast(m=>m.author?.role==="user"&&
-      m.metadata?.is_visually_hidden_from_conversation!==true);
-    const echo={...user,status:"finished_successfully"};
-    const end={...deliveryTerminal,metadata:{parent_id:startup.id}};
-    return [echo,startup,end];
-  });
+  const end={...deliveryTerminal,metadata:{parent_id:context.id}};
+  const draft={...end,status:"in_progress",end_turn:false,content:{content_type:"text",parts:["qualified"]}};
+  for (const flagged of [false,true]) {
+    const h=await deliveryProjection(request=>{
+      const echo={...request.messages.at(-1),status:"finished_successfully"};
+      const update={type:"message",message:echo,isInputMessage:true};
+      const input=flagged ? {callbackEnvelope:{message:echo,update}} : echo;
+      return [input,context,draft,end];
+    });
+    assertDeliveryOutput(h,"qualified-final",end.id);
+    assert.deepEqual(h.perUpdate.slice(2).flat().filter(e=>e.item_id==="answer:live")
+      .map(e=>[e.kind,e.text,e.committed]),[
+      ["item_upsert","qualified",false],["item_upsert","qualified-final",false],
+    ]);
+  }
+});
+
+test("native opaque parent edges fail closed on forks and divergent ancestry", async () => {
+  const child=deliveryMessage("opaque-child",{metadata:{parent_id:"unseen-parent"}});
+  for (const [first,parent] of [[child,"unseen-parent"],[{...child,metadata:{}},"other-unseen-parent"]]) {
+    const end={...deliveryTerminal,metadata:{parentId:parent}};
+    const h=await deliveryProjection([first,end],{graphMessages:[]});
+    assert.equal(h.live.state,"unknown");
+    assert.equal(h.live.detail,"native completion lacks consistent terminal evidence (contradicted:parent_edge)");
+    assert.equal(h.live.assistant_text,"");
+  }
+});
+
+test("native revisions cannot erase a forward edge and admit a cycle", async () => {
+  const a=deliveryMessage("cycle-a",{metadata:{parent_id:"cycle-b"}});
+  const b={...deliveryTerminal,id:"cycle-b",metadata:{parent_id:a.id}};
+  const h=await deliveryProjection(request=>[
+    a,{...a,metadata:{parent_id:request.messages.at(-1).id}},b,
+  ],{graphMessages:[]});
   assert.equal(h.live.state,"unknown");
+  assert.equal(h.live.detail,"native completion lacks consistent terminal evidence (contradicted:parent_edge)");
   assert.equal(h.live.assistant_text,"");
-  assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+});
+
+test("native fresh-chat server root cannot reappear as a submitted user's child", async () => {
+  const root="3831f7cc-301e-4a02-91e4-89e71d72075d";
+  const h=await deliveryProjection(request=>{
+    const user=request.messages.at(-1);
+    const echo={...user,status:"in_progress",metadata:{parent_id:root}};
+    const update={type:"message",message:echo,isInputMessage:true};
+    return [{callbackEnvelope:{message:echo,update}},
+      {...deliveryTerminal,id:root,metadata:{parent_id:user.id}}];
+  },{graphMessages:[]});
+  assert.equal(h.live.state,"unknown");
+  assert.equal(h.live.detail,"native completion lacks consistent terminal evidence (contradicted:original_parent)");
+  assert.equal(h.live.assistant_text,"");
+});
+
+test("flagged input updates cannot reparent known roots or output evidence", async () => {
+  const root = "3831f7cc-301e-4a02-91e4-89e71d72075d";
+  const system = deliveryMessage(root, {author:{role:"system"},channel:null,
+    metadata:{is_visually_hidden_from_conversation:true}});
+  const flagged = message => ({callbackEnvelope:{message,update:{type:"message",message,isInputMessage:true}}});
+  for (const reason of ["original_parent", "startup_revision", "parent_edge"]) {
+    const h = await deliveryProjection(request => {
+      const user = {...request.messages.at(-1),status:"finished_successfully"};
+      const child = {...system,metadata:{...system.metadata,parent_id:user.id}};
+      if (reason === "original_parent") {
+        return [flagged({...user,metadata:{parent_id:root}}),flagged(child),deliveryTerminal];
+      }
+      if (reason === "startup_revision") return [system,user,flagged(child),deliveryTerminal];
+      return [user,child,flagged({...child,metadata:{...child.metadata,parent_id:root}}),deliveryTerminal];
+    }, {graphMessages:[]});
+    assert.equal(h.live.state,"unknown",reason);
+    assert.equal(h.live.error,"completion_outcome_unknown",reason);
+    assert.equal(h.live.detail,`native completion lacks consistent terminal evidence (contradicted:${reason})`);
+    assert.ok(!h.events.some(e => e.item_kind==="answer" && e.committed),reason);
+  }
 });
 
 test("native fragment merge parent must match linear placement even without parent hint", async () => {
@@ -5512,6 +5576,262 @@ test("native callback accepts a flagged submitted echo and suppresses an unknown
   assert.equal(suppressed.live.state,"settled");
   assert.equal(suppressed.live.assistant_text,"qualified-final");
   assert.ok(!suppressed.events.some(e=>e.item_id==="answer:live"&&e.text?.includes("must not leak")));
+});
+
+for (const route of ["fresh", "project", "continuation"]) {
+  test(`Responses stream accepts ${route} AppHost input and ordered thinking updates`, async () => {
+    const chat = "wire-chat";
+    const continuation = route === "continuation";
+    const project = route === "fresh" ? null : "project-a";
+    const graphPath = `GET /backend-api/conversation/${chat}`;
+    const pickerPath = `GET ${project ? b3ModelsProject : b3ModelsPersonal}`;
+    const family = "gpt-5-6", model = `${family}-thinking`;
+    const catalog = {models:[{slug:model,reasoning_type:"reasoning"}],versions:[
+      {intelligence_presets:[{lane:"thinking",model_slug:model,thinking_effort:"standard"}]},
+    ]};
+    const serverRoot = "3831f7cc-301e-4a02-91e4-89e71d72075d";
+    let enterGate, ready;
+    const gate = new Promise(resolve => { enterGate = resolve; });
+    const started = new Promise(resolve => { ready = resolve; });
+    const env = createB3Env({
+      apiMap: continuation ? {[graphPath]:{status:200,body:b3Graph({chat,project,model,effort:"standard"})}}
+        : {[pickerPath]:{status:200,body:catalog}},
+      admissionBehavior(event, ack) { enterGate({event,ack}); },
+      completionBehavior(args) { ready(args); return {streamRequestId:"original"}; },
+    });
+    const pending = env.driver.sendMessage({lane_id:"wire-lane", chat_id:continuation ? chat : null,
+      push_events:true, model:family, reasoning_effort:"medium", project_id:project, expected_account_id:"account-a",
+      native_candidate:{parent_message_id:continuation ? "a" : "submitted-root",
+        messages:[{id:"wire-user",role:"user",parts:["prompt"]}]}});
+    const {event,ack} = await gate;
+    assert.equal(env.startCalls.length,0);
+    assert.equal(env.driver.acknowledgeAdmission(event.lane_id,"wrong-token"),false);
+    assert.equal(ack(),true);
+    assert.equal(ack(),false);
+    const callback = await started;
+    const {request} = callback;
+    assert.equal(request.model,model);
+    assert.equal(request.thinking_effort,"standard");
+    assert.equal(request.parent_message_id,continuation ? "a" : "submitted-root");
+    assert.equal(request.gizmo_id,project ?? undefined);
+    const deliver = (message, isInputMessage = false) => {
+      const update = {type:"message",conversationId:chat,message};
+      callback.onDecodedEvent({isInputMessage,update});
+      callback.onUpdate(update);
+    };
+    const hiddenSystem = (id, metadata = {}) => deliveryMessage(id, {author:{role:"system"},channel:null,
+      end_turn:false,metadata:{is_visually_hidden_from_conversation:true,...metadata}});
+    if (!continuation) deliver(hiddenSystem("startup"));
+    const input = {...request.messages[0], status:"in_progress", metadata:{parent_id:
+      continuation ? request.parent_message_id : route === "project" ? serverRoot : "client-created-root"}};
+    if (route === "fresh") callback.onDecodedEvent({isInputMessage:true,payload:{conversation_id:chat,message:input}});
+    else if (continuation) callback.onUpdate({type:"message",conversationId:chat,message:input,isInputMessage:true});
+    else deliver(input,true);
+    if (project) deliver(hiddenSystem("project-context",{parent_id:"",parentId:null}));
+    const thought = deliveryMessage("wire-thought", {channel:"analysis",status:"in_progress",
+      metadata:{parent_id:project ? "project-context" : input.id},content:{content_type:"thoughts",thoughts:[{summary:"Checking"}]}});
+    deliver(thought);
+    const thoughtContent = summary => ({content_type:"thoughts",thoughts:[{summary}]});
+    deliver({...thought,content:thoughtContent("Checking result")});
+    deliver({...thought,status:"finished_successfully",content:thoughtContent("Checking result")});
+    const recap = deliveryMessage("wire-recap", {channel:"analysis",metadata:{parentId:thought.id},
+      content:{content_type:"reasoning_recap",content:"Checked"}});
+    deliver(recap);
+    deliver(hiddenSystem("wire-fragment",{parent_id:recap.id,is_message_fragment:true,merged_message_id:recap.id}));
+    const draft = deliveryMessage("wire-answer", {status:"in_progress",metadata:{parent_id:"wire-fragment"},
+      content:{content_type:"text",parts:["Answer"]}});
+    deliver(draft);
+    const final = {...draft,status:"finished_successfully",end_turn:true,metadata:{parentId:""},
+      content:{content_type:"text",parts:["Answer complete"]}};
+    deliver(final);
+    const sends = env.streamUpdates.filter(e=>e.kind==="item_upsert");
+    callback.onComplete({reason:"done"});
+    const result = await pending;
+    assert.deepEqual(sends.filter(e=>e.item_kind==="reasoning_summary" && e.streamable).map(e=>[e.text,e.committed]),
+      [["Checking result",false],["Checking result",true]]);
+    assert.deepEqual(sends.filter(e=>e.item_id==="answer:live").map(e=>e.text),["Answer","Answer complete"]);
+    assert.ok(sends.some(e=>e.item_id==="recap:wire-recap" && e.text==="Checked"));
+    assert.ok(!sends.some(e=>e.item_kind==="answer" && e.committed));
+    assert.equal(result.state,"settled",result.detail);
+    assert.equal(result.assistant_text,"Answer complete");
+    assert.equal(result.message_id,final.id);
+    assert.equal(result.parent_message_id,request.parent_message_id);
+    assert.equal(env.startCalls.length,1);
+    assertB3Requests(env,[continuation ? graphPath : pickerPath]);
+  });
+}
+
+test("Responses fresh project identity recovers and continues across a server root replacement", async () => {
+  const chat = "root-replacement-chat", project = "project-a", account = "account-a";
+  const clientParent = "9c734ce7-2bb0-47c0-a1b5-769e6425cb29";
+  const serverRoot = "3831f7cc-301e-4a02-91e4-89e71d72075d";
+  const graphPath = `GET /backend-api/conversation/${chat}`;
+  const statusPath = `${graphPath}/stream_status`;
+  const pickerPath = `GET ${b3ModelsProject}`;
+  const selection = {model:"fixture", reasoning_effort:"medium"};
+
+  for (const fresh of [true, false]) {
+    const graph = b3Graph({chat, project, effort:"standard"});
+    graph.current_node = clientParent;
+    graph.mapping[clientParent] = {...graph.mapping.a, message:{...graph.mapping.a.message,id:clientParent}};
+    delete graph.mapping.a;
+    const env = createB3Env({apiMap:{
+      [graphPath]:{status:200,body:graph},
+      [pickerPath]:{status:200,body:stage2Catalog},
+    }, completionBehavior(callback) {
+      const echo = {...callback.request.messages[0], status:"in_progress",
+        metadata:{parent_id:fresh ? serverRoot : clientParent}};
+      callback.onUpdate({type:"message",conversationId:chat,message:echo,isInputMessage:true});
+      callback.onUpdate({type:"message",conversationId:chat,message:deliveryTerminal});
+      callback.onComplete({reason:"done"});
+      return {streamRequestId:"original"};
+    }});
+    const original = await env.driver.sendMessage({lane_id:"original", chat_id:fresh ? null : chat,
+      project_id:project, expected_account_id:account, ...selection, wait_ms:1000,
+      native_candidate:{parent_message_id:clientParent,messages:[{id:"original-user",role:"user",parts:["prompt"]}]}});
+    const {request} = env.startCalls[0];
+    assert.equal(request.parent_message_id,clientParent);
+    const admitted = env.identityUpdates.find(e=>e.kind==="admission").identity;
+    assert.equal(admitted.parent_message_id,clientParent);
+    assert.equal(admitted.chat_id,fresh ? null : chat);
+    assert.equal(original.state,"settled",original.detail);
+    assert.equal(original.parent_message_id,clientParent);
+    assert.equal(original.remote_head,undefined);
+    assertB3Requests(env,[fresh ? pickerPath : graphPath]);
+
+    const user = request.messages[0];
+    const answer = {...deliveryTerminal, metadata:{model_slug:request.model, thinking_effort:request.thinking_effort}};
+    const coldGraph = {conversation_id:chat,gizmo_id:project,current_node:answer.id,mapping:{
+      [serverRoot]:{parent:null,message:null},
+      [user.id]:{parent:serverRoot,message:{...user,status:"finished_successfully"}},
+      [answer.id]:{parent:user.id,message:answer},
+    }};
+    const cold = createB3Env({apiMap:{
+      [statusPath]:{status:200,body:{status:"IDLE"}},
+      [graphPath]:{status:200,body:coldGraph},
+    }});
+    const recovered = await cold.driver.observeChat(original);
+    assert.equal(recovered.state,fresh ? "settled" : "unknown",JSON.stringify(recovered));
+    assert.equal(cold.startCalls.length,0);
+    if (fresh) {
+      for (const key of ["lane_id","chat_id","account_id","project_id","user_message_id","parent_message_id","fresh_chat","message_id","assistant_text"])
+        assert.equal(recovered[key],original[key],key);
+      assert.equal(recovered.remote_head,answer.id);
+    } else {
+      assert.equal(recovered.error,"response_pending_unknown");
+    }
+
+    // Responses falls back to the original user and parent when no head was returned.
+    const successor = await cold.driver.sendMessage({lane_id:"successor",chat_id:original.chat_id,
+      expected_account_id:original.account_id,project_id:original.project_id,...selection,wait_ms:1000,
+      native_candidate:{parent_message_id:original.user_message_id,previous_origin:original,
+        messages:[{id:"next-user",role:"user",parts:["continue"]}]}});
+    assert.equal(successor.state,fresh ? "settled" : "rejected",JSON.stringify(successor));
+    assert.equal(cold.nativeAttempts.length,fresh ? 1 : 0);
+    assert.equal(cold.startCalls.length,fresh ? 1 : 0);
+    if (fresh) {
+      const next = cold.startCalls[0].request;
+      assert.equal(next.parent_message_id,answer.id);
+      assert.equal(next.model,request.model);
+      assert.equal(next.thinking_effort,request.thinking_effort);
+    } else {
+      assert.equal(successor.error,"native_reconciliation_required");
+      assert.equal(successor.executed,false);
+    }
+    assertB3Requests(cold,[statusPath,graphPath,graphPath]);
+  }
+});
+
+test("Responses fresh server-root recovery fences unrelated pre-anchor messages and successors", async () => {
+  const chat = "fresh-root-chat", project = "project-a";
+  const graphPath = `GET /backend-api/conversation/${chat}`, statusPath = `${graphPath}/stream_status`;
+  const user = deliveryMessage("submitted-user", {author:{role:"user"}});
+  const cases = [
+    ["user", false, "client-root"],
+    ["assistant", true, "client-root"],
+    ["system", false, "client-root"],
+    ["system", true, "server-root"],
+  ];
+  for (const [role, hidden, parent] of cases) {
+    const origin = {lane_id:"original",chat_id:chat,project_id:project,account_id:"account-a",
+      user_message_id:user.id,parent_message_id:parent,fresh_chat:true};
+    const unrelated = deliveryMessage("unrelated", {author:{role},channel:null,
+      metadata:{is_visually_hidden_from_conversation:hidden}});
+    const graph = {conversation_id:chat,gizmo_id:project,current_node:deliveryTerminal.id,mapping:{
+      "server-root":{parent:null,message:null},
+      [unrelated.id]:{parent:"server-root",message:unrelated},
+      [user.id]:{parent:unrelated.id,message:user},
+      [deliveryTerminal.id]:{parent:user.id,message:deliveryTerminal},
+    }};
+    const cold = createB3Env({apiMap:{
+      [statusPath]:{status:200,body:{status:"IDLE"}},
+      [graphPath]:{status:200,body:graph},
+    }});
+    const recovered = await cold.driver.observeChat(origin);
+    const successor = await cold.driver.sendMessage({lane_id:"successor",chat_id:chat,project_id:project,
+      expected_account_id:origin.account_id,model:"fixture-thinking",reasoning_effort:"medium",wait_ms:1000,
+      native_candidate:{parent_message_id:user.id,previous_origin:origin,
+        messages:[{id:"next-user",role:"user",parts:["continue"]}]}});
+    assert.deepEqual([recovered.state,successor.state],["unknown","rejected"],`${role} hidden=${hidden} parent=${parent}`);
+    assert.equal(recovered.error,"response_pending_unknown");
+    assert.equal(successor.error,"native_reconciliation_required");
+    assert.equal(successor.executed,false);
+    assert.equal(cold.nativeAttempts.length,0);
+    assertB3Requests(cold,[statusPath,graphPath,graphPath]);
+    if (role === "system" && parent === "client-root") {
+      unrelated.metadata.is_visually_hidden_from_conversation = true;
+      assert.equal((await cold.driver.observeChat(origin)).state,"settled");
+    }
+  }
+  // Valid submitted hidden developer / hidden user preambles recover cleanly both when P is retained and when R replaces P.
+  for (const [role, parent] of [["developer","server-root"],["user","server-root"],["developer","client-root"],["user","client-root"]]) {
+    const origin = {lane_id:"original",chat_id:chat,project_id:project,account_id:"account-a",
+      user_message_id:user.id,parent_message_id:parent,fresh_chat:true};
+    const preamble = deliveryMessage("preamble", {author:{role},channel:null,
+      metadata:{is_visually_hidden_from_conversation:true}});
+    const graph = {conversation_id:chat,gizmo_id:project,current_node:deliveryTerminal.id,mapping:{
+      "server-root":{parent:null,message:null},
+      [preamble.id]:{parent:"server-root",message:preamble},
+      [user.id]:{parent:preamble.id,message:user},
+      [deliveryTerminal.id]:{parent:user.id,message:deliveryTerminal},
+    }};
+    const cold = createB3Env({apiMap:{
+      [statusPath]:{status:200,body:{status:"IDLE"}},
+      [graphPath]:{status:200,body:graph},
+    }});
+    assert.equal((await cold.driver.observeChat(origin)).state,"settled",`${role} parent=${parent}`);
+  }
+});
+
+test("completion diagnostics use fixed reason tags and keep contradictory evidence unresolved", async () => {
+  const marker = "fixture-private-marker";
+  const incomplete = {...deliveryTerminal,status:"in_progress",end_turn:false};
+  const later = deliveryMessage("later",{author:{role:"user"},channel:null,end_turn:false});
+  const cycle = deliveryMessage("cycle",{metadata:{parent_id:deliveryTerminal.id}});
+  const hidden = deliveryMessage("startup",{author:{role:"system"},channel:null,end_turn:false,
+    metadata:{is_visually_hidden_from_conversation:true}});
+  const cases = [
+    ["non_done",[deliveryTerminal],marker],
+    ["unobserved_startup_user",[hidden]],
+    ["inconsistent_slice",[incomplete]],
+    ["boundary_mismatch",[incomplete,later]],
+    ["contradicted:parent_keys",[{...deliveryTerminal,metadata:{parent_id:marker,parentId:"different"}}]],
+    ["contradicted:parent_edge",[cycle,{...deliveryTerminal,metadata:{parent_id:cycle.id}}]],
+    ["contradicted:submitted_input",request=>[{...request.messages[0],metadata:{parent_id:marker}},deliveryTerminal]],
+    ["contradicted:submitted_input",request=>{
+      const message = {...request.messages[0],author:{role:"assistant"},status:"in_progress",
+        metadata:{parent_id:"client-created-root"}};
+      const update = {type:"message",message,isInputMessage:true};
+      return [{callbackEnvelope:{message,update,event:{update,isInputMessage:true}}},deliveryTerminal];
+    }],
+  ];
+  for (const [tag,updates,reason] of cases) {
+    const h = await deliveryProjection(updates,{reason,graphMessages:[]});
+    assert.equal(h.live.state,"unknown",tag);
+    assert.equal(h.live.error,"completion_outcome_unknown",tag);
+    assert.equal(h.live.detail,`native completion lacks consistent terminal evidence (${tag})`);
+    assert.ok(!h.events.some(e=>e.item_kind==="answer" && e.committed),tag);
+  }
 });
 
 test("native trailing hidden developer input and hidden system echo anchor the first response and fragment validation", async () => {
