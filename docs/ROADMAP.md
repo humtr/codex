@@ -21,14 +21,15 @@ answer is unacceptable for interactive usability. Intermediate display groups
 may close, reopen, and merge within a single remote turn; display labels such
 as `Worked` or `Stopped thinking` are not a completion or cancellation signal.
 
-Stages 1 and 2 largely landed in sequences 92 and 93 (`71cbbf65`), removing
-`orch_wake`, per-turn connector discovery, stale account/model caches, and
-`CancelTurnGuard`. However, sequence 93 over-expanded `page_driver.js` by
-mirroring AppHost's private internal graph reducer (`PF`, ~335 lines) and left
-avoidable REST calls on continuing/utility turns. The immediate backlog below
-focuses on **slimming `page_driver.js`/Provider, cutting remaining REST calls
-to the minimum, and completing Stage 4 presentation fixes** without reviving
-abandoned architectures or adding parallel controllers.
+Stages 1 and 2 landed in sequences 92 and 93 (`71cbbf65`), and sequence 96
+(`f53f61a3`) completed the post-sequence-93 slimming and presentation closure:
+removing the ~335-line `PF` shadow graph reducer from `page_driver.js`,
+eliminating continuation `GET /models` calls, serializing scoped `/me` probes,
+removing retired `StreamEvent::ToolCall` dead code, and landing Stage 4
+frame-indentation and construct-local malformed presentation recovery (`D1`/`D2`).
+Remaining open work focuses on live official Codex CLI/TUI qualification on
+sequence 96, tunnel stdio concurrency, and subsequent orchestration/physical
+verification below.
 
 ### 0. Contract and baseline (complete; no runtime changes)
 
@@ -64,13 +65,13 @@ production metrics service, ledger or enforcement framework is required.
 
 ### 1. Remote turn lifecycle and original-effect recovery (highest; design fixed)
 
-**Status (2026-12-03): Core Stage 1 shipped in seq 92/93; `PF` slimming follow-up open.**
+**Status (2026-12-04): Core Stage 1 shipped in seq 92/93; `PF` slimming shipped in seq 96 (`f53f61a3`).**
 Core Stage 1 lifecycle, `beforeFirstDispatch` admission gate, single
 `commit_pending` boundary, compaction handoff integration, `Delivery`
 cancellation lifetime, and shared `chatgpt_control.rs` consumer contracts
-shipped in sequences 92 and 93 (`cd3cb1e6`, `71cbbf65`). **Remaining closure:**
-remove the ~335-line `PF` shadow graph reducer added in sequence 93 inside
-`page_driver.js` (`recordMessage`) and replace it with a minimal linear
+shipped in sequences 92 and 93 (`cd3cb1e6`, `71cbbf65`). Sequence 96
+(`f53f61a3`) removed the ~335-line `PF` shadow graph reducer inside
+`page_driver.js` (`recordMessage`) and replaced it with a minimal linear
 fast-path (0 extra REST reads on normal turns) that fails closed to `unknown`
 / existing `originalSegment` recovery on contradictory or non-linear stream
 evidence. Retain the historical Stage 1 design specification below as reference.
@@ -350,12 +351,15 @@ Original Stage 2 requirements retained for completeness:
   the sequence-90 evidence (10 paced reads, 42.403 s in one fresh trial);
   no universal wall-clock target from that one observation.
 
-### 3. Live streaming consolidation and Provider slimming (high; reframed 2026-12-03)
+### 3. Live streaming consolidation and Provider slimming (landed in seq 96 `f53f61a3`)
 
 **Retain live projected final-answer streaming alongside real-time public
 progress in Codex TUI** (reversing the 2026-12-02 proposal to drop live answer
-streaming). Focus Stage 3 on structural simplification and public-progress
-correctness rather than removing user-facing streaming:
+streaming). Sequence 96 (`f53f61a3`) landed the Stage 3 structural
+simplifications below (source-identity progress publication, bare `analysis`
+removal, `StreamEvent::ToolCall` dead-code removal, zero-`/models` continuation
+lane reuse, and serialized `/me` probes); live interactive Codex TUI progress
+qualification remains under §6/§8:
 - Keep one normalization boundary across `onDecodedEvent` and `onUpdate`,
   emitting eligible public commentary, public reasoning summaries/titles,
   observed remote tool activity (distinguishing request, completed, failed,
@@ -373,10 +377,14 @@ correctness rather than removing user-facing streaming:
   `chatgpt_output_unavailable` (never synthesize an answer from a reasoning
   summary), 1 MiB UTF-8 bounds, and the committed native continuation contract.
 
-### 4. Native-first presentation (high)
+### 4. Native-first presentation (implementation landed in seq 96 `f53f61a3`; live TUI qualification open)
 
-Repair the existing projection's grammar/context and local failure boundary,
-not its tag list alone. See [presentation follow-up](#11-deferred-codex-presentation-improvements).
+Sequence 96 (`f53f61a3`) landed `D1`/`D2` frame-indentation, context-aware
+closer matching, construct-local malformed recovery, and depth-128 non-evaluating
+bounds in `presentation.rs` (verified offline against adversarial tests and the
+redacted 10,518-char report). Repair the existing projection's grammar/context
+and local failure boundary, not its tag list alone. See
+[presentation follow-up](#11-deferred-codex-presentation-improvements).
 This layer must be pure and bounded, keep code and ordinary Markdown literal
 where appropriate, retain values/labels/links/order, and not block following
 prose or change remote outcome. Use official Codex's existing supported

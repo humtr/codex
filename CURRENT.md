@@ -11,17 +11,18 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-**Observed 2026-12-03 21:01 KST, after the standalone MCP cutover.**
-Provider sequence 93 from `71cbbf65` is published, signature-verified and
-running on ports 4319, 4320 and 4321. The previous sequence 92 remains
-installed at binding reader level 1, the same level as sequence 93.
-The local canonical checkout is `~/prj/codex`.
+**Observed 2026-12-04 11:02 KST, after the signed Provider sequence-96 activation.**
+Provider sequence 96 from `f53f61a3` (`f53f61a3ddf0debd9a2ed7b36448581d8c812405`)
+is published, Ed25519 signature-verified, and running on ports 4319, 4320 and
+4321. The `previous` symlink points to intermediate sequence 95 (`0.1.0-3123edcc`),
+while sequence 93 (`0.1.0-71cbbf65`) remains retained on disk at binding reader
+level 1 (the same level as sequence 96). The local canonical checkout is `~/prj/codex`.
 
 | Component | Selected / running observation | Installed sequence |
 | --- | --- | ---: |
 | Standalone Wrapper | `$PREFIX/bin/codex`, SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a` | 161 (local receipt) |
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
-| ChatGPT Provider | `0.1.0-71cbbf65` selected/running on three profiles; previous `cd3cb1e6` | 93 |
+| ChatGPT Provider | `0.1.0-f53f61a3` selected/running on three profiles (`4319`/`4320`/`4321`); `previous` `0.1.0-3123edcc`; `0.1.0-71cbbf65` retained | 96 |
 | codex-ext / cdx | `0.1.0-a7306fe2` selected; previous `e99f1fe8` | 28 |
 | TermuxShell MCP | `0.1.0-47e1597c` selected/running; previous `7c13743c` | 22 |
 | TermuxCodex MCP | `0.1.0-47e1597c` selected/running; previous `7c13743c` | 17 |
@@ -50,6 +51,60 @@ process identities, unrelated selections and Wrapper bytes were preserved
 across activation. The two prior Provider process identities were replaced
 by the expected new Provider generation. The supervisor staging evidence
 retains its own earlier protection observations.
+
+### Provider sequence 96 (`f53f61a3`) slimming, signed activation, and live `szob` verification
+
+Provider release `chatgpt-provider` sequence 96 (`f53f61a3ddf0debd9a2ed7b36448581d8c812405`,
+[CI run 47247652551](https://github.com/humtr/codex/actions/runs/47247652551))
+ships post-sequence-93 packets `A1`–`D2` and live-wire compatibility fixes:
+linear native-stream evidence replacing the `PF` shadow graph reducer
+(`page_driver.js` `-161` prod LOC), source-identity progress publication,
+zero-`GET /models` continuation lane reuse, serialized budgeted `/me` probes,
+locked 15-row REST request matrix tests, removal of retired
+`StreamEvent::ToolCall` dead code, Stage 4 frame-indentation and construct-local
+malformed presentation recovery (`presentation.rs` `+305` prod LOC), and
+restored `!isInput` stream gating with granular static diagnostic reason tags
+(total changed Provider source vs `71cbbf65`: `+129` prod LOC, `+877` inline test LOC).
+
+- **Offline qualification (`f53f61a3`)**: `node --check` and
+  `node --test providers/chatgpt/tests/page_driver.test.mjs` (`136/136` pass);
+  `cargo fmt -- --check` and `cargo clippy --offline --locked --all-targets -- -D warnings`
+  clean; `cargo test --offline --locked` (`172/172` pass: `102` unit, `36`
+  adversarial, `34` preflight) under `umask 0022`; ignored exact-graph HTTP-to-Page-Driver
+  test pass; `host/chatgpt-desktop` `8/8` Python tests pass; redacted offline
+  replay of the private 10,518-char report (`actual.txt`, 155 display tags)
+  yielded `0` leaked tags, `0` `[Presentation unavailable]`, and `0` control bytes
+  while leaving `literal.txt` unchanged.
+- **Signed artifact & guarded activation (2026-12-04)**: Verified public archive
+  `chatgpt-provider-aarch64-linux-android.tar.gz` SHA-256
+  `6b9d4329a5c9d086ffa2f0d86e661250ae057e4b3d55ada37e363949b1c63a9e`, Ed25519
+  signature against pinned public key SHA-256
+  `0df170dae2d7234b4425fcdddaa4bd9b6e2104794d0541955b022631b1105fca`, internal
+  bundle `SHA256SUMS`, and staged binary SHA-256
+  `2af9dc5ab7769f17b9e7460570afc42249153b16bf09ce01fdb9b3efb87cff17`.
+  Guarded `runit_service.py activate 0.1.0-f53f61a3 --require-provider-reader-guard`
+  after idle busy-checks across `4319`/`4320`/`4321` returned `active` and
+  verified `/proc/<pid>/exe` on all three running services:
+  `chatgpt-provider` (`4319`, PID `21933`), `chatgpt-provider-szob` (`4320`,
+  PID `21900`), and `chatgpt-provider-janmori101` (`4321`, PID `21867`).
+  `$PREFIX/bin/codex` inode/SHA-256 and all 23 unrelated protected process
+  identities `(PID, start_ticks)` were preserved identically.
+- **Live sequential 2-turn SSE smoke on `szob` (`127.0.0.1:4320`)**:
+  - Turn 1 (fresh, `gpt-5-6` / `reasoning.effort="medium"`, `stream: true`):
+    `status=completed`, `resp_036776c4a658e950`, `total_ms=22474` (includes cold
+    AppHost launch on `szob`), `5` live answer deltas (`19990 ms`..`20048 ms`
+    before `completed` at `22474 ms`), streamed text matched final output (`253`
+    chars) with marker `SEQ96-SMOKE-OK`.
+  - Turn 2 (same-thread continuation via `previous_response_id`, `gpt-5-6` /
+    `reasoning.effort="medium"`, `stream: true`): `status=completed`,
+    `resp_b8f3d96affea6e71`, `total_ms=4609`, `2` live answer deltas (`3441 ms`
+    before `completed` at `4609 ms`), streamed text matched final output (`68`
+    chars) recalling `SEQ96-SMOKE-OK`.
+  - Post-smoke `/control/status` and `/control/chats` on `szob`: `state=ok`,
+    `host_running=true`, `active_turn_count=0`, `generating=false`,
+    `last_model=gpt-5-6-thinking`, `last_effort=standard`, `user_turn_count=2`,
+    `local_turn_error=null`. Default (`4319`) and `janmori101` (`4321`) remained
+    untouched (`host_running=false`).
 
 ### Standalone MCP update
 
@@ -95,8 +150,9 @@ applicable tools. This check covered schema delivery through the connector.
 
 | Component | SHA-256 |
 | --- | --- |
-| Provider (selected/running, sequence 93) | `a72bd2c1584367bbe7dcfe96a8a696c7ed13fd9644758ffcfa618ee52eaa1b6f` |
-| Provider (previous, sequence 92) | `874c538c40afdd6018b8c0bd6c48d4b2db64658343433def25c0d8114d44180e` |
+| Provider (selected/running, sequence 96) | `2af9dc5ab7769f17b9e7460570afc42249153b16bf09ce01fdb9b3efb87cff17` |
+| Provider (`previous`, sequence 95) | `dd4a9aceaaf87eff11d61414370d10f1a6786c719f67f3bc64f2324980e3e92c` |
+| Provider (retained, sequence 93) | `a72bd2c1584367bbe7dcfe96a8a696c7ed13fd9644758ffcfa618ee52eaa1b6f` |
 | Provider (retained, sequence 91; lower reader forbidden) | `bd425703a8a0aece5ec1447e4ad6b0c0510b594cb6fbf4d6bc8d6e43eb801869` |
 | Installed supervisor (tunnel sequence 25) | `3857e11cb82ffd4afad2a825448136d5eb24f7aa5930b8de43340ff00f777bdb` |
 | Shell | `3ee3a0fcd4556531e872cbbcd8f6d769d2113e6636e64014b04ecc88412a3d50` |
@@ -109,14 +165,15 @@ applicable tools. This check covered schema delivery through the connector.
 ### Unverified / Remaining Boundaries
 
 See [ROADMAP](docs/ROADMAP.md). Previous authenticated, physical, synthetic,
-CI and activation evidence retains its original subject. Sequence-93 source
-passed isolated authenticated official Core execution and the signed running
-binary passed Control smoke on both authenticated profiles. Broader
-progress/presentation qualification, physical pixels,
-clipboard, other entrypoints/model-effort paths and loaded multi-role
-orchestration remain separate. For the first level-0 to level-1 transition
-the user authorized forward-only recovery without a preinstalled compatible
-fallback. Lower-reader rollback remains forbidden; no live downgrade was
+CI and activation evidence retains its original subject. Sequence-96 signed
+Provider passed offline unit/adversarial/exact-graph/redacted-presentation gates
+and a live 2-turn sequential SSE smoke (fresh + same-thread continuation) on
+`szob` (`4320`), while `4319` and `janmori101` (`4321`) stayed idle/untouched.
+Live official Codex TUI interactive session/transcript checks on sequence 96,
+`janmori101` live inference, broader live progress/presentation qualification,
+physical pixels, clipboard, compatible rollback execution on disposable state,
+other entrypoints/model-effort paths, and loaded multi-role orchestration remain
+separate. Lower-reader rollback remains forbidden; no live downgrade was
 attempted. No legacy behavior is restored merely to satisfy an old gate.
 
 ## Recent Verified Evidence (Newest-First)
