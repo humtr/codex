@@ -11,18 +11,18 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-**Observed 2026-12-04 11:02 KST, after the signed Provider sequence-96 activation.**
-Provider sequence 96 from `f53f61a3` (`f53f61a3ddf0debd9a2ed7b36448581d8c812405`)
+**Observed 2026-12-04 12:48 KST, after the signed Provider sequence-157 activation.**
+Provider sequence 157 from `f985f4ea` (`f985f4ead99d861322d65165a020fa4d6a11181a`)
 is published, Ed25519 signature-verified, and running on ports 4319, 4320 and
-4321. The `previous` symlink points to intermediate sequence 95 (`0.1.0-3123edcc`),
-while sequence 93 (`0.1.0-71cbbf65`) remains retained on disk at binding reader
-level 1 (the same level as sequence 96). The local canonical checkout is `~/prj/codex`.
+4321. The `previous` symlink points to sequence 96 (`0.1.0-f53f61a3`), and
+sequence 93 (`0.1.0-71cbbf65`) remains retained on disk at binding reader
+level 1 (the same level as sequence 157). The local canonical checkout is `~/prj/codex`.
 
 | Component | Selected / running observation | Installed sequence |
 | --- | --- | ---: |
 | Standalone Wrapper | `$PREFIX/bin/codex`, SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a` | 161 (local receipt) |
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
-| ChatGPT Provider | `0.1.0-f53f61a3` selected/running on three profiles (`4319`/`4320`/`4321`); `previous` `0.1.0-3123edcc`; `0.1.0-71cbbf65` retained | 96 |
+| ChatGPT Provider | `0.1.0-f985f4ea` selected/running on three profiles (`4319`/`4320`/`4321`); `previous` `0.1.0-f53f61a3`; `0.1.0-71cbbf65` retained | 157 |
 | codex-ext / cdx | `0.1.0-a7306fe2` selected; previous `e99f1fe8` | 28 |
 | TermuxShell MCP | `0.1.0-47e1597c` selected/running; previous `7c13743c` | 22 |
 | TermuxCodex MCP | `0.1.0-47e1597c` selected/running; previous `7c13743c` | 17 |
@@ -51,6 +51,56 @@ process identities, unrelated selections and Wrapper bytes were preserved
 across activation. The two prior Provider process identities were replaced
 by the expected new Provider generation. The supervisor staging evidence
 retains its own earlier protection observations.
+
+### Provider sequence 157 (`f985f4ea`) linear fragment fix, picker-proven efforts, and live `szob` verification
+
+Provider release `chatgpt-provider` sequence 157 (`f985f4ead99d861322d65165a020fa4d6a11181a`,
+[CI run 47260960791](https://github.com/humtr/codex/actions/runs/47260960791))
+fixes two live issues observed during TUI testing on sequence 96:
+1. Removed the over-strict `fragment_parent` check in `page_driver.js` that
+   rejected valid linear `is_message_fragment: true` updates whose
+   `merged_message_id` points to a merged container rather than the fragment's
+   immediate linear parent (while preserving fail-closed `parent_edge` rejection
+   on any reparenting revision).
+2. Derived `supported_efforts` and `default_effort` directly from `page_driver.js`'s
+   single-owner `pickerSelection` and propagated them into `catalog.rs` so
+   `model-catalog.json` advertises only native picker-supported Codex reasoning
+   levels and clamps unsupported defaults.
+
+- **Offline qualification (`f985f4ea`)**: `node --check` and `node --test`
+  (`137/137` pass); `cargo fmt -- --check` and `cargo clippy --offline --locked --all-targets -- -D warnings`
+  clean; `cargo test --offline --locked` (`172/172` pass: `102` unit, `36`
+  adversarial, `34` preflight) under `umask 0022`; ignored exact-graph test pass;
+  `check_doc_links.py` (24 docs) and `git diff --check` clean.
+- **Signed artifact & guarded activation (2026-12-04 12:46 KST)**: Verified
+  public archive `chatgpt-provider-aarch64-linux-android.tar.gz` SHA-256
+  `00342733862fcc6e0bf15fbc8197baa9e2efffeb718381b7f9579a52d54522eb`, Ed25519
+  signature against pinned pubkey `0df170dae2d7234b4425fcdddaa4bd9b6e2104794d0541955b022631b1105fca`,
+  internal `SHA256SUMS`, and binary SHA-256
+  `aca729c49335df7962e5374b3bcc9f27cd1ab21efa68b6da062586a87d2313e3`.
+  Guarded `runit_service.py activate 0.1.0-f985f4ea --require-provider-reader-guard`
+  returned `active` with `/proc/<pid>/exe` verified on all three services:
+  `chatgpt-provider` (`4319`, PID `26930`), `chatgpt-provider-szob` (`4320`,
+  PID `26908`), and `chatgpt-provider-janmori101` (`4321`, PID `26880`).
+  `$PREFIX/bin/codex` inode/SHA-256 preserved; `previous` now cleanly points
+  to verified `0.1.0-f53f61a3` (sequence 96).
+- **Live `szob` (`127.0.0.1:4320`) `gpt-6-2 / max` 2-turn SSE & catalog verification**:
+  - Turn 1 (fresh, `gpt-6-2` / `effort="max"`, `stream: true`): `completed`,
+    `resp_dd7c62f7b759d006`, `total_ms=49919` (cold AppHost start), `2` live
+    deltas before completion (`46759 ms < 49919 ms`), `streamed_eq_final=true`,
+    marker `SEQ157-LIVE-OK`.
+  - Turn 2 (continuation via `previous_response_id`, `gpt-6-2` / `effort="max"`,
+    `stream: true`): `completed`, `resp_ab343412141519d6`, `total_ms=7170`, `2`
+    live deltas before completion (`5416..5534 ms < 7169 ms`),
+    `streamed_eq_final=true`, recalled `SEQ157-LIVE-OK`.
+  - Live refreshed `chatgpt-szob/model-catalog.json`: `gpt-6-2`, `gpt-6`, and
+    `gpt-5-6` now expose exact picker-supported levels `['none', 'medium', 'high', 'max']`
+    (`default=medium`, excluding unsupported `low` and `xhigh`), `gpt-6-pro` /
+    `gpt-5-6-pro` expose `['medium']`, and `gpt-6-mini` / `gpt-5-6-mini` /
+    `research` expose `[]` (`default=none`).
+  - Post-smoke status: `authenticated`, `completion_ready=true`, `active_turn_count=0`,
+    `generating=false`. Default (`4319`) and `janmori101` (`4321`) stayed untouched
+    (`host_running=false`).
 
 ### Provider sequence 96 (`f53f61a3`) slimming, signed activation, and live `szob` verification
 
@@ -150,8 +200,8 @@ applicable tools. This check covered schema delivery through the connector.
 
 | Component | SHA-256 |
 | --- | --- |
-| Provider (selected/running, sequence 96) | `2af9dc5ab7769f17b9e7460570afc42249153b16bf09ce01fdb9b3efb87cff17` |
-| Provider (`previous`, sequence 95) | `dd4a9aceaaf87eff11d61414370d10f1a6786c719f67f3bc64f2324980e3e92c` |
+| Provider (selected/running, sequence 157) | `aca729c49335df7962e5374b3bcc9f27cd1ab21efa68b6da062586a87d2313e3` |
+| Provider (`previous`, sequence 96) | `2af9dc5ab7769f17b9e7460570afc42249153b16bf09ce01fdb9b3efb87cff17` |
 | Provider (retained, sequence 93) | `a72bd2c1584367bbe7dcfe96a8a696c7ed13fd9644758ffcfa618ee52eaa1b6f` |
 | Provider (retained, sequence 91; lower reader forbidden) | `bd425703a8a0aece5ec1447e4ad6b0c0510b594cb6fbf4d6bc8d6e43eb801869` |
 | Installed supervisor (tunnel sequence 25) | `3857e11cb82ffd4afad2a825448136d5eb24f7aa5930b8de43340ff00f777bdb` |
