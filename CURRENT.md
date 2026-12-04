@@ -11,18 +11,19 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-**Observed 2026-12-04 12:48 KST, after the signed Provider sequence-157 activation.**
-Provider sequence 157 from `f985f4ea` (`f985f4ead99d861322d65165a020fa4d6a11181a`)
+**Observed 2026-12-04 15:28 KST, after the signed Provider sequence-159 activation.**
+Provider sequence 159 from `552c8977` (`552c8977544435794bbdfbbe90c09183de23e00f`)
 is published, Ed25519 signature-verified, and running on ports 4319, 4320 and
-4321. The `previous` symlink points to sequence 96 (`0.1.0-f53f61a3`), and
-sequence 93 (`0.1.0-71cbbf65`) remains retained on disk at binding reader
-level 1 (the same level as sequence 157). The local canonical checkout is `~/prj/codex`.
+4321. The `previous` symlink points to sequence 157 (`0.1.0-f985f4ea`), and
+sequences 96 (`0.1.0-f53f61a3`) and 93 (`0.1.0-71cbbf65`) remain retained on
+disk at binding reader level 1 (the same level as sequence 159). The local
+canonical checkout is `~/prj/codex`.
 
 | Component | Selected / running observation | Installed sequence |
 | --- | --- | ---: |
 | Standalone Wrapper | `$PREFIX/bin/codex`, SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a` | 161 (local receipt) |
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
-| ChatGPT Provider | `0.1.0-f985f4ea` selected/running on three profiles (`4319`/`4320`/`4321`); `previous` `0.1.0-f53f61a3`; `0.1.0-71cbbf65` retained | 157 |
+| ChatGPT Provider | `0.1.0-552c8977` selected/running on three profiles (`4319`/`4320`/`4321`); `previous` `0.1.0-f985f4ea`; `0.1.0-f53f61a3`/`71cbbf65` retained | 159 |
 | codex-ext / cdx | `0.1.0-a7306fe2` selected; previous `e99f1fe8` | 28 |
 | TermuxShell MCP | `0.1.0-47e1597c` selected/running; previous `7c13743c` | 22 |
 | TermuxCodex MCP | `0.1.0-47e1597c` selected/running; previous `7c13743c` | 17 |
@@ -51,6 +52,64 @@ process identities, unrelated selections and Wrapper bytes were preserved
 across activation. The two prior Provider process identities were replaced
 by the expected new Provider generation. The supervisor staging evidence
 retains its own earlier protection observations.
+
+### Provider sequence 159 (`552c8977`) stream-lifecycle simplification and isolated do-no-harm presentation
+
+Provider release `chatgpt-provider` sequence 159 (`552c8977544435794bbdfbbe90c09183de23e00f`,
+[CI run 47280952057](https://github.com/humtr/codex/actions/runs/47280952057))
+structurally simplifies turn completion/recovery and isolates presentation:
+1. **Stream lifecycle (`page_driver.js`)**: Replaced brittle `PF`-remnant
+   parent-edge/startup-order latches with order-preserving turn evidence and
+   last-explicit-terminal resolution in `consistentCompletion` (so multi-step
+   MCP turns with intermediate commentary/tool steps settle cleanly while still
+   failing closed on post-terminal visible/incomplete items, contradictory
+   settled+stopped terminals, unresolved non-terminal states, and identity
+   violations), and allowed `originalSegment` continuation recovery on
+   multi-turn chats whose transient hidden intermediate parent was pruned by
+   the server (fixing `native_reconciliation_required` lockouts while keeping
+   strict sibling-branch and fresh-root fencing).
+2. **Render isolation & do-no-harm (`stream.rs`, `presentation.rs`, `presentation/render.rs`)**:
+   Wrapped `presentation` entrypoints in `catch_unwind` panic isolation and
+   prevented projected commentary prefix drift in `stream.rs` from aborting the
+   SSE stream; added pure-whitespace container separator normalization
+   (`render_container_children`, eliminating CommonMark 4-space code-block
+   corruption on indented KPI cards while preserving literal indented/fenced
+   code); expanded safe expression evaluation (`.toFixed(n)`, float
+   `.toLocaleString()`, `Math.*`, template strings, binary precedence, ternary);
+   and removed English bracketed placeholder leaks (`[Presentation unavailable]`,
+   `[Unavailable: ...]`, `[Memory reference unavailable]`, `[icon: ...]`,
+   `[visual geometry unavailable]`, `[... unavailable]`) so current and future
+   display elements pass children through cleanly.
+
+- **Offline qualification (`552c8977`)**: `node --check` and `node --test`
+  (`127/127` pass); `cargo fmt -- --check` and `cargo clippy --offline --locked --all-targets -- -D warnings`
+  clean; `cargo test --offline --locked` (`172/172` pass: `102` unit, `36`
+  adversarial including `48/48` streaming prefix stability, `34` preflight)
+  under `umask 0022`; ignored exact-graph test pass; `host/chatgpt-desktop`
+  `8/8` Python tests pass; `check_doc_links.py` (24 docs) and `git diff --check`
+  clean.
+- **Signed artifact & guarded activation (2026-12-04 15:27 KST)**: Verified
+  public archive `chatgpt-provider-aarch64-linux-android.tar.gz` SHA-256
+  `18af6e8b23deef9216be4a893b60e20e5b4ef4d43f55b6d31712d9aa1c0a9323`, Ed25519
+  signature against pinned pubkey `0df170dae2d7234b4425fcdddaa4bd9b6e2104794d0541955b022631b1105fca`,
+  internal `SHA256SUMS`, and binary SHA-256
+  `e30a311916625f8f95e4182bf9bd86f01eb485edae17c768133ae547ed88deb2`.
+  Guarded `runit_service.py activate 0.1.0-552c8977 --require-provider-reader-guard`
+  returned `active` with `/proc/<pid>/exe` verified on all three services:
+  `chatgpt-provider` (`4319`, PID `21212`), `chatgpt-provider-szob` (`4320`,
+  PID `21177`), and `chatgpt-provider-janmori101` (`4321`, PID `21144`).
+  `$PREFIX/bin/codex` inode/SHA-256 preserved; `previous` points to
+  `0.1.0-f985f4ea` (sequence 157).
+- **Live `szob` (`127.0.0.1:4320`) `gpt-6-2 / max` 2-turn SSE smoke**:
+  - Turn 1 (fresh, `gpt-6-2` / `effort="max"`, `stream: true`): `completed`,
+    `resp_328c696e0d76184e`, `total_ms=23615`, `6` live deltas (`20682 ms < 23614 ms`),
+    `streamed_eq_final=true`, `bracket_leaks=[]`, marker `SEQ159-OK`.
+  - Turn 2 (continuation, `gpt-6-2` / `effort="max"`, `stream: true`): `completed`,
+    `resp_46f006cd6d534f29`, `total_ms=5751`, `1` live delta (`3686 ms < 5751 ms`),
+    `streamed_eq_final=true`, `bracket_leaks=[]`, recalled `SEQ159-OK`.
+  - Post-smoke status: `authenticated`, `completion_ready=true`, `active_turn_count=0`,
+    `generating=false`. Default (`4319`) and `janmori101` (`4321`) stayed untouched
+    (`host_running=false`).
 
 ### Provider sequence 157 (`f985f4ea`) linear fragment fix, picker-proven efforts, and live `szob` verification
 
@@ -200,8 +259,9 @@ applicable tools. This check covered schema delivery through the connector.
 
 | Component | SHA-256 |
 | --- | --- |
-| Provider (selected/running, sequence 157) | `aca729c49335df7962e5374b3bcc9f27cd1ab21efa68b6da062586a87d2313e3` |
-| Provider (`previous`, sequence 96) | `2af9dc5ab7769f17b9e7460570afc42249153b16bf09ce01fdb9b3efb87cff17` |
+| Provider (selected/running, sequence 159) | `e30a311916625f8f95e4182bf9bd86f01eb485edae17c768133ae547ed88deb2` |
+| Provider (`previous`, sequence 157) | `aca729c49335df7962e5374b3bcc9f27cd1ab21efa68b6da062586a87d2313e3` |
+| Provider (retained, sequence 96) | `2af9dc5ab7769f17b9e7460570afc42249153b16bf09ce01fdb9b3efb87cff17` |
 | Provider (retained, sequence 93) | `a72bd2c1584367bbe7dcfe96a8a696c7ed13fd9644758ffcfa618ee52eaa1b6f` |
 | Provider (retained, sequence 91; lower reader forbidden) | `bd425703a8a0aece5ec1447e4ad6b0c0510b594cb6fbf4d6bc8d6e43eb801869` |
 | Installed supervisor (tunnel sequence 25) | `3857e11cb82ffd4afad2a825448136d5eb24f7aa5930b8de43340ff00f777bdb` |
