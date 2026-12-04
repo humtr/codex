@@ -454,9 +454,14 @@ pub fn run_launcher(
                         std::thread::sleep(Duration::from_millis(20));
                         continue;
                     }
-                    DaemonProbe::Ready { .. } => {
-                        Some("the source daemon still has active turns".to_owned())
-                    }
+                    DaemonProbe::Ready { .. } if ticket.wait => Some(format!(
+                        "timed out waiting for active conversations on '{}'",
+                        current_target.name()
+                    )),
+                    DaemonProbe::Ready { .. } => Some(format!(
+                        "profile '{}' still has active conversations",
+                        current_target.name()
+                    )),
                     DaemonProbe::Error(err) => {
                         Some(format!("cannot verify source daemon state: {err}"))
                     }
@@ -511,7 +516,8 @@ pub fn run_launcher(
                     } => (true, busy, auto_thread_id, auto_thread_provider),
                     DaemonProbe::Error(err) => {
                         eprintln!(
-                                "codex-ext: switch aborted — cannot verify daemon state ({err}); resuming original session"
+                                "codex-ext: switch aborted: cannot verify daemon state ({err}). Reopening profile '{}'.",
+                                current_target.name()
                             );
                         next_args = Vec::new();
                         continue;
@@ -522,18 +528,11 @@ pub fn run_launcher(
                 let tid = ticket
                     .thread_id
                     .or(if allow_auto_tid { auto_tid } else { None });
-                if tid.is_none() && !allow_auto_tid {
-                    eprintln!(
-                        "codex-ext: leaving external provider session; starting a new OpenAI thread on '{}'.",
-                        new_target.name()
-                    );
-                }
-
                 if !busy.is_empty() {
                     eprintln!(
-                        "codex-ext: switch aborted — '{}' has {} active turn(s); resuming original session",
+                        "codex-ext: switch aborted: {} active conversations on '{}'. Reopening the original profile.",
+                        busy.len(),
                         current_target.name(),
-                        busy.len()
                     );
                     next_args = match tid {
                         Some(ref id) => vec![OsString::from("resume"), OsString::from(id)],
@@ -555,14 +554,16 @@ pub fn run_launcher(
                         Ok(true) => {}
                         Ok(false) => {
                             eprintln!(
-                                "codex-ext: switch aborted — writer lock for {id} is still held after 3s; resuming original session"
+                                "codex-ext: switch aborted: writer lock for {id} is still held after 3s. Trying to resume {id} on '{}'.",
+                                current_target.name()
                             );
                             next_args = vec![OsString::from("resume"), OsString::from(id)];
                             continue;
                         }
                         Err(err) => {
                             eprintln!(
-                                "codex-ext: switch aborted — cannot verify writer lock for {id}: {err}; resuming original session"
+                                "codex-ext: switch aborted: cannot verify writer lock for {id}: {err}. Trying to resume {id} on '{}'.",
+                                current_target.name()
                             );
                             next_args = vec![OsString::from("resume"), OsString::from(id)];
                             continue;
@@ -570,21 +571,18 @@ pub fn run_launcher(
                     }
                 }
 
+                if tid.is_none() && !allow_auto_tid {
+                    eprintln!(
+                        "codex-ext: opening a new Codex conversation on profile '{}'.",
+                        new_target.name()
+                    );
+                }
                 current_target = new_target;
                 current_provider = None;
                 next_args = match tid {
                     Some(id) => vec![OsString::from("resume"), OsString::from(id)],
                     None => Vec::new(),
                 };
-                eprintln!(
-                    "codex-ext: switched account -> '{}'{}.",
-                    current_target.name(),
-                    if next_args.len() == 2 {
-                        format!(" (resuming {})", next_args[1].to_string_lossy())
-                    } else {
-                        String::new()
-                    }
-                );
             }
             "provider" => {
                 current_target = ProfileTarget::Default;
@@ -595,10 +593,6 @@ pub fn run_launcher(
                     current_provider = Some(ticket.target.clone());
                     next_args = vec![OsString::from("-p"), OsString::from(&ticket.target)];
                 }
-                eprintln!(
-                    "codex-ext: switched provider -> '{}' (new thread on ~/.codex).",
-                    ticket.target
-                );
             }
             other => {
                 eprintln!("codex-ext: unknown handoff ticket kind '{other}'");
@@ -688,21 +682,22 @@ pub fn run_switch_command(
                 } => (busy, auto_thread_id, auto_thread_provider),
                 DaemonProbe::Error(err) => {
                     return Err(format!(
-                        "cannot inspect daemon state on '{}' before switch (fail-closed): {err}",
+                        "cannot verify daemon state on '{}'. Switch request was declined: {err}",
                         parent.account
                     ));
                 }
             };
-            let wait = wait || caller_is_only_active(&busy, caller_thread.as_deref());
-            if !busy.is_empty() && !wait {
+            let other_conversations_active =
+                !busy.is_empty() && !caller_is_only_active(&busy, caller_thread.as_deref());
+            if other_conversations_active && !wait {
                 let ids: Vec<&str> = busy.iter().map(|t| t.id.as_str()).collect();
                 eprintln!(
-                    "codex-ext: cannot switch while '{}' has {} active turn(s): {}",
+                    "codex-ext: cannot switch while '{}' has {} active conversations: {}",
                     parent.account,
                     busy.len(),
                     ids.join(", ")
                 );
-                eprintln!("Finish or interrupt active turns, or re-run with --wait.");
+                eprintln!("Wait for those conversations to finish or re-run with --wait.");
                 return Ok(1);
             }
             let allow_auto_tid =
@@ -716,19 +711,21 @@ pub fn run_switch_command(
                 kind: "switch".to_owned(),
                 target: target.name().to_owned(),
                 thread_id: resolved_tid,
-                wait,
+                wait: wait || !busy.is_empty(),
                 requested_at_ms: now_millis(),
                 target_start_ticks: (parent.start_ticks > 0).then_some(parent.start_ticks),
                 target_generation: (parent.generation > 0).then_some(parent.generation),
             };
             signal_handoff(paths, &parent, &ticket)?;
-            if busy.is_empty() {
-                println!("Switch to '{}' queued.", target.name());
-            } else {
+            if other_conversations_active {
                 println!(
-                    "Switch to '{}' queued until the source turns finish.",
-                    target.name()
+                    "Switch to '{}' requested. Waiting for {} active conversations on '{}' to become idle.",
+                    target.name(),
+                    busy.len(),
+                    parent.account
                 );
+            } else {
+                println!("Switch to '{}' requested.", target.name());
             }
             return Ok(0);
         }
@@ -754,7 +751,7 @@ pub fn run_switch_command(
             } => (true, busy, auto_thread_id, auto_thread_provider),
             DaemonProbe::Error(err) => {
                 return Err(format!(
-                    "cannot inspect daemon state on '{}' before switch (fail-closed): {err}",
+                    "cannot verify daemon state on '{}'. Switch request was declined: {err}",
                     current_target.name()
                 ));
             }
@@ -766,24 +763,24 @@ pub fn run_switch_command(
     if !busy.is_empty() && current_target != target {
         if wait {
             eprintln!(
-                "codex-ext: waiting for {} active turn(s) on '{}'...",
+                "codex-ext: waiting for {} active conversations on '{}'...",
                 busy.len(),
                 current_target.name()
             );
             if !wait_until_daemon_idle(paths, &old_home, &cwd, Duration::from_secs(600))? {
                 return Err(format!(
-                    "'{}' still has active turn(s) after 600s wait; refusing to stop busy daemon",
+                    "switch timed out after 600s waiting for active conversations on '{}'",
                     current_target.name()
                 ));
             }
         } else if io::stdin().is_terminal() {
             eprintln!(
-                "codex-ext: '{}' currently has {} active turn(s).",
+                "codex-ext: '{}' currently has {} active conversations.",
                 current_target.name(),
                 busy.len()
             );
             eprint!(
-                "Choose action: [w] wait / [r] return to '{}' / [q] cancel: ",
+                "Choose action: [w] wait / [r] open profile '{}' / [q] cancel: ",
                 current_target.name()
             );
             let _ = io::stderr().flush();
@@ -793,7 +790,7 @@ pub fn run_switch_command(
                 "w" | "wait" => {
                     if !wait_until_daemon_idle(paths, &old_home, &cwd, Duration::from_secs(600))? {
                         return Err(format!(
-                            "'{}' still has active turn(s) after 600s wait; refusing to stop busy daemon",
+                            "switch timed out after 600s waiting for active conversations on '{}'",
                             current_target.name()
                         ));
                     }
@@ -812,7 +809,7 @@ pub fn run_switch_command(
             }
         } else {
             return Err(format!(
-                "'{}' has {} active turn(s); pass --wait or finish active work first",
+                "'{}' has {} active conversations. Wait for them to finish or re-run with --wait.",
                 current_target.name(),
                 busy.len()
             ));
@@ -885,7 +882,7 @@ pub fn run_provider_command(
                 DaemonProbe::Ready { busy, .. } => {
                     let ids: Vec<&str> = busy.iter().map(|t| t.id.as_str()).collect();
                     eprintln!(
-                        "codex-ext: cannot switch provider while '{}' has {} active turn(s): {}",
+                    "codex-ext: cannot switch provider while '{}' has {} active conversations: {}",
                         parent.account,
                         busy.len(),
                         ids.join(", ")
@@ -894,7 +891,7 @@ pub fn run_provider_command(
                 }
                 DaemonProbe::Error(err) => {
                     return Err(format!(
-                        "cannot inspect daemon state on '{}' before provider switch (fail-closed): {err}",
+                        "cannot verify daemon state on '{}'. Provider switch request was declined: {err}",
                         parent.account
                     ));
                 }
@@ -909,13 +906,7 @@ pub fn run_provider_command(
                 target_generation: (parent.generation > 0).then_some(parent.generation),
             };
             signal_handoff(paths, &parent, &ticket)?;
-            if wait {
-                println!(
-                    "Provider switch to '{provider_name}' queued until the source turns finish."
-                );
-            } else {
-                println!("Provider switch to '{provider_name}' queued.");
-            }
+            println!("Provider switch to '{provider_name}' requested.");
             return Ok(0);
         }
         SessionMatch::None if caller_thread.is_some() => {

@@ -312,7 +312,7 @@ fn verify_core_thread(
 ) -> Result<(), String> {
     let raw = client.read_thread_raw(thread_id, false).map_err(|e| {
         format!(
-            "bound Core thread {thread_id} not found in {}: {e}",
+            "cannot verify bound Core thread {thread_id} in {}: {e}",
             codex_home.display()
         )
     })?;
@@ -469,22 +469,51 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
         approval_policy: None,
         config: extra_config.as_ref(),
     };
-    let outcome = match client.dispatch_turn(&req, |new_tid| {
+    let outcome = client.dispatch_turn(&req, |new_tid| {
         put_chat_binding(&endpoint, &token, chat_id, binding, new_tid).map(|_| ())
-    }) {
+    });
+    client.close();
+    let outcome = match outcome {
         Ok(out) => out,
         Err(DispatchTurnError::BeforeTurnFailed { thread_id, detail }) => {
-            client.close();
             return Err(format!(
-                "created empty Core thread {thread_id} before binding failed ({detail}); inspect or bind it explicitly without creating another thread"
+                "created Core thread {thread_id}, but binding could not be confirmed. No follow-up was submitted. Check the binding before retrying. {detail}"
             ));
         }
-        Err(err) => {
-            client.close();
-            return Err(format!("failed to attach chat {chat_id}: {err:?}"));
+        Err(DispatchTurnError::TurnStartRpcFailed { thread_id, detail }) => {
+            return Err(format!(
+                "chat {chat_id} is bound to Core thread {thread_id}. Codex rejected the follow-up: {detail}"
+            ));
+        }
+        Err(DispatchTurnError::Uncertain {
+            thread_id: Some(thread_id),
+            code,
+            detail,
+        }) => {
+            return Err(format!(
+                "chat {chat_id} is bound to Core thread {thread_id}. Follow-up acceptance is unknown. Check that conversation before resending. {code}: {detail}"
+            ));
+        }
+        Err(DispatchTurnError::Uncertain {
+            thread_id: None,
+            code,
+            detail,
+        }) => {
+            return Err(format!(
+                "Core thread creation could not be confirmed for chat {chat_id}. Check Codex for the new thread before retrying. {code}: {detail}"
+            ));
+        }
+        Err(DispatchTurnError::PreDispatch { code, detail }) => {
+            return Err(format!(
+                "could not start attachment for chat {chat_id}: {code}: {detail}"
+            ));
+        }
+        Err(DispatchTurnError::ThreadStartRpcFailed(detail)) => {
+            return Err(format!(
+                "Codex rejected thread creation for chat {chat_id}: {detail}"
+            ));
         }
     };
-    client.close();
 
     if no_launch {
         println!(

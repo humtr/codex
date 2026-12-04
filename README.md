@@ -301,7 +301,8 @@ install -m 0755 crates/codex-ext/target/release/codex-ext "$PREFIX/bin/codex-ext
 ln -sf codex-ext "$PREFIX/bin/cdx"
 
 cdx                                      # launch Codex in default profile (non-PTY, lossless OSC 52)
-cdx use szob                             # launch Codex in named OpenAI OAuth profile
+cdx use szob                             # switch an existing matching window or launch Codex in szob
+cdx use szob --                          # open a separate Codex session in szob
 cdx profile list                         # list profiles, auth presence, and daemon status
 cdx profile create work                  # create a new isolated OpenAI OAuth profile
 cdx chat <CHAT_ID> --prompt "..."        # attach an unbound ChatGPT chat and send a follow-up
@@ -309,9 +310,12 @@ cdx chat <CHAT_ID>                       # resume an already-bound Core thread
 cdx chat <CHAT_ID> --no-launch           # inspect an existing binding without launching TUI
 cdx notify set --enable --events Stop    # configure Termux:API notifications (config.toml Stop / hooks.json extras)
 # Inside Codex TUI (`!` shell):
-!cdx use szob                            # from a cdx-launched TUI, waits for its own shell turn and resumes the same thread
-!cdx provider chatgpt                    # waits for its own shell turn, then opens a new ChatGPT thread in this window
+!cdx use szob                            # request an account switch in this window and resume the same OpenAI thread
+!cdx provider chatgpt                    # request a provider switch to a new ChatGPT thread in this window
 ```
+
+With `cdx chat`, `--no-launch` skips the TUI. Adding `--prompt` for an
+unbound chat still creates the binding and submits the follow-up.
 
 For manual handoff from a persistent ChatGPT-backed Codex thread, configure
 `[model.compaction]` in the Provider TOML with the absolute `codex_home` of
