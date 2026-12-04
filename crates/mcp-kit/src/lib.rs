@@ -914,7 +914,10 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
     if meta.uid() != euid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("socket parent not owned by current user: {}", path.display()),
+            format!(
+                "socket parent not owned by current user: {}",
+                path.display()
+            ),
         ));
     }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
@@ -1056,7 +1059,8 @@ fn read_http_request(
 
     loop {
         line.clear();
-        let hn = read_bounded_line(reader, &mut line, MAX_HEADER_BYTES).map_err(HttpReadError::Io)?;
+        let hn =
+            read_bounded_line(reader, &mut line, MAX_HEADER_BYTES).map_err(HttpReadError::Io)?;
         if hn == 0 {
             return Err(HttpReadError::BadRequest);
         }
@@ -1083,7 +1087,9 @@ fn read_http_request(
             if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(HttpReadError::BadRequest);
             }
-            let parsed = val.parse::<usize>().map_err(|_| HttpReadError::BadRequest)?;
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| HttpReadError::BadRequest)?;
             if let Some(prev) = content_length {
                 if prev != parsed {
                     return Err(HttpReadError::BadRequest);
@@ -1166,7 +1172,8 @@ fn read_chunked_body(
         if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(HttpReadError::BadRequest);
         }
-        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| HttpReadError::BadRequest)?;
+        let chunk_len =
+            usize::from_str_radix(hex_part, 16).map_err(|_| HttpReadError::BadRequest)?;
         if chunk_len == 0 {
             // Drain bounded trailer lines until empty line.
             const MAX_TRAILER_LINES: usize = 16;
@@ -1286,9 +1293,9 @@ fn handle_unix_http_conn<H: McpHandler + Clone>(
                         "invalid request: expected JSON object",
                     )),
                     Ok(msg) => {
-                        let is_tool_call =
-                            msg.get("method").and_then(Value::as_str) == Some("tools/call")
-                                && msg.get("id").is_some();
+                        let is_tool_call = msg.get("method").and_then(Value::as_str)
+                            == Some("tools/call")
+                            && msg.get("id").is_some();
                         if is_tool_call {
                             if let Some(_permit) = call_sem.try_acquire() {
                                 handle_message(&mut handler, &msg)
@@ -1319,14 +1326,7 @@ fn handle_unix_http_conn<H: McpHandler + Clone>(
                         )?;
                     }
                     None => {
-                        write_http_response(
-                            &mut writer,
-                            "202 Accepted",
-                            "",
-                            None,
-                            b"",
-                            req.close,
-                        )?;
+                        write_http_response(&mut writer, "202 Accepted", "", None, b"", req.close)?;
                     }
                 }
             }
