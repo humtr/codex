@@ -28,7 +28,7 @@ local canonical checkout is `~/prj/codex`.
 | Standalone Wrapper | `$PREFIX/bin/codex`, SHA-256 `339ab995b4195b96b79213fd1655483bd77254a27906df8999822a558fe7ba0a` | 161 (local receipt) |
 | Official Codex | `0.172.0-faf17b`; status reports retained previous `0.171.0-d8c43b-2` | upstream |
 | ChatGPT Provider | `0.1.0-b78eaa4c` (reader level 2, SHA `f07eee6c...`) selected/running on three profiles (`4319`/`4320`/`4321`); `previous` `0.1.0-552c8977` | 161 |
-| codex-ext / cdx | `0.1.0-a7306fe2` selected; previous `e99f1fe8` | 28 |
+| codex-ext / cdx | `0.1.0-e4fd1aae` (SHA `35a3c9db...`) selected; previous `a7306fe2` | 83 |
 | TermuxShell MCP | `0.1.0-25e85156` (SHA `df48d569...`) direct UDS service `termux-shell-mcp` (`mcp.sock` `0600`); previous `0.1.0-47e1597c` | 79 |
 | TermuxCodex MCP | `0.1.0-25e85156` (SHA `0066954e...`) direct UDS service `termux-codex-mcp` (`mcp.sock` `0600`); previous `0.1.0-47e1597c` | 75 |
 | TermuxChatGPT MCP | `0.1.0-25e85156` (SHA `a8f4f7fb...`) direct UDS service `termux-chatgpt-mcp` (`mcp.sock` `0600`); previous `0.1.0-47e1597c` | 72 |
@@ -56,6 +56,23 @@ process identities, unrelated selections and Wrapper bytes were preserved
 across activation. The two prior Provider process identities were replaced
 by the expected new Provider generation. The supervisor staging evidence
 retains its own earlier protection observations.
+
+### `codex-ext` (`cdx`) sequence 83 (`e4fd1aae`) unified `cdx use` and live activation
+
+- **2026-12-04 23:21 KST — Signed `codex-ext` sequence 83 published and activated.**
+  [CI run 47352500282](https://github.com/humtr/codex/actions/runs/47352500282)
+  passed format, `clippy -D warnings`, `umask 0022`/`0077` tests (12 unit +
+  10 integration), Android NDK 16 KiB-page packaging, and signed release
+  publication on `e4fd1aae` (`e4fd1aae75de84838ee36fec68c470c0e3751cef`;
+  tarball SHA-256 `9b4af9d690753b6a5eccc064f4cf9f5442b4f22282bb3f9eb6a0c44290b2bea4`,
+  binary SHA-256 `35a3c9dbb6414a95ed2d9d28baac3d95f50392034b24f7e8a75590b06e76a3c8`).
+  `install.sh --binary "$PREFIX/bin/codex" --skip-upstream --no-setup --components codex-ext`
+  verified the Ed25519 signature, recorded sequence `83`, installed
+  `0.1.0-e4fd1aae` (`previous -> 0.1.0-a7306fe2`), and atomically updated
+  `$PREFIX/bin/codex-ext` (`$PREFIX/bin/cdx -> codex-ext`). Post-activation
+  checks confirmed matching SHA-256 on `$PREFIX/bin/codex-ext`, preserved
+  Wrapper `$PREFIX/bin/codex` (`339ab995...`, `status=active`, `qualified=true`),
+  `cdx --help` showing unified `cdx use`, and `cdx status --json`.
 
 ### Provider sequence 161 (`b78eaa4c`) unified project routing deadlines, presentation decoupling, and doc sync
 
