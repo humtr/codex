@@ -15,6 +15,36 @@ pub struct CatalogModel {
     pub title: Option<String>,
     pub description: Option<String>,
     pub tags: Vec<String>,
+    pub supported_efforts: Option<Vec<String>>,
+    pub default_effort: Option<String>,
+}
+
+const CANONICAL_EFFORT_ORDER: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+fn canonical_catalog_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "zero" => Some("none"),
+        "minimal" | "min" | "low" => Some("low"),
+        "medium" | "standard" => Some("medium"),
+        "high" | "extended" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" | "ultra" => Some("max"),
+        _ => None,
+    }
+}
+
+fn normalize_supported_efforts(arr: &[Value]) -> Vec<String> {
+    let present: HashSet<&'static str> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(canonical_catalog_effort)
+        .collect();
+    CANONICAL_EFFORT_ORDER
+        .iter()
+        .copied()
+        .filter(|effort| present.contains(effort))
+        .map(str::to_owned)
+        .collect()
 }
 
 pub fn catalog_models_from_status(st: &Value) -> Vec<CatalogModel> {
@@ -57,11 +87,22 @@ pub fn catalog_models_from_status(st: &Value) -> Vec<CatalogModel> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let supported_efforts = m
+                .get("supported_efforts")
+                .and_then(Value::as_array)
+                .map(|arr| normalize_supported_efforts(arr));
+            let default_effort = m
+                .get("default_effort")
+                .and_then(Value::as_str)
+                .and_then(canonical_catalog_effort)
+                .map(str::to_owned);
             out.push(CatalogModel {
                 slug: slug.to_owned(),
                 title,
                 description,
                 tags,
+                supported_efforts,
+                default_effort,
             });
         }
     }
@@ -83,6 +124,8 @@ pub fn fallback_catalog_models(model_cfg: &ModelConfig) -> Vec<CatalogModel> {
             title: None,
             description: None,
             tags: Vec::new(),
+            supported_efforts: None,
+            default_effort: None,
         });
     }
     out
@@ -259,21 +302,69 @@ fn normalize_catalog_default_effort(raw: &str) -> &'static str {
     }
 }
 
+fn effort_level_entry(effort: &str) -> Option<Value> {
+    let description = match effort {
+        "none" => "Direct response without extended thinking",
+        "low" => "Lighter reasoning for fast replies",
+        "medium" => "Balanced speed and reasoning depth",
+        "high" => "Greater reasoning depth for complex tasks",
+        "xhigh" => "Extra high reasoning depth for hard tasks",
+        "max" => "Maximum ChatGPT reasoning depth",
+        _ => return None,
+    };
+    Some(json!({ "effort": effort, "description": description }))
+}
+
 fn standard_reasoning_levels(include_none: bool) -> Value {
-    let mut levels = Vec::new();
-    if include_none {
-        levels.push(
-            json!({ "effort": "none", "description": "Direct response without extended thinking" }),
-        );
+    let efforts: Vec<&str> = CANONICAL_EFFORT_ORDER
+        .iter()
+        .copied()
+        .filter(|&e| include_none || e != "none")
+        .collect();
+    Value::Array(efforts.into_iter().filter_map(effort_level_entry).collect())
+}
+
+fn resolve_picker_efforts<'a>(
+    picker_efforts: Option<&'a [String]>,
+    picker_default: Option<&'a str>,
+    cfg_default: &'a str,
+    allow_none: bool,
+) -> (&'a str, Value) {
+    let Some(efforts) = picker_efforts else {
+        let eff = if !allow_none && cfg_default == "none" {
+            "medium"
+        } else {
+            cfg_default
+        };
+        return (eff, standard_reasoning_levels(allow_none));
+    };
+    let filtered: Vec<&str> = efforts
+        .iter()
+        .map(String::as_str)
+        .filter(|&e| allow_none || e != "none")
+        .collect();
+    let has_thinking = filtered.iter().any(|&e| e != "none");
+    if !has_thinking {
+        return ("none", json!([]));
     }
-    levels.extend([
-        json!({ "effort": "low", "description": "Lighter reasoning for fast replies" }),
-        json!({ "effort": "medium", "description": "Balanced speed and reasoning depth" }),
-        json!({ "effort": "high", "description": "Greater reasoning depth for complex tasks" }),
-        json!({ "effort": "xhigh", "description": "Extra high reasoning depth for hard tasks" }),
-        json!({ "effort": "max", "description": "Maximum ChatGPT reasoning depth" }),
-    ]);
-    Value::Array(levels)
+    let chosen_default = if filtered.contains(&cfg_default) {
+        cfg_default
+    } else if let Some(def) = picker_default.filter(|d| filtered.contains(d)) {
+        def
+    } else {
+        filtered
+            .iter()
+            .copied()
+            .find(|&e| e != "none")
+            .unwrap_or("none")
+    };
+    let levels = Value::Array(
+        filtered
+            .into_iter()
+            .filter_map(effort_level_entry)
+            .collect(),
+    );
+    (chosen_default, levels)
 }
 
 struct CatalogEntrySpec<'a> {
@@ -372,6 +463,8 @@ pub fn build_codex_model_catalog(
         title: Option<String>,
         description: Option<String>,
         has_non_instant: bool,
+        supported_efforts: Option<Vec<String>>,
+        default_effort: Option<String>,
     }
 
     let mut families: BTreeMap<String, FamilyGroup> = BTreeMap::new();
@@ -388,6 +481,8 @@ pub fn build_codex_model_catalog(
             title: m.title.clone(),
             description: m.description.clone(),
             tags: m.tags.clone(),
+            supported_efforts: m.supported_efforts.clone(),
+            default_effort: m.default_effort.clone(),
         });
 
         if is_hidden_catalog_slug(slug, &m.tags) {
@@ -401,6 +496,8 @@ pub fn build_codex_model_catalog(
                 title: m.title.clone(),
                 description: m.description.clone(),
                 has_non_instant: non_instant,
+                supported_efforts: m.supported_efforts.clone(),
+                default_effort: m.default_effort.clone(),
             });
         if group.title.is_none() && m.title.is_some() {
             group.title = m.title.clone();
@@ -409,8 +506,22 @@ pub fn build_codex_model_catalog(
             group.description = m.description.clone();
         }
         group.has_non_instant |= non_instant;
-        if slug.eq_ignore_ascii_case(&family) && m.description.is_some() {
-            group.description = m.description.clone();
+        if group.supported_efforts.is_none() && m.supported_efforts.is_some() {
+            group.supported_efforts = m.supported_efforts.clone();
+        }
+        if group.default_effort.is_none() && m.default_effort.is_some() {
+            group.default_effort = m.default_effort.clone();
+        }
+        if slug.eq_ignore_ascii_case(&family) {
+            if m.description.is_some() {
+                group.description = m.description.clone();
+            }
+            if m.supported_efforts.is_some() {
+                group.supported_efforts = m.supported_efforts.clone();
+            }
+            if m.default_effort.is_some() {
+                group.default_effort = m.default_effort.clone();
+            }
         }
     }
 
@@ -434,15 +545,13 @@ pub fn build_codex_model_catalog(
         let (eff_default, supported_efforts) =
             if !group.has_non_instant || family_slug == "research" {
                 ("none", json!([]))
-            } else if is_pro {
-                let eff = if default_effort == "none" {
-                    "medium"
-                } else {
-                    default_effort
-                };
-                (eff, standard_reasoning_levels(false))
             } else {
-                (default_effort, standard_reasoning_levels(true))
+                resolve_picker_efforts(
+                    group.supported_efforts.as_deref(),
+                    group.default_effort.as_deref(),
+                    default_effort,
+                    !is_pro,
+                )
             };
         emitted_slugs.insert(family_slug.clone());
         entries.push(make_catalog_entry(CatalogEntrySpec {
@@ -476,15 +585,15 @@ pub fn build_codex_model_catalog(
             .unwrap_or_else(|| format!("ChatGPT Desktop model ({})", m.slug));
         let (eff_default, supported_efforts) = if is_non_thinking_slug(&m.slug) {
             ("none", json!([]))
-        } else if lower.ends_with("-pro") {
-            let eff = if default_effort == "none" {
-                "medium"
-            } else {
-                default_effort
-            };
-            (eff, standard_reasoning_levels(false))
         } else {
-            (default_effort, standard_reasoning_levels(true))
+            resolve_picker_efforts(
+                m.supported_efforts.as_deref(),
+                m.default_effort.as_deref(),
+                default_effort,
+                !lower.ends_with("-pro")
+                    && !lower.ends_with("-thinking")
+                    && !lower.ends_with("-t-mini"),
+            )
         };
         entries.push(make_catalog_entry(CatalogEntrySpec {
             slug: &m.slug,

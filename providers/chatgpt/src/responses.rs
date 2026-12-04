@@ -883,18 +883,24 @@ mod tests {
                 title: Some("GPT-6.2".into()),
                 description: Some("Flagship".into()),
                 tags: vec![],
+                supported_efforts: None,
+                default_effort: None,
             },
             CatalogModel {
                 slug: "gpt-6-2-thinking".into(),
                 title: Some("GPT-6.2".into()),
                 description: None,
                 tags: vec![],
+                supported_efforts: None,
+                default_effort: None,
             },
             CatalogModel {
                 slug: "gpt-6.2-sol-wm".into(),
                 title: Some("GPT-6.2 Sol".into()),
                 description: None,
                 tags: vec![],
+                supported_efforts: None,
+                default_effort: None,
             },
         ];
         let catalog = build_codex_model_catalog(&models, &ModelConfig::default(), false);

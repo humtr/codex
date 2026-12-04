@@ -5429,14 +5429,12 @@ test("native isInputMessage local envelopes are ignored by message evidence whil
   assertDeliveryOutput(h,"qualified-final",deliveryTerminal.id);
 });
 
-test("native fragment merge parent must match linear placement even without parent hint", async () => {
-  const fragment={...deliveryTerminal,id:"conflicting-fragment",metadata:{
-    is_message_fragment:true,merged_message_id:"not-the-linear-parent",
+test("native linear fragment with merged_message_id settles without false contradiction", async () => {
+  const fragment={...deliveryTerminal,id:"linear-fragment",metadata:{
+    is_message_fragment:true,merged_message_id:"merged-container-id",
   }};
-  const h=await deliveryProjection([fragment]);
-  assert.equal(h.live.state,"unknown");
-  assert.equal(h.live.assistant_text,"");
-  assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+  const h=await deliveryProjection([fragment],{graphMessages:[fragment]});
+  assertDeliveryOutput(h,"qualified-final",fragment.id);
 });
 
 test("native live completion and recovery reject visible commentary after a revised terminal", async () => {
@@ -5835,19 +5833,75 @@ test("native trailing hidden developer input and hidden system echo anchor the f
   assert.equal(matchingFragment.live.state,"settled");
   assert.equal(matchingFragment.live.assistant_text,"qualified-final");
 
-  const conflictingFragment=await deliveryProjection(request=>{
+  // Real multi-fragment turns point merged_message_id at a merged container
+  // rather than the fragment's immediate linear parent; keep linear fragments
+  // settled while still failing closed when a fragment revision reparents.
+  const mergedContainerFragment=await deliveryProjection(request=>{
     const [user,developer]=request.messages;
     const userEcho={...user,status:"finished_successfully"};
     const developerEcho={...developer,author:{role:"system"},status:"finished_successfully",
       metadata:{...developer.metadata,parent_id:user.id}};
-    const frag=deliveryMessage("trailing-frag-bad",{channel:null,end_turn:false,
-      metadata:{parent_id:developer.id,is_message_fragment:true,merged_message_id:user.id,
+    const frag=deliveryMessage("trailing-frag-merged",{channel:null,end_turn:false,
+      metadata:{parent_id:developer.id,is_message_fragment:true,merged_message_id:"merged-container-id",
         is_visually_hidden_from_conversation:true}});
     const end={...deliveryTerminal,metadata:{parent_id:frag.id}};
     return [userEcho,developerEcho,frag,end];
   },{nativeCandidate});
-  assert.equal(conflictingFragment.live.state,"unknown");
-  assert.equal(conflictingFragment.live.assistant_text,"");
+  assert.equal(mergedContainerFragment.live.state,"settled");
+  assert.equal(mergedContainerFragment.live.assistant_text,"qualified-final");
+
+  const reparentedFragment=await deliveryProjection(request=>{
+    const [user,developer]=request.messages;
+    const userEcho={...user,status:"finished_successfully"};
+    const developerEcho={...developer,author:{role:"system"},status:"finished_successfully",
+      metadata:{...developer.metadata,parent_id:user.id}};
+    const frag=deliveryMessage("trailing-frag-reparent",{channel:null,end_turn:false,
+      metadata:{parent_id:developer.id,is_message_fragment:true,merged_message_id:"merged-container-id",
+        is_visually_hidden_from_conversation:true}});
+    const fragMoved={...frag,metadata:{...frag.metadata,parent_id:user.id}};
+    const end={...deliveryTerminal,metadata:{parent_id:frag.id}};
+    return [userEcho,developerEcho,frag,fragMoved,end];
+  },{nativeCandidate});
+  assert.equal(reparentedFragment.live.state,"unknown");
+  assert.equal(reparentedFragment.live.assistant_text,"");
+  assert.match(String(reparentedFragment.live.detail || ""), /\(contradicted:parent_edge\)/);
+});
+
+test("status exposes picker-proven supported_efforts matching selectModel", async () => {
+  const catalog = {
+    models: [
+      { slug: "gpt-6-2", title: "GPT-6.2", reasoning_type: "auto" },
+      { slug: "gpt-6-2-instant", title: "GPT-6.2", reasoning_type: "none" },
+      { slug: "gpt-6-2-thinking", title: "GPT-6.2", reasoning_type: "reasoning", default_thinking_effort: "extended" },
+      { slug: "gpt-6-pro", title: "GPT-6 Pro", reasoning_type: "pro", configurable_thinking_effort: true,
+        default_thinking_effort: "max", thinking_efforts: [{ thinking_effort: "extended" }, { thinking_effort: "max" }] },
+    ],
+    versions: [
+      {
+        id: "latest",
+        intelligence_presets: [
+          { lane: "instant", model_slug: "gpt-6-2-instant", preset_type: "available" },
+          { lane: "thinking", model_slug: "gpt-6-2-thinking", thinking_effort: "standard", preset_type: "available" },
+          { lane: "thinking", model_slug: "gpt-6-2-thinking", thinking_effort: "extended", preset_type: "available" },
+          { lane: "thinking", model_slug: "gpt-6-2-thinking", thinking_effort: "max", preset_type: "available" },
+        ],
+      },
+    ],
+  };
+  const env = createMockEnv({
+    apiMap: {
+      "GET /backend-api/me": { status: 200, body: { id: "user-1", account_id: "account-a" } },
+      [`GET /backend-api${b3ModelsPersonal.replace("/backend-api", "")}`]: { status: 200, body: catalog },
+    },
+  });
+  const st = await env.driver.status();
+  assert.equal(st.state, "ok");
+  const bySlug = Object.fromEntries(JSON.parse(JSON.stringify(st.models)).map((m) => [m.slug, m]));
+  assert.deepEqual(bySlug["gpt-6-2"].supported_efforts, ["none", "medium", "high", "max"]);
+  assert.equal(bySlug["gpt-6-2"].default_effort, "high");
+  assert.deepEqual(bySlug["gpt-6-2-thinking"].supported_efforts, ["none", "medium", "high", "max"]);
+  assert.deepEqual(bySlug["gpt-6-pro"].supported_efforts, ["high", "max"]);
+  assert.equal(bySlug["gpt-6-pro"].default_effort, "max");
 });
 
 test("native revoked provisional terminal preserves subsequent answer in live settlement and recovery", async () => {

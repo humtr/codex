@@ -2193,6 +2193,71 @@ wire_api = "responses"
             .filter(|m| m["slug"] == "gpt-6-sol-wm" || m["slug"] == "gpt-6-2-thinking")
             .all(|m| m["visibility"] == "hide"));
 
+        // Picker-proven supported_efforts narrow Codex levels and clamp unsupported config default ("xhigh").
+        let picker_catalog = crate::catalog::catalog_from_status(
+            None,
+            &json!({
+                "state": "ok",
+                "host_running": true,
+                "models": [
+                    {
+                        "slug": "gpt-6-2",
+                        "title": "GPT-6.2",
+                        "supported_efforts": ["none", "medium", "high", "max"],
+                        "default_effort": "high"
+                    },
+                    {
+                        "slug": "gpt-6-2-thinking",
+                        "title": "GPT-6.2",
+                        "supported_efforts": ["none", "medium", "high", "max"],
+                        "default_effort": "high"
+                    },
+                    {
+                        "slug": "gpt-6-pro",
+                        "title": "GPT-6 Pro",
+                        "supported_efforts": ["none", "high", "max"],
+                        "default_effort": "max"
+                    }
+                ]
+            }),
+            &config::ModelConfig {
+                reasoning_effort: "xhigh".to_owned(),
+                ..Default::default()
+            },
+            false,
+        )
+        .expect("picker catalog");
+        let pmodels = picker_catalog["models"].as_array().unwrap();
+        let g62 = pmodels.iter().find(|m| m["slug"] == "gpt-6-2").unwrap();
+        let g62_effs: Vec<&str> = g62["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["effort"].as_str())
+            .collect();
+        assert_eq!(g62_effs, vec!["none", "medium", "high", "max"]);
+        assert_eq!(g62["default_reasoning_level"], "high");
+        let g62_thinking = pmodels
+            .iter()
+            .find(|m| m["slug"] == "gpt-6-2-thinking")
+            .unwrap();
+        let g62_thinking_effs: Vec<&str> = g62_thinking["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["effort"].as_str())
+            .collect();
+        assert_eq!(g62_thinking_effs, vec!["medium", "high", "max"]);
+        let g6pro = pmodels.iter().find(|m| m["slug"] == "gpt-6-pro").unwrap();
+        let g6pro_effs: Vec<&str> = g6pro["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["effort"].as_str())
+            .collect();
+        assert_eq!(g6pro_effs, vec!["high", "max"]);
+        assert_eq!(g6pro["default_reasoning_level"], "max");
+
         // Second sync via /control/status leaves identical inode untouched (no rewrite).
         let ino1 = std::fs::metadata(&catalog_path).unwrap().ino();
         let st_res = oneshot(

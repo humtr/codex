@@ -87,7 +87,10 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   of default OpenAI slugs. The visible catalog excludes Codex-only `*-wm` /
   `*-codex` / `hidden`-tagged slugs, collapses `-instant` / `-thinking` /
   `-t-mini` variants into a single latest-first entry per model family with
-  selectable reasoning efforts and `"supports_reasoning_summary_parameter": true`,
+  selectable reasoning efforts derived from the account's native `/models`
+  picker capabilities (`supported_efforts` / `default_effort`, falling back to
+  the standard effort list only when picker version metadata is absent) and
+  `"supports_reasoning_summary_parameter": true`,
   and routes `/v1/responses` dispatches to the
   corresponding ChatGPT variant slug according to the requested reasoning
   effort.

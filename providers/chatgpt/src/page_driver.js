@@ -830,6 +830,56 @@
     return choices.find(c => c.effort === (models.get(c.model).default_thinking_effort ?? null)) || choices[0];
   }
 
+  const WIRE_TO_CODEX_EFFORT = {
+    zero: "none", min: "low", standard: "medium",
+    extended: "high", xhigh: "xhigh", max: "max", ultra: "max",
+  };
+  const CODEX_PICKER_PROBES = [
+    ["none", "instant", "zero"],
+    ["low", "thinking", "min"],
+    ["medium", "thinking", "standard"],
+    ["high", "thinking", "extended"],
+    ["xhigh", "thinking", "xhigh"],
+    ["max", "thinking", "max"],
+  ];
+
+  // Derive the exact Codex effort choices accepted by selectModel/pickerSelection
+  // so Codex /model never advertises efforts that fail closed at dispatch.
+  function pickerCatalogCapabilities(catalog, eligible, slug) {
+    const versions = Array.isArray(catalog.versions) ? catalog.versions : [];
+    const family = modelFamily(slug);
+    const variants = (Array.isArray(catalog.models) ? catalog.models : [])
+      .filter(m => typeof m?.slug === "string" && m.slug !== family && modelFamily(m.slug) === family);
+    if (versions.length > 0 && variants.length > 0) {
+      const supported = CODEX_PICKER_PROBES
+        .filter(([, lane, wire]) => Boolean(pickerSelection(catalog, eligible, { family, lane, effort: wire })))
+        .map(([codex]) => codex);
+      const defChoice = pickerSelection(catalog, eligible, { family, lane: "thinking" }) ||
+        pickerSelection(catalog, eligible, { family, lane: "instant" });
+      const defWire = defChoice?.effort ?? (defChoice ? eligible.get(defChoice.model)?.default_thinking_effort : null);
+      const defCodex = (defWire && WIRE_TO_CODEX_EFFORT[defWire]) ||
+        (defChoice?.model?.endsWith("-instant") ? "none" : null);
+      return {
+        supported_efforts: supported,
+        default_effort: defCodex && supported.includes(defCodex)
+          ? defCodex
+          : (supported.find(e => e !== "none") ?? supported[0] ?? null),
+      };
+    }
+    const entry = eligible.get(slug);
+    if (entry?.configurable_thinking_effort === true && Array.isArray(entry.thinking_efforts)) {
+      const supported = [...new Set(entry.thinking_efforts
+        .map(v => WIRE_TO_CODEX_EFFORT[v?.thinking_effort])
+        .filter(Boolean))];
+      const defCodex = WIRE_TO_CODEX_EFFORT[entry.default_thinking_effort] || null;
+      return {
+        supported_efforts: supported,
+        default_effort: defCodex && supported.includes(defCodex) ? defCodex : (supported[0] ?? null),
+      };
+    }
+    return null;
+  }
+
   // Explicit native choices and observed continuation intent need no picker
   // lookup. Bare slugs may instead be Core's synthetic family identifiers.
   async function selectModel(opts, prior, chatId, accountId, projectId) {
@@ -1315,21 +1365,29 @@
         if (failure) {
           reportFailure(failure);
         } else {
-          models = mRes.json.models.map((m) => ({
-            slug: m.slug,
-            title: m.title || m.slug,
-            description:
-              typeof m.description === "string" && m.description.trim()
-                ? m.description.trim()
-                : null,
-            max_tokens:
-              typeof m.max_tokens === "number" && m.max_tokens > 0
-                ? m.max_tokens
-                : null,
-            tags: Array.isArray(m.tags)
-              ? m.tags.filter((t) => typeof t === "string")
-              : [],
-          }));
+          const eligible = new Map(eligibleModels(mRes.json).map((m) => [m.slug, m]));
+          models = mRes.json.models.map((m) => {
+            const caps = pickerCatalogCapabilities(mRes.json, eligible, m.slug);
+            return {
+              slug: m.slug,
+              title: m.title || m.slug,
+              description:
+                typeof m.description === "string" && m.description.trim()
+                  ? m.description.trim()
+                  : null,
+              max_tokens:
+                typeof m.max_tokens === "number" && m.max_tokens > 0
+                  ? m.max_tokens
+                  : null,
+              tags: Array.isArray(m.tags)
+                ? m.tags.filter((t) => typeof t === "string")
+                : [],
+              ...(caps ? {
+                supported_efforts: caps.supported_efforts,
+                ...(caps.default_effort ? { default_effort: caps.default_effort } : {}),
+              } : {}),
+            };
+          });
         }
       }
     }
@@ -2359,9 +2417,6 @@
       }
       const parent = hint ?? expectedParent;
       if (previous && role !== previous.role) { latchContradiction("role_changed"); return; }
-      if (metadata?.is_message_fragment === true && metadata.merged_message_id && metadata.merged_message_id !== parent) {
-        latchContradiction("fragment_parent"); return;
-      }
       let boundaryProof = previous?.boundaryProof ?? null;
       if (previous?.publicUser && !evidence.publicUser) {
         boundaryProof = null;
