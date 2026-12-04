@@ -29,9 +29,9 @@ fn print_usage() {
         "codex-ext (cdx) {} — standalone Termux companion for Codex\n\n\
          Usage:\n\
          \x20 cdx [CODEX_ARGS...]                       Launch Codex in default profile (non-PTY)\n\
-         \x20 cdx use <ACCOUNT> [CODEX_ARGS...]         Launch Codex in named OpenAI OAuth profile\n\
-         \x20 cdx switch <ACCOUNT> [TID] [--wait] [--session PID]\n\
-         \x20                                           Switch account (works inside TUI via !cdx switch)\n\
+         \x20 cdx use <ACCOUNT> [TID] [--wait] [--session PID]\n\
+         \x20                                           Switch to or launch account (works inside TUI via !cdx use)\n\
+         \x20 cdx use <ACCOUNT> [CODEX_ARGS...]         Launch Codex with args in named OpenAI OAuth profile\n\
          \x20 cdx provider <openai|NAME> [--session PID]\n\
          \x20                                           Switch provider on ~/.codex (new thread; works via !cdx provider)\n\
          \x20 cdx chat <CHAT_ID> [--prompt TEXT] [--model M] [--effort E] [--no-launch]\n\
@@ -395,8 +395,18 @@ fn run_status_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn parse_switch_and_run(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
-    let mut target: Option<&str> = None;
+struct SwitchArgs<'a> {
+    target: &'a str,
+    tid: Option<String>,
+    wait: bool,
+    session_pid: Option<u32>,
+}
+
+fn parse_switch_target_and_flags<'a>(
+    args: &'a [String],
+    usage: &str,
+) -> Result<SwitchArgs<'a>, String> {
+    let mut target: Option<&'a str> = None;
     let mut tid: Option<String> = None;
     let mut wait = false;
     let mut session_pid: Option<u32> = None;
@@ -417,8 +427,16 @@ fn parse_switch_and_run(paths: &ExtPaths, args: &[String]) -> Result<i32, String
                 session_pid = Some(pid);
                 idx += 2;
             }
+            arg if arg.starts_with("--session=") => {
+                let raw = &arg["--session=".len()..];
+                let pid = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --session PID: '{raw}'"))?;
+                session_pid = Some(pid);
+                idx += 1;
+            }
             other if other.starts_with('-') => {
-                return Err(format!("unknown option for switch: {other}"));
+                return Err(format!("unknown option for use: {other}"));
             }
             pos => {
                 if target.is_none() {
@@ -426,18 +444,153 @@ fn parse_switch_and_run(paths: &ExtPaths, args: &[String]) -> Result<i32, String
                 } else if tid.is_none() {
                     tid = Some(pos.to_owned());
                 } else {
-                    return Err(
-                        "usage: cdx switch <ACCOUNT> [TID] [--wait] [--session PID]".to_owned()
-                    );
+                    return Err(usage.to_owned());
                 }
                 idx += 1;
             }
         }
     }
     let Some(target) = target else {
-        return Err("usage: cdx switch <ACCOUNT> [TID] [--wait] [--session PID]".to_owned());
+        return Err(usage.to_owned());
     };
-    run_switch_command(paths, target, tid, wait, session_pid)
+    Ok(SwitchArgs {
+        target,
+        tid,
+        wait,
+        session_pid,
+    })
+}
+
+fn looks_like_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_codex_subcommand(s: &str) -> bool {
+    matches!(
+        s,
+        "exec"
+            | "e"
+            | "review"
+            | "login"
+            | "logout"
+            | "mcp"
+            | "mcp-server"
+            | "app-server"
+            | "app"
+            | "completion"
+            | "sandbox"
+            | "debug"
+            | "apply"
+            | "a"
+            | "resume"
+            | "fork"
+            | "cloud"
+            | "features"
+            | "help"
+            | "doctor"
+            | "update"
+            | "wrapper"
+    )
+}
+
+fn has_switch_flag(args: &[&str]) -> bool {
+    args.iter()
+        .any(|&s| s == "--wait" || s == "--session" || s.starts_with("--session="))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UseInvocation {
+    Switch,
+    Launch { strip_double_dash: bool },
+}
+
+fn classify_use_args(args_after_use: &[OsString], in_tui: bool) -> UseInvocation {
+    if args_after_use.len() >= 2 && args_after_use[1].to_str() == Some("--") {
+        return UseInvocation::Launch {
+            strip_double_dash: true,
+        };
+    }
+    let mut strs = Vec::with_capacity(args_after_use.len());
+    for arg in args_after_use {
+        let Some(s) = arg.to_str() else {
+            return UseInvocation::Launch {
+                strip_double_dash: false,
+            };
+        };
+        if s == "--" {
+            break;
+        }
+        strs.push(s);
+    }
+    // `strs[0]` is `<ACCOUNT>` (or a leading switch flag like `--wait`).
+    if strs.len() <= 1 || has_switch_flag(&strs) {
+        return UseInvocation::Switch;
+    }
+    if strs.len() == 2 {
+        let second = strs[1];
+        if !second.starts_with('-')
+            && (looks_like_uuid(second) || (in_tui && !is_codex_subcommand(second)))
+        {
+            return UseInvocation::Switch;
+        }
+    }
+    UseInvocation::Launch {
+        strip_double_dash: false,
+    }
+}
+
+fn parse_use_and_run(paths: &ExtPaths, raw_args: Vec<OsString>) -> Result<i32, String> {
+    let usage = "usage: cdx use <ACCOUNT> [TID] [--wait] [--session PID] | cdx use <ACCOUNT> [CODEX_ARGS...]";
+    let args_after_use = &raw_args[1..];
+    if args_after_use.is_empty() {
+        return Err(usage.to_owned());
+    }
+    if args_after_use.len() == 1
+        && matches!(args_after_use[0].to_str(), Some("-h" | "--help"))
+    {
+        print_usage();
+        return Ok(0);
+    }
+    let in_tui = env::var("CODEX_THREAD_ID").is_ok_and(|v| !v.is_empty());
+    match classify_use_args(args_after_use, in_tui) {
+        UseInvocation::Switch => {
+            let str_args: Vec<String> = args_after_use
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+            let parsed = parse_switch_target_and_flags(&str_args, usage)?;
+            run_switch_command(
+                paths,
+                parsed.target,
+                parsed.tid,
+                parsed.wait,
+                parsed.session_pid,
+            )
+        }
+        UseInvocation::Launch { strip_double_dash } => {
+            let acct = raw_args[1]
+                .to_str()
+                .ok_or_else(|| usage.to_owned())?;
+            let target = resolve_profile(paths, acct)?;
+            let skip = if strip_double_dash { 3 } else { 2 };
+            let rest: Vec<OsString> = raw_args.into_iter().skip(skip).collect();
+            let provider = detect_profile_flag(&rest);
+            run_launcher(paths, target, provider, rest)
+        }
+    }
 }
 
 fn parse_provider_and_run(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
@@ -531,19 +684,7 @@ fn run_main(raw_args: Vec<OsString>) -> Result<i32, String> {
             let provider = detect_profile_flag(&rest);
             run_launcher(&paths, target, provider, rest)
         }
-        Some("use") => {
-            let Some(acct) = raw_args.get(1).and_then(|s| s.to_str()) else {
-                return Err("usage: cdx use <ACCOUNT> [CODEX_ARGS...]".to_owned());
-            };
-            let target = resolve_profile(&paths, acct)?;
-            let mut rest: Vec<OsString> = raw_args.into_iter().skip(2).collect();
-            if rest.first().and_then(|s| s.to_str()) == Some("--") {
-                rest.remove(0);
-            }
-            let provider = detect_profile_flag(&rest);
-            run_launcher(&paths, target, provider, rest)
-        }
-        Some("switch") => parse_switch_and_run(&paths, &str_args),
+        Some("use") => parse_use_and_run(&paths, raw_args),
         Some("provider") => parse_provider_and_run(&paths, &str_args),
         Some("chat") => chat::run_chat_cli(&paths, &str_args),
         Some("profile") => run_profile_cli(&paths, &str_args),
@@ -566,5 +707,88 @@ fn main() {
             eprintln!("codex-ext: {err}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_vec(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn classify_use_args_distinguishes_switch_and_launch() {
+        let uuid = "0194a1b2-c3d4-7e5f-8901-23456789abcd";
+        assert_eq!(classify_use_args(&os_vec(&["szob"]), false), UseInvocation::Switch);
+        assert_eq!(
+            classify_use_args(&os_vec(&["szob", "--wait"]), false),
+            UseInvocation::Switch
+        );
+        assert_eq!(
+            classify_use_args(&os_vec(&["--wait", "szob"]), false),
+            UseInvocation::Switch
+        );
+        assert_eq!(
+            classify_use_args(&os_vec(&["szob", "--session", "1234"]), false),
+            UseInvocation::Switch
+        );
+        assert_eq!(
+            classify_use_args(&os_vec(&["szob", "--session=1234"]), false),
+            UseInvocation::Switch
+        );
+        assert_eq!(
+            classify_use_args(&os_vec(&["szob", uuid]), false),
+            UseInvocation::Switch
+        );
+        assert_eq!(
+            classify_use_args(&os_vec(&["szob", "tid-1"]), true),
+            UseInvocation::Switch
+        );
+
+        assert!(matches!(
+            classify_use_args(&os_vec(&["szob", "login"]), false),
+            UseInvocation::Launch { strip_double_dash: false, .. }
+        ));
+        assert!(matches!(
+            classify_use_args(&os_vec(&["szob", "login"]), true),
+            UseInvocation::Launch { strip_double_dash: false, .. }
+        ));
+        assert!(matches!(
+            classify_use_args(&os_vec(&["szob", "login", "--device-auth"]), false),
+            UseInvocation::Launch { strip_double_dash: false, .. }
+        ));
+        assert!(matches!(
+            classify_use_args(&os_vec(&["szob", "-p", "chatgpt"]), false),
+            UseInvocation::Launch { strip_double_dash: false, .. }
+        ));
+        assert!(matches!(
+            classify_use_args(&os_vec(&["szob", "resume", uuid]), false),
+            UseInvocation::Launch { strip_double_dash: false, .. }
+        ));
+        assert!(matches!(
+            classify_use_args(&os_vec(&["szob", "--"]), false),
+            UseInvocation::Launch { strip_double_dash: true, .. }
+        ));
+        assert!(matches!(
+            classify_use_args(&os_vec(&["szob", "--", "--wait"]), false),
+            UseInvocation::Launch { strip_double_dash: true, .. }
+        ));
+    }
+
+    #[test]
+    fn parse_switch_target_and_flags_accepts_flexible_flag_order() {
+        let args = vec![
+            "--wait".to_owned(),
+            "szob".to_owned(),
+            "--session=42".to_owned(),
+            "tid-1".to_owned(),
+        ];
+        let parsed = parse_switch_target_and_flags(&args, "usage").unwrap();
+        assert_eq!(parsed.target, "szob");
+        assert_eq!(parsed.tid.as_deref(), Some("tid-1"));
+        assert!(parsed.wait);
+        assert_eq!(parsed.session_pid, Some(42));
     }
 }

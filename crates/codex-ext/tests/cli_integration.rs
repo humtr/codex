@@ -133,14 +133,15 @@ fn multi_window_disambiguation_and_provider_switch_end_to_end() {
     assert!(pids.contains(&win1.id()));
     assert!(pids.contains(&win2.id()));
 
-    // Ambiguous `!cdx switch szob` without --session MUST fail closed (exit 2) and list both PIDs!
+    // Ambiguous `!cdx use szob` without --session MUST fail closed (exit 2) and list both PIDs!
     let amb = Command::new(ext_bin())
-        .args(["switch", "szob", "tid-1"])
+        .args(["use", "szob", "tid-1"])
         .current_dir(&work)
         .env("HOME", &root)
         .env("PREFIX", root.join("usr"))
         .env("TMPDIR", &tmp)
         .env("CODEX_EXT_CODEX_BIN", &fake_codex)
+        .env("CODEX_THREAD_ID", "tid-1")
         .env_remove("CODEX_HOME")
         .output()
         .unwrap();
@@ -152,7 +153,7 @@ fn multi_window_disambiguation_and_provider_switch_end_to_end() {
     // Targeted `--session <win1>` switches ONLY win1 to szob (`resume tid-1` exits 0)
     let sw1 = Command::new(ext_bin())
         .args([
-            "switch",
+            "use",
             "szob",
             "tid-1",
             "--session",
@@ -204,7 +205,7 @@ fn multi_window_disambiguation_and_provider_switch_end_to_end() {
 
 #[test]
 fn busy_daemon_blocks_unrelated_switch_and_defers_the_callers_own_switch() {
-    exercise_deferred_handoff(["switch", "szob"], "resume active-tid-42");
+    exercise_deferred_handoff(["use", "szob"], "resume active-tid-42");
 }
 
 #[test]
@@ -266,9 +267,11 @@ fn queued_handoff_survives_the_tui_exiting_before_the_launcher_reads_it() {
         thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
-    let queued = command().args(["switch", "fixture", "kept-tid"]).output();
+    let kept_tid = "01940000-0000-7000-8000-000000000001";
+    let discarded_tid = "01940000-0000-7000-8000-000000000002";
+    let queued = command().args(["use", "fixture", kept_tid]).output();
     let competing = command()
-        .args(["switch", "fixture", "discarded-tid"])
+        .args(["use", "fixture", discarded_tid])
         .output();
     let released = fs::write(&exit_gate, "");
     let end = std::time::Instant::now() + Duration::from_secs(3);
@@ -290,7 +293,7 @@ fn queued_handoff_survives_the_tui_exiting_before_the_launcher_reads_it() {
     let competing = competing.unwrap();
     assert!(!competing.status.success());
     assert!(String::from_utf8_lossy(&competing.stderr).contains("already pending"));
-    assert_eq!(fs::read_to_string(trace).unwrap(), "resume kept-tid\n");
+    assert_eq!(fs::read_to_string(trace).unwrap(), format!("resume {kept_tid}\n"));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -718,9 +721,9 @@ fn parent_launcher_survives_sigint_and_fails_closed_on_corrupt_daemon_probe() {
         .status()
         .unwrap();
 
-    // Standalone switch against broken daemon MUST fail closed (not treat daemon as NotRunning!)
+    // Standalone `cdx use` against broken daemon MUST fail closed (not treat daemon as NotRunning!)
     let r = Command::new(ext_bin())
-        .args(["switch", "szob"])
+        .args(["use", "szob"])
         .current_dir(&work_real)
         .env("HOME", &root)
         .env("PREFIX", root.join("usr"))
@@ -1004,4 +1007,147 @@ fn profile_flag_records_provider_and_shares_provider_config_on_named_profiles() 
     }
 
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn use_switches_before_and_during_tui_and_preserves_codex_args() {
+    let root = temp_root("cdx-use-unified");
+    let work = root.join("work");
+    let tmp = root.join("tmp");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&tmp).unwrap();
+    fs::create_dir_all(root.join(".codex")).unwrap();
+
+    let trace = root.join("trace.log");
+    let fake_codex = root.join("usr/bin/codex");
+    fs::create_dir_all(fake_codex.parent().unwrap()).unwrap();
+    fs::write(
+        &fake_codex,
+        format!(
+            "#!/bin/sh\n\
+             printf 'HOME=%s ARGS=%s\\n' \"${{CODEX_HOME:-DEFAULT}}\" \"$*\" >> '{}'\n\
+             if [ \"$1\" = 'login' ] || [ \"$1\" = 'resume' ]; then exit 0; fi\n\
+             if [ \"${{CDX_SHORT_EXIT:-0}}\" = '1' ]; then exit 0; fi\n\
+             trap 'exit 0' TERM\n\
+             sleep 15\n",
+            trace.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(Command::new(ext_bin())
+        .args(["profile", "create", "szob"])
+        .env("HOME", &root)
+        .env("TMPDIR", &tmp)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(ext_bin())
+        .args(["profile", "create", "alt"])
+        .env("HOME", &root)
+        .env("TMPDIR", &tmp)
+        .status()
+        .unwrap()
+        .success());
+
+    // 1. Pre-TUI `cdx use szob` launches directly in szob profile.
+    let pre = Command::new(ext_bin())
+        .args(["use", "szob"])
+        .current_dir(&work)
+        .env("HOME", &root)
+        .env("TMPDIR", &tmp)
+        .env("CODEX_EXT_CODEX_BIN", &fake_codex)
+        .env("CDX_SHORT_EXIT", "1")
+        .env_remove("CODEX_HOME")
+        .env_remove("CODEX_THREAD_ID")
+        .output()
+        .unwrap();
+    assert!(pre.status.success(), "{}", String::from_utf8_lossy(&pre.stderr));
+
+    // 2. Passthrough `cdx use szob login --device-auth` preserves Codex CLI args.
+    let login = Command::new(ext_bin())
+        .args(["use", "szob", "login", "--device-auth"])
+        .current_dir(&work)
+        .env("HOME", &root)
+        .env("TMPDIR", &tmp)
+        .env("CODEX_EXT_CODEX_BIN", &fake_codex)
+        .env_remove("CODEX_HOME")
+        .env_remove("CODEX_THREAD_ID")
+        .output()
+        .unwrap();
+    assert!(login.status.success(), "{}", String::from_utf8_lossy(&login.stderr));
+
+    // 3. Running `cdx` TUI can be switched via `!cdx use szob` (and `--` forces a new window).
+    let mut win = Command::new(ext_bin())
+        .current_dir(&work)
+        .env("HOME", &root)
+        .env("TMPDIR", &tmp)
+        .env("CODEX_EXT_CODEX_BIN", &fake_codex)
+        .env_remove("CODEX_HOME")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let sessions = root.join(".local/state/codex/ext/sessions");
+    let _ = wait_for_session_count(&sessions, 1);
+
+    let force_new = Command::new(ext_bin())
+        .args(["use", "alt", "--"])
+        .current_dir(&work)
+        .env("HOME", &root)
+        .env("TMPDIR", &tmp)
+        .env("CODEX_EXT_CODEX_BIN", &fake_codex)
+        .env("CDX_SHORT_EXIT", "1")
+        .env_remove("CODEX_HOME")
+        .env_remove("CODEX_THREAD_ID")
+        .output()
+        .unwrap();
+    assert!(
+        force_new.status.success(),
+        "{}",
+        String::from_utf8_lossy(&force_new.stderr)
+    );
+    assert!(win.try_wait().unwrap().is_none(), "`--` must not hijack running window");
+
+    // In-TUI `!cdx use szob` switches the running window and resumes CODEX_THREAD_ID.
+    let in_tui = Command::new(ext_bin())
+        .args(["use", "szob"])
+        .current_dir(&work)
+        .env("HOME", &root)
+        .env("TMPDIR", &tmp)
+        .env("CODEX_EXT_CODEX_BIN", &fake_codex)
+        .env_remove("CODEX_HOME")
+        .env("CODEX_THREAD_ID", "tid-tui-77")
+        .output()
+        .unwrap();
+    assert!(
+        in_tui.status.success(),
+        "{}",
+        String::from_utf8_lossy(&in_tui.stderr)
+    );
+    let st = win.wait().unwrap();
+    assert!(st.success());
+
+    let log = fs::read_to_string(&trace).unwrap();
+    let szob_home = root
+        .join(".local/share/codex/manager/profiles/szob/home")
+        .display()
+        .to_string();
+    let alt_home = root
+        .join(".local/share/codex/manager/profiles/alt/home")
+        .display()
+        .to_string();
+    assert!(log.contains(&format!("HOME={szob_home} ARGS=\n")), "{log}");
+    assert!(
+        log.contains(&format!("HOME={szob_home} ARGS=login --device-auth\n")),
+        "{log}"
+    );
+    assert!(log.contains(&format!("HOME={alt_home} ARGS=\n")), "{log}");
+    assert!(
+        log.contains(&format!("HOME={szob_home} ARGS=resume tid-tui-77\n")),
+        "{log}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

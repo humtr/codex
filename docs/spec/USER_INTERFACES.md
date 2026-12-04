@@ -62,7 +62,7 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
 
 ### 2.1 Orthogonal auth and provider model
 
-- **OpenAI OAuth multi-account profiles (`cdx use <acct>`, `!cdx switch <acct>`):**
+- **OpenAI OAuth multi-account profiles (`cdx use <acct>`, `!cdx use <acct>`):**
   Isolate `auth.json` and `app-server-daemon` per profile under
   `$HOME/.local/share/codex/manager/profiles/<NAME>/home` while setting
   `CODEX_SHARED_HOME=$HOME/.codex`, `CODEX_SQLITE_HOME=$HOME/.codex`, and
@@ -87,8 +87,16 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
   create/bind and send its first follow-up. `--model` and `--effort` are explicit
   creation inputs; binding conflicts and unresolved sends fail closed.
 
-### 2.2 Non-PTY launcher & in-TUI `!cdx switch` / `!cdx provider`
+### 2.2 Non-PTY launcher & in-TUI `!cdx use` / `!cdx provider`
 
+- **Unified `cdx use` command:** `cdx use <acct> [TID] [--wait] [--session PID]`
+  unifies pre-TUI account launch/switching and in-TUI `!cdx use <acct>`
+  switching into one command.
+  Passthrough Codex CLI invocations (`cdx use <acct> [CODEX_ARGS...]`, such as
+  `login --device-auth`, `-p <NAME>`, `resume <TID>`, or `-- ...`) launch
+  `codex` directly in the named profile; bare `cdx use <acct>` or switch flags
+  (`[TID] [--wait] [--session PID]`, plus an explicit UUID or in-TUI
+  `[TID]`) follow the live-session / standalone switch path below.
 - **Direct Termux TTY inheritance (zero PTY proxy):** `cdx [use <acct>] [ARGS...]`
   spawns `$PREFIX/bin/codex` inheriting `fd 0/1/2` directly so native Termux
   TTY behavior, `SIGWINCH`, and upstream OSC 52 `/copy` pass through with zero
@@ -106,7 +114,7 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
     `/proc/<pid>/stat` `start_ticks`, `account`, `codex_home`, and `cwd`. Stale
     records whose `(pid, start_ticks)` no longer match a live non-zombie process
     are pruned automatically.
-  - `!cdx switch` / `!cdx provider` matches live sessions by `(CODEX_HOME, cwd)`
+  - `!cdx use` / `!cdx provider` matches live sessions by `(CODEX_HOME, cwd)`
     unless `--session <PID>` is specified. Multiple matching windows fail closed
     (exit `2`) listing every candidate PID.
   - Launching `cdx` with `-p <NAME>` / `--profile <NAME>` (including via
@@ -118,7 +126,7 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
   - Leave `thread_unload_delay_secs` to upstream configuration, preserving
     explicit user settings and `-c` precedence. The launcher and Wrapper
     supply no override.
-  - Before submitting a handoff to parent `cdx`, `!cdx switch` / `!cdx provider`
+  - Before submitting a handoff to parent `cdx`, `!cdx use` / `!cdx provider`
     connects to the current daemon's control socket via
     `crates/codex-daemon-client` (RFC 6455 WebSocket-over-UDS using
     `/proc/self/fd/<dirfd>/...` for Termux `termux-uds-fd35` short paths) and
@@ -155,7 +163,7 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
     on `~/.codex` and leaves the source daemon running.
 - **Standalone shell switch recovery:** When invoked outside a `cdx` parent and
   the source daemon has active turns on an interactive TTY without `--wait`,
-  `cdx switch` prompts `[w] wait / [r] return / [q] cancel` rather than leaving
+  `cdx use` prompts `[w] wait / [r] return / [q] cancel` rather than leaving
   the user stranded. A Codex shell command with no registered launcher fails
   before standalone handling for both commands, since it cannot replace the
   originating TUI.

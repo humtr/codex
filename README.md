@@ -309,7 +309,7 @@ cdx chat <CHAT_ID>                       # resume an already-bound Core thread
 cdx chat <CHAT_ID> --no-launch           # inspect an existing binding without launching TUI
 cdx notify set --enable --events Stop    # configure Termux:API notifications (config.toml Stop / hooks.json extras)
 # Inside Codex TUI (`!` shell):
-!cdx switch szob                         # from a cdx-launched TUI, waits for its own shell turn and resumes the same thread
+!cdx use szob                            # from a cdx-launched TUI, waits for its own shell turn and resumes the same thread
 !cdx provider chatgpt                    # waits for its own shell turn, then opens a new ChatGPT thread in this window
 ```
 

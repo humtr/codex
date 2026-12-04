@@ -360,7 +360,7 @@ pub fn validate_provider_name(paths: &ExtPaths, name: &str) -> Result<(), String
 
 /// Non-PTY parent launcher: inherits Termux TTY fd 0/1/2 directly (zero PTY proxy,
 /// lossless OSC 52 `/copy` and `SIGWINCH`), saves/restores `termios`, and handles
-/// `SIGUSR1` handoff tickets from in-TUI `!cdx switch` / `!cdx provider`.
+/// `SIGUSR1` / mailbox handoff tickets from in-TUI `!cdx use` / `!cdx provider`.
 pub fn run_launcher(
     paths: &ExtPaths,
     initial_target: ProfileTarget,
@@ -675,7 +675,7 @@ pub fn run_switch_command(
             return Ok(2);
         }
         SessionMatch::Exact(parent) => {
-            // In-TUI `!cdx switch` path: pre-flight busy check BEFORE disturbing TUI!
+            // In-TUI `!cdx use` path: pre-flight busy check BEFORE disturbing TUI!
             let parent_home = PathBuf::from(&parent.codex_home);
             let probe =
                 inspect_daemon_for_switch(paths, &parent_home, &cwd, caller_thread.as_deref());
@@ -740,7 +740,7 @@ pub fn run_switch_command(
         SessionMatch::None => {}
     }
 
-    // Standalone shell `cdx switch <acct> [<tid>]`: check old daemon before launching.
+    // Standalone shell `cdx use <acct> [<tid>]`: check old daemon before launching.
     let current_name = effective_current_profile(paths)?;
     let current_target = resolve_profile(paths, &current_name).unwrap_or(ProfileTarget::Default);
     let old_home = current_target.codex_home(paths);
@@ -759,7 +759,8 @@ pub fn run_switch_command(
                 ));
             }
         };
-    let allow_auto_tid = is_openai_compatible_provider(auto_prov.as_deref());
+    let allow_auto_tid =
+        current_target != target && is_openai_compatible_provider(auto_prov.as_deref());
     let resolved_tid = explicit_tid.or(if allow_auto_tid { auto_tid } else { None });
 
     if !busy.is_empty() && current_target != target {
@@ -994,7 +995,7 @@ mod tests {
         };
         create_profile(&paths, "szob").unwrap();
 
-        // Spawn a background thread simulating `!cdx switch szob tid-99` after launcher registers.
+        // Spawn a background thread simulating `!cdx use szob tid-99` after launcher registers.
         let paths_clone = paths.clone();
         let parent_pid = std::process::id();
         let switcher = std::thread::spawn(move || {
