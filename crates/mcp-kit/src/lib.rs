@@ -1883,8 +1883,28 @@ mod tests {
         );
         let fast_elapsed = fast_start.elapsed();
         let (slow_resp, slow_elapsed) = slow_handle.join().unwrap();
-        assert!(fast_resp.contains("\"fast\""), "fast_resp={fast_resp}");
-        assert!(slow_resp.contains("\"slow\""), "slow_resp={slow_resp}");
+        let fast_json: Value =
+            serde_json::from_str(fast_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let slow_json: Value =
+            serde_json::from_str(slow_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(fast_json["id"], 11);
+        assert_eq!(fast_json["result"]["isError"], false);
+        assert!(
+            fast_json["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"fast\""),
+            "fast_json={fast_json}"
+        );
+        assert_eq!(slow_json["id"], 10);
+        assert_eq!(slow_json["result"]["isError"], false);
+        assert!(
+            slow_json["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"slow\""),
+            "slow_json={slow_json}"
+        );
         assert!(
             fast_elapsed < Duration::from_millis(250),
             "fast call blocked behind slow call: fast={fast_elapsed:?} slow={slow_elapsed:?}"
