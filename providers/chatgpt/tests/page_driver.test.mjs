@@ -5383,19 +5383,17 @@ test("native submitted-user echoes anchor hintless hidden context and stream the
     status:"finished_successfully",end_turn:false,metadata:{is_visually_hidden_from_conversation:true}});
   const end={...deliveryTerminal,metadata:{parent_id:context.id}};
   const draft={...end,status:"in_progress",end_turn:false,content:{content_type:"text",parts:["qualified"]}};
-  for (const flagged of [false,true]) {
-    const h=await deliveryProjection(request=>{
-      const echo={...request.messages.at(-1),status:"finished_successfully"};
-      const update={type:"message",message:echo,isInputMessage:true};
-      const input=flagged ? {callbackEnvelope:{message:echo,update}} : echo;
-      return [input,context,draft,end];
-    });
-    assertDeliveryOutput(h,"qualified-final",end.id);
-    assert.deepEqual(h.perUpdate.slice(2).flat().filter(e=>e.item_id==="answer:live")
-      .map(e=>[e.kind,e.text,e.committed]),[
-      ["item_upsert","qualified",false],["item_upsert","qualified-final",false],
-    ]);
-  }
+  const h=await deliveryProjection(request=>{
+    const echo={...request.messages.at(-1),status:"finished_successfully"};
+    const localInput={callbackEnvelope:{message:{...echo,status:"in_progress",metadata:{parent_id:"aaa2-server-root"}},
+      update:{type:"message",message:{...echo,status:"in_progress",metadata:{parent_id:"aaa2-server-root"}},isInputMessage:true}}};
+    return [localInput,echo,context,draft,end];
+  });
+  assertDeliveryOutput(h,"qualified-final",end.id);
+  assert.deepEqual(h.perUpdate.slice(3).flat().filter(e=>e.item_id==="answer:live")
+    .map(e=>[e.kind,e.text,e.committed]),[
+    ["item_upsert","qualified",false],["item_upsert","qualified-final",false],
+  ]);
 });
 
 test("native opaque parent edges fail closed on forks and divergent ancestry", async () => {
@@ -5420,40 +5418,15 @@ test("native revisions cannot erase a forward edge and admit a cycle", async () 
   assert.equal(h.live.assistant_text,"");
 });
 
-test("native fresh-chat server root cannot reappear as a submitted user's child", async () => {
-  const root="3831f7cc-301e-4a02-91e4-89e71d72075d";
+test("native isInputMessage local envelopes are ignored by message evidence while capturing chat_id", async () => {
   const h=await deliveryProjection(request=>{
     const user=request.messages.at(-1);
-    const echo={...user,status:"in_progress",metadata:{parent_id:root}};
-    const update={type:"message",message:echo,isInputMessage:true};
-    return [{callbackEnvelope:{message:echo,update}},
-      {...deliveryTerminal,id:root,metadata:{parent_id:user.id}}];
-  },{graphMessages:[]});
-  assert.equal(h.live.state,"unknown");
-  assert.equal(h.live.detail,"native completion lacks consistent terminal evidence (contradicted:original_parent)");
-  assert.equal(h.live.assistant_text,"");
-});
-
-test("flagged input updates cannot reparent known roots or output evidence", async () => {
-  const root = "3831f7cc-301e-4a02-91e4-89e71d72075d";
-  const system = deliveryMessage(root, {author:{role:"system"},channel:null,
-    metadata:{is_visually_hidden_from_conversation:true}});
-  const flagged = message => ({callbackEnvelope:{message,update:{type:"message",message,isInputMessage:true}}});
-  for (const reason of ["original_parent", "startup_revision", "parent_edge"]) {
-    const h = await deliveryProjection(request => {
-      const user = {...request.messages.at(-1),status:"finished_successfully"};
-      const child = {...system,metadata:{...system.metadata,parent_id:user.id}};
-      if (reason === "original_parent") {
-        return [flagged({...user,metadata:{parent_id:root}}),flagged(child),deliveryTerminal];
-      }
-      if (reason === "startup_revision") return [system,user,flagged(child),deliveryTerminal];
-      return [user,child,flagged({...child,metadata:{...child.metadata,parent_id:root}}),deliveryTerminal];
-    }, {graphMessages:[]});
-    assert.equal(h.live.state,"unknown",reason);
-    assert.equal(h.live.error,"completion_outcome_unknown",reason);
-    assert.equal(h.live.detail,`native completion lacks consistent terminal evidence (contradicted:${reason})`);
-    assert.ok(!h.events.some(e => e.item_kind==="answer" && e.committed),reason);
-  }
+    const localInput={...user,status:"finished_partial_completion",metadata:{parent_id:"aaa2-local-root"}};
+    const update={type:"message",message:localInput,isInputMessage:true};
+    return [{callbackEnvelope:{message:localInput,event:{update,isInputMessage:true},update}},
+      deliveryTerminal];
+  },{graphMessages:[deliveryTerminal]});
+  assertDeliveryOutput(h,"qualified-final",deliveryTerminal.id);
 });
 
 test("native fragment merge parent must match linear placement even without parent hint", async () => {
@@ -5548,17 +5521,17 @@ test("native settlement removes uncommitted progress beyond a new public-user bo
   assert.ok(!h.live.items.some(i=>i.id===commentaryId||i.id===thoughtId));
 });
 
-test("native callback accepts a flagged submitted echo and suppresses an unknown input record", async () => {
+test("native callback ignores flagged input envelopes and qualifies startup from server user echo", async () => {
   const startup=deliveryMessage("flagged-startup",{author:{role:"system"},channel:null,
     status:"finished_successfully",end_turn:false,metadata:{is_visually_hidden_from_conversation:true}});
   const accepted=await deliveryProjection(request=>{
     const user=request.messages.findLast(m=>m.author?.role==="user"&&
       m.metadata?.is_visually_hidden_from_conversation!==true);
     const echo={...user,status:"finished_successfully"};
-    const eventUpdate={type:"message",message:echo,isInputMessage:true};
-    const callbackUpdate={type:"message",message:echo,isInputMessage:true};
+    const eventUpdate={type:"message",message:{...echo,metadata:{parent_id:"aaa2-root"}},isInputMessage:true};
+    const callbackUpdate={type:"message",message:{...echo,metadata:{parent_id:"aaa2-root"}},isInputMessage:true};
     const end={...deliveryTerminal,metadata:{parent_id:user.id}};
-    return [startup,{callbackEnvelope:{message:echo,event:{update:eventUpdate,isInputMessage:true},update:callbackUpdate}},end];
+    return [startup,{callbackEnvelope:{message:eventUpdate.message,event:{update:eventUpdate,isInputMessage:true},update:callbackUpdate}},echo,end];
   });
   assert.equal(accepted.live.state,"settled");
   assert.equal(accepted.live.assistant_text,"qualified-final");
@@ -5627,6 +5600,7 @@ for (const route of ["fresh", "project", "continuation"]) {
     if (route === "fresh") callback.onDecodedEvent({isInputMessage:true,payload:{conversation_id:chat,message:input}});
     else if (continuation) callback.onUpdate({type:"message",conversationId:chat,message:input,isInputMessage:true});
     else deliver(input,true);
+    deliver({...request.messages[0], status:"finished_successfully"});
     if (project) deliver(hiddenSystem("project-context",{parent_id:"",parentId:null}));
     const thought = deliveryMessage("wire-thought", {channel:"analysis",status:"in_progress",
       metadata:{parent_id:project ? "project-context" : input.id},content:{content_type:"thoughts",thoughts:[{summary:"Checking"}]}});
@@ -5817,13 +5791,10 @@ test("completion diagnostics use fixed reason tags and keep contradictory eviden
     ["boundary_mismatch",[incomplete,later]],
     ["contradicted:parent_keys",[{...deliveryTerminal,metadata:{parent_id:marker,parentId:"different"}}]],
     ["contradicted:parent_edge",[cycle,{...deliveryTerminal,metadata:{parent_id:cycle.id}}]],
-    ["contradicted:submitted_input",request=>[{...request.messages[0],metadata:{parent_id:marker}},deliveryTerminal]],
-    ["contradicted:submitted_input",request=>{
-      const message = {...request.messages[0],author:{role:"assistant"},status:"in_progress",
-        metadata:{parent_id:"client-created-root"}};
-      const update = {type:"message",message,isInputMessage:true};
-      return [{callbackEnvelope:{message,update,event:{update,isInputMessage:true}}},deliveryTerminal];
-    }],
+    ["contradicted:submitted_parent",request=>[{...request.messages[0],metadata:{parent_id:marker}},deliveryTerminal]],
+    ["contradicted:submitted_role",request=>[{...request.messages[0],author:{role:"assistant"}},deliveryTerminal]],
+    ["contradicted:submitted_incomplete",request=>[{...request.messages[0],status:"in_progress"},deliveryTerminal]],
+    ["contradicted:submitted_visibility",request=>[{...request.messages[0],metadata:{is_visually_hidden_from_conversation:true}},deliveryTerminal]],
   ];
   for (const [tag,updates,reason] of cases) {
     const h = await deliveryProjection(updates,{reason,graphMessages:[]});

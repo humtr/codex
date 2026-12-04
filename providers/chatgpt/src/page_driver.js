@@ -2220,7 +2220,6 @@
     let contradiction = null;
     let lastOutputId = null;
     let originalUserObserved = false;
-    let observedInputParent = null;
     const orderedAnswers = (entries, liveOnly = false) => Array.from(entries)
       .flatMap(([id, e]) => e.answer && (!liveOnly || e.answer.visibleFinal)
         ? [{ id: `answer:${id}`, msgKey: id, text: e.answer.text }] : []);
@@ -2295,13 +2294,12 @@
     const isMessageCommitted = (msg) =>
       Boolean((typeof msg.status === "string" && msg.status !== "in_progress") || msg.end_turn === true);
 
-    const recordMessage = (msg, isInputMessage = false) => {
+    const recordMessage = (msg) => {
       if (!msg || typeof msg !== "object" || isTerminalTurn(turn)) return;
       const id = typeof msg.id === "string" && msg.id ? msg.id : null;
       const submitted = submittedInputs.get(id);
       const previous = messageEvidence.get(id);
-      const isOriginalParent = id !== null && (id === turn.parentMessageId || id === observedInputParent);
-      if (isInputMessage && !submitted && !isOriginalParent && !startupIds.has(id) && !previous) return;
+      const isOriginalParent = id !== null && id === turn.parentMessageId;
       const metadata = msg.metadata;
       const [snakeParent, camelParent] = [metadata?.parent_id, metadata?.parentId]
         .map(parent => parent === "" ? null : parent ?? null);
@@ -2314,20 +2312,21 @@
       if (submitted) {
         const hiddenDeveloperEcho = submitted.msg.author?.role === "developer" && submitted.msg.metadata?.is_visually_hidden_from_conversation === true &&
           role === "system" && metadata?.is_visually_hidden_from_conversation === true;
-        const firstInput = submitted.index === 0;
-        const predecessor = firstInput ? observedInputParent ?? submitted.predecessor : submitted.predecessor;
-        // The native input envelope can echo the fresh root under its local
-        // sentinel or server UUID. A continuation still has an admitted head.
-        const freshRootAlias = isInputMessage && !chatId && firstInput && observedInputParent === null &&
-          hint !== null && !submittedInputs.has(hint) && !startupIds.has(hint) && !messageEvidence.has(hint) &&
-          (hint === "client-created-root" || /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(hint));
-        const pendingInput = isInputMessage && msg.status === "in_progress" && !messageError(msg);
-        if ((role !== submitted.msg.author?.role && !hiddenDeveloperEcho) || (incompleteMessage(msg) && !pendingInput) ||
-            isPublicUser(msg) !== isPublicUser(submitted.msg) || (id === turn.userMessageId && !isPublicMessage(msg)) ||
-            (hint !== null && hint !== predecessor && !freshRootAlias)) {
-          latchContradiction("submitted_input"); return;
+        if (role !== submitted.msg.author?.role && !hiddenDeveloperEcho) {
+          latchContradiction("submitted_role"); return;
         }
-        if (firstInput) observedInputParent ??= hint;
+        if (incompleteMessage(msg)) {
+          latchContradiction("submitted_incomplete"); return;
+        }
+        if (isPublicUser(msg) !== isPublicUser(submitted.msg)) {
+          latchContradiction("submitted_visibility"); return;
+        }
+        if (id === turn.userMessageId && !isPublicMessage(msg)) {
+          latchContradiction("submitted_hidden"); return;
+        }
+        if (hint !== null && (hint === id || hint !== submitted.predecessor)) {
+          latchContradiction("submitted_parent"); return;
+        }
         if (id === turn.userMessageId) originalUserObserved = true;
         return;
       }
@@ -2363,8 +2362,6 @@
       if (metadata?.is_message_fragment === true && metadata.merged_message_id && metadata.merged_message_id !== parent) {
         latchContradiction("fragment_parent"); return;
       }
-      // Input-marked revisions of output only supply ancestry checks.
-      if (isInputMessage) return;
       let boundaryProof = previous?.boundaryProof ?? null;
       if (previous?.publicUser && !evidence.publicUser) {
         boundaryProof = null;
@@ -2499,8 +2496,8 @@
           if (turn.stopRequest === "requested") void stopSingleTurn(turn, client);
         }
       }
-      if (msg) {
-        recordMessage(msg, isInput);
+      if (!isInput && msg) {
+        recordMessage(msg);
       }
     };
     const observeUsage = (usage) => {
