@@ -41,18 +41,20 @@ fn main() {
         let semantics = match name {
             "selector" => {
                 all(&final_text, &["summary", "detail"])
-                    && lower.contains("unknown")
                     && !final_text.contains("<segmented-control")
+                    && !lower.contains("unavailable")
             }
             "missing_binding" => {
-                all(&final_text, &["metric.label", "metric.value"]) && lower.contains("unavailable")
+                !final_text.contains("<grid")
+                    && !final_text.contains("{metric")
+                    && !lower.contains("unavailable")
             }
             "literal_table" => {
                 all(&final_text, &["Implemented", "6", "|"]) && !final_text.contains("<table")
             }
             "unknown_condition" => {
                 all(&final_text, &["Ready", "Not ready"])
-                    && lower.contains("unknown")
+                    && !lower.contains("unknown condition")
                     && final_text != "ReadyNot ready"
             }
             "known_condition" => final_text.contains("Ready") && !final_text.contains("Not ready"),
@@ -78,12 +80,12 @@ fn main() {
             | "nested_fence" => final_text == input,
             "link_unresolved" => {
                 final_text.contains("Details")
-                    && lower.contains("unavailable")
+                    && !lower.contains("unavailable")
                     && !final_text.contains("](item.url)")
             }
             "display_button" => {
                 final_text.contains("Details")
-                    && lower.contains("static")
+                    && !lower.contains("static;")
                     && !final_text.contains("onClick")
             }
             "cjk_unicode" => {

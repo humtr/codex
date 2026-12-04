@@ -1162,19 +1162,35 @@
   }
 
   function consistentCompletion(evidence, nativeDone = false) {
-    let index = -1, requiresTerminal = false;
+    let lastTerminal = -1, terminalStates = new Set();
+    for (let i = 0; i < evidence.length; i++) {
+      if (evidence[i].terminal) {
+        lastTerminal = i;
+        terminalStates.add(evidence[i].terminal);
+      }
+    }
+    if (terminalStates.size > 1) return { ok: false, reason: "contradictory_terminal" };
+    if (lastTerminal >= 0) {
+      for (let i = lastTerminal + 1; i < evidence.length; i++) {
+        if (!evidence[i].hidden || evidence[i].incomplete) return { ok: false, reason: "post_terminal" };
+      }
+      return { ok: true, state: evidence[lastTerminal].terminal, index: lastTerminal };
+    }
+    let hasToolError = false, hasUnresolved = false;
     for (let i = 0; i < evidence.length; i++) {
       const e = evidence[i];
-      if (index >= 0 && (!e.hidden || e.terminal)) return null;
-      if (e.terminal) index = i;
-      else if (e.incomplete === "completed_tool_error" && index < 0) requiresTerminal = true;
-      else if (e.incomplete) return null;
+      if (e.incomplete === "completed_tool_error") hasToolError = true;
+      else if (e.incomplete) hasUnresolved = true;
     }
-    if (index >= 0) return { state: evidence[index].terminal, index };
+    if (hasUnresolved) return { ok: false, reason: "incomplete_node" };
+    if (hasToolError) return { ok: false, reason: "unterminated_tool_error" };
     // Exact native done supplies end evidence even when the native
     // message omits end_turn, but never resolves an earlier tool error.
     // A recovered graph alone cannot substitute for an explicit terminal.
-    return nativeDone && !requiresTerminal && evidence.some(e => e.assistant) ? { state: "settled", index } : null;
+    if (nativeDone && evidence.some(e => e.assistant)) {
+      return { ok: true, state: "settled", index: -1 };
+    }
+    return { ok: false, reason: evidence.some(e => e.assistant) ? "missing_terminal" : "no_assistant" };
   }
 
   // Both exact-stream settlement and selected-graph recovery use the same
@@ -1186,7 +1202,7 @@
 
   function segmentOutcome(nodes) {
     const proof = consistentCompletion(nodes.map(n => completionEvidence(n.message)));
-    if (!proof) return null;
+    if (!proof.ok) return null;
     const { state, index } = proof;
     const terminal = nodes[index];
     const text = state === "settled" ? boundedAnswerText(nodes.slice(0, index + 1)
@@ -1194,21 +1210,29 @@
     return { state, terminal, text: text ?? "" };
   }
 
-  function originalSegment(conv, origin) {
+  function originalSegment(conv, origin, { allowPrunedParent = false } = {}) {
     if (!origin?.user_message_id || !origin.parent_message_id) return null;
     const fresh = origin.fresh_chat === true;
-    // Only a turn admitted without a conversation can have a client root
-    // replaced by the server. A parent present on another branch still fences.
-    const replacedRoot = fresh && !Object.hasOwn(conv?.mapping ?? {}, origin.parent_message_id);
-    const branch = selectedBranch(conv, replacedRoot ? null : origin.parent_message_id);
+    const parentInGraph = Object.hasOwn(conv?.mapping ?? {}, origin.parent_message_id);
+    const replacedRoot = fresh && !parentInGraph;
+    const prunedParent = allowPrunedParent && !fresh && !parentInGraph;
+    // When parent_message_id exists in the graph, require it on the selected
+    // branch (strict sibling-branch fencing). Only fresh server root replacement
+    // or a settled continuation whose transient hidden parent was pruned may
+    // anchor directly on our globally unique user_message_id.
+    const branch = selectedBranch(conv, (replacedRoot || prunedParent) ? null : origin.parent_message_id);
     if (!branch.reached || (replacedRoot && branch.nodes[0].message != null)) return null;
     const index = branch.nodes.findIndex(n => n.message?.id === origin.user_message_id && isPublicUser(n.message));
     if (index < 1 || incompleteMessage(branch.nodes[index].message)) return null;
-    if (branch.nodes.slice(1, index).some(({ message }) => {
+    if (prunedParent && !branch.nodes.slice(1, index).some(n => isPublicUser(n.message))) return null;
+    if (!prunedParent && branch.nodes.slice(1, index).some(({ message }) => {
       if (incompleteMessage(message)) return true;
       const role = message?.author?.role;
-      if (!replacedRoot) return !["user", "developer"].includes(role);
       const hidden = message?.metadata?.is_visually_hidden_from_conversation === true;
+      if (!replacedRoot) {
+        if (["user", "developer"].includes(role)) return false;
+        return !(allowPrunedParent && !fresh && role === "system" && hidden && message.channel == null && message.end_turn !== true);
+      }
       if (["user", "developer"].includes(role)) return !hidden || isPublicUser(message);
       return role !== "system" || !hidden || message.channel != null || message.end_turn === true;
     })) return null;
@@ -2117,7 +2141,7 @@
       } else {
         let later;
         if (candidate.previous_origin && parentMessageId === candidate.previous_origin.user_message_id) {
-          const original = originalSegment(convRes.json, candidate.previous_origin);
+          const original = originalSegment(convRes.json, candidate.previous_origin, { allowPrunedParent: true });
           if (!original) {
             return preErr({ error: "native_reconciliation_required", detail: "original operation is not confirmed" });
           }
@@ -2261,23 +2285,10 @@
     };
 
     const preserveText = opts.preserve_text === true;
-    const submittedInputs = new Map();
-    for (const [index, msg] of requestPayload.messages.entries())
-      submittedInputs.set(msg.id, { msg, predecessor: requestPayload.messages[index - 1]?.id ?? turn.parentMessageId, index });
-    const trailingSubmittedIds = new Set([turn.userMessageId]);
-    const userInputIndex = submittedInputs.get(turn.userMessageId)?.index ?? -1;
-    for (let i = userInputIndex + 1; i < requestPayload.messages.length; i++) {
-      const msg = requestPayload.messages[i];
-      const input = submittedInputs.get(msg.id);
-      if (!input || !trailingSubmittedIds.has(input.predecessor) || msg.metadata?.is_visually_hidden_from_conversation !== true) break;
-      trailingSubmittedIds.add(msg.id);
-    }
+    const submittedInputs = new Map(requestPayload.messages.map(msg => [msg.id, msg]));
 
     const messageEvidence = new Map();
-    const startupIds = new Set();
     let contradiction = null;
-    let lastOutputId = null;
-    let originalUserObserved = false;
     const orderedAnswers = (entries, liveOnly = false) => Array.from(entries)
       .flatMap(([id, e]) => e.answer && (!liveOnly || e.answer.visibleFinal)
         ? [{ id: `answer:${id}`, msgKey: id, text: e.answer.text }] : []);
@@ -2355,9 +2366,6 @@
     const recordMessage = (msg) => {
       if (!msg || typeof msg !== "object" || isTerminalTurn(turn)) return;
       const id = typeof msg.id === "string" && msg.id ? msg.id : null;
-      const submitted = submittedInputs.get(id);
-      const previous = messageEvidence.get(id);
-      const isOriginalParent = id !== null && id === turn.parentMessageId;
       const metadata = msg.metadata;
       const [snakeParent, camelParent] = [metadata?.parent_id, metadata?.parentId]
         .map(parent => parent === "" ? null : parent ?? null);
@@ -2367,56 +2375,40 @@
       const hint = snakeParent ?? camelParent;
       if (hint !== null && typeof hint !== "string") { latchContradiction("parent_type"); return; }
       const role = msg.author?.role ?? null;
+      const submitted = id ? submittedInputs.get(id) : null;
       if (submitted) {
-        const hiddenDeveloperEcho = submitted.msg.author?.role === "developer" && submitted.msg.metadata?.is_visually_hidden_from_conversation === true &&
+        const hiddenDeveloperEcho = submitted.author?.role === "developer" &&
+          submitted.metadata?.is_visually_hidden_from_conversation === true &&
           role === "system" && metadata?.is_visually_hidden_from_conversation === true;
-        if (role !== submitted.msg.author?.role && !hiddenDeveloperEcho) {
+        if (role !== submitted.author?.role && !hiddenDeveloperEcho) {
           latchContradiction("submitted_role"); return;
         }
-        if (incompleteMessage(msg)) {
-          latchContradiction("submitted_incomplete"); return;
-        }
-        if (isPublicUser(msg) !== isPublicUser(submitted.msg)) {
+        if (incompleteMessage(msg)) { latchContradiction("submitted_incomplete"); return; }
+        if (isPublicUser(msg) !== isPublicUser(submitted)) {
           latchContradiction("submitted_visibility"); return;
         }
         if (id === turn.userMessageId && !isPublicMessage(msg)) {
           latchContradiction("submitted_hidden"); return;
         }
-        if (hint !== null && (hint === id || hint !== submitted.predecessor)) {
-          latchContradiction("submitted_parent"); return;
-        }
-        if (id === turn.userMessageId) originalUserObserved = true;
         return;
       }
       if (!id) { latchContradiction("missing_message_id"); return; }
-      if (isOriginalParent) {
-        if (hint !== null) latchContradiction("original_parent");
+      if (id === turn.parentMessageId) return;
+      if (hint === id) { latchContradiction("self_parent"); return; }
+
+      const previous = messageEvidence.get(id);
+      if (!previous && messageEvidence.size >= 4096) { latchContradiction("evidence_limit"); return; }
+      if (previous && role !== previous.role) { latchContradiction("role_changed"); return; }
+
+      const evidence = completionEvidence(msg);
+      // Hidden system context nodes (project/startup preambles) are benign
+      // bookkeeping; keep them out of assistant turn evidence.
+      if (!previous && role === "system" && evidence.hidden && msg.channel == null &&
+          msg.end_turn !== true && !evidence.incomplete) {
         return;
       }
-      const evidence = completionEvidence(msg);
       const preceding = [];
       for (const entry of messageEvidence) { if (entry[0] === id) break; preceding.push(entry); }
-      const startupCandidate = hint === null && role === "system" && evidence.hidden &&
-        msg.channel == null && msg.status === "finished_successfully" && msg.end_turn !== true &&
-        !evidence.incomplete;
-      if (startupIds.has(id)) { if (!startupCandidate) latchContradiction("startup_revision"); return; }
-      if (!originalUserObserved && messageEvidence.size === 0 && startupCandidate) {
-        if (startupIds.size >= 4096) latchContradiction("evidence_limit"); else startupIds.add(id);
-        return;
-      }
-      if (!originalUserObserved && startupIds.size > 0) { latchContradiction("startup_order"); return; }
-      if (!previous && messageEvidence.size + startupIds.size >= 4096) { latchContradiction("evidence_limit"); return; }
-
-      // Infer placement only for absent hints. A supplied edge must match
-      // the linear ancestry, including the original placement of revisions.
-      const expectedParent = previous?.parent ?? lastOutputId ?? turn.userMessageId;
-      const trailingParent = !previous && lastOutputId === null && trailingSubmittedIds.has(hint);
-      if (hint === id || (!previous && role === "developer" && hint === null) ||
-          (hint !== null && hint !== expectedParent && !trailingParent)) {
-        latchContradiction("parent_edge"); return;
-      }
-      const parent = hint ?? expectedParent;
-      if (previous && role !== previous.role) { latchContradiction("role_changed"); return; }
       let boundaryProof = previous?.boundaryProof ?? null;
       if (previous?.publicUser && !evidence.publicUser) {
         boundaryProof = null;
@@ -2424,25 +2416,21 @@
         const firstPublic = preceding.findIndex(([, entry]) => entry.publicUser);
         const proofPrefix = firstPublic >= 0 ? preceding.slice(0, firstPublic) : preceding;
         const proof = consistentCompletion(proofPrefix.map(([, entry]) => entry), false);
-        boundaryProof = proof?.index >= 0
+        boundaryProof = proof.ok && proof.index >= 0
           ? { id: proofPrefix[proof.index][0], state: proof.state } : null;
       }
       const answerText = publicAnswerText(msg);
       const answer = answerText === null ? null : { text: answerText, visibleFinal: msg.channel === "final" || isMessageCommitted(msg) };
       const answerChanged = previous?.answer?.text !== answer?.text ||
         previous?.answer?.visibleFinal !== answer?.visibleFinal;
-      const entry = { parent, role, ...evidence, boundaryProof, answer };
-      messageEvidence.set(id, entry);
-      if (!previous) lastOutputId = id;
+      messageEvidence.set(id, { role, ...evidence, boundaryProof, answer });
 
       const slice = originalSlice();
       const sliceIndex = slice.findIndex(([key]) => key === id);
-      const priorTerminal = sliceIndex >= 0 && preceding.some(([, value]) => value.terminal);
-      if (turn.admissionGranted && !contradiction && sliceIndex >= 0 &&
-          (!priorTerminal || (msg.author?.role === "assistant" && !isPublicMessage(msg)))) {
+      if (turn.admissionGranted && !contradiction && sliceIndex >= 0) {
         projectMessage(msg, id);
       }
-      if ((answerChanged && ((!isMessageCommitted(msg) && !priorTerminal) || lastLiveAnswer)) ||
+      if ((answerChanged && (!isMessageCommitted(msg) || lastLiveAnswer)) ||
           (previous && previous.publicUser !== evidence.publicUser)) publishAnswerSnapshot();
     };
 
@@ -2677,18 +2665,17 @@
           else if (result?.reason !== "done") reason = "non_done";
           else if (!turn.chatId) reason = "no_chat_id";
           else if (contradiction) reason = `contradicted:${contradiction}`;
-          else if (startupIds.size > 0 && !originalUserObserved) reason = "unobserved_startup_user";
           const entries = [...messageEvidence.entries()];
           const boundaryIdx = entries.findIndex(([, value]) => value.publicUser);
           const laterUser = boundaryIdx >= 0;
           const slice = laterUser ? entries.slice(0, boundaryIdx) : entries;
-          const proof = !reason && consistentCompletion(slice.map(([, value]) => value), !laterUser);
+          const proof = reason ? null : consistentCompletion(slice.map(([, value]) => value), !laterUser);
           const boundary = laterUser ? entries[boundaryIdx][1].boundaryProof : null;
-          if (!reason && laterUser && (!proof || proof.index < 0 || !boundary ||
+          if (!reason && laterUser && (!proof?.ok || proof.index < 0 || !boundary ||
               slice[proof.index][0] !== boundary.id || proof.state !== boundary.state)) reason = "boundary_mismatch";
-          if (!proof || reason) {
+          if (!proof?.ok || reason) {
             turn.finish("unknown", turn.error || { code: "completion_outcome_unknown",
-              detail: `native completion lacks consistent terminal evidence (${reason ?? "inconsistent_slice"})` });
+              detail: `native completion lacks consistent terminal evidence (${reason ?? proof?.reason ?? "inconsistent_slice"})` });
             return;
           }
           if (proof.state === "stopped") {

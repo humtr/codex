@@ -17,14 +17,98 @@ fn value(v: &Value) -> String {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
         Value::Number(s) | Value::String(s) => clean(s),
-        Value::Unknown(s) => format!("[unknown/unavailable: {}]", clean(s)),
-        Value::Array(a) => a.iter().map(value).collect::<Vec<_>>().join(", "),
+        Value::Unknown(_) => String::new(),
+        Value::Array(a) => a
+            .iter()
+            .map(value)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
         Value::Object(o) => o
             .iter()
             .map(|(k, v)| format!("{}: {}", clean(k), value(v)))
             .collect::<Vec<_>>()
             .join(", "),
     }
+}
+
+// Normalize pure-whitespace layout separators between display children so
+// indented markup tags never emit CommonMark 4-space code blocks, while
+// keeping non-whitespace literal text and indented/fenced code verbatim.
+fn collapse_blank_runs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_fence = false;
+    let mut blank_run = 0usize;
+    for line in s.split('\n') {
+        let trimmed = line.trim_start_matches(' ');
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+            blank_run = 0;
+            continue;
+        }
+        if in_fence {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !out.is_empty() && blank_run == 0 {
+                out.push('\n');
+                blank_run = 1;
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+        blank_run = 0;
+    }
+    out.trim_matches('\n').to_owned()
+}
+
+fn render_container_children(ns: &[Node]) -> String {
+    let mut out = String::new();
+    for (idx, n) in ns.iter().enumerate() {
+        match n {
+            Node::Text(t) if t.trim().is_empty() => {
+                if out.is_empty() {
+                    continue;
+                }
+                let newlines = t.bytes().filter(|&b| b == b'\n').count();
+                if newlines >= 2 {
+                    if !out.ends_with("\n\n") {
+                        out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
+                    }
+                } else if newlines == 1 {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                } else if !t.is_empty() && !out.ends_with(['\n', ' ']) {
+                    let next_non_ws = ns[idx + 1..]
+                        .iter()
+                        .any(|m| !matches!(m, Node::Text(s) if s.trim().is_empty()));
+                    if next_non_ws {
+                        out.push(' ');
+                    }
+                }
+            }
+            Node::Text(t) => out.push_str(&clean(t)),
+            Node::Element { .. } => {
+                let rendered = render_node(n);
+                if !rendered.is_empty() {
+                    out.push_str(&rendered);
+                }
+            }
+        }
+    }
+    collapse_blank_runs(&out)
 }
 
 fn attr(a: &Attrs, k: &str) -> String {
@@ -207,7 +291,7 @@ fn layout_table(ns: &[Node]) -> String {
     }
     let mut rows = Vec::new();
     if !collect(ns, &mut rows) || rows.is_empty() {
-        let mut out = "\n**[Table: grouped records; spans/layout unavailable]**\n".to_owned();
+        let mut out = "\n".to_owned();
         records(ns, &mut out, 0);
         out.push('\n');
         return out;
@@ -227,7 +311,7 @@ fn layout_table(ns: &[Node]) -> String {
 fn grid(ns: &[Node]) -> String {
     let items: Vec<_> = ns
         .iter()
-        .filter(|n| !matches!(n,Node::Text(t) if t.trim().is_empty()))
+        .filter(|n| !matches!(n, Node::Text(t) if t.trim().is_empty()))
         .collect();
     if !items.is_empty()
         && items
@@ -241,27 +325,72 @@ fn grid(ns: &[Node]) -> String {
                 let captions = cs
                     .iter()
                     .filter(|c| named(c, "caption"))
-                    .map(|c| body(children(c)))
+                    .map(|c| body(children(c)).trim().to_owned())
+                    .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join(" · ");
                 let rest = cs
                     .iter()
                     .filter(|c| !named(c, "caption"))
                     .map(render_node)
+                    .map(|s| collapse_blank_runs(&s))
+                    .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join(" ");
-                vec![captions, rest.trim().into()]
+                vec![captions, rest]
             })
             .collect::<Vec<_>>();
         table(&["항목".into(), "내용".into()], &rows)
     } else {
-        grouped(ns, "\n\n")
+        let parts: Vec<String> = items
+            .into_iter()
+            .map(render_node)
+            .map(|s| collapse_blank_runs(&s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}\n", parts.join("\n\n"))
+        }
+    }
+}
+
+fn row_group(ns: &[Node]) -> String {
+    let parts: Vec<String> = ns
+        .iter()
+        .map(render_node)
+        .map(|s| collapse_blank_runs(&s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    if parts.iter().all(|p| !p.contains('\n')) {
+        return parts.join(" · ");
+    }
+    // Flatten compact 2-line label/value cards when placed side-by-side in a row.
+    let compact: Option<Vec<String>> = parts
+        .iter()
+        .map(|p| {
+            let lines: Vec<&str> = p.lines().filter(|l| !l.trim().is_empty()).collect();
+            if lines.len() <= 2 && p.len() <= 120 && !p.contains("```") {
+                Some(lines.join(": "))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if let Some(flat) = compact {
+        flat.join(" · ")
+    } else {
+        format!("\n{}\n", parts.join("\n\n"))
     }
 }
 
 fn chart(a: &Attrs) -> String {
     let Some(content) = get(a, "content") else {
-        return "[Chart unavailable: missing content]".into();
+        return String::new();
     };
     let o = object(content);
     let x = get(o, "xKey")
@@ -272,12 +401,12 @@ fn chart(a: &Attrs) -> String {
         })
         .unwrap_or_default();
     if get(o, "series").is_some_and(|v| !matches!(v, Value::Array(_))) {
-        return format!("[Chart unavailable: malformed series; {}]", value(content));
+        return value(content);
     }
     let series = array(get(o, "series"));
     let data = array(get(o, "data"));
     if x.is_empty() || data.is_empty() || (series.is_empty() && get(o, "valueKey").is_none()) {
-        return format!("[Chart unavailable: {}]", value(content));
+        return value(content);
     }
     let mut keys = Vec::new();
     let mut header = vec![get(o, "xAxisLabel").map(value).unwrap_or_else(|| x.clone())];
@@ -285,7 +414,7 @@ fn chart(a: &Attrs) -> String {
     for s in series {
         let p = object(s);
         if !matches!(s, Value::Object(_)) {
-            return format!("[Chart unavailable: malformed series; {}]", value(content));
+            return value(content);
         }
         let key = get(p, "dataKey")
             .or_else(|| get(o, "valueKey"))
@@ -295,7 +424,7 @@ fn chart(a: &Attrs) -> String {
             })
             .unwrap_or_default();
         if key.is_empty() {
-            return format!("[Chart unavailable: {}]", value(content));
+            return value(content);
         }
         header.push(get(p, "label").map(value).unwrap_or_else(|| key.clone()));
         keys.push(key);
@@ -303,10 +432,10 @@ fn chart(a: &Attrs) -> String {
     }
     if keys.is_empty() {
         let Some(Value::String(key)) = get(o, "valueKey") else {
-            return format!("[Chart unavailable: {}]", value(content));
+            return value(content);
         };
         if key.is_empty() {
-            return format!("[Chart unavailable: {}]", value(content));
+            return value(content);
         }
         let key = key.clone();
         header.push(key.clone());
@@ -316,18 +445,22 @@ fn chart(a: &Attrs) -> String {
     let mut rows = Vec::new();
     for d in data {
         let p = object(d);
-        let mut r = vec![get(p, &x).map(value).unwrap_or_else(|| "[missing]".into())];
+        let mut r = vec![get(p, &x).map(value).unwrap_or_else(|| "—".into())];
         for (k, (prefix, suffix)) in keys.iter().zip(&specs) {
             r.push(match get(p, k) {
                 Some(Value::Number(n)) => format!("{}{}{}", prefix, clean(n), suffix),
                 Some(v) => value(v),
-                None => "[missing]".into(),
+                None => "—".into(),
             });
         }
-        // Preserve supplied fields not named by a series, e.g. reference bands.
         rows.push(r);
     }
-    let mut out = format!("\n**[Chart: {}]**\n", attr(o, "chartType"));
+    let chart_type = attr(o, "chartType");
+    let mut out = if chart_type.is_empty() {
+        String::new()
+    } else {
+        format!("\n**Chart ({chart_type})**\n")
+    };
     out.push_str(&table(&header, &rows));
     for k in [
         "axisLabel",
@@ -369,78 +502,95 @@ fn chart(a: &Attrs) -> String {
     out
 }
 
-fn control(name: &str, a: &Attrs, ns: &[Node]) -> String {
-    let mut fields = Vec::new();
-    for key in [
-        "label",
-        "name",
-        "placeholder",
-        "value",
-        "defaultValue",
-        "checked",
-        "defaultChecked",
-        "min",
-        "max",
-        "step",
-        "marks",
-        "options",
-        "activeIndex",
-        "defaultIndex",
-        "disabled",
-        "required",
-    ] {
-        if let Some(v) = get(a, key) {
-            fields.push(format!("{key}: {}", value(v)));
-        }
-    }
-    let b = grouped(ns, " · ");
+fn control(_name: &str, a: &Attrs, ns: &[Node]) -> String {
+    let b = collapse_blank_runs(&grouped(ns, " · "));
     if !b.is_empty() {
-        fields.insert(0, b);
+        return b;
     }
-    format!(
-        "[{name}: static; interaction unavailable{}]",
-        if fields.is_empty() {
-            String::new()
-        } else {
-            format!("; {}", fields.join("; "))
+    if let Some(Value::Array(opts)) = get(a, "options") {
+        let labels: Vec<String> = opts
+            .iter()
+            .filter_map(|o| match o {
+                Value::Object(fields) => get(fields, "label")
+                    .or_else(|| get(fields, "value"))
+                    .map(value)
+                    .filter(|s| !s.is_empty()),
+                other => {
+                    let s = value(other);
+                    (!s.is_empty()).then_some(s)
+                }
+            })
+            .collect();
+        if !labels.is_empty() {
+            return labels.join(" · ");
         }
-    )
+    }
+    let min = attr(a, "min");
+    let max = attr(a, "max");
+    let cur = ["value", "defaultValue"]
+        .into_iter()
+        .map(|k| attr(a, k))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    if !min.is_empty() && !max.is_empty() {
+        return if cur.is_empty() {
+            format!("{min}–{max}")
+        } else {
+            format!("{cur} ({min}–{max})")
+        };
+    }
+    for key in ["label", "value", "defaultValue", "placeholder", "name"] {
+        let v = attr(a, key);
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    String::new()
 }
 
 fn diagram(ns: &[Node]) -> String {
-    fn collect(ns: &[Node], labels: &mut Vec<String>, geometry: &mut bool) {
+    fn collect(ns: &[Node], labels: &mut Vec<String>) {
         for n in ns {
             if let Node::Element {
                 name, children: cs, ..
             } = n
             {
                 if matches!(name.as_str(), "text" | "title" | "desc") {
-                    labels.push(body(cs));
-                } else {
-                    if super::svg_tag(name) {
-                        *geometry = true;
+                    let s = body(cs).trim().to_owned();
+                    if !s.is_empty() && labels.last().map(String::as_str) != Some(&s) {
+                        labels.push(s);
                     }
-                    collect(cs, labels, geometry);
+                } else {
+                    collect(cs, labels);
                 }
             } else if let Node::Text(t) = n {
-                if !t.trim().is_empty() {
-                    labels.push(clean(t));
+                let s = clean(t).trim().to_owned();
+                if !s.is_empty() && labels.last().map(String::as_str) != Some(&s) {
+                    labels.push(s);
                 }
             }
         }
     }
     let mut labels = Vec::new();
-    let mut geometry = false;
-    collect(ns, &mut labels, &mut geometry);
-    format!(
-        "\n> **[Diagram]** {}{}\n",
-        labels.join(" · "),
-        if geometry || labels.is_empty() {
-            " [visual geometry unavailable]"
-        } else {
-            ""
-        }
-    )
+    collect(ns, &mut labels);
+    if labels.is_empty() {
+        return String::new();
+    }
+    format!("\n> {}\n", labels.join(" · "))
+}
+
+fn icon_symbol(name: &str) -> &'static str {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "arrow-down" | "chevron-down" => "↓",
+        "arrow-up" | "chevron-up" => "↑",
+        "arrow-right" | "chevron-right" => "→",
+        "arrow-left" | "chevron-left" => "←",
+        "check" | "check-circle" | "check-circle-2" => "✓",
+        "alert" | "alert-triangle" | "alert-circle" | "warning" => "⚠",
+        "x" | "x-circle" | "close" => "✕",
+        "info" => "ℹ",
+        _ => "",
+    }
 }
 
 pub(super) fn render_node(node: &Node) -> String {
@@ -463,17 +613,9 @@ pub(super) fn render_node(node: &Node) -> String {
         }
     };
     match name.as_str() {
-        "MemoryCite" => "[Memory reference unavailable]".into(),
-        "spacer" => String::new(),
+        "MemoryCite" | "FileCite" | "Cite" | "FollowUp" | "favicon" | "spacer" => String::new(),
         "divider" => "\n\n---\n\n".into(),
-        "icon" => {
-            let s = attr(a, "name");
-            if s.is_empty() {
-                "[icon unavailable]".into()
-            } else {
-                format!("[icon: {s}]")
-            }
-        }
+        "icon" => icon_symbol(&attr(a, "name")).into(),
         "title" | "bold" => format!("**{}**", label()),
         "caption" | "italic" => format!("*{}*", label()),
         "text" if attr(a, "color") == "secondary" => {
@@ -524,26 +666,26 @@ pub(super) fn render_node(node: &Node) -> String {
                     );
                 }
             }
-            format!(
-                "{title} [link unavailable{}]",
-                url.map(|v| format!(": {}", value(v).replace('[', "\\[").replace(']', "\\]")))
-                    .unwrap_or_default()
-            )
+            title
         }
-        "row" => grouped(ns, " · "),
+        "row" => row_group(ns),
         "grid" => grid(ns),
         "grid-item" | "col" | "flow" | "flow-item" | "card" | "box" | "carousel-item" => {
             let title = attr(a, "title");
-            let s = b();
-            format!(
-                "\n{}{}\n",
-                if title.is_empty() {
-                    String::new()
-                } else {
-                    format!("**{title}**\n")
-                },
-                s.trim_matches('\n')
-            )
+            let s = render_container_children(ns);
+            if title.is_empty() && s.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n{}{}\n",
+                    if title.is_empty() {
+                        String::new()
+                    } else {
+                        format!("**{title}**\n")
+                    },
+                    s
+                )
+            }
         }
         "list" => grouped(ns, "\n"),
         "radio-group" | "carousel" => control(name, a, ns),
@@ -555,15 +697,7 @@ pub(super) fn render_node(node: &Node) -> String {
                 Some(Value::Bool(false)) | None => " ",
                 _ => "?",
             };
-            format!(
-                "- [{mark}] {} [static; interaction unavailable{}]\n",
-                label(),
-                if mark == "?" {
-                    format!("; {}", v.map(value).unwrap_or_default())
-                } else {
-                    String::new()
-                }
-            )
+            format!("- [{mark}] {}\n", label())
         }
         "table" => layout_table(ns),
         "table-section" | "table-row" | "table-cell" => grouped(ns, " · "),
@@ -571,8 +705,8 @@ pub(super) fn render_node(node: &Node) -> String {
         "svg" => diagram(ns),
         "math" => {
             let s = get(a, "value").map(value).unwrap_or_else(b);
-            if matches!(get(a, "value"), Some(Value::Unknown(_))) {
-                s
+            if s.is_empty() {
+                String::new()
             } else if matches!(get(a, "block"), Some(Value::Bool(true))) {
                 format!("\n$$\n{s}\n$$\n")
             } else {
@@ -582,28 +716,21 @@ pub(super) fn render_node(node: &Node) -> String {
         "button" | "slider" | "segmented-control" | "select" | "input" | "textarea" | "radio"
         | "date-picker" | "form" | "pressable" | "popover" | "popover-trigger"
         | "popover-content" => control(name, a, ns),
+        // Do-no-harm default for any unknown or future display element: preserve
+        // rendered children cleanly without injecting bracketed placeholder noise.
         _ => {
-            let fields = a
-                .iter()
-                .filter(|(k, _)| {
-                    !matches!(
-                        k.as_str(),
-                        "onClick" | "onChange" | "onSubmit" | "onHover" | "id"
-                    )
-                })
-                .map(|(k, v)| format!("{}: {}", clean(k), value(v)))
-                .collect::<Vec<_>>()
-                .join("; ");
-            format!(
-                "[{} unavailable{}]{}",
-                clean(name),
-                if fields.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {fields}")
-                },
-                b()
-            )
+            let inner = render_container_children(ns);
+            if !inner.is_empty() {
+                inner
+            } else {
+                for key in ["title", "label", "text"] {
+                    let v = attr(a, key);
+                    if !v.is_empty() {
+                        return v;
+                    }
+                }
+                String::new()
+            }
         }
     }
 }
@@ -633,16 +760,15 @@ mod tests {
         for (input, expected) in [
             (
                 r#"<radio-group value="b"><radio value="a">A</radio><radio value="b">B</radio></radio-group>"#,
-                vec!["radio-group: static", "value: b", "value: a", "A", "B"],
+                vec!["A", "B"],
             ),
             (
                 r#"<carousel activeIndex={1}><carousel-item>First</carousel-item><carousel-item>Second</carousel-item></carousel>"#,
-                vec!["carousel: static", "activeIndex: 1", "First", "Second"],
+                vec!["First", "Second"],
             ),
             (
                 r#"<table><table-section header><table-row><table-cell colSpan={2}>Heading</table-cell></table-row><table-row><table-cell>Subhead</table-cell></table-row></table-section><table-row label="Record" labelColSpan={2}><table-cell rowSpan={2}>Value</table-cell></table-row></table>"#,
                 vec![
-                    "grouped records",
                     "header: true",
                     "colSpan: 2",
                     "Heading",
@@ -653,13 +779,25 @@ mod tests {
                     "Value",
                 ],
             ),
-            ("<MemoryCite />", vec!["Memory reference unavailable"]),
         ] {
             let out = project(input);
+            assert!(
+                !out.contains("unavailable") && !out.contains("static;"),
+                "leaked bracket placeholder: {out}"
+            );
             for part in expected {
                 assert!(out.contains(part), "missing {part}: {out}");
             }
         }
+        // Invisible citation/icon metadata chips render cleanly without bracket leaks.
+        assert_eq!(project("보류한다.<MemoryCite />"), "보류한다.");
+        assert_eq!(project("<icon name=\"arrow-down\" />"), "↓");
+        assert_eq!(project("<icon name=\"unlink\" />"), "");
+        // Recognized non-specialized display elements pass children through cleanly (do-no-harm).
+        assert_eq!(
+            project("<MapWidgetV2 tone=\"info\"><bold>Safe</bold></MapWidgetV2>"),
+            "**Safe**"
+        );
     }
 
     #[test]
@@ -669,7 +807,7 @@ mod tests {
             r#"<Chart content={{"nameKey":"name","valueKey":"count","series":"broken","data":[{"name":"A","count":42}]}}/>"#,
         );
         assert!(
-            out.contains("unavailable") && out.contains("broken") && out.contains("42"),
+            !out.contains("[Chart unavailable") && out.contains("broken") && out.contains("42"),
             "{out}"
         );
     }
@@ -729,7 +867,7 @@ mod tests {
             "| A | -2 kg |",
             "| B | 0 kg |",
             "| C | null |",
-            "| D | [missing] |",
+            "| D | — |",
         ] {
             assert!(out.contains(expected), "{out}");
         }
@@ -745,11 +883,20 @@ mod tests {
             ],
         );
         assert!(render_node(&e("table", vec![], vec![row])).contains("| A\\|B | 6 |"));
+        // Container indentation (4-6 spaces) is stripped outside fenced code blocks so
+        // nested KPI cards never degrade into CommonMark indented code blocks.
         let out = super::super::render_for_codex_tui(
-            "<box>\n    | Item | Count |\n    |---|---:|\n    | Done | 6 |\n\n    code\n</box>",
+            "<grid><card><col>\n      <caption >Wrapper 진단</caption>\n      <bold>Healthy</bold>\n      <italic>ok</italic>\n</col></card></grid>",
         );
-        assert!(out.contains("\n| Item | Count |\n|---|---:|\n| Done | 6 |"));
-        assert!(out.contains("\n    code\n"));
+        assert!(
+            out.contains("*Wrapper 진단*\n**Healthy**\n*ok*") && !out.contains("    **Healthy**"),
+            "{out:?}"
+        );
+        let fenced = super::super::render_for_codex_tui(
+            "<box>\n    | Item | Count |\n    |---|---:|\n    | Done | 6 |\n\n```text\n    code\n```\n</box>",
+        );
+        assert!(fenced.contains("| Item | Count |\n|---|---:|\n| Done | 6 |"));
+        assert!(fenced.contains("\n    code\n"));
     }
     #[test]
     fn static_and_safe_links() {
@@ -758,7 +905,7 @@ mod tests {
             vec![("onClick", Value::Unknown("callback".into()))],
             vec![t("Details")],
         ));
-        assert!(out.contains("Details") && out.contains("static") && !out.contains("callback"));
+        assert!(out == "Details" && !out.contains("callback") && !out.contains("static;"));
         let out = render_node(&e(
             "Link",
             vec![
@@ -767,7 +914,7 @@ mod tests {
             ],
             vec![],
         ));
-        assert!(out.contains("unavailable") && !out.contains("](item.url)"));
+        assert!(out == "Details" && !out.contains("](item.url)") && !out.contains("unavailable"));
         let out = render_node(&e("Link", vec![("url", s("javascript:alert(1)"))], vec![]));
         assert!(!out.contains("]("));
         assert_eq!(render_node(&t("a\x1b[31m\x07b")), "a[31mb");
@@ -782,21 +929,27 @@ mod tests {
                 e("text", vec![], vec![t("Turn Assembly")]),
             ],
         );
-        assert!(render_node(&d).contains("> **[Diagram]** AppHost · Turn Assembly"));
+        let rendered_d = render_node(&d);
+        assert!(
+            rendered_d.contains("> AppHost · Turn Assembly")
+                && !rendered_d.contains("unavailable")
+                && !rendered_d.contains("[Diagram]"),
+            "{rendered_d}"
+        );
         assert_eq!(
             render_node(&e("math", vec![("value", s("x^2"))], vec![])),
             "$x^2$"
         );
-        assert!(render_node(&e(
+        let sl = render_node(&e(
             "slider",
             vec![
                 ("min", Value::Number("0".into())),
                 ("value", Value::Unknown("idx".into())),
-                ("max", Value::Number("3".into()))
+                ("max", Value::Number("3".into())),
             ],
-            vec![]
-        ))
-        .contains("unknown"));
+            vec![],
+        ));
+        assert_eq!(sl, "0–3");
         assert!(render_node(&e(
             "checkbox",
             vec![("checked", Value::Bool(true))],

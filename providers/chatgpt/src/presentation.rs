@@ -36,11 +36,20 @@ fn append_nodes(out: &mut Vec<Node>, nodes: Vec<Node>) {
 
 type Locals = Vec<(String, Value)>;
 
+fn plain_fallback(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
 pub fn render_for_codex_tui(input: &str) -> String {
-    project(input, false)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| project(input, false)))
+        .unwrap_or_else(|_| plain_fallback(input))
 }
 pub fn render_stream_prefix(input: &str) -> String {
-    project(input, true)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| project(input, true)))
+        .unwrap_or_else(|_| plain_fallback(input))
 }
 
 fn project(input: &str, streaming: bool) -> String {
@@ -357,40 +366,62 @@ fn eval_bounded(s: &str, locals: &Locals, depth: usize, budget: &mut usize) -> V
         }
         return Value::Object(fields);
     }
+    if s.starts_with('`') && s.ends_with('`') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::new();
+        let mut rest = inner;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("${") {
+                let Some(end) = balanced(&rest[1..]) else {
+                    return unknown();
+                };
+                let expr = after[..end - 2].trim();
+                let val = eval_bounded(expr, locals, depth + 1, budget);
+                if matches!(val, Value::Unknown(_)) {
+                    return unknown();
+                }
+                out.push_str(&value_text(val));
+                rest = &rest[1 + end..];
+            } else if let Some(ch) = rest.chars().next() {
+                if ch == '\\' && rest.len() > 1 {
+                    let next = rest[1..].chars().next().unwrap();
+                    out.push(match next {
+                        'n' => '\n',
+                        't' => '\t',
+                        other => other,
+                    });
+                    rest = &rest[1 + next.len_utf8()..];
+                } else {
+                    out.push(ch);
+                    rest = &rest[ch.len_utf8()..];
+                }
+            }
+        }
+        return Value::String(out);
+    }
     if s.starts_with('(') && balanced(s) == Some(s.len()) {
         return eval_bounded(&s[1..s.len() - 1], locals, depth + 1, budget);
     }
-    // Only a single unambiguous top-level operation is interpreted. Do not
-    // approximate JS coercion, precedence, associativity or object identity.
-    let mut operation = None;
-    let mut i = 0;
-    while i < s.len() {
-        let rest = &s[i..];
-        let c = rest.chars().next().unwrap();
-        let skip = match c {
-            '"' | '\'' => quoted(rest).map(|(n, _)| n),
-            '{' | '[' | '(' => balanced(rest),
-            _ => None,
+    // Safe bounded ternary (`cond ? a : b`) at top level.
+    if let Some((q, c)) = find_top_level_ternary(s) {
+        return match eval_bounded(s[..q].trim(), locals, depth + 1, budget) {
+            Value::Bool(true) => eval_bounded(s[q + 1..c].trim(), locals, depth + 1, budget),
+            Value::Bool(false) => eval_bounded(s[c + 1..].trim(), locals, depth + 1, budget),
+            _ => unknown(),
         };
-        if let Some(n) = skip {
-            i += n;
-            continue;
-        }
-        if let Some(op) = [" === ", " !== ", " + ", " - ", " * ", " / "]
-            .into_iter()
-            .find(|op| rest.starts_with(op))
-        {
-            if operation.replace((i, op)).is_some() {
-                return unknown();
-            }
-            i += op.len();
-        } else {
-            i += c.len_utf8();
-        }
     }
-    if let Some((i, op)) = operation {
-        let a = eval_bounded(&s[..i], locals, depth + 1, budget);
-        let b = eval_bounded(&s[i + op.len()..], locals, depth + 1, budget);
+    // Bounded left-associative binary precedence: ||, &&, ===/!==/<=/</>=/>, +/-, *//.
+    if let Some((i, op)) = find_lowest_binary_op(s) {
+        let a = eval_bounded(s[..i].trim(), locals, depth + 1, budget);
+        let b = eval_bounded(s[i + op.len()..].trim(), locals, depth + 1, budget);
+        if matches!(op, " || " | " && ") {
+            return match (a, b) {
+                (Value::Bool(a), Value::Bool(b)) => {
+                    Value::Bool(if op == " && " { a && b } else { a || b })
+                }
+                _ => unknown(),
+            };
+        }
         if matches!(op, " === " | " !== ") {
             let equal = match (&a, &b) {
                 (Value::Unknown(_) | Value::Array(_) | Value::Object(_), _)
@@ -401,6 +432,33 @@ fn eval_bounded(s: &str, locals: &Locals, depth: usize, budget: &mut usize) -> V
                 _ => a == b,
             };
             return Value::Bool(equal == (op == " === "));
+        }
+        if matches!(op, " < " | " <= " | " > " | " >= ") {
+            if let (Value::Number(a), Value::Number(b)) = (&a, &b) {
+                if let (Ok(a), Ok(b)) = (a.parse::<f64>(), b.parse::<f64>()) {
+                    return Value::Bool(match op {
+                        " < " => a < b,
+                        " <= " => a <= b,
+                        " > " => a > b,
+                        _ => a >= b,
+                    });
+                }
+            }
+            return unknown();
+        }
+        if op == " + " {
+            match (&a, &b) {
+                (Value::String(sa), Value::String(sb)) => {
+                    return Value::String(format!("{sa}{sb}"))
+                }
+                (Value::String(sa), Value::Number(nb)) => {
+                    return Value::String(format!("{sa}{nb}"))
+                }
+                (Value::Number(na), Value::String(sb)) => {
+                    return Value::String(format!("{na}{sb}"))
+                }
+                _ => {}
+            }
         }
         if let (Value::Number(a), Value::Number(b)) = (a, b) {
             if let (Ok(a), Ok(b)) = (a.parse::<f64>(), b.parse::<f64>()) {
@@ -422,19 +480,81 @@ fn eval_bounded(s: &str, locals: &Locals, depth: usize, budget: &mut usize) -> V
             return Value::Bool(!b);
         }
     }
+    if let Some(inner) = s
+        .strip_prefix("Math.")
+        .and_then(|r| r.strip_suffix(')'))
+        .and_then(|r| r.split_once('('))
+    {
+        let (func, args_str) = inner;
+        let args: Vec<Value> = split_top(args_str, ',')
+            .into_iter()
+            .map(|a| eval_bounded(a.trim(), locals, depth + 1, budget))
+            .collect();
+        let nums: Option<Vec<f64>> = args
+            .iter()
+            .map(|v| match v {
+                Value::Number(n) => n.parse::<f64>().ok(),
+                _ => None,
+            })
+            .collect();
+        if let Some(ns) = nums {
+            let out = match (func, ns.as_slice()) {
+                ("round", [x]) => Some(x.round()),
+                ("floor", [x]) => Some(x.floor()),
+                ("ceil", [x]) => Some(x.ceil()),
+                ("abs", [x]) => Some(x.abs()),
+                ("min", [a, b]) => Some(a.min(*b)),
+                ("max", [a, b]) => Some(a.max(*b)),
+                _ => None,
+            };
+            if let Some(v) = out.filter(|v| v.is_finite()) {
+                return Value::Number(if v.fract() == 0.0 && v.abs() < 1e15 {
+                    format!("{}", v as i64)
+                } else {
+                    v.to_string()
+                });
+            }
+        }
+        return unknown();
+    }
+    if let Some((receiver, digits_s)) = s.strip_suffix(')').and_then(|r| r.rsplit_once(".toFixed("))
+    {
+        if let Ok(digits) = digits_s.trim().parse::<usize>() {
+            if digits <= 6 {
+                if let Value::Number(number) = eval_bounded(receiver, locals, depth + 1, budget) {
+                    if let Ok(n) = number.parse::<f64>() {
+                        if n.is_finite() {
+                            return Value::String(format!("{n:.digits$}"));
+                        }
+                    }
+                }
+            }
+        }
+        return unknown();
+    }
     if let Some(receiver) = s.strip_suffix(".toLocaleString()") {
         if let Value::Number(number) = eval_bounded(receiver, locals, depth + 1, budget) {
-            if let Ok(n) = number.parse::<i64>() {
-                if n.unsigned_abs() <= 9_007_199_254_740_991 {
-                    let digits = n.unsigned_abs().to_string();
-                    let mut formatted = if n < 0 { "-".to_owned() } else { String::new() };
-                    for (i, digit) in digits.chars().enumerate() {
-                        if i > 0 && (digits.len() - i) % 3 == 0 {
-                            formatted.push(',');
+            if let Ok(n) = number.parse::<f64>() {
+                if n.is_finite() && n.abs() <= 9_007_199_254_740_991.0 {
+                    let sign = if n < 0.0 { "-" } else { "" };
+                    let abs_s = number.trim().trim_start_matches(['-', '+']);
+                    let (int_part, frac_part) = abs_s
+                        .split_once('.')
+                        .map_or((abs_s, None), |(a, b)| (a, Some(b)));
+                    if !int_part.is_empty() && int_part.bytes().all(|b| b.is_ascii_digit()) {
+                        let mut formatted = String::from(sign);
+                        for (i, digit) in int_part.chars().enumerate() {
+                            if i > 0 && (int_part.len() - i) % 3 == 0 {
+                                formatted.push(',');
+                            }
+                            formatted.push(digit);
                         }
-                        formatted.push(digit);
+                        if let Some(frac) = frac_part {
+                            formatted.push('.');
+                            formatted.push_str(frac);
+                        }
+                        return Value::String(formatted);
                     }
-                    return Value::String(formatted);
                 }
             }
         }
@@ -484,12 +604,85 @@ fn eval_bounded(s: &str, locals: &Locals, depth: usize, budget: &mut usize) -> V
     unknown()
 }
 
+fn find_top_level_ternary(s: &str) -> Option<(usize, usize)> {
+    let mut i = 0;
+    let mut q_pos = None;
+    let mut nested = 0usize;
+    while i < s.len() {
+        let rest = &s[i..];
+        let c = rest.chars().next().unwrap();
+        let skip = match c {
+            '"' | '\'' => quoted(rest).map(|(n, _)| n),
+            '{' | '[' | '(' => balanced(rest),
+            _ => None,
+        };
+        if let Some(n) = skip {
+            i += n;
+            continue;
+        }
+        if rest.starts_with(" ? ") {
+            if q_pos.is_none() {
+                q_pos = Some(i + 1);
+            } else {
+                nested += 1;
+            }
+            i += 3;
+        } else if rest.starts_with(" : ") && q_pos.is_some() {
+            if nested == 0 {
+                return Some((q_pos.unwrap(), i + 1));
+            }
+            nested -= 1;
+            i += 3;
+        } else {
+            i += c.len_utf8();
+        }
+    }
+    None
+}
+
+fn find_lowest_binary_op(s: &str) -> Option<(usize, &'static str)> {
+    const PRECEDENCE: &[&[&str]] = &[
+        &[" || "],
+        &[" && "],
+        &[" === ", " !== ", " <= ", " >= ", " < ", " > "],
+        &[" + ", " - "],
+        &[" * ", " / "],
+    ];
+    for ops in PRECEDENCE {
+        let mut last = None;
+        let mut i = 0;
+        while i < s.len() {
+            let rest = &s[i..];
+            let c = rest.chars().next().unwrap();
+            let skip = match c {
+                '"' | '\'' => quoted(rest).map(|(n, _)| n),
+                '{' | '[' | '(' => balanced(rest),
+                _ => None,
+            };
+            if let Some(n) = skip {
+                i += n;
+                continue;
+            }
+            if let Some(&op) = ops.iter().find(|&&op| rest.starts_with(op)) {
+                last = Some((i, op));
+                i += op.len();
+            } else {
+                i += c.len_utf8();
+            }
+        }
+        if last.is_some() {
+            return last;
+        }
+    }
+    None
+}
+
 fn value_text(v: Value) -> String {
     match v {
         Value::Null => "null".into(),
         Value::Bool(v) => v.to_string(),
         Value::Number(v) | Value::String(v) => v,
-        Value::Unknown(v) => format!("[Unavailable: {v}]"),
+        Value::Unknown(_) => String::new(),
         Value::Array(v) => format!(
             "[{}]",
             v.into_iter().map(value_text).collect::<Vec<_>>().join(", ")
@@ -609,7 +802,9 @@ enum Context {
     Svg,
 }
 
-const UNAVAILABLE: &str = "[Presentation unavailable]";
+// Malformed display constructs are stripped quietly without injecting English
+// placeholder brackets into user-visible prose.
+const UNAVAILABLE: &str = "";
 
 fn directive(s: &str) -> &str {
     s.strip_prefix('{')
@@ -1436,9 +1631,6 @@ impl<'a> Parser<'a> {
                 .saturating_sub(body_end - body_start - branch.len());
         }
         self.locals.truncate(saved);
-        if !known {
-            result.insert(0, Node::Text("[Unavailable iteration]\n".into()));
-        }
         if branch != "{/each}" {
             if branch != "{:else}" {
                 self.nodes_until(129, false, &mut Vec::new());
@@ -1446,9 +1638,6 @@ impl<'a> Parser<'a> {
             }
             let mut alternative = Vec::new();
             let marker = self.nodes_until(depth + 1, false, &mut alternative);
-            if !known {
-                result.push(Node::Text("\n[Alternative: empty list]\n".into()));
-            }
             if empty || !known {
                 append_nodes(result, alternative);
             }
@@ -1486,15 +1675,14 @@ impl<'a> Parser<'a> {
             match choice {
                 Value::Bool(false) => {}
                 Value::Bool(true) => {
-                    if ambiguous {
-                        result.push(Node::Text("\n[Alternative]\n".into()));
+                    if ambiguous && !result.is_empty() {
+                        result.push(Node::Text("\n".into()));
                     }
                     append_nodes(result, nodes);
                     chosen = true;
                 }
                 _ => {
                     ambiguous = true;
-                    result.push(Node::Text("\n[Unknown condition]\n".into()));
                     append_nodes(result, nodes);
                 }
             }
@@ -1628,12 +1816,25 @@ mod parser_tests {
         let raw = "{#if unknown}First{:else if true}Second{:else}Never{/if}";
         let out = render_for_codex_tui(raw);
         assert!(
-            out.contains("Unknown condition") && out.contains("First") && out.contains("Second")
+            !out.contains("Unknown condition") && out.contains("First") && out.contains("Second"),
+            "{out:?}"
         );
         assert!(!out.contains("Never"));
         let locals = vec![];
         assert_eq!(eval("1 === 1.0", &locals, 0), Value::Bool(true));
-        assert!(matches!(eval("1 - 2 - 3", &locals, 0), Value::Unknown(_)));
+        assert_eq!(eval("1 - 2 - 3", &locals, 0), Value::Number("-4".into()));
+        assert_eq!(
+            eval("(1290 / 1000).toFixed(3)", &locals, 0),
+            Value::String("1.290".into())
+        );
+        assert_eq!(
+            eval("Math.round(1.6)", &locals, 0),
+            Value::Number("2".into())
+        );
+        assert_eq!(
+            eval("`${(57 / 1000).toFixed(3)}초`", &locals, 0),
+            Value::String("0.057초".into())
+        );
         assert!(matches!(eval("1 == '1'", &locals, 0), Value::Unknown(_)));
     }
 
@@ -1717,7 +1918,7 @@ mod parser_tests {
         );
         assert_eq!(
             render_for_codex_tui("<bold>unfinished\x1b\x07"),
-            "[Presentation unavailable]unfinished"
+            "unfinished"
         );
     }
     #[test]
@@ -1757,10 +1958,6 @@ mod parser_tests {
             "{}",
             rendered.len()
         );
-        assert!(
-            rendered.contains("Unavailable: payload")
-                || rendered.contains("Remaining iteration values")
-        );
         assert_eq!(render_stream_prefix(&input), rendered);
         let literal = "y".repeat(100_000);
         let aliased = format!(
@@ -1768,7 +1965,7 @@ mod parser_tests {
         );
         let rendered = render_for_codex_tui(&aliased);
         assert!(rendered.len() < 1024 * 1024 + aliased.len());
-        assert!(rendered.contains("Unavailable"));
+        assert!(!rendered.contains("Unavailable"));
         assert_eq!(render_stream_prefix(&aliased), rendered);
     }
 
@@ -1777,7 +1974,7 @@ mod parser_tests {
         assert_eq!(render_for_codex_tui("{@body const x = {n: 2}}{x.n}"), "2");
         assert_eq!(render_for_codex_tui("{#if true}yes{:else}no{/if}"), "yes");
         let v = render_for_codex_tui("{#if ready}yes{:else}no{/if}");
-        assert!(v.contains("Unknown") && v.contains("yes") && v.contains("no"));
+        assert!(!v.contains("Unknown") && v.contains("yes") && v.contains("no"));
     }
 }
 
@@ -1791,9 +1988,7 @@ mod tests {
         let rendered = render_for_codex_tui(raw);
         assert!(rendered.contains("- Visible"));
         assert!(rendered.contains("Hello 한국어"));
-        assert!(rendered.contains("[Unavailable: item.label]"));
-        assert!(rendered.contains("[Unavailable: p.n]"));
-        assert!(rendered.contains("[Unavailable: expression]"));
+        assert!(!rendered.contains("Unavailable"));
         assert!(!rendered.contains("Object.values(checked).length"));
         assert!(!rendered.contains("<list"));
         assert!(!rendered.contains("{#each"));
@@ -1860,10 +2055,12 @@ GitHub의 <Link url="https://github.com/humtr/codex" title="humtr/codex"/> 저�
 
         let rendered = render_for_codex_tui(input);
         assert!(rendered.contains("**아키텍처**"));
-        assert!(rendered.contains("> **[Diagram]** AppHost · Turn Assembly"));
+        assert!(rendered.contains("> AppHost · Turn Assembly"));
         assert!(rendered.contains("---"));
         assert!(rendered.contains("- [x] 검증 완료"));
-        assert!(rendered.contains("Done[Memory reference unavailable]!"));
+        assert!(rendered.contains("Done!"));
+        assert!(!rendered.contains("unavailable"));
+        assert!(!rendered.contains("[Diagram]"));
         assert!(!rendered.contains("{@body"));
         assert!(!rendered.contains("<svg"));
         assert!(!rendered.contains("<slider"));
@@ -2122,7 +2319,7 @@ mod recovery_tests {
 
     #[test]
     fn presentation_bad_directive_header_recovers_at_inline_closer() {
-        let settled = render_for_codex_tui("<box>[Presentation unavailable] Tail</box> End");
+        let settled = render_for_codex_tui("<box> Tail</box> End");
         for raw in [
             "<box>{#if broken(}Hidden{/if} Tail</box> End",
             "<box>{#if broken(}`{/if}` {#if true}Hidden{/if} Hidden{/if} Tail</box> End",
@@ -2140,12 +2337,18 @@ mod recovery_tests {
         check(
             "<box>Visible `unclosed</box> Tail <card>OK</card>",
             &["Visible `unclosed", "Tail", "OK"],
-            &[UNAVAILABLE, "<box", "</box>", "<card", "</card>"],
+            &[
+                "[Presentation unavailable]",
+                "<box",
+                "</box>",
+                "<card",
+                "</card>",
+            ],
             true,
         );
         for literal in ["`</box>`", "\n```xml\n</box>\n```", "\n```xml\n</box>"] {
             let raw = format!("<box>{literal}");
-            let settled = format!("{UNAVAILABLE}{literal}");
+            let settled = literal.to_owned();
             assert_eq!(render_for_codex_tui(&raw), settled);
             display_frame_tests::assert_scalar_prefixes(&raw, &settled);
         }
@@ -2161,15 +2364,21 @@ mod recovery_tests {
         ] {
             check(
                 raw,
-                &["[Presentation unavailable]Readable 1", "Tail {x}"],
-                &["{#each", "<text", "</box>"],
+                &["Readable 1", "Tail {x}"],
+                &["[Presentation unavailable]", "{#each", "<text", "</box>"],
                 true,
             );
         }
         check(
             "{#if true}Good{:else if broken(}\n\nWrong{/if} Tail",
-            &[UNAVAILABLE, "Good", "Tail"],
-            &["Wrong", "broken", "{:else", "{/if}"],
+            &["Good", "Tail"],
+            &[
+                "[Presentation unavailable]",
+                "Wrong",
+                "broken",
+                "{:else",
+                "{/if}",
+            ],
             true,
         );
         for name in OPAQUE_ELEMENTS {
@@ -2178,8 +2387,14 @@ mod recovery_tests {
                     &format!(
                         "<{name} {header}>\n{{@body const x = 731}} Secret</{name}> Tail {{x}}"
                     ),
-                    &[UNAVAILABLE, "Tail {x}"],
-                    &["731", "Secret", "PRIVATE", name],
+                    &["Tail {x}"],
+                    &[
+                        "[Presentation unavailable]",
+                        "731",
+                        "Secret",
+                        "PRIVATE",
+                        name,
+                    ],
                     true,
                 );
             }
@@ -2188,7 +2403,12 @@ mod recovery_tests {
             "<box><escape !PRIVATE>{@body const x = 731} Secret</box> Tail {x}",
             "<escape !PRIVATE>{@body const x = 731} Secret\n\nTail {x}",
         ] {
-            check(raw, &[UNAVAILABLE, "Tail {x}"], &["731", "Secret"], true);
+            check(
+                raw,
+                &["Tail {x}"],
+                &["[Presentation unavailable]", "731", "Secret"],
+                true,
+            );
         }
         let chart = "<Chart content={{data:[{name:'PRIVATE',value:731}";
         check(
@@ -2197,8 +2417,14 @@ mod recovery_tests {
                 "<box>".repeat(130),
                 "</box>".repeat(130)
             ),
-            &[UNAVAILABLE, "DEEP", "Tail"],
-            &["PRIVATE", "731", "<Chart", "</box>"],
+            &["DEEP", "Tail"],
+            &[
+                "[Presentation unavailable]",
+                "PRIVATE",
+                "731",
+                "<Chart",
+                "</box>",
+            ],
             false,
         );
     }
@@ -2212,7 +2438,12 @@ mod recovery_tests {
             "</box>".repeat(5),
         );
         assert_eq!(raw.len(), 680);
-        check(&raw, &["Prose", "Tail"], &[UNAVAILABLE, "</box>"], true);
+        check(
+            &raw,
+            &["Prose", "Tail"],
+            &["[Presentation unavailable]", "</box>"],
+            true,
+        );
     }
 
     #[test]
@@ -2225,34 +2456,38 @@ mod recovery_tests {
             ),
             (
                 "{#if true}<bold title=\"PRIVATE{/if} Tail",
-                &["Tail", UNAVAILABLE],
-                &["PRIVATE", "{/if}"],
+                &["Tail"],
+                &["[Presentation unavailable]", "PRIVATE", "{/if}"],
             ),
             (
                 "<escape>private <bold>not projected</bold>\n\nTail",
-                &["Tail", UNAVAILABLE],
-                &["private", "not projected"],
+                &["Tail"],
+                &["[Presentation unavailable]", "private", "not projected"],
             ),
             (
                 "{#each nonsense}{@body const x = 7}<bold>Hidden</bold>{/each} Tail {x}",
-                &["Tail {x}", UNAVAILABLE],
-                &["Hidden", "7"],
+                &["Tail {x}"],
+                &["[Presentation unavailable]", "Hidden", "7"],
             ),
-            ("<input !PRIVATE>", &[UNAVAILABLE], &["PRIVATE", "<input"]),
+            (
+                "<input !PRIVATE>",
+                &[],
+                &["[Presentation unavailable]", "PRIVATE", "<input"],
+            ),
             (
                 "<bold>{PRIVATE_HANDLER('<box>')}</bold>",
-                &["Unavailable"],
-                &["PRIVATE_HANDLER", "<box>"],
+                &[],
+                &["Unavailable", "PRIVATE_HANDLER", "<box>"],
             ),
             (
                 "<bold>Parent <title>Child</bold> Tail",
-                &["**Parent [Presentation unavailable]Child** Tail"],
-                &["<title", "</bold>"],
+                &["**Parent Child** Tail"],
+                &["[Presentation unavailable]", "<title", "</bold>"],
             ),
             (
                 "<bold><escape></bold> Tail",
-                &["**[Presentation unavailable]** Tail"],
-                &["<escape", "</bold>"],
+                &["Tail"],
+                &["[Presentation unavailable]", "<escape", "</bold>"],
             ),
             (
                 "<box><bold>Child</box></bold>Tail",
@@ -2266,13 +2501,13 @@ mod recovery_tests {
             ),
             (
                 "<box><bold title=\"PRIVATE_HANDLER</box> Tail",
-                &["[Presentation unavailable]", "Tail"],
-                &["PRIVATE_HANDLER", "</box>"],
+                &["Tail"],
+                &["[Presentation unavailable]", "PRIVATE_HANDLER", "</box>"],
             ),
             (
                 "<card !PRIVATE>",
-                &["[Presentation unavailable]"],
-                &["PRIVATE", "<card"],
+                &[],
+                &["[Presentation unavailable]", "PRIVATE", "<card"],
             ),
             (
                 "<card>{@body const x = 7}{x}<badge>unclosed</card>",
@@ -2291,36 +2526,36 @@ mod recovery_tests {
             ),
             (
                 "prose { <bold>unclosed",
-                &["prose { ", "[Presentation unavailable]unclosed"],
-                &["<bold"],
+                &["prose { ", "unclosed"],
+                &["[Presentation unavailable]", "<bold"],
             ),
-            ("<bold", &["[Presentation unavailable]"], &["<bold"]),
+            ("<bold", &[], &["[Presentation unavailable]", "<bold"]),
             (
                 "<input value=\"PRIVATE",
-                &["[Presentation unavailable]"],
-                &["PRIVATE", "<input"],
+                &[],
+                &["[Presentation unavailable]", "PRIVATE", "<input"],
             ),
             (
                 "<Chart data={\"name\":한",
-                &["[Presentation unavailable]"],
-                &["<Chart", "\"name\""],
+                &[],
+                &["[Presentation unavailable]", "<Chart", "\"name\""],
             ),
             (
                 "{@body UNSUPPORTED_HANDLER()}",
-                &["[Presentation unavailable]"],
-                &["UNSUPPORTED_HANDLER"],
+                &[],
+                &["[Presentation unavailable]", "UNSUPPORTED_HANDLER"],
             ),
-            ("{@module", &["[Presentation unavailable]"], &["{@module"]),
+            ("{@module", &[], &["[Presentation unavailable]", "{@module"]),
             (
                 "{#if\tprivate",
-                &["[Presentation unavailable]"],
-                &["private"],
+                &[],
+                &["[Presentation unavailable]", "private"],
             ),
-            ("{#each [1]", &["[Presentation unavailable]"], &["{#each"]),
+            ("{#each [1]", &[], &["[Presentation unavailable]", "{#each"]),
             (
                 "{#each [1] as x}<text>{x}</text>",
-                &["[Presentation unavailable]"],
-                &["{x}", "<text>"],
+                &[],
+                &["[Presentation unavailable]", "{x}", "<text>"],
             ),
             (
                 "<card>Before\n\n# Following prose\n<card><title>OK</title></card>",
@@ -2345,7 +2580,7 @@ mod recovery_tests {
         ];
         assert_eq!(
             render_for_codex_tui("<card>{@body const x = 7}First\n\n{x}"),
-            "[Presentation unavailable]First\n\n{x}"
+            "First\n\n{x}"
         );
         check(
             "<box><card title=\"Literal </box><box> marker\"/>Tail</box>",

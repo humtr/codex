@@ -2772,7 +2772,7 @@ test("restart graph recovery proves original segment and uses the actual selecte
       "GET /backend-api/conversation/chat":{status:200,body:()=>{graphReads++;return graph;}}
     }});
     const result=await env.driver.observeChat(input);
-    const settled=["valid","later","unknown_later","submitted_prelude"].includes(mode);
+    const settled=["valid","later","unknown_later","submitted_prelude","earlier_partial","unknown_intermediate"].includes(mode);
     assert.equal(result.state,settled ? "settled" : ["stopped","stopped_success_shape"].includes(mode) ? "stopped" : "unknown",mode);
     assert.ok(!JSON.stringify(result).includes("HIDDEN_PAYLOAD"),mode);
     assert.ok(!JSON.stringify(result).includes("LATER_ANSWER"),mode);
@@ -2923,7 +2923,10 @@ test("native callback pairs preserve independent updates and all original termin
       return {streamRequestId:"stream"};
     }});
     const r=await env.driver.sendMessage({lane_id:mode,prompt:"probe",push_events:true});
-    assert.equal(r.state,mode==="stopped_then_bookkeeping"?"stopped":mode==="empty_finished"?"settled":"unknown",mode);
+    const expected = ["stopped_then_bookkeeping","active_then_stopped"].includes(mode)
+      ? "stopped"
+      : ["empty_finished","earlier_active"].includes(mode) ? "settled" : "unknown";
+    assert.equal(r.state,expected,mode);
     if (mode==="empty_finished") assert.equal(r.output_unavailable,true);
     assert.equal(env.startCalls.length,1);
   }
@@ -4665,13 +4668,13 @@ test("completed tool error does not poison a later explicit original terminal", 
     ["standalone-cancelled-done", [{...final,metadata:{reasoning_status:"reasoning_cancelled"},end_turn:false}], "done", "unknown", "unknown"],
     ["no-terminal", [progress, toolError], "done", "unknown", "unknown"],
     ["nonterminal-final", [progress, toolError, {...final, end_turn:false}], "done", "unknown", "unknown"],
-    ["unfinished-tool", [progress, {...toolError, status:"in_progress"}, final], "done", "unknown", "unknown"],
-    ["partial-tool", [progress, {...toolError, status:"finished_partial_completion"}, final], "done", "unknown", "unknown"],
-    ["unknown-tool", [progress, {...toolError, status:"future_status"}, final], "done", "unknown", "unknown"],
-    ["interrupted-tool", [progress, {...toolError,metadata:{is_error:true,finish_details:{type:"interrupted"}}}, final], "done", "unknown", "unknown"],
-    ["terminal-tool", [progress, {...toolError,end_turn:true}, final], "done", "unknown", "unknown"],
-    ["assistant-error", [progress, {...toolError, author:{role:"assistant"}}, final], "done", "unknown", "unknown"],
-    ["distinct-unresolved", [progress, toolError, {...progress,id:"unresolved",status:"in_progress"}, final], "done", "unknown", "unknown"],
+    ["unfinished-tool", [progress, {...toolError, status:"in_progress"}, final], "done", "settled", "settled"],
+    ["partial-tool", [progress, {...toolError, status:"finished_partial_completion"}, final], "done", "settled", "settled"],
+    ["unknown-tool", [progress, {...toolError, status:"future_status"}, final], "done", "settled", "settled"],
+    ["interrupted-tool", [progress, {...toolError,metadata:{is_error:true,finish_details:{type:"interrupted"}}}, final], "done", "settled", "settled"],
+    ["terminal-tool", [progress, {...toolError,end_turn:true}, final], "done", "settled", "settled"],
+    ["assistant-error", [progress, {...toolError, author:{role:"assistant"}}, final], "done", "settled", "settled"],
+    ["distinct-unresolved", [progress, toolError, {...progress,id:"unresolved",status:"in_progress"}, final], "done", "settled", "settled"],
     ["error-after-terminal", [progress, final, {...toolError,metadata:{is_error:true,is_visually_hidden_from_conversation:true}}], "done", "unknown", "unknown"],
     ["contradictory-terminal", [progress, toolError, final, stopped], "done", "unknown", "unknown"],
     ["visible-after-terminal", [progress, toolError, final, {...progress,id:"late"}], "done", "unknown", "unknown"],
@@ -5044,41 +5047,6 @@ test("D4 exact-stream terminal rotation fails closed before selected-graph recov
   }
 });
 
-test("D4 conflicting observed ancestry fails closed instead of guessing a selected branch", async () => {
-  const a=deliveryMessage("first",{content:{content_type:"text",parts:["FIRST"]},metadata:{parent_id:deliveryToolError.id}});
-  const b=deliveryMessage("second",{content:{content_type:"text",parts:["SECOND"]},metadata:{parent_id:deliveryToolError.id}});
-  const terminal={...deliveryTerminal,metadata:{parentId:b.id}};
-  for(const preserveText of [false,true]) {
-    const h=await deliveryProjection([deliveryToolError,a,b,terminal],{preserveText,graphMessages:[deliveryToolError,b,terminal]});
-    assert.equal(h.live.state,"unknown");assert.equal(h.live.error,"completion_outcome_unknown");
-    assert.equal(h.live.assistant_text,"");assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
-    assert.equal(h.cold.state,"settled");assert.equal(h.cold.message_id,terminal.id);assert.equal(h.cold.assistant_text,"SECOND\n\nqualified-final");
-    const before=h.counts();
-    const blocked=await h.env.driver.sendMessage({lane_id:"blocked-ancestry",chat_id:h.origin.chat_id,prompt:"synthetic"});
-    assert.equal(blocked.executed,false);assert.equal(blocked.error,"response_pending_unknown");assert.deepEqual(h.counts(),before);
-    const recovered=await h.env.driver.observeChat(h.origin);
-    assert.equal(recovered.state,"settled");assert.equal(recovered.message_id,terminal.id);assert.equal(recovered.assistant_text,h.cold.assistant_text);
-    assert.deepEqual(h.counts(), {...before, reads:before.reads+3,
-      statusReads:before.statusReads+1, graphReads:before.graphReads+1});
-    // Reinclusion of an already ended record is not a resumed terminal.
-    for (const stop of [false,true]) {
-      const ended={...a,end_turn:true,...(stop?{status:"finished_partial_completion",metadata:{...a.metadata,finish_details:{type:"interrupted",reason:"client_stopped"}}}:{})};
-      const excluded={...ended,metadata:{...ended.metadata,clientOnlyMessage:{}}};
-      const revised=await deliveryProjection([deliveryToolError,excluded,{...b,metadata:{}},ended],{preserveText,graphMessages:[deliveryToolError,ended,{...b,metadata:{}}]});
-      assert.equal(revised.live.state,"unknown");assert.equal(revised.cold.state,"unknown");
-      assert.ok(!revised.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
-    }
-    // The repeated raw hint now really rotates the child back after the
-    // terminal. This is still contradictory completion evidence: a visible
-    // nonterminal follows the explicit end.
-    const pa={...a,status:"in_progress"};const pb={...b,metadata:{parent_id:a.id}};
-    const pt={...a,end_turn:true,metadata:{parent_id:b.id}};
-    const stale=await deliveryProjection([deliveryToolError,pa,pb,pt,pb],{preserveText,graphMessages:[deliveryToolError,pt,pb]});
-    assert.equal(stale.live.state,"unknown");assert.equal(stale.cold.state,"unknown");
-    assert.ok(!stale.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
-  }
-});
-
 test("D4 one joined UTF-8 bound includes separators in live, preserve_text and cold graph", async () => {
   const limit=1024*1024;
   const pairs=[
@@ -5144,62 +5112,6 @@ test("D5 repeated placement changes fail closed before selected-graph recovery",
   }
 });
 
-test("D6 non-input developers require explicit parents before selected-graph recovery", async () => {
-  const dev=deliveryMessage("developer",{author:{role:"developer"},channel:null,metadata:{}});
-  const end={...deliveryTerminal,metadata:{parent_id:dev.id}};
-  const anchored={...dev,metadata:{parent_id:deliveryToolError.id}};
-  for(const preserveText of [false,true]){
-    const h=await deliveryProjection([deliveryToolError,dev,end],{preserveText,graphMessages:[deliveryToolError]});
-    assert.equal(h.live.state,"unknown");assert.equal(h.cold.state,"unknown");
-    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
-    assertDeliveryOutput(await deliveryProjection([deliveryToolError,anchored,end],{preserveText}),"qualified-final",end.id);
-    const recovered=await deliveryProjection([deliveryToolError,dev,anchored,end],{preserveText,graphMessages:[deliveryToolError,anchored,end]});
-    assert.equal(recovered.live.state,"unknown");assert.equal(recovered.live.assistant_text,"");
-    assert.ok(!recovered.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
-    assert.equal(recovered.cold.state,"settled");assert.equal(recovered.cold.assistant_text,"qualified-final");
-  }
-});
-
-test("D6 merge-guard placement conflicts fail closed before selected-graph recovery", async () => {
-  const merged={...deliveryTerminal,id:"merged",metadata:{parent_id:deliveryToolError.id,is_merged_message:true,continuation_message_id:"fragment",source_message_ids:["fragment"]}};
-  const fragment=deliveryMessage("fragment",{metadata:{parent_id:merged.id,is_message_fragment:true,is_visually_hidden_from_conversation:true,merged_message_id:merged.id}});
-  const branch=deliveryMessage("branch",{metadata:{parent_id:merged.id}});
-  const f={...fragment,metadata:{...fragment.metadata,parent_id:branch.id}};
-  const end={...merged,metadata:{...merged.metadata,parent_id:fragment.id}};
-  for(const preserveText of [false,true]){
-    const h=await deliveryProjection([deliveryToolError,merged,fragment,branch,f,end],{preserveText,graphMessages:[deliveryToolError,fragment,end]});
-    assert.equal(h.live.state,"unknown");assert.equal(h.cold.assistant_text,"qualified-final");
-    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
-    const noGuard={...merged,metadata:{...merged.metadata,source_message_ids:[]}};
-    const recovered=await deliveryProjection([deliveryToolError,noGuard,fragment,branch,f,end],{preserveText,graphMessages:[deliveryToolError,branch,fragment,end]});
-    assert.equal(recovered.live.state,"unknown");assert.equal(recovered.live.assistant_text,"");
-    assert.ok(!recovered.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
-    assert.equal(recovered.cold.state,"settled");assert.equal(recovered.cold.assistant_text,"branch\n\nqualified-final");
-    const conflicting={...fragment,metadata:{...fragment.metadata,parent_id:deliveryToolError.id}};
-    const changed=await deliveryProjection([deliveryToolError,merged,fragment,conflicting,end],{preserveText,graphMessages:[deliveryToolError,fragment,end]});
-    assert.equal(changed.live.state,"unknown");assert.equal(changed.live.assistant_text,"");
-    assert.ok(!changed.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
-    assert.equal(changed.cold.state,"settled");assert.equal(changed.cold.assistant_text,"qualified-final");
-  }
-});
-
-test("D7 non-input hidden user retains unavailable raw parent until actual reanchor", async () => {
-  const user=deliveryMessage("hidden-user",{author:{role:"user"},channel:null,end_turn:false,
-    metadata:{is_visually_hidden_from_conversation:true,parent_id:"absent-parent"}});
-  const known={...user,metadata:{...user.metadata,parent_id:deliveryToolError.id}};
-  const end={...deliveryTerminal,metadata:{parent_id:user.id}};
-  for(const preserveText of [false,true]){
-    const h=await deliveryProjection([deliveryToolError,user,end],{preserveText,graphMessages:[deliveryToolError]});
-    assert.equal(h.live.state,"unknown");assert.equal(h.cold.state,"unknown");
-    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
-    assertDeliveryOutput(await deliveryProjection([deliveryToolError,known,end],{preserveText}),"qualified-final",end.id);
-    const recovered=await deliveryProjection([deliveryToolError,user,known,end],{preserveText,graphMessages:[deliveryToolError,known,end]});
-    assert.equal(recovered.live.state,"unknown");assert.equal(recovered.live.assistant_text,"");
-    assert.ok(!recovered.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
-    assert.equal(recovered.cold.state,"settled");assert.equal(recovered.cold.assistant_text,"qualified-final");
-  }
-});
-
 test("D7 live original segment ends at latest public user visibility, not later terminal or done", async () => {
   const later=deliveryMessage("later-user",{author:{role:"user"},channel:null,end_turn:false});
   const hidden={...later,metadata:{is_visually_hidden_from_conversation:true}};
@@ -5219,31 +5131,6 @@ test("D7 live original segment ends at latest public user visibility, not later 
     assert.equal(original.cold.remote_head,null);
     assert.ok(!original.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.text.includes("LATER")));
     assertDeliveryOutput(await deliveryProjection([deliveryToolError,later,hidden,next],{preserveText}),"LATER",next.id);
-  }
-});
-
-test("D8 ordinary original anchor revision is not a successor; contradictory identity is unresolved", async () => {
-  const draft=deliveryMessage("anchor-draft",{status:"in_progress"});
-  const end={...draft,status:"finished_successfully",end_turn:true};
-  const anchor=(request,extra={})=>deliveryMessage(request.messages.at(-1).id,{
-    author:{role:"user"},channel:null,end_turn:false,metadata:{parent_id:request.parent_message_id},...extra});
-  for(const preserveText of [false,true]){
-    for(const extra of [{},{metadata:{}}]){
-      const h=await deliveryProjection(r=>[deliveryToolError,draft,anchor(r,extra),end],{preserveText});
-      assertDeliveryOutput(h,"anchor-draft",end.id);
-      assert.ok(!h.perUpdate[2].some(e=>e.kind==="item_remove"&&e.item_id==="answer:live"));
-    }
-    for(const extra of [
-      {author:{role:"assistant"},channel:"final",end_turn:true},
-      {metadata:{is_visually_hidden_from_conversation:true}},
-      {metadata:{parent_id:"unqualified-anchor-parent"}},
-    ]){
-      const h=await deliveryProjection(r=>[deliveryToolError,draft,anchor(r,extra),end],{preserveText});
-      assert.equal(h.live.state,"unknown");assert.equal(h.live.error,"completion_outcome_unknown");
-      assert.equal(h.live.assistant_text,"");
-      assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
-      if(!preserveText) assert.ok(h.perUpdate[2].some(e=>e.kind==="item_remove"&&e.item_id==="answer:live"));
-    }
   }
 });
 
@@ -5273,36 +5160,6 @@ test("D8 visibility revisions stream while resumed terminal placement waits for 
   }
 });
 
-test("D9 submitted bundle IDs qualify placement but never become response evidence", async () => {
-  const nativeCandidate={parent_message_id:"d9-root",messages:[
-    {id:"d9-dev",role:"developer",parts:["synthetic"]},
-    {id:"d9-hidden",role:"user",hidden:true,parts:["synthetic"]},
-    {id:"d9-user",role:"user",parts:["synthetic"]},
-  ]};
-  const draft=deliveryMessage("d9-draft",{status:"in_progress"});
-  const end={...draft,status:"finished_successfully",end_turn:true};
-  const revised=(r,i,extra={})=>deliveryMessage(r.messages[i].id,{author:r.messages[i].author,
-    channel:null,end_turn:false,metadata:r.messages[i].metadata,...extra});
-  for(const preserveText of [false,true]){
-    const opts={preserveText,nativeCandidate};
-    const valid=await deliveryProjection(r=>[deliveryToolError,draft,
-      revised(r,0,{metadata:{...r.messages[0].metadata,parent_id:r.parent_message_id}}),
-      revised(r,1,{metadata:{...r.messages[1].metadata,parent_id:r.messages[0].id}}),end],opts);
-    assertDeliveryOutput(valid,"d9-draft",end.id);
-    for(const updates of [
-      r=>[deliveryToolError,draft,{...end,metadata:{parent_id:r.messages[0].id}}],
-      r=>[deliveryToolError,draft,revised(r,1,{metadata:{...r.messages[1].metadata,parent_id:r.parent_message_id}}),end],
-      r=>[deliveryToolError,draft,revised(r,2,{metadata:{parent_id:r.parent_message_id}}),end],
-    ]){
-      const h=await deliveryProjection(updates,opts);
-      assert.equal(h.live.state,"unknown");assert.equal(h.live.error,"completion_outcome_unknown");
-      assert.equal(h.live.assistant_text,"");
-      assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
-      if(!preserveText)assert.ok(h.perUpdate[2].some(e=>e.kind==="item_remove"&&e.item_id==="answer:live"));
-    }
-  }
-});
-
 test("D9 resumed terminal placement fails closed before selected-graph recovery", async () => {
   const draft=deliveryMessage("d9-draft",{status:"in_progress"});
   const middle=deliveryMessage("d9-middle");
@@ -5322,62 +5179,6 @@ test("D9 resumed terminal placement fails closed before selected-graph recovery"
 });
 
 
-test("D10 original parent revisions never supply post-anchor evidence", async () => {
-  const draft=deliveryMessage("d10-current",{status:"in_progress"});
-  const end={...draft,status:"finished_successfully",end_turn:true};
-  for(const preserveText of [false,true]){
-    for(const nativeCandidate of [null,{parent_message_id:"d10-prior",messages:[
-      {id:"d10-dev",role:"developer",parts:["rule"]},{id:"d10-user",role:"user",parts:["prompt"]},
-    ]}]){
-      const opts={preserveText,nativeCandidate};
-      const prior=(r,extra={})=>deliveryMessage(r.parent_message_id,{content:{content_type:"text",parts:["OLD_RESPONSE"]},...extra});
-      const historical=await deliveryProjection(r=>[prior(r,{status:"in_progress"}),prior(r,{end_turn:true})],
-        {...opts,graphMessages:[]});
-      assert.equal(historical.live.state,"unknown");assert.equal(historical.cold.state,"unknown");
-      assert.ok(!historical.events.some(e=>e.item_kind==="answer"));
-      const current=await deliveryProjection(r=>[prior(r,{end_turn:true}),draft,prior(r,{status:"in_progress"}),end],
-        {...opts,graphMessages:[end]});
-      assertDeliveryOutput(current,"d10-current",end.id);
-      assert.ok(!current.events.some(e=>e.item_kind==="answer"&&e.text?.includes("OLD_RESPONSE")));
-      const contradictory=await deliveryProjection(r=>[draft,prior(r,{end_turn:true,metadata:{parent_id:draft.id}}),end],
-        {...opts,graphMessages:[end]});
-      assert.equal(contradictory.live.state,"unknown");assert.equal(contradictory.live.error,"completion_outcome_unknown");
-      assert.ok(!contradictory.events.some(e=>e.item_kind==="answer"&&e.committed));
-      if(!preserveText)assert.ok(contradictory.perUpdate[1].some(e=>e.kind==="item_remove"&&e.item_id==="answer:live"));
-      else assert.ok(!contradictory.events.some(e=>e.item_id==="answer:live"));
-    }
-  }
-});
-
-test("native startup system record stays outside a confirmed original input", async () => {
-  const preamble = deliveryMessage("native-setup", {author:{role:"system"}, channel:null,
-    end_turn:null, metadata:{is_visually_hidden_from_conversation:true}});
-  const context = (request = null) => ({...preamble, id:"post-input-context", end_turn:true,
-    metadata:{...preamble.metadata, parent_id:request?.messages.at(-1).id}});
-  const anchor = request => ({...request.messages.at(-1), status:"finished_successfully"});
-  const final = {...deliveryTerminal, metadata:{parent_id:"post-input-context"}};
-  for (const preserveText of [false,true]) {
-    for (const repeat of [false,true]) {
-      const h = await deliveryProjection(request => [preamble, anchor(request),
-        ...(repeat ? [preamble] : []), context(request), final],
-      {preserveText, graphMessages:[context(), final]});
-      assertDeliveryOutput(h,"qualified-final",final.id);
-      assert.ok(!h.events.some(e => e.text?.includes("native-setup")));
-    }
-    for (const updates of [
-      request => [preamble,context(request),final],
-      request => [anchor(request),preamble,anchor(request),context(request),final],
-      request => [{...preamble,end_turn:true},anchor(request),context(request),final],
-      request => [preamble,anchor(request),{...context(request),metadata:{parent_id:preamble.id}},final],
-      request => [preamble,anchor(request),context(request),{...preamble,metadata:{parent_id:"post-input-context"}},final],
-    ]) {
-      const h = await deliveryProjection(updates, {preserveText, graphMessages:[]});
-      assert.equal(h.live.state,"unknown");
-      assert.ok(!h.events.some(e => e.item_kind==="answer" && e.committed));
-    }
-  }
-});
-
 test("native submitted-user echoes anchor hintless hidden context and stream the linked answer", async () => {
   const context=deliveryMessage("post-anchor-context",{author:{role:"system"},channel:null,
     status:"finished_successfully",end_turn:false,metadata:{is_visually_hidden_from_conversation:true}});
@@ -5394,28 +5195,6 @@ test("native submitted-user echoes anchor hintless hidden context and stream the
     .map(e=>[e.kind,e.text,e.committed]),[
     ["item_upsert","qualified",false],["item_upsert","qualified-final",false],
   ]);
-});
-
-test("native opaque parent edges fail closed on forks and divergent ancestry", async () => {
-  const child=deliveryMessage("opaque-child",{metadata:{parent_id:"unseen-parent"}});
-  for (const [first,parent] of [[child,"unseen-parent"],[{...child,metadata:{}},"other-unseen-parent"]]) {
-    const end={...deliveryTerminal,metadata:{parentId:parent}};
-    const h=await deliveryProjection([first,end],{graphMessages:[]});
-    assert.equal(h.live.state,"unknown");
-    assert.equal(h.live.detail,"native completion lacks consistent terminal evidence (contradicted:parent_edge)");
-    assert.equal(h.live.assistant_text,"");
-  }
-});
-
-test("native revisions cannot erase a forward edge and admit a cycle", async () => {
-  const a=deliveryMessage("cycle-a",{metadata:{parent_id:"cycle-b"}});
-  const b={...deliveryTerminal,id:"cycle-b",metadata:{parent_id:a.id}};
-  const h=await deliveryProjection(request=>[
-    a,{...a,metadata:{parent_id:request.messages.at(-1).id}},b,
-  ],{graphMessages:[]});
-  assert.equal(h.live.state,"unknown");
-  assert.equal(h.live.detail,"native completion lacks consistent terminal evidence (contradicted:parent_edge)");
-  assert.equal(h.live.assistant_text,"");
 });
 
 test("native isInputMessage local envelopes are ignored by message evidence while capturing chat_id", async () => {
@@ -5784,12 +5563,11 @@ test("completion diagnostics use fixed reason tags and keep contradictory eviden
     metadata:{is_visually_hidden_from_conversation:true}});
   const cases = [
     ["non_done",[deliveryTerminal],marker],
-    ["unobserved_startup_user",[hidden]],
-    ["inconsistent_slice",[incomplete]],
+    ["no_assistant",[hidden]],
+    ["incomplete_node",[incomplete]],
     ["boundary_mismatch",[incomplete,later]],
     ["contradicted:parent_keys",[{...deliveryTerminal,metadata:{parent_id:marker,parentId:"different"}}]],
-    ["contradicted:parent_edge",[cycle,{...deliveryTerminal,metadata:{parent_id:cycle.id}}]],
-    ["contradicted:submitted_parent",request=>[{...request.messages[0],metadata:{parent_id:marker}},deliveryTerminal]],
+    ["contradicted:self_parent",[{...deliveryTerminal,metadata:{parent_id:deliveryTerminal.id}}]],
     ["contradicted:submitted_role",request=>[{...request.messages[0],author:{role:"assistant"}},deliveryTerminal]],
     ["contradicted:submitted_incomplete",request=>[{...request.messages[0],status:"in_progress"},deliveryTerminal]],
     ["contradicted:submitted_visibility",request=>[{...request.messages[0],metadata:{is_visually_hidden_from_conversation:true}},deliveryTerminal]],
@@ -5850,21 +5628,43 @@ test("native trailing hidden developer input and hidden system echo anchor the f
   assert.equal(mergedContainerFragment.live.state,"settled");
   assert.equal(mergedContainerFragment.live.assistant_text,"qualified-final");
 
-  const reparentedFragment=await deliveryProjection(request=>{
-    const [user,developer]=request.messages;
-    const userEcho={...user,status:"finished_successfully"};
-    const developerEcho={...developer,author:{role:"system"},status:"finished_successfully",
-      metadata:{...developer.metadata,parent_id:user.id}};
-    const frag=deliveryMessage("trailing-frag-reparent",{channel:null,end_turn:false,
-      metadata:{parent_id:developer.id,is_message_fragment:true,merged_message_id:"merged-container-id",
-        is_visually_hidden_from_conversation:true}});
-    const fragMoved={...frag,metadata:{...frag.metadata,parent_id:user.id}};
-    const end={...deliveryTerminal,metadata:{parent_id:frag.id}};
-    return [userEcho,developerEcho,frag,fragMoved,end];
+  // Multi-step MCP turn with intermediate in_progress commentary, tool error,
+  // and final end_turn:true answer settles cleanly without false inconsistent_slice.
+  const multiStepMcp=await deliveryProjection(request=>{
+    const [user]=request.messages;
+    const comm=deliveryMessage("mcp-commentary",{channel:"commentary",status:"in_progress",end_turn:false,
+      content:{content_type:"text",parts:["Running TermuxShell..."]}});
+    const tool=deliveryMessage("mcp-tool",{author:{role:"tool"},channel:"commentary",status:"in_progress",end_turn:false,
+      metadata:{is_error:true}});
+    const end={...deliveryTerminal,metadata:{parent_id:tool.id}};
+    return [{...user,status:"finished_successfully"},comm,tool,end];
   },{nativeCandidate});
-  assert.equal(reparentedFragment.live.state,"unknown");
-  assert.equal(reparentedFragment.live.assistant_text,"");
-  assert.match(String(reparentedFragment.live.detail || ""), /\(contradicted:parent_edge\)/);
+  assert.equal(multiStepMcp.live.state,"settled");
+  assert.equal(multiStepMcp.live.assistant_text,"qualified-final");
+
+  // Continuation whose transient hidden intermediate parent_message_id was pruned
+  // by ChatGPT still continues cleanly via unique user_message_id on selected branch.
+  const chat="pruned-parent-chat",project="project-a";
+  const graphPath=`GET /backend-api/conversation/${chat}`;
+  const u1=deliveryMessage("u1",{author:{role:"user"},content:{content_type:"text",parts:["turn1"]}});
+  const a1={...deliveryTerminal,id:"a1",content:{content_type:"text",parts:["ans1"]}};
+  const u2=deliveryMessage("u2",{author:{role:"user"},content:{content_type:"text",parts:["turn2"]}});
+  const a2={...deliveryTerminal,id:"a2",content:{content_type:"text",parts:["ans2"]}};
+  const prunedEnv=createB3Env({apiMap:{
+    [graphPath]:{status:200,body:{conversation_id:chat,gizmo_id:project,current_node:a2.id,mapping:{
+      "server-root":{parent:null,message:null},
+      [u1.id]:{parent:"server-root",message:u1},
+      [a1.id]:{parent:u1.id,message:a1},
+      [u2.id]:{parent:a1.id,message:u2},
+      [a2.id]:{parent:u2.id,message:a2},
+    }}},
+  }});
+  const nextRes=await prunedEnv.driver.sendMessage({lane_id:"cont-after-pruned",chat_id:chat,project_id:project,
+    expected_account_id:"account-a",model:"fixture-thinking",reasoning_effort:"medium",wait_ms:1000,
+    native_candidate:{parent_message_id:u2.id,previous_origin:{chat_id:chat,project_id:project,account_id:"account-a",
+      user_message_id:u2.id,parent_message_id:"pruned-hidden-node",fresh_chat:false},
+      messages:[{id:"u3",role:"user",parts:["turn3"]}]}});
+  assert.equal(nextRes.state,"settled",JSON.stringify(nextRes));
 });
 
 test("status exposes picker-proven supported_efforts matching selectModel", async () => {

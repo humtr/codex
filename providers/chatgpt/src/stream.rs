@@ -624,12 +624,19 @@ impl ResponsesEncoder {
                     open.text = rendered;
                 }
             } else if committed {
-                if matches!(item.content, AssembledContent::Answer(_)) && !assembly.preserve_text {
-                    let correction = format!(
-                        "\n\n[Remote reply was revised; corrected answer follows.]\n\n{rendered}"
-                    );
-                    frames.push(open.frame(index, "delta", "delta", json!(correction)));
-                    open.text.push_str(&correction);
+                if !assembly.preserve_text {
+                    if matches!(item.content, AssembledContent::Answer(_)) {
+                        let correction = format!(
+                            "\n\n[Remote reply was revised; corrected answer follows.]\n\n{rendered}"
+                        );
+                        frames.push(open.frame(index, "delta", "delta", json!(correction)));
+                        open.text.push_str(&correction);
+                    } else if !rendered.trim().is_empty() && open.text.trim().is_empty() {
+                        frames.push(open.frame(index, "delta", "delta", json!(rendered)));
+                        open.text = rendered;
+                    }
+                    // Projected commentary/progress prefix drift must never abort
+                    // the live stream; preserve already-published prefix cleanly.
                 } else {
                     return Err(ProviderError::internal(
                         "chatgpt_output_prefix_inconsistent",

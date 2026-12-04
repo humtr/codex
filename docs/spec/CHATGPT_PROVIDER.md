@@ -124,18 +124,26 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     **Fast-path vs. fail-closed boundary:** On a normal linear original turn,
     settle directly from exact-stream evidence with **zero extra REST reads**.
     Do **not** mirror AppHost's private internal graph reducer (tree rotations,
-    synthetic placeholders, or fragment-merge heuristics) inside the Page
-    Driver. If live stream evidence is contradictory, ambiguous, or non-linear
-    (e.g., conflicting ancestry, later public user without a prior explicit
-    terminal, or unresolved error/partial state), fail closed to `unknown` and
-    defer authoritative resolution to the existing single on-demand
-    selected-graph recovery (`selectedBranch` / `originalSegment`).
+    synthetic placeholders, rigid parent-edge checks, or fragment-merge
+    heuristics) inside the Page Driver. Evaluate turn completion by the
+    authoritative final terminal state of the original segment (bounded before
+    any later public user): a clean explicit terminal (`end_turn: true`, visible
+    final assistant, non-error) supersedes earlier intermediate commentary,
+    tool steps, or provisional nodes in multi-step/MCP turns, while visible
+    non-hidden evidence *after* the last terminal, unresolved incomplete/error
+    state without a subsequent explicit terminal, identity contradictions
+    (`native_chat_changed`, role mutation, conflicting parent keys), or
+    non-`done` completion fail closed to `unknown` and defer to on-demand
+    selected-graph recovery (`selectedBranch` / `originalSegment`). On
+    continuation of an already-settled turn whose transient hidden parent node
+    was pruned by the server, `originalSegment` may anchor on the pinned chat's
+    unique `user_message_id` while still strictly fencing sibling branches
+    whenever `parent_message_id` exists in the graph.
     A completed tool result carrying an error is consistent only with a
     subsequent explicit terminal in the same original segment; native `done`
-    alone cannot resolve it. Reject visible evidence after a terminal within
-    the original segment and contradictory terminals. Only a qualified final
-    `client_stopped` marker proves `stopped`. A recovered graph requires an
-    explicit terminal. A valid terminal does not require publishable text;
+    alone cannot resolve it. Only a qualified final `client_stopped` marker
+    proves `stopped`. Cold graph recovery requires an explicit terminal. A valid
+    terminal does not require publishable text;
     retain its message ID and report `output_unavailable` when final text is
     absent. Apply the same 1 MiB joined UTF-8 bound (including separators)
     across live settlement and recovery. Both `onDecodedEvent` and `onUpdate`
@@ -213,21 +221,28 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     that publication. Reconcile the actual native prefix after uncertain
     delivery; preserve the submitted input digest and remote head even when
     local output is unavailable.
-  - **Native-first presentation:** `presentation.rs` is a pure, bounded,
-    context-aware projection for visible commentary/final text. Preserve
-    ordinary Markdown, code, intentional literals, unknown non-display
-    markup, data, labels, values, units, links and order; remove unsafe
-    terminal controls at the display boundary. Use verified native Codex
-    tables, lists, math, diagrams and other supported formats rather than
-    recreate their renderer. Recognized display constructs use readable
-    static fallback for malformed, unsupported or unresolved components;
-    failure is construct-local, never exposes display syntax or swallows
-    unrelated following prose. Deterministic local literal-array iteration
-    (index/empty branches), supported reference evaluation and safe-integer
-    grouping are bounded (including 1 MiB evaluated payload and iteration
-    work). No arbitrary code, callbacks, network, tool invocation or UI
-    effects. No second renderer or modification of official client files.
-    Raw remote history is unchanged; projection failure is not remote failure.
+  - **Native-first presentation (isolated & do-no-harm):** `presentation.rs` is
+    a pure, panic-isolated, bounded, context-aware projection for visible
+    commentary/final text. Projection panics or prefix drift on projected
+    commentary must **never** fail or disconnect the SSE stream. Preserve
+    ordinary Markdown, code, intentional literals, unknown non-display markup,
+    data, labels, values, units, links and order; remove unsafe terminal
+    controls at the display boundary. Strip layout-container indentation outside
+    fenced code blocks so nested display cards/grids never degrade into
+    CommonMark 4-space code blocks, and collapse excess blank lines. Recognized
+    and future unknown display elements follow a **do-no-harm** rule: pass
+    through rendered children cleanly without injecting English bracketed
+    placeholder noise (`[Presentation unavailable]`, `[Unavailable: ...]`,
+    `[Memory reference unavailable]`, `[icon: ...]`, `[visual geometry unavailable]`,
+    `[... unavailable]`) into user prose; failure is construct-local, never
+    exposes display syntax or swallows unrelated following prose. Deterministic
+    local literal-array iteration (index/empty branches), safe expression
+    evaluation (including `.toFixed(n)`, `.toLocaleString()`, bounded `Math.*`,
+    template strings, comparisons, ternary, and arithmetic), and payload bounds
+    remain capped (1 MiB). No arbitrary code, callbacks, network, tool
+    invocation or UI effects. No second renderer or modification of official
+    client files. Raw remote history is unchanged; projection failure is not
+    remote failure.
   - **Delivery and recovery:** Retain the existing atomic per-session
     `PendingSend` and binding ownership under one existing session lease.
     Before possible dispatch persist the original lane, user anchor and

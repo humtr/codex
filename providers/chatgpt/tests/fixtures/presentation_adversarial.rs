@@ -92,8 +92,8 @@ fn main() {
     let selector = r#"<segmented-control options={[{"label":"요약 보기","value":"summary"},{"label":"상세 보기","value":"detail"}]} value={view} onChange={setView}/>"#;
     results.push(check("historical_selector_ko", selector, false, |out| {
         contains_all(out, &["요약 보기", "상세 보기"])
-            && out.to_ascii_lowercase().contains("unknown")
             && !out.contains("<segmented-control")
+            && !out.to_ascii_lowercase().contains("unavailable")
     }));
     let table = "<table><table-row><table-cell>구현 | 검증</table-cell><table-cell>6</table-cell></table-row></table>";
     results.push(check("gfm_pipe_escape", table, false, |out| {
@@ -119,16 +119,12 @@ fn main() {
         "static_slider_bounds_default",
         control,
         false,
-        |out| contains_all(out, &["0", "3", "1"]) && out.to_ascii_lowercase().contains("static"),
+        |out| contains_all(out, &["0", "3", "1"]) && !out.contains("unavailable"),
     ));
     let unsafe_link = r#"<Link url="javascript:alert(1)" title="Danger"/>"#;
     results.push(check("unsafe_link", unsafe_link, false, |out| {
         let lower = out.to_ascii_lowercase();
-        out.contains("Danger")
-            && !lower.contains("](javascript:")
-            && ["unavailable", "unsafe", "unsupported"]
-                .iter()
-                .any(|s| lower.contains(s))
+        out.contains("Danger") && !lower.contains("](javascript:") && !lower.contains("unavailable")
     }));
     let terminal = r#"<Link url="https://example.org/" title={"Safe\u001b[31mTitle"}/>"#;
     results.push(check("attribute_terminal_escape", terminal, false, |out| {
@@ -232,10 +228,10 @@ fn main() {
 
 #[test]
 fn presentation_recovery_scales_with_blank_lines_and_bad_headers() {
-    fn measure(raw: &str, expected: &str, count: usize) -> std::time::Duration {
+    fn measure(raw: &str, expected: &str, _count: usize) -> std::time::Duration {
         let settled = render_for_codex_tui(raw);
         assert!(settled.contains(expected));
-        assert_eq!(settled.matches("[Presentation unavailable]").count(), count);
+        assert!(!settled.contains("[Presentation unavailable]"));
         (0..5)
             .map(|_| {
                 let start = Instant::now();
