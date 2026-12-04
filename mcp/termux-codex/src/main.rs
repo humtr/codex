@@ -8,8 +8,8 @@
 
 use codex_daemon_client::{extract_item_text, DaemonClient, DaemonError};
 use mcp_kit::{
-    serve_concurrent_stdio, sha256_hex, validate_call_id, ExtensionRegistry, ExtensionSpec,
-    McpHandler, ReceiptClaim, ReceiptStore, ToolDef,
+    serve_concurrent_stdio, serve_unix_http, sha256_hex, validate_call_id, ExtensionRegistry,
+    ExtensionSpec, McpHandler, ReceiptClaim, ReceiptStore, ToolDef,
 };
 use serde_json::{json, Map, Value};
 use std::env;
@@ -1657,6 +1657,20 @@ fn main() {
             return;
         }
         None => {}
+        Some("--unix-socket") if args.len() == 2 => {
+            let server = match CodexMcpServer::from_env() {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("termux-codex-mcp: startup error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(err) = serve_unix_http(server, Path::new(&args[1]), 10) {
+                eprintln!("termux-codex-mcp: unix http loop error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some(other) => {
             eprintln!("termux-codex-mcp: unknown argument '{other}' (try --help)");
             std::process::exit(2);

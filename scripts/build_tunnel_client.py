@@ -115,6 +115,23 @@ def select_release(requested: str, recipe: dict, fetch) -> str:
     return version
 
 
+def check_upstream_status(recipe: dict, fetch=fetch_latest_release) -> dict:
+    """Compare pinned recipe version with latest official stable upstream release."""
+    release = fetch()
+    if release.get("draft") or release.get("prerelease"):
+        raise ValueError("official stable release metadata is not stable")
+    latest = release.get("tag_name")
+    if not latest or not TAG_RE.fullmatch(str(latest)):
+        raise ValueError(f"unexpected upstream release tag: {latest!r}")
+    return {
+        "recipe_version": recipe["version"],
+        "recipe_commit": recipe["commit"],
+        "upstream_latest": latest,
+        "up_to_date": latest == recipe["version"],
+        "via_redirect": bool(release.get("via_redirect", False)),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -124,9 +141,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--output",
-        required=True,
+        default=None,
         type=Path,
         help="absent absolute artifact directory; no service activation",
+    )
+    parser.add_argument(
+        "--check-upstream",
+        action="store_true",
+        help="report pinned recipe vs latest official stable tag (exit 0 up-to-date, 2 update available)",
     )
     parser.add_argument(
         "--allow-cross",
@@ -139,9 +161,13 @@ def main() -> None:
         help="explicit C compiler path (e.g. aarch64-linux-android24-clang for --allow-cross)",
     )
     args = parser.parse_args()
-    if not args.output.is_absolute() or args.output.exists():
-        parser.error("--output must name an absent absolute directory")
     recipe = json.loads((RECIPE_ROOT / "recipe.json").read_text())
+    if args.check_upstream:
+        status = check_upstream_status(recipe, fetch_latest_release)
+        print(json.dumps(status), flush=True)
+        raise SystemExit(0 if status["up_to_date"] else 2)
+    if args.output is None or not args.output.is_absolute() or args.output.exists():
+        parser.error("--output must name an absent absolute directory")
     patch = RECIPE_ROOT / "termux.patch"
 
     for tool in ("git", "go"):

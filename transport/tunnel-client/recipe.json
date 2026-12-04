@@ -1,7 +1,7 @@
 {
   "upstream_repository": "https://github.com/openai/tunnel-client.git",
-  "version": "v0.0.21",
-  "commit": "714f2d67844b660af25754f1d19b0360b346b13b",
+  "version": "v0.0.22",
+  "commit": "a6b1820911559da47f763c0b5e3651eb63702288",
   "target": {
     "GOOS": "android",
     "GOARCH": "arm64",

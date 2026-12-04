@@ -908,7 +908,7 @@ exit 22
         components = [
             ("codex-ext", "codex-ext", "codex-ext-aarch64-linux-android.tar.gz", 11, None),
             ("tunnel-client", "tunnel-client", "tunnel-client-aarch64-linux-android.tar.gz", 5, {
-                "build.json": b'{"version":"v0.0.21"}\n',
+                "build.json": b'{"upstream_version":"v0.0.22"}\n',
                 "LICENSE": b"Apache-2.0\n",
                 "scripts/runit_service.py": b"#!/usr/bin/env python3\n",
             }),
@@ -964,6 +964,10 @@ exit 22
         )
         self.assertTrue(
             (self.home / ".local/lib/codex/transport/tunnel-client/current/scripts/runit_service.py").is_file()
+        )
+        self.assertEqual(
+            os.readlink(self.home / ".local/lib/codex/transport/tunnel-client/current"),
+            f"generations/v0.0.22-{commit_hex[:8]}",
         )
 
         # Component rollback (seq 9 < 10) must fail closed.

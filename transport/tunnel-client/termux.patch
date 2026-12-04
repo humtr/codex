@@ -1,352 +1,3 @@
-diff --git a/cmd/client/main_test.go b/cmd/client/main_test.go
-index ecc7f82..7f9c79b 100644
---- a/cmd/client/main_test.go
-+++ b/cmd/client/main_test.go
-@@ -422,6 +422,13 @@ func TestAppCodexHelperProcess(t *testing.T) {
- 	if os.Args[len(os.Args)-1] != "tunnel-client-app-codex-helper" {
- 		return
- 	}
-+	if marker := os.Getenv("TUNNEL_TEST_CODEX_START_MARKER"); marker != "" {
-+		file, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-+		require.NoError(t, err)
-+		_, err = file.WriteString("bridge\n")
-+		require.NoError(t, err)
-+		require.NoError(t, file.Close())
-+	}
- 
- 	signals := make(chan os.Signal, 1)
- 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-@@ -1040,7 +1047,7 @@ func readTarGzFiles(t *testing.T, data []byte) map[string]string {
- func shortSocketPath(t *testing.T, pattern string) string {
- 	t.Helper()
- 
--	socketFile, err := os.CreateTemp("/tmp", pattern)
-+	socketFile, err := os.CreateTemp("", pattern)
- 	require.NoError(t, err)
- 	require.NoError(t, socketFile.Close())
- 	require.NoError(t, os.Remove(socketFile.Name()))
-diff --git a/cmd/client/ux_command_test.go b/cmd/client/ux_command_test.go
-index 7f738c1..ed4523e 100644
---- a/cmd/client/ux_command_test.go
-+++ b/cmd/client/ux_command_test.go
-@@ -2,6 +2,7 @@ package main
- 
- import (
- 	"os"
-+	"os/exec"
- 	"path/filepath"
- 	"runtime"
- 	"testing"
-@@ -265,6 +266,8 @@ func TestInitSTDIO0305RejectsShellCWrapperForNonExecutableScript(t *testing.T) {
- 		t.Skip("execute-bit preflight is Unix-specific")
- 	}
- 
-+	shell, err := exec.LookPath("sh")
-+	require.NoError(t, err)
- 	profileDir := t.TempDir()
- 	commandPath := filepath.Join(t.TempDir(), "stdio_server.sh")
- 	require.NoError(t, os.WriteFile(commandPath, []byte("#!/bin/sh\n"), 0o600))
-@@ -276,7 +279,7 @@ func TestInitSTDIO0305RejectsShellCWrapperForNonExecutableScript(t *testing.T) {
- 		"--profile", "broken-stdio-shell",
- 		"--profile-dir", profileDir,
- 		"--tunnel-id", "tunnel_0123456789abcdef0123456789abcdef",
--		"--mcp-command", "/bin/sh -c "+shellQuote(commandPath),
-+		"--mcp-command", shellQuote(shell)+" -c "+shellQuote(commandPath),
- 	)
- 
- 	require.Error(t, err)
-diff --git a/docs/configuration.md b/docs/configuration.md
-index d8b6cbf..f819fd5 100644
---- a/docs/configuration.md
-+++ b/docs/configuration.md
-@@ -517,6 +517,10 @@ endpoints must still match the selected residency.
-     that clamp or ignore the requested wait.
-     Local test services can allow a lower minimum to exercise shorter initial
-     waits; the service's own minimum still determines the effective wait.
-+  - HTTP/2 control-plane connections send a liveness PING after half of the
-+    configured poll wait without a received frame. An unanswered PING closes
-+    the connection within `poll_deadline_guardrail`; healthy long polls retain
-+    their full wait. Request deadlines and replay rules remain unchanged.
- - **Poll deadline guardrail**
-   - Flag: `--control-plane.poll-deadline-guardrail`
-   - Env: `CONTROL_PLANE_POLL_DEADLINE_GUARDRAIL`
-@@ -1312,6 +1316,17 @@ When running `tunnel-client run`, the tunnel client serves a lightweight web UI
-   - Flag: `--allow-remote-ui`
-   - Env: `ALLOW_REMOTE_UI`
-   - Default: `false`
-+- **Embedded Codex bridge (optional)**
-+  - Flag: `--admin-ui.codex-enabled`
-+  - Env: `ADMIN_UI_CODEX_ENABLED`
-+  - YAML: `admin_ui.codex_enabled`
-+  - Default: `true`, preserving the full client UI behavior.
-+  - Set `false` for an MCP-only tunnel: no Codex app-server bridge is constructed,
-+    no Codex child is started, and `/api/codex/*` reports the unavailable bridge.
-+    Health, MCP forwarding and the other admin routes remain available.
-+    Explicit `tunnel-client codex ...` commands retain their own behavior.
-+  - Runtime-only flavors accept disabled YAML/environment values and reject
-+    enabling this surface; the CLI flag remains full-client-only.
- - **Open UI in browser (optional)**
-   - Flag: `--open-web-ui`
-   - Env: `OPEN_WEB_UI`
-diff --git a/pkg/adminui/fxmodule.go b/pkg/adminui/fxmodule.go
-index 5e4d969..85b4aeb 100644
---- a/pkg/adminui/fxmodule.go
-+++ b/pkg/adminui/fxmodule.go
-@@ -34,7 +34,7 @@ var Module = fx.Module(
- 	fx.Provide(
- 		newConfiguredLogBuffer,
- 		NewRuntimeSnapshotProvider,
--		codexappserver.NewBridge,
-+		newCodexBridge,
- 		func(buf *LogBuffer) tclog.Sink { return buf },
- 	),
- 	fx.Invoke(registerRoutes),
-@@ -211,6 +211,15 @@ func adminSameOriginUnsafe(fn http.HandlerFunc, publicOrigin *url.URL) http.Hand
- 	)
- }
- 
-+// The admin UI owns this optional bridge. A disabled bridge has no lifecycle
-+// hooks and cannot be started later by a status request or another UI route.
-+func newCodexBridge(lifecycle fx.Lifecycle, logger *slog.Logger, cfg *config.AdminUIConfig) *codexappserver.Bridge {
-+	if cfg != nil && !cfg.CodexEnabled {
-+		return nil
-+	}
-+	return codexappserver.NewBridge(lifecycle, logger)
-+}
-+
- func newConfiguredLogBuffer(cfg *config.AdminUIConfig) *LogBuffer {
- 	capacity := defaultLogCapacity
- 	if cfg != nil && cfg.LogBufferEvents > 0 {
-diff --git a/pkg/config/adapter_test.go b/pkg/config/adapter_test.go
-index 51a534d..224fd77 100644
---- a/pkg/config/adapter_test.go
-+++ b/pkg/config/adapter_test.go
-@@ -29,6 +29,7 @@ const (
- 
- var (
- 	fullOnlyAdapterFlags = []string{
-+		"admin-ui.codex-enabled",
- 		"admin-ui.base-path",
- 		"admin-ui.log-buffer-events",
- 		"admin-ui.public-origin",
-@@ -1036,6 +1037,7 @@ func TestRuntimeRejectsNonDefaultFullOnlyProfileValues(t *testing.T) {
- 	t.Parallel()
- 
- 	cases := map[string]string{
-+		"admin_ui.codex_enabled":     "admin_ui:\n  codex_enabled: true",
- 		"admin_ui.allow_remote":      "admin_ui:\n  allow_remote: true",
- 		"admin_ui.open_browser":      "admin_ui:\n  open_browser: true",
- 		"admin_ui.log_buffer_events": "admin_ui:\n  log_buffer_events: 2001",
-diff --git a/pkg/config/config.go b/pkg/config/config.go
-index 19f2711..20a2424 100644
---- a/pkg/config/config.go
-+++ b/pkg/config/config.go
-@@ -81,6 +81,7 @@ type Config struct {
- 
- // AdminUIConfig contains full-client-only UI settings.
- type AdminUIConfig struct {
-+	CodexEnabled    bool
- 	AllowRemote     bool
- 	OpenBrowser     bool
- 	LogBufferEvents int
-@@ -132,6 +133,7 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (*Config, error)
- func RegisterFlags(fs *pflag.FlagSet) {
- 	runtimeconfig.RegisterFlags(fs, runtimeconfig.FlavorFull)
- 	fs.Bool("allow-remote-ui", false, "Allow remote access to the embedded web UI and log endpoints (env.ALLOW_REMOTE_UI)")
-+	fs.Bool("admin-ui.codex-enabled", true, "Enable the embedded UI Codex app-server bridge (env.ADMIN_UI_CODEX_ENABLED); disable for an MCP-only tunnel")
- 	fs.Bool("open-web-ui", false, "Open the embedded web UI in your default browser on startup (env.OPEN_WEB_UI)")
- 	fs.Int("admin-ui.log-buffer-events", defaultAdminUILogBufferEvents, "Number of recent log events to keep in memory for the embedded web UI and export archive (env.ADMIN_UI_LOG_BUFFER_EVENTS, max 100000)")
- 	fs.String("admin-ui.base-path", "", "Optional path prefix for the embedded web UI when a reverse proxy preserves the prefix (env.ADMIN_UI_BASE_PATH)")
-@@ -213,6 +215,10 @@ func fullHarpoonConfig(shared runtimeconfig.HarpoonConfig, capturePayloads bool)
- }
- 
- func buildAdminUIConfig(fs *pflag.FlagSet, lookupEnv func(string) (string, bool)) (AdminUIConfig, error) {
-+	codexEnabled, err := getBool(fs, lookupEnv, "admin-ui.codex-enabled", "ADMIN_UI_CODEX_ENABLED")
-+	if err != nil {
-+		return AdminUIConfig{}, err
-+	}
- 	allowRemote, err := getBool(fs, lookupEnv, "allow-remote-ui", "ALLOW_REMOTE_UI")
- 	if err != nil {
- 		return AdminUIConfig{}, err
-@@ -240,6 +246,7 @@ func buildAdminUIConfig(fs *pflag.FlagSet, lookupEnv func(string) (string, bool)
- 		return AdminUIConfig{}, fmt.Errorf("invalid admin-ui.public-origin: %w", err)
- 	}
- 	return AdminUIConfig{
-+		CodexEnabled:    codexEnabled,
- 		AllowRemote:     allowRemote,
- 		OpenBrowser:     openBrowser,
- 		LogBufferEvents: logBufferEvents,
-@@ -322,7 +329,7 @@ func getBool(fs *pflag.FlagSet, lookupEnv func(string) (string, bool), flagName,
- 		}
- 		return value, nil
- 	}
--	return false, nil
-+	return fs.GetBool(flagName)
- }
- 
- // WriteUsage keeps the full-client presentation while shared flag help comes
-@@ -374,6 +381,7 @@ func WriteUsage(fs *pflag.FlagSet, w io.Writer) {
- 	_, _ = fmt.Fprintln(fs.Output(), "  HEALTH_UNIX_SOCKET\tHealth/admin Unix socket path; when set, tunnel-client does not bind TCP for health/admin (optional)")
- 	_, _ = fmt.Fprintln(fs.Output(), "  HEALTH_URL_FILE\tWrite the resolved health base URL after startup; recommended with HEALTH_LISTEN_ADDR=:0 or HEALTH_UNIX_SOCKET (optional)")
- 	_, _ = fmt.Fprintln(fs.Output(), "  ALLOW_REMOTE_UI\tSet to true to allow non-loopback access to the embedded web UI (optional)")
-+	_, _ = fmt.Fprintln(fs.Output(), "  ADMIN_UI_CODEX_ENABLED\tEnable the embedded UI Codex bridge (default true); MCP-only tunnels set false")
- 	_, _ = fmt.Fprintln(fs.Output(), "  OPEN_WEB_UI\tSet to true to open the embedded web UI in a browser on startup (optional)")
- 	_, _ = fmt.Fprintln(fs.Output(), "  ADMIN_UI_LOG_BUFFER_EVENTS\tRecent log-event capacity for the embedded web UI and export archive (optional)")
- 	_, _ = fmt.Fprintln(fs.Output(), "  ADMIN_UI_BASE_PATH\tOptional path prefix for the embedded web UI when a reverse proxy preserves the prefix")
-diff --git a/pkg/controlplane/internal/tunnel_service_client.go b/pkg/controlplane/internal/tunnel_service_client.go
-index 97d9378..2603a59 100644
---- a/pkg/controlplane/internal/tunnel_service_client.go
-+++ b/pkg/controlplane/internal/tunnel_service_client.go
-@@ -572,6 +572,21 @@ func buildControlPlaneHTTPTransportWithLogging(cfg *runtimeconfig.ControlPlaneCo
- 	if err != nil {
- 		return nil, fmt.Errorf("controlplane client: %w", err)
- 	}
-+	// A mobile route can silently lose an established TCP connection while
-+	// the service remains reachable. HTTP/2 request cancellation retires only
-+	// its stream, so subsequent polls would reuse that stranded connection.
-+	// Probe within the requested long-poll wait and bound the ping by the
-+	// existing network guardrail, without extending any request deadline.
-+	if transport, ok := base.(*http.Transport); ok {
-+		h2 := http.HTTP2Config{}
-+		if transport.HTTP2 != nil {
-+			h2 = *transport.HTTP2
-+		}
-+		wait := cfg.PollTimeoutOrDefault()
-+		h2.SendPingTimeout = wait - wait/2
-+		h2.PingTimeout = cfg.PollDeadlineGuardrailOrDefault()
-+		transport.HTTP2 = &h2
-+	}
- 	base = newResponseReceiptRoundTripper(base)
- 	base = tcmetrics.WithHTTPClientMetricAttributes(base)
- 	instrumentationOptions := []otelhttp.Option{otelhttp.WithMeterProvider(meterProvider)}
-diff --git a/pkg/controlplane/internal/tunnel_service_client_test.go b/pkg/controlplane/internal/tunnel_service_client_test.go
-index e3dbb7f..35b1ad7 100644
---- a/pkg/controlplane/internal/tunnel_service_client_test.go
-+++ b/pkg/controlplane/internal/tunnel_service_client_test.go
-@@ -435,7 +435,7 @@ func TestTunnelServiceClientPollUsesConfiguredUnixSocketPath(t *testing.T) {
- 	t.Parallel()
- 
- 	// Keep the socket path below Unix limits even when the test temp root is long.
--	socketDir, err := os.MkdirTemp("/tmp", "tc-control-")
-+	socketDir, err := os.MkdirTemp("", "tc-control-")
- 	require.NoError(t, err)
- 	t.Cleanup(func() {
- 		require.NoError(t, os.RemoveAll(socketDir))
-diff --git a/pkg/runtimeconfig/config.go b/pkg/runtimeconfig/config.go
-index aa74e3a..cc068e8 100644
---- a/pkg/runtimeconfig/config.go
-+++ b/pkg/runtimeconfig/config.go
-@@ -892,6 +892,7 @@ func loadRuntimeFromFlagSet(fs *pflag.FlagSet, lookupEnv func(string) (string, b
- }
- 
- var fullOnlyFlags = []string{
-+	"admin-ui.codex-enabled",
- 	"allow-remote-ui",
- 	"open-web-ui",
- 	"admin-ui.log-buffer-events",
-@@ -907,6 +908,7 @@ type fullOnlyEnvSetting struct {
- }
- 
- var fullOnlyEnv = []fullOnlyEnvSetting{
-+	{name: "ADMIN_UI_CODEX_ENABLED", isDefault: isDisabledBoolValue},
- 	{name: "ALLOW_REMOTE_UI", isDefault: isDisabledBoolValue},
- 	{name: "OPEN_WEB_UI", isDefault: isDisabledBoolValue},
- 	{name: "ADMIN_UI_LOG_BUFFER_EVENTS", isDefault: isDefaultAdminUILogBufferEvents},
-diff --git a/pkg/runtimeconfig/file_config.go b/pkg/runtimeconfig/file_config.go
-index 9c96cd3..ff278f0 100644
---- a/pkg/runtimeconfig/file_config.go
-+++ b/pkg/runtimeconfig/file_config.go
-@@ -85,6 +85,7 @@ type fileHealthConfig struct {
- // validation for every flavor. Runtime flavors accept only disabled/default
- // values; pkg/config consumes the values only for the full client.
- type fileAdminUICompat struct {
-+	CodexEnabled    *bool   `yaml:"codex_enabled"`
- 	AllowRemote     *bool   `yaml:"allow_remote"`
- 	OpenBrowser     *bool   `yaml:"open_browser"`
- 	LogBufferEvents *int    `yaml:"log_buffer_events"`
-@@ -286,6 +287,9 @@ func (c fileCloudflaredConfig) configured() bool {
- }
- 
- func (c fileConfig) validateRuntimeFullOnlyCompatibility() error {
-+	if c.AdminUI.CodexEnabled != nil && *c.AdminUI.CodexEnabled {
-+		return fmt.Errorf("runtime configuration rejects non-default admin_ui.codex_enabled")
-+	}
- 	if c.AdminUI.AllowRemote != nil && *c.AdminUI.AllowRemote {
- 		return fmt.Errorf("runtime configuration rejects non-default admin_ui.allow_remote")
- 	}
-@@ -407,6 +411,7 @@ func (c fileConfig) toEnv(lookupEnv func(string) (string, bool)) (map[string]str
- 	setString(env, "HEALTH_URL_FILE", c.Health.URLFile)
- 	setBool(env, "HEALTH_SHOW_DETAILS", c.Health.ShowDetails)
- 	setBool(env, "ALLOW_REMOTE_UI", c.AdminUI.AllowRemote)
-+	setBool(env, "ADMIN_UI_CODEX_ENABLED", c.AdminUI.CodexEnabled)
- 	setBool(env, "OPEN_WEB_UI", c.AdminUI.OpenBrowser)
- 	setInt(env, "ADMIN_UI_LOG_BUFFER_EVENTS", c.AdminUI.LogBufferEvents)
- 	setString(env, "ADMIN_UI_BASE_PATH", c.AdminUI.BasePath)
-diff --git a/pkg/runtimeconfig/runtimeconfig_test.go b/pkg/runtimeconfig/runtimeconfig_test.go
-index 94ba3ab..9df6b89 100644
---- a/pkg/runtimeconfig/runtimeconfig_test.go
-+++ b/pkg/runtimeconfig/runtimeconfig_test.go
-@@ -56,6 +56,7 @@ func TestRuntimeSettingAllowlistsStayExplicitAndCurrent(t *testing.T) {
- 	t.Parallel()
- 
- 	assertExactRuntimeSettingList(t, "full-only flags", fullOnlyFlags, []string{
-+		"admin-ui.codex-enabled",
- 		"admin-ui.base-path",
- 		"admin-ui.log-buffer-events",
- 		"admin-ui.public-origin",
-@@ -69,6 +70,7 @@ func TestRuntimeSettingAllowlistsStayExplicitAndCurrent(t *testing.T) {
- 		fullOnlyEnvironmentNames = append(fullOnlyEnvironmentNames, setting.name)
- 	}
- 	assertExactRuntimeSettingList(t, "full-only environment", fullOnlyEnvironmentNames, []string{
-+		"ADMIN_UI_CODEX_ENABLED",
- 		"ADMIN_UI_BASE_PATH",
- 		"ADMIN_UI_LOG_BUFFER_EVENTS",
- 		"ADMIN_UI_PUBLIC_ORIGIN",
-@@ -151,6 +153,7 @@ mcp:
-   server_urls:
-     - url: https://mcp.example.invalid/mcp
- admin_ui:
-+  codex_enabled: false
-   open_browser: false
-   base_path: ""
-   public_origin: ""
-@@ -165,6 +168,7 @@ func TestRuntimeRejectsNonDefaultAdminUIKeys(t *testing.T) {
- 	t.Parallel()
- 
- 	for key, value := range map[string]string{
-+		"codex_enabled":     "true",
- 		"allow_remote":      "true",
- 		"log_buffer_events": "2001",
- 		"base_path":         "/tunnel",
-@@ -199,6 +203,7 @@ func TestRuntimeAcceptsDefaultEquivalentFullOnlyEnvironment(t *testing.T) {
- 		name  string
- 		value string
- 	}{
-+		{name: "ADMIN_UI_CODEX_ENABLED", value: "false"},
- 		{name: "ALLOW_REMOTE_UI", value: "false"},
- 		{name: "OPEN_WEB_UI", value: "false"},
- 		{name: "ADMIN_UI_LOG_BUFFER_EVENTS", value: "2000"},
-@@ -228,6 +233,7 @@ func TestRuntimeRejectsNonDefaultFullOnlyEnvironment(t *testing.T) {
- 	t.Parallel()
- 
- 	nonDefaultValue := map[string]string{
-+		"ADMIN_UI_CODEX_ENABLED":     "true",
- 		"ALLOW_REMOTE_UI":            "true",
- 		"OPEN_WEB_UI":                "true",
- 		"ADMIN_UI_LOG_BUFFER_EVENTS": "2001",
-diff --git a/pkg/transport/default_test.go b/pkg/transport/default_test.go
-index 791dfce..f398bc7 100644
---- a/pkg/transport/default_test.go
-+++ b/pkg/transport/default_test.go
-@@ -43,7 +43,7 @@ func TestApplyClientCertificateConfiguresExplicitClientCertificateCallback(t *te
- func TestApplyUnixSocketPathDialsUnixListener(t *testing.T) {
- 	t.Parallel()
- 
--	socketFile, err := os.CreateTemp("/tmp", "transport-*.sock")
-+	socketFile, err := os.CreateTemp("", "transport-*.sock")
- 	require.NoError(t, err)
- 	socketPath := socketFile.Name()
- 	require.NoError(t, socketFile.Close())
 diff --git a/cmd/client/codex_bridge_policy_test.go b/cmd/client/codex_bridge_policy_test.go
 new file mode 100644
 index 0000000..ae03057
@@ -507,6 +158,145 @@ index 0000000..ae03057
 +		})
 +	}
 +}
+diff --git a/cmd/client/main_test.go b/cmd/client/main_test.go
+index e8f2953..1290f58 100644
+--- a/cmd/client/main_test.go
++++ b/cmd/client/main_test.go
+@@ -422,6 +422,13 @@ func TestAppCodexHelperProcess(t *testing.T) {
+ 	if os.Args[len(os.Args)-1] != "tunnel-client-app-codex-helper" {
+ 		return
+ 	}
++	if marker := os.Getenv("TUNNEL_TEST_CODEX_START_MARKER"); marker != "" {
++		file, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
++		require.NoError(t, err)
++		_, err = file.WriteString("bridge\n")
++		require.NoError(t, err)
++		require.NoError(t, file.Close())
++	}
+ 
+ 	signals := make(chan os.Signal, 1)
+ 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+@@ -1050,7 +1057,7 @@ func readTarGzFiles(t *testing.T, data []byte) map[string]string {
+ func shortSocketPath(t *testing.T, pattern string) string {
+ 	t.Helper()
+ 
+-	socketFile, err := os.CreateTemp("/tmp", pattern)
++	socketFile, err := os.CreateTemp("", pattern)
+ 	require.NoError(t, err)
+ 	require.NoError(t, socketFile.Close())
+ 	require.NoError(t, os.Remove(socketFile.Name()))
+diff --git a/cmd/client/ux_command_test.go b/cmd/client/ux_command_test.go
+index 7f738c1..ed4523e 100644
+--- a/cmd/client/ux_command_test.go
++++ b/cmd/client/ux_command_test.go
+@@ -2,6 +2,7 @@ package main
+ 
+ import (
+ 	"os"
++	"os/exec"
+ 	"path/filepath"
+ 	"runtime"
+ 	"testing"
+@@ -265,6 +266,8 @@ func TestInitSTDIO0305RejectsShellCWrapperForNonExecutableScript(t *testing.T) {
+ 		t.Skip("execute-bit preflight is Unix-specific")
+ 	}
+ 
++	shell, err := exec.LookPath("sh")
++	require.NoError(t, err)
+ 	profileDir := t.TempDir()
+ 	commandPath := filepath.Join(t.TempDir(), "stdio_server.sh")
+ 	require.NoError(t, os.WriteFile(commandPath, []byte("#!/bin/sh\n"), 0o600))
+@@ -276,7 +279,7 @@ func TestInitSTDIO0305RejectsShellCWrapperForNonExecutableScript(t *testing.T) {
+ 		"--profile", "broken-stdio-shell",
+ 		"--profile-dir", profileDir,
+ 		"--tunnel-id", "tunnel_0123456789abcdef0123456789abcdef",
+-		"--mcp-command", "/bin/sh -c "+shellQuote(commandPath),
++		"--mcp-command", shellQuote(shell)+" -c "+shellQuote(commandPath),
+ 	)
+ 
+ 	require.Error(t, err)
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 17b8562..5ade3b7 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -527,6 +527,10 @@ endpoints must still match the selected residency.
+     that clamp or ignore the requested wait.
+     Local test services can allow a lower minimum to exercise shorter initial
+     waits; the service's own minimum still determines the effective wait.
++  - HTTP/2 control-plane connections send a liveness PING after half of the
++    configured poll wait without a received frame. An unanswered PING closes
++    the connection within `poll_deadline_guardrail`; healthy long polls retain
++    their full wait. Request deadlines and replay rules remain unchanged.
+ - **Poll deadline guardrail**
+   - Flag: `--control-plane.poll-deadline-guardrail`
+   - Env: `CONTROL_PLANE_POLL_DEADLINE_GUARDRAIL`
+@@ -1360,6 +1364,17 @@ When running `tunnel-client run`, the tunnel client serves a lightweight web UI
+   - Flag: `--allow-remote-ui`
+   - Env: `ALLOW_REMOTE_UI`
+   - Default: `false`
++- **Embedded Codex bridge (optional)**
++  - Flag: `--admin-ui.codex-enabled`
++  - Env: `ADMIN_UI_CODEX_ENABLED`
++  - YAML: `admin_ui.codex_enabled`
++  - Default: `true`, preserving the full client UI behavior.
++  - Set `false` for an MCP-only tunnel: no Codex app-server bridge is constructed,
++    no Codex child is started, and `/api/codex/*` reports the unavailable bridge.
++    Health, MCP forwarding and the other admin routes remain available.
++    Explicit `tunnel-client codex ...` commands retain their own behavior.
++  - Runtime-only flavors accept disabled YAML/environment values and reject
++    enabling this surface; the CLI flag remains full-client-only.
+ - **Open UI in browser (optional)**
+   - Flag: `--open-web-ui`
+   - Env: `OPEN_WEB_UI`
+diff --git a/pkg/adminui/fxmodule.go b/pkg/adminui/fxmodule.go
+index b59279b..83f6b79 100644
+--- a/pkg/adminui/fxmodule.go
++++ b/pkg/adminui/fxmodule.go
+@@ -34,7 +34,7 @@ var Module = fx.Module(
+ 	fx.Provide(
+ 		newConfiguredLogBuffer,
+ 		NewRuntimeSnapshotProvider,
+-		codexappserver.NewBridge,
++		newCodexBridge,
+ 		func(buf *LogBuffer) tclog.Sink { return buf },
+ 	),
+ 	fx.Invoke(registerRoutes),
+@@ -211,6 +211,15 @@ func adminSameOriginUnsafe(fn http.HandlerFunc, publicOrigin *url.URL) http.Hand
+ 	)
+ }
+ 
++// The admin UI owns this optional bridge. A disabled bridge has no lifecycle
++// hooks and cannot be started later by a status request or another UI route.
++func newCodexBridge(lifecycle fx.Lifecycle, logger *slog.Logger, cfg *config.AdminUIConfig) *codexappserver.Bridge {
++	if cfg != nil && !cfg.CodexEnabled {
++		return nil
++	}
++	return codexappserver.NewBridge(lifecycle, logger)
++}
++
+ func newConfiguredLogBuffer(cfg *config.AdminUIConfig) *LogBuffer {
+ 	capacity := defaultLogCapacity
+ 	if cfg != nil && cfg.LogBufferEvents > 0 {
+diff --git a/pkg/config/adapter_test.go b/pkg/config/adapter_test.go
+index 3e1dfe6..9012f42 100644
+--- a/pkg/config/adapter_test.go
++++ b/pkg/config/adapter_test.go
+@@ -29,6 +29,7 @@ const (
+ 
+ var (
+ 	fullOnlyAdapterFlags = []string{
++		"admin-ui.codex-enabled",
+ 		"admin-ui.base-path",
+ 		"admin-ui.log-buffer-events",
+ 		"admin-ui.public-origin",
+@@ -1088,6 +1089,7 @@ func TestRuntimeRejectsNonDefaultFullOnlyProfileValues(t *testing.T) {
+ 	t.Parallel()
+ 
+ 	cases := map[string]string{
++		"admin_ui.codex_enabled":     "admin_ui:\n  codex_enabled: true",
+ 		"admin_ui.allow_remote":      "admin_ui:\n  allow_remote: true",
+ 		"admin_ui.open_browser":      "admin_ui:\n  open_browser: true",
+ 		"admin_ui.log_buffer_events": "admin_ui:\n  log_buffer_events: 2001",
 diff --git a/pkg/config/codex_enabled_test.go b/pkg/config/codex_enabled_test.go
 new file mode 100644
 index 0000000..ece7b00
@@ -567,6 +357,62 @@ index 0000000..ece7b00
 +		t.Fatalf("invalid policy accepted: %v", err)
 +	}
 +}
+diff --git a/pkg/config/config.go b/pkg/config/config.go
+index e17f28e..1ac60d9 100644
+--- a/pkg/config/config.go
++++ b/pkg/config/config.go
+@@ -81,6 +81,7 @@ type Config struct {
+ 
+ // AdminUIConfig contains full-client-only UI settings.
+ type AdminUIConfig struct {
++	CodexEnabled    bool
+ 	AllowRemote     bool
+ 	OpenBrowser     bool
+ 	LogBufferEvents int
+@@ -132,6 +133,7 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (*Config, error)
+ func RegisterFlags(fs *pflag.FlagSet) {
+ 	runtimeconfig.RegisterFlags(fs, runtimeconfig.FlavorFull)
+ 	fs.Bool("allow-remote-ui", false, "Allow remote access to the embedded web UI and log endpoints (env.ALLOW_REMOTE_UI)")
++	fs.Bool("admin-ui.codex-enabled", true, "Enable the embedded UI Codex app-server bridge (env.ADMIN_UI_CODEX_ENABLED); disable for an MCP-only tunnel")
+ 	fs.Bool("open-web-ui", false, "Open the embedded web UI in your default browser on startup (env.OPEN_WEB_UI)")
+ 	fs.Int("admin-ui.log-buffer-events", defaultAdminUILogBufferEvents, "Number of recent log events to keep in memory for the embedded web UI and export archive (env.ADMIN_UI_LOG_BUFFER_EVENTS, max 100000)")
+ 	fs.String("admin-ui.base-path", "", "Optional path prefix for the embedded web UI when a reverse proxy preserves the prefix (env.ADMIN_UI_BASE_PATH)")
+@@ -213,6 +215,10 @@ func fullHarpoonConfig(shared runtimeconfig.HarpoonConfig, capturePayloads bool)
+ }
+ 
+ func buildAdminUIConfig(fs *pflag.FlagSet, lookupEnv func(string) (string, bool)) (AdminUIConfig, error) {
++	codexEnabled, err := getBool(fs, lookupEnv, "admin-ui.codex-enabled", "ADMIN_UI_CODEX_ENABLED")
++	if err != nil {
++		return AdminUIConfig{}, err
++	}
+ 	allowRemote, err := getBool(fs, lookupEnv, "allow-remote-ui", "ALLOW_REMOTE_UI")
+ 	if err != nil {
+ 		return AdminUIConfig{}, err
+@@ -240,6 +246,7 @@ func buildAdminUIConfig(fs *pflag.FlagSet, lookupEnv func(string) (string, bool)
+ 		return AdminUIConfig{}, fmt.Errorf("invalid admin-ui.public-origin: %w", err)
+ 	}
+ 	return AdminUIConfig{
++		CodexEnabled:    codexEnabled,
+ 		AllowRemote:     allowRemote,
+ 		OpenBrowser:     openBrowser,
+ 		LogBufferEvents: logBufferEvents,
+@@ -322,7 +329,7 @@ func getBool(fs *pflag.FlagSet, lookupEnv func(string) (string, bool), flagName,
+ 		}
+ 		return value, nil
+ 	}
+-	return false, nil
++	return fs.GetBool(flagName)
+ }
+ 
+ // WriteUsage keeps the full-client presentation while shared flag help comes
+@@ -375,6 +382,7 @@ func WriteUsage(fs *pflag.FlagSet, w io.Writer) {
+ 	_, _ = fmt.Fprintln(fs.Output(), "  HEALTH_UNIX_SOCKET\tHealth/admin Unix socket path; when set, tunnel-client does not bind TCP for health/admin (optional)")
+ 	_, _ = fmt.Fprintln(fs.Output(), "  HEALTH_URL_FILE\tWrite the resolved health base URL after startup; recommended with HEALTH_LISTEN_ADDR=:0 or HEALTH_UNIX_SOCKET (optional)")
+ 	_, _ = fmt.Fprintln(fs.Output(), "  ALLOW_REMOTE_UI\tSet to true to allow non-loopback access to the embedded web UI (optional)")
++	_, _ = fmt.Fprintln(fs.Output(), "  ADMIN_UI_CODEX_ENABLED\tEnable the embedded UI Codex bridge (default true); MCP-only tunnels set false")
+ 	_, _ = fmt.Fprintln(fs.Output(), "  OPEN_WEB_UI\tSet to true to open the embedded web UI in a browser on startup (optional)")
+ 	_, _ = fmt.Fprintln(fs.Output(), "  ADMIN_UI_LOG_BUFFER_EVENTS\tRecent log-event capacity for the embedded web UI and export archive (optional)")
+ 	_, _ = fmt.Fprintln(fs.Output(), "  ADMIN_UI_BASE_PATH\tOptional path prefix for the embedded web UI when a reverse proxy preserves the prefix")
 diff --git a/pkg/controlplane/internal/halfopen_poll_test.go b/pkg/controlplane/internal/halfopen_poll_test.go
 new file mode 100644
 index 0000000..e059b9f
@@ -712,3 +558,157 @@ index 0000000..e059b9f
 +		t.Fatal(err)
 +	}
 +}
+diff --git a/pkg/controlplane/internal/tunnel_service_client.go b/pkg/controlplane/internal/tunnel_service_client.go
+index 75e453f..b1a460d 100644
+--- a/pkg/controlplane/internal/tunnel_service_client.go
++++ b/pkg/controlplane/internal/tunnel_service_client.go
+@@ -579,6 +579,21 @@ func buildControlPlaneHTTPTransportWithLogging(cfg *runtimeconfig.ControlPlaneCo
+ 	if err != nil {
+ 		return nil, fmt.Errorf("controlplane client: %w", err)
+ 	}
++	// A mobile route can silently lose an established TCP connection while
++	// the service remains reachable. HTTP/2 request cancellation retires only
++	// its stream, so subsequent polls would reuse that stranded connection.
++	// Probe within the requested long-poll wait and bound the ping by the
++	// existing network guardrail, without extending any request deadline.
++	if transport, ok := base.(*http.Transport); ok {
++		h2 := http.HTTP2Config{}
++		if transport.HTTP2 != nil {
++			h2 = *transport.HTTP2
++		}
++		wait := cfg.PollTimeoutOrDefault()
++		h2.SendPingTimeout = wait - wait/2
++		h2.PingTimeout = cfg.PollDeadlineGuardrailOrDefault()
++		transport.HTTP2 = &h2
++	}
+ 	base = newResponseReceiptRoundTripper(base)
+ 	base = tcmetrics.WithHTTPClientMetricAttributes(base)
+ 	instrumentationOptions := []otelhttp.Option{otelhttp.WithMeterProvider(meterProvider)}
+diff --git a/pkg/controlplane/internal/tunnel_service_client_test.go b/pkg/controlplane/internal/tunnel_service_client_test.go
+index 51d35eb..b96b260 100644
+--- a/pkg/controlplane/internal/tunnel_service_client_test.go
++++ b/pkg/controlplane/internal/tunnel_service_client_test.go
+@@ -435,7 +435,7 @@ func TestTunnelServiceClientPollUsesConfiguredUnixSocketPath(t *testing.T) {
+ 	t.Parallel()
+ 
+ 	// Keep the socket path below Unix limits even when the test temp root is long.
+-	socketDir, err := os.MkdirTemp("/tmp", "tc-control-")
++	socketDir, err := os.MkdirTemp("", "tc-control-")
+ 	require.NoError(t, err)
+ 	t.Cleanup(func() {
+ 		require.NoError(t, os.RemoveAll(socketDir))
+diff --git a/pkg/runtimeconfig/config.go b/pkg/runtimeconfig/config.go
+index 669af33..c96486d 100644
+--- a/pkg/runtimeconfig/config.go
++++ b/pkg/runtimeconfig/config.go
+@@ -908,6 +908,7 @@ func loadRuntimeFromFlagSet(fs *pflag.FlagSet, lookupEnv func(string) (string, b
+ }
+ 
+ var fullOnlyFlags = []string{
++	"admin-ui.codex-enabled",
+ 	"allow-remote-ui",
+ 	"open-web-ui",
+ 	"admin-ui.log-buffer-events",
+@@ -923,6 +924,7 @@ type fullOnlyEnvSetting struct {
+ }
+ 
+ var fullOnlyEnv = []fullOnlyEnvSetting{
++	{name: "ADMIN_UI_CODEX_ENABLED", isDefault: isDisabledBoolValue},
+ 	{name: "ALLOW_REMOTE_UI", isDefault: isDisabledBoolValue},
+ 	{name: "OPEN_WEB_UI", isDefault: isDisabledBoolValue},
+ 	{name: "ADMIN_UI_LOG_BUFFER_EVENTS", isDefault: isDefaultAdminUILogBufferEvents},
+diff --git a/pkg/runtimeconfig/file_config.go b/pkg/runtimeconfig/file_config.go
+index f188d6d..bc5bdf6 100644
+--- a/pkg/runtimeconfig/file_config.go
++++ b/pkg/runtimeconfig/file_config.go
+@@ -87,6 +87,7 @@ type fileHealthConfig struct {
+ // validation for every flavor. Runtime flavors accept only disabled/default
+ // values; pkg/config consumes the values only for the full client.
+ type fileAdminUICompat struct {
++	CodexEnabled    *bool   `yaml:"codex_enabled"`
+ 	AllowRemote     *bool   `yaml:"allow_remote"`
+ 	OpenBrowser     *bool   `yaml:"open_browser"`
+ 	LogBufferEvents *int    `yaml:"log_buffer_events"`
+@@ -291,6 +292,9 @@ func (c fileCloudflaredConfig) configured() bool {
+ }
+ 
+ func (c fileConfig) validateRuntimeFullOnlyCompatibility() error {
++	if c.AdminUI.CodexEnabled != nil && *c.AdminUI.CodexEnabled {
++		return fmt.Errorf("runtime configuration rejects non-default admin_ui.codex_enabled")
++	}
+ 	if c.AdminUI.AllowRemote != nil && *c.AdminUI.AllowRemote {
+ 		return fmt.Errorf("runtime configuration rejects non-default admin_ui.allow_remote")
+ 	}
+@@ -418,6 +422,7 @@ func (c fileConfig) toEnv(lookupEnv func(string) (string, bool)) (map[string]str
+ 	setString(env, "HEALTH_URL_FILE", c.Health.URLFile)
+ 	setBool(env, "HEALTH_SHOW_DETAILS", c.Health.ShowDetails)
+ 	setBool(env, "ALLOW_REMOTE_UI", c.AdminUI.AllowRemote)
++	setBool(env, "ADMIN_UI_CODEX_ENABLED", c.AdminUI.CodexEnabled)
+ 	setBool(env, "OPEN_WEB_UI", c.AdminUI.OpenBrowser)
+ 	setInt(env, "ADMIN_UI_LOG_BUFFER_EVENTS", c.AdminUI.LogBufferEvents)
+ 	setString(env, "ADMIN_UI_BASE_PATH", c.AdminUI.BasePath)
+diff --git a/pkg/runtimeconfig/runtimeconfig_test.go b/pkg/runtimeconfig/runtimeconfig_test.go
+index 94ba3ab..9df6b89 100644
+--- a/pkg/runtimeconfig/runtimeconfig_test.go
++++ b/pkg/runtimeconfig/runtimeconfig_test.go
+@@ -56,6 +56,7 @@ func TestRuntimeSettingAllowlistsStayExplicitAndCurrent(t *testing.T) {
+ 	t.Parallel()
+ 
+ 	assertExactRuntimeSettingList(t, "full-only flags", fullOnlyFlags, []string{
++		"admin-ui.codex-enabled",
+ 		"admin-ui.base-path",
+ 		"admin-ui.log-buffer-events",
+ 		"admin-ui.public-origin",
+@@ -69,6 +70,7 @@ func TestRuntimeSettingAllowlistsStayExplicitAndCurrent(t *testing.T) {
+ 		fullOnlyEnvironmentNames = append(fullOnlyEnvironmentNames, setting.name)
+ 	}
+ 	assertExactRuntimeSettingList(t, "full-only environment", fullOnlyEnvironmentNames, []string{
++		"ADMIN_UI_CODEX_ENABLED",
+ 		"ADMIN_UI_BASE_PATH",
+ 		"ADMIN_UI_LOG_BUFFER_EVENTS",
+ 		"ADMIN_UI_PUBLIC_ORIGIN",
+@@ -151,6 +153,7 @@ mcp:
+   server_urls:
+     - url: https://mcp.example.invalid/mcp
+ admin_ui:
++  codex_enabled: false
+   open_browser: false
+   base_path: ""
+   public_origin: ""
+@@ -165,6 +168,7 @@ func TestRuntimeRejectsNonDefaultAdminUIKeys(t *testing.T) {
+ 	t.Parallel()
+ 
+ 	for key, value := range map[string]string{
++		"codex_enabled":     "true",
+ 		"allow_remote":      "true",
+ 		"log_buffer_events": "2001",
+ 		"base_path":         "/tunnel",
+@@ -199,6 +203,7 @@ func TestRuntimeAcceptsDefaultEquivalentFullOnlyEnvironment(t *testing.T) {
+ 		name  string
+ 		value string
+ 	}{
++		{name: "ADMIN_UI_CODEX_ENABLED", value: "false"},
+ 		{name: "ALLOW_REMOTE_UI", value: "false"},
+ 		{name: "OPEN_WEB_UI", value: "false"},
+ 		{name: "ADMIN_UI_LOG_BUFFER_EVENTS", value: "2000"},
+@@ -228,6 +233,7 @@ func TestRuntimeRejectsNonDefaultFullOnlyEnvironment(t *testing.T) {
+ 	t.Parallel()
+ 
+ 	nonDefaultValue := map[string]string{
++		"ADMIN_UI_CODEX_ENABLED":     "true",
+ 		"ALLOW_REMOTE_UI":            "true",
+ 		"OPEN_WEB_UI":                "true",
+ 		"ADMIN_UI_LOG_BUFFER_EVENTS": "2001",
+diff --git a/pkg/transport/default_test.go b/pkg/transport/default_test.go
+index 791dfce..f398bc7 100644
+--- a/pkg/transport/default_test.go
++++ b/pkg/transport/default_test.go
+@@ -43,7 +43,7 @@ func TestApplyClientCertificateConfiguresExplicitClientCertificateCallback(t *te
+ func TestApplyUnixSocketPathDialsUnixListener(t *testing.T) {
+ 	t.Parallel()
+ 
+-	socketFile, err := os.CreateTemp("/tmp", "transport-*.sock")
++	socketFile, err := os.CreateTemp("", "transport-*.sock")
+ 	require.NoError(t, err)
+ 	socketPath := socketFile.Name()
+ 	require.NoError(t, socketFile.Close())

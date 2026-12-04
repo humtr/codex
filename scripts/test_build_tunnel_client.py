@@ -3,6 +3,7 @@ import unittest
 import urllib.error
 
 from scripts.build_tunnel_client import (
+    check_upstream_status,
     fetch_latest_release,
     parse_redirect_tag,
     select_release,
@@ -65,6 +66,20 @@ class ReleaseSelection(unittest.TestCase):
             parse_redirect_tag("https://github.com/openai/tunnel-client/releases/tag/v0.0.21-rc1")
         with self.assertRaises(ValueError):
             parse_redirect_tag("https://example.com/unexpected")
+
+    def test_check_upstream_status_reports_match_and_drift(self):
+        recipe = {"version": "v0.0.22", "commit": "a" * 40}
+        same = check_upstream_status(
+            recipe, lambda: {"tag_name": "v0.0.22", "draft": False, "prerelease": False}
+        )
+        self.assertTrue(same["up_to_date"])
+        self.assertEqual(same["upstream_latest"], "v0.0.22")
+
+        newer = check_upstream_status(
+            recipe, lambda: {"tag_name": "v0.0.23", "draft": False, "prerelease": False}
+        )
+        self.assertFalse(newer["up_to_date"])
+        self.assertEqual(newer["upstream_latest"], "v0.0.23")
 
 
 if __name__ == "__main__":

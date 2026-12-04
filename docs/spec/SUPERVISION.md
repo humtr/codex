@@ -27,25 +27,34 @@ services (`termux-shell-tunnel`, `termux-codex-tunnel`, `chatgpt-provider`,
   scripts execute `$HOME/.local/lib/codex/<component>/current/<binary>` rather than
   hardcoded versioned paths, ensuring reboots and `runsvdir` restarts always
   launch the selected generation.
-- **Tunnel-wrapped MCP supervision (`--runner-component` / `--runner-binary`):**
-  For services where a transport runner hosts an MCP child process (e.g.
-  `termux-{shell,codex,chatgpt}-tunnel` running `transport/tunnel-client` over
-  `mcp/termux-*`), `run` executes `<runner>/current/<runner-binary>`.
-  Both `status` and `activate` verify the live runner PID's `/proc/<pid>/exe`
-  and the live MCP child's executable (including deleted MCP child images in
-  `deleted_image`), failing closed on `/proc` errors or overlapping children. A
-  running runner with no observed MCP child remains pending. Shared-ledger
-  companion services (such as `termux-orch-relay` alongside `termux-orch-tunnel`)
-  use `--companion-service` so coordinated activation verifies and rolls back all
-  linked services. When both Orch services are enrolled, use
-  `termux-orch-tunnel` as the primary service and pass
-  `--companion-service termux-orch-relay`. The activation receipt is stored under
-  `$HOME/.local/state/codex/services/<service>/active-generation.json`.
-  Enrollment of known MCP tunnel services (`mcp/*` with `tunnel-client`)
-  explicitly disables the admin UI's embedded Codex bridge via
-  `--admin-ui.codex-enabled=false` (and newly generated MCP YAML declares
-  `admin_ui.codex_enabled: false`). Conflicting enrollment flags or
-  `ADMIN_UI_CODEX_ENABLED` values are refused before modifying service files.
+- **MCP supervision (native parallel UDS `http-streamable` and legacy stdio runner):**
+  - **Preferred parallel UDS layout:** Each MCP worker (`termux-{shell,codex,chatgpt,orch}-mcp`)
+    runs as its own direct `runit` service listening on a private `0600` Unix
+    domain socket (`--unix-socket $HOME/.local/state/codex/services/<svc>/mcp.sock`),
+    and its companion tunnel (`termux-{shell,codex,chatgpt,orch}-tunnel`) runs
+    `transport/tunnel-client` directly over upstream `http-streamable` (`mcp.server_urls`
+    with `unix_socket`, `oauth_discovery: disabled`, `startup_wait_timeout: 30s`).
+    Updating `tunnel-client` or an MCP worker refreshes its own service cleanly
+    without patching upstream `tunnel-client`'s transport or dispatcher code.
+    For `termux-orch`, `termux-orch-mcp` coordinates with
+    `--companion-service termux-orch-relay` so both share one verified Orch generation.
+  - **Legacy tunnel-wrapped stdio (`--runner-component` / `--runner-binary`):**
+    For services where a transport runner hosts a stdio MCP child process,
+    `run` executes `<runner>/current/<runner-binary>`. Both `status` and
+    `activate` verify the live runner PID's `/proc/<pid>/exe` and the live MCP
+    child's executable (including deleted MCP child images in `deleted_image`),
+    failing closed on `/proc` errors or overlapping children. A running runner
+    with no observed MCP child remains pending. When legacy `termux-orch-tunnel`
+    hosts stdio alongside `termux-orch-relay`, pass
+    `--companion-service termux-orch-relay`.
+  - The activation receipt is stored under
+    `$HOME/.local/state/codex/services/<service>/active-generation.json`.
+  - Enrollment of known MCP tunnel services (both direct `termux-*-tunnel` under
+    `transport/tunnel-client` and legacy `mcp/*` with `tunnel-client`)
+    explicitly disables the admin UI's embedded Codex bridge via
+    `--admin-ui.codex-enabled=false` (and newly generated MCP YAML declares
+    `admin_ui.codex_enabled: false`). Conflicting enrollment flags or
+    `ADMIN_UI_CODEX_ENABLED` values are refused before modifying service files.
 - **Hyphenated readiness / busy-check commands & timeout safety:**
   `--readiness-cmd` and `--busy-check-cmd` accept hyphenated subcommand flags
   (such as `curl -fsS http://127.0.0.1:4319/healthz`) cleanly; command timeouts

@@ -1056,7 +1056,7 @@ component_specs() {
   c_tag=$1 c_version=0.1.0
   case $c_tag in
     codex-ext) c_path=ext ;;
-    tunnel-client) c_path=transport/tunnel-client; c_version=v0.0.21 ;;
+    tunnel-client) c_path=transport/tunnel-client; c_version='' ;;
     termux-shell-mcp|termux-codex-mcp|termux-chatgpt-mcp) c_path="mcp/${c_tag%-mcp}" ;;
     chatgpt-provider) c_path=providers/chatgpt ;;
     termux-orch) c_path=mcp/termux-orch ;;
@@ -1170,14 +1170,49 @@ component_matches() {
 enroll_direct_service() {
   ed_service=$1; shift
   if [ ! -d "$prefix/var/service/$ed_service" ]; then
-    update_generation_links "$ac_root" "$ac_gen"
+    if [ ! -L "$ac_root/current" ]; then
+      update_generation_links "$ac_root" "$ac_gen"
+    fi
     component_action "$ed_service" enroll "$@"
   fi
 }
 
+yaml_uses_mcp_unix_socket() {
+  "$ac_py" - "$1" <<'PY'
+import re, sys
+section = None
+in_server_urls = False
+has_mcp_uds = False
+has_mcp_commands = False
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    for raw in f:
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if indent == 0:
+            section = stripped[:-1].strip() if stripped.endswith(":") else None
+            in_server_urls = False
+            continue
+        if section != "mcp":
+            continue
+        if indent <= 2 and stripped.startswith("commands:"):
+            has_mcp_commands = True
+            in_server_urls = False
+        elif indent <= 2 and stripped.startswith("server_urls:"):
+            in_server_urls = True
+        elif indent <= 2 and stripped.endswith(":"):
+            in_server_urls = False
+        elif in_server_urls and re.match(r"^(?:-\s*)?unix_socket\s*:\s*\S", stripped):
+            has_mcp_uds = True
+raise SystemExit(0 if (has_mcp_uds and not has_mcp_commands) else 1)
+PY
+}
+
 activate_component_service() {
   ac_tag=$1 ac_comp=$2 ac_bin=$3 ac_root=$4 ac_gen=$5
-  if [ "$no_services" -eq 1 ] || [ ! -x /system/bin/linker64 ] || [ "$ac_tag" = tunnel-client ]; then
+  if [ "$no_services" -eq 1 ] || [ ! -x /system/bin/linker64 ]; then
     if [ ! -L "$ac_root/current" ] || [ "$ac_tag" = tunnel-client ]; then
       update_generation_links "$ac_root" "$ac_gen"
     else
@@ -1189,10 +1224,34 @@ activate_component_service() {
   ac_sv=$(find_tool sv || :)
   ac_script=$(find_runit_service_script || :)
   if [ -z "$ac_py" ] || [ -z "$ac_sv" ] || [ -z "$ac_script" ]; then
-    if [ ! -L "$ac_root/current" ]; then
+    if [ ! -L "$ac_root/current" ] || [ "$ac_tag" = tunnel-client ]; then
       update_generation_links "$ac_root" "$ac_gen"
     fi
     note "staged $ac_tag ($ac_gen); install python and termux-services to supervise runit service"
+    return 0
+  fi
+
+  if [ "$ac_tag" = tunnel-client ]; then
+    ac_t_primary=''
+    ac_t_need=0
+    set --
+    for ac_tsvc in termux-shell-tunnel termux-codex-tunnel termux-chatgpt-tunnel termux-orch-tunnel; do
+      if [ -f "$prefix/var/service/$ac_tsvc/run" ]; then
+        if [ -z "$ac_t_primary" ]; then
+          ac_t_primary=$ac_tsvc
+        else
+          set -- "$@" --companion-service "$ac_tsvc"
+        fi
+        if ! component_matches "$ac_tsvc"; then
+          ac_t_need=1
+        fi
+      fi
+    done
+    if [ -z "$ac_t_primary" ]; then
+      update_generation_links "$ac_root" "$ac_gen"
+    elif [ "$ac_t_need" -eq 1 ]; then
+      component_action "$ac_t_primary" "$@" activate "$ac_gen"
+    fi
     return 0
   fi
 
@@ -1225,6 +1284,34 @@ activate_component_service() {
       update_generation_links "$ac_root" "$ac_gen"
     fi
     note "staged $ac_tag ($ac_gen); tunnel config missing ($ac_yaml)"
+    return 0
+  fi
+  if yaml_uses_mcp_unix_socket "$ac_yaml"; then
+    ac_mcp_svc="$ac_short-mcp"
+    ac_sock="$HOME/.local/state/codex/services/$ac_mcp_svc/mcp.sock"
+    if [ "$ac_tag" = termux-orch ]; then
+      enroll_direct_service "$ac_mcp_svc" --arg mcp --arg --unix-socket --arg "$ac_sock"
+      if ! component_matches "$ac_mcp_svc" || ! component_matches termux-orch-relay; then
+        component_action "$ac_mcp_svc" --companion-service termux-orch-relay activate "$ac_gen"
+      fi
+    else
+      enroll_direct_service "$ac_mcp_svc" --arg --unix-socket --arg "$ac_sock"
+      if ! component_matches "$ac_mcp_svc"; then
+        component_action "$ac_mcp_svc" activate "$ac_gen"
+      fi
+    fi
+    if [ -L "$HOME/.local/lib/codex/transport/tunnel-client/current" ]; then
+      ac_tgen=$(basename -- "$(readlink "$HOME/.local/lib/codex/transport/tunnel-client/current")")
+      if [ ! -d "$prefix/var/service/$ac_svc" ]; then
+        run_runit_service_action "$ac_py" "$ac_script" --component transport/tunnel-client \
+          --binary tunnel-client --service "$ac_svc" enroll --arg run --arg --config --arg "$ac_yaml" >/dev/null
+      fi
+      if [ "$tunnel_client_updated" -eq 1 ] ||
+         ! service_matches_target "$ac_py" "$ac_script" transport/tunnel-client tunnel-client "$ac_svc" "$ac_tgen"; then
+        run_runit_service_action "$ac_py" "$ac_script" --component transport/tunnel-client \
+          --binary tunnel-client --service "$ac_svc" activate "$ac_tgen" >/dev/null
+      fi
+    fi
     return 0
   fi
   set -- --runner-component transport/tunnel-client --runner-binary tunnel-client
@@ -1310,10 +1397,15 @@ install_signed_component() {
   fi
 
   ic_ver=$ic_default_ver
-  if [ "$ic_tag" = 'tunnel-client' ] && [ -f "$ic_work/extract/build.json" ]; then
-    ic_parsed_ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ic_work/extract/build.json" | head -n 1)
+  if [ "$ic_tag" = 'tunnel-client' ]; then
+    require_regular_file "$ic_work/extract/build.json" 'tunnel build declaration'
+    verify_sha256_file "$ic_work/extract/build.json" "$ic_work/extract/SHA256SUMS" 'build.json'
+    ic_parsed_ver=$(sed -n 's/.*"upstream_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ic_work/extract/build.json" | head -n 1)
+    if [ -z "$ic_parsed_ver" ]; then
+      ic_parsed_ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ic_work/extract/build.json" | head -n 1)
+    fi
     case $ic_parsed_ver in
-      ''|*[!A-Za-z0-9._-]*) ;;
+      ''|*[!A-Za-z0-9._-]*) fail "tunnel-client bundle missing valid upstream_version in build.json" ;;
       *) ic_ver=$ic_parsed_ver ;;
     esac
   fi
@@ -1614,9 +1706,13 @@ log:
   level: info
   format: json
 mcp:
-  commands:
+  server_urls:
     - channel: main
-      command: "$HOME/.local/lib/codex/$st_comp/current/$st_bin"
+      url: "http://localhost/mcp"
+      unix_socket: "$HOME/.local/state/codex/services/${st_n}-mcp/mcp.sock"
+  oauth_discovery: disabled
+  startup_wait_timeout: 30s
+  max_concurrent_requests: 10
 EOF
     chmod 0600 "$st_ytmp"
     publish_install_file "$st_ytmp" "$st_yaml"

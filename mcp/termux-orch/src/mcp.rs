@@ -117,6 +117,7 @@ pub(super) const DISPATCH_ALLOWED_KEYS: &[&str] = &[
     "checkpoint_md",
 ];
 
+#[derive(Clone)]
 pub struct OrchMcpHandler {
     ledger: Ledger,
     owners: OwnerClient,

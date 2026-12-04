@@ -26,7 +26,7 @@ use crate::ledger::Ledger;
 use crate::mcp::{build_static_tools, OrchMcpHandler};
 use crate::owners::{OwnerClient, OwnerConfig};
 use crate::relay::{run_relay_daemon, RelayEngine};
-use mcp_kit::serve_stdio;
+use mcp_kit::{serve_stdio, serve_unix_http};
 use serde_json::json;
 use std::env;
 use std::path::PathBuf;
@@ -85,7 +85,19 @@ fn main() {
                 serde_json::to_string_pretty(&json!({ "tools": tools })).unwrap()
             );
         }
-        None | Some("mcp") => {
+        None | Some("mcp") | Some("--unix-socket") => {
+            let unix_socket = match args.as_slice() {
+                [] => None,
+                [cmd] if cmd == "mcp" => None,
+                [flag, path] if flag == "--unix-socket" => Some(PathBuf::from(path)),
+                [cmd, flag, path] if cmd == "mcp" && flag == "--unix-socket" => {
+                    Some(PathBuf::from(path))
+                }
+                _ => {
+                    eprintln!("termux-orch: invalid mcp arguments (try --help)");
+                    std::process::exit(2);
+                }
+            };
             let ledger = match Ledger::open(default_state_root()) {
                 Ok(l) => l,
                 Err(e) => {
@@ -95,7 +107,12 @@ fn main() {
             };
             let owners = OwnerClient::new(OwnerConfig::from_env());
             let mut handler = OrchMcpHandler::admission(ledger, owners, default_receipt_dir());
-            if let Err(e) = serve_stdio(&mut handler) {
+            let res = if let Some(sock) = unix_socket {
+                serve_unix_http(handler, &sock, 10)
+            } else {
+                serve_stdio(&mut handler)
+            };
+            if let Err(e) = res {
                 eprintln!("termux-orch mcp error: {e}");
                 std::process::exit(1);
             }

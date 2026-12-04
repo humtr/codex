@@ -435,8 +435,12 @@ install.sh --prefix <DIR> --recover
 For existing supervised components, a staged install without service activation
 (`--no-services`, or unavailable supervisor prerequisites) preserves an existing
 `current` symlink; a first installation can select its initial generation.
-The independent tunnel-client package selection is the explicit exception in
-the installer. Installation is not a readiness or running-image receipt.
+The independent `tunnel-client` package selection is the explicit exception on
+staged installs; when service activation is enabled, installing/updating
+`tunnel-client` also refreshes any enrolled `termux-*-tunnel` services via
+`runit_service.py`, and derives its generation version from the verified signed
+bundle's `build.json` (`upstream_version`) rather than a hardcoded version.
+Installation is not a readiness or running-image receipt.
 
 ### Stage 1 standalone update lifecycle (`codex update`)
 

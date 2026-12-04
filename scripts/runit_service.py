@@ -705,14 +705,24 @@ class ServiceSupervisor:
                 )
         return out
 
-    def _mcp_enrollment_args(self, exec_args: list[str], extra_env: dict[str, str] | None) -> list[str]:
-        args = list(exec_args)
-        if not (
+    def _is_mcp_tunnel_service(self) -> bool:
+        if (
             self.component in RELEASE_COMPONENTS
             and self.component.startswith("mcp/")
             and self.runner_component == "transport/tunnel-client"
             and self.runner_binary == "tunnel-client"
         ):
+            return True
+        return (
+            self.component == "transport/tunnel-client"
+            and self.binary_name == "tunnel-client"
+            and self.service_name.startswith("termux-")
+            and self.service_name.endswith("-tunnel")
+        )
+
+    def _mcp_enrollment_args(self, exec_args: list[str], extra_env: dict[str, str] | None) -> list[str]:
+        args = list(exec_args)
+        if not self._is_mcp_tunnel_service():
             return args
         flag = "--admin-ui.codex-enabled"
         disabled = {"false", "False", "FALSE", "f", "F", "0"}
@@ -836,8 +846,14 @@ class ServiceSupervisor:
 
         if self.component == "mcp/termux-orch":
             orch_relay = self.prefix / "var/service/termux-orch-relay/run"
+            orch_mcp = self.prefix / "var/service/termux-orch-mcp/run"
             orch_tunnel = self.prefix / "var/service/termux-orch-tunnel/run"
-            if orch_relay.is_file() and orch_tunnel.is_file():
+            if orch_relay.is_file() and orch_mcp.is_file():
+                if self.service_name != "termux-orch-mcp" or self.has_runner:
+                    raise SupervisionError("activate the shared Orch generation from termux-orch-mcp")
+                if "termux-orch-relay" not in self.companion_services:
+                    raise SupervisionError("use --companion-service termux-orch-relay for the shared Orch generation")
+            elif orch_relay.is_file() and orch_tunnel.is_file():
                 if self.service_name != "termux-orch-tunnel" or not self.has_runner:
                     raise SupervisionError("activate the shared Orch generation from its runner-backed tunnel")
                 if "termux-orch-relay" not in self.companion_services:

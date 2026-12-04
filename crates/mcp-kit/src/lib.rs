@@ -12,9 +12,12 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const MAX_CALL_ID_LEN: usize = 160;
@@ -847,6 +850,504 @@ fn serve_concurrent<H: McpHandler + Clone + Send, R: Read, W: Write + Send>(
     })
 }
 
+struct Semaphore {
+    active: Mutex<usize>,
+    limit: usize,
+    ready: Condvar,
+}
+
+struct SemaphorePermit {
+    sem: Arc<Semaphore>,
+}
+
+impl Drop for SemaphorePermit {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.sem.active.lock() {
+            *guard = guard.saturating_sub(1);
+            self.sem.ready.notify_one();
+        }
+    }
+}
+
+impl Semaphore {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            active: Mutex::new(0),
+            limit: limit.max(1),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> SemaphorePermit {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard >= self.limit {
+            guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        *guard += 1;
+        SemaphorePermit {
+            sem: Arc::clone(self),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<SemaphorePermit> {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard >= self.limit {
+            return None;
+        }
+        *guard += 1;
+        Some(SemaphorePermit {
+            sem: Arc::clone(self),
+        })
+    }
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("socket parent is not a directory: {}", path.display()),
+        ));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("socket parent not owned by current user: {}", path.display()),
+        ));
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// Bind a private (`0700` dir, `0600` socket) Unix domain socket listener for Streamable HTTP MCP.
+/// Refuses to unlink non-socket paths.
+pub fn bind_unix_http(socket_path: &Path) -> io::Result<UnixListener> {
+    if let Some(parent) = socket_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_private_dir(parent)?;
+        }
+    }
+    match fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to replace non-socket path {}",
+                        socket_path.display()
+                    ),
+                ));
+            }
+            fs::remove_file(socket_path)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let listener = UnixListener::bind(socket_path)?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Serve stateless MCP Streamable HTTP over an already-bound Unix domain socket listener.
+/// Each HTTP connection is served on a bounded worker thread; concurrent `tools/call` requests
+/// execute in parallel up to `max_concurrent.clamp(1, 32)`.
+pub fn serve_unix_listener<H: McpHandler + Clone + Send + 'static>(
+    listener: UnixListener,
+    handler: H,
+    max_concurrent: usize,
+) -> io::Result<()> {
+    let max_calls = max_concurrent.clamp(1, 32);
+    let conn_sem = Semaphore::new(max_calls.saturating_mul(4).max(16));
+    let call_sem = Semaphore::new(max_calls);
+
+    for incoming in listener.incoming() {
+        let stream = match incoming {
+            Ok(s) => s,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let conn_permit = conn_sem.acquire();
+        let h = handler.clone();
+        let calls = Arc::clone(&call_sem);
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let _permit = conn_permit;
+                let _ = handle_unix_http_conn(stream, h, calls);
+            })
+            .is_err()
+        {
+            // Closure (with stream + conn_permit) is dropped on spawn failure; keep accepting.
+        }
+    }
+    Ok(())
+}
+
+/// Bind `socket_path` (`0700`/`0600`) and serve stateless MCP Streamable HTTP concurrently.
+pub fn serve_unix_http<H: McpHandler + Clone + Send + 'static>(
+    handler: H,
+    socket_path: &Path,
+    max_concurrent: usize,
+) -> io::Result<()> {
+    let listener = bind_unix_http(socket_path)?;
+    serve_unix_listener(listener, handler, max_concurrent)
+}
+
+enum HttpReadError {
+    Eof,
+    BadRequest,
+    PayloadTooLarge,
+    Io(io::Error),
+}
+
+struct HttpRequest {
+    method: String,
+    body: Vec<u8>,
+    close: bool,
+}
+
+fn read_http_request(
+    reader: &mut BufReader<UnixStream>,
+    writer: &mut UnixStream,
+) -> Result<HttpRequest, HttpReadError> {
+    const MAX_HEADER_BYTES: usize = 32 * 1024;
+    const MAX_HEADERS: usize = 64;
+
+    let mut line = Vec::new();
+    let n = read_bounded_line(reader, &mut line, MAX_HEADER_BYTES).map_err(|err| {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+        ) {
+            HttpReadError::Eof
+        } else {
+            HttpReadError::Io(err)
+        }
+    })?;
+    if n == 0 {
+        return Err(HttpReadError::Eof);
+    }
+    if n > MAX_HEADER_BYTES {
+        return Err(HttpReadError::BadRequest);
+    }
+    let req_line = std::str::from_utf8(&line)
+        .map_err(|_| HttpReadError::BadRequest)?
+        .trim_end_matches(['\r', '\n']);
+    let mut parts = req_line.split(' ');
+    let method = parts.next().ok_or(HttpReadError::BadRequest)?.to_owned();
+    let _target = parts.next().ok_or(HttpReadError::BadRequest)?;
+    let version = parts.next().ok_or(HttpReadError::BadRequest)?;
+    if parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(HttpReadError::BadRequest);
+    }
+    let is_http10 = version == "HTTP/1.0";
+    let mut saw_close = false;
+    let mut saw_keep_alive = false;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut expect_continue = false;
+    let mut header_bytes = n;
+    let mut header_count = 0usize;
+
+    loop {
+        line.clear();
+        let hn = read_bounded_line(reader, &mut line, MAX_HEADER_BYTES).map_err(HttpReadError::Io)?;
+        if hn == 0 {
+            return Err(HttpReadError::BadRequest);
+        }
+        header_bytes = header_bytes.saturating_add(hn);
+        if header_bytes > MAX_HEADER_BYTES || hn > MAX_HEADER_BYTES {
+            return Err(HttpReadError::BadRequest);
+        }
+        let hline = std::str::from_utf8(&line)
+            .map_err(|_| HttpReadError::BadRequest)?
+            .trim_end_matches(['\r', '\n']);
+        if hline.is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return Err(HttpReadError::BadRequest);
+        }
+        let Some((name, val)) = hline.split_once(':') else {
+            return Err(HttpReadError::BadRequest);
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpReadError::BadRequest);
+            }
+            let parsed = val.parse::<usize>().map_err(|_| HttpReadError::BadRequest)?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err(HttpReadError::BadRequest);
+                }
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            let codings: Vec<&str> = val
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !chunked && codings.len() == 1 && codings[0].eq_ignore_ascii_case("chunked") {
+                chunked = true;
+            } else {
+                return Err(HttpReadError::BadRequest);
+            }
+        } else if name.eq_ignore_ascii_case("connection") {
+            for part in val.split(',').map(str::trim) {
+                if part.eq_ignore_ascii_case("close") {
+                    saw_close = true;
+                } else if part.eq_ignore_ascii_case("keep-alive") {
+                    saw_keep_alive = true;
+                }
+            }
+        } else if name.eq_ignore_ascii_case("expect") && val.eq_ignore_ascii_case("100-continue") {
+            expect_continue = true;
+        }
+    }
+
+    let close = saw_close || (is_http10 && !saw_keep_alive);
+    if chunked && content_length.is_some() {
+        return Err(HttpReadError::BadRequest);
+    }
+    if let Some(len) = content_length {
+        if len > MAX_STDIO_LINE_BYTES {
+            return Err(HttpReadError::PayloadTooLarge);
+        }
+    }
+    if expect_continue {
+        writer
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .map_err(HttpReadError::Io)?;
+        writer.flush().map_err(HttpReadError::Io)?;
+    }
+
+    let body = if chunked {
+        read_chunked_body(reader, MAX_STDIO_LINE_BYTES)?
+    } else if let Some(len) = content_length {
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).map_err(HttpReadError::Io)?;
+        buf
+    } else {
+        Vec::new()
+    };
+
+    Ok(HttpRequest {
+        method,
+        body,
+        close,
+    })
+}
+
+fn read_chunked_body(
+    reader: &mut BufReader<UnixStream>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, HttpReadError> {
+    let mut out = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = read_bounded_line(reader, &mut line, 1024).map_err(HttpReadError::Io)?;
+        if n == 0 || n > 1024 {
+            return Err(HttpReadError::BadRequest);
+        }
+        let sz_line = std::str::from_utf8(&line)
+            .map_err(|_| HttpReadError::BadRequest)?
+            .trim_end_matches(['\r', '\n']);
+        let hex_part = sz_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(HttpReadError::BadRequest);
+        }
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| HttpReadError::BadRequest)?;
+        if chunk_len == 0 {
+            // Drain bounded trailer lines until empty line.
+            const MAX_TRAILER_LINES: usize = 16;
+            const MAX_TRAILER_BYTES: usize = 8 * 1024;
+            let mut trailer_lines = 0usize;
+            let mut trailer_bytes = 0usize;
+            loop {
+                line.clear();
+                let tn = read_bounded_line(reader, &mut line, 4096).map_err(HttpReadError::Io)?;
+                if tn == 0 || tn > 4096 {
+                    return Err(HttpReadError::BadRequest);
+                }
+                if line == b"\r\n" || line == b"\n" {
+                    break;
+                }
+                trailer_lines += 1;
+                trailer_bytes = trailer_bytes.saturating_add(tn);
+                if trailer_lines > MAX_TRAILER_LINES || trailer_bytes > MAX_TRAILER_BYTES {
+                    return Err(HttpReadError::BadRequest);
+                }
+            }
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(HttpReadError::PayloadTooLarge);
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .map_err(HttpReadError::Io)?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).map_err(HttpReadError::Io)?;
+        if crlf != *b"\r\n" {
+            return Err(HttpReadError::BadRequest);
+        }
+    }
+}
+
+fn write_http_response(
+    writer: &mut UnixStream,
+    status: &str,
+    extra_headers: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+    close: bool,
+) -> io::Result<()> {
+    let conn = if close { "close" } else { "keep-alive" };
+    let mut head = format!("HTTP/1.1 {status}\r\nConnection: {conn}\r\n");
+    if !status.starts_with("204 ") {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    if let Some(ct) = content_type {
+        head.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if !extra_headers.is_empty() {
+        head.push_str(extra_headers);
+    }
+    head.push_str("\r\n");
+    writer.write_all(head.as_bytes())?;
+    if !body.is_empty() {
+        writer.write_all(body)?;
+    }
+    writer.flush()
+}
+
+fn handle_unix_http_conn<H: McpHandler + Clone>(
+    stream: UnixStream,
+    mut handler: H,
+    call_sem: Arc<Semaphore>,
+) -> io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+
+    loop {
+        let req = match read_http_request(&mut reader, &mut writer) {
+            Ok(req) => req,
+            Err(HttpReadError::Eof) => return Ok(()),
+            Err(HttpReadError::BadRequest) => {
+                let _ = write_http_response(&mut writer, "400 Bad Request", "", None, b"", true);
+                return Ok(());
+            }
+            Err(HttpReadError::PayloadTooLarge) => {
+                let _ =
+                    write_http_response(&mut writer, "413 Payload Too Large", "", None, b"", true);
+                return Ok(());
+            }
+            Err(HttpReadError::Io(err)) => return Err(err),
+        };
+
+        match req.method.as_str() {
+            "GET" => {
+                write_http_response(
+                    &mut writer,
+                    "405 Method Not Allowed",
+                    "Allow: POST, DELETE\r\n",
+                    None,
+                    b"",
+                    req.close,
+                )?;
+            }
+            "DELETE" => {
+                write_http_response(&mut writer, "204 No Content", "", None, b"", req.close)?;
+            }
+            "POST" => {
+                let response = match serde_json::from_slice::<Value>(&req.body) {
+                    Err(_) => Some(jsonrpc_error(
+                        Value::Null,
+                        -32700,
+                        "parse error: malformed JSON",
+                    )),
+                    Ok(msg) if !msg.is_object() => Some(jsonrpc_error(
+                        Value::Null,
+                        -32600,
+                        "invalid request: expected JSON object",
+                    )),
+                    Ok(msg) => {
+                        let is_tool_call =
+                            msg.get("method").and_then(Value::as_str) == Some("tools/call")
+                                && msg.get("id").is_some();
+                        if is_tool_call {
+                            if let Some(_permit) = call_sem.try_acquire() {
+                                handle_message(&mut handler, &msg)
+                            } else {
+                                Some(jsonrpc_error(
+                                    msg["id"].clone(),
+                                    -32001,
+                                    "MCP request capacity exhausted; request was not executed",
+                                ))
+                            }
+                        } else {
+                            handle_message(&mut handler, &msg)
+                        }
+                    }
+                };
+                match response {
+                    Some(resp) => {
+                        let bytes = serde_json::to_vec(&resp).map_err(|e| {
+                            io::Error::other(format!("MCP JSON serialize error: {e}"))
+                        })?;
+                        write_http_response(
+                            &mut writer,
+                            "200 OK",
+                            "",
+                            Some("application/json"),
+                            &bytes,
+                            req.close,
+                        )?;
+                    }
+                    None => {
+                        write_http_response(
+                            &mut writer,
+                            "202 Accepted",
+                            "",
+                            None,
+                            b"",
+                            req.close,
+                        )?;
+                    }
+                }
+            }
+            _ => {
+                write_http_response(
+                    &mut writer,
+                    "405 Method Not Allowed",
+                    "Allow: POST, DELETE\r\n",
+                    None,
+                    b"",
+                    req.close,
+                )?;
+            }
+        }
+
+        if req.close {
+            return Ok(());
+        }
+    }
+}
+
 fn parse_stdio_line(line: &[u8]) -> Result<Option<Value>, Value> {
     let line = std::str::from_utf8(line)
         .map_err(|_| jsonrpc_error(Value::Null, -32700, "parse error: invalid UTF-8"))?
@@ -1210,5 +1711,186 @@ mod tests {
             true
         );
         assert_eq!(lines[2]["result"]["isError"], false);
+    }
+
+    #[derive(Clone)]
+    struct SlowFastHandler;
+    impl McpHandler for SlowFastHandler {
+        fn server_name(&self) -> &str {
+            "SlowFastMCP"
+        }
+        fn server_version(&self) -> &str {
+            "0.1.0"
+        }
+        fn tools(&self) -> Vec<ToolDef> {
+            vec![
+                ToolDef::new("slow", "Slow", json!({"type":"object"}), true),
+                ToolDef::new("fast", "Fast", json!({"type":"object"}), true),
+            ]
+        }
+        fn call_tool(&mut self, name: &str, _arguments: &Value) -> (Value, bool) {
+            if name == "slow" {
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            (json!({"tool": name, "ok": true}), false)
+        }
+    }
+
+    fn raw_unix_http(sock: &Path, request: &[u8]) -> String {
+        let mut s = UnixStream::connect(sock).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(request).unwrap();
+        s.flush().unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn unix_http_handles_streamable_handshake_parallel_calls_and_security() {
+        let dir = std::env::temp_dir().join(format!("mcp-kit-uds-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sock = dir.join("mcp.sock");
+
+        // Refuse to replace a non-socket file
+        ensure_private_dir(&dir).unwrap();
+        fs::write(&sock, b"not a socket").unwrap();
+        assert!(bind_unix_http(&sock).is_err());
+        fs::remove_file(&sock).unwrap();
+
+        let listener = bind_unix_http(&sock).unwrap();
+        let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        std::thread::spawn(move || {
+            let _ = serve_unix_listener(listener, SlowFastHandler, 4);
+        });
+
+        // 1. server/discover -> -32601 in 200 OK
+        let disc = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}"#;
+        let r = raw_unix_http(
+            &sock,
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                disc.len(),
+                disc
+            )
+            .as_bytes(),
+        );
+        assert!(r.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(r.contains("-32601"));
+
+        // 2. GET /mcp -> 405 Method Not Allowed
+        let r_get = raw_unix_http(
+            &sock,
+            b"GET /mcp HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+        );
+        assert!(r_get.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+        // 3. POST notifications/initialized (chunked) -> 202 Accepted
+        let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let r_notif = raw_unix_http(
+            &sock,
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                notif.len(),
+                notif
+            )
+            .as_bytes(),
+        );
+        assert!(r_notif.starts_with("HTTP/1.1 202 Accepted\r\n"));
+
+        // 4. DELETE /mcp -> 204 No Content (RFC 9110 forbids Content-Length on 204)
+        let r_del = raw_unix_http(
+            &sock,
+            b"DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(r_del.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(!r_del.to_ascii_lowercase().contains("content-length"));
+
+        // 4b. Strict HTTP/1.1 parser checks: 413 before 100-continue, bad Transfer-Encoding, +Content-Length, keep-alive
+        let r_413 = raw_unix_http(
+            &sock,
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+                MAX_STDIO_LINE_BYTES + 1
+            )
+            .as_bytes(),
+        );
+        assert!(r_413.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+        assert!(!r_413.contains("100 Continue"));
+
+        let r_bad_te = raw_unix_http(
+            &sock,
+            b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+        );
+        assert!(r_bad_te.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        let r_plus_cl = raw_unix_http(
+            &sock,
+            b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: +2\r\n\r\n{}",
+        );
+        assert!(r_plus_cl.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        // Keep-alive: two requests over one UDS connection
+        {
+            let mut s = UnixStream::connect(&sock).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let p1 = r#"{"jsonrpc":"2.0","id":20,"method":"ping"}"#;
+            let p2 = r#"{"jsonrpc":"2.0","id":21,"method":"ping"}"#;
+            let reqs = format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                p1.len(),
+                p1,
+                p2.len(),
+                p2
+            );
+            s.write_all(reqs.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut ka_buf = Vec::new();
+            s.read_to_end(&mut ka_buf).unwrap();
+            let ka_str = String::from_utf8(ka_buf).unwrap();
+            assert!(ka_str.contains("\"id\":20") && ka_str.contains("\"id\":21"));
+        }
+
+        // 5. Parallel tools/call: fast completes well before 350ms slow finishes
+        let sock_slow = sock.clone();
+        let start = std::time::Instant::now();
+        let slow_handle = std::thread::spawn(move || {
+            let body = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"slow","arguments":{}}}"#;
+            let resp = raw_unix_http(
+                &sock_slow,
+                format!(
+                    "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            );
+            (resp, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        let fast_start = std::time::Instant::now();
+        let fast_body = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"fast","arguments":{}}}"#;
+        let fast_resp = raw_unix_http(
+            &sock,
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                fast_body.len(),
+                fast_body
+            )
+            .as_bytes(),
+        );
+        let fast_elapsed = fast_start.elapsed();
+        let (slow_resp, slow_elapsed) = slow_handle.join().unwrap();
+        assert!(fast_resp.contains("\"fast\""), "fast_resp={fast_resp}");
+        assert!(slow_resp.contains("\"slow\""), "slow_resp={slow_resp}");
+        assert!(
+            fast_elapsed < Duration::from_millis(250),
+            "fast call blocked behind slow call: fast={fast_elapsed:?} slow={slow_elapsed:?}"
+        );
+        assert!(slow_elapsed >= Duration::from_millis(320));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

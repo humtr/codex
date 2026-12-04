@@ -5,8 +5,8 @@
 //! transport deduplication receipts and the common MCP annotation contract.
 
 use mcp_kit::{
-    base64_encode, serve_concurrent_stdio, sha256_hex, validate_call_id, McpHandler, ReceiptClaim,
-    ReceiptStore, ToolDef, MAX_RECEIPT_BYTES,
+    base64_encode, serve_concurrent_stdio, serve_unix_http, sha256_hex, validate_call_id,
+    McpHandler, ReceiptClaim, ReceiptStore, ToolDef, MAX_RECEIPT_BYTES,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -526,6 +526,17 @@ fn main() {
             return;
         }
         None => {}
+        Some("--unix-socket") if args.len() == 2 => {
+            let server = TermuxShellServer {
+                receipt_root: None,
+                shell_path: None,
+            };
+            if let Err(err) = serve_unix_http(server, Path::new(&args[1]), 10) {
+                eprintln!("termux-shell-mcp: unix http loop error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some(other) => {
             eprintln!("termux-shell-mcp: unknown argument '{other}' (try --help)");
             std::process::exit(2);
