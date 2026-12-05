@@ -6303,6 +6303,32 @@ test("A5 native callback fixture for official Responses consumer", async () => {
   }
 });
 
+test("native connector envelopes project public progress without exposing payloads", async () => {
+  const chat = "chat-native-connector";
+  const env = createMockEnv({ apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "acct" } } },
+    completionBehavior(a) {
+      const emit = (id, shape) => a.onUpdate({ type: "message", conversationId: chat, message: deliveryMessage(id, shape) });
+      const code = { content_type: "code", text: "FIXTURE_PRIVATE_TOOL_PAYLOAD" };
+      a.onEarlyStreamHandoff(chat);
+      emit("call", { recipient: "native tool envelope", content: code, metadata: { connector_tool_payload: {} } });
+      emit("hidden", { recipient: "native tool envelope", content: code,
+        metadata: { connector_tool_payload: {}, is_visually_hidden_from_conversation: true } });
+      emit("result", { author: { role: "tool" }, channel: "commentary", content: code,
+        metadata: { invoked_plugin: {}, invoked_resource: {} } });
+      emit("ordinary-tool", { author: { role: "tool" }, content: code, metadata: { invoked_resource: {} } });
+      emit("final", { channel: "final", end_turn: true, content: { content_type: "text", parts: ["DONE"] } });
+      a.onComplete({ reason: "done" });
+      return { streamRequestId: "native-connector-fixture" };
+    },
+  });
+  const out = await env.driver.sendMessage({ lane_id: "native-connector-lane", model: "fixture-model-thinking", prompt: "fixture", push_events: true });
+  assert.equal(out.state, "settled");
+  assert.equal(out.assistant_text, "DONE");
+  const items = env.streamUpdates.filter(e => e.kind === "item_upsert");
+  assert.deepEqual(items.map(e => e.text), ["Running MCP tool", "Completed MCP tool", "DONE"]);
+  assert.ok(!JSON.stringify({ out, items }).includes("FIXTURE_PRIVATE_TOOL_PAYLOAD"));
+});
+
 test("A5 committed origin accepts structurally selected empty history, fences active or wrong branch", async () => {
   const chat="committed-structural",root="committed-root",user="committed-user",head="committed-head";
   for (const mode of ["empty","missing-status","active","foreign-anchor","later-active","later-complete"]) {

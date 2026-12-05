@@ -199,7 +199,10 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     reasoning, raw analysis, user echo and raw tool payloads; absence of a
     hidden flag is not affirmative public authorization. Public recap/time
     labels are progress only. Keep history reads focused on visible
-    user/assistant messages.
+    user/assistant messages. Public native connector envelopes can carry a
+    connector payload marker on the request and plugin/resource markers on
+    the result. Use the generic `MCP tool` label when the envelope supplies
+    no public name.
   - **Ordered, bounded transport:** LaneMailbox preserves meaningful event
     order and terminal/committed observations; coalesce only superseded
     mutable snapshots within safe boundaries, with bounded memory and

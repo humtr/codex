@@ -1314,6 +1314,9 @@
     const role = msg.author?.role;
     const sdk = msg.metadata?.chatgpt_sdk;
     const trm = msg.metadata?.tool_response_metadata;
+    // Native connector envelopes can omit both SDK metadata and a public
+    // tool name. Use their typed markers without exposing the payload.
+    const connectorCode = msg.content?.content_type === "code" && msg.metadata;
     if (role === "assistant") {
       const recip = typeof msg.recipient === "string" ? msg.recipient.trim() : "";
       const isMcpRecip =
@@ -1321,8 +1324,9 @@
         (Boolean(sdk) ||
           /termux|asdk_app_|connector|mcp/i.test(recip) ||
           recip.includes("/"));
-      if (!isMcpRecip) return null;
-      const name = formatMcpToolName(recip);
+      const nativeCall = connectorCode && Object.hasOwn(connectorCode, "connector_tool_payload");
+      if (!isMcpRecip && !nativeCall) return null;
+      const name = isMcpRecip ? formatMcpToolName(recip) : "MCP tool";
       return name ? `Running ${name}` : "";
     }
     if (role === "tool") {
@@ -1333,9 +1337,11 @@
       const isMcpTool =
         Boolean(sdk || trm?.mcp_tool_result || trm?.call_tool_result) ||
         /termux|asdk_app_|connector|mcp/i.test(nameRaw);
-      if (!isMcpTool) return null;
+      const nativeResult = connectorCode && Object.hasOwn(connectorCode, "invoked_plugin") &&
+        Object.hasOwn(connectorCode, "invoked_resource");
+      if (!isMcpTool && !nativeResult) return null;
       if (msg.status !== "finished_successfully") return "";
-      const name = formatMcpToolName(nameRaw) || "MCP tool";
+      const name = (isMcpTool && formatMcpToolName(nameRaw)) || "MCP tool";
       const failed = msg.is_error === true || messageError(msg) ||
         trm?.mcp_tool_result?.isError === true ||
         trm?.call_tool_result?.isError === true;
