@@ -46,11 +46,11 @@ Provider/MCP fresh-and-continuation smoke also passed; it does not qualify
 the official CLI/TUI boundary. Do not reopen the accepted implementation
 without a new reproduced defect.
 
-Next priorities: (1) official authenticated Codex 0.174 CLI/TUI integration
-and streaming, including mixed tool/progress turns; (2) original-operation
-reconciliation and Slice 7 authenticated orchestration E2E; (3) concurrent
-session handoff; (4) compatible rollback/return and physical-device and
-external-client checks. The remaining acceptance criteria below still apply.
+The native progress and thread-list filter candidates passed their bounded
+live checks. Signed release and activation are pending. Next qualification
+covers concurrent account handoff, external pairing and physical device
+checks. Authenticated Slice 7 orchestration remains a separate backlog.
+See [CURRENT](../CURRENT.md) for the live rollback and directed cleanup.
 
 ### 0. Contract and baseline (complete; no runtime changes)
 
@@ -389,9 +389,12 @@ schedulers.
 
 ABC-174 source, local ordinary regression, CI, signed release and activation
 are complete. A two-turn authenticated Provider/MCP smoke is qualified.
-The official CLI/TUI live boundary remains open: the read-only sandbox
-attempt stopped before dispatch on Termux. Do not infer live streaming,
-`-o` or mixed-tool acceptance from the connector smoke. The general gates
+A later ordinary official Codex 0.174.0 fresh CLI and same-UUID TUI
+continuation passed, including exact `-o` agreement, visible streaming and
+natural exit. The earlier read-only sandbox attempt remains a recorded
+unsupported-mode result. The native progress candidate passed start/end
+projection and final output in authenticated official CLI. Physical screen
+and clipboard verification is open. The general gates
 below remain requirements for future candidates; the operator-authorized
 ABC-174 activation is not a waiver of the unqualified boundaries.
 
@@ -418,9 +421,12 @@ ABC-174 activation is not a waiver of the unqualified boundaries.
 ### 7. Release and operations (separate final gate)
 
 ABC-174 signed publication and activation are complete; all three Provider
-health checks pass. The two prior unknown operations and the actual
-compatible rollback/return remain unresolved; do not replay the operations
-or infer rollback proof from retained generation links.
+health checks pass. The operator closed the seven pre-cutover local entries
+by deletion. Their remote outcomes remain unknown. Actual upstream Wrapper
+0.174.0/0.172.0 rollback/return passed in disposable roots. Signed Provider
+163/162 rollback/return passed in disposable roots and on all three live
+services with 43 unchanged binding rows. Other components and physical
+device boundaries retain their own qualification criteria.
 
 Exact-subject source/CI/Bionic, authenticated acceptance, signed public asset
 readback, authorized idle activation, operating smoke tests and actual
@@ -452,20 +458,32 @@ archive/digest, actual adaptation, 16 KiB ELF and no-user-state mutation gates.
 
 Historical authenticated RPC handoff preserved the UUID and unrelated source
 turn; launcher handoff passed for idle source and rejects busy source.
-Concurrent launcher handoff remains open. Verify writer release rather than
-unsubscribe ACK, context, unaffected other source thread, and all four
-thread-list/read/TUI/exec-resume lookup boundaries after rename/delete.
-Do not override upstream account policy or regenerate session indexes from
-guessed metadata. [Detailed historical criteria](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/docs/ROADMAP.md#7-follow-up-verification-session-handoff-and-session_indexjsonl).
+Eleven local launcher fixtures passed. Concurrent authenticated launcher
+handoff remains open. Verify writer release, retained context and the
+unaffected source thread during two-account operation.
+
+The TermuxCodex candidate found the renamed `exec` thread on the live
+daemon with `source_kinds=["exec"]` and `all_model_providers=true`.
+Isolated official 0.174.0 rename, UUID read, filtered list, `exec` name
+resume and deletion passed. Official TUI restored the transcript by UUID
+and with `resume --all --include-non-interactive`. The positional TUI name
+lookup is scoped to interactive sources in 0.174.0. Keep that selection
+upstream and retain the official picker and UUID entry points.
+[Detailed historical criteria](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/docs/ROADMAP.md#7-follow-up-verification-session-handoff-and-session_indexjsonl).
 
 ## 8. Remaining operational and physical verification
 
-- Actual TUI screen/transcript, native clipboard and natural interactive exit
-  on the current candidate. Earlier Termux /copy proof retains its scope.
-- External Remote Control client pairing.
+- Physical screen and native clipboard. Official TUI terminal capture,
+  streaming and natural exit passed on ordinary turns. Android screen
+  capture and test clipboard readback could not be completed from the shell.
+- External Remote Control client pairing. The isolated daemon preflight
+  reported a remote connection error before a client could attach.
 - Restricted physical-device promotion gate, actual 16 KiB kernel execution,
   physical power loss (prior Termux force-stop recovery is not power loss).
-- AppHost shutdown/descendant reaping on other Android devices.
+- AppHost shutdown/descendant reaping on other Android devices. On the
+  current device all nine tracked lifecycle cases passed after the fixture
+  pinned `auto_project=false` only for `term-sse`. The original failure
+  remains in the evidence.
 - Exact signed asset readback, idle activation and compatible rollback on
   disposable state before any authorized live switch. Previous-generation
   links alone are not rollback proof.

@@ -32,8 +32,61 @@ requested cutover, a quiescence check found zero generating turns and
 captured the remaining unknown lane's identity. The supervisor performed
 a graceful stop and verified all three starts. All three health endpoints
 returned HTTP 200. All 46 existing binding rows were byte-identical after
-restart. The unresolved outcomes remain open. Physical Android AppHost
-lifecycle qualification remains open.
+restart. The outcomes were unresolved at cutover. The later operator-directed
+cleanup and current device qualification are recorded below.
+
+**2026-12-06 closure and bounded qualification.** The operator directed
+deletion of six pre-cutover Core pending operations and one MCP receipt.
+Their removal and preservation of unrelated state were verified. The
+original effects were never replayed and their remote outcomes remain
+unknown.
+
+- Live signed Provider rollback passed on three supervised services at ports
+  4319–4321. Each served as sequence 162 and returned to 163 with the signed
+  executable confirmed from the running PID. Both generations reported
+  reader level 2. The 43 pre-existing binding rows and 15 unrelated service
+  identities stayed unchanged. Final Provider PIDs were 15636, 15618 and
+  15605. Sequence 162 remains the previous generation.
+- `codex app-server daemon update --from-cli --yes` succeeded in a fresh
+  isolated home. Version readback reported running CLI, managed package and
+  app-server 0.174.0. The running image matched the pinned binary path and
+  the home owned its control socket. The isolated daemon then stopped cleanly.
+- Local Provider commit `ca4c9f8b` recognizes public native request and
+  result envelopes without exposing tool payloads. On the designated
+  authenticated profile, official 0.174.0 emitted `Running MCP tool` and
+  `Completed MCP tool` in order. The exact private test marker agreed with
+  the settled TermuxShell receipt and CLI `-o` output. Page driver tests
+  passed 137/137. This candidate has yet to enter signed release and activation.
+- Local TermuxCodex commit `7e6c6661` adds upstream list filters. The
+  candidate reached the existing daemon and returned the exact renamed
+  `exec` thread and UUID on page one when filtering across all model
+  providers. The default list omitted it across 380 rows. The `exec`
+  source alone omitted it across 104 rows as it belonged to another model
+  provider. Three unit and two integration tests passed. The active MCP
+  still uses sequence 76.
+- In isolated official 0.174.0 sessions, rename, UUID read, filtered list,
+  same-UUID `exec resume <name>`, and deletion passed. After deletion the
+  UUID disappeared from list and read, and `exec resume <name>` created a
+  different thread. The TUI restored the prior transcript with either the
+  original UUID or `resume --all --include-non-interactive` and exited
+  naturally. Direct `resume <name>` for that `exec` session did not open
+  the transcript. The [upstream name lookup](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/tui/src/lib.rs)
+  explicitly searches interactive sources for the positional name.
+- `cdx` passed 12 unit tests and 11 integration fixtures. The live session
+  on `janmori101` stayed active while the other candidate profiles were
+  idle. Authenticated concurrent multi-account handoff remains unqualified.
+  Orch passed 16 unit and 18 integration tests covering owner and relay
+  behavior. The authenticated Orch connector and end-to-end continuation
+  remain open.
+- External pairing preflight in a disposable Codex home stopped at a remote
+  connection error before any client attached. Android capture was denied and
+  clipboard readback supplied no test content. All 11 inspected active ELF
+  files satisfy static 16 KiB segment alignment. This device has a 4 KiB
+  kernel. Physical power interruption and actual 16 KiB execution require
+  another test environment.
+
+Private evidence is in IR `evidence/open-gates.EVKtKowL/`.
+Earlier observations below retain their status at the time they ran.
 
 **2026-12-06 follow-up — authenticated Provider/MCP smoke:** Official CLI
 version readback is `0.174.0`. On the active sequence-163 `janmori101`
@@ -51,6 +104,61 @@ official CLI/TUI streaming, `-o` transcript agreement, mixed tool/progress
 turns, physical lifecycle, rollback, and the two pre-cutover uncertain
 operations remain open. Private synthetic evidence: the IR
 `evidence/seq163-cli.l3KLQRHR/` directory. See [ROADMAP](docs/ROADMAP.md).
+
+**2026-12-06 follow-up — official CLI/TUI, rollback and Android lifecycle:**
+The active Provider 163 passed an actual official Codex 0.174.0 fresh exec
+turn and same-UUID interactive TUI continuation on the existing permitted
+`janmori101` profile without changing its settings. The exact final CLI
+message matched `-o`. 52 terminal captures showed the first recalled marker
+at 13.969 s and the last at 14.256 s; natural `/exit` succeeded. Mixed
+native tool/progress turns and physical screen/clipboard remain open.
+The two pre-cutover uncertain operations remain open: exact lane observation
+returned `response_pending_unknown`, and the admitted Core binding hash
+matches cutover. No original effect was replayed.
+
+In disposable roots, the actual installed Wrapper rolled official upstream
+0.174.0 to 0.172.0 and back, with the live Wrapper bytes and activation state
+unchanged. A separate real runit service using the signed Provider generations
+rolled 163 to 162 and back; both reader levels were 2 and all three fixture
+starts passed health checks, with no authenticated model dispatch or live
+selection change. This does not qualify rollback of live binding state.
+On this Android 17 / 4 KiB device, eight original AppHost lifecycle cases
+passed. The original `term-sse` fixture timed out before SSE headers: default
+auto-project preflight precedes SSE while the fixture suspends the tracer.
+A private copy with only `[history] auto_project = false` added passed the
+unchanged SSE and shutdown assertions; the original failure is retained and
+the tracked fixture is unchanged. The harness preserved 58 runit identities
+on passing cases. Other devices and physical power loss remain unqualified.
+
+The earlier accepted launcher handoff fixtures passed nine tests. Actual
+concurrent cross-account launcher handoff was not performed because the
+contract stops the source daemon and operating sessions were preserved.
+A test-owned CLI thread was renamed and read back by UUID; it was not found
+in the first 100 results of the current MCP thread list. List, name-resume,
+delete and concurrent writer-release acceptance remain open. Private
+synthetic evidence: IR `evidence/seq163-followup.CEUuLb8G/`.
+
+**2026-12-06 independent follow-up:** The original `term-sse` fixture again
+timed out before headers. Commit `04aa5987` disables auto-project lookup
+only for that fixture. All nine tracked AppHost lifecycle cases passed
+against signed Provider 163 on Android 17 / 4 KiB and preserved 49 runit
+process identities. Page Driver tests passed 136/136.
+
+An authenticated official Codex 0.174.0 continuation on the synthetic
+`janmori101` thread displayed commentary and returned the exact TermuxShell
+stdout in `-o`. The unique TermuxShell receipt settled with exit code zero
+and the exact stdout. Neither the original Provider lane's public items nor
+the CLI items contained tool-start or tool-finish labels, so the native tool
+progress requirement remains open. The original cutover Control lane still
+reports `response_pending_unknown`. Three retained admitted Core bindings
+have distinct lanes and exact cutover hashes. No original effect was replayed.
+
+The renamed fixture thread was absent from the exhausted 380-entry default
+MCP list. The same daemon returned its exact name and UUID with
+`sourceKinds=["exec"]`, while the otherwise identical default-filter query
+returned no rows. Official TUI resume by name reached `Resuming session…`
+in the inline terminal capture and did not show the fixture transcript during
+observation. Private evidence: IR `evidence/seq163-recheck.qgJtvRvZ/`.
 
 ### 2026-12-04 operating baseline
 
