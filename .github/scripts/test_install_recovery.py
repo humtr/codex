@@ -919,7 +919,6 @@ exit 22
                 "host/openai-apt-keyring.gpg": b"keyring\n",
             }),
             ("termux-chatgpt-mcp", "termux-chatgpt-mcp", "termux-chatgpt-mcp-aarch64-linux-android.tar.gz", 5, None),
-            ("termux-orch", "termux-orch", "termux-orch-aarch64-linux-android.tar.gz", 10, None),
         ]
         for tag, bin_name, tb, seq, extras in components:
             self._build_signed_component_dir(rel / tag, tag, bin_name, tb, priv, seq, commit_hex, extras)
@@ -943,6 +942,14 @@ exit 22
         )
         curl.chmod(0o755)
 
+        orch_root = self.home / ".local/lib/codex/mcp/termux-orch"
+        (orch_root / "generations/independent").mkdir(parents=True)
+        orch_current = orch_root / "current"
+        orch_current.symlink_to("generations/independent")
+        orch_sequence = self.home / ".local/share/codex/components/termux-orch.sequence"
+        orch_sequence.parent.mkdir(parents=True, exist_ok=True)
+        orch_sequence.write_text("10\n")
+
         r = self._run_release_install(
             "--all", "--no-services", "--no-setup",
             "--verify-key", str(pub), "--key-sha256", pub_sha,
@@ -952,16 +959,17 @@ exit 22
         self.assertEqual(os.readlink(self.prefix / "bin/cdx"), "codex-ext")
         expected_roots = [
             "ext", "transport/tunnel-client", "mcp/termux-shell",
-            "mcp/termux-codex", "providers/chatgpt", "mcp/termux-chatgpt", "mcp/termux-orch",
+            "mcp/termux-codex", "providers/chatgpt", "mcp/termux-chatgpt",
         ]
         for comp_root in expected_roots:
             cur = self.home / ".local/lib/codex" / comp_root / "current"
             self.assertTrue(cur.is_symlink(), f"missing current link for {comp_root}")
             self.assertTrue((cur / "signed/SHA256SUMS.sig").is_file())
-        self.assertEqual(
-            (self.home / ".local/share/codex/components/termux-orch.sequence").read_text().strip(),
-            "10",
-        )
+        rejected = self._run_release_install("--components", "termux-orch", "--no-setup")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("unknown component in --components: termux-orch", rejected.stderr)
+        self.assertEqual(os.readlink(orch_current), "generations/independent")
+        self.assertEqual(orch_sequence.read_text(), "10\n")
         self.assertTrue(
             (self.home / ".local/lib/codex/transport/tunnel-client/current/scripts/runit_service.py").is_file()
         )
@@ -970,26 +978,27 @@ exit 22
             f"generations/v0.0.22-{commit_hex[:8]}",
         )
 
-        # Component rollback (seq 9 < 10) must fail closed.
+        # Component rollback (seq 4 < 5) must fail closed.
         self._build_signed_component_dir(
-            rel / "termux-orch", "termux-orch", "termux-orch",
-            "termux-orch-aarch64-linux-android.tar.gz", priv, 9, commit_hex, None,
+            rel / "termux-codex-mcp", "termux-codex-mcp", "termux-codex-mcp",
+            "termux-codex-mcp-aarch64-linux-android.tar.gz", priv, 4, commit_hex, None,
         )
-        rb = self._run_release_install("--components", "termux-orch", "--no-services", "--no-setup")
+        rb = self._run_release_install("--components", "termux-codex-mcp", "--no-services", "--no-setup")
         self.assertNotEqual(rb.returncode, 0)
         self.assertIn("rollback rejected", rb.stderr)
 
         # A new signed Wrapper commits before an independently failing Stage 2 install.
         new_payload = self.new.read_bytes() + b"\n# updated wrapper\n"
         self._build_signed_release_dir(rel / "wrapper", priv, 3, new_payload)
-        previous_link = os.readlink(self.home / ".local/lib/codex/mcp/termux-orch/current")
-        failed = self._run_release_install("--components", "termux-orch", "--no-services", "--no-setup")
+        codex_current = self.home / ".local/lib/codex/mcp/termux-codex/current"
+        previous_link = os.readlink(codex_current)
+        failed = self._run_release_install("--components", "termux-codex-mcp", "--no-services", "--no-setup")
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("rollback rejected", failed.stderr)
         self.assertEqual((self.prefix / "bin/codex").read_bytes(), new_payload)
         self.assertEqual((self.home / ".local/share/codex/wrapper/release-sequence").read_text().strip(), "3")
         self.assertEqual((self.home / ".local/lib/codex/wrapper/release-public-key.pem").read_bytes(), pub.read_bytes())
-        self.assertEqual(os.readlink(self.home / ".local/lib/codex/mcp/termux-orch/current"), previous_link)
+        self.assertEqual(os.readlink(codex_current), previous_link)
         self.assertFalse(self.has_lock())
 
     def test_i19_setup_only_device_auth_and_wrapper_only(self):

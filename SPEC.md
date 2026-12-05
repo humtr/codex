@@ -161,9 +161,10 @@ second executor, conversation database, credential store, or update controller.
 - **External services & Stage 2 standalone components:** Independently running
   services and Stage 2 companion tools (`codex-ext`/`cdx`, `providers/chatgpt`,
   `host/chatgpt-desktop`, `mcp/termux-shell`, `mcp/termux-codex`,
-  `mcp/termux-chatgpt`, optional `mcp/termux-orch`, `transport/tunnel-client`)
+  `mcp/termux-chatgpt`, `transport/tunnel-client`)
   remain completely decoupled
-  from `codex` Wrapper. Self-built distributed artifacts share a lightweight
+  from `codex` Wrapper. TermuxOrch is developed and managed independently of
+  Wrapper installation and setup. Self-built distributed artifacts share a lightweight
   `SHA256SUMS.sig` Ed25519 signing contract ([DELIVERY.md](docs/spec/DELIVERY.md))
   without becoming a build or runtime prerequisite for standalone `codex` or
   official OpenAI upstream updates. Stage 2 components follow the same

@@ -388,13 +388,15 @@ install.sh --prefix <DIR> --recover
   `SHA256SUMS.sig` verification (`--require-signed` / pinned public key) and
   monotonic sequence enforcement. On Android AArch64 release installs without
   `--wrapper-only` / `--skip-upstream`, or whenever `--all` / `--components`
-  is supplied, `install.sh` also verifies and installs all 7 signed Stage 2
+  is supplied, `install.sh` also verifies and installs the selected signed Stage 2
   component bundles (`codex-ext`, `tunnel-client` including `runit_service.py`,
   `termux-shell-mcp`, `termux-codex-mcp`, `chatgpt-provider`,
-  `termux-chatgpt-mcp`, `termux-orch`), activates configured `runit` services
+  `termux-chatgpt-mcp`), activates configured `runit` services
   (unless `--no-services`), and launches guided account/device-code setup
   (`codex login --device-auth`) when a TTY is available (or directly via
   `--setup-only` / `--login-method`).
+- TermuxOrch has independent release and service management. `install.sh`
+  leaves its packages, services and tunnel configuration to that management.
 - On Android AArch64, `install.sh` runs a non-mutating `/system/bin/linker64`
   `update --help` sanity probe on the staged binary before atomically publishing it to
   `$PREFIX/bin/codex`.

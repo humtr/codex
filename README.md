@@ -22,8 +22,7 @@ The product has one public command, `codex`, built in two decoupled stages:
 - **Stage 2 (decoupled standalone tools & services):** lightweight `SHA256SUMS.sig`
   Ed25519 signed releases, standalone `codex-ext` (`cdx`) for profiles/notifications/switching,
   independent live MCP servers (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`),
-  multi-lane `chatgpt-provider` + `host/chatgpt-desktop`, `transport/tunnel-client`,
-  and optional durable orchestration (`@TermuxOrch`), all separate from the
+  multi-lane `chatgpt-provider` + `host/chatgpt-desktop` and `transport/tunnel-client`, all separate from the
   `codex` binary. See the
   [architecture and ownership map](docs/ARCHITECTURE.md),
   [current evidence](CURRENT.md) and [roadmap](docs/ROADMAP.md).
@@ -34,6 +33,7 @@ In TermuxCodex builds that expose the list filters, use
 across model providers. Repeat the filters with each pagination cursor.
 [TermuxCodex tool contract](docs/spec/MCP_CODEX.md)
 
+`@TermuxOrch` has independent development, release and service management.
 For related `@TermuxOrch` Works, pass the same `project_scope` such as
 `humtr/codex`. Set `project_name: "Wrapper"` on the first Work if you want a
 shorter display name. Add `@branch` to the scope for a separate branch project.
@@ -136,7 +136,7 @@ Useful installer options (`./install.sh --help`):
 
 - `--prefix <DIR>`: override `$PREFIX` (defaults to `$PREFIX` or `/data/data/com.termux/files/usr`).
 - `--release <TAG>`: download signed `SHA256SUMS`, `SHA256SUMS.sig`, and `codex-wrapper-aarch64-linux-android.tar.gz` from a specific GitHub Release tag (defaults to `wrapper` rather than `/releases/latest`).
-- `--all` / `--wrapper-only` / `--components <CSV>` / `--no-services`: install all signed standalone components & `runit` services (default on Android `curl ... | sh`), limit to the core Wrapper, or select specific components (`codex-ext`, `tunnel-client`, `termux-shell-mcp`, `termux-codex-mcp`, `chatgpt-provider`, `termux-chatgpt-mcp`, `termux-orch`).
+- `--all` / `--wrapper-only` / `--components <CSV>` / `--no-services`: install all Wrapper companion components and their `runit` services (default on Android `curl ... | sh`), limit to the core Wrapper, or select specific components (`codex-ext`, `tunnel-client`, `termux-shell-mcp`, `termux-codex-mcp`, `chatgpt-provider`, `termux-chatgpt-mcp`).
 - `--setup` / `--setup-only` / `--no-setup` / `--login-method <device|browser|api-key|skip>`: run guided account, `cdx` profile, ChatGPT Desktop AppHost, and tunnel setup, including **Device Code login** (`codex login --device-auth`, or `cdx use <ACCOUNT> login --device-auth` for additional profiles).
 - `--verify-key <PEM>` / `--key-sha256 <HEX>` / `--require-signed`: override or strictly pin the Ed25519 public key used to verify `SHA256SUMS.sig`.
 - `--version <X.Y.Z>`: bootstrap a specific upstream Codex release version during install.

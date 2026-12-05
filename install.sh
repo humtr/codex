@@ -15,7 +15,7 @@ MAX_SHA256_BYTES=4096
 MAX_SUMS_BYTES=65536
 MAX_PUBKEY_BYTES=4096
 ED25519_SIG_BYTES=64
-ALL_COMPONENTS='codex-ext tunnel-client termux-shell-mcp termux-codex-mcp chatgpt-provider termux-chatgpt-mcp termux-orch'
+ALL_COMPONENTS='codex-ext tunnel-client termux-shell-mcp termux-codex-mcp chatgpt-provider termux-chatgpt-mcp'
 
 fail() {
   printf '%s\n' "codex install: $*" >&2
@@ -1059,7 +1059,6 @@ component_specs() {
     tunnel-client) c_path=transport/tunnel-client; c_version='' ;;
     termux-shell-mcp|termux-codex-mcp|termux-chatgpt-mcp) c_path="mcp/${c_tag%-mcp}" ;;
     chatgpt-provider) c_path=providers/chatgpt ;;
-    termux-orch) c_path=mcp/termux-orch ;;
     *) fail "unsupported component: $c_tag" ;;
   esac
   printf '%s:%s\n' "$c_path" "$c_version"
@@ -1156,7 +1155,7 @@ ensure_chatgpt_profile_config() {
 }
 
 # Helpers inherit the component plan from activate_component_service, and use
-# the same supervisor command for enrollment and activation (including Orch).
+# the same supervisor command for enrollment and activation.
 component_action() {
   ca_service=$1; shift
   run_runit_service_action "$ac_py" "$ac_script" --component "$ac_comp" \
@@ -1235,7 +1234,7 @@ activate_component_service() {
     ac_t_primary=''
     ac_t_need=0
     set --
-    for ac_tsvc in termux-shell-tunnel termux-codex-tunnel termux-chatgpt-tunnel termux-orch-tunnel; do
+    for ac_tsvc in termux-shell-tunnel termux-codex-tunnel termux-chatgpt-tunnel; do
       if [ -f "$prefix/var/service/$ac_tsvc/run" ]; then
         if [ -z "$ac_t_primary" ]; then
           ac_t_primary=$ac_tsvc
@@ -1265,10 +1264,6 @@ activate_component_service() {
         component_action chatgpt-provider enroll --arg serve
       fi
       return 0 ;;
-    termux-orch)
-      ac_relay_health="$HOME/.local/state/codex/services/termux-orch-relay/health.url"
-      enroll_direct_service termux-orch-relay --arg relay --arg --bind --arg 127.0.0.1:0 \
-        --arg --health-url-file --arg "$ac_relay_health" --arg --poll-ms --arg 2000 ;;
     termux-shell-mcp|termux-codex-mcp|termux-chatgpt-mcp) ;;
     *) fail "unsupported service component: $ac_tag" ;;
   esac
@@ -1276,29 +1271,16 @@ activate_component_service() {
   ac_yaml="$HOME/.config/codex/tunnels/$ac_short.yaml"
   ac_svc="$ac_short-tunnel"
   if [ ! -f "$ac_yaml" ]; then
-    if [ "$ac_tag" = termux-orch ]; then
-      if ! component_matches termux-orch-relay; then
-        component_action termux-orch-relay activate "$ac_gen"
-      fi
-    else
-      update_generation_links "$ac_root" "$ac_gen"
-    fi
+    update_generation_links "$ac_root" "$ac_gen"
     note "staged $ac_tag ($ac_gen); tunnel config missing ($ac_yaml)"
     return 0
   fi
   if yaml_uses_mcp_unix_socket "$ac_yaml"; then
     ac_mcp_svc="$ac_short-mcp"
     ac_sock="$HOME/.local/state/codex/services/$ac_mcp_svc/mcp.sock"
-    if [ "$ac_tag" = termux-orch ]; then
-      enroll_direct_service "$ac_mcp_svc" --arg mcp --arg --unix-socket --arg "$ac_sock"
-      if ! component_matches "$ac_mcp_svc" || ! component_matches termux-orch-relay; then
-        component_action "$ac_mcp_svc" --companion-service termux-orch-relay activate "$ac_gen"
-      fi
-    else
-      enroll_direct_service "$ac_mcp_svc" --arg --unix-socket --arg "$ac_sock"
-      if ! component_matches "$ac_mcp_svc"; then
-        component_action "$ac_mcp_svc" activate "$ac_gen"
-      fi
+    enroll_direct_service "$ac_mcp_svc" --arg --unix-socket --arg "$ac_sock"
+    if ! component_matches "$ac_mcp_svc"; then
+      component_action "$ac_mcp_svc" activate "$ac_gen"
     fi
     if [ -L "$HOME/.local/lib/codex/transport/tunnel-client/current" ]; then
       ac_tgen=$(basename -- "$(readlink "$HOME/.local/lib/codex/transport/tunnel-client/current")")
@@ -1316,18 +1298,12 @@ activate_component_service() {
   fi
   set -- --runner-component transport/tunnel-client --runner-binary tunnel-client
   if [ ! -d "$prefix/var/service/$ac_svc" ]; then
-    if [ "$ac_tag" != termux-orch ]; then
-      update_generation_links "$ac_root" "$ac_gen"
-    fi
+    update_generation_links "$ac_root" "$ac_gen"
     component_action "$ac_svc" "$@" enroll --arg run --arg --config --arg "$ac_yaml" \
       --arg --mcp.stdio-send-initialized-notification
   fi
-  if [ "$ac_tag" = termux-orch ]; then
-    set -- "$@" --companion-service termux-orch-relay
-  fi
   if [ "$tunnel_client_updated" -eq 1 ] ||
-     ! component_matches "$ac_svc" transport/tunnel-client tunnel-client ||
-     { [ "$ac_tag" = termux-orch ] && ! component_matches termux-orch-relay; }; then
+     ! component_matches "$ac_svc" transport/tunnel-client tunnel-client; then
     component_action "$ac_svc" "$@" activate "$ac_gen"
   fi
 }
@@ -1656,7 +1632,7 @@ setup_tunnels() {
   st_dir="$HOME/.config/codex/tunnels"
   st_missing=0
   printf '\n=== OpenAI MCP Tunnels ===\n' > /dev/tty
-  for st_name in termux-shell termux-codex termux-chatgpt termux-orch; do
+  for st_name in termux-shell termux-codex termux-chatgpt; do
     if [ -f "$st_dir/${st_name}.yaml" ]; then
       printf '  * %-15s configured\n' "$st_name" > /dev/tty
     else
@@ -1678,7 +1654,7 @@ setup_tunnels() {
   [ -n "$st_api_key" ] || return 0
   mkdir -p "$st_dir"
   chmod 0700 "$st_dir"
-  for st_tag in termux-shell-mcp termux-codex-mcp termux-chatgpt-mcp termux-orch; do
+  for st_tag in termux-shell-mcp termux-codex-mcp termux-chatgpt-mcp; do
     st_n=${st_tag%-mcp}
     st_spec=$(component_specs "$st_tag")
     st_comp=${st_spec%%:*}

@@ -61,6 +61,9 @@ Operator / shell / existing ChatGPT or terminal client
   and opt-in services with zero Wrapper compilation or launch coupling. They use
   official upstream `app-server daemon` JSON-RPC and `CODEX_SHARED_HOME` rather
   than creating another authoritative conversation index or Wrapper routing hook.
+- **TermuxOrch distribution** has its own release workflow. The Wrapper
+  installer manages six companion bundles and their services. Orch package,
+  relay/MCP and tunnel management go through its independent owner.
 
 ## 2. Implemented feature matrix
 

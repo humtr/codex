@@ -304,6 +304,10 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
 - **Independent workspace:** `mcp/termux-orch` (own `[workspace]`, reusing
   `crates/mcp-kit` + `crates/codex-daemon-client` + loopback `chatgpt-provider`;
   zero `crates/wrapper` or root `Cargo.lock` dependency).
+- **Independent distribution:** The `termux-orch.yml` workflow owns the
+  signed `termux-orch` release. Orchestration package selection, relay/MCP
+  enrollment and tunnel lifecycle are administered separately from the
+  Wrapper installer and its setup wizard.
 - **Single binary, two explicit subcommands:**
   - `termux-orch relay` — opt-in `runit` daemon (`termux-orch-relay`, loopback
     `/healthz` readiness endpoint + `termux-wake-lock` guidance).
