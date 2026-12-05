@@ -32,8 +32,25 @@ requested cutover, a quiescence check found zero generating turns and
 captured the remaining unknown lane's identity. The supervisor performed
 a graceful stop and verified all three starts. All three health endpoints
 returned HTTP 200. All 46 existing binding rows were byte-identical after
-restart. The unresolved outcomes remain open. Authenticated inference on
-sequence 163 and physical Android AppHost qualification remain open.
+restart. The unresolved outcomes remain open. Physical Android AppHost
+lifecycle qualification remains open.
+
+**2026-12-06 follow-up — authenticated Provider/MCP smoke:** Official CLI
+version readback is `0.174.0`. On the active sequence-163 `janmori101`
+Provider, two sequential ordinary connector sends returned the exact synthetic
+marker on a fresh chat and its continuation, with the same chat/account,
+the correct previous assistant parent, selected `gpt-6-2-thinking` / `max`,
+and `settled` outcomes. Post-turn status was authenticated, completion-ready,
+not generating, with zero active turns; all three Provider `/healthz`
+endpoints returned HTTP 200. No other profile was started by this trial.
+The `szob` connector profile was not allowed; the attempted official CLI
+read-only sandbox was rejected by the Termux Wrapper before model dispatch.
+No sandbox permissions or profile settings were relaxed. This qualifies
+ordinary authenticated MCP/Provider fresh and continuation responses only;
+official CLI/TUI streaming, `-o` transcript agreement, mixed tool/progress
+turns, physical lifecycle, rollback, and the two pre-cutover uncertain
+operations remain open. Private synthetic evidence: the IR
+`evidence/seq163-cli.l3KLQRHR/` directory. See [ROADMAP](docs/ROADMAP.md).
 
 ### 2026-12-04 operating baseline
 

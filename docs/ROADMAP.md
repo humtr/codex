@@ -11,7 +11,7 @@ superseded tests.
 
 ## 1. Current development priority
 
-Reordered 2026-12-03 after the sequence-92/93 Provider deployment and review.
+Updated 2026-12-06 after ABC-174 integration, signed activation and bounded authenticated smoke.
 Priority is **continuity and effect correctness, minimal remote network traffic,
 and a slim single-owner adapter that preserves live Codex TUI streaming**.
 The user's re-established UX requirement is **both real-time public progress
@@ -33,14 +33,29 @@ unresolved-creation fencing (`BINDING_READER_LEVEL=2`) and completed
 presentation/stream decoupling. Parallel MCP transport shipped in `25e85156` /
 `e461c7a1` (`tunnel-client` `v0.0.22` seq 75) via upstream-preserving native
 `http-streamable` over private `0600` Unix domain sockets (`10` concurrent
-slots per worker, zero upstream transport/dispatcher patch). Remaining open
-work is Slice 7 authenticated orchestration E2E, official Codex CLI/TUI screen
-checks, concurrent session handoff, and physical-device boundaries below.
+slots per worker, zero upstream transport/dispatcher patch).
+
+ABC-174 ([PR #38](https://github.com/humtr/codex/pull/38), `ba31cee9`)
+landed the Provider turn/output adapter and preflight/guidance changes,
+Codex polling and Wrapper reliability corrections, and Shell receipt
+regression coverage without an additional Shell release. Ordinary local
+regression and CI qualification, signed publication and device activation
+are recorded in [CURRENT](../CURRENT.md): official Codex 0.174.0, Wrapper
+162, codex-ext 84, TermuxCodex MCP 76 and Provider 163. The authenticated
+Provider/MCP fresh-and-continuation smoke also passed; it does not qualify
+the official CLI/TUI boundary. Do not reopen the accepted implementation
+without a new reproduced defect.
+
+Next priorities: (1) official authenticated Codex 0.174 CLI/TUI integration
+and streaming, including mixed tool/progress turns; (2) original-operation
+reconciliation and Slice 7 authenticated orchestration E2E; (3) concurrent
+session handoff; (4) compatible rollback/return and physical-device and
+external-client checks. The remaining acceptance criteria below still apply.
 
 ### 0. Contract and baseline (complete; no runtime changes)
 
-The contract and baseline are established. Start the next implementation
-session at stage 1, not with another whole-system redesign. Re-read AGENTS,
+The contract and baseline are established. Start at the next unresolved
+acceptance boundary, not with another whole-system redesign. Re-read AGENTS,
 SPEC, the Provider and affected consumer annexes, CURRENT and actual source.
 The [minimality acceptance gate](../AGENTS.md#minimality-is-an-acceptance-gate-not-a-preference)
 is mandatory for each closure. The implementation plan does not authorize
@@ -71,7 +86,7 @@ production metrics service, ledger or enforcement framework is required.
 
 ### 1. Remote turn lifecycle and original-effect recovery (highest; design fixed)
 
-**Status (2026-12-04): Core Stage 1 shipped in seq 92/93; `PF` slimming shipped in seq 96 (`f53f61a3`).**
+**Status (2026-12-06): Core Stage 1 and subsequent slimming shipped; ABC-174 Provider changes are active in sequence 163 (`ba31cee9`).**
 Core Stage 1 lifecycle, `beforeFirstDispatch` admission gate, single
 `commit_pending` boundary, compaction handoff integration, `Delivery`
 cancellation lifetime, and shared `chatgpt_control.rs` consumer contracts
@@ -372,6 +387,14 @@ schedulers.
 
 ### 6. Integrated acceptance (required before publication)
 
+ABC-174 source, local ordinary regression, CI, signed release and activation
+are complete. A two-turn authenticated Provider/MCP smoke is qualified.
+The official CLI/TUI live boundary remains open: the read-only sandbox
+attempt stopped before dispatch on Termux. Do not infer live streaming,
+`-o` or mixed-tool acceptance from the connector smoke. The general gates
+below remain requirements for future candidates; the operator-authorized
+ABC-174 activation is not a waiver of the unqualified boundaries.
+
 - **Local-first, minimal live-account verification discipline:** Qualify
   source/lint, bounded synthetic fault tests, exact per-turn REST request
   count assertions (fresh, continuation, utility), and mock-Provider official
@@ -393,6 +416,11 @@ schedulers.
   their own release.
 
 ### 7. Release and operations (separate final gate)
+
+ABC-174 signed publication and activation are complete; all three Provider
+health checks pass. The two prior unknown operations and the actual
+compatible rollback/return remain unresolved; do not replay the operations
+or infer rollback proof from retained generation links.
 
 Exact-subject source/CI/Bionic, authenticated acceptance, signed public asset
 readback, authorized idle activation, operating smoke tests and actual
