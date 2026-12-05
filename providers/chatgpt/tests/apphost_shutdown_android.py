@@ -115,12 +115,16 @@ def cleanup_test(children):
     raise AssertionError(f"test cleanup retained {descendants()}")
 
 
-def start(binary, rootfs, work, profile, children, viewer, *, prefix=PREFIX):
+def start(binary, rootfs, work, profile, children, viewer, *, prefix=PREFIX, auto_project=True):
     offset = len(children)
     config = work / f"provider-{offset}.toml"
     settings = ["[host]", f"profile_dir = {json.dumps(str(profile))}"]
     if viewer:
         settings.append(f"viewer_assets = {json.dumps(str(viewer))}")
+    if not auto_project:
+        # The SSE shutdown case stops PRoot before the request. Project lookup
+        # needs guest CDP before the server can open the response stream.
+        settings.extend(("[history]", "auto_project = false"))
     config.write_text("\n".join(settings) + "\n")
     state = work / f"state-{offset}"
     env = {**os.environ, "HOME": str(work), "TMPDIR": str(work), "PREFIX": str(prefix)}
@@ -300,7 +304,10 @@ def run(args, case):
                 print(case, f"PASS ({fault.name} before CDP readiness)", flush=True)
                 return
 
-            child, log, state = start(args.binary, args.rootfs, work, profile, children, args.viewer)
+            child, log, state = start(
+                args.binary, args.rootfs, work, profile, children, args.viewer,
+                auto_project=case != "term-sse",
+            )
             port = wait_ready(child, log)
             names = wait_host(child)
             previous = descendants(child.pid)
