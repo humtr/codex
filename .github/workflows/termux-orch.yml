@@ -5,28 +5,14 @@ on:
     branches:
       - main
     paths:
-      - 'crates/loopback_http.rs'
-      - 'providers/chatgpt/src/chatgpt_control.rs'
-      - 'crates/mcp-kit/**'
-      - 'crates/codex-daemon-client/**'
       - 'mcp/termux-orch/**'
       - '.github/workflows/termux-orch.yml'
-      - '.github/scripts/qualify_wrapper.py'
-      - '.github/scripts/release_sign.py'
-      - '.github/scripts/publish_stage2_release.py'
   pull_request:
     branches:
       - main
     paths:
-      - 'crates/loopback_http.rs'
-      - 'providers/chatgpt/src/chatgpt_control.rs'
-      - 'crates/mcp-kit/**'
-      - 'crates/codex-daemon-client/**'
       - 'mcp/termux-orch/**'
       - '.github/workflows/termux-orch.yml'
-      - '.github/scripts/qualify_wrapper.py'
-      - '.github/scripts/release_sign.py'
-      - '.github/scripts/publish_stage2_release.py'
   workflow_dispatch:
     inputs:
       publish_release:

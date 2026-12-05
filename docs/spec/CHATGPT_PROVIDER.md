@@ -490,7 +490,7 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     `memory_scope: "project_v2"` for project-only memory isolation).
   - **Account, project and selection authority:** Provider owns account-scoped
     project ID/name resolution and creation once, shared by Responses,
-    control and Orch. Continuing chats retain verified bound identity.
+    control and API consumers. Continuing chats retain verified bound identity.
     Fresh chats prefer explicit `turn_metadata.project_id` /
     `history.project_id` / `history.project_name`, then the cwd-derived
     name (`/tmp`, `$PREFIX/tmp`, `$HOME`, `/` collapse to `Codex`) when

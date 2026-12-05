@@ -287,7 +287,6 @@ class RunitSupervisionTests(unittest.TestCase):
             ("mcp/termux-shell", "termux-shell-mcp"),
             ("mcp/termux-codex", "termux-codex-mcp"),
             ("mcp/termux-chatgpt", "termux-chatgpt-mcp"),
-            ("mcp/termux-orch", "termux-orch"),
         )
         runner = self._install_gen("v0.0.21-aabbccdd")
         (runner.parent.parent.parent / "current").symlink_to(f"generations/{runner.parent.name}")
@@ -834,12 +833,12 @@ class RunitSupervisionTests(unittest.TestCase):
         with mock.patch("scripts.runit_service.proc_start_ticks", return_value=999999999):
             self.assertEqual(proc_child_exes(real_pid, 1), [])
 
-    def test_coordinated_companion_activation_and_rollback_prevent_mixed_orch_ledger(self):
+    def test_coordinated_companion_activation_and_rollback_preserve_previous_selection(self):
         b_tunnel = self._install_gen("v0.0.21", b"tunnel-21")
         tunnel_sup = ServiceSupervisor(
             component="transport/tunnel-client",
             binary_name="tunnel-client",
-            service_name="termux-orch-tunnel",
+            service_name="termux-codex-tunnel",
             home=self.home,
             prefix=self.prefix,
             sv_bin=str(self.sv_bin),
@@ -847,29 +846,29 @@ class RunitSupervisionTests(unittest.TestCase):
         )
         tunnel_sup.activate("v0.0.21")
 
-        def install_orch(ver: str, data: bytes):
-            gdir = self.home / ".local/lib/codex/mcp/termux-orch/generations" / ver
+        def install_fixture(ver: str, data: bytes):
+            gdir = self.home / ".local/lib/codex/mcp/termux-codex/generations" / ver
             gdir.mkdir(parents=True, exist_ok=True)
-            p = gdir / "termux-orch"
+            p = gdir / "termux-codex-mcp"
             p.write_bytes(data)
             os.chmod(p, 0o755)
             self._sign_test_generation(gdir, p)
             return p.resolve()
 
-        o1 = install_orch("0.1.0", b"orch-1")
-        o2 = install_orch("0.1.0-new", b"orch-2")
-        o3 = install_orch("0.1.0-bad", b"orch-3")
+        o1 = install_fixture("0.1.0", b"worker-1")
+        o2 = install_fixture("0.1.0-new", b"worker-2")
+        o3 = install_fixture("0.1.0-bad", b"worker-3")
 
         live = {
-            "termux-orch-tunnel": {"state": "running", "pid": 7001, "ticks": 70010, "exe": str(b_tunnel.resolve()), "child_exes": [str(o1)]},
-            "termux-orch-relay": {"state": "running", "pid": 7002, "ticks": 70020, "exe": str(o1), "child_exes": []},
+            "termux-codex-tunnel": {"state": "running", "pid": 7001, "ticks": 70010, "exe": str(b_tunnel.resolve()), "child_exes": [str(o1)]},
+            "codex-companion": {"state": "running", "pid": 7002, "ticks": 70020, "exe": str(o1), "child_exes": []},
         }
         fail_service = {"name": None}
         events: list[tuple] = []
 
-        sv_orch = self.prefix / "bin/sv-orch"
-        sv_orch.write_text("#!/bin/sh\nexit 0\n")
-        os.chmod(sv_orch, 0o755)
+        sv_fixture = self.prefix / "bin/sv-fixture"
+        sv_fixture.write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(sv_fixture, 0o755)
 
         def reader(svc_dir: Path) -> dict:
             rec = live[svc_dir.name]
@@ -882,16 +881,16 @@ class RunitSupervisionTests(unittest.TestCase):
                 "child_exes": list(rec["child_exes"]),
             }
 
-        # Intercept subprocess.run(['sv-orch', 'stop|start|restart', svc]) and record event order.
+        # Intercept subprocess.run(['sv-fixture', 'stop|start|restart', svc]) and record event order.
         import subprocess as sp
         real_run = sp.run
 
         def fake_run(cmd, *args, **kwargs):
-            if isinstance(cmd, list) and len(cmd) >= 3 and cmd[0] == str(sv_orch):
+            if isinstance(cmd, list) and len(cmd) >= 3 and cmd[0] == str(sv_fixture):
                 act = cmd[1]
                 svc_name = Path(cmd[2]).name
-                cur_target = str((self.home / ".local/lib/codex/mcp/termux-orch/current/termux-orch").resolve())
-                events.append((svc_name, act, os.readlink(self.home / ".local/lib/codex/mcp/termux-orch/current")))
+                cur_target = str((self.home / ".local/lib/codex/mcp/termux-codex/current/termux-codex-mcp").resolve())
+                events.append((svc_name, act, os.readlink(self.home / ".local/lib/codex/mcp/termux-codex/current")))
                 if act == "down":
                     live[svc_name]["state"] = "stopped"
                     live[svc_name]["pid"] = None
@@ -899,68 +898,68 @@ class RunitSupervisionTests(unittest.TestCase):
                     live[svc_name]["state"] = "running"
                     live[svc_name]["pid"] = (live[svc_name]["pid"] or 7000) + 10
                     live[svc_name]["ticks"] += 100
-                    if svc_name == "termux-orch-tunnel":
+                    if svc_name == "termux-codex-tunnel":
                         live[svc_name]["child_exes"] = [cur_target]
                     else:
                         live[svc_name]["exe"] = cur_target
                 return sp.CompletedProcess(cmd, 0, "", "")
             return real_run(cmd, *args, **kwargs)
 
-        orch_sup = ServiceSupervisor(
-            component="mcp/termux-orch",
-            binary_name="termux-orch",
-            service_name="termux-orch-tunnel",
+        service = ServiceSupervisor(
+            component="mcp/termux-codex",
+            binary_name="termux-codex-mcp",
+            service_name="termux-codex-tunnel",
             runner_component="transport/tunnel-client",
             runner_binary="tunnel-client",
-            companion_services=["termux-orch-relay"],
+            companion_services=["codex-companion"],
             home=self.home,
             prefix=self.prefix,
-            sv_bin=str(sv_orch),
+            sv_bin=str(sv_fixture),
             proc_reader=reader,
         )
-        relay_sup = ServiceSupervisor(
-            component="mcp/termux-orch",
-            binary_name="termux-orch",
-            service_name="termux-orch-relay",
+        companion_sup = ServiceSupervisor(
+            component="mcp/termux-codex",
+            binary_name="termux-codex-mcp",
+            service_name="codex-companion",
             home=self.home,
             prefix=self.prefix,
-            sv_bin=str(sv_orch),
+            sv_bin=str(sv_fixture),
             proc_reader=reader,
         )
-        orch_sup.activate("0.1.0")
-        orch_sup.enroll(exec_args=["run"])
-        relay_sup.enroll(exec_args=["relay"])
-        self.assertEqual(orch_sup.status()["activation_state"], "active")
+        service.activate("0.1.0")
+        service.enroll(exec_args=["run"])
+        companion_sup.enroll(exec_args=["relay"])
+        self.assertEqual(service.status()["activation_state"], "active")
 
         with mock.patch("scripts.runit_service.subprocess.run", side_effect=fake_run):
-            st_ok = orch_sup.activate("0.1.0-new", busy_check_cmd=["true"], restart_timeout=1.0)
+            st_ok = service.activate("0.1.0-new", busy_check_cmd=["true"], restart_timeout=1.0)
             self.assertEqual(st_ok["activation_state"], "active")
             self.assertEqual(st_ok["running_generation"]["version"], "0.1.0-new")
             self.assertEqual(st_ok["companions"][0]["running_generation"]["version"], "0.1.0-new")
-            # Companion relay must have stopped BEFORE current flipped to 0.1.0-new!
+            # Companion must have stopped BEFORE current flipped to 0.1.0-new!
             self.assertEqual(events[:4], [
-                ("termux-orch-tunnel", "down", "generations/0.1.0"),
-                ("termux-orch-relay", "down", "generations/0.1.0"),
-                ("termux-orch-relay", "start", "generations/0.1.0-new"),
-                ("termux-orch-tunnel", "start", "generations/0.1.0-new"),
+                ("termux-codex-tunnel", "down", "generations/0.1.0"),
+                ("codex-companion", "down", "generations/0.1.0"),
+                ("codex-companion", "start", "generations/0.1.0-new"),
+                ("termux-codex-tunnel", "start", "generations/0.1.0-new"),
             ])
 
-            # Inject failure on companion relay start -> BOTH tunnel & relay MUST roll back to 0.1.0-new!
-            fail_service["name"] = "termux-orch-tunnel"
+            # Inject failure on companion start -> BOTH tunnel & relay MUST roll back to 0.1.0-new!
+            fail_service["name"] = "termux-codex-tunnel"
             events.clear()
             with self.assertRaisesRegex(SupervisionError, "rolled back"):
-                orch_sup.activate("0.1.0-bad", busy_check_cmd=["true"], restart_timeout=0.4)
-            # The new relay has already started. Rollback must stop it and
+                service.activate("0.1.0-bad", busy_check_cmd=["true"], restart_timeout=0.4)
+            # The new companion has already started. Rollback must stop it and
             # the attempted tunnel before exposing the old selection.
             rollback_stop = [event for event in events if event[1] == "down"
                              and event[2] == "generations/0.1.0-bad"]
             self.assertEqual([event[0] for event in rollback_stop],
-                             ["termux-orch-tunnel", "termux-orch-relay"])
-            st_rb = orch_sup.status()
+                             ["termux-codex-tunnel", "codex-companion"])
+            st_rb = service.status()
             self.assertEqual(st_rb["activation_state"], "active")
             self.assertEqual(st_rb["selected_generation"]["version"], "0.1.0-new")
-            self.assertEqual(live["termux-orch-tunnel"]["child_exes"], [str(o2)])
-            self.assertEqual(live["termux-orch-relay"]["exe"], str(o2))
+            self.assertEqual(live["termux-codex-tunnel"]["child_exes"], [str(o2)])
+            self.assertEqual(live["codex-companion"]["exe"], str(o2))
             self.assertEqual(o3.exists(), True)
 
     def test_mcp_enrollment_enforces_codex_disabled_and_rejects_conflicts(self):
@@ -972,7 +971,7 @@ class RunitSupervisionTests(unittest.TestCase):
         self._install_gen("mcp-policy-runner", runner)
         self._sup().activate("mcp-policy-runner")
         for short, binary in (("shell", "termux-shell-mcp"), ("codex", "termux-codex-mcp"),
-                              ("chatgpt", "termux-chatgpt-mcp"), ("orch", "termux-orch")):
+                              ("chatgpt", "termux-chatgpt-mcp")):
             with self.subTest(component=short):
                 component = "mcp/termux-" + short
                 gdir = self.home / ".local/lib/codex" / component / "generations/mcp-policy"
@@ -1027,51 +1026,6 @@ class RunitSupervisionTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "false"}):
             with self.assertRaisesRegex(SupervisionError, "MCP tunnel enrollment"):
                 sup.enroll(exec_args=["run", "--admin-ui.codex-enabled=true", "--config", profile])
-
-    def test_orch_uds_mcp_requires_relay_companion_coordination(self):
-        gdir = self.home / ".local/lib/codex/mcp/termux-orch/generations" / "0.1.0-orch1"
-        gdir.mkdir(parents=True, exist_ok=True)
-        bin_path = gdir / "termux-orch"
-        bin_path.write_bytes(b"#!/bin/sh\nexit 0\n")
-        os.chmod(bin_path, 0o755)
-        self._sign_test_generation(gdir, bin_path)
-        relay = ServiceSupervisor(
-            component="mcp/termux-orch",
-            binary_name="termux-orch",
-            service_name="termux-orch-relay",
-            home=self.home,
-            prefix=self.prefix,
-            sv_bin=str(self.sv_bin),
-            proc_reader=self._proc_reader,
-        )
-        mcp_svc = ServiceSupervisor(
-            component="mcp/termux-orch",
-            binary_name="termux-orch",
-            service_name="termux-orch-mcp",
-            home=self.home,
-            prefix=self.prefix,
-            sv_bin=str(self.sv_bin),
-            proc_reader=self._proc_reader,
-        )
-        relay.activate("0.1.0-orch1")
-        relay.enroll(exec_args=["relay"])
-        mcp_svc.enroll(exec_args=["mcp", "--unix-socket", str(self.root / "orch.sock")])
-        with self.assertRaisesRegex(SupervisionError, "termux-orch-mcp"):
-            relay.activate("0.1.0-orch1")
-        with self.assertRaisesRegex(SupervisionError, "--companion-service termux-orch-relay"):
-            mcp_svc.activate("0.1.0-orch1")
-        coordinated = ServiceSupervisor(
-            component="mcp/termux-orch",
-            binary_name="termux-orch",
-            service_name="termux-orch-mcp",
-            companion_services=("termux-orch-relay",),
-            home=self.home,
-            prefix=self.prefix,
-            sv_bin=str(self.sv_bin),
-            proc_reader=self._proc_reader,
-        )
-        res = coordinated.activate("0.1.0-orch1")
-        self.assertEqual(res["selected_generation"]["version"], "0.1.0-orch1")
 
 
 if __name__ == "__main__":

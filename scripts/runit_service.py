@@ -52,7 +52,6 @@ RELEASE_COMPONENTS = {
     "mcp/termux-shell": "termux-shell-mcp",
     "mcp/termux-codex": "termux-codex-mcp",
     "mcp/termux-chatgpt": "termux-chatgpt-mcp",
-    "mcp/termux-orch": "termux-orch",
 }
 
 KNOWN_CLI_FLAGS = frozenset(
@@ -844,21 +843,6 @@ class ServiceSupervisor:
         if self.has_runner and (runner is None or not runner["valid"]):
             raise SupervisionError(f"runner generation missing or invalid under {self.runner_current_link}")
 
-        if self.component == "mcp/termux-orch":
-            orch_relay = self.prefix / "var/service/termux-orch-relay/run"
-            orch_mcp = self.prefix / "var/service/termux-orch-mcp/run"
-            orch_tunnel = self.prefix / "var/service/termux-orch-tunnel/run"
-            if orch_relay.is_file() and orch_mcp.is_file():
-                if self.service_name != "termux-orch-mcp" or self.has_runner:
-                    raise SupervisionError("activate the shared Orch generation from termux-orch-mcp")
-                if "termux-orch-relay" not in self.companion_services:
-                    raise SupervisionError("use --companion-service termux-orch-relay for the shared Orch generation")
-            elif orch_relay.is_file() and orch_tunnel.is_file():
-                if self.service_name != "termux-orch-tunnel" or not self.has_runner:
-                    raise SupervisionError("activate the shared Orch generation from its runner-backed tunnel")
-                if "termux-orch-relay" not in self.companion_services:
-                    raise SupervisionError("use --companion-service termux-orch-relay for the shared Orch generation")
-
         enrolled = [s for s in [self, *self._companions()] if s.is_enrolled()]
         running = []
         for service in enrolled:
@@ -1156,7 +1140,7 @@ def main(argv: list[str] | None = None) -> int:
         "--companion-service",
         action="append",
         default=[],
-        help="Additional service name sharing the same component generation (e.g. termux-orch-relay)",
+        help="Additional service name sharing the same component generation",
     )
     parser.add_argument("--home", type=Path, default=None)
     parser.add_argument("--prefix", type=Path, default=None)

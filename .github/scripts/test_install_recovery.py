@@ -942,13 +942,13 @@ exit 22
         )
         curl.chmod(0o755)
 
-        orch_root = self.home / ".local/lib/codex/mcp/termux-orch"
-        (orch_root / "generations/independent").mkdir(parents=True)
-        orch_current = orch_root / "current"
-        orch_current.symlink_to("generations/independent")
-        orch_sequence = self.home / ".local/share/codex/components/termux-orch.sequence"
-        orch_sequence.parent.mkdir(parents=True, exist_ok=True)
-        orch_sequence.write_text("10\n")
+        external_root = self.home / ".local/lib/codex/mcp/external-worker"
+        (external_root / "generations/independent").mkdir(parents=True)
+        external_current = external_root / "current"
+        external_current.symlink_to("generations/independent")
+        external_sequence = self.home / ".local/share/codex/components/external-worker.sequence"
+        external_sequence.parent.mkdir(parents=True, exist_ok=True)
+        external_sequence.write_text("10\n")
 
         r = self._run_release_install(
             "--all", "--no-services", "--no-setup",
@@ -965,11 +965,11 @@ exit 22
             cur = self.home / ".local/lib/codex" / comp_root / "current"
             self.assertTrue(cur.is_symlink(), f"missing current link for {comp_root}")
             self.assertTrue((cur / "signed/SHA256SUMS.sig").is_file())
-        rejected = self._run_release_install("--components", "termux-orch", "--no-setup")
+        rejected = self._run_release_install("--components", "external-worker", "--no-setup")
         self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("unknown component in --components: termux-orch", rejected.stderr)
-        self.assertEqual(os.readlink(orch_current), "generations/independent")
-        self.assertEqual(orch_sequence.read_text(), "10\n")
+        self.assertIn("unknown component in --components: external-worker", rejected.stderr)
+        self.assertEqual(os.readlink(external_current), "generations/independent")
+        self.assertEqual(external_sequence.read_text(), "10\n")
         self.assertTrue(
             (self.home / ".local/lib/codex/transport/tunnel-client/current/scripts/runit_service.py").is_file()
         )

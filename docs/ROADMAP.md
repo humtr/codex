@@ -49,8 +49,7 @@ without a new reproduced defect.
 The native progress and thread-list filter candidates passed their bounded
 live checks. Signed release and activation are pending. Next qualification
 covers concurrent account handoff, external pairing and physical device
-checks. Authenticated Slice 7 orchestration remains a separate backlog.
-See [CURRENT](../CURRENT.md) for the live rollback and directed cleanup.
+checks. See [CURRENT](../CURRENT.md) for the live rollback and directed cleanup.
 
 ### 0. Contract and baseline (complete; no runtime changes)
 
@@ -179,7 +178,7 @@ Temporary utilities stay outside durable Core bindings, but use the
 same no-replay native admission boundary.
 
 Control sends use the same native owner and first-dispatch guard; the
-existing MCP receipt/Orch dispatch intent owns durable caller admission,
+existing MCP receipt owns durable caller admission,
 not a new Provider operation ledger. Generate the single plain-control
 wire user UUID deterministically from its stable lane (domain-separated
 existing SHA-256, UUID bits set correctly); return original identity in
@@ -286,16 +285,9 @@ owned entries; do not turn eviction of uncertainty into readiness.
 **1E — Direct consumers and acceptance.**
 In TermuxChatGPT, release the existing caller intent only on explicit
 pre-dispatch proof; transport errors and in-progress receipts are not
-execution results. In Orch `owners.rs`, relay participant settlement,
-delivery, cancellation, dispatch reconciliation and rollover/replay must
-consume the same typed owner state. Remove relay's lost-lane fallback
-to chat-only latest answer and readiness inferred from !generating.
-Keep the exact dispatch identity across retries and bounded remote
-reconciliation; an attached session needs an identified original
-operation, not a fabricated dispatch. Only confirmed terminal outcomes
-settle workers/release reservations; completed-without-output is not a
-successful task result. Retain existing pending marker/recovery ownership
-and cooldown behavior; no new Work scheduler or polling loop.
+execution results. Keep the exact dispatch identity across retries and bounded
+remote reconciliation. A terminal owner outcome settles the caller receipt.
+Preserve the existing pending marker, recovery ownership and cooldown behavior.
 
 Implement/review dependency closures in order 1A → 1B/1C → 1D/1E; no
 intermediate live deployment. Delete old stop/settlement/row-write paths
@@ -325,8 +317,8 @@ producer/consumer):
   no-new-input duplicate guard, compaction, current protected rows and
   unrelated lanes. Verify actual remote result and Core continuation,
   not a local error/receipt alone.
-- Direct MCP and Orch exact owner settlement, readiness, repeated receipt,
-  unknown delivery, cancellation, wake/rollover and attached participant;
+- Direct MCP exact owner settlement, readiness, repeated receipt,
+  unknown delivery and cancellation;
   read/cooldown/request count, production diff, deletion and state-owner
   comparison. Preserve the earlier counterexamples and verify their
   intended inversion, not merely their existing PASS counts.
@@ -367,7 +359,7 @@ remaining verification at the official client boundary.
 ### 5. MCP request isolation and measured concurrency (shipped)
 
 **Status (2026-12-04): Shipped via upstream-preserving UDS `http-streamable` (`25e85156`, `tunnel-client` `v0.0.22` `e461c7a1` seq 75).**
-All four MCP workers (`termux-{shell,codex,chatgpt,orch}`) now run as direct
+The three MCP workers (`termux-{shell,codex,chatgpt}`) run as direct
 `runit` services serving stateless parallel Streamable HTTP over private `0600`
 Unix domain sockets (`crates/mcp-kit::serve_unix_http`, bounded to `10`
 concurrent `tools/call` slots per worker, returning JSON-RPC `-32001` on
@@ -379,7 +371,7 @@ direct CLI invocation and unmigrated configs.
 
 Live Android verification confirmed `peak_overlap=10` on local 10-way UDS
 bursts (`12`-way rejects `2` with `-32001`), `dispatcher_worker_pool_capacity=10`
-and `/readyz=ready` across all four tunnels, and live ChatGPT connector 5/8/10/20-way
+and `/readyz=ready` across the MCP tunnels, and live ChatGPT connector 5/8/10/20-way
 tests completing cleanly (`5`-per-wave external ChatGPT cloud connector fan-out
 boundary observed; see [CURRENT.md](../CURRENT.md)). Retain stable `call_id`
 deduplication, owner-specific effect serialization, and zero task DBs or second
@@ -414,9 +406,7 @@ ABC-174 activation is not a waiver of the unqualified boundaries.
 - On the final integrated candidate (single designated healthy profile), verify
   real authenticated official CLI/TUI: fresh and resumed sessions, live
   progress and live answer streaming, mixed presentation output, exact `-o`
-  transcript agreement, and untouched unrelated bindings/processes. Loaded
-  Orch owner-result consumers affected by a contract change must pass before
-  their own release.
+  transcript agreement, and untouched unrelated bindings/processes.
 
 ### 7. Release and operations (separate final gate)
 
@@ -439,12 +429,8 @@ and CURRENT only when exact evidence is acquired.
 
 ### 8. Subsequent work
 
-Full authenticated orchestration (connector attachment, Wait-Set, automatic
-wake/continuation, typed results, bounded parallel roles, restart and
-owner reconciliation), concurrent upstream session handoff, external
-clients/physical-device checks and remaining upstream qualification retain
-their earlier criteria below. A read-only monitor can later compose
-existing status interfaces without execution or state ownership.
+Concurrent upstream session handoff, external client and physical device
+checks, and remaining upstream qualification retain the criteria below.
 
 ## 3. Phase 2.6 — Read-only Upstream Discovery and Qualification
 
@@ -488,15 +474,12 @@ upstream and retain the official picker and UUID entry points.
   disposable state before any authorized live switch. Previous-generation
   links alone are not rollback proof.
 
-### Slice 7 long-term authenticated checks
+### Long-term authenticated Provider checks
 
-Natural-language delegation with trusted caller-chat attribution; ordinary
-Codex ChatGPT tool selection across models; intermittent pinned account
-unavailable; public reasoning-summary and missing-final-output turns (never synthesize an answer); repeated
-input-too-large handling and bounded fresh-chat handoff; same-ledger
-MCP/relay upgrade and restart without repeated effects. Preserve original
-uncertain outcomes; no requirement to implement compatibility with retired
-experimental layouts. See [historical test criteria](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/docs/ROADMAP.md#slice-7-long-term-authenticated-checks).
+Verify ordinary Codex tool selection across models, account unavailability,
+public reasoning summaries, missing final output, and bounded input-size
+handling. Preserve exact original outcomes during recovery.
+
 
 ## 10. ChatGPT Provider native tool return and structured context
 

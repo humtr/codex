@@ -1,11 +1,10 @@
 # Durable Multi-Role Orchestration Contract (`@TermuxOrch` / `mcp/termux-orch`)
 
-**Status:** Normative annex of [SPEC.md](../../SPEC.md) — **Stage 2 Slice 7 (7A and 7B)**.
+**Status:** TermuxOrch product contract.
 The relay owns durable Work execution and pending reconciliation; partial Work listing isolates unreadable rows rather than asserting a complete inventory. Codex starts use the shared daemon dispatch boundary, not a relay-owned executor.
 
-For active implemented code consult [docs/ARCHITECTURE.md](../ARCHITECTURE.md);
-for verified live receipts consult [CURRENT.md](../../CURRENT.md).
-The completed rollout is recorded in [Stage 2 milestones](../history/STAGE2_MILESTONES.md).
+The implementation lives under [src](src). Historical device evidence is recorded
+in the [Stage 2 milestones](../../docs/history/STAGE2_MILESTONES.md).
 
 This annex defines the optional, decoupled Stage 2 durable orchestration layer
 that ensures **both simple single-task chats and complex multi-worker, multi-hour
@@ -85,7 +84,7 @@ their meaning:
   resolve to one durable project binding reused across Works. On first use,
   `project_name` overrides the display name, which defaults to the scope.
   Runtime delegates name resolution and creation to the Provider's single
-  account-scoped authority ([Provider contract](CHATGPT_PROVIDER.md)); the
+  account-scoped authority ([Provider contract](../../docs/spec/CHATGPT_PROVIDER.md)); the
   Work owns only its durable scope-to-project binding. An explicit
   `project_id` selects an existing project and resolves ambiguous names. A call without a project ID or scope leaves the Work unscoped. Existing
   Work bindings are preserved. An uncertain creation is reconciled by lookup
@@ -348,7 +347,7 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
   Known pre-dispatch authentication rejection leaves no uncertain launch.
 - **Provider admission and consumer-owned observation.** The AppHost page driver
   owns read and send admission, shared Retry-After, and in-flight read sharing
-  under the [Provider contract](CHATGPT_PROVIDER.md). One waiter may reserve
+  under the [Provider contract](../../docs/spec/CHATGPT_PROVIDER.md). One waiter may reserve
   each pacing opportunity. Scoped fallback `/me` probes use the shared
   read budget, and `/stop_conversation` is exempt.
   Orch consumes the Provider's ordinary operation observations on its
@@ -369,9 +368,8 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
     `inject_and_notify` + `termux-notification`, Circuit Breaker, CI, `runit`
     supervision, `@TermuxOrch` connector registration, and live E2E).
   - **Slice 7B:** ChatGPT `L1 -> L2` rollover with
-    generation fencing, detached long-running (`>10 min`) Shell worker
-    `(pid, start_ticks)` watcher, and instant `codex-ext` `Stop` hook push
-    into `termux-orch relay`.
+    generation fencing and detached long-running (`>10 min`) Shell worker
+    `(pid, start_ticks)` watcher.
 
 ## 7. Lead rollover, detached shell receipts, and wake pushes
 
@@ -418,6 +416,4 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
 - The relay accepts loopback `POST /wake` with the bearer token in the
   adjacent owner-only `wake.token` file. An accepted request schedules an
   immediate tick and increments `wake_pushes` in `/healthz`. Bursts can share
-  a tick. The optional `codex-ext notify emit Stop` push uses the canonical
-  relay service directory. An unavailable relay does not affect notification
-  delivery.
+  a tick. The relay also checks pending results on its periodic tick.

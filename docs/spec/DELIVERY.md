@@ -395,8 +395,6 @@ install.sh --prefix <DIR> --recover
   (unless `--no-services`), and launches guided account/device-code setup
   (`codex login --device-auth`) when a TTY is available (or directly via
   `--setup-only` / `--login-method`).
-- TermuxOrch has independent release and service management. `install.sh`
-  leaves its packages, services and tunnel configuration to that management.
 - On Android AArch64, `install.sh` runs a non-mutating `/system/bin/linker64`
   `update --help` sanity probe on the staged binary before atomically publishing it to
   `$PREFIX/bin/codex`.

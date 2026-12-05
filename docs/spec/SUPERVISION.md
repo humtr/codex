@@ -2,8 +2,7 @@
 
 **Status:** Normative annex of [SPEC.md](../../SPEC.md) for Stage 2 background
 services (`termux-shell-tunnel`, `termux-codex-tunnel`, `chatgpt-provider`,
-`termux-chatgpt-tunnel`, optional Slice 7 `termux-orch-relay` /
-`termux-orch-tunnel`, and `tunnel-client`). Implemented by
+`termux-chatgpt-tunnel`, and `tunnel-client`). Implemented by
 [scripts/runit_service.py](../../scripts/runit_service.py).
 
 ---
@@ -28,25 +27,21 @@ services (`termux-shell-tunnel`, `termux-codex-tunnel`, `chatgpt-provider`,
   hardcoded versioned paths, ensuring reboots and `runsvdir` restarts always
   launch the selected generation.
 - **MCP supervision (native parallel UDS `http-streamable` and legacy stdio runner):**
-  - **Preferred parallel UDS layout:** Each MCP worker (`termux-{shell,codex,chatgpt,orch}-mcp`)
+  - **Preferred parallel UDS layout:** Each MCP worker (`termux-{shell,codex,chatgpt}-mcp`)
     runs as its own direct `runit` service listening on a private `0600` Unix
     domain socket (`--unix-socket $HOME/.local/state/codex/services/<svc>/mcp.sock`),
-    and its companion tunnel (`termux-{shell,codex,chatgpt,orch}-tunnel`) runs
+    and its companion tunnel (`termux-{shell,codex,chatgpt}-tunnel`) runs
     `transport/tunnel-client` directly over upstream `http-streamable` (`mcp.server_urls`
     with `unix_socket`, `oauth_discovery: disabled`, `startup_wait_timeout: 30s`).
     Updating `tunnel-client` or an MCP worker refreshes its own service cleanly
     without patching upstream `tunnel-client`'s transport or dispatcher code.
-    For `termux-orch`, `termux-orch-mcp` coordinates with
-    `--companion-service termux-orch-relay` so both share one verified Orch generation.
   - **Legacy tunnel-wrapped stdio (`--runner-component` / `--runner-binary`):**
     For services where a transport runner hosts a stdio MCP child process,
     `run` executes `<runner>/current/<runner-binary>`. Both `status` and
     `activate` verify the live runner PID's `/proc/<pid>/exe` and the live MCP
     child's executable (including deleted MCP child images in `deleted_image`),
     failing closed on `/proc` errors or overlapping children. A running runner
-    with no observed MCP child remains pending. When legacy `termux-orch-tunnel`
-    hosts stdio alongside `termux-orch-relay`, pass
-    `--companion-service termux-orch-relay`.
+    with no observed MCP child remains pending.
   - The activation receipt is stored under
     `$HOME/.local/state/codex/services/<service>/active-generation.json`.
   - Enrollment of known MCP tunnel services (both direct `termux-*-tunnel` under

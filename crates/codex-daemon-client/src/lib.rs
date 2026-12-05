@@ -732,7 +732,7 @@ impl DaemonClient {
     }
 
     /// Unified thread start/resume -> `before_turn(thread_id)` -> `turn/start` sequence
-    /// shared by `@TermuxCodex`, `@TermuxOrch`, and `cdx chat`.
+    /// used by daemon transport clients.
     pub fn dispatch_turn<F>(
         &mut self,
         req: &DispatchTurnRequest<'_>,

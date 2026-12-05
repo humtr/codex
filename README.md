@@ -33,39 +33,6 @@ In TermuxCodex builds that expose the list filters, use
 across model providers. Repeat the filters with each pagination cursor.
 [TermuxCodex tool contract](docs/spec/MCP_CODEX.md)
 
-`@TermuxOrch` has independent development, release and service management.
-For related `@TermuxOrch` Works, pass the same `project_scope` such as
-`humtr/codex`. Set `project_name: "Wrapper"` on the first Work if you want a
-shorter display name. Add `@branch` to the scope for a separate branch project.
-Set `session_prefixes` to customize the role prefixes for each Work.
-[Project and session naming](docs/spec/ORCHESTRATION.md#3-project-organization-and-consistent-session-naming)
-
-To make the optional local Orch tools available in a selected Codex profile,
-run `codex mcp add termux-orch -- termux-orch mcp` with that profile's
-`CODEX_HOME`. This applies to both `codex` and `codex -p chatgpt`. Use
-`codex mcp list` to check the registration. In ChatGPT, use the configured
-`@TermuxOrch` connector. Ask for the desired outcome in ordinary language.
-The model selects tools based on what the session can finish itself. Once it
-delegates a fixed sequence, Orch can launch the remaining shell steps and
-deliver the result even if the conversation closes.
-Owner operations return `state: queued` with an `operation_id`. Use
-`orch_call(operation_status)` to read the settled receipt before using its
-Work or participant IDs. Retry an interrupted connection with the original
-`call_id` and payload.
-
-For a project that routinely needs background execution, add a short routing
-rule to its local Codex instructions. Have the model use the registered
-`termux-orch` MCP when the user asks for work to continue after the session
-closes, and have it discover `orch_work` through Code Mode when tools are
-deferred. For a fixed sequence, have it register one plan with dependent steps
-and return the receipt promptly. Ordinary questions can still be answered in
-the current session.
-
-For an isolated test set `ORCH_STATE_DIR` and `ORCH_RECEIPT_DIR` on the MCP
-registration with `--env`, and use the same state and receipt directories for its relay.
-The Codex MCP process may drop variables from the interactive shell's
-environment.
-
 The account-free ChatGPT Desktop boot probe uses the AppHost supervisor from
 the matching `chatgpt-provider` build. Use
 `manager.py probe --provider-bin /path/to/chatgpt-provider` to test a local build
@@ -455,6 +422,6 @@ ties active commands to code and distinguishes integrated from deferred modules.
 - [AGENTS.md](AGENTS.md) — Agent and engineering working principles.
 - [docs/spec/DELIVERY.md](docs/spec/DELIVERY.md) and [docs/spec/USER_INTERFACES.md](docs/spec/USER_INTERFACES.md) — Detailed delivery, recovery, Ed25519 signing, CLI, and `codex-ext` (`cdx`) contracts.
 - [docs/spec/BRIDGE.md](docs/spec/BRIDGE.md) — Stage 2 3-MCP (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`) and `chatgpt-provider` overview contract.
-- [docs/spec/MCP_SHELL.md](docs/spec/MCP_SHELL.md), [docs/spec/MCP_CODEX.md](docs/spec/MCP_CODEX.md), [docs/spec/MCP_CHATGPT.md](docs/spec/MCP_CHATGPT.md), [docs/spec/CHATGPT_PROVIDER.md](docs/spec/CHATGPT_PROVIDER.md), [docs/spec/SUPERVISION.md](docs/spec/SUPERVISION.md), and [docs/spec/ORCHESTRATION.md](docs/spec/ORCHESTRATION.md) — Normative annexes for each independent Stage 2 component, opt-in `runit` 3-state supervision, and Slice 7 durable orchestration (`@TermuxOrch`).
+- [docs/spec/MCP_SHELL.md](docs/spec/MCP_SHELL.md), [docs/spec/MCP_CODEX.md](docs/spec/MCP_CODEX.md), [docs/spec/MCP_CHATGPT.md](docs/spec/MCP_CHATGPT.md), [docs/spec/CHATGPT_PROVIDER.md](docs/spec/CHATGPT_PROVIDER.md) and [docs/spec/SUPERVISION.md](docs/spec/SUPERVISION.md) — Normative annexes for the standalone components and opt-in `runit` supervision.
 - [docs/history/STAGE1_MILESTONES.md](docs/history/STAGE1_MILESTONES.md) — Archived 2026-11-16 – 2026-11-19 Stage 1 milestones and retired work orders.
 - [docs/history/GENERATION_ADMISSION.md](docs/history/GENERATION_ADMISSION.md) and [docs/history/LEGACY_RUST_CORE.md](docs/history/LEGACY_RUST_CORE.md) — Archived pre-rewrite admission records and `rewrite/rust-core` (`0.167.x`) evidence.
