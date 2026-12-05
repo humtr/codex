@@ -1,4 +1,4 @@
-name: Termux-Shell MCP CI
+name: Termux MCP Bundle CI
 
 on:
   push:
@@ -6,8 +6,11 @@ on:
       - main
     paths:
       - 'crates/mcp-kit/**'
+      - 'crates/codex-daemon-client/**'
       - 'mcp/termux-shell/**'
-      - '.github/workflows/termux-shell.yml'
+      - 'mcp/termux-codex/**'
+      - 'mcp/termux-chatgpt/**'
+      - '.github/workflows/termux-mcp.yml'
       - '.github/scripts/qualify_wrapper.py'
       - '.github/scripts/release_sign.py'
       - '.github/scripts/publish_stage2_release.py'
@@ -16,27 +19,30 @@ on:
       - main
     paths:
       - 'crates/mcp-kit/**'
+      - 'crates/codex-daemon-client/**'
       - 'mcp/termux-shell/**'
-      - '.github/workflows/termux-shell.yml'
+      - 'mcp/termux-codex/**'
+      - 'mcp/termux-chatgpt/**'
+      - '.github/workflows/termux-mcp.yml'
       - '.github/scripts/qualify_wrapper.py'
       - '.github/scripts/release_sign.py'
       - '.github/scripts/publish_stage2_release.py'
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish signed termux-shell-mcp GitHub Release assets
+        description: Publish one signed release for all three MCP archives
         type: boolean
         default: false
       release_tag:
         description: Target GitHub Release tag when publish_release is true
         type: string
-        default: termux-shell-mcp
+        default: termux-mcp
       prerelease:
         description: Mark published GitHub Release as prerelease
         type: boolean
         default: false
       release_sequence:
-        description: Monotonic signed release sequence (used when CODEX_SIGNING_KEY secret is set)
+        description: Required for publication. Use the next monotonic MCP bundle sequence.
         type: string
         default: ''
 
@@ -52,7 +58,7 @@ env:
 
 jobs:
   checks:
-    name: Format, clippy, and tests (mcp-kit + termux-shell)
+    name: Format, clippy, and tests (MCP bundle)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
@@ -65,10 +71,10 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_VERSION"
 
-      - name: Test mcp-kit and termux-shell-mcp
+      - name: Test each MCP and shared crates
         run: |
           set -euo pipefail
-          for manifest in crates/mcp-kit/Cargo.toml mcp/termux-shell/Cargo.toml; do
+          for manifest in crates/mcp-kit/Cargo.toml crates/codex-daemon-client/Cargo.toml mcp/termux-{shell,codex,chatgpt}/Cargo.toml; do
             cargo fmt --manifest-path "$manifest" -- --check
             cargo clippy --manifest-path "$manifest" --all-targets --locked -- -D warnings
             (umask 0022 && cargo test --manifest-path "$manifest" --locked)
@@ -76,7 +82,13 @@ jobs:
           done
 
   android-package:
-    name: Cross-compile and package aarch64-linux-android termux-shell-mcp
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [shell, codex, chatgpt]
+    env:
+      MCP_SERVER: ${{ matrix.server }}
+    name: Package Android Termux ${{ matrix.server }} MCP
     needs: [checks]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -90,7 +102,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --target "$ANDROID_TARGET"
           rustup default "$RUST_VERSION"
 
-      - name: Cross-compile termux-shell-mcp
+      - name: Cross-compile the MCP executable
         run: |
           set -euo pipefail
           toolchain="$ANDROID_SDK_ROOT/ndk/$ANDROID_NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -101,36 +113,37 @@ jobs:
           export AR_aarch64_linux_android="$ar"
           export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
           unset CARGO_ENCODED_RUSTFLAGS
-          cargo build --release --locked --manifest-path mcp/termux-shell/Cargo.toml --target "$ANDROID_TARGET"
+          cargo build --release --locked --manifest-path mcp/termux-${MCP_SERVER}/Cargo.toml --target "$ANDROID_TARGET"
 
-          elf="mcp/termux-shell/target/$ANDROID_TARGET/release/termux-shell-mcp"
+          elf="mcp/termux-${MCP_SERVER}/target/$ANDROID_TARGET/release/termux-${MCP_SERVER}-mcp"
           test -x "$elf"
           file "$elf" | grep -F 'ARM aarch64'
           readelf -l "$elf" | grep -F '/system/bin/linker64'
-          PYTHONDONTWRITEBYTECODE=1 python3 - <<'PYELF'
+          MCP_ELF="$elf" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PYELF'
           import importlib.util
+          import os
           from pathlib import Path
           spec = importlib.util.spec_from_file_location('qualify_wrapper', '.github/scripts/qualify_wrapper.py')
           module = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(module)
-          path = Path('mcp/termux-shell/target/aarch64-linux-android/release/termux-shell-mcp')
-          assert module.elf_16k(path), 'termux-shell-mcp: incompatible ELF geometry for 16 KiB pages'
+          path = Path(os.environ["MCP_ELF"])
+          assert module.elf_16k(path), f'{path}: incompatible ELF geometry for 16 KiB pages'
           PYELF
 
-      - name: Package termux-shell-mcp release bundle
+      - name: Package the component archive
         run: |
           set -euo pipefail
-          bundle="$RUNNER_TEMP/termux-shell-mcp-aarch64-linux-android"
+          bundle="$RUNNER_TEMP/termux-${MCP_SERVER}-mcp-aarch64-linux-android"
           dist="$RUNNER_TEMP/dist"
           rm -rf "$bundle" "$dist"
           mkdir -p "$bundle/bin" "$dist"
-          install -m 0755 "mcp/termux-shell/target/$ANDROID_TARGET/release/termux-shell-mcp" "$bundle/bin/termux-shell-mcp"
+          install -m 0755 "mcp/termux-${MCP_SERVER}/target/$ANDROID_TARGET/release/termux-${MCP_SERVER}-mcp" "$bundle/bin/termux-${MCP_SERVER}-mcp"
           (
             cd "$bundle"
-            sha256sum bin/termux-shell-mcp > SHA256SUMS
+            sha256sum bin/termux-${MCP_SERVER}-mcp > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
-          tarball="termux-shell-mcp-aarch64-linux-android.tar.gz"
+          tarball="termux-${MCP_SERVER}-mcp-aarch64-linux-android.tar.gz"
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -cf - -C "$bundle" . | gzip -n -9 > "$dist/$tarball"
           (
@@ -139,16 +152,16 @@ jobs:
             sha256sum -c "$tarball.sha256"
           )
 
-      - name: Upload termux-shell-mcp artifact
+      - name: Upload the component archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: termux-shell-mcp-android
+          name: termux-${{ matrix.server }}-mcp-android
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
           retention-days: 30
 
   release:
-    name: Publish signed termux-shell-mcp GitHub Release
+    name: Publish one signed Termux MCP release
     needs: [android-package]
     if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
     runs-on: ubuntu-24.04
@@ -156,16 +169,17 @@ jobs:
       contents: write
     timeout-minutes: 10
     concurrency:
-      group: termux-shell-publish-${{ github.repository }}-${{ inputs.release_tag }}
+      group: termux-mcp-publish-${{ github.repository }}-${{ inputs.release_tag }}
       cancel-in-progress: false
     steps:
       - name: Checkout exact commit
         uses: actions/checkout@v4
 
-      - name: Download termux-shell-mcp artifact
+      - name: Download all three component archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: termux-shell-mcp-android
+          pattern: termux-*-mcp-android
+          merge-multiple: true
           path: ${{ runner.temp }}/dist
 
       - name: Sign, enforce monotonic sequence, publish, and verify readback
@@ -178,18 +192,18 @@ jobs:
         run: |
           set -euo pipefail
           dist="$RUNNER_TEMP/dist"
-          tarball="termux-shell-mcp-aarch64-linux-android.tar.gz"
+          tarballs=(termux-{shell,codex,chatgpt}-mcp-aarch64-linux-android.tar.gz)
           key_file="$RUNNER_TEMP/release-signing-key.pem"
           trap 'rm -f "$key_file"' EXIT
           [ -n "${CODEX_SIGNING_KEY:-}" ] || { echo "CODEX_SIGNING_KEY secret is required" >&2; exit 1; }
           umask 077
           printf '%s\n' "$CODEX_SIGNING_KEY" > "$key_file"
-          seq="${INPUT_SEQUENCE:-$GITHUB_RUN_NUMBER}"
-          notes="Termux @TermuxShell standalone MCP worker ($TAG, commit $GITHUB_SHA, sequence $seq)."
+          seq="${INPUT_SEQUENCE:?Set the next MCP bundle sequence}"
+          notes="Termux Shell, Codex and ChatGPT MCPs ($TAG, commit $GITHUB_SHA, sequence $seq)."
           args=(
-            --repo "$GITHUB_REPOSITORY" --tag "$TAG" --component termux-shell-mcp
-            --source-sha "$GITHUB_SHA" --dist "$dist" --tarball "$tarball"
-            --title "Termux @TermuxShell MCP ($TAG)" --notes "$notes"
+            --repo "$GITHUB_REPOSITORY" --tag "$TAG" --component termux-mcp
+            --source-sha "$GITHUB_SHA" --dist "$dist" --tarball "${tarballs[@]}"
+            --title "Termux MCP ($TAG)" --notes "$notes"
             --sequence "$seq" --signing-key "$key_file" --public-key release/release-public-key.pem
           )
           if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi

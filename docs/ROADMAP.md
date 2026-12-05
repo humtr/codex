@@ -377,13 +377,9 @@ boundary observed; see [CURRENT.md](../CURRENT.md)). Retain stable `call_id`
 deduplication, owner-specific effect serialization, and zero task DBs or second
 schedulers.
 
-2026-12-06 packaging review considered signing the three MCP binaries in a
-single bundle while keeping distinct workers, sockets, policies and
-receipts. The three workers already share `mcp-kit`. The measured idle
-memory footprint is concentrated in the tunnel processes. A worker merge
-would share process fate and would require explicit preservation of the
-per-worker admission limits and recovery rules. The review authorizes no
-change to the runtime layout.
+The three MCP archives now use one signed release manifest. Each worker
+retains its own archive digest, download selection, installation floor and
+service. See the [delivery contract](spec/DELIVERY.md#stage-2-lightweight-signed-releases-and-bootstrap-trust-slice-1).
 
 ### 6. Integrated acceptance (required before publication)
 

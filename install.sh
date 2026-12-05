@@ -1338,16 +1338,24 @@ install_signed_component() {
   ic_work="$work/comp-$ic_tag"
   mkdir -p "$ic_work/extract"
   chmod 0700 "$ic_work" "$ic_work/extract"
-  ic_url="https://github.com/$repo/releases/download/$ic_tag"
-  ic_sums="$ic_work/SHA256SUMS"
-  ic_sig="$ic_work/SHA256SUMS.sig"
+  case $ic_tag in
+    termux-shell-mcp|termux-codex-mcp|termux-chatgpt-mcp) ic_release=termux-mcp ;;
+    *) ic_release=$ic_tag ;;
+  esac
+  ic_url="https://github.com/$repo/releases/download/$ic_release"
+  ic_manifest="$work/manifest-$ic_release"
+  ic_sums="$ic_manifest/SHA256SUMS"
+  ic_sig="$ic_manifest/SHA256SUMS.sig"
   ic_tb="$ic_work/$ic_asset"
   ic_tb_sha="$ic_work/$ic_asset.sha256"
 
   note "downloading signed $ic_tag ($repo)"
-  fetch_release_manifest "$ic_url" "$ic_work"
-  verify_ed25519_sig "$ic_openssl" "$component_verify_key_path" "$ic_sums" "$ic_sig"
-  ic_seq=$(verify_component_sums_headers "$ic_sums" "$ic_tag")
+  if [ ! -d "$ic_manifest" ]; then
+    mkdir -m 0700 "$ic_manifest"
+    fetch_release_manifest "$ic_url" "$ic_manifest"
+    verify_ed25519_sig "$ic_openssl" "$component_verify_key_path" "$ic_sums" "$ic_sig"
+  fi
+  ic_seq=$(verify_component_sums_headers "$ic_sums" "$ic_release")
   ic_cmt=$(parse_signed_sums_commit "$ic_sums")
   ic_cmt8=$(printf '%.8s\n' "$ic_cmt")
 
@@ -1386,6 +1394,9 @@ install_signed_component() {
     esac
   fi
   ic_gen="${ic_ver}-${ic_cmt8}"
+  if [ "$ic_release" != "$ic_tag" ]; then
+    ic_gen="$ic_gen-$ic_seq"
+  fi
   ic_root="$HOME/.local/lib/codex/$ic_comp"
   ic_gen_dir="$ic_root/generations/$ic_gen"
   mkdir -p "$ic_root/generations"

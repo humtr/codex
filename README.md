@@ -109,6 +109,12 @@ Useful installer options (`./install.sh --help`):
 - `--version <X.Y.Z>`: bootstrap a specific upstream Codex release version during install.
 - `--skip-upstream`: install `$PREFIX/bin/codex` without running `codex update --upstream` immediately.
 
+The [Termux MCP release](https://github.com/humtr/codex/releases/tag/termux-mcp)
+signs three separate archives with a shared manifest. Use
+`--components termux-codex-mcp --skip-upstream --no-setup` to update only that
+MCP. Its archive hash, installed sequence and service selection are tracked
+independently.
+
 ## Installer interruption and recovery
 
 `install.sh` creates an exclusive `$PREFIX/bin/.codex-install.lock` containing a

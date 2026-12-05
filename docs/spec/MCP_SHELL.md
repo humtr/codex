@@ -66,7 +66,7 @@ independent recovery and automation plane even if every other component is down.
 ## 3. Packaging, Tunnel, and Connector Selection
 
 - `termux-shell-mcp` is packaged and signed independently via
-  `.github/workflows/termux-shell.yml` using the universal `SHA256SUMS.sig`
+  `.github/workflows/termux-mcp.yml` using the universal `SHA256SUMS.sig`
   Ed25519 contract ([DELIVERY.md](DELIVERY.md)).
 - It connects to ChatGPT via its own opt-in `runit` services
   (`termux-shell-mcp --unix-socket ...` serving stateless parallel Streamable HTTP

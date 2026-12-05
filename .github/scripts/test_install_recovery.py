@@ -923,6 +923,23 @@ exit 22
         for tag, bin_name, tb, seq, extras in components:
             self._build_signed_component_dir(rel / tag, tag, bin_name, tb, priv, seq, commit_hex, extras)
 
+        import shutil
+        import runpy
+        sign_release = runpy.run_path(str(Path(__file__).with_name("release_sign.py")))["sign_release"]
+        mcp_release = rel / "termux-mcp"
+        mcp_release.mkdir()
+        mcp_archive_names = [archive for tag, _, archive, _, _ in components if tag.endswith("-mcp")]
+        for tag, _, archive, _, _ in components:
+            if archive in mcp_archive_names:
+                for name in (archive, archive + ".sha256"):
+                    shutil.move(rel / tag / name, mcp_release / name)
+
+        def sign_bundle(sequence):
+            sign_release(component="termux-mcp", sequence=sequence, commit=commit_hex,
+                         dist=mcp_release, files=mcp_archive_names, private_key=priv)
+
+        sign_bundle(8)
+
         curl = self.shims / "curl"
         curl.write_text(
             "#!/bin/sh\n"
@@ -978,11 +995,30 @@ exit 22
             f"generations/v0.0.22-{commit_hex[:8]}",
         )
 
-        # Component rollback (seq 4 < 5) must fail closed.
+        # The selected component is staged and advances its own floor even when
+        # an unrelated archive is unavailable. The other floor and link stay split.
+        sign_bundle(9)
+        chat_archive = next(name for name in mcp_archive_names if name.startswith("termux-chatgpt-"))
+        (mcp_release / chat_archive).unlink()
+        chat_current = self.home / ".local/lib/codex/mcp/termux-chatgpt/current"
+        chat_link = os.readlink(chat_current)
+        updated = self._run_release_install("--components", "termux-codex-mcp", "--no-services", "--no-setup")
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        floors = self.home / ".local/share/codex/components"
+        self.assertEqual((floors / "termux-codex-mcp.sequence").read_text(), "9\n")
+        self.assertEqual((floors / "termux-chatgpt-mcp.sequence").read_text(), "8\n")
+        self.assertEqual(os.readlink(chat_current), chat_link)
+        codex_root = self.home / ".local/lib/codex/mcp/termux-codex"
+        staged = codex_root / f"generations/0.1.0-{commit_hex[:8]}-9/signed/SHA256SUMS"
+        self.assertEqual(staged.read_bytes(), (mcp_release / "SHA256SUMS").read_bytes())
+
+        # Recreate the archived inputs to sign an older bundle. Its selected
+        # Codex component must be rejected before any artifact is used.
         self._build_signed_component_dir(
-            rel / "termux-codex-mcp", "termux-codex-mcp", "termux-codex-mcp",
-            "termux-codex-mcp-aarch64-linux-android.tar.gz", priv, 4, commit_hex, None,
+            mcp_release, "termux-chatgpt-mcp", "termux-chatgpt-mcp", chat_archive,
+            priv, 5, commit_hex,
         )
+        sign_bundle(8)
         rb = self._run_release_install("--components", "termux-codex-mcp", "--no-services", "--no-setup")
         self.assertNotEqual(rb.returncode, 0)
         self.assertIn("rollback rejected", rb.stderr)

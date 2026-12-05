@@ -53,6 +53,7 @@ RELEASE_COMPONENTS = {
     "mcp/termux-codex": "termux-codex-mcp",
     "mcp/termux-chatgpt": "termux-chatgpt-mcp",
 }
+MCP_BUNDLE_COMPONENTS = frozenset({"termux-shell-mcp", "termux-codex-mcp", "termux-chatgpt-mcp"})
 
 KNOWN_CLI_FLAGS = frozenset(
     {
@@ -451,9 +452,14 @@ class ServiceSupervisor:
             release_checksums = read_checksums(sums_path)
             expected = release_checksums.get(entry)
             headers = sums_path.read_text(encoding="ascii").splitlines()[:4]
+            manifest_component = release_component
+            if (RELEASE_COMPONENTS.get(component) in MCP_BUNDLE_COMPONENTS and
+                    headers[:2] == ["# format=codex-release-sums-v1", "# component=termux-mcp"]):
+                manifest_component = "termux-mcp"
+                expected = None
             if expected is None or (headers and headers[0].startswith("# format=")):
                 if (len(headers) != 4 or headers[:2] != [
-                        "# format=codex-release-sums-v1", f"# component={release_component}"] or
+                        "# format=codex-release-sums-v1", f"# component={manifest_component}"] or
                         not re.fullmatch(r"# sequence=[1-9][0-9]{0,9}", headers[2]) or
                         int(headers[2].removeprefix("# sequence=")) > 2147483647 or
                         not re.fullmatch(r"# commit=[0-9a-f]{40}", headers[3])):

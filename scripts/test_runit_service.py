@@ -149,6 +149,27 @@ class RunitSupervisionTests(unittest.TestCase):
                 self.assertEqual(result["binary_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
                 self.assertEqual(result["binary_path"], str(binary.resolve()))
 
+    def test_mcp_bundle_authenticates_the_selected_generation_archive(self):
+        component = "mcp/termux-codex"
+        name = "termux-codex-mcp"
+        gdir = self.home / ".local/lib/codex" / component / "generations/bundle"
+        gdir.mkdir(parents=True)
+        binary = gdir / name
+        binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+        binary.chmod(0o755)
+        self._sign_test_generation(gdir, binary)
+        manifest = gdir / "signed/SHA256SUMS"
+        signed = manifest.read_text().replace(f"# component={name}", "# component=termux-mcp")
+        other = "1" * 64 + "  termux-shell-mcp-aarch64-linux-android.tar.gz\n"
+        manifest.write_text(signed + other)
+        self._sign_manifest(manifest)
+        supervisor = ServiceSupervisor(component=component, binary_name=name,
+                                       service_name=name, home=self.home, prefix=self.prefix)
+        self.assertTrue(supervisor._component_generation("bundle")["valid"])
+        manifest.write_text("\n".join(signed.splitlines()[:4]) + "\n" + other)
+        self._sign_manifest(manifest)
+        self.assertFalse(supervisor._component_generation("bundle")["valid"])
+
     def test_rotated_key_preserves_running_and_rollback_generations(self):
         old = self._install_gen("v0.0.20", b"old")
         legacy = self._install_gen("v0.0.19", b"legacy")

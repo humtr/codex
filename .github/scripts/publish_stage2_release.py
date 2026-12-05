@@ -21,6 +21,9 @@ import sys
 import tempfile
 
 HEX_SHA = re.compile(r"^[0-9a-f]{40}$")
+MCP_ARCHIVES = frozenset(
+    f"termux-{name}-mcp-aarch64-linux-android.tar.gz" for name in ("shell", "codex", "chatgpt")
+)
 
 
 class Stage2PublicationError(RuntimeError):
@@ -48,7 +51,7 @@ class Stage2Publisher:
         component: str,
         source_sha: str,
         dist: Path,
-        tarball: str,
+        tarballs: list[str],
         title: str,
         notes: str,
         sequence: int,
@@ -61,12 +64,17 @@ class Stage2Publisher:
             raise Stage2PublicationError(f"invalid source commit SHA: {source_sha!r}")
         if sequence < 1:
             raise Stage2PublicationError(f"sequence must be >= 1, got {sequence}")
+        if component == "termux-mcp":
+            if len(tarballs) != len(MCP_ARCHIVES) or set(tarballs) != MCP_ARCHIVES:
+                raise Stage2PublicationError("termux-mcp requires all three distinct MCP archives")
+        elif len(tarballs) != 1:
+            raise Stage2PublicationError("a standalone component requires exactly one archive")
         self.repo = repo
         self.tag = tag
         self.component = component
         self.source_sha = source_sha
         self.dist = dist
-        self.tarball = tarball
+        self.tarballs = tuple(tarballs)
         self.title = title
         self.notes = notes
         self.sequence = sequence
@@ -161,15 +169,17 @@ class Stage2Publisher:
                 )
 
     def publish(self) -> None:
-        tar_path = self.dist / self.tarball
-        sha_path = self.dist / f"{self.tarball}.sha256"
-        if not tar_path.is_file() or not sha_path.is_file():
-            raise Stage2PublicationError(f"missing release artifacts in {self.dist}")
-
-        release_sign.validate_filename(self.tarball)
-        expected_checksum = f"{release_sign.sha256_file(tar_path)}  {self.tarball}\n".encode("ascii")
-        if release_sign.require_regular(sha_path, "archive checksum", 1024) != expected_checksum:
-            raise Stage2PublicationError("archive checksum mismatch")
+        assets = []
+        for tarball in self.tarballs:
+            release_sign.validate_filename(tarball)
+            tar_path = self.dist / tarball
+            sha_path = self.dist / f"{tarball}.sha256"
+            if not tar_path.is_file() or not sha_path.is_file():
+                raise Stage2PublicationError(f"missing release artifacts for {tarball} in {self.dist}")
+            expected_checksum = f"{release_sign.sha256_file(tar_path)}  {tarball}\n".encode("ascii")
+            if release_sign.require_regular(sha_path, "archive checksum", 1024) != expected_checksum:
+                raise Stage2PublicationError(f"archive checksum mismatch for {tarball}")
+            assets.extend((str(tar_path), str(sha_path)))
 
         # 1. Sign and locally verify BEFORE touching GitHub.
         release_sign.sign_release(
@@ -177,7 +187,7 @@ class Stage2Publisher:
             sequence=self.sequence,
             commit=self.source_sha,
             dist=self.dist,
-            files=[self.tarball],
+            files=list(self.tarballs),
             private_key=self.signing_key,
         )
         release_sign.verify_release(
@@ -187,12 +197,7 @@ class Stage2Publisher:
             min_sequence=self.sequence,
         )
 
-        assets = [
-            str(self.dist / self.tarball),
-            str(self.dist / f"{self.tarball}.sha256"),
-            str(self.dist / "SHA256SUMS"),
-            str(self.dist / "SHA256SUMS.sig"),
-        ]
+        assets.extend((str(self.dist / "SHA256SUMS"), str(self.dist / "SHA256SUMS.sig")))
 
         expected = {Path(path).name: release_sign.sha256_file(Path(path)) for path in assets}
 
@@ -282,7 +287,7 @@ class Stage2Publisher:
                 min_sequence=self.sequence,
             )
             if (observed["commit"] != self.source_sha or observed["sequence"] != self.sequence
-                    or observed["files"] != {self.tarball: expected[self.tarball]}):
+                    or observed["files"] != {name: expected[name] for name in self.tarballs}):
                 raise Stage2PublicationError("signed readback identity mismatch")
             for name, digest in expected.items():
                 if release_sign.sha256_file(Path(rb) / name) != digest:
@@ -308,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--component", required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--dist", type=Path, required=True)
-    parser.add_argument("--tarball", required=True)
+    parser.add_argument("--tarball", required=True, nargs="+")
     parser.add_argument("--title", required=True)
     parser.add_argument("--notes", required=True)
     parser.add_argument("--sequence", type=int, required=True)
@@ -323,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
             component=args.component,
             source_sha=args.source_sha,
             dist=args.dist,
-            tarball=args.tarball,
+            tarballs=args.tarball,
             title=args.title,
             notes=args.notes,
             sequence=args.sequence,

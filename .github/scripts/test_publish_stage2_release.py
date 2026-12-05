@@ -44,6 +44,17 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         self.sha_old = "a" * 40
         self.sha_new = "b" * 40
 
+    def test_mcp_bundle_requires_all_three_distinct_archives(self):
+        names = sorted(pub_mod.MCP_ARCHIVES)
+        for archive_list in (names[:2], [names[0], names[1], names[1]]):
+            with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "three distinct"):
+                pub_mod.Stage2Publisher(
+                    repo="owner/repo", tag="termux-mcp", component="termux-mcp",
+                    source_sha=self.sha_new, dist=self.dist, tarballs=archive_list,
+                    title="MCP bundle", notes="Notes", sequence=80,
+                    signing_key=self.priv, public_key=self.pub,
+                )
+
     def test_cross_component_tag_clobber_and_sequence_regression_fail_closed(self):
         # Create an existing signed SHA256SUMS belonging to another component
         prev_dir = self.root / "prev-other"
@@ -72,7 +83,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             component="termux-chatgpt-mcp",
             source_sha=self.sha_new,
             dist=self.dist,
-            tarball="comp.tar.gz",
+            tarballs=["comp.tar.gz"],
             title="Test",
             notes="Notes",
             sequence=6,
@@ -90,7 +101,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             component="termux-codex-mcp",
             source_sha=self.sha_new,
             dist=self.dist,
-            tarball="comp.tar.gz",
+            tarballs=["comp.tar.gz"],
             title="Test",
             notes="Notes",
             sequence=5,
@@ -160,7 +171,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             component="termux-chatgpt-mcp",
             source_sha=self.sha_new,
             dist=self.dist,
-            tarball="comp.tar.gz",
+            tarballs=["comp.tar.gz"],
             title="Test",
             notes="Notes",
             sequence=3,
@@ -187,9 +198,9 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         alt.mkdir()
         (alt / "comp.tar.gz").write_bytes(b"different valid archive")
         rs_mod.sign_release(component=p.component, sequence=6, commit=self.sha_old,
-                            dist=alt, files=[p.tarball], private_key=self.priv)
+                            dist=alt, files=[p.tarballs[0]], private_key=self.priv)
         alternate.update({name: (alt / name).read_bytes()
-                          for name in (p.tarball, "SHA256SUMS", "SHA256SUMS.sig")})
+                          for name in (p.tarballs[0], "SHA256SUMS", "SHA256SUMS.sig")})
         with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "readback identity mismatch"):
             p.publish()
 
