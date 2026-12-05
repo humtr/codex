@@ -3083,7 +3083,7 @@ test("plain Control cold graph recovery requires the original lane anchor", asyn
   assert.equal(internal.sends,0);
 
   // A tracked Core operation uses its live identity even when accessed
-  // through Control (for example an attached Orch participant).
+  // through Control.
   const live=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"account"}}}});
   const sent=await live.driver.sendMessage({lane_id:lane,wait_ms:1000,
     native_candidate:{parent_message_id:"root",messages:[{id:foreign,role:"user",parts:["Core"]}]}});

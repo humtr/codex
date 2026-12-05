@@ -1022,9 +1022,9 @@ mod tests {
     async fn responses_mcp_single_turn_keeps_the_bound_conversation() {
         let driver = MockDriver::new(json!({
             "state": "settled",
-            "chat_id": "conv-orch-1",
-            "account_id": "acct-orch-1",
-            "remote_head": "head-orch-1",
+            "chat_id": "conv-fixture-1",
+            "account_id": "acct-fixture-1",
+            "remote_head": "head-fixture-1",
             "assistant_text": "All host commands completed in one turn via TermuxShell."
         }));
         let history = config::HistoryConfig {
@@ -1042,7 +1042,7 @@ mod tests {
         let r1_body = json!({
             "model": "gpt-6-2",
             "stream": true,
-            "prompt_cache_key": "sess-orch-1",
+            "prompt_cache_key": "sess-fixture-1",
             "reasoning": {"effort": "high"},
             "input": [
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context><cwd>/home/u/prj/codex</cwd></environment_context>"}]},
@@ -1055,7 +1055,7 @@ mod tests {
                 .method("POST")
                 .uri("/v1/responses")
                 .header("content-type", "application/json")
-                .header("thread-id", "thread-orch-1")
+                .header("thread-id", "thread-fixture-1")
                 .body(Body::from(r1_body.to_string()))
                 .unwrap(),
         )
@@ -1083,7 +1083,7 @@ mod tests {
             .unwrap()
             .contains("/home/u/prj/codex"));
 
-        // Round 2 with same thread-id reuses conv-orch-1 and forwards only the new user delta.
+        // Round 2 with same thread-id reuses conv-fixture-1 and forwards only the new user delta.
         let mut r2_body = r1_body.clone();
         r2_body["input"].as_array_mut().unwrap().push(json!({
             "type": "message",
@@ -1096,7 +1096,7 @@ mod tests {
                 .method("POST")
                 .uri("/v1/responses")
                 .header("content-type", "application/json")
-                .header("thread-id", "thread-orch-1")
+                .header("thread-id", "thread-fixture-1")
                 .body(Body::from(r2_body.to_string()))
                 .unwrap(),
         )
@@ -1111,7 +1111,7 @@ mod tests {
         .unwrap();
         assert!(sse2.contains("response.completed"));
         let sent2 = driver.last_send.lock().unwrap().take().unwrap();
-        assert_eq!(sent2["chat_id"], "conv-orch-1");
+        assert_eq!(sent2["chat_id"], "conv-fixture-1");
         let msgs2 = sent2["native_candidate"]["messages"].as_array().unwrap();
         assert_eq!(msgs2[0]["role"], "user");
         assert_eq!(msgs2[0]["parts"][0], "Now run tests");
@@ -1124,7 +1124,7 @@ mod tests {
         let r3_unverified = json!({
             "model": "gpt-6-2",
             "stream": true,
-            "prompt_cache_key": "sess-orch-1",
+            "prompt_cache_key": "sess-fixture-1",
             "input": [
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Compacted summary of prior work"}]},
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continue after compaction"}]}
@@ -1136,7 +1136,7 @@ mod tests {
                 .method("POST")
                 .uri("/v1/responses")
                 .header("content-type", "application/json")
-                .header("thread-id", "thread-orch-1")
+                .header("thread-id", "thread-fixture-1")
                 .body(Body::from(r3_unverified.to_string()))
                 .unwrap(),
         )
@@ -1159,7 +1159,7 @@ mod tests {
                 router.clone(),
                 Request::builder().method("POST").uri("/v1/responses")
                     .header("content-type", "application/json")
-                    .header("thread-id", "thread-orch-1")
+                    .header("thread-id", "thread-fixture-1")
                     .header("x-codex-turn-metadata", json!({"request_kind":"compaction",
                         "turn_id":"fixture-compact","compaction":{"trigger":trigger,"phase":"standalone_turn"}}).to_string())
                     .body(Body::from(large_compaction.to_string())).unwrap()
