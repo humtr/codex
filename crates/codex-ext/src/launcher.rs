@@ -243,7 +243,7 @@ fn inspect_daemon_for_switch(
         picked = Some(loaded_summaries[0].clone());
     }
     if picked.is_none() {
-        if let Ok(page) = client.list_threads(10, None) {
+        if let Ok(page) = client.list_threads(10, None, &[], false) {
             picked = page
                 .threads
                 .iter()

@@ -28,6 +28,12 @@ The product has one public command, `codex`, built in two decoupled stages:
   [architecture and ownership map](docs/ARCHITECTURE.md),
   [current evidence](CURRENT.md) and [roadmap](docs/ROADMAP.md).
 
+In TermuxCodex builds that expose the list filters, use
+`codex_threads` with `action: "list"`, `source_kinds: ["exec"]`, and
+`all_model_providers: true` to find non-interactive `codex exec` sessions
+across model providers. Repeat the filters with each pagination cursor.
+[TermuxCodex tool contract](docs/spec/MCP_CODEX.md)
+
 For related `@TermuxOrch` Works, pass the same `project_scope` such as
 `humtr/codex`. Set `project_name: "Wrapper"` on the first Work if you want a
 shorter display name. Add `@branch` to the scope for a separate branch project.

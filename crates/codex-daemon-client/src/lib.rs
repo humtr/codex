@@ -239,6 +239,36 @@ pub struct ThreadListPage {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThreadSourceKind {
+    Cli,
+    Vscode,
+    Exec,
+    AppServer,
+    SubAgent,
+    SubAgentReview,
+    SubAgentCompact,
+    SubAgentThreadSpawn,
+    SubAgentOther,
+    Unknown,
+}
+
+impl ThreadSourceKind {
+    pub const ALL: [Self; 10] = [
+        Self::Cli,
+        Self::Vscode,
+        Self::Exec,
+        Self::AppServer,
+        Self::SubAgent,
+        Self::SubAgentReview,
+        Self::SubAgentCompact,
+        Self::SubAgentThreadSpawn,
+        Self::SubAgentOther,
+        Self::Unknown,
+    ];
+}
+
 #[derive(Debug, Clone)]
 pub struct DispatchTurnRequest<'a> {
     pub thread_id: Option<&'a str>,
@@ -642,10 +672,22 @@ impl DaemonClient {
         ThreadSummary::from_thread_value(thread)
     }
 
-    pub fn list_threads(&mut self, limit: u32, cursor: Option<&str>) -> Result<ThreadListPage> {
+    pub fn list_threads(
+        &mut self,
+        limit: u32,
+        cursor: Option<&str>,
+        source_kinds: &[ThreadSourceKind],
+        all_model_providers: bool,
+    ) -> Result<ThreadListPage> {
         let mut params = json!({ "limit": limit });
         if let Some(c) = cursor {
             params["cursor"] = Value::String(c.to_owned());
+        }
+        if !source_kinds.is_empty() {
+            params["sourceKinds"] = json!(source_kinds);
+        }
+        if all_model_providers {
+            params["modelProviders"] = json!([]);
         }
         let res = self.call("thread/list", params)?;
         let arr = res.get("data").and_then(Value::as_array).ok_or_else(|| {

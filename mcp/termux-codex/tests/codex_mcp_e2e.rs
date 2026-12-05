@@ -75,7 +75,7 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
     // Mock official app-server daemon handling multiple sequential connections!
     let server = thread::spawn(move || {
         let mut active_steer_phase = false;
-        for conn in listener.incoming().take(6) {
+        for conn in listener.incoming().take(8) {
             let stream = conn.unwrap();
             let mut writer = stream.try_clone().unwrap();
             let mut reader = BufReader::new(stream);
@@ -109,6 +109,18 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                     "initialized" => None,
                     "thread/loaded/list" => {
                         Some(json!({"id": id, "result": {"data": ["tid-1"], "nextCursor": null}}))
+                    }
+                    "thread/list" => {
+                        let params = &msg["params"];
+                        if params.get("cursor").is_some() {
+                            assert_eq!(
+                                params,
+                                &json!({"limit": 7, "cursor": "next", "sourceKinds": ["exec"], "modelProviders": []})
+                            );
+                        } else {
+                            assert_eq!(params, &json!({"limit": 20}));
+                        }
+                        Some(json!({"id": id, "result": {"data": [], "nextCursor": null}}))
                     }
                     "modelProvider/list" => {
                         Some(json!({"id": id, "result": {"data": [{"id": "openai"}]}}))
@@ -205,10 +217,12 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
         // Extension catalog + call (thread_rename + account_usage)
         json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"thread_rename","arguments":{"thread_id":"tid-new-1","name":"Renamed"}}}}),
         json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"account_usage","arguments":{}}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"codex_threads","arguments":{"action":"list"}}}),
+        json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"codex_threads","arguments":{"action":"list","limit":7,"cursor":"next","source_kinds":["exec"],"all_model_providers":true}}}),
     ];
     let lines = ordered_replies(child, &reqs);
     server.join().unwrap();
-    assert_eq!(lines.len(), 9);
+    assert_eq!(lines.len(), 11);
 
     // 5 static tools
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
@@ -241,6 +255,8 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
     assert_eq!(intr["state"], "interrupted");
     assert_eq!(lines[7]["result"]["isError"], false);
     assert_eq!(lines[8]["result"]["isError"], false);
+    assert_eq!(lines[9]["result"]["isError"], false);
+    assert_eq!(lines[10]["result"]["isError"], false);
 
     let _ = fs::remove_dir_all(&root);
 }

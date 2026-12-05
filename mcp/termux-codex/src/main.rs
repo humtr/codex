@@ -6,7 +6,7 @@
 //! `codex_call` extension slots). Zero shadow task DB; independently retirable once
 //! official `codex remote-control` matures.
 
-use codex_daemon_client::{extract_item_text, DaemonClient, DaemonError};
+use codex_daemon_client::{extract_item_text, DaemonClient, DaemonError, ThreadSourceKind};
 use mcp_kit::{
     serve_concurrent_stdio, serve_unix_http, sha256_hex, validate_call_id, ExtensionRegistry,
     ExtensionSpec, McpHandler, ReceiptClaim, ReceiptStore, ToolDef,
@@ -57,7 +57,9 @@ fn static_tools() -> Vec<ToolDef> {
                     "turn_id": { "type": "string", "description": "Optional turn filter for action=items" },
                     "include_turns": { "type": "boolean", "description": "Include turn details on action=read (default false)" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "cursor": { "type": "string" }
+                    "cursor": { "type": "string" },
+                    "source_kinds": { "type": "array", "maxItems": ThreadSourceKind::ALL.len(), "items": { "type": "string", "enum": ThreadSourceKind::ALL }, "description": "List only. Repeat the filter on every page. Omission uses the daemon's interactive default." },
+                    "all_model_providers": { "type": "boolean", "description": "List only. Include threads from every model provider. Repeat on every page." }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -717,6 +719,8 @@ impl CodexMcpServer {
                 "include_turns",
                 "limit",
                 "cursor",
+                "source_kinds",
+                "all_model_providers",
             ],
         ) {
             return reject_payload("codex_threads_arguments_invalid", e);
@@ -757,6 +761,35 @@ impl CodexMcpServer {
             Ok(v) => v,
             Err(e) => return reject_payload("codex_threads_arguments_invalid", e),
         };
+        let source_kinds = match obj.get("source_kinds") {
+            None => Vec::new(),
+            Some(Value::Array(kinds))
+                if action == "list" && kinds.len() <= ThreadSourceKind::ALL.len() =>
+            {
+                match serde_json::from_value::<Vec<ThreadSourceKind>>(Value::Array(kinds.clone())) {
+                    Ok(kinds) => kinds,
+                    Err(e) => {
+                        return reject_payload("codex_threads_arguments_invalid", e.to_string())
+                    }
+                }
+            }
+            Some(_) => {
+                return reject_payload(
+                    "codex_threads_arguments_invalid",
+                    "source_kinds is a bounded array accepted only on list",
+                )
+            }
+        };
+        let all_model_providers = match optional_bool(obj, "all_model_providers") {
+            Ok(None) => false,
+            Ok(Some(value)) if action == "list" => value,
+            _ => {
+                return reject_payload(
+                    "codex_threads_arguments_invalid",
+                    "all_model_providers is a boolean accepted only on list",
+                )
+            }
+        };
         if matches!(action, "read" | "items") && thread_id.is_none() {
             return reject_payload(
                 "codex_thread_id_required",
@@ -780,17 +813,24 @@ impl CodexMcpServer {
         };
 
         let result = match action {
-            "list" => match client.list_threads(limit.unwrap_or(20) as u32, cursor) {
-                Ok(page) => (
-                    json!({
-                        "state": "ok",
-                        "threads": page.threads,
-                        "next_cursor": page.next_cursor
-                    }),
-                    false,
-                ),
-                Err(e) => err_payload("codex_rpc_failed", e.to_string()),
-            },
+            "list" => {
+                match client.list_threads(
+                    limit.unwrap_or(20) as u32,
+                    cursor,
+                    &source_kinds,
+                    all_model_providers,
+                ) {
+                    Ok(page) => (
+                        json!({
+                            "state": "ok",
+                            "threads": page.threads,
+                            "next_cursor": page.next_cursor
+                        }),
+                        false,
+                    ),
+                    Err(e) => err_payload("codex_rpc_failed", e.to_string()),
+                }
+            }
             "read" => {
                 let tid = thread_id.unwrap();
                 match client.read_thread_raw(tid, include_turns) {
