@@ -1874,9 +1874,11 @@
       if (local && fields.some(key => opts[key] !== undefined && (key === "project_id" || opts[key] !== null) && opts[key] !== local[key])) {
         return { state: "unknown", lane_id: laneId, error: "dispatch_identity_changed" };
       }
-      if (turn && (turn.state !== "unknown" || opts.local_only)) return local;
-      if (opts.local_only) return { state: "not_found", lane_id: laneId, chat_id: chatId };
       const controlAnchor = opts.control_user_message_id;
+      const recovery = opts.account_id && Object.hasOwn(opts, "project_id") && opts.parent_message_id &&
+        (opts.user_message_id || (controlAnchor && controlAnchor === local?.user_message_id));
+      if (turn && (opts.local_only || isTerminalTurn(turn) || (turn.state === "in_progress" && !recovery))) return local;
+      if (opts.local_only) return { state: "not_found", lane_id: laneId, chat_id: chatId };
       if (!local && controlAnchor && opts.user_message_id && opts.user_message_id !== controlAnchor) {
         return { state: "unknown", lane_id: laneId, error: "dispatch_identity_changed" };
       }
@@ -1890,35 +1892,44 @@
       // projection with the current observation, including absent fields.
       const { error: _error, detail: _detail, native_error_code: _nativeErrorCode,
         retry_after: _retryAfter, ...localSnapshot } = local || {};
-      const unknown = (error, failure = {}) => ({ ...localSnapshot, state: "unknown", lane_id: laneId, chat_id: origin.chat_id,
+      const unknown = (error, failure = {}) => ({ ...localSnapshot, state: "unknown", generating: false,
+        lane_id: laneId, chat_id: origin.chat_id,
         error, ...(failure.detail != null ? {detail: failure.detail} : {}),
         ...(failure.native_error_code ? {native_error_code: failure.native_error_code} : {}),
         ...(failure.retry_after ? {retry_after: failure.retry_after} : {}) });
-      if (account.id !== origin.account_id) return unknown(account.error || "pinned_account_mismatch", account);
-      const rd = await readyGraph(origin.chat_id, account.id);
+      const rd = account.id === origin.account_id && !(turn && isTerminalTurn(turn))
+        ? await readyGraph(origin.chat_id, account.id) : null;
+      if (activeTurns.has(laneId) && activeTurns.get(laneId) !== turn) {
+        return unknown("dispatch_identity_changed");
+      }
       if (turn && isTerminalTurn(turn)) return turnSnapshot(turn);
+      if (!rd) return unknown(account.error || "pinned_account_mismatch", account);
+      if ([...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t))) {
+        return unknown("response_pending_unknown");
+      }
+      // A chat-level streaming status alone cannot identify a cold or lost turn.
+      if (rd.state === "busy" && turn?.state === "in_progress") return turnSnapshot(turn);
       if (rd.state !== "ready" || (rd.graph.gizmo_id || null) !== (origin.project_id || null) ||
-          (rd.graph.conversation_id && rd.graph.conversation_id !== origin.chat_id) ||
-          [...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t))) {
+          (rd.graph.conversation_id && rd.graph.conversation_id !== origin.chat_id)) {
         return unknown(rd.error || "response_pending_unknown", rd);
       }
       const proof = originalSegment(rd.graph, origin);
       if (!proof) return unknown("response_pending_unknown");
-      const result = { state: proof.state, lane_id: laneId, chat_id: origin.chat_id,
-        account_id: account.id, project_id: origin.project_id || null,
-        user_message_id: origin.user_message_id, parent_message_id: origin.parent_message_id,
-        ...(origin.fresh_chat === true ? { fresh_chat: true } : {}),
-        remote_head: proof.remote_head, message_id: proof.terminal.message.id,
-        generating: false, assistant_text: proof.text, output_unavailable: !proof.text };
+      const messageId = proof.terminal.message.id;
       if (turn) {
         turn.items.clear();
         if (proof.text) turn.items.set("answer:recovered", { id: "answer:recovered", kind: "answer", text: proof.text, committed: true });
-        turn.messageId = result.message_id;
+        turn.messageId = messageId;
         turn.remoteHead = proof.remote_head;
         turn.finish(proof.state);
         return turnSnapshot(turn);
       }
-      return result;
+      return { state: proof.state, lane_id: laneId, chat_id: origin.chat_id,
+        account_id: account.id, project_id: origin.project_id || null,
+        user_message_id: origin.user_message_id, parent_message_id: origin.parent_message_id,
+        ...(origin.fresh_chat === true ? { fresh_chat: true } : {}),
+        remote_head: proof.remote_head, message_id: messageId,
+        generating: false, assistant_text: proof.text, output_unavailable: !proof.text };
     }
     if (!chatId) return { state: "unknown", error: "chat_id_required" };
     const local = [...activeTurns.values()].filter(t => t.chatId === chatId && !isTerminalTurn(t));
@@ -2088,8 +2099,9 @@
     };
     const initialBlock = blockedLane();
     if (initialBlock) return initialBlock;
-    let resolveDone, resolveAdmission;
-    const donePromise = new Promise(resolve => { resolveDone = resolve; });
+    let resolveObservation, resolveTerminal, resolveAdmission;
+    const observationPromise = new Promise(resolve => { resolveObservation = resolve; });
+    const terminalPromise = new Promise(resolve => { resolveTerminal = resolve; });
     const admissionPromise = new Promise(resolve => { resolveAdmission = resolve; });
     turn = {
       dispatched: false,
@@ -2102,12 +2114,13 @@
       startup: new AbortController(),
       admissionAck: null, admissionGranted: false,
       messageId: null,
-      items: new Map(), donePromise,
+      items: new Map(),
       finish: (state, error = null) => {
         if (isTerminalTurn(turn)) return;
         turn.state = state;
         turn.error = error;
-        resolveDone();
+        if (isTerminalTurn(turn)) resolveTerminal();
+        resolveObservation();
       },
     };
     activeTurns.delete(laneId);
@@ -2338,6 +2351,7 @@
 
     let lastActivity = 0;
     const activity = () => {
+      if (isTerminalTurn(turn)) return;
       const now = Date.now();
       if (now - lastActivity >= 1000) {
         lastActivity = now;
@@ -2711,7 +2725,7 @@
           retry_after: String(remainingRetryAfterSecs()) });
       }
       turn.dispatched = true;
-      const handle = await client.startCompletionStream({
+      const start = client.startCompletionStream({
         request: requestPayload,
         expectedAccountId: dispatchAccountId,
         beforeFirstDispatch,
@@ -2751,17 +2765,24 @@
           turn.finish("settled", turn.error);
         },
         onError: transportFailure,
-        onRecoverableError: err => { activity(); noteRetryAfter(err, err?.responseStatus === 429); },
+        onRecoverableError: err => {
+          if (isTerminalTurn(turn)) return;
+          activity();
+          noteRetryAfter(err, err?.responseStatus === 429);
+        },
         // These are native transport observations, including recoverable
         // closure. Only the final onError/onComplete determines our result.
         onPrematureTermination: activity,
         onTransportClose: activity,
       });
-      if (handle && typeof handle === "object") {
+      // While handle or stop delivery is pending, only a terminal outcome can
+      // release the original evaluation and its admission identity route.
+      await Promise.race([terminalPromise, Promise.resolve(start).then(handle => {
+        if (isTerminalTurn(turn) || !handle || typeof handle !== "object") return;
         turn.requestId = handle.streamRequestId || null;
         turn.conduitToken = handle.prepareResponse?.conduit_token || null;
-        if (turn.stopRequest === "requested") await stopSingleTurn(turn, client);
-      }
+        if (turn.stopRequest === "requested") return stopSingleTurn(turn, client);
+      })]);
     } catch (err) {
       // The qualified native startup checks throw this exact signal reason
       // before initial fetch. A generic transport error is not such proof.
@@ -2777,16 +2798,16 @@
     // the existing CDP request deadline still bounds the whole exchange.
     // Returning in_progress without admission would discard the ACK route.
     if (turn.state === "in_progress" && !turn.admissionGranted) {
-      await Promise.race([admissionPromise, donePromise]);
+      await Promise.race([admissionPromise, observationPromise]);
     }
     const waitMs = Math.max(0, Math.min(300000, Number(opts.wait_ms ?? 30000)));
     if (opts.push_events) {
-      await turn.donePromise;
+      await observationPromise;
     } else if (waitMs > 0 && turn.state === "in_progress") {
       let timer;
       try {
         await Promise.race([
-          turn.donePromise,
+          observationPromise,
           new Promise((resolve) => {
             timer = setTimeout(resolve, waitMs);
           }),

@@ -423,8 +423,14 @@ impl ResponsesEncoder {
         let response = self.response("in_progress", &[]);
         vec![
             self.stamp(json!({"type": "response.created", "response": response})),
-            self.stamp(json!({"type": "response.in_progress", "response": response})),
+            self.keepalive(),
         ]
+    }
+
+    pub fn keepalive(&mut self) -> Value {
+        // Codex applies its idle limit after the SSE parser discards comments.
+        let response = self.response("in_progress", &[]);
+        self.stamp(json!({"type": "response.in_progress", "response": response}))
     }
 
     fn close_open(&mut self, frames: &mut Vec<Value>) {

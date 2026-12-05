@@ -381,6 +381,15 @@ attempted. No legacy behavior is restored merely to satisfy an old gate.
 
 ## Recent Verified Evidence (Newest-First)
 
+- **2026-12-05 — Isolated Provider lifecycle candidate based on `e059125c`.**
+  The installed Codex CLI 0.172.0 loopback fixture received the final answer
+  and preserved public progress across an 18-second upstream gap with a
+  15-second client idle limit. Synthetic Page Driver fixtures proved normal
+  completion and scoped stop after a missing callback, including proof after
+  EOF with a native reply still pending. A fresh chat's first identity
+  reached the original waiter before it returned unresolved. Ordinary lane
+  lookup stayed read-free. The live incident's remote outcome remains unresolved.
+
 - **2026-12-03 18:25 KST — Provider sequence 93 published and activated.**
   The W11/D10 integration plus the Native input-boundary corrections settled
   real direct and official Core turns with exactly one remote user message.

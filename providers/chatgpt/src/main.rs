@@ -1554,7 +1554,7 @@ mod tests {
                          {"id":"final","kind":"answer","text":raw}],
                 "test_snapshots":[{"item_id":"r","kind":"reasoning","text":"VISIBLE_FIXTURE_SUMMARY"},
                                   {"item_id":"answer:live","kind":"answer","text":"VISIBLE_FIXTURE_DRAFT","committed":false,"streamable":true},
-                                  {"item_id":"late","kind":"commentary","text":"LATE_PUBLIC_PROGRESS"}]
+                                  {"item_id":"late","kind":"commentary","text":"LATE_PUBLIC_PROGRESS","delay_ms":18_000}]
             })),
             Default::default(),
             Default::default(),
@@ -1583,6 +1583,9 @@ name = "Isolated Provider fixture"
 base_url = "http://{addr}/v1"
 requires_openai_auth = false
 wire_api = "responses"
+stream_idle_timeout_ms = 15000
+request_max_retries = 0
+stream_max_retries = 0
 "#
             ),
         )
@@ -3554,7 +3557,7 @@ wire_api = "responses"
     }
 
     #[tokio::test(start_paused = true)]
-    async fn delivery_deadline_preserves_cdp_identity_queued_after_owner_poll() {
+    async fn delivery_deadline_preserves_cdp_identity_for_recovery_after_timeout() {
         let root = std::env::temp_dir().join(format!(
             "deadline-identity-{}",
             config::random_hex(8).unwrap()
@@ -3596,6 +3599,38 @@ wire_api = "responses"
         assert!(pending.admitted);
         assert_eq!(pending.parent.as_deref(), Some("actual-parent"));
         assert_eq!(pending.chat_id.as_deref(), Some("exact-deadline-chat"));
+        let origin = json!({
+            "lane_id":pending.lane_id, "chat_id":"exact-deadline-chat", "account_id":"fixture-account",
+            "project_id":null, "user_message_id":pending.user_message_id, "parent_message_id":"actual-parent",
+            "fresh_chat":true
+        });
+        let mut proof = origin.clone();
+        proof["state"] = json!("settled");
+        proof["remote_head"] = json!("recovered-head");
+        proof["assistant_text"] = json!("original result");
+        let driver = MockDriver::new(json!({"test_observation":proof}));
+        let reopened = Arc::new(reopened);
+        let replay = crate::responses::handle_responses(
+            driver.clone(),
+            &Default::default(),
+            &Default::default(),
+            reopened.clone(),
+            Some("deadline-cdp".into()),
+            json!({"input":"synthetic identity test","stream":false}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(replay.code, "response_input_already_sent");
+        assert_eq!(driver.last_observe.lock().unwrap().as_ref(), Some(&origin));
+        assert!(driver.last_send.lock().unwrap().is_none());
+        drop(reopened);
+        let reopened = crate::session::ResponseThreadMap::open(&root).unwrap();
+        let row = reopened.get(key).unwrap();
+        assert!(row.sending.is_none());
+        let binding = row.native.unwrap();
+        assert_eq!(binding.response_id, pending.lane_id);
+        assert_eq!(binding.remote_head.as_deref(), Some("recovered-head"));
+        assert!(binding.output_unavailable);
         drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3689,6 +3724,11 @@ wire_api = "responses"
                 "chatgpt_stream_idle",
             ),
             (
+                Duration::from_secs(25),
+                Duration::from_secs(25),
+                "chatgpt_stream_idle",
+            ),
+            (
                 crate::stream::SSE_LIMIT,
                 crate::stream::SSE_LIMIT + Duration::from_secs(1),
                 "chatgpt_stream_limit",
@@ -3721,6 +3761,27 @@ wire_api = "responses"
             .unwrap();
             assert!(raw.contains("response.failed"), "got: {raw}");
             assert!(raw.contains(code), "got: {raw}");
+            if deadline == Duration::from_secs(25) {
+                let frames: Vec<Value> = raw
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(frames.len(), 5);
+                for (index, frame) in frames.iter().enumerate() {
+                    assert_eq!(frame["sequence_number"], index);
+                    assert_eq!(frame["response"]["id"], frames[0]["response"]["id"]);
+                    assert_eq!(frame["response"]["output"], json!([]));
+                    assert_eq!(
+                        frame["type"],
+                        match index {
+                            0 => "response.created",
+                            4 => "response.failed",
+                            _ => "response.in_progress",
+                        }
+                    );
+                }
+            }
             assert!(threads
                 .get("session:idle-fixture")
                 .unwrap()

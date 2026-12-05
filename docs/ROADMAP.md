@@ -179,11 +179,11 @@ do not scan unrelated chats, create a replacement, or redispatch.
 Separate chat readiness from original-operation observation on the existing
 control route. A chat-only readiness query returns ready/busy/unknown,
 not an arbitrary last answer. A lane query must match all supplied
-identities; local-only miss is not_found. On a missing/unknown tracked
-lane, use at most a bounded on-demand account-scoped conversation graph
-and stream-status read of its known chat. Read the original user anchor
-and actual parent ancestry, validate graph bounds, branch, uniqueness,
-identity and positive terminal evidence for the exact submitted segment.
+identities; local-only miss is not_found. Non-local lane recovery uses bounded
+account-scoped stream-status and conversation graph reads of the known chat.
+An active lane requires the admitted identity to request recovery. Read the
+original user anchor and actual parent ancestry. Validate graph bounds, branch,
+uniqueness, identity and positive terminal evidence for the exact submitted segment.
 The original segment ends at its proven terminal boundary, not any
 later user's final response. IDLE/COMPLETE alone, a previous answer, a
 partial report, incomplete/cyclic graph, ambiguous later turns, foreign

@@ -150,6 +150,22 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     contribute, suppressing only duplicate delivery of the same update object.
     Fresh observations replace the whole error projection (`code`, `detail`,
     `native_error_code`, `retry_after`) without inheriting stale local causes.
+    Local-only observation and ordinary active-lane lookup return the tracked
+    snapshot without REST reads. A non-local lane observation that supplies
+    the admitted account, project, parent and user anchor can reconcile the
+    operation while its native callback is outstanding. Plain Control may
+    omit the user anchor when its lane-derived UUID matches admission.
+    Recovery uses the same pinned status and selected graph after observation loss.
+    Chat-level streaming status can corroborate a tracked active lane. By
+    itself it cannot identify a lost or untracked operation. An inconclusive
+    read leaves the original waiter and admission fence in place. A qualified
+    terminal result resolves any pending original waiter. While the original
+    evaluation awaits its native handle or a deferred scoped stop reply, an
+    unresolved observation remains visible and the wait continues within the
+    existing CDP deadline. Later callbacks cannot change a qualified terminal
+    state. Responses uses its existing pending-row
+    settlement for the original waiter after delivery detaches and for explicit
+    recovery after CDP observation ends.
     Reuse the AppHost's original-stream recovery; no Provider resend, and no
     routine backend polling to mirror app display.
     Observation of chat readiness is distinct from settlement of an identified
@@ -348,7 +364,9 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     the session lease before final HTTP delivery, not as proof of client
     consumption; reconcile the actual native transcript without
     sending prior assistant history as new input.
-  - The stream emits 12-second SSE keepalives, configurable upstream
+  - The stream emits 12-second SSE keepalives as sequenced same-response
+    `response.in_progress` events, which the native Codex SSE parser receives
+    for its idle timer. It has a configurable upstream
     inactivity limit (`[server] sse_idle_secs`, default 660s, range
     `30..=7200`) and two-hour total delivery limit. Keepalive is not upstream
     activity; local bounds do not prove remote termination. Completed

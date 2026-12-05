@@ -778,7 +778,7 @@ async fn dispatch_responses_turn(
                     }
                 }
                 _ = keepalive.tick(), if sse.is_some() && pending_frames.is_empty() => {
-                    pending_frames.push_back(": keepalive\n\n".to_owned());
+                    pending_frames.push_back(format_sse_frame(&encoder.keepalive()));
                     None
                 }
             };

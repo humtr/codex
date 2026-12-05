@@ -2152,6 +2152,191 @@ test("stop remains in progress for pending handle and rejected owner stop", asyn
   assert.deepEqual(cancelCalls, []);
 });
 
+test("explicit original-lane recovery resolves a lost callback without dispatch or a stop receipt", { timeout: 5000 }, async () => {
+  for (const mode of ["normal", "stopped", "pending-handle", "pending-stop", "callback-wins", "eof-graph", "eof-callback"]) {
+    const lane = "stalled-original", chat = "stall-chat", account = "fixture";
+    const path = `/backend-api/conversation/${chat}`;
+    const reads = [];
+    let now = Date.now(), callbacks, graph, remoteStatus = "IS_STREAMING";
+    let entered, offerHandle, stopEntered, acknowledgeStop;
+    const started = new Promise(resolve => { entered = resolve; });
+    const handle = new Promise(resolve => { offerHandle = resolve; });
+    const stopping = new Promise(resolve => { stopEntered = resolve; });
+    const stopAck = new Promise(resolve => { acknowledgeStop = resolve; });
+    const final = deliveryMessage("graph-answer", {
+      status: mode === "stopped" ? "finished_partial_completion" : "finished_successfully",
+      end_turn: true,
+      metadata: mode === "stopped" ? { finish_details: { type: "interrupted", reason: "client_stopped" } } : {},
+      content: { content_type: "text", parts: ["ORIGINAL_FIXTURE_RESULT"] },
+    });
+    const env = createMockEnv({
+      electron: true, nativeIdentity: () => ({ id: account }), now: () => now,
+      apiMap: {
+        [`GET ${path}/stream_status`]: { status: 200, body: () => ({ status: remoteStatus }) },
+        [`GET ${path}`]: { status: 200, body: () => graph },
+      },
+      afterBackendCall(url, options) {
+        if (!url.startsWith(path)) return;
+        assert.equal(options.headers["X-OpenAI-Expected-Account-Id"], account);
+        reads.push(url);
+        if (url === path && mode === "callback-wins" && graph?.current_node === final.id) {
+          callbacks.onUpdate({ type: "message", conversationId: chat,
+            message: { ...final, id: "callback-answer" } });
+          callbacks.onComplete({ reason: "done" });
+        }
+      },
+      completionBehavior(args) {
+        if (args.request.messages[0].content.parts[0] === "sibling") {
+          args.onEarlyStreamHandoff("sibling-chat");
+          return { streamRequestId: "sibling-handle" };
+        }
+        callbacks = args;
+        args.onEarlyStreamHandoff(chat);
+        entered();
+        return mode.startsWith("pending-") || mode.startsWith("eof-")
+          ? handle : { streamRequestId: "original-handle" };
+      },
+      stopBehavior() {
+        if (mode === "pending-stop") {
+          stopEntered();
+          return stopAck;
+        }
+      },
+    });
+    const { driver, startCalls, stopCalls } = env;
+    let returned = false;
+    const pending = driver.sendMessage({ lane_id: lane, prompt: "fixture", push_events: true })
+      .then(result => { returned = true; return result; });
+    await started;
+    const sibling = await driver.sendMessage({ lane_id: "sibling", prompt: "sibling", wait_ms: 0 });
+    const local = await driver.observeChat({ lane_id: lane, local_only: true });
+    const { user_message_id: user, parent_message_id: parent } = local;
+    const origin = { lane_id: lane, chat_id: chat, account_id: account, project_id: null,
+      user_message_id: user, parent_message_id: parent, fresh_chat: true };
+    assert.equal(user, startCalls[0].request.messages[0].id, mode);
+    assert.equal(parent, startCalls[0].request.parent_message_id, mode);
+    assert.equal((await driver.observeChat({ lane_id: lane, chat_id: chat })).state, "in_progress", mode);
+    assert.equal((await driver.observeChat({ chat_id: chat })).state, "busy", mode);
+    assert.deepEqual(await driver.observeChat({ ...origin, local_only: true }), local, mode);
+    assert.equal((await driver.observeChat({ ...origin, parent_message_id: "wrong-parent" })).error,
+      "dispatch_identity_changed", mode);
+    assert.deepEqual(reads, [], mode);
+
+    const stop = await driver.stopGeneration({ lane_id: lane, chat_id: chat });
+    assert.equal(stop.state, "in_progress", mode);
+    if (mode === "pending-stop") {
+      assert.equal(stopCalls.length, 0, mode);
+      offerHandle({ streamRequestId: "original-handle" });
+      await stopping;
+    }
+    const stopCount = mode === "pending-handle" || mode.startsWith("eof-") ? 0 : 1;
+    assert.equal(stopCalls.length, stopCount, mode);
+    const active = await driver.observeChat(origin);
+    assert.deepEqual([active.state, active.generating], ["in_progress", true], mode);
+    assert.deepEqual(reads, [`${path}/stream_status`], mode);
+    assert.equal(returned, false, mode);
+
+    now += 6000;
+    remoteStatus = "IDLE";
+    graph = { conversation_id: chat, gizmo_id: null, current_node: user, mapping: {
+      [parent]: { parent: null, message: null },
+      [user]: { parent, message: { id: user, author: { role: "user" },
+        content: { content_type: "text", parts: ["fixture"] } } },
+    }};
+    const inconclusive = await driver.observeChat(origin);
+    assert.deepEqual([inconclusive.state, inconclusive.generating, inconclusive.assistant_text],
+      ["unknown", false, ""], mode);
+    assert.equal(returned, false, mode);
+    const blocked = await driver.sendMessage({ chat_id: chat, lane_id: "blocked", prompt: "no replay" });
+    assert.equal(blocked.executed, false, mode);
+    assert.equal(blocked.error, "generation_already_active", mode);
+
+    if (mode.startsWith("eof-") || mode === "pending-stop") {
+      callbacks.onComplete({ reason: "eof" });
+      await new Promise(setImmediate);
+      assert.equal((await driver.observeChat({ ...origin, local_only: true })).state, "unknown", mode);
+      assert.equal(returned, false, mode);
+      const unresolved = await driver.sendMessage({ chat_id: chat, lane_id: "unresolved", prompt: "no replay" });
+      assert.equal(unresolved.error, "response_pending_unknown", mode);
+      assert.equal(unresolved.executed, false, mode);
+    }
+
+    now += 6000;
+    graph.mapping[final.id] = { parent: user, message: final };
+    graph.current_node = final.id;
+    if (mode === "eof-callback") {
+      callbacks.onUpdate({ type: "message", conversationId: chat, message: final });
+      callbacks.onComplete({ reason: "done" });
+    }
+    const recovery = mode === "normal"
+      ? { ...origin, user_message_id: undefined, control_user_message_id: user } : origin;
+    const proof = await driver.observeChat(recovery);
+    assert.equal(proof.state, mode === "stopped" ? "stopped" : "settled", mode);
+    assert.equal(proof.message_id, mode === "callback-wins" ? "callback-answer" : final.id, mode);
+    assert.equal(proof.assistant_text, mode === "stopped" ? "" : "ORIGINAL_FIXTURE_RESULT", mode);
+    assert.deepEqual(await pending, proof, mode);
+    const beforeLateCallbacks = env.streamUpdates.length;
+    callbacks.onError({ responseStatus: 429, message: "late original error" });
+    now += 2000;
+    callbacks.onRecoverableError({ responseStatus: 429, responseHeaders: { "Retry-After": "60" } });
+    callbacks.onTransportClose();
+    callbacks.onEarlyStreamHandoff("foreign-chat");
+    callbacks.onComplete({ reason: "eof" });
+    offerHandle({ streamRequestId: "late-handle" });
+    acknowledgeStop();
+    await new Promise(setImmediate);
+    assert.equal(env.streamUpdates.length, beforeLateCallbacks, mode);
+    assert.equal((await driver.status({ account_only: true })).retry_after, undefined, mode);
+    assert.deepEqual(await driver.observeChat(origin), proof, mode);
+    assert.equal((await driver.observeChat({ lane_id: sibling.lane_id, local_only: true })).state, "in_progress", mode);
+    assert.equal(startCalls.length, 2, mode);
+    assert.equal(stopCalls.length, stopCount, mode);
+    assert.deepEqual(env.cancelCalls, [], mode);
+    const expectedReads = [`${path}/stream_status`, `${path}/stream_status`, path];
+    if (mode !== "eof-callback") expectedReads.push(`${path}/stream_status`, path);
+    assert.deepEqual(reads, expectedReads, mode);
+  }
+});
+
+test("EOF before handoff keeps the admitted identity route open until the native handle returns", { timeout: 5000 }, async () => {
+  for (const push_events of [true, false]) {
+    let entered, offerHandle;
+    const started = new Promise(resolve => { entered = resolve; });
+    const handle = new Promise(resolve => { offerHandle = resolve; });
+    const { driver, startCalls, identityUpdates } = createMockEnv({
+      apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "fixture" } } },
+      completionBehavior(args) {
+        entered(args);
+        return handle;
+      },
+    });
+    const lane = "fresh-eof";
+    let identityAtReturn;
+    const pending = driver.sendMessage({ lane_id: lane, prompt: "fixture", wait_ms: 0, push_events })
+      .then(result => {
+        identityAtReturn = identityUpdates.at(-1);
+        return result;
+      });
+    const callbacks = await started;
+    callbacks.onComplete({ reason: "eof" });
+    await new Promise(setImmediate);
+    const local = await driver.observeChat({ lane_id: lane, local_only: true });
+    assert.deepEqual([local.state, local.chat_id], ["unknown", null]);
+    assert.equal(identityAtReturn, undefined);
+    callbacks.onEarlyStreamHandoff("original-chat");
+    assert.equal(identityUpdates.at(-1).chat_id, "original-chat");
+    await new Promise(setImmediate);
+    assert.equal(identityAtReturn, undefined);
+    offerHandle({ streamRequestId: "original-handle" });
+    const result = await pending;
+    assert.deepEqual([result.state, result.chat_id, result.user_message_id, result.parent_message_id],
+      ["unknown", "original-chat", local.user_message_id, local.parent_message_id]);
+    assert.equal(identityAtReturn.kind, "conversation_identity");
+    assert.equal(identityAtReturn.chat_id, result.chat_id);
+    assert.equal(startCalls.length, 1);
+  }
+});
+
 
 test("Phase 2: reclassification to commentary/hidden/empty clears prior answer and sets output_unavailable", async () => {
   for (const [label, sequence, expectText, expectUnavailable] of [
