@@ -67,7 +67,7 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   onboarding screens, tutorials, modals, or DOM layout. Never modifies app
   files, never reads or exposes cookies/auth tokens, never hardcodes chunk
   hashes or minified symbol names, and never synthesizes private reasoning.
-- **Type 1 (`codex -p chatgpt`) surface (MCP Single-Turn):** Localhost-only
+- **Type 1 (`codex -p chatgpt`) surface:** Localhost-only
   `GET /v1/models` and `POST /v1/responses` (monotonic OpenAI Responses SSE or
   JSON) dispatching **one prompt-box-identical `POST /f/conversation` per user
   turn** with **zero `local_function_names` / `local_function_signatures`**.
@@ -110,46 +110,55 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     local transport/publication state do not determine remote outcome.
     Use one typed owner outcome across send/observe/stop (`rejected`,
     `in_progress`, `settled`, `stopped`, `failed`, `unknown`). The installed
-    native completion reason `done` supplies exact-stream end evidence only
-    when consistent with the original operation's identity and ordered segment
-    evidence; `eof`, `aborted`, unknown reasons, transport errors, partial
-    messages, or UI labels alone never prove terminal completion.
-    Use one ordered completion-evidence predicate and one native
-    public-eligibility predicate (excluding client-only, feedback, hidden/raw
-    reasoning, and exact bare skip controls) across live streaming, settlement,
-    and recovery. Exclude submitted input envelopes/echoes (including hidden
-    submitted developers echoed as hidden system records) and pre-input hidden
-    bookkeeping from post-anchor evidence. Both live and recovered outcomes
-    end the original segment at the next public user boundary.
-    **Fast-path vs. fail-closed boundary:** On a normal linear original turn,
-    settle directly from exact-stream evidence with **zero extra REST reads**.
-    Do **not** mirror AppHost's private internal graph reducer (tree rotations,
-    synthetic placeholders, rigid parent-edge checks, or fragment-merge
-    heuristics) inside the Page Driver. Evaluate turn completion by the
-    authoritative final terminal state of the original segment (bounded before
-    any later public user): a clean explicit terminal (`end_turn: true`, visible
-    final assistant, non-error) supersedes earlier intermediate commentary,
-    tool steps, or provisional nodes in multi-step/MCP turns, while visible
-    non-hidden evidence *after* the last terminal, unresolved incomplete/error
-    state without a subsequent explicit terminal, identity contradictions
-    (`native_chat_changed`, role mutation, conflicting parent keys), or
-    non-`done` completion fail closed to `unknown` and defer to on-demand
-    selected-graph recovery (`selectedBranch` / `originalSegment`). On
-    continuation of an already-settled turn whose transient hidden parent node
-    was pruned by the server, `originalSegment` may anchor on the pinned chat's
-    unique `user_message_id` while still strictly fencing sibling branches
-    whenever `parent_message_id` exists in the graph.
-    A completed tool result carrying an error is consistent only with a
-    subsequent explicit terminal in the same original segment; native `done`
-    alone cannot resolve it. Only a qualified final `client_stopped` marker
-    proves `stopped`. Cold graph recovery requires an explicit terminal. A valid
-    terminal does not require publishable text;
-    retain its message ID and report `output_unavailable` when final text is
-    absent. Apply the same 1 MiB joined UTF-8 bound (including separators)
-    across live settlement and recovery. Both `onDecodedEvent` and `onUpdate`
-    contribute, suppressing only duplicate delivery of the same update object.
+    native completion reason `done` is authoritative for ordinary admitted,
+    identity-matching execution. The design assumes a properly scoped,
+    ordered and consistent normal Native stream; this is not an empirical
+    guarantee about all renderer versions. No final text or display status
+    is required for normal settlement. `eof`, `aborted`, unknown reasons,
+    transport errors, partial items, or UI labels alone never prove terminal
+    completion. A qualified explicit final `client_stopped` marker proves
+    stop; an unresolved native error, ambiguous stop or actual authoritative
+    contradiction remains unknown. A nonterminal tool/item error need not
+    prevent normal completion. Preserve actual typed policy/refusal errors,
+    not a synthesized successful outcome. Public refusal text remains output.
+    Both `onDecodedEvent` and `onUpdate` feed one source-ID public normalizer;
+    suppress paired delivery of the same update object. Exclude submitted
+    input/parent echoes and private/client-only/feedback/skip material. Skip
+    malformed individual items, not the entire admitted operation. Conflicting
+    authoritative conversation identities, submitted-input identity conflicts
+    and an affirmative foreign public user fence the live lane; optional
+    parent hints alone are not authoritative scope. Already emitted public
+    bytes cannot be retrospectively erased. An indistinguishable mixed
+    same-chat callback outside the premise cannot be proven local by this
+    adapter. No live graph reproof or healthy completion REST reads.
+    For unresolved operations, retain strict selected-graph terminal proof
+    (`selectedBranch` / `originalSegment`), exact admitted user/parent and
+    original-segment boundaries. A committed terminal operation with no
+    known head resolves the existing selected structural origin without
+    re-proving display completeness; ambiguous active head, sibling, wrong
+    anchor, foreign identity and unproved later turns still fence continuation.
+    The 1 MiB joined UTF-8 answer bound remains a delivery limit. `assistant_text`
+    joins available final-answer sources, never partial/progress-only items;
+    `output_unavailable` denotes absence of usable final text, not native
+    failure.
     Fresh observations replace the whole error projection (`code`, `detail`,
     `native_error_code`, `retry_after`) without inheriting stale local causes.
+    Local-only observation and ordinary active-lane lookup return the tracked
+    snapshot without REST reads. A non-local lane observation that supplies
+    the admitted account, project, parent and user anchor can reconcile the
+    operation while its native callback is outstanding. Plain Control may
+    omit the user anchor when its lane-derived UUID matches admission.
+    Recovery uses the same pinned status and selected graph after observation loss.
+    Chat-level streaming status can corroborate a tracked active lane. By
+    itself it cannot identify a lost or untracked operation. An inconclusive
+    read leaves the original waiter and admission fence in place. A qualified
+    terminal result resolves any pending original waiter. While the original
+    evaluation awaits its native handle or a deferred scoped stop reply, an
+    unresolved observation remains visible and the wait continues within the
+    existing CDP deadline. Later callbacks cannot change a qualified terminal
+    state. Responses uses its existing pending-row
+    settlement for the original waiter after delivery detaches and for explicit
+    recovery after CDP observation ends.
     Reuse the AppHost's original-stream recovery; no Provider resend, and no
     routine backend polling to mirror app display.
     Observation of chat readiness is distinct from settlement of an identified
@@ -204,18 +213,22 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     answer. Revisions are source changes, not new executions. The encoder's
     emission bookkeeping is not a second semantic reducer. Native transcript
     and Ctrl+T supply local work history; no extra transcript store.
-  - **Live streaming and final output:** Ordinary visible answers stream live
-    extending projected prefixes in Codex TUI alongside real-time public
-    progress (commentary, public reasoning summaries, and observed remote tool
-    activity). Late progress with visible projected content interrupts an open
-    provisional answer so progress appears immediately while keeping the
-    settled authoritative answer as the final native item. If remote settlement revises an already-published
-    answer prefix, preserve the published transcript and append a clear
-    correction. A draft whose settled projection is omitted closes as
-    commentary in SSE. JSON omits the same settled projection. Never
-    synthesize a final answer from a reasoning summary. A remote settlement
-    missing usable final text reports `chatgpt_output_unavailable`. Bound raw
-    final content to 1 MiB UTF-8.
+  - **Live streaming and final output:** Ordinary visible output streams
+    through one sequential Responses encoder. Actual commentary uses
+    `commentary`, partial answer prefixes use `partial_answer`, and qualified
+    final items use `final_answer`; phases stay fixed from item-added to
+    item-done. A new source/phase or nonprefix revision closes the active item
+    before the next; the real revised snapshot may repeat a visible prefix,
+    but no fabricated correction prose or final aggregate is introduced.
+    Preserve independently equal-text source items and meaningful observation
+    order; terminal drain uses the same encoder. JSON and Control may omit
+    superseded un-emitted drafts. The binding records the actual delivered
+    sequence and phases. Ordinary settled empty/partial-only output completes
+    with `end_turn: true`; missing required exact text is a delivery error
+    (`chatgpt_output_unavailable`), independent of execution. Bound raw final
+    content to 1 MiB UTF-8. The official 0.174 exec `-o` consumer can select
+    trailing commentary as the last agent message; do not reorder or invent
+    native output to override that consumer behavior.
     Utility, explicit compaction, and structured/JSON output bypass display
     projection and buffer until settlement; no additional schema-enforcement
     claim. SSE and JSON share settlement and commit. Persist verified remote
@@ -348,7 +361,9 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     the session lease before final HTTP delivery, not as proof of client
     consumption; reconcile the actual native transcript without
     sending prior assistant history as new input.
-  - The stream emits 12-second SSE keepalives, configurable upstream
+  - The stream emits 12-second SSE keepalives as sequenced same-response
+    `response.in_progress` events, which the native Codex SSE parser receives
+    for its idle timer. It has a configurable upstream
     inactivity limit (`[server] sse_idle_secs`, default 660s, range
     `30..=7200`) and two-hour total delivery limit. Keepalive is not upstream
     activity; local bounds do not prove remote termination. Completed
@@ -423,7 +438,7 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     chat. Unknown `reasoning.effort` values — and contradictory thinking
     efforts supplied with an explicit `-instant` model — are rejected before
     dispatch (`400 invalid_reasoning_effort`, `executed: false`).
-- **Single-Turn MCP Execution & Context Bridge (`turn.rs` + `session.rs`):**
+- **Native Turn Execution & Context (`turn.rs` + `session.rs`):**
   All `/v1/responses` user turns dispatch as a single native ChatGPT
   `CompletionClient.startCompletionStream` request (identical to typing in the
   regular ChatGPT prompt box, preserving `Worked for Ns >` and expand/collapse
@@ -441,10 +456,11 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   - Request-level `instructions` travel on user turns as a trailing hidden
     `developer` message with `exclude_after_next_user_message: true` so they
     apply to the turn and expire on the next user message. When
-    `[mcp] bridge_guidance = true` (default), supply concise workspace and
-    configured or illustrative connector guidance without claiming that
-    any connector is attached. Provider does not choose an orchestration
-    workflow. Connector management/discovery,
+    `[mcp] bridge_guidance = true` (default), supply the workspace path when
+    known, refer to tools actually available in ChatGPT, and tell the model
+    to avoid targeting its currently generating chat. Include preferred
+    connector names only when configured. Provider does not choose an
+    orchestration workflow. Connector management/discovery,
     tunnel enumeration and tool-schema queries are not prerequisites for
     ordinary model execution; ChatGPT owns actual connector capabilities.
     Do not reintroduce retired local CLI function tools.

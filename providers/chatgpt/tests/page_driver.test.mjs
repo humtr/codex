@@ -1169,9 +1169,9 @@ test("streaming publishes AppHost thought headings, titles, recaps, commentary, 
     ["lane", "recap:recap", "reasoning_summary", "Visible recap", true],
     ["lane", "commentary:pre-1", "commentary", "Step 1 preamble", true],
     ["lane", "commentary:pre-2", "commentary", "Step 1 preamble", true],
-    ["lane", "answer:live", "answer", "Draft A", false],
-    ["lane", "answer:live", "answer", "Replaced 한국어  text", false],
-    ["lane", "answer:live", "answer", "  Final 한국어 🚀 answer\nLine 2", false],
+    ["lane", "answer:ans-1", "answer", "Draft A", false],
+    ["lane", "answer:ans-1", "answer", "Replaced 한국어  text", false],
+    ["lane", "answer:ans-1", "answer", "  Final 한국어 🚀 answer\nLine 2", true],
   ]);
 
   callbacks.onComplete({ reason: "done" });
@@ -1287,7 +1287,9 @@ test("MCP progress distinguishes successful, failed, and unfinished results", as
   callbacks.onComplete({ reason: "done" });
 
   const settled = await result;
-  assert.equal(settled.state, "unknown");
+  assert.equal(settled.state, "settled");
+  assert.equal(settled.assistant_text, "");
+  assert.equal(settled.output_unavailable, true);
   const expected = [
     ["mcp:mcp-request", "Running TermuxShell.termux_shell"],
     ["mcp:mcp-complete", "Completed TermuxShell.termux_shell"],
@@ -1714,14 +1716,19 @@ test("resumed extension after early commit reuses one ext item instead of duplic
     },
   });
   const settled = await driver.sendMessage({ lane_id: "ext-lane", prompt: "go", push_events: true });
-  assert.equal(settled.state, "unknown");
-  assert.ok(!settled.items.some((i) => i.kind === "answer"));
-  assert.ok(!streamUpdates.some((e) => e.lane_id === "ext-lane" && e.kind === "item_upsert" && e.item_kind === "answer" && e.committed));
+  assert.equal(settled.state, "settled");
+  assert.equal(settled.assistant_text, "Part 1.\nPart 2 grows completely.");
+  const ordered = streamUpdates.filter(e => e.lane_id === "ext-lane" && e.kind === "item_upsert");
+  assert.deepEqual(ordered.map(e => [e.item_id,e.committed]), [
+    ["answer:msg-1",false],["commentary:commentary-1",true],
+    ["answer:msg-1",false],["answer:msg-1",false],["answer:msg-1",false],["answer:msg-1",true],
+  ]);
+  assert.equal(settled.items.filter(i=>i.kind==="answer").length,1);
 
   driver.__testScenario = "positive-extension";
   const positive = await driver.sendMessage({ lane_id: "ext-lane-positive", prompt: "go", push_events: true });
   assert.equal(positive.state, "settled");
-  const liveUpdates = streamUpdates.filter((e) => e.lane_id === "ext-lane-positive" && e.item_id === "answer:live" && e.kind === "item_upsert");
+  const liveUpdates = streamUpdates.filter((e) => e.lane_id === "ext-lane-positive" && e.item_id === "answer:msg-1" && e.kind === "item_upsert");
   assert.ok(liveUpdates.length >= 3, `expected live extending answer snapshots, got ${liveUpdates.length}`);
   assert.equal(liveUpdates[0].text, "Part 1.");
   assert.equal(liveUpdates.at(-1).text, "Part 1.\nPart 2 grows completely.");
@@ -2152,6 +2159,191 @@ test("stop remains in progress for pending handle and rejected owner stop", asyn
   assert.deepEqual(cancelCalls, []);
 });
 
+test("explicit original-lane recovery resolves a lost callback without dispatch or a stop receipt", { timeout: 5000 }, async () => {
+  for (const mode of ["normal", "stopped", "pending-handle", "pending-stop", "callback-wins", "eof-graph", "eof-callback"]) {
+    const lane = "stalled-original", chat = "stall-chat", account = "fixture";
+    const path = `/backend-api/conversation/${chat}`;
+    const reads = [];
+    let now = Date.now(), callbacks, graph, remoteStatus = "IS_STREAMING";
+    let entered, offerHandle, stopEntered, acknowledgeStop;
+    const started = new Promise(resolve => { entered = resolve; });
+    const handle = new Promise(resolve => { offerHandle = resolve; });
+    const stopping = new Promise(resolve => { stopEntered = resolve; });
+    const stopAck = new Promise(resolve => { acknowledgeStop = resolve; });
+    const final = deliveryMessage("graph-answer", {
+      status: mode === "stopped" ? "finished_partial_completion" : "finished_successfully",
+      end_turn: true,
+      metadata: mode === "stopped" ? { finish_details: { type: "interrupted", reason: "client_stopped" } } : {},
+      content: { content_type: "text", parts: ["ORIGINAL_FIXTURE_RESULT"] },
+    });
+    const env = createMockEnv({
+      electron: true, nativeIdentity: () => ({ id: account }), now: () => now,
+      apiMap: {
+        [`GET ${path}/stream_status`]: { status: 200, body: () => ({ status: remoteStatus }) },
+        [`GET ${path}`]: { status: 200, body: () => graph },
+      },
+      afterBackendCall(url, options) {
+        if (!url.startsWith(path)) return;
+        assert.equal(options.headers["X-OpenAI-Expected-Account-Id"], account);
+        reads.push(url);
+        if (url === path && mode === "callback-wins" && graph?.current_node === final.id) {
+          callbacks.onUpdate({ type: "message", conversationId: chat,
+            message: { ...final, id: "callback-answer" } });
+          callbacks.onComplete({ reason: "done" });
+        }
+      },
+      completionBehavior(args) {
+        if (args.request.messages[0].content.parts[0] === "sibling") {
+          args.onEarlyStreamHandoff("sibling-chat");
+          return { streamRequestId: "sibling-handle" };
+        }
+        callbacks = args;
+        args.onEarlyStreamHandoff(chat);
+        entered();
+        return mode.startsWith("pending-") || mode.startsWith("eof-")
+          ? handle : { streamRequestId: "original-handle" };
+      },
+      stopBehavior() {
+        if (mode === "pending-stop") {
+          stopEntered();
+          return stopAck;
+        }
+      },
+    });
+    const { driver, startCalls, stopCalls } = env;
+    let returned = false;
+    const pending = driver.sendMessage({ lane_id: lane, prompt: "fixture", push_events: true })
+      .then(result => { returned = true; return result; });
+    await started;
+    const sibling = await driver.sendMessage({ lane_id: "sibling", prompt: "sibling", wait_ms: 0 });
+    const local = await driver.observeChat({ lane_id: lane, local_only: true });
+    const { user_message_id: user, parent_message_id: parent } = local;
+    const origin = { lane_id: lane, chat_id: chat, account_id: account, project_id: null,
+      user_message_id: user, parent_message_id: parent, fresh_chat: true };
+    assert.equal(user, startCalls[0].request.messages[0].id, mode);
+    assert.equal(parent, startCalls[0].request.parent_message_id, mode);
+    assert.equal((await driver.observeChat({ lane_id: lane, chat_id: chat })).state, "in_progress", mode);
+    assert.equal((await driver.observeChat({ chat_id: chat })).state, "busy", mode);
+    assert.deepEqual(await driver.observeChat({ ...origin, local_only: true }), local, mode);
+    assert.equal((await driver.observeChat({ ...origin, parent_message_id: "wrong-parent" })).error,
+      "dispatch_identity_changed", mode);
+    assert.deepEqual(reads, [], mode);
+
+    const stop = await driver.stopGeneration({ lane_id: lane, chat_id: chat });
+    assert.equal(stop.state, "in_progress", mode);
+    if (mode === "pending-stop") {
+      assert.equal(stopCalls.length, 0, mode);
+      offerHandle({ streamRequestId: "original-handle" });
+      await stopping;
+    }
+    const stopCount = mode === "pending-handle" || mode.startsWith("eof-") ? 0 : 1;
+    assert.equal(stopCalls.length, stopCount, mode);
+    const active = await driver.observeChat(origin);
+    assert.deepEqual([active.state, active.generating], ["in_progress", true], mode);
+    assert.deepEqual(reads, [`${path}/stream_status`], mode);
+    assert.equal(returned, false, mode);
+
+    now += 6000;
+    remoteStatus = "IDLE";
+    graph = { conversation_id: chat, gizmo_id: null, current_node: user, mapping: {
+      [parent]: { parent: null, message: null },
+      [user]: { parent, message: { id: user, author: { role: "user" },
+        content: { content_type: "text", parts: ["fixture"] } } },
+    }};
+    const inconclusive = await driver.observeChat(origin);
+    assert.deepEqual([inconclusive.state, inconclusive.generating, inconclusive.assistant_text],
+      ["unknown", false, ""], mode);
+    assert.equal(returned, false, mode);
+    const blocked = await driver.sendMessage({ chat_id: chat, lane_id: "blocked", prompt: "no replay" });
+    assert.equal(blocked.executed, false, mode);
+    assert.equal(blocked.error, "generation_already_active", mode);
+
+    if (mode.startsWith("eof-") || mode === "pending-stop") {
+      callbacks.onComplete({ reason: "eof" });
+      await new Promise(setImmediate);
+      assert.equal((await driver.observeChat({ ...origin, local_only: true })).state, "unknown", mode);
+      assert.equal(returned, false, mode);
+      const unresolved = await driver.sendMessage({ chat_id: chat, lane_id: "unresolved", prompt: "no replay" });
+      assert.equal(unresolved.error, "response_pending_unknown", mode);
+      assert.equal(unresolved.executed, false, mode);
+    }
+
+    now += 6000;
+    graph.mapping[final.id] = { parent: user, message: final };
+    graph.current_node = final.id;
+    if (mode === "eof-callback") {
+      callbacks.onUpdate({ type: "message", conversationId: chat, message: final });
+      callbacks.onComplete({ reason: "done" });
+    }
+    const recovery = mode === "normal"
+      ? { ...origin, user_message_id: undefined, control_user_message_id: user } : origin;
+    const proof = await driver.observeChat(recovery);
+    assert.equal(proof.state, mode === "stopped" ? "stopped" : "settled", mode);
+    assert.equal(proof.message_id, mode === "callback-wins" ? "callback-answer" : final.id, mode);
+    assert.equal(proof.assistant_text, mode === "stopped" ? "" : "ORIGINAL_FIXTURE_RESULT", mode);
+    assert.deepEqual(await pending, proof, mode);
+    const beforeLateCallbacks = env.streamUpdates.length;
+    callbacks.onError({ responseStatus: 429, message: "late original error" });
+    now += 2000;
+    callbacks.onRecoverableError({ responseStatus: 429, responseHeaders: { "Retry-After": "60" } });
+    callbacks.onTransportClose();
+    callbacks.onEarlyStreamHandoff("foreign-chat");
+    callbacks.onComplete({ reason: "eof" });
+    offerHandle({ streamRequestId: "late-handle" });
+    acknowledgeStop();
+    await new Promise(setImmediate);
+    assert.equal(env.streamUpdates.length, beforeLateCallbacks, mode);
+    assert.equal((await driver.status({ account_only: true })).retry_after, undefined, mode);
+    assert.deepEqual(await driver.observeChat(origin), proof, mode);
+    assert.equal((await driver.observeChat({ lane_id: sibling.lane_id, local_only: true })).state, "in_progress", mode);
+    assert.equal(startCalls.length, 2, mode);
+    assert.equal(stopCalls.length, stopCount, mode);
+    assert.deepEqual(env.cancelCalls, [], mode);
+    const expectedReads = [`${path}/stream_status`, `${path}/stream_status`, path];
+    if (mode !== "eof-callback") expectedReads.push(`${path}/stream_status`, path);
+    assert.deepEqual(reads, expectedReads, mode);
+  }
+});
+
+test("EOF before handoff keeps the admitted identity route open until the native handle returns", { timeout: 5000 }, async () => {
+  for (const push_events of [true, false]) {
+    let entered, offerHandle;
+    const started = new Promise(resolve => { entered = resolve; });
+    const handle = new Promise(resolve => { offerHandle = resolve; });
+    const { driver, startCalls, identityUpdates } = createMockEnv({
+      apiMap: { "GET /backend-api/me": { status: 200, body: { account_id: "fixture" } } },
+      completionBehavior(args) {
+        entered(args);
+        return handle;
+      },
+    });
+    const lane = "fresh-eof";
+    let identityAtReturn;
+    const pending = driver.sendMessage({ lane_id: lane, prompt: "fixture", wait_ms: 0, push_events })
+      .then(result => {
+        identityAtReturn = identityUpdates.at(-1);
+        return result;
+      });
+    const callbacks = await started;
+    callbacks.onComplete({ reason: "eof" });
+    await new Promise(setImmediate);
+    const local = await driver.observeChat({ lane_id: lane, local_only: true });
+    assert.deepEqual([local.state, local.chat_id], ["unknown", null]);
+    assert.equal(identityAtReturn, undefined);
+    callbacks.onEarlyStreamHandoff("original-chat");
+    assert.equal(identityUpdates.at(-1).chat_id, "original-chat");
+    await new Promise(setImmediate);
+    assert.equal(identityAtReturn, undefined);
+    offerHandle({ streamRequestId: "original-handle" });
+    const result = await pending;
+    assert.deepEqual([result.state, result.chat_id, result.user_message_id, result.parent_message_id],
+      ["unknown", "original-chat", local.user_message_id, local.parent_message_id]);
+    assert.equal(identityAtReturn.kind, "conversation_identity");
+    assert.equal(identityAtReturn.chat_id, result.chat_id);
+    assert.equal(startCalls.length, 1);
+  }
+});
+
 
 test("Phase 2: reclassification to commentary/hidden/empty clears prior answer and sets output_unavailable", async () => {
   for (const [label, sequence, expectText, expectUnavailable] of [
@@ -2233,14 +2425,11 @@ test("Phase 2: reclassification to commentary/hidden/empty clears prior answer a
     assert.equal(res.assistant_text, expectText, label);
     assert.equal(Boolean(res.output_unavailable), expectUnavailable, label);
     assert.ok(!JSON.stringify(res).includes("LATE_LEAK"), label);
-    const answerUpserts = streamUpdates.filter((e) => e.kind === "item_upsert" && e.item_kind === "answer" && e.committed);
-    if (expectText) {
-      assert.equal(answerUpserts.length, 1, label);
-      assert.equal(answerUpserts[0].text, expectText, label);
-      assert.equal(answerUpserts[0].committed, true, label);
-    } else {
-      assert.equal(answerUpserts.length, 0, label);
-    }
+    const latest = latestPublicEvents(streamUpdates);
+    const answers = [...latest.values()].filter(e=>e.item_kind==="answer" && e.committed);
+    assert.equal(answers.map(e=>e.text).join("\n\n"),expectText,label);
+    assert.equal(answers.length,label==="distinct-ids-with-equal-answer-text" ? 3 : expectText ? 1 : 0,label);
+    if(label.startsWith("final->")) assert.ok(streamUpdates.some(e=>e.kind==="item_remove"&&e.item_id==="answer:m1"),label);
   }
 });
 
@@ -2582,10 +2771,10 @@ test("native owner outcome distinguishes terminal done from EOF, abort, missing 
   });
   for (const [reason, status, expected] of [
     ["done", "finished_successfully", "settled"],
-    ["done", "in_progress", "unknown"],
-    ["done", "finished_partial_completion", "unknown"],
-    ["done", "future_status", "unknown"],
-    ["done", undefined, "unknown"],
+    ["done", "in_progress", "settled"],
+    ["done", "finished_partial_completion", "settled"],
+    ["done", "future_status", "settled"],
+    ["done", undefined, "settled"],
     ["eof", "finished_successfully", "unknown"],
     ["aborted", "finished_successfully", "unknown"],
     ["future_reason", "finished_successfully", "unknown"],
@@ -2613,9 +2802,14 @@ test("native owner outcome distinguishes terminal done from EOF, abort, missing 
     assert.equal(observed.user_message_id,startCalls[0].request.messages[0].id);
     assert.equal(observed.parent_message_id,startCalls[0].request.parent_message_id);
     assert.equal(observed.remote_head,undefined);
-    assert.equal(result.assistant_text,expected === "settled" ? "ANSWER" : "");
-
-    assert.equal(streamUpdates.filter(e=>e.kind === "item_upsert" && e.item_kind === "answer" && e.committed).length,expected === "settled" ? 1 : 0);
+    const hasFinal=expected==="settled" && status==="finished_successfully";
+    assert.equal(result.assistant_text,hasFinal ? "ANSWER" : "");
+    if(expected==="settled") {
+      assert.equal(!!result.output_unavailable,!hasFinal);
+      assert.equal(result.items[0].kind,hasFinal?"answer":"partial_answer");
+      assert.equal(result.items[0].text,"ANSWER");
+    }
+    assert.equal(streamUpdates.filter(e=>e.kind === "item_upsert" && e.item_kind === "answer" && e.committed).length,status==="finished_successfully" ? 1 : 0);
     if (expected === "unknown") {
       assert.equal((await driver.observeChat({chat_id:"fixture-chat"})).state,"unknown");
       assert.equal((await driver.sendMessage({lane_id:"successor",chat_id:"fixture-chat",prompt:"no replay"})).state,"rejected");
@@ -2688,7 +2882,7 @@ test("native admission waits for its exact single ACK and rejects missing, cance
       assert.equal(env.identityUpdates[2].chat_id,result.chat_id);
     } else if (mode === "ignore") {
       assert.equal(result.state,"unknown");
-      assert.equal(result.detail,"native completion lacks consistent terminal evidence (unadmitted)");
+      assert.equal(result.detail,"native completion lacks authoritative terminal evidence (unadmitted)");
       const replay=await env.driver.sendMessage({lane_id:"gate-lane",prompt:"no replay"});
       assert.equal(replay.error,"original_lane_exists");
     } else {
@@ -2940,9 +3134,10 @@ test("native callback pairs preserve independent updates and all original termin
     const r=await env.driver.sendMessage({lane_id:mode,prompt:"probe",push_events:true});
     const expected = ["stopped_then_bookkeeping","active_then_stopped"].includes(mode)
       ? "stopped"
-      : ["empty_finished","earlier_active"].includes(mode) ? "settled" : "unknown";
+      : ["empty_finished","empty_done","earlier_active","usage_only"].includes(mode) ? "settled" : "unknown";
     assert.equal(r.state,expected,mode);
-    if (mode==="empty_finished") assert.equal(r.output_unavailable,true);
+    if (["empty_finished","empty_done","usage_only"].includes(mode)) assert.equal(r.output_unavailable, true);
+    if (mode === "usage_only") assert.equal(r.usage.total_tokens,2);
     assert.equal(env.startCalls.length,1);
   }
 });
@@ -4762,19 +4957,19 @@ test("completed tool error does not poison a later explicit original terminal", 
     ["empty-final", [progress, toolError, {...final,content:{content_type:"text",parts:[]}}], "done", "settled", "settled", ""],
     ["unavailable-final", [progress, toolError, {...final,content:{content_type:"multimodal_text",parts:[]}}], "eof", "unknown", "settled", ""],
     ["unavailable-live", [progress, toolError, {...final,content:undefined}], "done", "settled", "settled", ""],
-    ["analysis-terminal", [progress, toolError, {...final,channel:"analysis"}], "done", "unknown", "unknown"],
-    ["tool-recipient-terminal", [progress, toolError, {...final,recipient:"tool"}], "done", "unknown", "unknown"],
-    ["empty-recipient-terminal", [progress, toolError, {...final,recipient:""}], "done", "unknown", "unknown"],
-    ["commentary-terminal", [progress, toolError, {...final,channel:"commentary"}], "done", "unknown", "unknown"],
-    ["hidden-terminal", [progress, toolError, {...final,metadata:{is_visually_hidden_from_conversation:true}}], "done", "unknown", "unknown"],
-    ["hidden-reasoning-terminal", [progress, toolError, {...final,metadata:{is_visually_hidden_reasoning_group:true}}], "done", "unknown", "unknown"],
-    ["client-only-terminal", [progress, toolError, {...final,metadata:{clientOnlyMessage:{}}}], "done", "unknown", "unknown"],
-    ["feedback-terminal", [progress, toolError, {...final,metadata:{post_response_feedback:{}}}], "done", "unknown", "unknown"],
-    ["skip-completion-terminal", [progress, toolError, {...final,content:{content_type:"text",parts:[":: SKIP_","COMPLETION ::"]}}], "done", "unknown", "unknown"],
-    ["skip-notification-terminal", [progress, toolError, {...final,content:{content_type:"text",text:"skip_notification"}}], "done", "unknown", "unknown"],
-    ["skip-notification-json-terminal", [progress, toolError, {...final,content:{content_type:"text",parts:['{"type":"skip_notification"}']}}], "done", "unknown", "unknown"],
-    ["thoughts-terminal", [progress, toolError, {...final,content:{content_type:"thoughts",parts:[]}}], "done", "unknown", "unknown"],
-    ["recap-terminal", [progress, toolError, {...final,content:{content_type:"reasoning_recap"}}], "done", "unknown", "unknown"],
+    ["analysis-terminal", [progress, toolError, {...final,channel:"analysis"}], "done", "settled", "unknown"],
+    ["tool-recipient-terminal", [progress, toolError, {...final,recipient:"tool"}], "done", "settled", "unknown"],
+    ["empty-recipient-terminal", [progress, toolError, {...final,recipient:""}], "done", "settled", "unknown"],
+    ["commentary-terminal", [progress, toolError, {...final,channel:"commentary"}], "done", "settled", "unknown"],
+    ["hidden-terminal", [progress, toolError, {...final,metadata:{is_visually_hidden_from_conversation:true}}], "done", "settled", "unknown"],
+    ["hidden-reasoning-terminal", [progress, toolError, {...final,metadata:{is_visually_hidden_reasoning_group:true}}], "done", "settled", "unknown"],
+    ["client-only-terminal", [progress, toolError, {...final,metadata:{clientOnlyMessage:{}}}], "done", "settled", "unknown"],
+    ["feedback-terminal", [progress, toolError, {...final,metadata:{post_response_feedback:{}}}], "done", "settled", "unknown"],
+    ["skip-completion-terminal", [progress, toolError, {...final,content:{content_type:"text",parts:[":: SKIP_","COMPLETION ::"]}}], "done", "settled", "unknown"],
+    ["skip-notification-terminal", [progress, toolError, {...final,content:{content_type:"text",text:"skip_notification"}}], "done", "settled", "unknown"],
+    ["skip-notification-json-terminal", [progress, toolError, {...final,content:{content_type:"text",parts:['{"type":"skip_notification"}']}}], "done", "settled", "unknown"],
+    ["thoughts-terminal", [progress, toolError, {...final,content:{content_type:"thoughts",parts:[]}}], "done", "settled", "unknown"],
+    ["recap-terminal", [progress, toolError, {...final,content:{content_type:"reasoning_recap"}}], "done", "settled", "unknown"],
     ["error-content-terminal", [progress, toolError, {...final,content:{content_type:"error"}}], "done", "unknown", "unknown"],
     ["system-error-terminal", [progress, toolError, {...final,content:{content_type:"system_error"}}], "done", "unknown", "unknown"],
     ["cancelled-terminal", [progress, toolError, {...final,metadata:{reasoning_status:"reasoning_cancelled"}}], "done", "unknown", "unknown"],
@@ -4784,8 +4979,8 @@ test("completed tool error does not poison a later explicit original terminal", 
     ["cancelled-stop", [progress, toolError, {...stopped,metadata:{...stopped.metadata,reasoning_status:"reasoning_cancelled"}}], "done", "unknown", "unknown"],
     ["standalone-error-done", [{...final,content:{content_type:"system_error"},end_turn:false}], "done", "unknown", "unknown"],
     ["standalone-cancelled-done", [{...final,metadata:{reasoning_status:"reasoning_cancelled"},end_turn:false}], "done", "unknown", "unknown"],
-    ["no-terminal", [progress, toolError], "done", "unknown", "unknown"],
-    ["nonterminal-final", [progress, toolError, {...final, end_turn:false}], "done", "unknown", "unknown"],
+    ["no-terminal", [progress, toolError], "done", "settled", "unknown"],
+    ["nonterminal-final", [progress, toolError, {...final, end_turn:false}], "done", "settled", "unknown"],
     ["unfinished-tool", [progress, {...toolError, status:"in_progress"}, final], "done", "settled", "settled"],
     ["partial-tool", [progress, {...toolError, status:"finished_partial_completion"}, final], "done", "settled", "settled"],
     ["unknown-tool", [progress, {...toolError, status:"future_status"}, final], "done", "settled", "settled"],
@@ -4793,9 +4988,9 @@ test("completed tool error does not poison a later explicit original terminal", 
     ["terminal-tool", [progress, {...toolError,end_turn:true}, final], "done", "settled", "settled"],
     ["assistant-error", [progress, {...toolError, author:{role:"assistant"}}, final], "done", "settled", "settled"],
     ["distinct-unresolved", [progress, toolError, {...progress,id:"unresolved",status:"in_progress"}, final], "done", "settled", "settled"],
-    ["error-after-terminal", [progress, final, {...toolError,metadata:{is_error:true,is_visually_hidden_from_conversation:true}}], "done", "unknown", "unknown"],
+    ["error-after-terminal", [progress, final, {...toolError,metadata:{is_error:true,is_visually_hidden_from_conversation:true}}], "done", "settled", "unknown"],
     ["contradictory-terminal", [progress, toolError, final, stopped], "done", "unknown", "unknown"],
-    ["visible-after-terminal", [progress, toolError, final, {...progress,id:"late"}], "done", "unknown", "unknown"],
+    ["visible-after-terminal", [progress, toolError, final, {...progress,id:"late"}], "done", "settled", "unknown"],
     ["eof", [progress, toolError, final], "eof", "unknown", "settled"],
     ["abort", [progress, toolError, final], "aborted", "unknown", "settled"],
   ];
@@ -4852,6 +5047,12 @@ test("completed tool error does not poison a later explicit original terminal", 
         assert.equal(live.assistant_text,"",label);
         assert.equal(live.output_unavailable,true,label);
       }
+    }
+    if(expectedLive==="settled" && expectedGraph==="unknown") {
+      const hasFinal=["error-after-terminal","visible-after-terminal"].includes(label);
+      assert.equal(live.assistant_text,hasFinal?"answer":"",label);
+      assert.equal(!!live.output_unavailable,!hasFinal,label);
+      if(label==="nonterminal-final") assert.ok(live.items.some(i=>i.kind==="partial_answer"&&i.text==="answer"));
     }
     if(expectedLive==="unknown"){
       const blocked=await env.driver.sendMessage({lane_id:"successor",chat_id:chat,prompt:"successor"});
@@ -4983,14 +5184,41 @@ async function deliveryProjection(updates, {preserveText=false, reason="done", g
     counts:()=>({reads,coldReads,statusReads,graphReads,starts:env.startCalls.length,stops:env.stopCalls.length})};
 }
 
-function assertDeliveryOutput(h, text, terminal) {
-  assert.deepEqual([h.live.state,h.cold.state],["settled","settled"]);
-  assert.equal(h.live.assistant_text,text);assert.equal(h.cold.assistant_text,text);
-  assert.equal(!!h.live.output_unavailable,!text);assert.equal(!!h.cold.output_unavailable,!text);
-  assert.equal(h.live.message_id,terminal);assert.equal(h.cold.message_id,terminal);
-  assert.equal(h.live.remote_head,undefined);assert.equal(h.cold.remote_head,h.graph.current_node);
-  assert.equal(h.live.items.filter(i=>i.kind==="answer").map(i=>i.text).join("\n\n"),text);
-  assert.equal(h.events.filter(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed).map(e=>e.text).join("\n\n"),text);
+function latestPublicEvents(events) {
+  const latest=new Map();
+  for(const e of events){
+    if(e.kind==="item_upsert") {
+      const old=latest.get(e.item_id);
+      if(old && (old.item_kind!==e.item_kind || old.text!==e.text ||
+        (e.item_kind==="answer" && old.committed!==e.committed) ||
+        (!old.committed && !old.streamable && (e.committed || e.streamable)))) latest.delete(e.item_id);
+      latest.set(e.item_id,e);
+    } else if(e.kind==="item_remove") latest.delete(e.item_id);
+  }
+  return latest;
+}
+
+function assertLiveOutput(h,text,terminal) {
+  assert.equal(h.live.state,"settled");
+  assert.equal(h.live.assistant_text,text);
+  assert.equal(!!h.live.output_unavailable,!text);
+  assert.equal(h.live.message_id,terminal);
+  assert.equal(h.live.remote_head,undefined);
+  const actual=h.live.items.filter(i=>i.kind==="answer");
+  assert.equal(actual.map(i=>i.text).join("\n\n"),text);
+  const latest=[...latestPublicEvents(h.events).values()].filter(e=>e.item_kind==="answer"&&e.committed);
+  assert.deepEqual(latest.map(e=>[e.item_id,e.text]),Array.from(actual,i=>[i.id,i.text]));
+}
+
+function assertColdOutput(h,text,terminal) {
+  assert.equal(h.cold.state,"settled");assert.equal(h.cold.assistant_text,text);
+  assert.equal(!!h.cold.output_unavailable,!text);assert.equal(h.cold.message_id,terminal);
+  assert.equal(h.cold.remote_head,h.graph.current_node);
+}
+
+function assertDeliveryOutput(h,text,terminal) {
+  assertLiveOutput(h,text,terminal);
+  assertColdOutput(h,text,terminal);
 }
 
 test("D3 excluded native records never publish answers, progress or history", async () => {
@@ -5010,8 +5238,8 @@ test("D3 same-ID visibility revisions remove pending answers and progress", asyn
     const visible=deliveryMessage(bad.id,{status:"in_progress",content:{content_type:"text",parts:["VISIBLE_DRAFT"]}});
     const h=await deliveryProjection([deliveryToolError,visible,bad,deliveryEmpty]);
     assertDeliveryOutput(h,"",deliveryEmpty.id);
-    assert.ok(h.events.some(e=>e.kind==="item_upsert"&&e.item_id==="answer:live"&&e.text==="VISIBLE_DRAFT"&&!e.committed));
-    assert.ok(h.events.some(e=>e.kind==="item_remove"&&e.item_id==="answer:live"));
+    assert.ok(h.events.some(e=>e.kind==="item_upsert"&&e.item_id===`answer:${bad.id}`&&e.text==="VISIBLE_DRAFT"&&!e.committed));
+    assert.ok(h.events.some(e=>e.kind==="item_remove"&&e.item_id===`answer:${bad.id}`));
     assert.ok(!h.history.messages.some(m=>m.id===bad.id));
     const reverse=await deliveryProjection([deliveryToolError,bad,{...visible,status:"finished_successfully",end_turn:true,content:{content_type:"text",parts:["VISIBLE_FINAL"]}}]);
     assertDeliveryOutput(reverse,"VISIBLE_FINAL",bad.id);
@@ -5113,7 +5341,7 @@ test("D3 EOF keeps the original fence until exact graph recovery", async () => {
   }
 });
 
-test("D4 one ordered identity owner retains first slot through eligibility and nonterminal revisions", async () => {
+test("D4 public source revisions retain actual eligibility order, independent of graph order", async () => {
   const a=deliveryMessage("first",{content:{content_type:"text",parts:["FIRST"]}});
   const b=deliveryMessage("second",{content:{content_type:"text",parts:["SECOND"]}});
   const expected="FIRST\n\nSECOND\n\nqualified-final";
@@ -5129,28 +5357,31 @@ test("D4 one ordered identity owner retains first slot through eligibility and n
     for(const bad of excluded) {
       for(const updates of [[deliveryToolError,a,b,bad,a,deliveryTerminal], [deliveryToolError,bad,b,a,deliveryTerminal]]) {
         const h=await deliveryProjection(updates,{preserveText});
-        assertDeliveryOutput(h,expected,deliveryTerminal.id);
+        assertLiveOutput(h,"SECOND\n\nFIRST\n\nqualified-final",deliveryTerminal.id);
+        assert.equal(h.cold.state,"settled");assert.equal(h.cold.assistant_text,expected);
         assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.text.includes("SKIP_COMPLETION")));
       }
       const h=await deliveryProjection([deliveryToolError,a,b,bad,deliveryTerminal],{preserveText});
       assertDeliveryOutput(h,"SECOND\n\nqualified-final",deliveryTerminal.id);
     }
     const h=await deliveryProjection([deliveryToolError,{...a,status:"in_progress"},b,a,deliveryTerminal],{preserveText});
-    assertDeliveryOutput(h,expected,deliveryTerminal.id);
+    assertLiveOutput(h,"SECOND\n\nFIRST\n\nqualified-final",deliveryTerminal.id);
+    assertColdOutput(h,expected,deliveryTerminal.id);
     const revised={...a,content:{content_type:"text",parts:["FIRST REVISED"]}};
-    assertDeliveryOutput(await deliveryProjection([deliveryToolError,a,b,revised,deliveryTerminal],{preserveText}),"FIRST REVISED\n\nSECOND\n\nqualified-final",deliveryTerminal.id);
+    const h2=await deliveryProjection([deliveryToolError,a,b,revised,deliveryTerminal],{preserveText});
+    assertLiveOutput(h2,"SECOND\n\nFIRST REVISED\n\nqualified-final",deliveryTerminal.id);
+    assertColdOutput(h2,"FIRST REVISED\n\nSECOND\n\nqualified-final",deliveryTerminal.id);
   }
 });
 
-test("D4 exact-stream terminal rotation fails closed before selected-graph recovery", async () => {
+test("D4 rotated graph hints do not reinterpret scoped callback order", async () => {
   const a=deliveryMessage("first",{status:"in_progress",content:{content_type:"text",parts:["FIRST"]}});
   const b=deliveryMessage("second",{content:{content_type:"text",parts:["SECOND"]}});
   const terminal={...a,status:"finished_successfully",end_turn:true};
   const bRev={...b,content:{content_type:"text",parts:["SECOND REVISED"]}};
   for(const preserveText of [false,true]) {
     const h=await deliveryProjection([deliveryToolError,a,b,terminal,terminal,bRev],{preserveText,graphMessages:[deliveryToolError,bRev,terminal]});
-    assert.equal(h.live.state,"unknown");assert.equal(h.live.assistant_text,"");
-    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assertLiveOutput(h,"FIRST\n\nSECOND REVISED",terminal.id);
     assert.equal(h.cold.state,"settled");assert.equal(h.cold.assistant_text,"SECOND REVISED\n\nFIRST");
     // Explicit parent_id rotation from native PF: first->second becomes
     // second->first; second inherits first's former parent. A later absent
@@ -5159,8 +5390,7 @@ test("D4 exact-stream terminal rotation fails closed before selected-graph recov
     const pb={...b,metadata:{parent_id:a.id}};
     const pt={...terminal,metadata:{parent_id:b.id}};
     const h2=await deliveryProjection([deliveryToolError,pa,pb,pt,pt,{...bRev,metadata:{}}],{preserveText,graphMessages:[deliveryToolError,bRev,pt]});
-    assert.equal(h2.live.state,"unknown");assert.equal(h2.live.assistant_text,"");
-    assert.ok(!h2.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assertLiveOutput(h2,"FIRST\n\nSECOND REVISED",terminal.id);
     assert.equal(h2.cold.state,"settled");assert.equal(h2.cold.assistant_text,"SECOND REVISED\n\nFIRST");
   }
 });
@@ -5181,11 +5411,12 @@ test("D4 one joined UTF-8 bound includes separators in live, preserve_text and c
     const joined=first+"\n\n"+last;assert.equal(Buffer.byteLength(joined),bytes);
     const h=await deliveryProjection([deliveryToolError,a,b],{preserveText});
     assertDeliveryOutput(h,bytes<=limit?joined:"",b.id);
-    if(bytes>limit){assert.equal(h.live.error,"native_content_bound");assert.ok(!h.live.items.some(i=>i.kind==="answer"));}
+    if(bytes>limit){assert.equal(h.live.error,"native_content_bound");assert.ok(!h.live.items.some(i=>i.kind==="answer"));
+      if(preserveText) assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"));}
   }
 });
 
-test("D5 unresolved raw parents fail closed before selected-graph recovery", async () => {
+test("D5 optional raw parents do not veto scoped output; strict recovery uses actual graph", async () => {
   const a=deliveryMessage("a",{status:"in_progress",metadata:{parent_id:"x"}});
   const b=deliveryMessage("b",{metadata:{parent_id:deliveryToolError.id}});
   const x=deliveryMessage("x",{metadata:{parentId:b.id}});
@@ -5193,22 +5424,19 @@ test("D5 unresolved raw parents fail closed before selected-graph recovery", asy
   const explicit={...absent,metadata:{parent_id:x.id}};
   for(const preserveText of [false,true]){
     const bad=await deliveryProjection([deliveryToolError,a,b,x,absent],{preserveText,graphMessages:[deliveryToolError,absent]});
-    assert.equal(bad.live.state,"unknown");assert.equal(bad.cold.assistant_text,"a");
-    assert.ok(!bad.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assertLiveOutput(bad,"b\n\nx\n\na",absent.id);assert.equal(bad.cold.state,"settled");assert.equal(bad.cold.assistant_text,"a");
     const rotated=await deliveryProjection([deliveryToolError,a,b,x,explicit],{preserveText,graphMessages:[deliveryToolError,b,x,explicit]});
-    assert.equal(rotated.live.state,"unknown");assert.equal(rotated.live.assistant_text,"");
-    assert.ok(!rotated.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assertLiveOutput(rotated,"b\n\nx\n\na",explicit.id);
     assert.equal(rotated.cold.state,"settled");assert.equal(rotated.cold.assistant_text,"b\n\nx\n\na");
     const child={...b,metadata:{parent_id:a.id}};
     const hidden={...explicit,end_turn:false,metadata:{parent_id:x.id,clientOnlyMessage:{}}};
     const h=await deliveryProjection([deliveryToolError,a,child,x,hidden,hidden,absent],{preserveText,graphMessages:[deliveryToolError,child,x,absent]});
-    assert.equal(h.live.state,"unknown");assert.equal(h.live.assistant_text,"");
-    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assertLiveOutput(h,"b\n\nx\n\na",absent.id);
     assert.equal(h.cold.state,"settled");assert.equal(h.cold.assistant_text,"b\n\nx\n\na");
   }
 });
 
-test("D5 repeated placement changes fail closed before selected-graph recovery", async () => {
+test("D5 repeated placement hints and provisional terminal revisions keep separate projections", async () => {
   const a=deliveryMessage("a",{metadata:{parent_id:deliveryToolError.id}});
   const b=deliveryMessage("b",{metadata:{parent_id:a.id}});
   const x=deliveryMessage("x",{metadata:{parent_id:b.id}});
@@ -5218,19 +5446,21 @@ test("D5 repeated placement changes fail closed before selected-graph recovery",
   const revoked={...draftEnd,end_turn:false};
   for(const preserveText of [false,true]){
     const changed=await deliveryProjection([deliveryToolError,a,b,x,rotate,rotate,end,end],{preserveText,graphMessages:[deliveryToolError,x,rotate,end]});
-    assert.equal(changed.live.state,"unknown");assert.equal(changed.live.assistant_text,"");
-    assert.ok(!changed.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assertLiveOutput(changed,"a\n\nb\n\nx",end.id);
     assert.equal(changed.cold.state,"settled");assert.equal(changed.cold.assistant_text,"x\n\na\n\nb");
     const confirmed={...interim,metadata:{parent_id:draft.id}};
     const bad=await deliveryProjection([deliveryToolError,draft,interim,draftEnd,confirmed],{preserveText,graphMessages:[deliveryToolError,draftEnd]});
-    assert.equal(bad.live.state,"unknown");assert.ok(!bad.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assertLiveOutput(bad,"interim\n\ndraft",draftEnd.id);
+    assert.equal(bad.cold.state,"settled");assert.equal(bad.cold.assistant_text,"draft");
     assertDeliveryOutput(await deliveryProjection([deliveryToolError,draft,interim,draftEnd,revoked,deliveryTerminal],{preserveText,graphMessages:[deliveryToolError,revoked,interim,deliveryTerminal]}),"interim\n\nqualified-final",deliveryTerminal.id);
     const omitted={...revoked,end_turn:undefined};
-    assertDeliveryOutput(await deliveryProjection([deliveryToolError,draft,interim,draftEnd,omitted,deliveryTerminal],{preserveText,graphMessages:[deliveryToolError,omitted,interim,deliveryTerminal]}),"draft\n\ninterim\n\nqualified-final",deliveryTerminal.id);
+    const h=await deliveryProjection([deliveryToolError,draft,interim,draftEnd,omitted,deliveryTerminal],{preserveText,graphMessages:[deliveryToolError,omitted,interim,deliveryTerminal]});
+    assertLiveOutput(h,"interim\n\ndraft\n\nqualified-final",deliveryTerminal.id);
+    assertColdOutput(h,"draft\n\ninterim\n\nqualified-final",deliveryTerminal.id);
   }
 });
 
-test("D7 live original segment ends at latest public user visibility, not later terminal or done", async () => {
+test("D7 affirmative foreign public user fences the original lane and later output", async () => {
   const later=deliveryMessage("later-user",{author:{role:"user"},channel:null,end_turn:false});
   const hidden={...later,metadata:{is_visually_hidden_from_conversation:true}};
   const next={...deliveryTerminal,id:"later-terminal",content:{content_type:"text",parts:["LATER"]}};
@@ -5239,46 +5469,48 @@ test("D7 live original segment ends at latest public user visibility, not later 
     for(const updates of [[deliveryToolError,later,next],[plain,later,next],[plain,later],[deliveryToolError,hidden,next,later]]){
       const h=await deliveryProjection(updates,{preserveText});
       assert.deepEqual([h.live.state,h.cold.state],["unknown","unknown"]);
-      assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+      assert.equal(h.live.assistant_text,"");assert.equal(h.live.detail,"native completion lacks authoritative terminal evidence (contradicted:foreign_user)");
+      const boundary=updates.indexOf(later);
+      assert.ok(!h.perUpdate.slice(boundary).flat().some(e=>e.kind==="item_upsert"));
+      if(updates.indexOf(next)>boundary) assert.ok(!h.events.some(e=>e.item_id===`answer:${next.id}`));
+      const blocked=await h.env.driver.sendMessage({chat_id:h.origin.chat_id,lane_id:"foreign-blocked",prompt:"no replay"});
+      assert.equal(blocked.error,"response_pending_unknown");assert.equal(h.env.startCalls.length,1);
     }
     const original=await deliveryProjection([deliveryToolError,deliveryTerminal,later,next],{preserveText});
-    assert.deepEqual([original.live.state,original.cold.state],["settled","settled"]);
-    for(const outcome of [original.live,original.cold]){
-      assert.equal(outcome.message_id,deliveryTerminal.id);assert.equal(outcome.assistant_text,"qualified-final");
-    }
-    assert.equal(original.cold.remote_head,null);
-    assert.ok(!original.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.text.includes("LATER")));
-    assertDeliveryOutput(await deliveryProjection([deliveryToolError,later,hidden,next],{preserveText}),"LATER",next.id);
+    assert.deepEqual([original.live.state,original.cold.state],["unknown","settled"]);
+    assert.equal(original.live.assistant_text,"");assert.equal(original.cold.message_id,deliveryTerminal.id);
+    assert.equal(original.cold.assistant_text,"qualified-final");assert.equal(original.cold.remote_head,null);
+    assert.ok(!original.events.some(e=>e.kind==="item_upsert"&&e.text.includes("LATER")));
+    const hiddenRevision=await deliveryProjection([deliveryToolError,later,hidden,next],{preserveText});
+    assert.equal(hiddenRevision.live.state,"unknown");assert.equal(hiddenRevision.cold.state,"settled");
+    assert.equal(hiddenRevision.cold.assistant_text,"LATER");
+    assert.ok(!hiddenRevision.events.some(e=>e.item_id===`answer:${next.id}`));
   }
 });
 
-test("D8 visibility revisions stream while resumed terminal placement waits for selected graph", async () => {
+test("D8 foreign visibility revision does not reopen a fenced stream", async () => {
   const user=deliveryMessage("d8-user",{author:{role:"user"},channel:null,end_turn:false});
   const hidden={...user,metadata:{is_visually_hidden_from_conversation:true}};
   const draft=deliveryMessage("d8-draft",{status:"in_progress",content:{content_type:"text",parts:["DRAFT"]}});
   const end={...draft,status:"finished_successfully",end_turn:true};
   const later=deliveryMessage("d8-later",{end_turn:true,content:{content_type:"text",parts:["LATER"]}});
-  const upsert=(h,i,text)=>h.perUpdate[i].some(e=>e.kind==="item_upsert"&&e.item_id==="answer:live"&&e.text===text);
-  const remove=(h,i)=>h.perUpdate[i].some(e=>e.kind==="item_remove"&&e.item_id==="answer:live");
   for(const preserveText of [false,true]){
     const restored=await deliveryProjection([deliveryToolError,user,draft,hidden,user,hidden,end],{preserveText});
-    assertDeliveryOutput(restored,"DRAFT",end.id);
-    if(!preserveText){
-      assert.ok(!upsert(restored,2,"DRAFT"));assert.ok(upsert(restored,3,"DRAFT"));
-      assert.ok(remove(restored,4));assert.ok(upsert(restored,5,"DRAFT"));
-    }
+    assert.deepEqual([restored.live.state,restored.cold.state],["unknown","settled"]);
+    assert.equal(restored.cold.assistant_text,"DRAFT");
+    assert.ok(!restored.events.some(e=>e.item_id===`answer:${draft.id}`));
     const resumed=await deliveryProjection([deliveryToolError,draft,user,later,end],{preserveText});
     assert.equal(resumed.live.state,"unknown");assert.equal(resumed.live.assistant_text,"");
     assert.ok(!resumed.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
     assert.equal(resumed.cold.state,"settled");assert.equal(resumed.cold.assistant_text,"DRAFT");
     assert.equal(resumed.cold.message_id,end.id);
-    assert.ok(!resumed.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.text.includes("LATER")));
-    if(!preserveText){assert.ok(upsert(resumed,1,"DRAFT"));assert.ok(!remove(resumed,4));}
-    else assert.ok(![...restored.events,...resumed.events].some(e=>e.item_id==="answer:live"));
+    assert.ok(!resumed.events.some(e=>e.kind==="item_upsert"&&e.text.includes("LATER")));
+    assert.equal(resumed.perUpdate[1].some(e=>e.kind==="item_upsert"&&e.item_id===`answer:${draft.id}`),!preserveText);
+    assert.ok(resumed.perUpdate[2].some(e=>e.kind==="item_remove"&&e.item_id===`answer:${draft.id}`));
   }
 });
 
-test("D9 resumed terminal placement fails closed before selected-graph recovery", async () => {
+test("D9 excluded source may become eligible again in observation order", async () => {
   const draft=deliveryMessage("d9-draft",{status:"in_progress"});
   const middle=deliveryMessage("d9-middle");
   const end={...draft,status:"finished_successfully",end_turn:true};
@@ -5286,13 +5518,13 @@ test("D9 resumed terminal placement fails closed before selected-graph recovery"
   for(const preserveText of [false,true]){
     const h=await deliveryProjection([deliveryToolError,draft,middle,end,excluded,end],
       {preserveText,graphMessages:[deliveryToolError,middle,end]});
-    assert.equal(h.live.state,"unknown");assert.equal(h.live.assistant_text,"");
-    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+    assertLiveOutput(h,"d9-middle\n\nd9-draft",end.id);
+    assert.ok(h.perUpdate[4].some(e=>e.kind==="item_remove"&&e.item_id===`answer:${draft.id}`));
     assert.equal(h.cold.state,"settled");assert.equal(h.cold.assistant_text,"d9-middle\n\nd9-draft");
-    if(preserveText)assert.ok(!h.events.some(e=>e.item_id==="answer:live"));
+    if(preserveText)assert.ok(!h.perUpdate.flat().some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"));
     const initial=await deliveryProjection([deliveryTerminal],{preserveText});
     assertDeliveryOutput(initial,"qualified-final",deliveryTerminal.id);
-    assert.ok(!initial.events.some(e=>e.item_id==="answer:live"));
+    assert.equal(initial.events.filter(e=>e.kind==="item_upsert"&&e.item_id===`answer:${deliveryTerminal.id}`).length,1);
   }
 });
 
@@ -5309,9 +5541,9 @@ test("native submitted-user echoes anchor hintless hidden context and stream the
     return [localInput,echo,context,draft,end];
   });
   assertDeliveryOutput(h,"qualified-final",end.id);
-  assert.deepEqual(h.perUpdate.slice(3).flat().filter(e=>e.item_id==="answer:live")
-    .map(e=>[e.kind,e.text,e.committed]),[
-    ["item_upsert","qualified",false],["item_upsert","qualified-final",false],
+  assert.deepEqual(h.perUpdate.slice(3).flat().filter(e=>e.item_id===`answer:${end.id}`)
+    .map(e=>[e.kind,e.item_kind,e.text,e.committed]),[
+    ["item_upsert","partial_answer","qualified",false],["item_upsert","answer","qualified-final",true],
   ]);
 });
 
@@ -5334,7 +5566,7 @@ test("native linear fragment with merged_message_id settles without false contra
   assertDeliveryOutput(h,"qualified-final",fragment.id);
 });
 
-test("native live completion and recovery reject visible commentary after a revised terminal", async () => {
+test("native scoped revised terminal after commentary settles; cold graph still rejects contradictory order", async () => {
   const nativeCandidate={parent_message_id:"revision-root",messages:[
     {id:"native-user",role:"user",parts:["request"]},
   ]};
@@ -5353,13 +5585,56 @@ test("native live completion and recovery reject visible commentary after a revi
     {...terminal,metadata:{parent_id:"native-user"}},
     {...commentary,metadata:{parent_id:terminal.id}},
   ]});
-  assert.equal(h.live.state,"unknown");
+  assertLiveOutput(h,"qualified-final",terminal.id);
   assert.equal(h.cold.state,"unknown");
-  assert.equal(h.live.assistant_text,"");
-  assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+  assert.deepEqual(h.events.filter(e=>e.kind==="item_upsert").map(e=>[e.item_id,e.item_kind]),[
+    [`answer:${draft.id}`,"partial_answer"],[`commentary:${commentary.id}`,"commentary"],[`answer:${terminal.id}`,"answer"],
+  ]);
+  assert.deepEqual(Array.from(h.live.items, i => i.kind), ["commentary", "answer"], "settled output must retain surviving meaningful observation order");
 });
 
-test("native second public user retains the original terminal boundary proof", async () => {
+test("VA settled revisions retain meaningful positions, not duplicate or closure positions", async () => {
+  const a=deliveryMessage("revision-a",{end_turn:true,content:{content_type:"text",parts:["A"]}});
+  const b=deliveryMessage("revision-b",{channel:"commentary",end_turn:false,content:{content_type:"text",parts:["B"]}});
+  const c={...b,id:"revision-c",content:{content_type:"text",parts:["C"]}};
+  const draft={...a,status:"in_progress",end_turn:false};
+  const partial={...draft,status:"finished_partial_completion"};
+  const changed={...a,content:{content_type:"text",parts:["Revised A"]}};
+  const asCommentary={...a,channel:"commentary",end_turn:false};
+  const hidden={...a,metadata:{clientOnlyMessage:{}}};
+  const final=["answer:revision-a","answer","A"];
+  const revised=[final[0],final[1],"Revised A"];
+  const progress=["commentary:revision-b","commentary","B"];
+  const trailing=["commentary:revision-c","commentary","C"];
+  const prefix=[final[0],"partial_answer","A"];
+  const cases=[
+    ["duplicate after trailing progress",[a,b,a],[final,progress]],
+    ["same text explicit phase change",[draft,b,a,c,a],[progress,final,trailing]],
+    ["same kind final closure",[{...a,status:"in_progress"},b,a,c],[progress,final,trailing]],
+    ["nonprefix revision",[a,b,changed,c,changed],[progress,revised,trailing]],
+    ["reclassified and restored",[draft,b,asCommentary,c,a],[progress,trailing,final]],
+    ["hidden then restored",[a,b,hidden,c,a],[progress,trailing,final]],
+    ["same phase closure",[draft,b,partial,c],[prefix,progress,trailing]],
+    ["buffered commentary becomes visible",[{...asCommentary,status:"in_progress"},b,asCommentary,c],
+      [progress,["commentary:revision-a","commentary","A"],trailing]],
+  ];
+  for(const preserveText of [false,true]) for(const [label,updates,expected] of cases){
+    const h=await deliveryProjection(updates,{preserveText});
+    assert.equal(h.live.state,"settled",label);
+    assert.deepEqual(Array.from(h.live.items,i=>[i.id,i.kind,i.text]),expected,label);
+    if(!preserveText){
+      const latest=[...latestPublicEvents(h.events).values()].filter(e=>e.committed);
+      assert.deepEqual(latest.map(e=>[e.item_id,e.item_kind,e.text]),expected,label);
+    } else {
+      assert.ok(!h.perUpdate.flat().some(e=>e.kind==="item_upsert"&&["answer","partial_answer"].includes(e.item_kind)),label);
+      assert.deepEqual(h.events.filter(e=>e.kind==="item_upsert"&&e.item_kind==="answer").map(e=>[e.item_id,e.item_kind,e.text]),expected.filter(i=>i[1]==="answer"),label);
+    }
+    for(let i=1;i<updates.length;i++) if(updates[i]===updates[i-1] || (label==="duplicate after trailing progress"&&i===2))
+      assert.ok(!h.perUpdate[i].some(e=>e.kind==="item_upsert"),label);
+  }
+});
+
+test("native second public user fences live scope; cold graph proves original boundary", async () => {
   const nativeCandidate={parent_message_id:"boundary-root",messages:[
     {id:"native-user",role:"user",parts:["request"]},
   ]};
@@ -5378,13 +5653,14 @@ test("native second public user retains the original terminal boundary proof", a
     return [terminal,priorUser,laterUser,{...priorUser,
       metadata:{...priorUser.metadata,is_visually_hidden_from_conversation:true}}];
   },{nativeCandidate,graphMessages:[first,hiddenFirstUser,secondUser]});
-  assert.equal(h.live.state,"settled");
-  assert.equal(h.live.assistant_text,"qualified-final");
+  assert.equal(h.live.state,"unknown");
+  assert.equal(h.live.assistant_text,"");
+  assert.ok(!h.perUpdate.slice(1).flat().some(e=>e.kind==="item_upsert"));
   assert.equal(h.cold.state,"settled");
   assert.equal(h.cold.assistant_text,"qualified-final");
 });
 
-test("native settlement removes uncommitted progress beyond a new public-user boundary", async () => {
+test("native foreign scope removes uncommitted progress beyond observed boundary", async () => {
   const draft={...deliveryTerminal,id:"boundary-terminal",status:"in_progress",end_turn:false};
   const terminal={...deliveryTerminal,id:draft.id};
   const hiddenUser=deliveryMessage("boundary-hidden-user",{author:{role:"user"},status:"finished_successfully",
@@ -5406,7 +5682,7 @@ test("native settlement removes uncommitted progress beyond a new public-user bo
   });
   const commentaryId=`commentary:${commentary.id}`;
   const thoughtId=`thought:${thought.id}:1`;
-  assert.equal(h.live.state,"settled");
+  assert.equal(h.live.state,"unknown");
   assert.ok(h.events.some(e=>e.item_id===commentaryId&&e.kind==="item_upsert"&&e.committed===false));
   assert.ok(!h.events.some(e=>e.item_id===commentaryId&&e.kind==="item_upsert"&&e.committed===true));
   assert.ok(h.events.some(e=>e.item_id===commentaryId&&e.kind==="item_remove"));
@@ -5443,7 +5719,7 @@ test("native callback ignores flagged input envelopes and qualifies startup from
   });
   assert.equal(suppressed.live.state,"settled");
   assert.equal(suppressed.live.assistant_text,"qualified-final");
-  assert.ok(!suppressed.events.some(e=>e.item_id==="answer:live"&&e.text?.includes("must not leak")));
+  assert.ok(!suppressed.events.some(e=>e.text?.includes("must not leak")));
 });
 
 for (const route of ["fresh", "project", "continuation"]) {
@@ -5518,9 +5794,8 @@ for (const route of ["fresh", "project", "continuation"]) {
     const result = await pending;
     assert.deepEqual(sends.filter(e=>e.item_kind==="reasoning_summary" && e.streamable).map(e=>[e.text,e.committed]),
       [["Checking result",false],["Checking result",true]]);
-    assert.deepEqual(sends.filter(e=>e.item_id==="answer:live").map(e=>e.text),["Answer","Answer complete"]);
+    assert.deepEqual(sends.filter(e=>e.item_id==="answer:wire-answer").map(e=>[e.text,e.committed]),[["Answer",false],["Answer complete",true]]);
     assert.ok(sends.some(e=>e.item_id==="recap:wire-recap" && e.text==="Checked"));
-    assert.ok(!sends.some(e=>e.item_kind==="answer" && e.committed));
     assert.equal(result.state,"settled",result.detail);
     assert.equal(result.assistant_text,"Answer complete");
     assert.equal(result.message_id,final.id);
@@ -5672,30 +5947,36 @@ test("Responses fresh server-root recovery fences unrelated pre-anchor messages 
   }
 });
 
-test("completion diagnostics use fixed reason tags and keep contradictory evidence unresolved", async () => {
-  const marker = "fixture-private-marker";
-  const incomplete = {...deliveryTerminal,status:"in_progress",end_turn:false};
-  const later = deliveryMessage("later",{author:{role:"user"},channel:null,end_turn:false});
-  const cycle = deliveryMessage("cycle",{metadata:{parent_id:deliveryTerminal.id}});
-  const hidden = deliveryMessage("startup",{author:{role:"system"},channel:null,end_turn:false,
+test("completion diagnostics distinguish malformed items from genuine scope and outcome uncertainty", async () => {
+  const marker="fixture-private-marker";
+  const incomplete={...deliveryTerminal,status:"in_progress",end_turn:false};
+  const later=deliveryMessage("later",{author:{role:"user"},channel:null,end_turn:false});
+  const hidden=deliveryMessage("startup",{author:{role:"system"},channel:null,end_turn:false,
     metadata:{is_visually_hidden_from_conversation:true}});
-  const cases = [
+  const cases=[
     ["non_done",[deliveryTerminal],marker],
-    ["no_assistant",[hidden]],
-    ["incomplete_node",[incomplete]],
-    ["boundary_mismatch",[incomplete,later]],
-    ["contradicted:parent_keys",[{...deliveryTerminal,metadata:{parent_id:marker,parentId:"different"}}]],
-    ["contradicted:self_parent",[{...deliveryTerminal,metadata:{parent_id:deliveryTerminal.id}}]],
+    ["contradicted:foreign_user",[incomplete,later]],
     ["contradicted:submitted_role",request=>[{...request.messages[0],author:{role:"assistant"}},deliveryTerminal]],
     ["contradicted:submitted_incomplete",request=>[{...request.messages[0],status:"in_progress"},deliveryTerminal]],
     ["contradicted:submitted_visibility",request=>[{...request.messages[0],metadata:{is_visually_hidden_from_conversation:true}},deliveryTerminal]],
   ];
-  for (const [tag,updates,reason] of cases) {
-    const h = await deliveryProjection(updates,{reason,graphMessages:[]});
-    assert.equal(h.live.state,"unknown",tag);
-    assert.equal(h.live.error,"completion_outcome_unknown",tag);
-    assert.equal(h.live.detail,`native completion lacks consistent terminal evidence (${tag})`);
-    assert.ok(!h.events.some(e=>e.item_kind==="answer" && e.committed),tag);
+  for(const [tag,updates,reason] of cases){
+    const h=await deliveryProjection(updates,{reason,graphMessages:[]});
+    assert.equal(h.live.state,"unknown",tag);assert.equal(h.live.error,"completion_outcome_unknown",tag);
+    assert.equal(h.live.detail,`native completion lacks authoritative terminal evidence (${tag})`);
+    assert.ok(!h.live.detail.includes(marker));assert.equal(h.live.assistant_text,"");
+    if(tag!=="non_done") assert.ok(!h.events.some(e=>e.item_kind==="answer"&&e.committed));
+  }
+  for(const updates of [[],[hidden],[incomplete]]){
+    const h=await deliveryProjection(updates,{graphMessages:[]});
+    assert.equal(h.live.state,"settled");assert.equal(h.live.output_unavailable,true);assert.equal(h.live.assistant_text,"");
+    assert.equal(h.cold.state,"unknown");
+    if(updates[0]===incomplete) assert.equal(h.live.items[0].kind,"partial_answer");
+  }
+  for(const metadata of [{parent_id:marker,parentId:"different"},{parent_id:deliveryTerminal.id}]){
+    const h=await deliveryProjection([{...deliveryTerminal,metadata}],{graphMessages:[]});
+    assertLiveOutput(h,"qualified-final",deliveryTerminal.id);
+    assert.ok(!JSON.stringify(h.live).includes(marker));assert.equal(h.cold.state,"unknown");
   }
 });
 
@@ -5840,16 +6121,15 @@ test("native revoked provisional terminal preserves subsequent answer in live se
   }
 });
 
-test("native contradictory parent keys fail closed", async () => {
+test("native contradictory optional parent keys are not authoritative scope", async () => {
   const h=await deliveryProjection(request=>{
     const user=request.messages.at(-1);
     const echo={...user,status:"finished_successfully"};
     const end={...deliveryTerminal,metadata:{parent_id:user.id,parentId:"different-parent"}};
     return [echo,end];
   });
-  assert.equal(h.live.state,"unknown");
-  assert.equal(h.live.assistant_text,"");
-  assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"&&e.committed));
+  assertLiveOutput(h,"qualified-final",deliveryTerminal.id);
+  assert.ok(!JSON.stringify(h.events).includes("different-parent"));
 });
 
 test("native recovery rejects an unauthenticated hidden system node before the saved user anchor", async () => {
@@ -5915,5 +6195,140 @@ test("native Core echoes a submitted developer as hidden system input", async ()
     const wrong=await deliveryProjection(request=>updates(request,false),{nativeCandidate,preserveText,graphMessages:[]});
     assert.equal(wrong.live.state,"unknown");
     assert.ok(!wrong.events.some(e=>e.item_kind==="answer"&&e.committed));
+  }
+});
+
+// Actual Page Driver producer fixture. The Rust consumer feeds these exact
+// binding envelopes through its real CDP lane and admission exchange.
+test("A5 native callback fixture for official Responses consumer", async () => {
+  const external=process.env.TERMUX_TEST_A5_SEND;
+  const input=external?JSON.parse(external):null;
+  const modes=input?[input.mode]:["normal","final","revised","empty","partial","exact","stopped","policy","unknown","conflict"];
+  for (const mode of modes) {
+    const chat="chat-native-1", account=input?.params.expected_account_id || "acct-native-1";
+    const reads=[];
+    const apiMap={"GET /backend-api/me":{status:200,body:{account_id:account}}};
+    const origin=input?.params.native_candidate?.previous_origin;
+    if(input?.params.chat_id) {
+      assert.equal(input.params.chat_id,chat);
+      assert.ok(origin);
+      const root=origin.parent_message_id,user=origin.user_message_id,head="committed-fixture-head";
+      apiMap[`GET /backend-api/conversation/${chat}`]={status:200,body:{conversation_id:chat,gizmo_id:null,current_node:head,mapping:{
+        [root]:{id:root,parent:null,message:null},
+        [user]:{id:user,parent:root,message:deliveryMessage(user,{author:{role:"user"},channel:null})},
+        [head]:{id:head,parent:user,message:deliveryMessage(head,{status:undefined,end_turn:undefined,content:{content_type:"text",parts:[""]}})},
+      }}};
+    }
+    const env=createMockEnv({apiMap,
+      afterBackendCall:url=>reads.push(url),completionBehavior(a){
+        const pair=message=>{const update={type:"message",conversationId:chat,message};a.onDecodedEvent({update});a.onUpdate(update);};
+        const independent=message=>a.onUpdate({type:"message",conversationId:chat,message});
+        a.onEarlyStreamHandoff(chat);
+        if (["normal","final","revised"].includes(mode)) {
+          pair(deliveryMessage("summary",{content:{content_type:"thoughts",thoughts:[{summary:"VISIBLE_FIXTURE_SUMMARY",finished:true}]}}));
+          pair(deliveryMessage("draft",{status:"in_progress",end_turn:false,content:{content_type:"text",parts:["VISIBLE_FIXTURE_DRAFT"]}}));
+          pair(deliveryMessage("tool-call",{recipient:"TermuxFixture.no_effect",metadata:{chatgpt_sdk:{}},content:{content_type:"text",parts:["FIXTURE_PRIVATE_TOOL_ARGUMENT"]}}));
+          independent(deliveryMessage("tool-result",{author:{role:"tool",name:"TermuxFixture.no_effect"},metadata:{chatgpt_sdk:{},tool_response_metadata:{call_tool_result:{isError:true}}},content:{content_type:"text",parts:["FIXTURE_PRIVATE_TOOL_RESULT"]}}));
+          pair(deliveryMessage("progress-a",{channel:"commentary",end_turn:false,content:{content_type:"text",parts:["LATE_PUBLIC_PROGRESS"]}}));
+          independent(deliveryMessage("progress-b",{channel:"commentary",end_turn:false,content:{content_type:"text",parts:["LATE_PUBLIC_PROGRESS"]}}));
+          pair(deliveryMessage(undefined,{content:{content_type:"text",parts:["FIXTURE_MALFORMED_PRIVATE"]}}));
+          pair(deliveryMessage("hidden",{channel:"analysis",metadata:{is_visually_hidden_from_conversation:true},content:{content_type:"text",parts:["FIXTURE_PRIVATE_ANALYSIS"]}}));
+          pair(deliveryMessage(mode==="revised"?"draft":"final",{end_turn:true,content:{content_type:"text",parts:['VISIBLE_FIXTURE_ANSWER <badge color="success">Ready</badge> `Vec<T>`']}}));
+          if(mode!=="final")independent(deliveryMessage("trailing",{channel:"commentary",end_turn:false,content:{content_type:"text",parts:["TRAILING_PUBLIC_PROGRESS"]}}));
+        } else if (mode==="partial") {
+          pair(deliveryMessage("partial",{status:"finished_partial_completion",end_turn:false,content:{content_type:"text",parts:["PARTIAL_ONLY"]}}));
+        } else if (mode==="exact") {
+          pair(deliveryMessage("draft",{status:"in_progress",end_turn:false,content:{content_type:"text",parts:["DRAFT_NOT_EXACT"]}}));
+          pair(deliveryMessage("exact-progress",{channel:"commentary",end_turn:false,content:{content_type:"text",parts:["EXACT_PUBLIC_PROGRESS"]}}));
+          pair(deliveryMessage("draft",{end_turn:true,content:{content_type:"text",parts:['{"literal":"<badge>exact</badge>"}']}}));
+        } else if (mode==="stopped") {
+          pair(deliveryMessage("stopped",{status:"finished_partial_completion",end_turn:true,metadata:{finish_details:{type:"interrupted",reason:"client_stopped"}}}));
+        } else if (mode==="policy") {
+          a.onError({errorCode:"content_policy_violation",message:"Synthetic native refusal"});
+          a.onError({errorCode:"backend_http_503",message:"Later transport failure"});
+          pair(deliveryMessage("after-policy",{end_turn:true,content:{content_type:"text",parts:["FIXTURE_PRIVATE_AFTER_POLICY"]}}));
+        } else if (mode==="conflict") {
+          const update={type:"message",conversationId:chat,message:deliveryTerminal};
+          a.onDecodedEvent({update,payload:{conversation_id:"foreign-chat"}});a.onUpdate(update);
+        }
+        a.onComplete({reason:mode==="unknown"?"eof":"done"});
+        return {streamRequestId:"native-fixture-stream"};
+      }});
+    if(input && mode==="exact")assert.equal(input.params.preserve_text,true);
+    const params=input?.params || {lane_id:"native-fixture-"+mode,prompt:"fixture"};
+    const result=await env.driver.sendMessage({...params,model:"fixture-model-thinking",push_events:true,preserve_text:mode==="exact"});
+    assert.equal(env.startCalls.length,1,mode);
+    assert.deepEqual(reads,["/backend-api/me",...(origin?[`/backend-api/conversation/${chat}`]:[])],mode);
+    if(origin)assert.equal(env.startCalls[0].request.parent_message_id,"committed-fixture-head");
+    const expected=mode==="stopped"?"stopped":["policy","unknown","conflict"].includes(mode)?"unknown":"settled";
+    assert.equal(result.state,expected,mode);
+    assert.equal(result.chat_id,chat,mode);
+    const events=env.streamUpdates.filter(e=>e.kind==="item_upsert");
+    assert.ok(!JSON.stringify({events,result}).includes("FIXTURE_PRIVATE_"));
+    assert.ok(!JSON.stringify({events,result}).includes("FIXTURE_MALFORMED_PRIVATE"));
+    if (["normal","final","revised"].includes(mode)) {
+      assert.deepEqual(events.map(e=>[e.item_id,e.item_kind]),[
+        ["thought:summary:1","reasoning_summary"],["answer:draft","partial_answer"],
+        ["mcp:tool-call","reasoning_summary"],["mcp:tool-result","reasoning_summary"],
+        ["commentary:progress-a","commentary"],["commentary:progress-b","commentary"],
+        [mode==="revised"?"answer:draft":"answer:final","answer"],...(mode!=="final"?[["commentary:trailing","commentary"]]:[]),
+        ...(mode!=="revised"?[["answer:draft","partial_answer"]]:[]),
+      ]);
+      assert.equal(events[2].text,"Running TermuxFixture.no_effect");
+      assert.equal(events[3].text,"Failed TermuxFixture.no_effect");
+      assert.equal(events[4].text,events[5].text);
+      assert.equal(result.assistant_text,'VISIBLE_FIXTURE_ANSWER <badge color="success">Ready</badge> `Vec<T>`');
+      if(mode==="revised")assert.deepEqual(Array.from(result.items,i=>[i.id,i.kind]),[
+        ["thought:summary:1","reasoning_summary"],["mcp:tool-call","reasoning_summary"],["mcp:tool-result","reasoning_summary"],
+        ["commentary:progress-a","commentary"],["commentary:progress-b","commentary"],["answer:draft","answer"],["commentary:trailing","commentary"],
+      ]);
+    } else if (mode==="empty" || mode==="partial") {
+      assert.equal(result.output_unavailable,true);assert.equal(result.assistant_text,"");
+      assert.equal(result.items.length,mode==="partial"?1:0);
+    } else if (mode==="exact") {
+      assert.ok(!events.some(e=>e.text==="DRAFT_NOT_EXACT"));
+      assert.equal(result.assistant_text,'{"literal":"<badge>exact</badge>"}');
+      assert.deepEqual(events.map(e=>[e.item_id,e.item_kind,e.text]),[
+        ["commentary:exact-progress","commentary","EXACT_PUBLIC_PROGRESS"],
+        ["answer:draft","answer",'{"literal":"<badge>exact</badge>"}'],
+      ]);
+      assert.deepEqual(Array.from(result.items,i=>[i.id,i.kind,i.text]),events.map(e=>[e.item_id,e.item_kind,e.text]));
+    } else if (mode==="policy") {
+      assert.equal(result.error,"content_policy_violation");
+      assert.equal(events.length,0);
+    } else if (mode==="conflict") {
+      assert.equal(result.error,"native_chat_changed");assert.equal(events.length,0);
+    }
+    if(external)console.log("A5_STREAM_RESULT="+Buffer.from(JSON.stringify({result,identity:env.identityUpdates,events:env.streamUpdates,sends:env.startCalls.length,reads})).toString("hex"));
+  }
+});
+
+test("A5 committed origin accepts structurally selected empty history, fences active or wrong branch", async () => {
+  const chat="committed-structural",root="committed-root",user="committed-user",head="committed-head";
+  for (const mode of ["empty","missing-status","active","foreign-anchor","later-active","later-complete"]) {
+    const mapping={
+      [root]:{id:root,parent:null,message:null},
+      [user]:{id:user,parent:root,message:deliveryMessage(user,{author:{role:"user"},channel:null})},
+      [head]:{id:head,parent:user,message:deliveryMessage(head,{status:mode==="active"?"in_progress":mode==="missing-status"?undefined:"finished_successfully",end_turn:undefined,content:{content_type:"text",parts:[""]}})},
+    };
+    let current_node=head;
+    if(mode==="foreign-anchor")mapping[head].parent=root;
+    if(mode.startsWith("later-")){
+      mapping.laterUser={id:"laterUser",parent:head,message:deliveryMessage("laterUser",{author:{role:"user"},channel:null})};
+      mapping.laterAnswer={id:"laterAnswer",parent:"laterUser",message:deliveryMessage("laterAnswer",{status:mode==="later-active"?"in_progress":"finished_successfully",end_turn:true})};
+      current_node="laterAnswer";
+    }
+    const reads=[];
+    const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"acct"}},
+      [`GET /backend-api/conversation/${chat}`]:{status:200,body:{conversation_id:chat,gizmo_id:null,current_node,mapping}}},
+      afterBackendCall:url=>reads.push(url)});
+    const result=await env.driver.sendMessage({chat_id:chat,lane_id:"committed-next",model:"fixture-model-thinking",push_events:true,
+      native_candidate:{parent_message_id:user,previous_origin:{user_message_id:user,parent_message_id:root,fresh_chat:true},messages:[{id:"next-user",role:"user",parts:["next"]}]}});
+    const accept=["empty","missing-status","later-complete"].includes(mode);
+    assert.equal(result.state,accept?"settled":"rejected",mode);
+    assert.equal(env.startCalls.length,accept?1:0,mode);
+    if(accept)assert.equal(env.startCalls[0].request.parent_message_id,current_node);
+    else assert.ok(["generation_already_active","native_reconciliation_required"].includes(result.error),mode);
+    assert.deepEqual(reads,["/backend-api/me",`/backend-api/conversation/${chat}`],mode);
   }
 });

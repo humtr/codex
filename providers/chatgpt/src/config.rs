@@ -30,12 +30,10 @@ pub struct ProviderConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpConfig {
-    /// Inject a concise one-turn MCP role-bridge developer directive on Codex CLI turns
-    /// so ChatGPT uses connected remote MCP tools inside a single turn (default: true).
+    /// Supply workspace and connected-tool guidance on Codex CLI turns (default: true).
     #[serde(default = "default_true")]
     pub bridge_guidance: bool,
     /// Optional connector names for guidance only, not a capability check.
-    /// When empty, illustrative names are used without discovery.
     #[serde(default)]
     pub preferred_connectors: Vec<String>,
 }

@@ -179,11 +179,11 @@ do not scan unrelated chats, create a replacement, or redispatch.
 Separate chat readiness from original-operation observation on the existing
 control route. A chat-only readiness query returns ready/busy/unknown,
 not an arbitrary last answer. A lane query must match all supplied
-identities; local-only miss is not_found. On a missing/unknown tracked
-lane, use at most a bounded on-demand account-scoped conversation graph
-and stream-status read of its known chat. Read the original user anchor
-and actual parent ancestry, validate graph bounds, branch, uniqueness,
-identity and positive terminal evidence for the exact submitted segment.
+identities; local-only miss is not_found. Non-local lane recovery uses bounded
+account-scoped stream-status and conversation graph reads of the known chat.
+An active lane requires the admitted identity to request recovery. Read the
+original user anchor and actual parent ancestry. Validate graph bounds, branch,
+uniqueness, identity and positive terminal evidence for the exact submitted segment.
 The original segment ends at its proven terminal boundary, not any
 later user's final response. IDLE/COMPLETE alone, a previous answer, a
 partial report, incomplete/cyclic graph, ambiguous later turns, foreign
@@ -201,7 +201,9 @@ the exact original operation and its user/parent anchor even if an exact
 head is not yet known. Record a verified head when available, otherwise
 defer head resolution to the existing next-continuation graph read; no
 mandatory extra read on every successful turn. The binding retains the
-minimal anchor only as needed to locate the exact original segment. If
+minimal anchor only as needed to locate the exact original segment. A
+verified committed terminal does not require re-proving its display
+completeness on that read; an ambiguous active head still fences. If
 new remote turns followed it, prove their ancestry/readiness and reuse
 the existing missed-remote-turn sync; no guessed branch or duplicate
 sync. No proven continuation head/anchor means no successor dispatch.
@@ -287,8 +289,9 @@ removes outcome-related summary/last-answer fallback; stage 3 owns the
 remaining provisional-answer and progress projection redesign. Required
 tests (synthetic expectations independent of implementation plus actual
 producer/consumer):
-- Native done with a valid final, done without publishable output,
-  contradictory partial, EOF/aborted/unknown reason, private progress,
+- Admitted, matching Native done with a valid final or ordinary empty/partial
+  output; genuine terminal/identity contradiction, EOF/aborted/unknown
+  reason, exact-output delivery error, private progress,
   error/recoverable/handoff/late completion, stop accept/reject/race and
   target mismatch, missing native handle; no fake success or wake.
 - Real gate ordering: before fsync/after fsync before ACK/ACK loss/after
@@ -451,8 +454,8 @@ experimental layouts. See [historical test criteria](https://github.com/humtr/co
 
 ## 10. ChatGPT Provider native tool return and structured context
 
-The historical Native-return/local-function route is retired. Active
-MCP Single-Turn remains the owner path. Keep the applicable approval boundary,
+The historical Native-return/local-function route is retired. ChatGPT owns
+connected tool execution within the native turn. Keep the applicable approval boundary,
 actual tool-effect/receipt, account/project, input-prefix, compaction and
 parallel-lane tests. Do not reimplement retired execution paths or claim old
 Native-only thresholds prove the active MCP path.

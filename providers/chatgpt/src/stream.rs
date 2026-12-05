@@ -1,4 +1,4 @@
-//! Linear 3-state Responses streaming (`Mutable` -> `Streaming` -> `Committed`),
+//! Ordered public-item projection and sequential Responses streaming,
 //! DIL-to-GFM projection, SSE framing and usage accounting.
 
 use crate::cdp::{StreamEvent, StreamItemKind};
@@ -6,7 +6,6 @@ use crate::error::{ProviderError, Result};
 use axum::body::Bytes;
 use futures_util::Stream;
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -50,11 +49,32 @@ pub enum ContentState {
     Committed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssembledContent {
     ReasoningSummary(String),
     Commentary(String),
+    PartialAnswer(String),
     Answer(String),
+}
+
+impl AssembledContent {
+    fn phase(&self, state: ContentState) -> &str {
+        match self {
+            Self::ReasoningSummary(_) => "",
+            Self::Commentary(_) => "commentary",
+            Self::PartialAnswer(_) => "partial_answer",
+            Self::Answer(_) if state != ContentState::Committed => "partial_answer",
+            Self::Answer(_) => "final_answer",
+        }
+    }
+    fn text(&self) -> &str {
+        match self {
+            Self::ReasoningSummary(text)
+            | Self::Commentary(text)
+            | Self::PartialAnswer(text)
+            | Self::Answer(text) => text,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -62,11 +82,11 @@ pub struct AssembledItem {
     pub id: String,
     pub state: ContentState,
     pub content: AssembledContent,
+    // Latest snapshot represented by the sequential encoder, possibly open.
     pub emitted: bool,
 }
 
 const MAX_FINAL_ANSWER_BYTES: usize = 1024 * 1024;
-const LIVE_ANSWER_ID: &str = "answer:live";
 
 #[derive(Default)]
 pub struct TurnAssembly {
@@ -88,84 +108,46 @@ impl TurnAssembly {
         id: String,
         kind: StreamItemKind,
         text: String,
-        mut state: ContentState,
+        state: ContentState,
     ) {
-        if self.preserve_text && kind == StreamItemKind::Answer && state != ContentState::Committed
-        {
-            state = ContentState::Mutable;
-        }
-        let committed = state == ContentState::Committed;
-        if text.is_empty() && !committed {
-            self.remove_mutable(&id);
+        if id.is_empty() || text.is_empty() {
+            self.remove(&id);
             return;
         }
-        let next_content = match kind {
+        let content = match kind {
             StreamItemKind::ReasoningSummary => AssembledContent::ReasoningSummary(text),
             StreamItemKind::Commentary => AssembledContent::Commentary(text),
+            StreamItemKind::PartialAnswer => AssembledContent::PartialAnswer(text),
             StreamItemKind::Answer => AssembledContent::Answer(text),
         };
-        if let Some(index) = self.items.iter().position(|item| item.id == id) {
-            if self.items[index].state == ContentState::Committed {
-                return;
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+            // A closure or duplicate does not repeat an already published
+            // snapshot. A real change of phase needs a new wire item.
+            if item.content.text() != content.text()
+                || item.content.phase(item.state) != content.phase(state)
+            {
+                item.emitted = false;
             }
-            if self.items[index].state == ContentState::Mutable && state != ContentState::Mutable {
-                self.items.remove(index);
-                self.items.push(AssembledItem {
-                    id,
-                    state,
-                    content: next_content,
-                    emitted: false,
-                });
-                return;
-            }
-            let existing = &mut self.items[index];
-            if existing.state == ContentState::Streaming && kind != StreamItemKind::Answer {
-                let extends = match (&existing.content, &next_content) {
-                    (
-                        AssembledContent::ReasoningSummary(old),
-                        AssembledContent::ReasoningSummary(new),
-                    ) => new.starts_with(old),
-                    _ => false,
-                };
-                if !extends || state == ContentState::Mutable {
-                    eprintln!("provider: append-only item revised; preserving published prefix");
-                    existing.state = ContentState::Committed;
-                    return;
-                }
-            }
-            existing.content = next_content;
-            existing.state = state;
-            return;
+            item.state = state;
+            item.content = content;
+        } else {
+            self.items.push(AssembledItem {
+                id,
+                state,
+                content,
+                emitted: false,
+            });
         }
-        self.items.push(AssembledItem {
-            id,
-            state,
-            content: next_content,
-            emitted: false,
-        });
     }
 
-    pub fn remove_mutable(&mut self, id: &str) {
-        for item in &mut self.items {
-            if item.id == id && item.state == ContentState::Streaming {
-                if let AssembledContent::Answer(text) = &mut item.content {
-                    text.clear();
-                } else {
-                    eprintln!("provider: append-only item removed; preserving published prefix");
-                    item.state = ContentState::Committed;
-                }
-            }
-        }
-        self.items
-            .retain(|item| item.id != id || item.state != ContentState::Mutable);
+    fn remove(&mut self, id: &str) {
+        self.items.retain(|item| item.id != id);
     }
 
     pub fn apply_event(&mut self, event: StreamEvent) {
         match event {
             StreamEvent::Activity => {}
-            StreamEvent::Overflow => {
-                self.lane_overflowed = true;
-            }
+            StreamEvent::Overflow => self.lane_overflowed = true,
             StreamEvent::ItemUpsert {
                 item_id,
                 item_kind,
@@ -173,27 +155,22 @@ impl TurnAssembly {
                 committed,
                 streamable,
             } => {
-                if item_kind == StreamItemKind::Answer {
-                    if !self.preserve_text && streamable && !committed {
-                        self.upsert_text(
-                            LIVE_ANSWER_ID.to_owned(),
-                            item_kind,
-                            text,
-                            ContentState::Streaming,
-                        );
-                    }
-                    return;
-                }
-                let state = if committed {
+                let state = if self.preserve_text
+                    && matches!(
+                        item_kind,
+                        StreamItemKind::Answer | StreamItemKind::PartialAnswer
+                    ) {
+                    ContentState::Mutable
+                } else if committed {
                     ContentState::Committed
-                } else if streamable && item_kind == StreamItemKind::ReasoningSummary {
+                } else if streamable {
                     ContentState::Streaming
                 } else {
                     ContentState::Mutable
                 };
                 self.upsert_text(item_id, item_kind, text, state);
             }
-            StreamEvent::ItemRemove { item_id } => self.remove_mutable(&item_id),
+            StreamEvent::ItemRemove { item_id } => self.remove(&item_id),
         }
     }
 
@@ -204,119 +181,69 @@ impl TurnAssembly {
                 "lane event queue exceeded its bounded capacity",
             ));
         }
-        // Drop all uncommitted drafts; only settled authoritative items enter final output.
-        self.items.retain(|item| {
-            item.state != ContentState::Mutable
-                && !(item.state == ContentState::Streaming
-                    && item.emitted
-                    && matches!(item.content, AssembledContent::Answer(_)))
-        });
-        let live_id = self
-            .items
-            .iter()
-            .find(|item| {
-                item.state == ContentState::Streaming
-                    && matches!(item.content, AssembledContent::Answer(_))
-            })
-            .map(|item| item.id.clone());
-        for item in &mut self.items {
-            if item.state == ContentState::Streaming && Some(&item.id) != live_id.as_ref() {
-                item.state = ContentState::Committed;
-            }
-        }
-        let mut settled_answers: Vec<(String, String)> = Vec::new();
-        if let Some(items) = driver_res.get("items").and_then(Value::as_array) {
-            let mut source_ids: HashSet<_> =
-                self.items.iter().map(|item| item.id.clone()).collect();
+        // The Page Driver already normalized the latest public snapshots.
+        // Keep their supplied order, and retain only exact emission marks;
+        // completed wire segments belong to the encoder, not this projection.
+        let prior = std::mem::take(&mut self.items);
+        if let Some(items) = driver_res["items"].as_array() {
             for entry in items {
-                let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
-                let text = entry.get("text").and_then(Value::as_str).unwrap_or("");
-                if text.is_empty() {
+                let (Some(id), Some(text), Ok(kind)) = (
+                    entry["id"].as_str(),
+                    entry["text"].as_str(),
+                    serde_json::from_value::<StreamItemKind>(entry["kind"].clone()),
+                ) else {
                     continue;
-                }
-                let item_id = entry
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| format!("{kind}_{}", self.items.len()));
-                if kind == "answer" {
-                    settled_answers.push((item_id, text.to_owned()));
-                    continue;
-                }
-                let content = match kind {
-                    "reasoning_summary" => AssembledContent::ReasoningSummary,
-                    "commentary" => AssembledContent::Commentary,
-                    _ => continue,
                 };
-                if source_ids.insert(item_id.clone()) {
-                    self.items.push(AssembledItem {
-                        id: item_id,
-                        state: ContentState::Committed,
-                        content: content(text.to_owned()),
-                        emitted: false,
+                if id.is_empty()
+                    || text.is_empty()
+                    || (self.preserve_text && kind == StreamItemKind::PartialAnswer)
+                {
+                    continue;
+                }
+                if matches!(kind, StreamItemKind::Answer | StreamItemKind::PartialAnswer)
+                    && text.len() > MAX_FINAL_ANSWER_BYTES
+                {
+                    return Err(ProviderError::bad_request(
+                        "native_content_bound",
+                        "answer exceeds 1 MiB UTF-8 limit",
+                    ));
+                }
+                self.upsert_text(
+                    id.to_owned(),
+                    kind,
+                    text.to_owned(),
+                    ContentState::Committed,
+                );
+                if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+                    item.emitted = prior.iter().any(|old| {
+                        old.id == id
+                            && old.emitted
+                            && old.content.text() == item.content.text()
+                            && old.content.phase(old.state) == item.content.phase(item.state)
                     });
                 }
             }
-        } else {
-            let summary = driver_res
-                .get("reasoning_summary")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !summary.is_empty()
-                && !self
-                    .items
-                    .iter()
-                    .any(|item| matches!(item.content, AssembledContent::ReasoningSummary(_)))
-            {
-                self.upsert_text(
-                    "settled_summary".to_owned(),
-                    StreamItemKind::ReasoningSummary,
-                    summary.to_owned(),
-                    ContentState::Committed,
-                );
-            }
-            let assistant_text = driver_res
-                .get("assistant_text")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !assistant_text.is_empty() {
-                settled_answers.push(("settled_answer".to_owned(), assistant_text.to_owned()));
-            }
         }
-
-        // Finish the existing live item with the authoritative settled text.
-        for (index, (item_id, text)) in settled_answers.into_iter().enumerate() {
-            let item_id = if index == 0 {
-                live_id.clone().unwrap_or(item_id)
-            } else {
-                item_id
-            };
-            if text.len() > MAX_FINAL_ANSWER_BYTES {
-                return Err(ProviderError::bad_request(
-                    "native_content_bound",
-                    "final answer exceeds 1 MiB UTF-8 limit",
-                ));
-            }
-            self.upsert_text(
-                item_id,
-                StreamItemKind::Answer,
-                text,
-                ContentState::Committed,
-            );
-        }
-
-        let has_answer = self.items.iter().any(|item| {
-            item.state == ContentState::Committed
-                && matches!(&item.content, AssembledContent::Answer(t) if !t.is_empty())
+        let mut answers = self.items.iter().filter_map(|item| match &item.content {
+            AssembledContent::Answer(text) => Some(text.len()),
+            _ => None,
         });
-        if !has_answer || driver_res["output_unavailable"] == true {
-            return Err(ProviderError::unavailable(
-                "chatgpt_output_unavailable",
-                "ChatGPT turn completed without a publishable final answer",
+        let first = answers.next();
+        let bytes = answers.fold(first.unwrap_or(0), |n, len| {
+            n.saturating_add(2).saturating_add(len)
+        });
+        if bytes > MAX_FINAL_ANSWER_BYTES {
+            return Err(ProviderError::bad_request(
+                "native_content_bound",
+                "final answer exceeds 1 MiB UTF-8 limit",
             ));
         }
-
+        if self.preserve_text && (first.is_none() || driver_res["output_unavailable"] == true) {
+            return Err(ProviderError::unavailable(
+                "chatgpt_output_unavailable",
+                "ChatGPT turn completed without the required exact output",
+            ));
+        }
         Ok(())
     }
 }
@@ -325,7 +252,6 @@ struct OpenTextItem {
     item: Value,
     part_id: Option<String>,
     text: String,
-    raw_answer: String,
 }
 
 impl OpenTextItem {
@@ -423,8 +349,14 @@ impl ResponsesEncoder {
         let response = self.response("in_progress", &[]);
         vec![
             self.stamp(json!({"type": "response.created", "response": response})),
-            self.stamp(json!({"type": "response.in_progress", "response": response})),
+            self.keepalive(),
         ]
+    }
+
+    pub fn keepalive(&mut self) -> Value {
+        // Codex applies its idle limit after the SSE parser discards comments.
+        let response = self.response("in_progress", &[]);
+        self.stamp(json!({"type": "response.in_progress", "response": response}))
     }
 
     fn close_open(&mut self, frames: &mut Vec<Value>) {
@@ -450,114 +382,69 @@ impl ResponsesEncoder {
         open.item[key].as_array_mut().unwrap().push(part);
         open.part_id = None;
         open.text.clear();
-        open.raw_answer.clear();
         if !open.reasoning() {
             self.close_open(frames);
         }
     }
 
-    fn complete_provisional_answer(&mut self, frames: &mut Vec<Value>) {
-        // Deltas are append-only. Close the draft as progress in the final
-        // item and transcript so it cannot stand in for a settled answer.
-        self.open.as_mut().unwrap().item["phase"] = json!("commentary");
-        self.complete_part(frames);
-    }
-
     pub fn flush_ready(&mut self, assembly: &mut TurnAssembly) -> Vec<Value> {
         let mut frames = vec![];
-        let active = self
-            .open
-            .as_ref()
-            .filter(|open| open.item["phase"] != "final_answer")
-            .and_then(|open| open.part_id.as_ref())
-            .cloned();
-        assembly.items.sort_by_key(|item| {
-            if Some(&item.id) == active.as_ref() {
-                0
-            } else if matches!(item.content, AssembledContent::Answer(_)) {
-                2
-            } else {
-                1
-            }
-        });
-        let mut interrupted = None;
-        for item in &mut assembly.items {
-            if item.emitted || item.state == ContentState::Mutable {
-                continue;
-            }
-            let (reasoning, phase, text) = match &item.content {
-                AssembledContent::ReasoningSummary(t) => (true, "", t),
-                AssembledContent::Commentary(t) => (false, "commentary", t),
-                AssembledContent::Answer(t) => (false, "final_answer", t),
-            };
-            let committed = item.state == ContentState::Committed;
-            if !committed && interrupted.as_ref() == Some(&item.id) {
-                continue;
-            }
-            let mut preempt = None;
-            if let Some((open, id)) = self
-                .open
-                .as_ref()
-                .and_then(|o| Some((o, o.part_id.as_ref()?)))
+        // A withdrawn source or a buffered reclassification cannot append
+        // more bytes to its previously open item.
+        if let Some(id) = self.open.as_ref().and_then(|open| open.part_id.as_ref()) {
+            if !assembly
+                .items
+                .iter()
+                .any(|item| &item.id == id && item.state != ContentState::Mutable)
             {
-                if id != &item.id {
-                    if open.item["phase"] != "final_answer" || phase == "final_answer" {
-                        continue;
-                    }
-                    preempt = Some(id);
-                }
+                self.complete_part(&mut frames);
             }
+        }
+        for item in &mut assembly.items {
+            if item.state == ContentState::Mutable {
+                continue;
+            }
+            let phase = item.content.phase(item.state);
+            let reasoning = phase.is_empty();
+            let committed = item.state == ContentState::Committed;
+            if item.emitted
+                && !(committed
+                    && self.open.as_ref().and_then(|open| open.part_id.as_ref()) == Some(&item.id))
+            {
+                continue;
+            }
+            let text = item.content.text();
             let rendered = if reasoning || assembly.preserve_text {
-                text.clone()
+                text.to_owned()
             } else if committed {
                 crate::presentation::render_for_codex_tui(text)
             } else {
                 crate::presentation::render_stream_prefix(text)
             };
-            if let Some(id) = preempt {
-                if rendered.is_empty() {
-                    item.emitted = committed;
-                    continue;
-                }
-                // Late visible progress closes the draft. Buffer subsequent
-                // snapshots so the settled answer is the final native item.
-                interrupted = Some(id.clone());
-                self.complete_provisional_answer(&mut frames);
-            }
-            const CORRECTION: &str = "\n\nRemote reply was revised. Corrected answer follows.\n\n";
-            let mut revised = false;
-            if let Some(open) = self.open.as_ref().filter(|o| o.part_id.is_some()) {
-                let answer = open.item["phase"] == "final_answer";
-                let same_phase =
-                    open.reasoning() == reasoning && (reasoning || open.item["phase"] == phase);
-                if committed && answer && (!same_phase || !rendered.starts_with(&open.text)) {
-                    revised = same_phase
-                        && !rendered.is_empty()
-                        && !text.starts_with(&open.raw_answer)
-                        && open.text.len() + CORRECTION.len() + rendered.len()
-                            <= MAX_FINAL_ANSWER_BYTES;
-                    if !revised {
-                        self.complete_provisional_answer(&mut frames);
-                    }
-                } else if !same_phase {
+            if rendered.is_empty() {
+                if self.open.as_ref().and_then(|o| o.part_id.as_ref()) == Some(&item.id) {
                     self.complete_part(&mut frames);
                 }
+                item.emitted = committed;
+                continue;
             }
-            if rendered.is_empty() {
-                if !committed {
-                    // An empty projected snapshot has no open item and should
-                    // not delay later source progress.
-                    continue;
-                }
-                if self.open.as_ref().and_then(|open| open.part_id.as_ref()) != Some(&item.id) {
-                    item.emitted = true;
-                    continue;
+            if let Some(open) = self.open.as_ref().filter(|o| o.part_id.is_some()) {
+                let same = open.part_id.as_ref() == Some(&item.id)
+                    && open.reasoning() == reasoning
+                    && (reasoning || open.item["phase"] == phase)
+                    && rendered.starts_with(&open.text);
+                if !same {
+                    self.complete_part(&mut frames);
                 }
             }
             if self
                 .open
                 .as_ref()
-                .is_some_and(|o| o.part_id.is_none() && (!reasoning || !o.reasoning()))
+                .is_some_and(|open| !reasoning || !open.reasoning())
+                && self
+                    .open
+                    .as_ref()
+                    .is_some_and(|open| open.part_id.is_none())
             {
                 self.close_open(&mut frames);
             }
@@ -577,7 +464,6 @@ impl ResponsesEncoder {
                     item: output,
                     part_id: None,
                     text: String::new(),
-                    raw_answer: String::new(),
                 };
                 let mut initial = open.item.clone();
                 if !reasoning {
@@ -595,36 +481,26 @@ impl ResponsesEncoder {
                 if !suffix.is_empty() {
                     frames.push(open.frame(index, "delta", "delta", json!(suffix)));
                     open.text = rendered;
-                    if !committed && phase == "final_answer" {
-                        open.raw_answer.clone_from(text);
-                    }
                 }
-            } else if revised {
-                let correction = format!("{CORRECTION}{rendered}");
-                frames.push(open.frame(index, "delta", "delta", json!(correction)));
-                open.text.push_str(&correction);
-            }
-            if !committed {
-                break;
             }
             item.emitted = true;
-            self.complete_part(&mut frames);
-        }
-        if let Some(id) = interrupted {
-            if let Some(draft) = assembly
-                .items
-                .iter_mut()
-                .find(|item| item.id == id && item.state == ContentState::Streaming)
-            {
-                draft.emitted = true;
+            if committed {
+                self.complete_part(&mut frames);
             }
         }
-        frames.into_iter().map(|v| self.stamp(v)).collect()
+        frames.into_iter().map(|frame| self.stamp(frame)).collect()
     }
 
     pub fn finish(&mut self, assembly: &mut TurnAssembly, settled: &Value) -> (Vec<Value>, Value) {
         let mut frames = self.flush_ready(assembly);
         let mut closing = vec![];
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.part_id.is_some())
+        {
+            self.complete_part(&mut closing);
+        }
         self.close_open(&mut closing);
         let usage = &settled["usage"];
         self.usage = match (
@@ -654,7 +530,8 @@ impl ResponsesEncoder {
                 })
             }
         };
-        let response = self.response("completed", &self.completed_output);
+        let mut response = self.response("completed", &self.completed_output);
+        response["end_turn"] = json!(true);
         closing.push(json!({"type": "response.completed", "response": response}));
         frames.extend(closing.into_iter().map(|v| self.stamp(v)));
         (frames, response)
@@ -679,7 +556,22 @@ pub fn classify_driver_error(
     let code_lc = code.to_ascii_lowercase();
     let detail_lc = detail.to_ascii_lowercase();
     let message = format!("{code}: {detail}");
-    let error = if code_lc == "backend_http_429"
+    let error = if let Some(policy) = match code {
+        "content_policy_violation" => Some("content_policy_violation"),
+        "misalignment_policy_violation" => Some("misalignment_policy_violation"),
+        "cyber_policy" => Some("cyber_policy"),
+        "bio_policy" => Some("bio_policy"),
+        "inference_hook_denied" => Some("inference_hook_denied"),
+        _ => None,
+    } {
+        let mut error = ProviderError::bad_request(policy, message);
+        if policy == "inference_hook_denied" {
+            error.status = axum::http::StatusCode::FORBIDDEN;
+        }
+        error
+    } else if code == "policy_capacity_unavailable" {
+        ProviderError::unavailable("policy_capacity_unavailable", message)
+    } else if code_lc == "backend_http_429"
         || code_lc.contains("too_many_requests")
         || code_lc.contains("rate_limit")
         || detail_lc.contains("too many requests")
@@ -692,7 +584,6 @@ pub fn classify_driver_error(
             | "backend_http_503"
             | "backend_http_529"
             | "server_is_overloaded"
-            | "policy_capacity_unavailable"
             | "too_many_active_generations"
     ) {
         ProviderError::unavailable("server_is_overloaded", message)

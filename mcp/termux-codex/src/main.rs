@@ -856,16 +856,26 @@ impl CodexMcpServer {
                         break;
                     }
                     let thread = raw.get("thread").unwrap_or(&raw);
-                    if let Some(turn) = find_turn_by_id(thread, turn_id) {
-                        let st = turn
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("inProgress");
-                        last_status = st.to_owned();
-                        last_text = extract_turn_assistant_text(turn);
-                        if st != "inProgress" {
-                            settled = true;
-                            break;
+                    if thread.get("id").and_then(Value::as_str) != Some(thread_id) {
+                        poll_error = Some(
+                            "turn polling response did not identify the requested thread"
+                                .to_owned(),
+                        );
+                    } else if let Some(turn) = find_turn_by_id(thread, turn_id) {
+                        match turn.get("status").and_then(Value::as_str) {
+                            Some(st @ ("inProgress" | "completed" | "failed" | "interrupted")) => {
+                                poll_error = None;
+                                last_status = st.to_owned();
+                                last_text = extract_turn_assistant_text(turn);
+                                if st != "inProgress" {
+                                    settled = true;
+                                    break;
+                                }
+                            }
+                            _ => poll_error = Some(
+                                "turn polling response did not provide a recognized turn status"
+                                    .to_owned(),
+                            ),
                         }
                     }
                 }

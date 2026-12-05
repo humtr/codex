@@ -498,6 +498,11 @@ fn daemon_settings_corruption_and_shared_home_scope_in_isolated_roots() {
     for (args, expected) in [
         ("exec\x1f--help", "ARGS:exec --help"),
         (
+            "--cloud\x1f--env\x1fupdate\x1fhello",
+            "ARGS:--cloud --env update hello",
+        ),
+        ("resume\x1f--cloud\x1f--last", "ARGS:resume --cloud --last"),
+        (
             "app-server\x1fdaemon\x1f--help",
             "ARGS:app-server daemon --help",
         ),
@@ -637,6 +642,9 @@ fn upstream_launch_prepares_default_daemon_link_only_for_daemon_init_routes() {
         "app-server\x1fdaemon\x1fversion",
         "app-server\x1fdaemon\x1fupdate\x1f--from-cli\x1f--yes",
         "--no-daemon",
+        "--cloud\x1f--env\x1freview\x1fhello",
+        "resume\x1f--cloud\x1f--last",
+        "agents\x1f--cloud",
         "app-server\x1fdaemon\x1fstart\x1f--help",
     ] {
         let out = run_in(&home_query, args);
