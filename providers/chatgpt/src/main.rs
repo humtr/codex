@@ -427,6 +427,7 @@ mod tests {
         catalog_status_override: Option<Value>,
         project_list_calls: std::sync::atomic::AtomicUsize,
         project_create_calls: std::sync::atomic::AtomicUsize,
+        native_fixture_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl MockDriver {
@@ -440,6 +441,7 @@ mod tests {
                 catalog_status_override: None,
                 project_list_calls: std::sync::atomic::AtomicUsize::new(0),
                 project_create_calls: std::sync::atomic::AtomicUsize::new(0),
+                native_fixture_calls: std::sync::atomic::AtomicUsize::new(0),
             })
         }
 
@@ -453,6 +455,7 @@ mod tests {
                 catalog_status_override: Some(status),
                 project_list_calls: std::sync::atomic::AtomicUsize::new(0),
                 project_create_calls: std::sync::atomic::AtomicUsize::new(0),
+                native_fixture_calls: std::sync::atomic::AtomicUsize::new(0),
             })
         }
     }
@@ -465,6 +468,20 @@ mod tests {
         binding: Option<&crate::session::ThreadLease>,
         mut reply: Value,
     ) -> Result<Value> {
+        // Synthetic owners in the older transport fixtures supply literal
+        // answers/summaries. Give those literals explicit public source IDs.
+        if reply["state"] == "settled" && reply.get("items").is_none() {
+            let mut items = Vec::new();
+            for (field, id, kind) in [
+                ("reasoning_summary", "fixture-summary", "reasoning_summary"),
+                ("assistant_text", "fixture-answer", "answer"),
+            ] {
+                if let Some(text) = reply[field].as_str().filter(|s| !s.is_empty()) {
+                    items.push(json!({"id":id,"kind":kind,"text":text}));
+                }
+            }
+            reply["items"] = json!(items);
+        }
         let Some(binding) = binding else {
             return Ok(reply);
         };
@@ -605,6 +622,19 @@ mod tests {
                     )
                     .await;
                 }
+                if let Some(mode) = reply["test_native_fixture"].as_str() {
+                    self.native_fixture_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return crate::driver::fixture_page_driver_stream(
+                        &p,
+                        mode,
+                        events,
+                        binding,
+                        stop,
+                        Duration::from_millis(reply["test_gap_ms"].as_u64().unwrap_or(0)),
+                    )
+                    .await;
+                }
                 let reply = fixture_dispatch(&p, binding, reply)?;
                 if let (Some(tx), Some(snapshots)) = (events, reply["test_snapshots"].as_array()) {
                     for (idx, snapshot) in snapshots.iter().enumerate() {
@@ -627,6 +657,7 @@ mod tests {
                                     StreamItemKind::ReasoningSummary
                                 }
                                 "commentary" => StreamItemKind::Commentary,
+                                "partial_answer" => StreamItemKind::PartialAnswer,
                                 _ => StreamItemKind::Answer,
                             };
                             StreamEvent::ItemUpsert {
@@ -966,7 +997,7 @@ mod tests {
             0
         );
 
-        // Verify MCP single-turn dispatch omits local_function_signatures and appends MCP bridge guidance.
+        // Native dispatch preserves caller instructions and omits local function signatures.
         let sent = driver.last_send.lock().unwrap().clone().unwrap();
         assert!(sent.get("local_function_signatures").is_none());
         let msgs = sent["native_candidate"]["messages"].as_array().unwrap();
@@ -975,7 +1006,9 @@ mod tests {
         assert_eq!(msgs[1]["one_turn"], true);
         let dev = msgs[1]["parts"][0].as_str().unwrap();
         assert!(dev.contains("Be concise"));
-        assert!(dev.contains("[Termux MCP Single-Turn Execution Mode]"));
+        assert!(dev.contains("Use available connected tools for Termux host work."));
+        assert!(dev.contains("Do not target the currently generating chat."));
+        assert!(!dev.contains("Single-Turn Execution Mode"));
     }
 
     #[test]
@@ -1244,10 +1277,19 @@ mod tests {
             .iter()
             .filter(|(_, e)| e["type"] == "response.output_text.delta")
             .collect();
-        assert_eq!(out_deltas.len(), 2);
+        assert_eq!(out_deltas.len(), 3);
         assert_eq!(out_deltas[0].1["delta"], "Final");
         assert_eq!(out_deltas[1].1["delta"], " answer");
-        assert!(out_deltas[1].0 < time("response.completed"));
+        assert_eq!(out_deltas[2].1["delta"], "Final answer");
+        assert!(out_deltas[2].0 < time("response.completed"));
+        assert_eq!(
+            observed.last().unwrap().1["response"]["output"][1]["phase"],
+            "partial_answer"
+        );
+        assert_eq!(
+            observed.last().unwrap().1["response"]["output"][2]["phase"],
+            "final_answer"
+        );
         let response = &observed.last().unwrap().1["response"];
         assert!(response["usage"]["input_tokens"].as_u64().unwrap() > 0);
         assert!(response["usage"]["output_tokens"].as_u64().unwrap() > 0);
@@ -1536,37 +1578,35 @@ mod tests {
             "provider-native-{}",
             config::random_hex(8).unwrap()
         ));
-        let home = root.join("codex");
-        let cwd = root.join("work");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&cwd).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let raw = "VISIBLE_FIXTURE_ANSWER <badge color=\"success\">Ready</badge> `Vec<T>`";
-        let out_file = root.join("last-message.txt");
-        let router = build_router(
-            MockDriver::new(json!({
-                "state":"settled", "chat_id":"chat-native-1", "account_id":"acct-native-1",
-                "remote_head":"head-native-1", "reasoning_summary":"VISIBLE_FIXTURE_SUMMARY",
-                "assistant_text":raw, "test_delay_ms":450,
-                "items":[{"id":"r","kind":"reasoning_summary","text":"VISIBLE_FIXTURE_SUMMARY"},
-                         {"id":"late","kind":"commentary","text":"LATE_PUBLIC_PROGRESS"},
-                         {"id":"final","kind":"answer","text":raw}],
-                "test_snapshots":[{"item_id":"r","kind":"reasoning","text":"VISIBLE_FIXTURE_SUMMARY"},
-                                  {"item_id":"answer:live","kind":"answer","text":"VISIBLE_FIXTURE_DRAFT","committed":false,"streamable":true},
-                                  {"item_id":"late","kind":"commentary","text":"LATE_PUBLIC_PROGRESS"}]
-            })),
-            Default::default(),
-            Default::default(),
-            "fixture-control-token".to_owned(),
-            Arc::new(RwLock::new(None)),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        std::fs::write(
-            home.join("config.toml"),
-            format!(
-                r#"
-model = "fixture-model"
+        for mode in [
+            "final", "normal", "revised", "empty", "partial", "exact", "stopped", "policy",
+            "unknown",
+        ] {
+            let root = root.join(mode);
+            let home = root.join("codex");
+            let cwd = root.join("work");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&cwd).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let raw = "VISIBLE_FIXTURE_ANSWER <badge color=\"success\">Ready</badge> `Vec<T>`";
+            let out_file = root.join("last-message.txt");
+            let driver = MockDriver::new(
+                json!({"test_native_fixture":mode,"test_gap_ms":if mode=="final"{18000}else{0}}),
+            );
+            let router = build_router(
+                driver.clone(),
+                Default::default(),
+                Default::default(),
+                "fixture-control-token".to_owned(),
+                Arc::new(RwLock::new(None)),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            std::fs::write(
+                home.join("config.toml"),
+                format!(
+                    r#"
+model = "fixture-model-thinking"
 model_provider = "chatgpt_desktop"
 approval_policy = "never"
 sandbox_mode = "danger-full-access"
@@ -1583,84 +1623,409 @@ name = "Isolated Provider fixture"
 base_url = "http://{addr}/v1"
 requires_openai_auth = false
 wire_api = "responses"
+stream_idle_timeout_ms = 15000
+request_max_retries = 0
+stream_max_retries = 0
 "#
-            ),
-        )
-        .unwrap();
-        let output = tokio::time::timeout(
-            Duration::from_secs(24),
-            tokio::process::Command::new("codex")
-                .args([
-                    "--no-daemon",
-                    "exec",
-                    "--json",
-                    "-o",
-                    out_file.to_str().unwrap(),
-                    "--skip-git-repo-check",
-                    "-s",
-                    "danger-full-access",
-                    "Run the streaming fixture",
-                ])
-                .current_dir(&cwd)
-                .env("CODEX_HOME", &home)
-                .env("CODEX_DISABLE_UPDATE_PROMPT", "1")
-                .env_remove("CODEX_SHARED_HOME")
-                .env_remove("CODEX_SQLITE_HOME")
-                .env_remove("CODEX_THREAD_ID")
-                .env_remove("CODEX_SHARED_EXTRA_FILES")
-                .kill_on_drop(true)
-                .output(),
+                ),
+            )
+            .unwrap();
+            let mut command = tokio::process::Command::new("codex");
+            command.args([
+                "--no-daemon",
+                "exec",
+                "--json",
+                "-o",
+                out_file.to_str().unwrap(),
+                "--skip-git-repo-check",
+                "-s",
+                "danger-full-access",
+            ]);
+            if mode == "exact" {
+                let schema = root.join("output-schema.json");
+                std::fs::write(&schema,json!({"type":"object","properties":{"literal":{"type":"string"}},"required":["literal"],"additionalProperties":false}).to_string()).unwrap();
+                command.arg("--output-schema").arg(schema);
+            }
+            let output = tokio::time::timeout(
+                Duration::from_secs(35),
+                command
+                    .arg("Run the streaming fixture")
+                    .current_dir(&cwd)
+                    .env("CODEX_HOME", &home)
+                    .env("CODEX_DISABLE_UPDATE_PROMPT", "1")
+                    .env_remove("CODEX_SHARED_HOME")
+                    .env_remove("CODEX_SQLITE_HOME")
+                    .env_remove("CODEX_THREAD_ID")
+                    .env_remove("CODEX_SHARED_EXTRA_FILES")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            server.abort();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let success = matches!(
+                mode,
+                "final" | "normal" | "revised" | "empty" | "partial" | "exact"
+            );
+            assert_eq!(
+                output.status.success(),
+                success,
+                "{mode}: {stderr}\n{stdout}"
+            );
+            let items: Vec<Value> = stdout
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            assert_eq!(
+                driver
+                    .native_fixture_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{mode}: {stdout}"
+            );
+            assert!(
+                !stdout.contains("FIXTURE_PRIVATE_")
+                    && !stdout.contains("FIXTURE_MALFORMED_PRIVATE")
+                    && !stdout.contains("DRAFT_NOT_EXACT")
+            );
+            let expected_rendered = crate::presentation::render_for_codex_tui(raw);
+            let agent_messages: Vec<_> = items
+                .iter()
+                .filter(|v| v["type"] == "item.completed" && v["item"]["type"] == "agent_message")
+                .filter_map(|v| v["item"]["text"].as_str())
+                .collect();
+            let expected = match mode {
+                "final" => vec![
+                    "VISIBLE_FIXTURE_DRAFT",
+                    "LATE_PUBLIC_PROGRESS",
+                    "LATE_PUBLIC_PROGRESS",
+                    expected_rendered.as_str(),
+                ],
+                "normal" | "revised" => vec![
+                    "VISIBLE_FIXTURE_DRAFT",
+                    "LATE_PUBLIC_PROGRESS",
+                    "LATE_PUBLIC_PROGRESS",
+                    expected_rendered.as_str(),
+                    "TRAILING_PUBLIC_PROGRESS",
+                ],
+                "partial" => vec!["PARTIAL_ONLY"],
+                "exact" => vec![
+                    "EXACT_PUBLIC_PROGRESS",
+                    r#"{"literal":"<badge>exact</badge>"}"#,
+                ],
+                _ => vec![],
+            };
+            assert_eq!(agent_messages, expected, "{mode}: {stdout}");
+            if success {
+                assert!(
+                    items.iter().any(|v| v["type"] == "turn.completed"),
+                    "{mode}: {stdout}"
+                );
+                // Official 0.174 exec chooses the last agent message from the
+                // completed turn, not necessarily the final-answer phase.
+                let cli_out = std::fs::read_to_string(&out_file).unwrap();
+                assert_eq!(
+                    cli_out.strip_suffix('\n').unwrap_or(&cli_out),
+                    expected.last().copied().unwrap_or(""),
+                    "{mode}: native -o bytes"
+                );
+            } else {
+                assert!(
+                    items.iter().any(|v| v["type"] == "turn.failed"),
+                    "{mode}: {stdout}"
+                );
+                let code = match mode {
+                    "stopped" => "ChatGPT generation was stopped",
+                    "policy" => "Synthetic native refusal",
+                    _ => "completion_outcome_unknown",
+                };
+                assert!(stdout.contains(code), "{mode}: {stdout}");
+            }
+            if matches!(mode, "normal" | "final" | "revised") {
+                let reasons: Vec<_> = items
+                    .iter()
+                    .filter(|v| v["type"] == "item.completed" && v["item"]["type"] == "reasoning")
+                    .filter_map(|v| v["item"]["text"].as_str())
+                    .collect();
+                assert_eq!(
+                    reasons,
+                    [
+                        "VISIBLE_FIXTURE_SUMMARY",
+                        "Running TermuxFixture.no_effect\nFailed TermuxFixture.no_effect"
+                    ],
+                    "{stdout}"
+                );
+                let sessions = std::process::Command::new("rg")
+                    .args(["-l", "VISIBLE_FIXTURE_SUMMARY"])
+                    .arg(home.join("sessions"))
+                    .output()
+                    .unwrap();
+                let logs = String::from_utf8(sessions.stdout).unwrap();
+                assert!(logs.lines().any(|path| std::fs::read_to_string(path)
+                    .is_ok_and(|log| log.contains("VISIBLE_FIXTURE_ANSWER")
+                        && log.contains("VISIBLE_FIXTURE_SUMMARY"))));
+            }
+            eprintln!("official 0.174 local fixture mode={mode}: status={} Native sends=1 agent_messages={} terminal={}",output.status,agent_messages.len(),if success{"completed"}else{"failed"});
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Node.js for the actual Page Driver producer fixture"]
+    async fn a5_page_driver_cdp_responses_wire_contract() {
+        use std::sync::atomic::Ordering;
+        let history = config::HistoryConfig {
+            auto_project: false,
+            ..Default::default()
+        };
+        let fixture = |mode| MockDriver::new(json!({"test_native_fixture":mode}));
+        let body = |stream| json!({"input":[{"role":"user","content":"First fixture input"}],"stream":stream});
+        let parse = |bytes: &[u8]| -> Vec<Value> {
+            std::str::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .filter_map(|line| {
+                    line.strip_prefix("data: ")
+                        .map(|data| serde_json::from_str(data).unwrap())
+                })
+                .collect()
+        };
+        for mode in ["normal", "revised", "exact"] {
+            let driver = fixture(mode);
+            let request = |stream| {
+                let mut request = body(stream);
+                if mode == "exact" {
+                    request["text"] = json!({"format":{"type":"json_object"}});
+                }
+                request
+            };
+            let response = crate::responses::handle_responses(
+                driver.clone(),
+                &Default::default(),
+                &history,
+                Arc::new(Default::default()),
+                Some("wire-sse".into()),
+                request(true),
+            )
+            .await
+            .unwrap();
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let events = parse(&bytes);
+            let mut active: Option<Value> = None;
+            let mut done = vec![];
+            for (seq, event) in events.iter().enumerate() {
+                assert_eq!(event["sequence_number"], seq, "{event}");
+                match event["type"].as_str().unwrap() {
+                    "response.output_item.added" => {
+                        assert!(active.is_none(), "{event}");
+                        assert_eq!(event["output_index"], done.len());
+                        active = Some(event["item"].clone());
+                    }
+                    "response.output_item.done" => {
+                        let start = active.take().unwrap();
+                        assert_eq!(event["output_index"], done.len());
+                        for field in ["id", "type", "phase"] {
+                            assert_eq!(event["item"][field], start[field]);
+                        }
+                        done.push(event["item"].clone());
+                    }
+                    _ if event.get("item_id").is_some() => {
+                        assert_eq!(event["item_id"], active.as_ref().unwrap()["id"]);
+                        assert_eq!(event["output_index"], done.len());
+                    }
+                    _ => {}
+                }
+            }
+            assert!(active.is_none());
+            let last = events.last().unwrap();
+            assert_eq!(last["type"], "response.completed");
+            assert_eq!(last["response"]["end_turn"], true);
+            assert_eq!(last["response"]["output"], json!(done));
+            if mode == "exact" {
+                assert_eq!(done.len(), 2);
+                for (item, (phase, text)) in done.iter().zip([
+                    ("commentary", "EXACT_PUBLIC_PROGRESS"),
+                    ("final_answer", r#"{"literal":"<badge>exact</badge>"}"#),
+                ]) {
+                    assert_eq!(item["phase"], phase);
+                    assert_eq!(item["content"][0]["text"], text);
+                }
+                assert!(!String::from_utf8_lossy(&bytes).contains("DRAFT_NOT_EXACT"));
+            } else {
+                assert_eq!(
+                    done.iter()
+                        .map(|v| (
+                            v["type"].as_str().unwrap(),
+                            v["phase"].as_str().unwrap_or("")
+                        ))
+                        .collect::<Vec<_>>(),
+                    [
+                        ("reasoning", ""),
+                        ("message", "partial_answer"),
+                        ("reasoning", ""),
+                        ("message", "commentary"),
+                        ("message", "commentary"),
+                        ("message", "final_answer"),
+                        ("message", "commentary")
+                    ]
+                );
+                assert_eq!(done[1]["content"][0]["text"], "VISIBLE_FIXTURE_DRAFT");
+                assert_eq!(done[3]["content"][0]["text"], "LATE_PUBLIC_PROGRESS");
+                assert_eq!(done[3]["content"], done[4]["content"]);
+                assert_ne!(done[3]["id"], done[4]["id"]);
+                assert_eq!(
+                    done[5]["content"][0]["text"],
+                    crate::presentation::render_for_codex_tui(
+                        "VISIBLE_FIXTURE_ANSWER <badge color=\"success\">Ready</badge> `Vec<T>`"
+                    )
+                );
+                assert_eq!(done[6]["content"][0]["text"], "TRAILING_PUBLIC_PROGRESS");
+            }
+            assert!(!String::from_utf8_lossy(&bytes).contains("FIXTURE_PRIVATE_"));
+            let response = crate::responses::handle_responses(
+                driver.clone(),
+                &Default::default(),
+                &history,
+                Arc::new(Default::default()),
+                Some("wire-json".into()),
+                request(false),
+            )
+            .await
+            .unwrap();
+            let val: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            let items = val["output"].as_array().unwrap();
+            // The same-source revision has already emitted a live partial item;
+            // the terminal snapshot retains only its later final projection.
+            let mut surviving = done;
+            if mode == "revised" {
+                // Without the superseded partial, the two adjacent reasoning
+                // items share one wire item, preserving every summary part.
+                let tool_progress = surviving.remove(2);
+                surviving.remove(1);
+                surviving[0]["summary"]
+                    .as_array_mut()
+                    .unwrap()
+                    .extend(tool_progress["summary"].as_array().unwrap().iter().cloned());
+            }
+            assert_eq!(items.len(), surviving.len(), "{mode}: {items:?}");
+            for (a, b) in items.iter().zip(surviving) {
+                for field in ["type", "phase", "content", "summary"] {
+                    assert_eq!(a[field], b[field], "{mode}: {field}");
+                }
+            }
+            assert_eq!(driver.native_fixture_calls.load(Ordering::SeqCst), 2);
+        }
+        for (mode, code, pending) in [
+            ("stopped", "chatgpt_generation_stopped", false),
+            ("policy", "content_policy_violation", true),
+            ("unknown", "chatgpt_driver_failed", true),
+            ("conflict", "chatgpt_driver_failed", true),
+        ] {
+            let driver = fixture(mode);
+            let threads = Arc::new(crate::session::ResponseThreadMap::default());
+            let response = crate::responses::handle_responses(
+                driver.clone(),
+                &Default::default(),
+                &history,
+                threads.clone(),
+                Some("wire-error".into()),
+                body(true),
+            )
+            .await
+            .unwrap();
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let events = parse(&bytes);
+            let terminal = events.last().unwrap();
+            assert_eq!(terminal["type"], "response.failed", "{mode}: {terminal}");
+            assert_eq!(
+                terminal["response"]["error"]["code"], code,
+                "{mode}: {terminal}"
+            );
+            assert!(!events.iter().any(|v| v["type"] == "response.completed"));
+            assert!(!String::from_utf8_lossy(&bytes).contains("FIXTURE_PRIVATE_"));
+            let row = threads.get("session:wire-error").unwrap();
+            assert_eq!(row.sending.is_some(), pending, "{mode}");
+            if let Some(send) = row.sending {
+                assert!(send.admitted);
+                assert_eq!(send.chat_id.as_deref(), Some("chat-native-1"));
+            } else {
+                assert!(row.native.unwrap().output_unavailable);
+            }
+            assert_eq!(driver.native_fixture_calls.load(Ordering::SeqCst), 1);
+        }
+        let driver = fixture("empty");
+        let threads = Arc::new(crate::session::ResponseThreadMap::default());
+        let response = crate::responses::handle_responses(
+            driver.clone(),
+            &Default::default(),
+            &history,
+            threads.clone(),
+            Some("wire-empty".into()),
+            body(false),
         )
         .await
-        .unwrap()
         .unwrap();
-        server.abort();
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(output.status.success(), "{stderr}\n{stdout}");
-        let items: Vec<Value> = stdout
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-        assert!(
-            items.iter().any(|v| v["type"] == "item.completed"
-                && v["item"]["type"] == "reasoning"
-                && v["item"]["text"] == "VISIBLE_FIXTURE_SUMMARY"),
-            "{stdout}"
+        let val: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(val["output"], json!([]));
+        let entry = threads.get("session:wire-empty").unwrap();
+        assert!(entry.sending.is_none());
+        let binding = entry.native.unwrap();
+        assert!(binding.remote_head.is_none());
+        let replay = crate::responses::handle_responses(
+            driver.clone(),
+            &Default::default(),
+            &history,
+            threads.clone(),
+            Some("wire-empty".into()),
+            body(false),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(replay.code, "response_input_already_sent");
+        assert_eq!(driver.native_fixture_calls.load(Ordering::SeqCst), 1);
+        let mut next = body(false);
+        next["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"Second fixture input"}));
+        let response = crate::responses::handle_responses(
+            driver.clone(),
+            &Default::default(),
+            &history,
+            threads.clone(),
+            Some("wire-empty".into()),
+            next,
+        )
+        .await
+        .unwrap();
+        let val: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(val["output"], json!([]));
+        let sent = driver.last_send.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            sent["native_candidate"]["previous_origin"]["user_message_id"],
+            json!(binding.user_message_id)
         );
-        let expected_rendered = crate::presentation::render_for_codex_tui(raw);
-        let agent_messages: Vec<_> = items
+        assert_eq!(
+            sent["native_candidate"]["previous_origin"]["parent_message_id"],
+            json!(binding.parent_message_id)
+        );
+        let messages = sent["native_candidate"]["messages"].as_array().unwrap();
+        assert_eq!(messages.iter().filter(|m| m["role"] == "user").count(), 1);
+        assert!(messages
             .iter()
-            .filter(|v| v["type"] == "item.completed" && v["item"]["type"] == "agent_message")
-            .filter_map(|v| v["item"]["text"].as_str())
-            .collect();
-        assert_eq!(
-            agent_messages,
-            [
-                "VISIBLE_FIXTURE_DRAFT",
-                "LATE_PUBLIC_PROGRESS",
-                expected_rendered.as_str(),
-            ],
-            "{stdout}"
-        );
-        let cli_out = std::fs::read_to_string(&out_file).unwrap();
-        assert_eq!(
-            cli_out.strip_suffix('\n').unwrap_or(&cli_out),
-            expected_rendered,
-            "CLI -o file bytes must match rendered final answer"
-        );
-        let sessions = std::process::Command::new("rg")
-            .args(["-l", "VISIBLE_FIXTURE_SUMMARY"])
-            .arg(home.join("sessions"))
-            .output()
-            .unwrap();
-        let logs = String::from_utf8(sessions.stdout).unwrap();
-        assert!(logs
-            .lines()
-            .any(|path| std::fs::read_to_string(path).is_ok_and(|log| {
-                log.contains("VISIBLE_FIXTURE_ANSWER") && log.contains("VISIBLE_FIXTURE_SUMMARY")
-            })));
-        std::fs::remove_dir_all(root).unwrap();
+            .any(|m| m["parts"][0] == "Second fixture input"));
+        assert_eq!(driver.native_fixture_calls.load(Ordering::SeqCst), 2);
+        assert!(threads.get("session:wire-empty").unwrap().sending.is_none());
     }
 
     #[tokio::test]
@@ -1865,6 +2230,7 @@ wire_api = "responses"
             catalog_status_override: None,
             project_list_calls: std::sync::atomic::AtomicUsize::new(0),
             project_create_calls: std::sync::atomic::AtomicUsize::new(0),
+            native_fixture_calls: std::sync::atomic::AtomicUsize::new(0),
         });
         let router = build_router(
             driver,
@@ -2637,7 +3003,7 @@ wire_api = "responses"
             .count();
         assert_eq!(
             fc_count, 0,
-            "MCP single-turn mode never emits client function_calls"
+            "native Responses dispatch never emits client function_calls"
         );
 
         // Compare stream=true output vs stream=false output structurally (modulo unique item IDs).
@@ -3069,7 +3435,7 @@ wire_api = "responses"
             project_id: Some("g-p-revised".into()),
             ..Default::default()
         };
-        let body = json!({"stream":true,"input":[{"role":"user","content":"Submit once"}]});
+        let body = json!({"stream":true,"text":{"format":{"type":"json_object"}},"input":[{"role":"user","content":"Submit once"}]});
         let response = crate::responses::handle_responses(
             driver.clone(),
             &Default::default(),
@@ -3087,7 +3453,7 @@ wire_api = "responses"
             .filter_map(|line| line.strip_prefix("data: "))
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert!(events.iter().any(|e| e["delta"] == "Original"));
+        assert!(!events.iter().any(|e| e["delta"] == "Original"));
         assert!(!events.iter().any(|e| e["type"] == "response.completed"));
         let failed: Vec<_> = events
             .iter()
@@ -3313,11 +3679,14 @@ wire_api = "responses"
             .find(|ev| ev["type"] == "response.completed")
             .unwrap()["response"]
             .clone();
-        let projected = response["output"][0]["content"][0]["text"]
-            .as_str()
-            .unwrap();
+        let output = response["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["phase"], "partial_answer");
+        assert_eq!(output[0]["content"][0]["text"], "Provisional result");
+        assert_eq!(output[1]["phase"], "final_answer");
+        let projected = output[1]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(projected, crate::presentation::render_for_codex_tui(raw));
         assert!(projected.contains("Ready") && !projected.contains("<badge"));
-        assert!(projected.starts_with("Provisional result\n\nRemote reply was revised."));
         assert_ne!(projected, raw);
         let mut input = vec![user];
         input.extend(response["output"].as_array().unwrap().iter().cloned());
@@ -3347,28 +3716,28 @@ wire_api = "responses"
 
     #[tokio::test]
     async fn projection_fallback_and_omission_commit_the_delivered_core_prefix() {
-        for (raw, snapshot, phase, text, stream) in [
+        for (raw, snapshot, partial, final_text, stream) in [
             (
                 "<MemoryCite id='private'/>",
                 "Original",
-                "commentary",
                 "Original",
+                "",
                 true,
             ),
             ("<MemoryCite id='private'/>", "", "", "", false),
             ("<MemoryCite id='private'/>", "", "", "", true),
-            ("Draft continues", "Draft", "final_answer", "Draft continues", true),
+            ("Draft continues", "Draft", "Draft continues", "Draft continues", true),
             (
                 "Stable <box audit-panic><text>한국어 {user.secret}</text></box><MemoryCite>private citation</MemoryCite><FileCite>private file</FileCite><Cite>private source</Cite><FollowUp>private followup</FollowUp> after",
                 "Stable ",
-                "final_answer",
+                "Stable ",
                 "Stable 한국어  after",
                 true,
             ),
             (
                 "Stable <box audit-panic><b\0adge>OK</badge> <Chart content={{\n\nFollowing prose.",
                 "Stable ",
-                "final_answer",
+                "Stable ",
                 "Stable OK \n\nFollowing prose.",
                 true,
             ),
@@ -3430,25 +3799,25 @@ wire_api = "responses"
                 assert_eq!(completed["response"]["output"], json!(done));
                 if snapshot == "Draft" {
                     let added: Vec<_> = events.iter().filter(|event| event["type"] == "response.output_item.added").collect();
-                    assert_eq!(added.len(), 1);
-                    assert_eq!(added[0]["item"]["phase"], "final_answer");
+                    assert_eq!(added.len(), 2);
+                    assert_eq!(added[0]["item"]["phase"], "partial_answer");
+                    assert_eq!(added[1]["item"]["phase"], "final_answer");
                     let deltas: Vec<_> = events.iter().filter(|event| event["type"] == "response.output_text.delta").map(|event| event["delta"].as_str().unwrap()).collect();
-                    assert_eq!(deltas, ["Draft", " continues"]);
+                    assert_eq!(deltas, ["Draft", " continues", "Draft continues"]);
                 }
                 completed["response"].clone()
             } else {
                 serde_json::from_str(body).unwrap()
             };
             let delivered = completed["output"].as_array().unwrap();
-            let expected = if phase.is_empty() {
-                assert!(delivered.is_empty());
-                vec![]
-            } else {
-                assert_eq!(delivered.len(), 1, "{body}");
-                assert_eq!(delivered[0]["phase"], phase, "{body}");
-                assert_eq!(delivered[0]["content"][0]["text"], text, "{body}");
-                vec![json!({"type":"message","role":"assistant","phase":phase,"parts":[text]})]
-            };
+            let expected: Vec<_> = [("partial_answer",partial),("final_answer",final_text)]
+                .into_iter().filter(|(_,text)| !text.is_empty())
+                .map(|(phase,text)| json!({"type":"message","role":"assistant","phase":phase,"parts":[text]})).collect();
+            assert_eq!(delivered.len(), expected.len(), "{body}");
+            for (item,want) in delivered.iter().zip(&expected) {
+                assert_eq!(item["phase"],want["phase"],"{body}");
+                assert_eq!(item["content"][0]["text"],want["parts"][0],"{body}");
+            }
             let entry = threads.get("session:empty-projection").unwrap();
             assert!(entry.sending.is_none());
             assert_eq!(entry.chat_id, "conv-projected");
@@ -3554,7 +3923,7 @@ wire_api = "responses"
     }
 
     #[tokio::test(start_paused = true)]
-    async fn delivery_deadline_preserves_cdp_identity_queued_after_owner_poll() {
+    async fn delivery_deadline_preserves_cdp_identity_for_recovery_after_timeout() {
         let root = std::env::temp_dir().join(format!(
             "deadline-identity-{}",
             config::random_hex(8).unwrap()
@@ -3596,6 +3965,38 @@ wire_api = "responses"
         assert!(pending.admitted);
         assert_eq!(pending.parent.as_deref(), Some("actual-parent"));
         assert_eq!(pending.chat_id.as_deref(), Some("exact-deadline-chat"));
+        let origin = json!({
+            "lane_id":pending.lane_id, "chat_id":"exact-deadline-chat", "account_id":"fixture-account",
+            "project_id":null, "user_message_id":pending.user_message_id, "parent_message_id":"actual-parent",
+            "fresh_chat":true
+        });
+        let mut proof = origin.clone();
+        proof["state"] = json!("settled");
+        proof["remote_head"] = json!("recovered-head");
+        proof["assistant_text"] = json!("original result");
+        let driver = MockDriver::new(json!({"test_observation":proof}));
+        let reopened = Arc::new(reopened);
+        let replay = crate::responses::handle_responses(
+            driver.clone(),
+            &Default::default(),
+            &Default::default(),
+            reopened.clone(),
+            Some("deadline-cdp".into()),
+            json!({"input":"synthetic identity test","stream":false}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(replay.code, "response_input_already_sent");
+        assert_eq!(driver.last_observe.lock().unwrap().as_ref(), Some(&origin));
+        assert!(driver.last_send.lock().unwrap().is_none());
+        drop(reopened);
+        let reopened = crate::session::ResponseThreadMap::open(&root).unwrap();
+        let row = reopened.get(key).unwrap();
+        assert!(row.sending.is_none());
+        let binding = row.native.unwrap();
+        assert_eq!(binding.response_id, pending.lane_id);
+        assert_eq!(binding.remote_head.as_deref(), Some("recovered-head"));
+        assert!(binding.output_unavailable);
         drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3689,6 +4090,11 @@ wire_api = "responses"
                 "chatgpt_stream_idle",
             ),
             (
+                Duration::from_secs(25),
+                Duration::from_secs(25),
+                "chatgpt_stream_idle",
+            ),
+            (
                 crate::stream::SSE_LIMIT,
                 crate::stream::SSE_LIMIT + Duration::from_secs(1),
                 "chatgpt_stream_limit",
@@ -3721,6 +4127,27 @@ wire_api = "responses"
             .unwrap();
             assert!(raw.contains("response.failed"), "got: {raw}");
             assert!(raw.contains(code), "got: {raw}");
+            if deadline == Duration::from_secs(25) {
+                let frames: Vec<Value> = raw
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(frames.len(), 5);
+                for (index, frame) in frames.iter().enumerate() {
+                    assert_eq!(frame["sequence_number"], index);
+                    assert_eq!(frame["response"]["id"], frames[0]["response"]["id"]);
+                    assert_eq!(frame["response"]["output"], json!([]));
+                    assert_eq!(
+                        frame["type"],
+                        match index {
+                            0 => "response.created",
+                            4 => "response.failed",
+                            _ => "response.in_progress",
+                        }
+                    );
+                }
+            }
             assert!(threads
                 .get("session:idle-fixture")
                 .unwrap()

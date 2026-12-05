@@ -9,14 +9,14 @@ mod session;
 
 use crate::launcher::{run_launcher, run_provider_command, run_switch_command};
 use crate::notify::{
-    config_toml_has_stop_notify, deliver_notification, format_notification,
-    list_configured_hooks_json_events, load_notify_config, read_event_payload, save_notify_config,
-    sync_config_toml_stop_notify, sync_hooks_json, validate_backend, validate_event_name,
+    apply_notify_config, config_toml_has_stop_notify, deliver_notification, format_notification,
+    list_configured_hooks_json_events, load_notify_config, read_event_payload, validate_backend,
+    validate_event_name,
 };
 use crate::paths::ExtPaths;
 use crate::profiles::{
     create_profile, delete_profile, effective_current_profile, list_profiles, read_default_profile,
-    rename_profile, resolve_default_target, resolve_profile, write_default_profile,
+    rename_profile, resolve_default_target, resolve_profile, write_default_profile, ProfileTarget,
 };
 use crate::session::list_live_sessions;
 use serde_json::json;
@@ -32,10 +32,12 @@ fn print_usage() {
          \x20 cdx use <ACCOUNT> [TID] [--wait] [--session PID]\n\
          \x20                                           Switch to or launch account (works inside TUI via !cdx use)\n\
          \x20 cdx use <ACCOUNT> [CODEX_ARGS...]         Launch Codex with args in named OpenAI OAuth profile\n\
+         \x20 cdx use <ACCOUNT> -- [CODEX_ARGS...]      Open a separate Codex session\n\
          \x20 cdx provider <openai|NAME> [--session PID]\n\
          \x20                                           Switch provider on ~/.codex (new thread; works via !cdx provider)\n\
          \x20 cdx chat <CHAT_ID> [--prompt TEXT] [--model M] [--effort E] [--no-launch]\n\
          \x20                                           Attach/resume a ChatGPT chat in Codex TUI\n\
+         \x20                                           --no-launch skips the TUI. --prompt can bind and start a turn.\n\
          \x20 cdx profile <list|current|create|rename|delete|default> [...]\n\
          \x20                                           Manage OpenAI OAuth account profiles\n\
          \x20 cdx notify <show|set|test|emit> [...]     Configure/emit Termux:API notifications\n\
@@ -71,17 +73,20 @@ fn run_profile_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
             } else {
                 for p in &items {
                     let star = if p.is_default { "*" } else { " " };
-                    let auth = if p.has_auth { "auth" } else { "no-auth" };
+                    let auth = if p.has_auth { "present" } else { "absent" };
                     let daemon = match p.daemon_pid {
                         Some(pid) => format!("{} (pid {})", p.daemon_status, pid),
                         None => p.daemon_status.clone(),
                     };
-                    println!("{star} {:<16} {:<8} {}", p.name, auth, daemon);
+                    println!("{star} {:<16} auth.json={auth:<7} daemon={daemon}", p.name);
                 }
             }
             Ok(0)
         }
         "current" => {
+            if !rest.is_empty() {
+                return Err("usage: cdx profile current".to_owned());
+            }
             println!("{}", effective_current_profile(paths)?);
             Ok(0)
         }
@@ -121,12 +126,20 @@ fn run_profile_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
                 return Err("usage: cdx profile delete <NAME> [--yes]".to_owned());
             };
             if !yes {
+                let target = resolve_profile(paths, name)?;
+                if target == ProfileTarget::Default {
+                    return Err("cannot delete the built-in 'default' profile".to_owned());
+                }
                 if !io::stdin().is_terminal() {
                     return Err(format!(
                         "refusing non-interactive delete of '{name}' without --yes"
                     ));
                 }
-                eprint!("Delete profile '{name}' and its auth.json? [y/N]: ");
+                eprint!(
+                    "Permanently delete profile '{}' and all files in {}? [y/N]: ",
+                    target.name(),
+                    paths.profiles_dir.join(target.name()).display()
+                );
                 let _ = io::stderr().flush();
                 let mut answer = String::new();
                 let _ = io::stdin().read_line(&mut answer);
@@ -165,6 +178,13 @@ fn run_profile_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     }
 }
 
+fn parse_optional_flag(args: &[String], flag: &str, command: &str) -> Result<bool, String> {
+    if let Some(unknown) = args.iter().find(|arg| arg.as_str() != flag) {
+        return Err(format!("unknown argument for {command}: {unknown}"));
+    }
+    Ok(!args.is_empty())
+}
+
 fn run_notify_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err("usage: cdx notify <show|set|test|emit>".to_owned());
@@ -175,7 +195,7 @@ fn run_notify_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
 
     match sub {
         "show" => {
-            let as_json = rest.iter().any(|a| a == "--json");
+            let as_json = parse_optional_flag(rest, "--json", "notify show")?;
             let cfg = load_notify_config(paths)?;
             let stop_configured = config_toml_has_stop_notify(&config_toml)?;
             let hook_events = list_configured_hooks_json_events(&hooks_json)?;
@@ -257,19 +277,7 @@ fn run_notify_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
                     other => return Err(format!("unknown option for notify set: {other}")),
                 }
             }
-            let stop_enabled = cfg.enabled && cfg.events.iter().any(|e| e == "Stop");
-            sync_config_toml_stop_notify(&config_toml, stop_enabled)?;
-            let extra_events: Vec<String> = if cfg.enabled {
-                cfg.events
-                    .iter()
-                    .filter(|e| e.as_str() != "Stop")
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let wrote_hooks = sync_hooks_json(&hooks_json, &extra_events)?;
-            save_notify_config(paths, &cfg)?;
+            let extra_hooks_enabled = apply_notify_config(paths, &cfg)?;
             println!(
                 "notify updated (enabled={}, backend={}, events={})",
                 cfg.enabled,
@@ -280,15 +288,13 @@ fn run_notify_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
                     cfg.events.join(",")
                 }
             );
-            if wrote_hooks && !extra_events.is_empty() {
-                println!(
-                    "note: extra events in ~/.codex/hooks.json require a one-time hook trust approval in Codex 0.171.0+."
-                );
+            if extra_hooks_enabled {
+                println!("Review the notification hooks in Codex if a trust prompt appears.");
             }
             Ok(0)
         }
         "test" => {
-            let dry_run = rest.iter().any(|a| a == "--dry-run");
+            let dry_run = parse_optional_flag(rest, "--dry-run", "notify test")?;
             let cfg = load_notify_config(paths)?;
             deliver_notification(
                 paths,
@@ -296,7 +302,7 @@ fn run_notify_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
                 &cfg.group,
                 "Test",
                 "Codex — Test",
-                "codex-ext Termux:API notification test succeeded.",
+                "This is a test notification.",
                 dry_run,
             )?;
             Ok(0)
@@ -308,10 +314,14 @@ fn run_notify_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
             for a in rest {
                 if a == "--dry-run" {
                     dry_run = true;
+                } else if a.starts_with("--") {
+                    return Err(format!("unknown option for notify emit: {a}"));
                 } else if event.is_none() {
                     event = Some(a.as_str());
                 } else if payload_arg.is_none() {
                     payload_arg = Some(a.as_str());
+                } else {
+                    return Err("usage: cdx notify emit [EVENT] [JSON] [--dry-run]".to_owned());
                 }
             }
             let event = event.unwrap_or("Stop");
@@ -345,7 +355,7 @@ fn run_notify_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
 }
 
 fn run_status_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
-    let as_json = args.iter().any(|a| a == "--json");
+    let as_json = parse_optional_flag(args, "--json", "status")?;
     let profiles = list_profiles(paths, true)?;
     let sessions = list_live_sessions(paths)?;
     let notify = load_notify_config(paths)?;
@@ -375,9 +385,10 @@ fn run_status_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
         println!("profiles ({}):", profiles.len());
         for p in &profiles {
             let star = if p.is_default { "*" } else { " " };
+            let auth = if p.has_auth { "present" } else { "absent" };
             println!(
-                "  {star} {:<16} auth={:<5} daemon={}",
-                p.name, p.has_auth, p.daemon_status
+                "  {star} {:<16} auth.json={auth:<7} daemon={}",
+                p.name, p.daemon_status
             );
         }
         println!("live cdx sessions ({}):", sessions.len());

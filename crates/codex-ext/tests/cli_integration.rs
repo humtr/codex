@@ -199,12 +199,29 @@ fn multi_window_disambiguation_and_provider_switch_end_to_end() {
 
 #[test]
 fn busy_daemon_blocks_unrelated_switch_and_defers_the_callers_own_switch() {
-    exercise_deferred_handoff(["use", "szob"], "resume active-tid-42");
+    exercise_deferred_handoff(
+        &["use", "szob"],
+        "resume active-tid-42",
+        "Switch to 'szob' requested.\n",
+    );
+}
+
+#[test]
+fn explicit_wait_reports_other_active_conversations() {
+    exercise_deferred_handoff(
+        &["use", "szob", "--wait"],
+        "resume active-tid-42",
+        "Switch to 'szob' requested. Waiting for 2 active conversations on 'default' to become idle.\n",
+    );
 }
 
 #[test]
 fn provider_handoff_waits_for_its_shell_turn_and_leaves_the_daemon_running() {
-    exercise_deferred_handoff(["provider", "chatgpt"], "-p chatgpt");
+    exercise_deferred_handoff(
+        &["provider", "chatgpt"],
+        "-p chatgpt",
+        "Provider switch to 'chatgpt' requested.\n",
+    );
 }
 
 #[test]
@@ -219,7 +236,7 @@ fn queued_handoff_survives_the_tui_exiting_before_the_launcher_reads_it() {
         format!(
             concat!(
                 "#!/bin/sh\n",
-                "if [ \"$1\" = resume ]; then printf '%s\\n' \"$*\" > '{}'; exit 0; fi\n",
+                "if [ \"$1\" = resume ]; then printf '%s\\n' \"$*\" > '{}'; exit 43; fi\n",
                 "echo $$ > '{}'\n",
                 "for i in $(seq 100); do [ -f '{}' ] && exit 0; sleep 0.05; done\n",
             ),
@@ -247,7 +264,7 @@ fn queued_handoff_survives_the_tui_exiting_before_the_launcher_reads_it() {
         .unwrap()
         .status
         .success());
-    let mut launcher = command().stderr(Stdio::null()).spawn().unwrap();
+    let launcher = command().stderr(Stdio::piped()).spawn().unwrap();
     let pid = launcher.id() as libc::pid_t;
     let end = std::time::Instant::now() + Duration::from_secs(3);
     let child = loop {
@@ -279,9 +296,13 @@ fn queued_handoff_survives_the_tui_exiting_before_the_launcher_reads_it() {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
-    let status = launcher.wait().unwrap();
-    assert!(released.is_ok() && child_exited && status.success());
-    assert!(queued.unwrap().status.success());
+    let launcher = launcher.wait_with_output().unwrap();
+    assert!(released.is_ok() && child_exited);
+    assert_eq!(launcher.status.code(), Some(43));
+    assert!(launcher.stderr.is_empty());
+    let queued = queued.unwrap();
+    assert!(queued.status.success());
+    assert_eq!(queued.stdout, b"Switch to 'fixture' requested.\n");
     let competing = competing.unwrap();
     assert!(!competing.status.success());
     assert!(String::from_utf8_lossy(&competing.stderr).contains("already pending"));
@@ -292,7 +313,7 @@ fn queued_handoff_survives_the_tui_exiting_before_the_launcher_reads_it() {
     fs::remove_dir_all(root).unwrap();
 }
 
-fn exercise_deferred_handoff(args: [&str; 2], expected_codex_args: &str) {
+fn exercise_deferred_handoff(args: &[&str], expected_codex_args: &str, expected_ack: &str) {
     let root = temp_root("cdx-busy");
     let work = root.join("work");
     let tmp = root.join("tmp");
@@ -418,7 +439,7 @@ fn exercise_deferred_handoff(args: [&str; 2], expected_codex_args: &str) {
         .status()
         .unwrap();
 
-    let run_switch = |caller: &str| {
+    let run_switch = |caller: &str, args: &[&str]| {
         let mut command = Command::new(ext_bin());
         command
             .args(args)
@@ -431,7 +452,7 @@ fn exercise_deferred_handoff(args: [&str; 2], expected_codex_args: &str) {
             .env("CODEX_THREAD_ID", caller);
         command.output().unwrap()
     };
-    let unmanaged = run_switch("active-tid-42");
+    let unmanaged = run_switch("active-tid-42", args);
     assert_eq!(unmanaged.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&unmanaged.stderr).contains("no cdx launcher"));
 
@@ -449,16 +470,16 @@ fn exercise_deferred_handoff(args: [&str; 2], expected_codex_args: &str) {
     let sessions = root.join(".local/state/codex/ext/sessions");
     let _ = wait_for_session_count(&sessions, 1);
 
-    let sw = run_switch("another-thread");
+    let sw = run_switch("another-thread", &args[..2]);
     assert_eq!(sw.status.code(), Some(1));
     let err = String::from_utf8_lossy(&sw.stderr);
     assert!(err.contains("active-tid-42"), "{err}");
 
     concurrent_turn.store(true, Ordering::Release);
-    let blocked = run_switch("active-tid-42");
+    let blocked = run_switch("active-tid-42", &args[..2]);
     assert_eq!(blocked.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("other-active-tid"));
-    concurrent_turn.store(false, Ordering::Release);
+    concurrent_turn.store(args.contains(&"--wait"), Ordering::Release);
 
     if args[0] == "provider" {
         let record_path = sessions.join(format!("{}.json", win.id()));
@@ -469,7 +490,7 @@ fn exercise_deferred_handoff(args: [&str; 2], expected_codex_args: &str) {
             .unwrap()
             .remove("deferred_provider_switch");
         fs::write(&record_path, legacy.to_string()).unwrap();
-        let rejected = run_switch("active-tid-42");
+        let rejected = run_switch("active-tid-42", args);
         assert_eq!(rejected.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("older cdx launcher"));
         assert!(win.try_wait().unwrap().is_none());
@@ -479,9 +500,9 @@ fn exercise_deferred_handoff(args: [&str; 2], expected_codex_args: &str) {
         fs::write(&record_path, original).unwrap();
     }
 
-    let queued = run_switch("active-tid-42");
+    let queued = run_switch("active-tid-42", args);
     assert!(queued.status.success(), "{:?}", queued);
-    assert!(String::from_utf8_lossy(&queued.stdout).contains("queued"));
+    assert_eq!(String::from_utf8_lossy(&queued.stdout), expected_ack);
     thread::sleep(Duration::from_millis(350));
     assert!(win.try_wait().unwrap().is_none());
     assert!(!fs::read_to_string(&trace)
@@ -552,7 +573,7 @@ fn notify_set_show_and_emit_dry_run_work_for_stop_and_hooks_json() {
     );
     let out = String::from_utf8_lossy(&r_set.stdout);
     assert!(
-        out.contains("hooks.json require a one-time hook trust approval"),
+        out.contains("Review the notification hooks in Codex if a trust prompt appears."),
         "{out}"
     );
 
@@ -647,6 +668,40 @@ fn notify_stop_conflict_preserves_command_and_preferences() {
     assert_eq!(fs::read_to_string(&config).unwrap(), managed);
     assert!(run(&["notify", "set", "--disable"]).status.success());
     assert!(!fs::read_to_string(&config).unwrap().contains("notify"));
+
+    let config_before = fs::read(&config).unwrap();
+    let prefs_before = fs::read(&prefs).unwrap();
+    fs::write(&hooks, "invalid-json").unwrap();
+    let failed = run(&[
+        "notify",
+        "set",
+        "--enable",
+        "--events",
+        "Stop,PermissionRequest",
+    ]);
+    assert_eq!(failed.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("cannot parse"));
+    assert_eq!(fs::read(&config).unwrap(), config_before);
+    assert_eq!(fs::read(&prefs).unwrap(), prefs_before);
+    assert_eq!(fs::read_to_string(&hooks).unwrap(), "invalid-json");
+
+    let preview = run(&["notify", "test", "--dry-run"]);
+    assert!(preview.status.success());
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview["body"], "This is a test notification.");
+
+    for args in [
+        &["status", "--typo"][..],
+        &["profile", "current", "--typo"],
+        &["notify", "show", "--typo"],
+        &["notify", "test", "--dry-run", "--typo"],
+        &["notify", "emit", "Stop", "{}", "extra", "--dry-run"],
+    ] {
+        let failed = run(args);
+        assert_eq!(failed.status.code(), Some(2), "{args:?}");
+        assert!(failed.stdout.is_empty());
+        assert!(!failed.stderr.is_empty());
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -730,7 +785,7 @@ fn parent_launcher_survives_sigint_and_fails_closed_on_corrupt_daemon_probe() {
         .unwrap();
     assert!(!r.status.success());
     let err = String::from_utf8_lossy(&r.stderr);
-    assert!(err.contains("fail-closed"), "{err}");
+    assert!(err.contains("Switch request was declined"), "{err}");
     srv.join().unwrap();
     let _ = fs::remove_dir_all(&root);
 }

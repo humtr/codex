@@ -437,36 +437,30 @@ pub fn canonical_input(body: &Value) -> Result<Vec<Value>> {
     }
 }
 
-/// Build the concise one-turn MCP execution bridge directive appended to the
-/// trailing `developer` message so ChatGPT uses registered remote MCP connectors
-/// directly inside this single `/f/conversation` turn instead of retired local
-/// CLI function tools (`exec_command`, `apply_patch`).
+/// Supply workspace context and explicitly configured connector names for the turn.
 pub fn format_mcp_bridge_directive(cwd: Option<&str>, mcp_cfg: &McpConfig) -> Option<String> {
     if !mcp_cfg.bridge_guidance {
         return None;
     }
-    let connectors: Vec<&str> = if !mcp_cfg.preferred_connectors.is_empty() {
-        mcp_cfg
-            .preferred_connectors
-            .iter()
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .collect()
-    } else {
-        vec!["TermuxShell", "TermuxChatGPT", "TermuxCodex", "TermuxOrch"]
-    };
     let mut lines = vec![
-        "[Termux MCP Single-Turn Execution Mode]".to_owned(),
-        "Client-side local CLI tools are unavailable on this transport. If host work is needed, use tools actually connected to ChatGPT within this turn.".to_owned(),
-        format!("- Optional connector names (not an availability claim): {}", connectors.join(", ")),
+        "Use available connected tools for Termux host work. Do not target the currently generating chat."
+            .to_owned(),
     ];
     if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
-        lines.push(format!("- Workspace cwd: {dir}"));
+        lines.push(format!("Workspace cwd: {dir}"));
     }
-    lines.push(
-        "- Use TermuxShell for direct host work when available (stable call_id); other connected tools may provide Codex, chat management or optional coordination. Do not assume any is installed, and do not target the currently generating chat."
-            .to_owned(),
-    );
+    let connectors: Vec<_> = mcp_cfg
+        .preferred_connectors
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if !connectors.is_empty() {
+        lines.push(format!(
+            "Preferred connectors, when available: {}",
+            connectors.join(", ")
+        ));
+    }
     Some(lines.join("\n"))
 }
 
@@ -633,7 +627,7 @@ impl TurnPlan {
                 Some("function_call_output" | "custom_tool_call_output") => {
                     return Err(ProviderError::bad_request(
                         "local_tools_retired",
-                        "client-side local_function tool outputs are retired; use ChatGPT remote MCP connectors in single-turn mode",
+                        "client-side local_function tool outputs are retired. Use connected tools available in ChatGPT.",
                     ));
                 }
                 // Historical assistant/reasoning/call items may appear when resuming an older
@@ -645,7 +639,7 @@ impl TurnPlan {
                 _ => {
                     return Err(ProviderError::bad_request(
                         "native_input_unsupported",
-                        "send user or developer input in single-turn MCP mode",
+                        "send user or developer input",
                     ));
                 }
             }

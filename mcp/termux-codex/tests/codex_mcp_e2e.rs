@@ -330,7 +330,7 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
     assert!(ext_err["expected_schema"].is_object());
 
     // Now start mock daemon and retry the EXACT same call_id "retry-after-start" -> MUST succeed!
-    // Also test call_id payload conflict AND mid-poll daemon disconnect breaking immediately!
+    // Also exercise polling recovery, rollout absence and mid-poll disconnect.
     let sock_path = tmp.join("mock-recover.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
     std::os::unix::fs::symlink(
@@ -340,7 +340,7 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
     .unwrap();
 
     let srv = thread::spawn(move || {
-        for (conn_idx, conn) in listener.incoming().take(2).enumerate() {
+        for (conn_idx, conn) in listener.incoming().take(5).enumerate() {
             let stream = conn.unwrap();
             let mut writer = stream.try_clone().unwrap();
             let mut reader = BufReader::new(stream);
@@ -364,6 +364,7 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
             .unwrap();
             writer.flush().unwrap();
 
+            let mut polls = 0;
             while let Some(msg) = read_ws_json(&mut reader) {
                 let method = msg["method"].as_str().unwrap_or("");
                 let id = msg.get("id").and_then(Value::as_u64);
@@ -377,17 +378,37 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
                     }
                     "turn/start" => Some(json!({"id": id, "result": {"turn": {"id": "turn-rec"}}})),
                     "thread/read" => {
-                        if conn_idx == 1 {
-                            // Simulate abrupt daemon disconnect mid-poll!
+                        if conn_idx == 4 {
+                            // Abrupt daemon disconnect after turn admission.
                             break;
                         }
+                        polls += 1;
+                        if polls == 1 {
+                            send_ws_unmasked(
+                                &mut writer,
+                                json!({
+                                    "id": id, "error": {"code": -32603, "message": "empty rollout"}
+                                })
+                                .to_string()
+                                .as_bytes(),
+                            );
+                            continue;
+                        }
+                        let turns = match conn_idx {
+                            0 => {
+                                json!([{"id":"turn-rec","status":"completed","items":[{"type":"agentMessage","text":"recovered!"}]}])
+                            }
+                            1 => json!([{"id":"turn-rec","status":"inProgress"}]),
+                            2 => json!([{"id":"turn-rec","status":"failed"}]),
+                            _ => json!([{"id":"different-turn","status":"completed"}]),
+                        };
                         Some(json!({
                             "id": id,
                             "result": {
                                 "thread": {
                                     "id": "tid-rec",
                                     "status": {"type": "idle", "activeFlags": []},
-                                    "turns": [{"id": "turn-rec", "status": "completed", "items": [{"type": "agentMessage", "text": "recovered!"}]}]
+                                    "turns": turns
                                 }
                             }
                         }))
@@ -407,8 +428,10 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"retry-after-start","prompt":"hi","wait_ms":3000}}}),
         // Reusing same call_id with DIFFERENT prompt -> codex_call_id_payload_conflict (without opening daemon)!
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"retry-after-start","prompt":"DIFFERENT","wait_ms":3000}}}),
-        // Mid-poll daemon crash with wait_ms=60000 MUST break immediately (<2s) with delivery_unknown + poll_error!
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"crash-mid-poll","prompt":"crash","wait_ms":60000}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"active-after-error","prompt":"active","wait_ms":500}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"failed-after-error","prompt":"fail","wait_ms":500}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"different-after-error","prompt":"different","wait_ms":500}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"crash-mid-poll","prompt":"crash","wait_ms":60000}}}),
     ]);
     srv.join().unwrap();
 
@@ -416,14 +439,38 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
         serde_json::from_str(up_res[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(r_ok["state"], "settled");
     assert_eq!(r_ok["assistant_text"], "recovered!");
+    assert!(r_ok.get("poll_error").is_none());
 
     let r_conf: Value =
         serde_json::from_str(up_res[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(r_conf["error"], "codex_call_id_payload_conflict");
     assert_eq!(up_res[2]["result"]["isError"], true);
 
-    let r_crash: Value =
-        serde_json::from_str(up_res[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let read_reply = |idx: usize| -> Value {
+        serde_json::from_str(
+            up_res[idx]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let active = read_reply(3);
+    assert_eq!(active["state"], "in_progress");
+    assert_eq!(active["turn_status"], "inProgress");
+    assert!(active.get("poll_error").is_none());
+    let failed = read_reply(4);
+    assert_eq!(failed["state"], "settled");
+    assert_eq!(failed["turn_status"], "failed");
+    assert!(failed.get("poll_error").is_none());
+    let unconfirmed = read_reply(5);
+    assert_eq!(unconfirmed["state"], "delivery_unknown");
+    assert_eq!(unconfirmed["turn_status"], "unknown");
+    assert!(unconfirmed["poll_error"]
+        .as_str()
+        .unwrap()
+        .contains("empty rollout"));
+
+    let r_crash = read_reply(6);
     assert_eq!(r_crash["state"], "delivery_unknown");
     assert!(r_crash["poll_error"].is_string());
     assert!(

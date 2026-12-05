@@ -6,7 +6,7 @@
 use crate::error::{ProviderError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -19,7 +19,7 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_REQUESTS: usize = 128;
 const MAX_LANE_COMMITTED_EVENTS: usize = 4096;
 const MAX_LANE_COMMITTED_BYTES: usize = 8 * 1024 * 1024;
-const MAX_LANE_MUTABLE_IDS: usize = 256;
+const MAX_LANE_MUTABLE_EVENTS: usize = 256;
 const MAX_LANE_MUTABLE_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -30,6 +30,7 @@ pub const STREAM_BINDING: &str = "__termuxChatGptStream";
 pub enum StreamItemKind {
     ReasoningSummary,
     Commentary,
+    PartialAnswer,
     Answer,
 }
 
@@ -83,16 +84,47 @@ struct BindingUpdate {
     event: BindingEvent,
 }
 
+// One FIFO owns the order of all meaningful observations. Unpublished
+// mutable drafts have their own existing resource budget, not priority.
+struct QueuedEvent {
+    event: StreamEvent,
+    bytes: usize,
+    mutable: bool,
+}
+
 #[derive(Default)]
 struct LaneQueue {
-    committed: VecDeque<StreamEvent>,
-    mutable_order: VecDeque<String>,
-    mutable: HashMap<String, StreamEvent>,
+    events: VecDeque<QueuedEvent>,
     committed_bytes: usize,
     mutable_bytes: usize,
-    overflowed: bool,
+    mutable_count: usize,
     activity: bool,
     closed: bool,
+}
+
+impl LaneQueue {
+    fn remove_charge(&mut self, entry: &QueuedEvent) {
+        if entry.mutable {
+            self.mutable_count -= 1;
+            self.mutable_bytes -= entry.bytes;
+        } else {
+            self.committed_bytes -= entry.bytes;
+        }
+    }
+
+    fn overflow(&mut self) {
+        self.closed = true;
+        // A local overflow invalidates delivery. Preserve already queued
+        // meaningful observations, not unpublished mutable drafts.
+        self.events.retain(|entry| !entry.mutable);
+        self.mutable_count = 0;
+        self.mutable_bytes = 0;
+        self.events.push_back(QueuedEvent {
+            event: StreamEvent::Overflow,
+            bytes: 0,
+            mutable: false,
+        });
+    }
 }
 
 struct LaneShared {
@@ -123,8 +155,8 @@ pub fn lane_channel() -> (LaneSender, LaneReceiver) {
 }
 
 impl LaneSender {
-    /// Non-blocking enqueue so one stalled lane can never backpressure the shared CDP pipe.
-    /// Mutable updates overwrite in-place by `item_id`; committed/terminal events queue losslessly.
+    /// Non-blocking enqueue: a stalled lane never backpressures the shared pipe.
+    /// Coalesce only adjacent superseded snapshots, never across another source.
     pub fn send_nonblocking(&self, event: StreamEvent) -> bool {
         let Ok(mut q) = self.shared.queue.lock() else {
             return false;
@@ -132,108 +164,84 @@ impl LaneSender {
         if q.closed {
             return false;
         }
-        if q.overflowed {
-            return false;
-        }
         match event {
-            StreamEvent::Activity => {
-                q.activity = true;
-            }
-            StreamEvent::Overflow => {
-                q.overflowed = true;
-                q.closed = true;
-            }
-            StreamEvent::ItemUpsert {
-                ref item_id,
-                committed: false,
-                streamable: false,
-                ..
-            }
-            | StreamEvent::ItemUpsert {
-                ref item_id,
-                item_kind: StreamItemKind::Answer,
-                committed: false,
-                ..
-            } => {
-                let event_bytes =
-                    serde_json::to_vec(&event).map_or(usize::MAX, |bytes| bytes.len());
-                let old_bytes = q
-                    .mutable
-                    .get(item_id)
-                    .and_then(|old| serde_json::to_vec(old).ok())
-                    .map_or(0, |bytes| bytes.len());
-                let next_bytes = q
-                    .mutable_bytes
-                    .saturating_sub(old_bytes)
-                    .saturating_add(event_bytes);
-                if (!q.mutable.contains_key(item_id) && q.mutable.len() >= MAX_LANE_MUTABLE_IDS)
-                    || next_bytes > MAX_LANE_MUTABLE_BYTES
-                {
-                    q.overflowed = true;
-                    q.closed = true;
-                    q.committed.push_back(StreamEvent::Overflow);
-                    q.mutable.clear();
-                    q.mutable_order.clear();
-                    q.mutable_bytes = 0;
-                    drop(q);
-                    self.shared.notify.notify_one();
-                    return false;
-                }
-                if !q.mutable.contains_key(item_id) {
-                    q.mutable_order.push_back(item_id.clone());
-                }
-                q.mutable_bytes = next_bytes;
-                q.mutable.insert(item_id.clone(), event);
-            }
-            StreamEvent::ItemUpsert { ref item_id, .. }
-            | StreamEvent::ItemRemove { ref item_id } => {
-                if let Some(old) = q.mutable.remove(item_id) {
-                    q.mutable_bytes = q
-                        .mutable_bytes
-                        .saturating_sub(serde_json::to_vec(&old).map_or(0, |bytes| bytes.len()));
-                }
-                q.mutable_order.retain(|id| id != item_id);
-                // Only adjacent, same-kind append-only snapshots may coalesce.
-                // Never erase a revision, deletion, or ordering boundary.
-                if let (
-                    Some(StreamEvent::ItemUpsert {
-                        item_id: old_id,
-                        item_kind: old_kind,
-                        text: old_text,
-                        committed: false,
-                        streamable: true,
-                    }),
+            StreamEvent::Activity => q.activity = true,
+            StreamEvent::Overflow => q.overflow(),
+            _ => {
+                let mutable = matches!(
+                    event,
                     StreamEvent::ItemUpsert {
-                        item_id,
-                        item_kind,
-                        text,
-                        streamable: true,
+                        committed: false,
+                        streamable: false,
                         ..
-                    },
-                ) = (q.committed.back(), &event)
-                {
-                    if old_id == item_id
-                        && old_kind == item_kind
-                        && text.starts_with(old_text.as_str())
-                    {
-                        let old = q.committed.pop_back().unwrap();
-                        q.committed_bytes -= serde_json::to_vec(&old).map_or(0, |b| b.len());
                     }
+                );
+                let supersedes = q
+                    .events
+                    .back()
+                    .is_some_and(|old| match (&old.event, &event) {
+                        (
+                            StreamEvent::ItemUpsert {
+                                item_id: old_id,
+                                item_kind: old_kind,
+                                text: old_text,
+                                committed: false,
+                                streamable: old_streamable,
+                            },
+                            StreamEvent::ItemUpsert {
+                                item_id,
+                                item_kind,
+                                text,
+                                committed,
+                                streamable,
+                            },
+                        ) => {
+                            old_id == item_id
+                                && old_kind == item_kind
+                                && (!old_streamable
+                                    || (*streamable
+                                        && text.starts_with(old_text.as_str())
+                                        && !(*old_kind == StreamItemKind::Answer && *committed)))
+                        }
+                        (
+                            StreamEvent::ItemUpsert {
+                                item_id: old_id,
+                                committed: false,
+                                ..
+                            },
+                            StreamEvent::ItemRemove { item_id },
+                        ) => old_id == item_id,
+                        _ => false,
+                    });
+                if supersedes {
+                    let old = q.events.pop_back().unwrap();
+                    q.remove_charge(&old);
                 }
-                let event_bytes =
-                    serde_json::to_vec(&event).map_or(usize::MAX, |bytes| bytes.len());
-                if q.committed.len() >= MAX_LANE_COMMITTED_EVENTS
-                    || q.committed_bytes.saturating_add(event_bytes) > MAX_LANE_COMMITTED_BYTES
-                {
-                    q.overflowed = true;
-                    q.closed = true;
-                    q.committed.push_back(StreamEvent::Overflow);
+                let bytes = serde_json::to_vec(&event).map_or(usize::MAX, |b| b.len());
+                let exceeded = if mutable {
+                    q.mutable_count >= MAX_LANE_MUTABLE_EVENTS
+                        || q.mutable_bytes.saturating_add(bytes) > MAX_LANE_MUTABLE_BYTES
+                } else {
+                    q.events.len() - q.mutable_count >= MAX_LANE_COMMITTED_EVENTS
+                        || q.committed_bytes.saturating_add(bytes) > MAX_LANE_COMMITTED_BYTES
+                };
+                if exceeded {
+                    q.overflow();
                     drop(q);
                     self.shared.notify.notify_one();
                     return false;
                 }
-                q.committed_bytes += event_bytes;
-                q.committed.push_back(event);
+                if mutable {
+                    q.mutable_count += 1;
+                    q.mutable_bytes += bytes;
+                } else {
+                    q.committed_bytes += bytes;
+                }
+                q.events.push_back(QueuedEvent {
+                    event,
+                    bytes,
+                    mutable,
+                });
             }
         }
         drop(q);
@@ -251,19 +259,9 @@ impl LaneSender {
 
 impl LaneReceiver {
     fn pop_locked(q: &mut LaneQueue) -> Option<StreamEvent> {
-        if let Some(ev) = q.committed.pop_front() {
-            q.committed_bytes = q
-                .committed_bytes
-                .saturating_sub(serde_json::to_vec(&ev).map_or(0, |bytes| bytes.len()));
-            return Some(ev);
-        }
-        while let Some(id) = q.mutable_order.pop_front() {
-            if let Some(ev) = q.mutable.remove(&id) {
-                q.mutable_bytes = q
-                    .mutable_bytes
-                    .saturating_sub(serde_json::to_vec(&ev).map_or(0, |bytes| bytes.len()));
-                return Some(ev);
-            }
+        if let Some(entry) = q.events.pop_front() {
+            q.remove_charge(&entry);
+            return Some(entry.event);
         }
         if q.activity {
             q.activity = false;
@@ -995,39 +993,40 @@ mod tests {
     }
 
     #[test]
-    fn lane_coalesces_revisable_live_answer_snapshots() {
+    fn lane_preserves_adjacent_nonprefix_live_revisions_and_withdrawal() {
         let (tx, mut rx) = lane_channel();
         for text in ["a", "abc", "revised"] {
             assert!(tx.send_nonblocking(StreamEvent::ItemUpsert {
-                item_id: "answer:live".into(),
+                item_id: "answer:source".into(),
                 item_kind: StreamItemKind::Answer,
                 text: text.into(),
                 committed: false,
                 streamable: true,
             }));
         }
+        assert!(matches!(rx.try_recv(), Ok(StreamEvent::ItemUpsert {text, ..}) if text == "abc"));
         assert!(
             matches!(rx.try_recv(), Ok(StreamEvent::ItemUpsert {text, ..}) if text == "revised")
         );
         assert!(rx.try_recv().is_err());
         assert!(tx.send_nonblocking(StreamEvent::ItemUpsert {
-            item_id: "answer:live".into(),
+            item_id: "answer:source".into(),
             item_kind: StreamItemKind::Answer,
             text: "withdrawn".into(),
             committed: false,
             streamable: true,
         }));
         assert!(tx.send_nonblocking(StreamEvent::ItemRemove {
-            item_id: "answer:live".into()
+            item_id: "answer:source".into()
         }));
         assert!(matches!(rx.try_recv(), Ok(StreamEvent::ItemRemove { .. })));
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
-    fn lane_mailbox_bounds_mutable_ids_and_signals_overflow() {
+    fn lane_mailbox_bounds_mutable_events_and_signals_overflow() {
         let (tx, mut rx) = lane_channel();
-        for index in 0..MAX_LANE_MUTABLE_IDS {
+        for index in 0..MAX_LANE_MUTABLE_EVENTS {
             assert!(tx.send_nonblocking(StreamEvent::ItemUpsert {
                 item_id: format!("mutable-{index}"),
                 item_kind: StreamItemKind::Commentary,
@@ -1144,7 +1143,7 @@ mod tests {
         );
         assert_eq!(rx_b.recv().await, None);
 
-        // Lane A delivers committed events losslessly and drops stale mutable drafts.
+        // Lane A retains the last adjacent draft before the next meaningful source.
         let mut drained = Vec::new();
         while let Some(ev) = rx_a.recv().await {
             drained.push(ev);
@@ -1152,6 +1151,13 @@ mod tests {
         assert_eq!(
             drained,
             vec![
+                StreamEvent::ItemUpsert {
+                    item_id: "answer:1".to_owned(),
+                    item_kind: StreamItemKind::Answer,
+                    text: "draft-999".to_owned(),
+                    committed: false,
+                    streamable: false,
+                },
                 StreamEvent::ItemUpsert {
                     item_id: "thought:1".to_owned(),
                     item_kind: StreamItemKind::ReasoningSummary,
@@ -1168,6 +1174,32 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn lane_burst_preserves_source_order_across_progress_and_terminal_drain() {
+        let (tx, mut rx) = lane_channel();
+        let upsert = |id: &str, kind, text: &str, committed| StreamEvent::ItemUpsert {
+            item_id: id.into(),
+            item_kind: kind,
+            text: text.into(),
+            committed,
+            streamable: true,
+        };
+        let p = upsert("p", StreamItemKind::Answer, "part", false);
+        let t = upsert("t", StreamItemKind::Commentary, "working", true);
+        let p2 = upsert("p", StreamItemKind::Answer, "part extended", false);
+        let equal = upsert("other", StreamItemKind::Answer, "part extended", false);
+        let f = upsert("p", StreamItemKind::Answer, "final", true);
+        let expected = vec![p, t, p2, equal, f];
+        for event in &expected {
+            assert!(tx.send_nonblocking(event.clone()));
+        }
+        tx.close();
+        for event in expected {
+            assert_eq!(rx.try_recv().unwrap(), event);
+        }
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     }
 
     #[tokio::test]

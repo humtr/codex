@@ -11,7 +11,7 @@ This directory preserves the retired **Thin Option B (`local_function_names` / `
 
 - `responses_612d2261.rs` — Full Rust implementation including `NativeCallBinding`, `pending_calls`, `extract_local_function_signatures`, `resolve_parsed_tool_call`, `ParsedToolCall`, `append_tool_frames`, `function_call_output` / `custom_tool_call_output` validation, and `NativePlan`.
 - `page_driver_612d2261.js` — Full `page_driver.js` including `allocateWireLocalFunctionName`, `resolveJsonSchemaType`, `normalizeParamSchema`, `buildNativeLocalFunctionSignatures`, `extractNativeToolCallFromMessage`, `recordToolCall`, `emitToolReportIfNeeded`, `buildStructuredWireMessages` (`role: "tool"`), and `min_request_interval_ms`.
-- `page_driver_612d2261.test.mjs` — Node test suite covering all `local_function_names` / `local_function_signatures` wire encodings and edge cases.
+- Retired Node tests are preserved in [Git history](https://github.com/humtr/codex/blob/612d22617576b08d2b479ad80ea62988401cc4c2/providers/chatgpt/tests/page_driver.test.mjs), not in the current checkout or test discovery.
 
 ## How to Reuse or Evolve Later
 

@@ -147,11 +147,33 @@ fn pending_shell_call_does_not_block_independent_call_or_reexecute_duplicate() {
     matched.sort_unstable();
     assert_eq!(matched, [2, 3]);
     fs::write(root.join("release"), "").unwrap();
-    drop(input);
     let mut line = String::new();
     output.read_line(&mut line).unwrap();
     let reply: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(reply["id"], 1);
+    writeln!(input, "{}", make(4, "slow", slow)).unwrap();
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    let replay: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(replay["id"], 4);
+    let original: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let recovered: Value =
+        serde_json::from_str(replay["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(original["exit_code"], 0);
+    assert_eq!(recovered["exit_code"], original["exit_code"]);
+    assert_eq!(recovered["stdout"], original["stdout"]);
+    assert_eq!(recovered["replayed_from_receipt"], true);
+    writeln!(input, "{}", make(5, "slow", "printf y >> count")).unwrap();
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    let conflict: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(conflict["id"], 5);
+    assert_eq!(conflict["result"]["isError"], true);
+    let conflict: Value =
+        serde_json::from_str(conflict["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(conflict["error"], "termux_call_id_payload_conflict");
+    drop(input);
     assert!(child.wait().unwrap().success());
     assert_eq!(fs::read(root.join("count")).unwrap(), b"x");
     fs::remove_dir_all(root).unwrap();

@@ -47,20 +47,56 @@ impl Default for NotifyConfig {
 }
 
 pub fn load_notify_config(paths: &ExtPaths) -> Result<NotifyConfig, String> {
-    if fs::symlink_metadata(&paths.notify_config_file).is_err() {
-        return Ok(NotifyConfig::default());
+    match fs::symlink_metadata(&paths.notify_config_file) {
+        Ok(_) => require_owned_regular_file(&paths.notify_config_file, "notify config")?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(NotifyConfig::default()),
+        Err(err) => return Err(format!("cannot inspect notify config: {err}")),
     }
-    require_owned_regular_file(&paths.notify_config_file, "notify config")?;
     let raw = fs::read_to_string(&paths.notify_config_file)
         .map_err(|e| format!("cannot read notify config: {e}"))?;
     serde_json::from_str(&raw).map_err(|e| format!("invalid notify config JSON: {e}"))
 }
 
-pub fn save_notify_config(paths: &ExtPaths, cfg: &NotifyConfig) -> Result<(), String> {
-    let body = serde_json::to_string_pretty(cfg)
+pub fn apply_notify_config(paths: &ExtPaths, cfg: &NotifyConfig) -> Result<bool, String> {
+    let stop_enabled = cfg.enabled && cfg.events.iter().any(|event| event == "Stop");
+    let extra_events: Vec<_> = cfg
+        .events
+        .iter()
+        .filter(|event| cfg.enabled && event.as_str() != "Stop")
+        .cloned()
+        .collect();
+    let config_path = paths.shared_home.join("config.toml");
+    let hooks_path = paths.shared_home.join("hooks.json");
+    let config = prepare_stop_notify(&config_path, stop_enabled)?;
+    let hooks = prepare_hooks_json(&hooks_path, &extra_events)?;
+    let prefs = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("failed to serialize notify config: {e}"))?
         + "\n";
-    atomic_write_private(&paths.notify_config_file, body.as_bytes(), 0o600)
+    let writes = [
+        ("config.toml", config_path.as_path(), config),
+        ("hooks.json", hooks_path.as_path(), hooks),
+        (
+            "notify.json",
+            paths.notify_config_file.as_path(),
+            Some(prefs),
+        ),
+    ];
+    let mut written = Vec::new();
+    for (name, path, content) in writes {
+        let Some(content) = content else { continue };
+        atomic_write_private(path, content.as_bytes(), 0o600).map_err(|err| {
+            if written.is_empty() {
+                err
+            } else {
+                format!(
+                    "notification settings partially applied. Updated {}. {err}",
+                    written.join(", ")
+                )
+            }
+        })?;
+        written.push(name);
+    }
+    Ok(!extra_events.is_empty())
 }
 
 pub fn validate_backend(backend: &str) -> Result<(), String> {
@@ -113,12 +149,12 @@ pub fn config_toml_has_stop_notify(config_path: &Path) -> Result<bool, String> {
     Ok(is_managed_stop_notify(&read_config_toml(config_path)?))
 }
 
-/// Edit only the top-level notify argv, preserving unrelated TOML and user commands.
-pub fn sync_config_toml_stop_notify(config_path: &Path, enable_stop: bool) -> Result<(), String> {
+/// Prepare changes to the top-level notify argv while preserving unrelated TOML and user commands.
+fn prepare_stop_notify(config_path: &Path, enable_stop: bool) -> Result<Option<String>, String> {
     let mut config = read_config_toml(config_path)?;
     let managed = is_managed_stop_notify(&config);
     if enable_stop == managed {
-        return Ok(());
+        return Ok(None);
     }
     if enable_stop {
         if config.contains_key("notify") {
@@ -129,7 +165,7 @@ pub fn sync_config_toml_stop_notify(config_path: &Path, enable_stop: bool) -> Re
     } else {
         config.remove("notify");
     }
-    atomic_write_private(config_path, config.to_string().as_bytes(), 0o600)
+    Ok(Some(config.to_string()))
 }
 
 fn is_codex_ext_hook_group(group: &Value) -> bool {
@@ -146,23 +182,30 @@ fn is_codex_ext_hook_group(group: &Value) -> bool {
         })
 }
 
-/// Synchronize non-`Stop` hook events into `~/.codex/hooks.json`, preserving any
-/// user-defined hooks outside `codex-ext`. Returns `true` if `hooks.json` has active entries.
-pub fn sync_hooks_json(hooks_path: &Path, extra_events: &[String]) -> Result<bool, String> {
-    let mut root: Value = if fs::symlink_metadata(hooks_path).is_ok() {
-        require_owned_regular_file(hooks_path, "hooks.json")?;
-        let raw = fs::read_to_string(hooks_path)
-            .map_err(|e| format!("cannot read {}: {e}", hooks_path.display()))?;
-        if raw.trim().is_empty() {
-            json!({"hooks": {}})
-        } else {
-            serde_json::from_str(&raw)
-                .map_err(|e| format!("cannot parse {}: {e}", hooks_path.display()))?
+/// Prepare non-`Stop` hook entries while preserving user hooks.
+fn prepare_hooks_json(
+    hooks_path: &Path,
+    extra_events: &[String],
+) -> Result<Option<String>, String> {
+    let mut root: Value = match fs::symlink_metadata(hooks_path) {
+        Ok(_) => {
+            require_owned_regular_file(hooks_path, "hooks.json")?;
+            let raw = fs::read_to_string(hooks_path)
+                .map_err(|e| format!("cannot read {}: {e}", hooks_path.display()))?;
+            if raw.trim().is_empty() {
+                json!({"hooks": {}})
+            } else {
+                serde_json::from_str(&raw)
+                    .map_err(|e| format!("cannot parse {}: {e}", hooks_path.display()))?
+            }
         }
-    } else if extra_events.is_empty() {
-        return Ok(false);
-    } else {
-        json!({"hooks": {}})
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if extra_events.is_empty() {
+                return Ok(None);
+            }
+            json!({"hooks": {}})
+        }
+        Err(err) => return Err(format!("cannot inspect {}: {err}", hooks_path.display())),
     };
 
     let hooks_obj = root
@@ -211,12 +254,10 @@ pub fn sync_hooks_json(hooks_path: &Path, extra_events: &[String]) -> Result<boo
         arr.push(Value::Object(group));
     }
 
-    let has_any = !hooks_obj.is_empty();
     let rendered = serde_json::to_string_pretty(&root)
         .map_err(|e| format!("failed to serialize hooks.json: {e}"))?
         + "\n";
-    atomic_write_private(hooks_path, rendered.as_bytes(), 0o600)?;
-    Ok(has_any)
+    Ok(Some(rendered))
 }
 
 pub fn list_configured_hooks_json_events(hooks_path: &Path) -> Result<Vec<String>, String> {
@@ -463,20 +504,18 @@ mod tests {
             "# user header\nmodel = \"gpt-5.4\"\n\n[tui]\n# keep comment\nfullscreen = true\n";
         fs::write(&cfg, original).unwrap();
 
-        sync_config_toml_stop_notify(&cfg, true).unwrap();
-        let after_on = fs::read_to_string(&cfg).unwrap();
+        let after_on = prepare_stop_notify(&cfg, true).unwrap().unwrap();
+        fs::write(&cfg, &after_on).unwrap();
         assert!(after_on.contains("# user header\n"));
         assert!(after_on.contains(STOP_NOTIFY_LINE));
         assert!(after_on.contains("[tui]\n# keep comment\nfullscreen = true\n"));
         assert!(config_toml_has_stop_notify(&cfg).unwrap());
 
         // Idempotent re-enable
-        sync_config_toml_stop_notify(&cfg, true).unwrap();
-        assert_eq!(fs::read_to_string(&cfg).unwrap(), after_on);
+        assert!(prepare_stop_notify(&cfg, true).unwrap().is_none());
 
         // Disable removes only our notify line
-        sync_config_toml_stop_notify(&cfg, false).unwrap();
-        let after_off = fs::read_to_string(&cfg).unwrap();
+        let after_off = prepare_stop_notify(&cfg, false).unwrap().unwrap();
         assert!(!after_off.contains(STOP_NOTIFY_LINE));
         assert!(after_off.contains("# user header\nmodel = \"gpt-5.4\"\n"));
         assert!(after_off.contains("[tui]\n# keep comment\nfullscreen = true\n"));
@@ -484,7 +523,7 @@ mod tests {
         // Existing user notify argv must survive both enable and disable.
         let multi = "model = \"gpt-5.4\"\nnotify = [\n  \"old-tool\",\n  \"--arg\" # comment [ignored]\n]\n\n[tui]\nfullscreen = true\n";
         fs::write(&cfg, multi).unwrap();
-        assert!(sync_config_toml_stop_notify(&cfg, true)
+        assert!(prepare_stop_notify(&cfg, true)
             .unwrap_err()
             .contains("different notify command"));
         let after_multi = fs::read_to_string(&cfg).unwrap();
@@ -493,7 +532,7 @@ mod tests {
         );
         assert_eq!(after_multi, multi);
         assert!(!after_multi.contains(STOP_NOTIFY_LINE));
-        sync_config_toml_stop_notify(&cfg, false).unwrap();
+        assert!(prepare_stop_notify(&cfg, false).unwrap().is_none());
         assert_eq!(fs::read_to_string(&cfg).unwrap(), after_multi);
 
         let _ = fs::remove_dir_all(&dir);
@@ -519,19 +558,19 @@ mod tests {
         )
         .unwrap();
 
-        let active = sync_hooks_json(
+        let rendered = prepare_hooks_json(
             &hooks,
             &["PermissionRequest".to_owned(), "SubagentStop".to_owned()],
         )
+        .unwrap()
         .unwrap();
-        assert!(active);
+        fs::write(&hooks, rendered).unwrap();
         let events = list_configured_hooks_json_events(&hooks).unwrap();
         assert_eq!(events, vec!["PermissionRequest", "SubagentStop"]);
 
         // Disable codex-ext hooks: user hook MUST remain!
-        let still_active = sync_hooks_json(&hooks, &[]).unwrap();
-        assert!(still_active);
-        let parsed: Value = serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap();
+        let rendered = prepare_hooks_json(&hooks, &[]).unwrap().unwrap();
+        let parsed: Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(
             parsed["hooks"]["PermissionRequest"]
                 .as_array()

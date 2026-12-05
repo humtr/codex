@@ -48,6 +48,9 @@ and [crates/mcp-kit](../../crates/mcp-kit/src/lib.rs).
 - If the daemon disconnects mid-turn while `codex_turn` is polling, the bridge
   breaks immediately instead of waiting out `wait_ms` and reports
   `state: "delivery_unknown"` with `poll_error`.
+- After a transient polling error, a read identifying the requested thread and
+  exact turn with a recognized status supersedes that error. An empty rollout
+  or a different turn does not confirm the original turn.
 - If the target profile's `codex app-server daemon` is stopped, `codex_status`
   returns `daemon_running: false` cleanly and other tools fail with structured
   `codex_daemon_not_running` errors without terminating the MCP worker.

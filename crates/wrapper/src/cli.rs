@@ -62,6 +62,7 @@ fn upstream_global_option_takes_separate_value(value: &str) -> bool {
             | "--image"
             | "--local-provider"
             | "--add-dir"
+            | "--env"
     )
 }
 
@@ -216,7 +217,7 @@ impl UpstreamArgScan {
                     _ if daemon_value => daemon_value = false,
                     Some("--") => daemon_done = true,
                     Some(arg) if arg.starts_with('-') => {
-                        daemon_disabled |= matches!(arg, "--no-daemon" | "--remote")
+                        daemon_disabled |= matches!(arg, "--no-daemon" | "--remote" | "--cloud")
                             || arg.starts_with("--remote=")
                             || is_upstream_help_or_version_flag(arg);
                         daemon_value = takes_value
@@ -350,6 +351,29 @@ mod tests {
     }
 
     #[test]
+    fn cloud_environment_values_are_not_wrapper_commands() {
+        for env in ["update", "doctor", "wrapper", "review"] {
+            for args in [
+                os_vec(&["--cloud", "--env", env, "hello"]),
+                os_vec(&["--cloud", &format!("--env={env}"), "hello"]),
+                os_vec(&["agents", "--cloud", "--env", env]),
+            ] {
+                let scan = UpstreamArgScan::new(&args);
+                assert_eq!(
+                    super::plan_public_dispatch(args.clone(), &scan).unwrap(),
+                    PublicDispatchRoute::Upstream(args)
+                );
+                assert!(!scan.upstream_invocation_requires_daemon_settings);
+                assert!(!scan.upstream_invocation_initializes_managed_daemon);
+            }
+        }
+        assert!(matches!(
+            plan_public_dispatch(os_vec(&["--env", "review", "update"])),
+            Err(DispatchPlanError::UpstreamUpdaterDisabled)
+        ));
+    }
+
+    #[test]
     fn dispatch_keeps_non_utf8_option_values_and_positional_prompts_distinct() {
         use std::os::unix::ffi::OsStringExt as _;
 
@@ -422,6 +446,8 @@ mod tests {
             &["--", "--help"][..],
             &["--", "-hV"][..],
             &["--model", "-hV", "prompt"][..],
+            &["--model", "--cloud", "prompt"][..],
+            &["--", "--cloud"][..],
             &["-m-hV", "prompt"][..],
             &["resume"][..],
             &["resume", "--last"][..],
@@ -457,6 +483,10 @@ mod tests {
             &["resume", "--help"][..],
             &["agents", "-h"][..],
             &["--no-daemon"][..],
+            &["--cloud"][..],
+            &["--cloud", "prompt"][..],
+            &["resume", "--cloud", "--last"][..],
+            &["agents", "--cloud"][..],
             &["resume", "--no-daemon"][..],
             &["fork", "--remote", "unix:///tmp/s"][..],
             &["agents", "--remote=ws://127.0.0.1:8080"][..],

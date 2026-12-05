@@ -923,7 +923,10 @@ clean Termux environment/timezone (`TZ` TZif), and `daemon_settings::ensure`.
 A fresh home can receive the non-clobbering link to
 `$HOME/.codex/packages/standalone/current` on a TUI invocation eligible to use a
 managed daemon or an explicit start route, as specified in [SPEC.md](../../SPEC.md).
-Upstream owns the decision to start a daemon. Wrapper owns
+An explicit `--cloud` invocation does not require local daemon settings or
+initialize the local daemon package link; `--env <ENV_ID>` consumes its value
+without changing dispatch. Upstream owns Cloud argument validation and backend
+selection, including the decision to start a daemon. Wrapper owns
 [post-update package synchronization](#managed-daemon-synchronization).
 
 #### Optional shared app-server and catalog (Stage 2, deferred)

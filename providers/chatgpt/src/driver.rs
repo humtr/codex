@@ -781,6 +781,134 @@ async fn evaluate_turn(
     Ok(value)
 }
 
+// Synthetic Native callbacks are produced by the real Page Driver in Node.
+// Replay only those public/identity binding envelopes through the actual CDP
+// parser, lane and admission owner. No real renderer or account is contacted.
+#[cfg(test)]
+pub(crate) async fn fixture_page_driver_stream(
+    params: &Value,
+    mode: &str,
+    events: Option<LaneSender>,
+    binding: Option<&ThreadLease>,
+    stop: Option<watch::Receiver<bool>>,
+    gap: Duration,
+) -> Result<Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let run = tokio::process::Command::new("node")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "--test",
+            "--test-reporter=tap",
+            "--test-name-pattern=^A5 native callback fixture for official Responses consumer$",
+            "tests/page_driver.test.mjs",
+        ])
+        .env(
+            "TERMUX_TEST_A5_SEND",
+            json!({"params":params,"mode":mode}).to_string(),
+        )
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert!(run.status.success(), "{stdout}");
+    // TAP escapes backslashes in diagnostics; hex is a test-only envelope.
+    let raw = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("# A5_STREAM_RESULT="))
+        .unwrap();
+    assert_eq!(raw.len() % 2, 0);
+    let bytes: Vec<_> = (0..raw.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).unwrap())
+        .collect();
+    let proof: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(proof["sends"], 1);
+    let lane = params["lane_id"].as_str().unwrap();
+    let token = "fixture-gate-1";
+    let (left, right) = tokio::io::duplex(65536);
+    let (lr, lw) = tokio::io::split(left);
+    let (rr, mut rw) = tokio::io::split(right);
+    let client = crate::cdp::CdpClient::from_pipe(lr, lw, "fixture-page-driver".into());
+    let (tx, rx) = tokio::sync::mpsc::channel(3);
+    let _route = client
+        .route_stream("session", lane, events, Some(tx))
+        .unwrap();
+    let (_shutdown, shutdown_rx) = watch::channel(false);
+    let ack_expression = format!(
+        "globalThis.__termuxChatGptDriver.acknowledgeAdmission({}, {})",
+        json!(lane),
+        json!(token)
+    );
+    let peer = tokio::spawn(async move {
+        let mut reader = BufReader::new(rr);
+        let mut frame = Vec::new();
+        reader.read_until(0, &mut frame).await.unwrap();
+        let initial: Value = serde_json::from_slice(&frame[..frame.len() - 1]).unwrap();
+        let envelope = |payload: &Value| {
+            format!(
+                "{}\0",
+                json!({"method":"Runtime.bindingCalled","sessionId":"session","params":{"name":STREAM_BINDING,"payload":payload.to_string()}})
+            )
+        };
+        let identity = proof["identity"].as_array().unwrap();
+        assert_eq!(identity[0]["kind"], "reserved");
+        assert_eq!(identity[1]["kind"], "admission");
+        for event in &identity[..2] {
+            rw.write_all(envelope(event).as_bytes()).await.unwrap();
+        }
+        frame.clear();
+        reader.read_until(0, &mut frame).await.unwrap();
+        let ack: Value = serde_json::from_slice(&frame[..frame.len() - 1]).unwrap();
+        assert_eq!(ack["params"]["expression"], ack_expression);
+        rw.write_all(
+            format!(
+                "{}\0",
+                json!({"id":ack["id"],"result":{"result":{"value":true}}})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        for event in &identity[2..] {
+            rw.write_all(envelope(event).as_bytes()).await.unwrap();
+        }
+        // Everything before final is a burst; the deliberate gap exercises
+        // sequenced keepalive through the real official consumer idle limit.
+        for event in proof["events"].as_array().unwrap() {
+            if event["item_id"] == "answer:final" && !gap.is_zero() {
+                tokio::time::sleep(gap).await;
+            }
+            rw.write_all(envelope(event).as_bytes()).await.unwrap();
+        }
+        rw.write_all(
+            format!(
+                "{}\0",
+                json!({"id":initial["id"],"result":{"result":{"value":proof["result"]}}})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        // Hold the pipe until evaluate_turn has drained original identities.
+        reader.read_until(0, &mut Vec::new()).await.ok();
+    });
+    let result = evaluate_turn(
+        &client,
+        "session",
+        "fixture_page_driver()",
+        Duration::from_secs(45),
+        lane,
+        token,
+        binding,
+        rx,
+        stop,
+        shutdown_rx,
+    )
+    .await;
+    peer.abort();
+    result
+}
+
 #[cfg(test)]
 pub(crate) async fn fixture_identity_at_delivery_deadline(
     payload: &Value,

@@ -83,9 +83,10 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
   `$CODEX_HOME/chatgpt.config.toml` via `ThreadStartParams.config` if absent
   from the daemon's `modelProvider/list`), write-once bind it via
   `PUT /control/chats/{id}/binding` before `turn/start`, and resume the TUI. Existing bindings can be queried
-  using `--no-launch`; an unbound chat requires an explicit `--prompt` to
+  using `--no-launch`, which skips the TUI only. An unbound chat requires an explicit `--prompt` to
   create/bind and send its first follow-up. `--model` and `--effort` are explicit
-  creation inputs; binding conflicts and unresolved sends fail closed.
+  creation inputs. If submission cannot be confirmed after binding, the CLI
+  reports the bound thread ID and the uncertain follow-up status.
 
 ### 2.2 Non-PTY launcher & in-TUI `!cdx use` / `!cdx provider`
 
@@ -146,8 +147,12 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
     including during teardown. The registration remains discoverable while
     the switch runs. If the TUI exits on its own, the launcher checks for a
     final ticket under the publication lock before unregistering. Exit `0`
-    from the sending CLI acknowledges queueing. The launcher reports the
-    outcome. The legacy signal path remains for launchers without a
+    from the sending CLI acknowledges the request. The transcript includes a
+    wait notice when other conversations are active and the account switch
+    explicitly uses `--wait`. A shell turn on the calling conversation alone
+    gets the same acknowledgment as an idle daemon. Launcher diagnostics
+    describe a handoff failure or timeout. The target Codex process reports
+    its startup and resume outcome. The legacy signal path remains for launchers without a
     generation field. Current launchers require generation-bound tickets.
     Parent `cdx` leaves the TUI running while waiting for the
     daemon to become idle. An expired wait or an unavailable status check
@@ -182,6 +187,8 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
   `home`, `wrapper`, and `termux` are reserved.
 - Safety: `rename` and `delete` fail closed if a managed daemon is currently
   running for that profile; non-interactive `delete` requires `--yes`.
+  The delete prompt describes removal of the full profile directory. Auth
+  indicators in the profile status report `auth.json` presence.
 - Replaces and retires `contrib/codex-account`.
 
 ### 2.4 Notifications (`cdx notify` — Option A)
@@ -194,8 +201,10 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
 - **Additional events (`PermissionRequest`, `SubagentStop`, `Interrupt`, etc.):**
   Managed in `$HOME/.codex/hooks.json` (preserving unrelated user hooks) and
   shared across named accounts via `CODEX_SHARED_EXTRA_FILES=hooks.json`.
-  Enabling `hooks.json` events prints a notice regarding Codex `0.171.0+`'s
-  one-time hook hash trust approval.
+  Enabling `hooks.json` events prints guidance for any hook trust prompt in
+  Codex. `notify set` validates the TOML, JSON, and preferences before writing
+  them. If a file write fails after earlier files were updated, the error
+  identifies the files that were applied.
 - **Delivery (`cdx notify emit <EVENT> [JSON]`):** Accepts trailing JSON argv
   (`config.toml` `notify`) or bounded stdin JSON (`hooks.json`, <= 64 KiB),
   sanitizes and truncates excerpts (<= 160 chars, control chars stripped, no

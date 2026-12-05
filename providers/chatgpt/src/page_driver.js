@@ -967,9 +967,9 @@
   function isPublicMessage(msg) {
     if (!msg || msg.metadata?.is_visually_hidden_from_conversation ||
         msg.metadata?.is_visually_hidden_reasoning_group || msg.metadata?.summary_type === "raw_cot") return false;
-    if (msg.author?.role !== "assistant") return true;
     if (msg.metadata?.clientOnlyMessage != null ||
         (msg.metadata && Object.hasOwn(msg.metadata, "post_response_feedback"))) return false;
+    if (msg.author?.role !== "assistant") return true;
     // Native uk hides exact bare skip_completion on any assistant text;
     // native u additionally recognizes skip_notification on final/default text.
     if (msg.content?.content_type === "text") {
@@ -1161,8 +1161,7 @@
         : ["in_progress", "finished_partial_completion"].includes(msg?.status));
   }
 
-  // One ordered evidence predicate for live completion and graph recovery.
-  // Retain metadata only, never message content or private reasoning.
+  // Strict selected-graph proof for unresolved original operations.
   function completionEvidence(msg) {
     // A completed tool's error result is not an unfinished remote turn.
     // Native recovery can accept a later explicit terminal after this item.
@@ -1175,7 +1174,7 @@
       assistant: msg?.author?.role === "assistant", publicUser: isPublicUser(msg) };
   }
 
-  function consistentCompletion(evidence, nativeDone = false) {
+  function consistentCompletion(evidence) {
     let lastTerminal = -1, terminalStates = new Set();
     for (let i = 0; i < evidence.length; i++) {
       if (evidence[i].terminal) {
@@ -1198,17 +1197,10 @@
     }
     if (hasUnresolved) return { ok: false, reason: "incomplete_node" };
     if (hasToolError) return { ok: false, reason: "unterminated_tool_error" };
-    // Exact native done supplies end evidence even when the native
-    // message omits end_turn, but never resolves an earlier tool error.
-    // A recovered graph alone cannot substitute for an explicit terminal.
-    if (nativeDone && evidence.some(e => e.assistant)) {
-      return { ok: true, state: "settled", index: -1 };
-    }
     return { ok: false, reason: evidence.some(e => e.assistant) ? "missing_terminal" : "no_assistant" };
   }
 
-  // Both exact-stream settlement and selected-graph recovery use the same
-  // joined UTF-8 bound, including the separators between native answer IDs.
+  // Compatibility text for public answer projections, with the existing UTF-8 bound.
   function boundedAnswerText(parts) {
     const text = parts.join("\n\n");
     return new TextEncoder().encode(text).byteLength <= MAX_FINAL_BYTES ? text : null;
@@ -1224,7 +1216,7 @@
     return { state, terminal, text: text ?? "" };
   }
 
-  function originalSegment(conv, origin, { allowPrunedParent = false } = {}) {
+  function selectedOriginal(conv, origin, { allowPrunedParent = false } = {}) {
     if (!origin?.user_message_id || !origin.parent_message_id) return null;
     const fresh = origin.fresh_chat === true;
     const parentInGraph = Object.hasOwn(conv?.mapping ?? {}, origin.parent_message_id);
@@ -1253,11 +1245,14 @@
     const remaining = branch.nodes.slice(index + 1);
     const nextUser = remaining.findIndex(n => isPublicUser(n.message));
     const segment = nextUser < 0 ? remaining : remaining.slice(0, nextUser);
-    const proof = segmentOutcome(segment);
-    if (!proof) return null;
-    return { ...proof, later: nextUser < 0 ? [] : remaining.slice(nextUser),
-      // Only the graph's selected head is an authoritative current head.
+    return { segment, later: nextUser < 0 ? [] : remaining.slice(nextUser),
       remote_head: nextUser < 0 ? conv.current_node : null };
+  }
+
+  function originalSegment(conv, origin, options) {
+    const original = selectedOriginal(conv, origin, options);
+    const proof = original && segmentOutcome(original.segment);
+    return proof && { ...proof, later: original.later, remote_head: original.remote_head };
   }
 
   function laterTurnsComplete(nodes) {
@@ -1874,9 +1869,11 @@
       if (local && fields.some(key => opts[key] !== undefined && (key === "project_id" || opts[key] !== null) && opts[key] !== local[key])) {
         return { state: "unknown", lane_id: laneId, error: "dispatch_identity_changed" };
       }
-      if (turn && (turn.state !== "unknown" || opts.local_only)) return local;
-      if (opts.local_only) return { state: "not_found", lane_id: laneId, chat_id: chatId };
       const controlAnchor = opts.control_user_message_id;
+      const recovery = opts.account_id && Object.hasOwn(opts, "project_id") && opts.parent_message_id &&
+        (opts.user_message_id || (controlAnchor && controlAnchor === local?.user_message_id));
+      if (turn && (opts.local_only || isTerminalTurn(turn) || (turn.state === "in_progress" && !recovery))) return local;
+      if (opts.local_only) return { state: "not_found", lane_id: laneId, chat_id: chatId };
       if (!local && controlAnchor && opts.user_message_id && opts.user_message_id !== controlAnchor) {
         return { state: "unknown", lane_id: laneId, error: "dispatch_identity_changed" };
       }
@@ -1890,35 +1887,44 @@
       // projection with the current observation, including absent fields.
       const { error: _error, detail: _detail, native_error_code: _nativeErrorCode,
         retry_after: _retryAfter, ...localSnapshot } = local || {};
-      const unknown = (error, failure = {}) => ({ ...localSnapshot, state: "unknown", lane_id: laneId, chat_id: origin.chat_id,
+      const unknown = (error, failure = {}) => ({ ...localSnapshot, state: "unknown", generating: false,
+        lane_id: laneId, chat_id: origin.chat_id,
         error, ...(failure.detail != null ? {detail: failure.detail} : {}),
         ...(failure.native_error_code ? {native_error_code: failure.native_error_code} : {}),
         ...(failure.retry_after ? {retry_after: failure.retry_after} : {}) });
-      if (account.id !== origin.account_id) return unknown(account.error || "pinned_account_mismatch", account);
-      const rd = await readyGraph(origin.chat_id, account.id);
+      const rd = account.id === origin.account_id && !(turn && isTerminalTurn(turn))
+        ? await readyGraph(origin.chat_id, account.id) : null;
+      if (activeTurns.has(laneId) && activeTurns.get(laneId) !== turn) {
+        return unknown("dispatch_identity_changed");
+      }
       if (turn && isTerminalTurn(turn)) return turnSnapshot(turn);
+      if (!rd) return unknown(account.error || "pinned_account_mismatch", account);
+      if ([...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t))) {
+        return unknown("response_pending_unknown");
+      }
+      // A chat-level streaming status alone cannot identify a cold or lost turn.
+      if (rd.state === "busy" && turn?.state === "in_progress") return turnSnapshot(turn);
       if (rd.state !== "ready" || (rd.graph.gizmo_id || null) !== (origin.project_id || null) ||
-          (rd.graph.conversation_id && rd.graph.conversation_id !== origin.chat_id) ||
-          [...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t))) {
+          (rd.graph.conversation_id && rd.graph.conversation_id !== origin.chat_id)) {
         return unknown(rd.error || "response_pending_unknown", rd);
       }
       const proof = originalSegment(rd.graph, origin);
       if (!proof) return unknown("response_pending_unknown");
-      const result = { state: proof.state, lane_id: laneId, chat_id: origin.chat_id,
-        account_id: account.id, project_id: origin.project_id || null,
-        user_message_id: origin.user_message_id, parent_message_id: origin.parent_message_id,
-        ...(origin.fresh_chat === true ? { fresh_chat: true } : {}),
-        remote_head: proof.remote_head, message_id: proof.terminal.message.id,
-        generating: false, assistant_text: proof.text, output_unavailable: !proof.text };
+      const messageId = proof.terminal.message.id;
       if (turn) {
         turn.items.clear();
         if (proof.text) turn.items.set("answer:recovered", { id: "answer:recovered", kind: "answer", text: proof.text, committed: true });
-        turn.messageId = result.message_id;
+        turn.messageId = messageId;
         turn.remoteHead = proof.remote_head;
         turn.finish(proof.state);
         return turnSnapshot(turn);
       }
-      return result;
+      return { state: proof.state, lane_id: laneId, chat_id: origin.chat_id,
+        account_id: account.id, project_id: origin.project_id || null,
+        user_message_id: origin.user_message_id, parent_message_id: origin.parent_message_id,
+        ...(origin.fresh_chat === true ? { fresh_chat: true } : {}),
+        remote_head: proof.remote_head, message_id: messageId,
+        generating: false, assistant_text: proof.text, output_unavailable: !proof.text };
     }
     if (!chatId) return { state: "unknown", error: "chat_id_required" };
     const local = [...activeTurns.values()].filter(t => t.chatId === chatId && !isTerminalTurn(t));
@@ -2088,8 +2094,9 @@
     };
     const initialBlock = blockedLane();
     if (initialBlock) return initialBlock;
-    let resolveDone, resolveAdmission;
-    const donePromise = new Promise(resolve => { resolveDone = resolve; });
+    let resolveObservation, resolveTerminal, resolveAdmission;
+    const observationPromise = new Promise(resolve => { resolveObservation = resolve; });
+    const terminalPromise = new Promise(resolve => { resolveTerminal = resolve; });
     const admissionPromise = new Promise(resolve => { resolveAdmission = resolve; });
     turn = {
       dispatched: false,
@@ -2102,12 +2109,13 @@
       startup: new AbortController(),
       admissionAck: null, admissionGranted: false,
       messageId: null,
-      items: new Map(), donePromise,
+      items: new Map(),
       finish: (state, error = null) => {
         if (isTerminalTurn(turn)) return;
         turn.state = state;
         turn.error = error;
-        resolveDone();
+        if (isTerminalTurn(turn)) resolveTerminal();
+        resolveObservation();
       },
     };
     activeTurns.delete(laneId);
@@ -2202,9 +2210,9 @@
       } else {
         let later;
         if (candidate.previous_origin && parentMessageId === candidate.previous_origin.user_message_id) {
-          const original = originalSegment(convRes.json, candidate.previous_origin, { allowPrunedParent: true });
+          const original = selectedOriginal(convRes.json, candidate.previous_origin, { allowPrunedParent: true });
           if (!original) {
-            return preErr({ error: "native_reconciliation_required", detail: "original operation is not confirmed" });
+            return preErr({ error: "native_reconciliation_required", detail: "committed original anchor is not on the selected branch" });
           }
           later = original.later;
         } else {
@@ -2338,6 +2346,7 @@
 
     let lastActivity = 0;
     const activity = () => {
+      if (isTerminalTurn(turn)) return;
       const now = Date.now();
       if (now - lastActivity >= 1000) {
         lastActivity = now;
@@ -2346,241 +2355,150 @@
     };
 
     const preserveText = opts.preserve_text === true;
-    const submittedInputs = new Map(requestPayload.messages.map(msg => [msg.id, msg]));
-
-    const messageEvidence = new Map();
-    let contradiction = null;
-    const orderedAnswers = (entries, liveOnly = false) => Array.from(entries)
-      .flatMap(([id, e]) => e.answer && (!liveOnly || e.answer.visibleFinal)
-        ? [{ id: `answer:${id}`, msgKey: id, text: e.answer.text }] : []);
-    const originalSlice = () => {
-      const entries = [...messageEvidence];
-      const boundary = entries.findIndex(([, entry]) => entry.publicUser);
-      return boundary < 0 ? entries : entries.slice(0, boundary);
+    const submittedInputs = new Map(requestPayload.messages.map(msg => [msg.id, {
+      role: msg.author?.role, publicUser: isPublicUser(msg),
+    }]));
+    let scopeConflict = null;
+    let nativeStop = null, terminalConflict = false, adverseOutcome = false, ambiguousStop = false;
+    let terminalId = null;
+    const publishItem = (item, settled = false) => {
+      // Exact output is delivered from the qualified terminal snapshot only.
+      if (preserveText && (item.kind === "partial_answer" || (!settled && item.kind === "answer"))) return;
+      if (["answer", "partial_answer"].includes(item.kind) &&
+          new TextEncoder().encode(item.text).byteLength > MAX_FINAL_BYTES) return;
+      emitStream({ kind: "item_upsert", item_id: item.id, item_kind: item.kind,
+        text: item.text, committed: item.committed, streamable: item.streamable });
     };
-    let lastLiveAnswer = "";
-    const publishAnswerSnapshot = () => {
-      if (preserveText || opts.push_events !== true || !turn.admissionGranted) return;
-      const text = !contradiction
-        ? boundedAnswerText(orderedAnswers(originalSlice(), true).map(a => a.text)) ?? "" : "";
-      if (text === lastLiveAnswer) return;
-      lastLiveAnswer = text;
-      emitStream(text ? {
-        kind: "item_upsert", item_id: "answer:live", item_kind: "answer",
-        text, committed: false, streamable: true,
-      } : { kind: "item_remove", item_id: "answer:live" });
+    const removeItem = id => {
+      if (!turn.items.delete(id)) return;
+      emitStream({ kind: "item_remove", item_id: id });
     };
-    const latchContradiction = cause => {
-      if (contradiction) return;
-      contradiction = cause;
-      publishAnswerSnapshot();
-    };
-    const publishProgress = (item) =>
-      emitStream({
-        kind: "item_upsert",
-        item_id: item.id,
-        item_kind: item.kind,
-        text: item.text,
-        committed: item.committed,
-        streamable: Boolean(item.streamable),
-      });
-
-    const removeDraft = (item, commitStreamable = true) => {
-      if (!item || item.committed) return;
-      if (item.streamable && commitStreamable) {
-        item.committed = true;
-        publishProgress(item);
-      } else {
-        turn.items.delete(item.id);
-        emitStream({ kind: "item_remove", item_id: item.id });
-      }
+    const upsertItem = (id, kind, text, committed, streamable, sourceMessageId = null) => {
+      if (!text?.trim()) return;
+      if (!["answer", "partial_answer"].includes(kind)) text = truncate(text);
+      const old = turn.items.get(id);
+      if (old && old.kind === kind && old.text === text && old.committed === committed && old.streamable === streamable) return;
+      // A surviving revision belongs at its meaningful observation, not the
+      // superseded draft's slot. Mere closure of an already visible phase does not move it.
+      if (old && (old.kind !== kind || old.text !== text ||
+          (kind === "answer" && old.committed !== committed) ||
+          (!old.committed && !old.streamable && (committed || streamable)))) turn.items.delete(id);
+      const item = { id, kind, text, committed, streamable, sourceMessageId };
+      turn.items.set(id, item);
+      publishItem(item);
     };
 
-    const upsertProgressItem = (itemId, itemKind, rawText, committed, eligible = false, sourceMessageId = null) => {
-      const text = truncate(rawText);
-      const existing = turn.items.get(itemId);
-      if (existing?.committed) return;
-      if (!text.trim()) {
-        removeDraft(existing);
-        return;
-      }
-      const extendsPrior = existing?.kind === itemKind && text.startsWith(existing.text);
-      if (existing?.streamable && (!extendsPrior || (!eligible && !committed))) {
-        removeDraft(existing);
-        return;
-      }
-      const streamable = Boolean(
-        itemKind === "reasoning_summary" &&
-          (existing?.streamable || (!committed && eligible && extendsPrior && text.length > existing.text.length))
-      );
-      if (existing && existing.kind === itemKind && existing.text === text && !committed && existing.streamable === streamable) {
-        return;
-      }
-      const item = { id: itemId, kind: itemKind, text, committed: Boolean(committed), streamable, sourceMessageId };
-      turn.items.set(itemId, item);
-      publishProgress(item);
-    };
-
-    const isMessageCommitted = (msg) =>
-      Boolean((typeof msg.status === "string" && msg.status !== "in_progress") || msg.end_turn === true);
-
-    const recordMessage = (msg) => {
-      if (!msg || typeof msg !== "object" || isTerminalTurn(turn)) return;
-      const id = typeof msg.id === "string" && msg.id ? msg.id : null;
-      const metadata = msg.metadata;
-      const [snakeParent, camelParent] = [metadata?.parent_id, metadata?.parentId]
-        .map(parent => parent === "" ? null : parent ?? null);
-      if (snakeParent !== null && camelParent !== null && snakeParent !== camelParent) {
-        latchContradiction("parent_keys"); return;
-      }
-      const hint = snakeParent ?? camelParent;
-      if (hint !== null && typeof hint !== "string") { latchContradiction("parent_type"); return; }
-      const role = msg.author?.role ?? null;
-      const submitted = id ? submittedInputs.get(id) : null;
-      if (submitted) {
-        const hiddenDeveloperEcho = submitted.author?.role === "developer" &&
-          submitted.metadata?.is_visually_hidden_from_conversation === true &&
-          role === "system" && metadata?.is_visually_hidden_from_conversation === true;
-        if (role !== submitted.author?.role && !hiddenDeveloperEcho) {
-          latchContradiction("submitted_role"); return;
-        }
-        if (incompleteMessage(msg)) { latchContradiction("submitted_incomplete"); return; }
-        if (isPublicUser(msg) !== isPublicUser(submitted)) {
-          latchContradiction("submitted_visibility"); return;
-        }
-        if (id === turn.userMessageId && !isPublicMessage(msg)) {
-          latchContradiction("submitted_hidden"); return;
-        }
-        return;
-      }
-      if (!id) { latchContradiction("missing_message_id"); return; }
-      if (id === turn.parentMessageId) return;
-      if (hint === id) { latchContradiction("self_parent"); return; }
-
-      const previous = messageEvidence.get(id);
-      if (!previous && messageEvidence.size >= 4096) { latchContradiction("evidence_limit"); return; }
-      if (previous && role !== previous.role) { latchContradiction("role_changed"); return; }
-
-      const evidence = completionEvidence(msg);
-      // Hidden system context nodes (project/startup preambles) are benign
-      // bookkeeping; keep them out of assistant turn evidence.
-      if (!previous && role === "system" && evidence.hidden && msg.channel == null &&
-          msg.end_turn !== true && !evidence.incomplete) {
-        return;
-      }
-      const preceding = [];
-      for (const entry of messageEvidence) { if (entry[0] === id) break; preceding.push(entry); }
-      let boundaryProof = previous?.boundaryProof ?? null;
-      if (previous?.publicUser && !evidence.publicUser) {
-        boundaryProof = null;
-      } else if (!previous?.publicUser && evidence.publicUser) {
-        const firstPublic = preceding.findIndex(([, entry]) => entry.publicUser);
-        const proofPrefix = firstPublic >= 0 ? preceding.slice(0, firstPublic) : preceding;
-        const proof = consistentCompletion(proofPrefix.map(([, entry]) => entry), false);
-        boundaryProof = proof.ok && proof.index >= 0
-          ? { id: proofPrefix[proof.index][0], state: proof.state } : null;
-      }
-      const answerText = publicAnswerText(msg);
-      const answer = answerText === null ? null : { text: answerText, visibleFinal: msg.channel === "final" || isMessageCommitted(msg) };
-      const answerChanged = previous?.answer?.text !== answer?.text ||
-        previous?.answer?.visibleFinal !== answer?.visibleFinal;
-      messageEvidence.set(id, { role, ...evidence, boundaryProof, answer });
-
-      const slice = originalSlice();
-      const sliceIndex = slice.findIndex(([key]) => key === id);
-      if (turn.admissionGranted && !contradiction && sliceIndex >= 0) {
-        projectMessage(msg, id);
-      }
-      if ((answerChanged && (!isMessageCommitted(msg) || lastLiveAnswer)) ||
-          (previous && previous.publicUser !== evidence.publicUser)) publishAnswerSnapshot();
-    };
-
-    const projectMessage = (msg, msgKey) => {
+    // Both native callbacks supply snapshots, not a reconstruction of the
+    // conversation graph. Project each eligible public source independently.
+    const projectMessage = (msg, id) => {
+      const next = new Set();
+      const committed = msg.status === "finished_successfully" || msg.status === "finished_partial_completion";
       const content = msg.content;
-      const contentType = content?.content_type;
-      const msgCommitted = isMessageCommitted(msg);
-
-      if (msg.author?.role === "assistant" && !isPublicMessage(msg)) {
-        // An excluded revision must not be promoted from an existing draft.
-        // Already published, committed progress is append-only (Stage 3).
-        for (const item of turn.items.values()) {
-          if (["mcp", "recap", "commentary", "thought"].some(k => item.id === `${k}:${msgKey}`) ||
-              ["thought", "title"].some(k => item.id.startsWith(`${k}:${msgKey}:`))) {
-            removeDraft(item, false);
+      const type = content?.content_type;
+      const sourceKey = key => {
+        const [kind, part] = key.split(":");
+        return part === undefined ? `${kind}:${id}` : `${kind}:${id}:${part}`;
+      };
+      const put = (key, kind, text, closed = committed, streamable = false) => {
+        if (typeof text !== "string" || !text.trim()) return;
+        const itemId = sourceKey(key);
+        next.add(itemId);
+        upsertItem(itemId, kind, text, closed, streamable, id);
+      };
+      const summary = (key, text, closed) => {
+        if (typeof text !== "string" || !text.trim()) return;
+        // Mutable summaries stream only once an eligible prefix extends.
+        const old = turn.items.get(sourceKey(key));
+        const streamable = Boolean(old?.streamable || (old && !closed && text.startsWith(old.text) && text.length > old.text.length));
+        put(key, "reasoning_summary", text, closed, streamable);
+      };
+      const titles = () => extractVisibleReasoningTitles(msg).forEach((text, i, all) =>
+        summary(`title:${i}`, text, committed || i + 1 < all.length));
+      if (isPublicMessage(msg)) {
+        const mcp = extractMcpProgressLabel(msg);
+        if (mcp !== null) {
+          if (mcp) summary("mcp", mcp, committed);
+        } else if (canExposeReasoning(msg) && type === "thoughts") {
+          if (Array.isArray(content.thoughts)) {
+            content.thoughts.forEach((entry, i, all) => summary(`thought:${i + 1}`, formatThoughtEntry(entry),
+              committed || entry?.finished === true || i + 1 < all.length));
+          } else {
+            summary("thought", formatThoughtEntry(content), committed);
           }
-        }
-        return;
-      }
-
-      const mcpProgress = extractMcpProgressLabel(msg);
-      if (mcpProgress !== null) {
-        if (mcpProgress) {
-          upsertProgressItem(`mcp:${msgKey}`, "reasoning_summary", mcpProgress, msgCommitted, true, msgKey);
-        }
-        return;
-      }
-
-      if (contentType === "thoughts") {
-        if (!canExposeReasoning(msg)) return;
-        let emittedThought = false;
-        if (Array.isArray(content.thoughts)) {
-          const len = content.thoughts.length;
-          for (const item of turn.items.values()) {
-            if (item.id.startsWith(`thought:${msgKey}:`) && Number(item.id.split(":").pop()) > len) {
-              removeDraft(item);
+          if (!next.size) titles();
+        } else if (canExposeReasoning(msg) && type === "reasoning_recap") {
+          summary("recap", typeof content.content === "string" ? content.content.trim() : extractRawPartsText(msg) ?? "", committed);
+        } else if (msg.channel !== "analysis") {
+          if (canExposeReasoning(msg)) titles();
+          if (isVisibleAssistantMessage(msg) && !messageError(msg) && ["text", "multimodal_text"].includes(type)) {
+            const text = extractRawPartsText(msg);
+            if (msg.channel === "commentary" || msg.metadata?.is_thinking_preamble_message === true) {
+              put("commentary", "commentary", text);
+            } else if (msg.channel == null || msg.channel === "final") {
+              const partial = msg.end_turn === false || msg.status === "finished_partial_completion";
+              // A finished native final-channel item has a stable public phase;
+              // it does not prove the request outcome. Incomplete candidates
+              // use the encoder's partial phase until a qualified closure.
+              put("answer", partial ? "partial_answer" : "answer", text, committed, true);
             }
           }
-          for (let i = 0; i < len; i++) {
-            const entry = content.thoughts[i];
-            const formatted = formatThoughtEntry(entry);
-            if (!formatted) {
-              removeDraft(turn.items.get(`thought:${msgKey}:${i + 1}`));
-              continue;
-            }
-            emittedThought = true;
-            const thoughtCommitted = Boolean(i + 1 < len || entry?.finished === true || msgCommitted);
-            upsertProgressItem(`thought:${msgKey}:${i + 1}`, "reasoning_summary", formatted, thoughtCommitted, true, msgKey);
-          }
-        } else {
-          const direct = formatThoughtEntry({ summary: content.summary, content: content.content, chunks: content.chunks });
-          if (direct) {
-            emittedThought = true;
-            upsertProgressItem(`thought:${msgKey}`, "reasoning_summary", direct, msgCommitted, true, msgKey);
-          }
         }
-        if (!emittedThought) {
-          const titles = extractVisibleReasoningTitles(msg);
-          for (let i = 0; i < titles.length; i++) {
-            upsertProgressItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], Boolean(i + 1 < titles.length || msgCommitted), true, msgKey);
-          }
-        }
+      }
+      // Revisions may withdraw or reclassify a public source. Never project
+      // the newly excluded content; already delivered bytes are append-only.
+      for (const item of turn.items.values()) {
+        if (item.sourceMessageId === id && !next.has(item.id)) removeItem(item.id);
+      }
+      return next.size > 0;
+    };
+
+    const policyError = code => ["content_policy_violation", "misalignment_policy_violation", "cyber_policy", "bio_policy", "inference_hook_denied"].includes(code);
+    const recordMessage = msg => {
+      if (!turn.admissionGranted || !turn.chatId || scopeConflict || policyError(turn.error?.code) || !msg || typeof msg !== "object" || isTerminalTurn(turn)) return;
+      const id = typeof msg.id === "string" && /^[A-Za-z0-9_-]{1,256}$/.test(msg.id) ? msg.id : null;
+      if (!id) return; // malformed individual snapshot, not an execution outcome
+      const submitted = submittedInputs.get(id);
+      if (submitted) {
+        const developerEcho = submitted.role === "developer" && msg.author?.role === "system" &&
+          msg.metadata?.is_visually_hidden_from_conversation === true;
+        if (msg.author?.role !== submitted.role && !developerEcho) scopeConflict = "submitted_role";
+        else if (incompleteMessage(msg)) scopeConflict = "submitted_incomplete";
+        else if (isPublicUser(msg) !== submitted.publicUser) scopeConflict = "submitted_visibility";
+        else if (id === turn.userMessageId && !isPublicMessage(msg)) scopeConflict = "submitted_hidden";
         return;
       }
-
-      if (contentType === "reasoning_recap") {
-        if (!canExposeReasoning(msg)) return;
-        const recap = typeof content.content === "string" ? content.content : extractRawPartsText(msg);
-        if (typeof recap === "string" && recap.trim()) {
-          upsertProgressItem(`recap:${msgKey}`, "reasoning_summary", recap.trim(), msgCommitted, true, msgKey);
-        }
+      if (id === turn.parentMessageId) return;
+      // An affirmative foreign user is not a mere parent hint. Once observed,
+      // no later same-chat content is attributable to this admitted stream.
+      if (isPublicUser(msg)) {
+        scopeConflict = "foreign_user";
+        for (const item of turn.items.values()) if (!item.committed) removeItem(item.id);
         return;
       }
-
-      if (msg.channel === "analysis") return;
-
-      if (canExposeReasoning(msg)) {
-        const titles = extractVisibleReasoningTitles(msg);
-        for (let i = 0; i < titles.length; i++) {
-          upsertProgressItem(`title:${msgKey}:${i}`, "reasoning_summary", titles[i], Boolean(i + 1 < titles.length || msgCommitted), true, msgKey);
-        }
-      }
-
-      if (!isVisibleAssistantMessage(msg)) {
+      const terminal = terminalMessage(msg);
+      if (terminalId === id && terminal !== "settled") terminalId = null;
+      if (terminal === "stopped") {
+        if (terminalId || (nativeStop && nativeStop !== id)) terminalConflict = true;
+        nativeStop = id;
         return;
       }
-      if (isCommentaryMessage(msg)) {
-        const raw = extractRawPartsText(msg);
-        if (raw?.trim()) upsertProgressItem(`commentary:${msgKey}`, "commentary", raw, msgCommitted, false, msgKey);
+      if (msg.author?.role === "assistant" && msg.metadata?.finish_details?.type === "interrupted") {
+        ambiguousStop = true;
+        if (nativeStop) terminalConflict = true;
+      } else if (msg.author?.role === "assistant" && messageError(msg)) {
+        adverseOutcome = true;
+        if (nativeStop) terminalConflict = true;
+      } else if (terminal === "settled") {
+        adverseOutcome = false;
+        terminalId = id;
+      }
+      if (nativeStop) {
+        if (terminal === "settled" || (isVisibleAssistantMessage(msg) && extractRawPartsText(msg)?.trim())) terminalConflict = true;
+        return;
+      }
+      if (msg.metadata?.finish_details?.type === "interrupted") return;
+      if (projectMessage(msg, id) && !messageError(msg)) {
+        if (terminal === "settled" || isVisibleAssistantMessage(msg) && ["text", "multimodal_text"].includes(msg.content?.content_type)) adverseOutcome = false;
       }
     };
 
@@ -2628,9 +2546,13 @@
         decodedUpdate = ev.update || null;
         activity();
         observeUsage(ev.payload?.usage || ev.update?.usage);
-        const cid = ev?.update?.conversationId || ev?.payload?.conversation_id;
-        const msg = ev?.update?.type === "message" ? ev.update.message : ev?.payload?.message;
-        handleStreamPayload(cid, msg, ev?.isInputMessage === true || ev?.update?.isInputMessage === true);
+        const updateCid = ev.update?.conversationId, payloadCid = ev.payload?.conversation_id;
+        if (typeof updateCid === "string" && updateCid && typeof payloadCid === "string" && payloadCid && updateCid !== payloadCid) {
+          turn.finish("unknown", { code: "native_chat_changed", detail: "callback contains conflicting conversation identities" });
+          return;
+        }
+        const msg = ev.update?.type === "message" ? ev.update.message : ev.payload?.message;
+        handleStreamPayload(updateCid || payloadCid, msg, ev.isInputMessage === true || ev.update?.isInputMessage === true);
       },
       onUpdate: (update) => {
         if (isTerminalTurn(turn) || !update || typeof update !== "object") return;
@@ -2646,42 +2568,29 @@
       },
     };
 
-    const settleItems = (evidence, proof) => {
-      const provedIds = new Set(evidence.slice(0, proof.index >= 0 ? proof.index + 1 : evidence.length).map(([id]) => id));
-      for (const item of Array.from(turn.items.values())) {
-        if (item.kind === "answer") continue;
-        const inSlice = !item.sourceMessageId || provedIds.has(item.sourceMessageId);
-        if (!inSlice) {
-          if (item.committed) turn.items.delete(item.id);
-          else removeDraft(item, false);
-        } else if (!item.committed) {
+    const settleItems = () => {
+      // Only the last unfinished answer candidate can become a final item
+      // from done alone. Earlier unfinished text is already partial output.
+      const answers = [...turn.items.values()].filter(item => item.kind === "answer");
+      const final = answers.at(-1);
+      for (const item of answers) {
+        if (!item.committed && item !== final) item.kind = "partial_answer";
+      }
+      const finals = answers.filter(item => item.kind === "answer");
+      const overBound = boundedAnswerText(finals.map(item => item.text)) === null;
+      for (const item of turn.items.values()) {
+        if ((item.kind === "answer" && overBound) || (item.kind === "partial_answer" &&
+            new TextEncoder().encode(item.text).byteLength > MAX_FINAL_BYTES)) {
+          turn.error = { code: "native_content_bound", detail: "answer exceeds 1 MiB UTF-8 limit" };
+          removeItem(item.id);
+          continue;
+        }
+        if (!item.committed || preserveText && ["answer", "partial_answer"].includes(item.kind)) {
           item.committed = true;
-          publishProgress(item);
+          publishItem(item, true);
         }
       }
-      const rawAnswers = orderedAnswers(proof.index >= 0 ? evidence.slice(0, proof.index + 1) : evidence);
-      const joined = boundedAnswerText(rawAnswers.map(a => a.text));
-      let finalAnswerItems = [];
-      if (joined === null) {
-        turn.error = { code: "native_content_bound", detail: "final answer exceeds 1 MiB UTF-8 limit" };
-      } else if (rawAnswers.length > 0) {
-        finalAnswerItems = preserveText
-          ? rawAnswers.map(a => ({ id: a.id, kind: "answer", text: a.text, committed: true }))
-          : [{ id: rawAnswers[0].id, kind: "answer", text: joined, committed: true }];
-        turn.messageId = rawAnswers.at(-1).msgKey;
-      }
-      for (const ans of finalAnswerItems) {
-        turn.items.set(ans.id, ans);
-        emitStream({
-          kind: "item_upsert",
-          item_id: ans.id,
-          item_kind: "answer",
-          text: ans.text,
-          committed: true,
-          streamable: false,
-        });
-      }
-
+      turn.messageId = terminalId || final?.sourceMessageId || null;
     };
 
     const rejectTurn = (error) => {
@@ -2693,7 +2602,7 @@
       if (isTerminalTurn(turn) || turn.error?.code === "native_chat_changed") return;
       const code = err?.errorCode || (err?.responseStatus ? `backend_http_${err.responseStatus}` : "completion_stream_error");
       const retry_after = noteRetryAfter(err, err?.responseStatus === 429 || code === "backend_http_429");
-      if (turn.state === "unknown" && turn.error && !err?.errorCode && !err?.responseStatus) return;
+      if (policyError(turn.error?.code) || (turn.state === "unknown" && turn.error && !err?.errorCode && !err?.responseStatus)) return;
       turn.finish("unknown", { code: String(code),
         detail: truncate(String(err?.error || err?.message || "completion transport outcome unknown"), 512),
         ...(retry_after ? { retry_after } : {}) });
@@ -2701,7 +2610,7 @@
     try {
       if (stopBeforeDispatch()) return turnSnapshot(turn);
       if (missedRemoteSyncText && syncedRemoteNode) {
-        upsertProgressItem(`sync:${chatId}:${syncedRemoteNode}`, "commentary", missedRemoteSyncText, true);
+        upsertItem(`sync:${chatId}:${syncedRemoteNode}`, "commentary", missedRemoteSyncText, true, false);
       }
       const limited = await sendBudget.acquire(stopBeforeDispatch);
       if (stopBeforeDispatch()) return turnSnapshot(turn);
@@ -2711,7 +2620,7 @@
           retry_after: String(remainingRetryAfterSecs()) });
       }
       turn.dispatched = true;
-      const handle = await client.startCompletionStream({
+      const start = client.startCompletionStream({
         request: requestPayload,
         expectedAccountId: dispatchAccountId,
         beforeFirstDispatch,
@@ -2725,43 +2634,45 @@
           if (!turn.admissionGranted) reason = "unadmitted";
           else if (result?.reason !== "done") reason = "non_done";
           else if (!turn.chatId) reason = "no_chat_id";
-          else if (contradiction) reason = `contradicted:${contradiction}`;
-          const entries = [...messageEvidence.entries()];
-          const boundaryIdx = entries.findIndex(([, value]) => value.publicUser);
-          const laterUser = boundaryIdx >= 0;
-          const slice = laterUser ? entries.slice(0, boundaryIdx) : entries;
-          const proof = reason ? null : consistentCompletion(slice.map(([, value]) => value), !laterUser);
-          const boundary = laterUser ? entries[boundaryIdx][1].boundaryProof : null;
-          if (!reason && laterUser && (!proof?.ok || proof.index < 0 || !boundary ||
-              slice[proof.index][0] !== boundary.id || proof.state !== boundary.state)) reason = "boundary_mismatch";
-          if (!proof?.ok || reason) {
+          else if (scopeConflict) reason = `contradicted:${scopeConflict}`;
+          else if (terminalConflict) reason = "contradictory_terminal";
+          else if (ambiguousStop) reason = "unqualified_stop";
+          else if (adverseOutcome && !nativeStop) reason = "native_error_unresolved";
+          else if (policyError(turn.error?.code)) reason = "native_policy_refusal";
+          if (reason) {
             turn.finish("unknown", turn.error || { code: "completion_outcome_unknown",
-              detail: `native completion lacks consistent terminal evidence (${reason ?? proof?.reason ?? "inconsistent_slice"})` });
+              detail: `native completion lacks authoritative terminal evidence (${reason})` });
             return;
           }
-          if (proof.state === "stopped") {
-            turn.messageId = slice[proof.index][0];
+          if (nativeStop) {
+            turn.messageId = nativeStop;
             turn.finish("stopped");
             return;
           }
           turn.error = null;
           observeUsage(result?.usage);
-          settleItems(slice, proof);
-          if (proof.index >= 0) turn.messageId = slice[proof.index][0];
+          settleItems();
           turn.finish("settled", turn.error);
         },
         onError: transportFailure,
-        onRecoverableError: err => { activity(); noteRetryAfter(err, err?.responseStatus === 429); },
+        onRecoverableError: err => {
+          if (isTerminalTurn(turn)) return;
+          activity();
+          noteRetryAfter(err, err?.responseStatus === 429);
+        },
         // These are native transport observations, including recoverable
         // closure. Only the final onError/onComplete determines our result.
         onPrematureTermination: activity,
         onTransportClose: activity,
       });
-      if (handle && typeof handle === "object") {
+      // While handle or stop delivery is pending, only a terminal outcome can
+      // release the original evaluation and its admission identity route.
+      await Promise.race([terminalPromise, Promise.resolve(start).then(handle => {
+        if (isTerminalTurn(turn) || !handle || typeof handle !== "object") return;
         turn.requestId = handle.streamRequestId || null;
         turn.conduitToken = handle.prepareResponse?.conduit_token || null;
-        if (turn.stopRequest === "requested") await stopSingleTurn(turn, client);
-      }
+        if (turn.stopRequest === "requested") return stopSingleTurn(turn, client);
+      })]);
     } catch (err) {
       // The qualified native startup checks throw this exact signal reason
       // before initial fetch. A generic transport error is not such proof.
@@ -2777,16 +2688,16 @@
     // the existing CDP request deadline still bounds the whole exchange.
     // Returning in_progress without admission would discard the ACK route.
     if (turn.state === "in_progress" && !turn.admissionGranted) {
-      await Promise.race([admissionPromise, donePromise]);
+      await Promise.race([admissionPromise, observationPromise]);
     }
     const waitMs = Math.max(0, Math.min(300000, Number(opts.wait_ms ?? 30000)));
     if (opts.push_events) {
-      await turn.donePromise;
+      await observationPromise;
     } else if (waitMs > 0 && turn.state === "in_progress") {
       let timer;
       try {
         await Promise.race([
-          turn.donePromise,
+          observationPromise,
           new Promise((resolve) => {
             timer = setTimeout(resolve, waitMs);
           }),

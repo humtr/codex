@@ -151,7 +151,8 @@ pub async fn handle_responses_with_metadata(
         let id = compaction::local_response_id(turn, &summary);
         let mut encoder = ResponsesEncoder::new(id, requested_model);
         let mut assembly = TurnAssembly::new(true);
-        let result = json!({"state":"settled","assistant_text":summary});
+        let result =
+            json!({"state":"settled","items":[{"id":"compaction","kind":"answer","text":summary}]});
         assembly.reconcile_settled(&result)?;
         let mut frames = encoder.start();
         let (closing, response) = encoder.finish(&mut assembly, &result);
@@ -778,7 +779,7 @@ async fn dispatch_responses_turn(
                     }
                 }
                 _ = keepalive.tick(), if sse.is_some() && pending_frames.is_empty() => {
-                    pending_frames.push_back(": keepalive\n\n".to_owned());
+                    pending_frames.push_back(format_sse_frame(&encoder.keepalive()));
                     None
                 }
             };
@@ -793,6 +794,14 @@ async fn dispatch_responses_turn(
         let result = outcome.and_then(|settled| {
             while let Ok(event) = event_rx.try_recv() {
                 assembly.apply_event(event);
+                if matches!(&delivery, Delivery::Sse(_)) {
+                    pending_frames.extend(
+                        encoder
+                            .flush_ready(&mut assembly)
+                            .iter()
+                            .map(format_sse_frame),
+                    );
+                }
             }
             settle_and_commit(
                 &settled,
@@ -969,10 +978,10 @@ mod tests {
         assert_eq!(plan.messages[0]["hidden"], true);
         assert!(plan.messages[1].get("hidden").is_none());
         let dev = plan.messages[2]["parts"][0].as_str().unwrap();
-        assert!(dev.contains("You are Codex."));
-        assert!(dev.contains("[Termux MCP Single-Turn Execution Mode]"));
-        assert!(dev.contains("TermuxShell, TermuxChatGPT"));
-        assert!(dev.contains("/home/u/prj/codex"));
+        assert_eq!(
+            dev,
+            "You are Codex.\n\nUse available connected tools for Termux host work. Do not target the currently generating chat.\nWorkspace cwd: /home/u/prj/codex"
+        );
         assert_eq!(plan.messages[2]["one_turn"], true);
     }
 
@@ -990,6 +999,10 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.code, "local_tools_retired");
+        assert_eq!(
+            err.detail,
+            "client-side local_function tool outputs are retired. Use connected tools available in ChatGPT."
+        );
     }
 
     #[test]
@@ -1005,8 +1018,10 @@ mod tests {
             preferred_connectors: vec!["TermuxShell".into(), "TermuxCodex".into()],
         };
         let text = format_mcp_bridge_directive(Some("/repo"), &pref).unwrap();
-        assert!(text.contains("TermuxShell, TermuxCodex"));
-        assert!(text.contains("/repo"));
+        assert!(text.contains("Preferred connectors, when available: TermuxShell, TermuxCodex"));
+        assert!(text.contains("Workspace cwd: /repo"));
+        let default = format_mcp_bridge_directive(None, &McpConfig::default()).unwrap();
+        assert_eq!(default, "Use available connected tools for Termux host work. Do not target the currently generating chat.");
     }
 
     #[test]
@@ -1084,39 +1099,60 @@ mod tests {
         assembly.reconcile_settled(&settled).unwrap();
         let (tail, response) = enc.finish(&mut assembly, &settled);
         frames.extend(tail);
-        let delta: String = frames
+        assert_eq!(frames.last().unwrap()["response"], response);
+        let output = response["output"].as_array().unwrap();
+        assert_eq!(output.last().unwrap()["phase"], "final_answer");
+        assert_eq!(output.last().unwrap()["content"][0]["text"], expected);
+        assert!(output[..output.len() - 1]
             .iter()
-            .filter(|f| f["type"] == "response.output_text.delta")
-            .map(|f| f["delta"].as_str().unwrap())
-            .collect();
-        assert_eq!(delta, expected);
-        for (i, frame) in frames.iter().enumerate() {
-            assert_eq!(frame["sequence_number"], i);
-            match frame["type"].as_str().unwrap() {
-                "response.output_text.done" => assert_eq!(frame["text"], expected),
-                "response.content_part.done" => assert_eq!(frame["part"]["text"], expected),
-                "response.output_item.done" => {
-                    assert_eq!(frame["item"]["content"][0]["text"], expected)
-                }
-                "response.completed" => assert_eq!(frame["response"], response),
-                _ => {}
-            }
-        }
-        for event in [
-            "response.output_text.done",
-            "response.content_part.done",
-            "response.output_item.done",
-            "response.completed",
-        ] {
-            assert_eq!(frames.iter().filter(|f| f["type"] == event).count(), 1);
-        }
-        assert_eq!(response["output"][0]["content"][0]["text"], expected);
+            .all(|i| i["phase"] == "partial_answer"));
+        assert_sequential_messages(&frames, &response);
         let mut nonstream = TurnAssembly::default();
         nonstream.reconcile_settled(&settled).unwrap();
         let (_, nonstream_response) =
             ResponsesEncoder::new("resp_projection".into(), "gpt-6-2".into())
                 .finish(&mut nonstream, &settled);
-        assert_eq!(response, nonstream_response);
+        let final_only = nonstream_response["output"].as_array().unwrap();
+        assert_eq!(final_only.len(), 1);
+        assert_eq!(final_only[0]["phase"], "final_answer");
+        assert_eq!(final_only[0]["content"][0]["text"], expected);
+    }
+
+    fn assert_sequential_messages(frames: &[Value], response: &Value) {
+        let mut active = None;
+        let mut delta = String::new();
+        let mut phase = Value::Null;
+        let mut next_index = 0;
+        for (seq, frame) in frames.iter().enumerate() {
+            assert_eq!(frame["sequence_number"], seq);
+            match frame["type"].as_str().unwrap() {
+                "response.output_item.added" => {
+                    assert!(active.is_none());
+                    assert_eq!(frame["output_index"], next_index);
+                    active = Some(frame["item"]["id"].clone());
+                    phase = frame["item"]["phase"].clone();
+                    delta.clear();
+                }
+                "response.output_text.delta" => {
+                    assert_eq!(Some(&frame["item_id"]), active.as_ref());
+                    assert_eq!(frame["output_index"], next_index);
+                    delta.push_str(frame["delta"].as_str().unwrap());
+                }
+                "response.output_text.done" => assert_eq!(frame["text"], delta),
+                "response.content_part.done" => assert_eq!(frame["part"]["text"], delta),
+                "response.output_item.done" => {
+                    assert_eq!(Some(&frame["item"]["id"]), active.as_ref());
+                    assert_eq!(frame["item"]["phase"], phase);
+                    assert_eq!(frame["item"]["content"][0]["text"], delta);
+                    assert_eq!(frame["item"], response["output"][next_index]);
+                    active = None;
+                    next_index += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(active.is_none());
+        assert_eq!(next_index, response["output"].as_array().unwrap().len());
     }
 
     #[test]
@@ -1152,13 +1188,13 @@ mod tests {
     }
 
     #[test]
-    fn revised_live_answer_keeps_emitted_prefix_and_commits_corrected_text() {
+    fn revised_live_answer_preserves_real_segments_without_correction_prose() {
         let mut enc = ResponsesEncoder::new("resp_revised".into(), "model".into());
         let mut assembly = TurnAssembly::default();
         let mut frames = enc.start();
         for text in ["Original", "Original text", "Different"] {
             assembly.apply_event(StreamEvent::ItemUpsert {
-                item_id: "answer:live".into(),
+                item_id: "answer:source".into(),
                 item_kind: StreamItemKind::Answer,
                 text: text.into(),
                 committed: false,
@@ -1166,37 +1202,25 @@ mod tests {
             });
             frames.extend(enc.flush_ready(&mut assembly));
         }
-        assert!(frames.iter().any(|f| f["delta"] == "Original"));
-        assert!(frames.iter().any(|f| f["delta"] == " text"));
-        assert!(!frames.iter().any(|f| f["delta"] == "Different"));
         assembly.apply_event(StreamEvent::ItemRemove {
-            item_id: "answer:live".into(),
+            item_id: "answer:source".into(),
         });
-        assert!(enc.flush_ready(&mut assembly).is_empty());
+        frames.extend(enc.flush_ready(&mut assembly));
         let settled = json!({"state":"settled","items":[{"id":"new-final","kind":"answer","text":"Correct <bold>answer</bold>"}]});
         assembly.reconcile_settled(&settled).unwrap();
         let (tail, response) = enc.finish(&mut assembly, &settled);
         frames.extend(tail);
-        let emitted: String = frames
-            .iter()
-            .filter(|f| f["type"] == "response.output_text.delta")
-            .map(|f| f["delta"].as_str().unwrap())
-            .collect();
-        assert_eq!(emitted, "Original text\n\nRemote reply was revised. Corrected answer follows.\n\nCorrect **answer**");
-        assert_eq!(response["output"][0]["content"][0]["text"], emitted);
-        assert!(frames
-            .iter()
-            .any(|f| f["type"] == "response.output_text.done" && f["text"] == emitted));
-        assert_eq!(
-            frames
-                .iter()
-                .filter(|f| f["type"] == "response.output_item.done")
-                .count(),
-            1
-        );
-        for (i, frame) in frames.iter().enumerate() {
-            assert_eq!(frame["sequence_number"], i);
+        let output = response["output"].as_array().unwrap();
+        assert_eq!(output.len(), 3);
+        for (item, (phase, text)) in output.iter().zip([
+            ("partial_answer", "Original text"),
+            ("partial_answer", "Different"),
+            ("final_answer", "Correct **answer**"),
+        ]) {
+            assert_eq!(item["phase"], phase);
+            assert_eq!(item["content"][0]["text"], text);
         }
+        assert_sequential_messages(&frames, &response);
     }
 
     #[test]
@@ -1205,7 +1229,7 @@ mod tests {
         let mut assembly = TurnAssembly::default();
         let _ = enc.start();
         let answer = |text: &str| StreamEvent::ItemUpsert {
-            item_id: "answer:live".into(),
+            item_id: "answer:source".into(),
             item_kind: StreamItemKind::Answer,
             text: text.into(),
             committed: false,
@@ -1225,11 +1249,15 @@ mod tests {
         });
         let frames = enc.flush_ready(&mut assembly);
         assert!(frames.iter().any(|f| f["delta"] == "More work"));
-        assert!(frames.iter().any(
-            |f| f["type"] == "response.output_item.done" && f["item"]["phase"] == "commentary"
-        ));
+        assert!(frames
+            .iter()
+            .any(|f| f["type"] == "response.output_item.done"
+                && f["item"]["phase"] == "partial_answer"));
         assembly.apply_event(answer("Provisional extended"));
-        assert!(enc.flush_ready(&mut assembly).is_empty());
+        assert!(enc
+            .flush_ready(&mut assembly)
+            .iter()
+            .any(|f| f["delta"] == "Provisional extended"));
         let settled = json!({"state":"settled","items":[
             {"id":"late","kind":"commentary","text":"More work"},
             {"id":"final","kind":"answer","text":"Authoritative final"}
@@ -1237,9 +1265,12 @@ mod tests {
         assembly.reconcile_settled(&settled).unwrap();
         let (_, response) = enc.finish(&mut assembly, &settled);
         let items = response["output"].as_array().unwrap();
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 4);
         assert_eq!(items[1]["content"][0]["text"], "More work");
-        assert_eq!(items[2]["content"][0]["text"], "Authoritative final");
+        assert_eq!(items[2]["phase"], "partial_answer");
+        assert_eq!(items[2]["content"][0]["text"], "Provisional extended");
+        assert_eq!(items[3]["phase"], "final_answer");
+        assert_eq!(items[3]["content"][0]["text"], "Authoritative final");
     }
 
     #[test]
@@ -1275,11 +1306,21 @@ mod tests {
                 "items": [{"id": "c1", "kind": "commentary", "text": "Only commentary"}]
             }),
             json!({"state": "settled", "items": []}),
-            json!({"state":"settled","reasoning_summary":"PUBLIC_SUMMARY_ONLY","assistant_text":""}),
+            json!({"state":"settled","items":[{"id":"p","kind":"partial_answer","text":"Partial only"}]}),
             json!({"state":"settled","items":[{"id":"r","kind":"reasoning_summary","text":"PUBLIC_SUMMARY_ONLY"}]}),
         ] {
             let mut assembly = TurnAssembly::default();
-            let err = assembly.reconcile_settled(&settled).unwrap_err();
+            assembly.reconcile_settled(&settled).unwrap();
+            let (_, response) = ResponsesEncoder::new("resp_empty".into(), "model".into())
+                .finish(&mut assembly, &settled);
+            assert_eq!(response["end_turn"], true);
+            assert!(response["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["phase"] != "final_answer"));
+            let mut exact = TurnAssembly::new(true);
+            let err = exact.reconcile_settled(&settled).unwrap_err();
             assert_eq!(err.code, "chatgpt_output_unavailable");
         }
     }
@@ -1530,19 +1571,9 @@ mod tests {
     }
 
     #[test]
-    fn default_model_config_avoids_hardcoded_versions_and_bridge_does_not_claim_availability() {
+    fn default_model_config_avoids_hardcoded_versions() {
         let cfg = ModelConfig::default();
         assert_eq!(cfg.available, vec!["auto"]);
-        let guide = crate::turn::format_mcp_bridge_directive(
-            Some("/data/data/com.termux/files/home/prj/codex"),
-            &McpConfig::default(),
-        )
-        .unwrap();
-        assert!(guide.contains("TermuxShell"));
-        assert!(guide.contains("TermuxChatGPT"));
-        assert!(guide.contains("TermuxCodex"));
-        assert!(guide.contains("not an availability claim"));
-        assert!(!guide.contains("Active MCP connectors"));
     }
 
     use crate::driver::BoxFuture;

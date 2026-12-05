@@ -41,7 +41,7 @@ retired pre-rewrite (`0.167.x`) history consult
    - **Linux ChatGPT AppHost + `chatgpt-provider`** owns the single CDP
      `--remote-debugging-pipe`, clean-room programmatic `page_driver.js`
      (`connect-app-host` `httpFetch` + dynamically discovered `CompletionClient`
-     + MCP Single-Turn (no local-function signatures) + multi-lane parallel execution up to
+     + native tool use (no local-function signatures) + multi-lane parallel execution up to
      8 lanes), OpenAI `/v1/responses` adaptation for `codex -p chatgpt`, and
      authenticated local `/control/*` (including programmatic `/control/connectors*`).
    - **Each MCP worker (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`)** is
