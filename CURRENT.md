@@ -11,7 +11,7 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-### 2026-12-06 05:19 KST — IR signed releases and guarded cutover
+### 2026-12-06 05:27 KST — IR signed releases and guarded cutover
 
 The signed releases from `ba31cee9583313eb7a324ce60efc940b43998e39`
 ([PR #38](https://github.com/humtr/codex/pull/38)) passed independent
@@ -24,15 +24,16 @@ builds of the merged commit.
 | [Wrapper](https://github.com/humtr/codex/releases/tag/wrapper) | 162 | `$PREFIX/bin/codex` matches the release binary. Upstream `0.174.0-9f1bb3` is qualified and `0.172.0-faf17b` remains the upstream rollback generation. |
 | [codex-ext](https://github.com/humtr/codex/releases/tag/codex-ext) | 84 | `$PREFIX/bin/cdx` resolves to the verified installed binary. `cdx status --json` succeeds and generation `0.1.0-e4fd1aae` remains previous. |
 | [TermuxCodex MCP](https://github.com/humtr/codex/releases/tag/termux-codex-mcp) | 76 | `0.1.0-ba31cee9` is active (PID 19614). The private UDS lists all five tools, the existing tunnel returns HTTP 200 from `/readyz`, and `0.1.0-25e85156` remains previous. |
-| [ChatGPT Provider](https://github.com/humtr/codex/releases/tag/chatgpt-provider) | 163 | `0.1.0-ba31cee9` is staged. The three running services retain `0.1.0-52c91f49` (sequence 162), with `0.1.0-b78eaa4c` as previous. |
+| [ChatGPT Provider](https://github.com/humtr/codex/releases/tag/chatgpt-provider) | 163 | `0.1.0-ba31cee9` is active on ports 4319, 4320 and 4321 (PIDs 25108, 25096 and 25083). All three process images match the signed binary, and `0.1.0-52c91f49` (sequence 162) remains previous. |
 
-The Provider cutover guard reported `pending_activation` on the shared
-generation. Exact observation settled one original lane. One live lane
-still lacked terminal proof and one admitted Core binding still lacked
-original-effect reconciliation. The guard preserved all three processes
-and both generation selections. All three health endpoints respond.
-Authenticated runtime acceptance of sequence 163 and physical Android
-AppHost lifecycle verification remain open.
+At 05:19 KST the initial guard deferred Provider cutover for an unknown
+lane and an unreconciled Core binding. After the operator explicitly
+requested cutover, a quiescence check found zero generating turns and
+captured the remaining unknown lane's identity. The supervisor performed
+a graceful stop and verified all three starts. All three health endpoints
+returned HTTP 200. All 46 existing binding rows were byte-identical after
+restart. The unresolved outcomes remain open. Authenticated inference on
+sequence 163 and physical Android AppHost qualification remain open.
 
 ### 2026-12-04 operating baseline
 
