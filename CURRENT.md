@@ -11,6 +11,62 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
+### 2026-12-06 — Independent companion management
+
+Wrapper 163, `codex-ext` 85 and Tunnel Client 76 were published and installed
+from exact source `10a799c2`. Downloaded assets matched CI bytes and the
+pinned signature. The installer manages six companion bundles. The signed
+notification binary emitted a normal Stop event without opening its former
+service connection. The new tunnel package changes the supervisor script
+and retains the exact installed transport executable bytes. The three MCP
+tunnels stayed ready and kept their running processes. The current cdx
+session and official Codex `0.174.0-9f1bb3` selection were preserved.
+[Wrapper CI](https://github.com/humtr/codex/actions/runs/47580515753) ·
+[Codex-Ext CI](https://github.com/humtr/codex/actions/runs/47580515555) ·
+[Tunnel Client CI](https://github.com/humtr/codex/actions/runs/47580515759)
+
+### 2026-12-06 — Provider 164 and TermuxCodex 77
+
+The exact source `27e85f73` passed both Android packaging and signed
+publication. Independent downloads match the CI tarballs byte for byte,
+including the pinned Ed25519 manifest and internal file hashes. Provider
+164 runs on ports 4319–4321. TermuxCodex 77 runs on its private socket and
+the existing tunnel passes `/readyz`. All 43 preexisting Provider rows,
+12 TermuxCodex receipts and 14 unrelated service identities were preserved
+at activation. The previous Provider 163 and TermuxCodex 76 generations
+remain selected for rollback. The Provider reader pair passed in copies of
+all three binding stores before activation.
+[Provider CI](https://github.com/humtr/codex/actions/runs/47579508586) ·
+[TermuxCodex CI](https://github.com/humtr/codex/actions/runs/47579508591)
+
+After activation, a fresh synthetic authenticated official CLI turn on
+Provider 164 displayed tool start and completion and returned the exact
+TermuxShell receipt marker in `-o`. TermuxCodex 77 exposed both filters
+through its enrolled MCP socket and returned the precise renamed `exec`
+session UUID and name on the first page.
+
+An isolated handoff trial ran two authenticated daemon owners concurrently.
+The busy guard refused an immediate switch. `--wait` held the original TUI
+until the unrelated source shell command completed. The destination TUI then
+loaded the original UUID and displayed its transcript. One destination
+inference attempt on that UUID reached a terminal failure with a workspace
+diagnostic, so authenticated continuation across the two accounts remains
+unqualified. Test credential copies were confined to the disposable homes.
+
+An authenticated disposable 0.174.0 host started Remote Control and issued
+a short-lived manual pairing code. The isolated daemon stopped after the
+test. Pairing acceptance and execution from an external app remain open,
+as do physical clipboard, screen and electrical power interruption. The
+device uses a 4 KiB kernel. Both new signed binaries passed static 16 KiB
+ELF alignment checks.
+
+The three local MCP catalogues reported 1, 5 and 6 tools and their three
+tunnels passed readiness. One idle snapshot measured 3,619 KiB total PSS
+for the three MCP workers and 29,551 KiB for the corresponding tunnels.
+All three tunnels use one executable inode. Individual MCP publication is
+on hold during the packaging review. The private evidence is in the IR
+`evidence/non-orch-closeout-20261206/` directory.
+
 ### 2026-12-06 05:27 KST — IR signed releases and guarded cutover
 
 The signed releases from `ba31cee9583313eb7a324ce60efc940b43998e39`

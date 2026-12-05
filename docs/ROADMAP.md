@@ -46,10 +46,10 @@ Provider/MCP fresh-and-continuation smoke also passed; it does not qualify
 the official CLI/TUI boundary. Do not reopen the accepted implementation
 without a new reproduced defect.
 
-The native progress and thread-list filter candidates passed their bounded
-live checks. Signed release and activation are pending. Next qualification
-covers concurrent account handoff, external pairing and physical device
-checks. See [CURRENT](../CURRENT.md) for the live rollback and directed cleanup.
+The native progress and thread-list filter changes are signed and active.
+Authenticated continuation after account handoff, external client acceptance,
+and physical device checks remain open.
+See [CURRENT](../CURRENT.md) for the live verification and directed cleanup.
 
 ### 0. Contract and baseline (complete; no runtime changes)
 
@@ -377,6 +377,14 @@ boundary observed; see [CURRENT.md](../CURRENT.md)). Retain stable `call_id`
 deduplication, owner-specific effect serialization, and zero task DBs or second
 schedulers.
 
+2026-12-06 packaging review considered signing the three MCP binaries in a
+single bundle while keeping distinct workers, sockets, policies and
+receipts. The three workers already share `mcp-kit`. The measured idle
+memory footprint is concentrated in the tunnel processes. A worker merge
+would share process fate and would require explicit preservation of the
+per-worker admission limits and recovery rules. The review authorizes no
+change to the runtime layout.
+
 ### 6. Integrated acceptance (required before publication)
 
 ABC-174 source, local ordinary regression, CI, signed release and activation
@@ -444,9 +452,10 @@ archive/digest, actual adaptation, 16 KiB ELF and no-user-state mutation gates.
 
 Historical authenticated RPC handoff preserved the UUID and unrelated source
 turn; launcher handoff passed for idle source and rejects busy source.
-Eleven local launcher fixtures passed. Concurrent authenticated launcher
-handoff remains open. Verify writer release, retained context and the
-unaffected source thread during two-account operation.
+An isolated two-account trial verified idle waiting, completion of the
+unrelated source turn and restoration of the original transcript at the
+destination. The destination inference terminated with a workspace
+diagnostic. Verify authorized continuation on the destination account.
 
 The TermuxCodex candidate found the renamed `exec` thread on the live
 daemon with `source_kinds=["exec"]` and `all_model_providers=true`.
