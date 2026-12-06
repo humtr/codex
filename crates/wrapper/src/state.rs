@@ -209,7 +209,7 @@ pub(super) mod generation_state {
                 ),
                 ActivationTransactionError::CommitSync(err) => write!(
                     f,
-                    "activation state has been published but could not be synchronized: {err}; check 'codex wrapper status' before issuing another update or rollback",
+                    "activation state has been published but could not be synchronized: {err}; run 'codex update --verify' before issuing another update or rollback",
                 ),
                 ActivationTransactionError::CommittedCleanup { operation, source } => {
                     write!(f, "activation committed; {operation} failed: {source}")

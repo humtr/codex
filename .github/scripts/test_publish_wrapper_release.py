@@ -127,6 +127,12 @@ class FakeGh:
                 file = Path(path)
                 self.assets[file.name] = file.read_bytes()
             return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if argv[1:3] == ["release", "delete-asset"]:
+            name = argv[4]
+            assert name in publish.RETIRED_ASSETS
+            if self.fault != "stale-asset-delete-ignored":
+                del self.assets[name]
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         if argv[1:3] == ["release", "download"]:
             name = argv[argv.index("--pattern") + 1]
             dest = Path(argv[argv.index("--dir") + 1]) / name
@@ -345,6 +351,41 @@ class PublicationTests(unittest.TestCase):
                 rotation_key=pub2, rotation_sig=rot_sig,
                 runner=fake,
             )
+
+    def test_archive_transition_removes_only_retired_assets_after_signed_readback(self):
+        import subprocess
+
+        priv = Path(self.temp.name) / "archive-transition.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(priv)], check=True)
+        pub = priv.with_suffix(".pub.pem")
+        pub.write_bytes(publish.release_sign.derive_public_key_pem("openssl", priv))
+        for fault in (None, "partial-upload", "corrupt-sig-readback", "stale-asset-delete-ignored"):
+            with self.subTest(fault=fault):
+                fake = FakeGh(fault=fault)
+                fake.assets.update({name: b"old" for name in publish.RETIRED_ASSETS})
+                publication = publish.Publication(
+                    REPO, TAG, SOURCE, self.dist, dispatch=True, prerelease=False,
+                    signing_key=priv, public_key=pub, sequence=2,
+                    allow_unsigned_migration=True, runner=fake,
+                )
+                if fault:
+                    with self.assertRaises(publish.PublicationError):
+                        publication.publish()
+                else:
+                    publication.publish()
+                deletes = [i for i, call in enumerate(fake.calls)
+                           if call[1:3] == ["release", "delete-asset"]]
+                if fault in ("partial-upload", "corrupt-sig-readback"):
+                    self.assertFalse(deletes)
+                    self.assertTrue(set(publish.RETIRED_ASSETS) <= fake.assets.keys())
+                else:
+                    verified_download = next(i for i, call in enumerate(fake.calls)
+                                             if call[1:3] == ["release", "download"]
+                                             and "SHA256SUMS.sig" in call)
+                    self.assertEqual(len(deletes), 2)
+                    self.assertGreater(min(deletes), verified_download)
+                    if not fault:
+                        self.assertFalse(set(publish.RETIRED_ASSETS) & fake.assets.keys())
 
     def test_existing_signed_guards_and_rotation(self):
         import subprocess

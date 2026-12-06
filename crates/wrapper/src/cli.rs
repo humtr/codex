@@ -4,8 +4,6 @@ use std::os::unix::ffi::OsStrExt as _;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PublicDispatchRoute {
     Update(Vec<OsString>),
-    Doctor(Vec<OsString>),
-    Wrapper(Vec<OsString>),
     Upstream(Vec<OsString>),
 }
 
@@ -14,7 +12,6 @@ pub(super) enum DispatchPlanError {
     UnsupportedSandboxMode(String),
     UnsupportedSandboxCommand,
     UpstreamUpdaterDisabled,
-    LeadingGlobalFlags(&'static str),
 }
 
 impl std::fmt::Display for DispatchPlanError {
@@ -26,10 +23,6 @@ impl std::fmt::Display for DispatchPlanError {
             ),
             DispatchPlanError::UnsupportedSandboxCommand => f.write_str(
                 "'codex sandbox linux' is unsupported on Termux because Android kernels lack Linux Landlock/seccomp-user-namespace sandboxing",
-            ),
-            DispatchPlanError::LeadingGlobalFlags(command) => write!(
-                f,
-                "run 'codex {command}' directly without leading upstream flags"
             ),
             DispatchPlanError::UpstreamUpdaterDisabled => f.write_str(
                 "upstream self-updater is disabled on Termux; run 'codex update' directly without global flags",
@@ -132,7 +125,7 @@ fn unsupported_sandbox_mode(value: &str) -> Option<&str> {
 
 #[derive(Default)]
 pub(super) struct UpstreamArgScan {
-    wrapper_command: Option<(usize, &'static str)>,
+    update_index: Option<usize>,
     sandbox_error: Option<DispatchPlanError>,
     pub(super) help_or_version: bool,
     pub(super) upstream_invocation_requires_daemon_settings: bool,
@@ -187,12 +180,7 @@ impl UpstreamArgScan {
                     }
                     if !raw.as_bytes().starts_with(b"-") {
                         if top_level_pending {
-                            scan.wrapper_command = match arg {
-                                Some("update") => Some((index, "update")),
-                                Some("doctor") => Some((index, "doctor")),
-                                Some("wrapper") => Some((index, "wrapper")),
-                                _ => None,
-                            };
+                            scan.update_index = (arg == Some("update")).then_some(index);
                             top_level_pending = false;
                         }
                         if let Some(arg) = arg {
@@ -274,12 +262,9 @@ pub(super) fn plan_public_dispatch(
     args: Vec<OsString>,
     scan: &UpstreamArgScan,
 ) -> Result<PublicDispatchRoute, DispatchPlanError> {
-    match scan.wrapper_command {
-        Some((0, "update")) => return Ok(PublicDispatchRoute::Update(args[1..].to_vec())),
-        Some((0, "doctor")) => return Ok(PublicDispatchRoute::Doctor(args[1..].to_vec())),
-        Some((0, "wrapper")) => return Ok(PublicDispatchRoute::Wrapper(args[1..].to_vec())),
-        Some((_, "update")) => return Err(DispatchPlanError::UpstreamUpdaterDisabled),
-        Some((_, command)) => return Err(DispatchPlanError::LeadingGlobalFlags(command)),
+    match scan.update_index {
+        Some(0) => return Ok(PublicDispatchRoute::Update(args[1..].to_vec())),
+        Some(_) => return Err(DispatchPlanError::UpstreamUpdaterDisabled),
         None => {}
     }
     scan.sandbox_result()?;
@@ -301,11 +286,11 @@ mod tests {
         );
         assert_eq!(
             plan_public_dispatch(os_vec(&["doctor", "--json"])).unwrap(),
-            PublicDispatchRoute::Doctor(os_vec(&["--json"]))
+            PublicDispatchRoute::Upstream(os_vec(&["doctor", "--json"]))
         );
         assert_eq!(
             plan_public_dispatch(os_vec(&["wrapper", "status", "--json"])).unwrap(),
-            PublicDispatchRoute::Wrapper(os_vec(&["status", "--json"]))
+            PublicDispatchRoute::Upstream(os_vec(&["wrapper", "status", "--json"]))
         );
         assert_eq!(
             plan_public_dispatch(os_vec(&["app-server", "daemon", "--listen", "stdio://"]))
@@ -378,12 +363,10 @@ mod tests {
         use std::os::unix::ffi::OsStringExt as _;
 
         let raw = OsString::from_vec(vec![0xff]);
-        for owned in ["update", "doctor", "wrapper"] {
-            assert_eq!(
-                run_public_main([OsString::from("-c"), raw.clone(), OsString::from(owned)]),
-                2
-            );
-        }
+        assert_eq!(
+            run_public_main([OsString::from("-c"), raw.clone(), OsString::from("update")]),
+            2
+        );
         let prompt = vec![raw, OsString::from("update")];
         assert_eq!(
             plan_public_dispatch(prompt.clone()).unwrap(),

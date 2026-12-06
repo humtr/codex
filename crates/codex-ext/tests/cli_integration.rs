@@ -73,6 +73,71 @@ fn wait_for_session_count(sessions_dir: &Path, expected: usize) -> Vec<u32> {
 }
 
 #[test]
+fn status_observes_profiles_sessions_and_daemon_without_writes() {
+    let root = temp_root("cdx-inspect");
+    let trace = root.join("unexpected-codex-exec");
+    let fake_codex = make_fake_codex(&root, &trace);
+    let run_status = || {
+        let output = Command::new(ext_bin())
+            .env("HOME", &root)
+            .env("CODEX_EXT_CODEX_BIN", &fake_codex)
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let manager = root.join(".local/share/codex/manager");
+    let ext_state = root.join(".local/state/codex/ext");
+    assert_eq!(run_status()["live_sessions"], json!([]));
+    assert!(!manager.exists() && !ext_state.exists());
+
+    let profile = manager.join("profiles/work");
+    let home = profile.join("home");
+    let socket_dir = home.join("app-server-control");
+    fs::create_dir_all(&socket_dir).unwrap();
+    for path in [&profile, &home] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::set_permissions(&manager, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(profile.join("profile.meta"), "codex-manager-profile\n").unwrap();
+    fs::write(
+        manager.join("default-profile"),
+        "codex-manager-default-profile\nprofile\twork\n",
+    )
+    .unwrap();
+    let socket_root = temp_root("cdx-sock");
+    let socket = socket_root.join("socket");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::os::unix::fs::symlink(socket, socket_dir.join("app-server-control.sock")).unwrap();
+
+    let sessions = ext_state.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let stale = sessions.join("999999.json");
+    let data = json!({"pid": 999999, "start_ticks": 0, "account": "work",
+                      "codex_home": home, "cwd": root, "provider": null,
+                      "deferred_provider_switch": false, "created_at_ms": 1});
+    fs::write(&stale, data.to_string()).unwrap();
+    let status = run_status();
+    let named = &status["profiles"][1];
+    assert_eq!(named["name"], "work");
+    assert_eq!(named["is_default"], true);
+    assert_eq!(named["daemon_status"], "running");
+    assert_eq!(named["daemon_pid"], std::process::id());
+    assert_eq!(status["live_sessions"], json!([]));
+    assert_eq!(fs::read_to_string(&stale).unwrap(), data.to_string());
+    assert_eq!(
+        fs::metadata(&manager).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(!ext_state.join("handoff").exists());
+    assert!(!trace.exists());
+    drop(listener);
+    fs::remove_dir_all(socket_root).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn multi_window_disambiguation_and_provider_switch_end_to_end() {
     let root = temp_root("cdx-multiwin");
     let work = root.join("work");

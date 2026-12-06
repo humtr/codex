@@ -39,6 +39,18 @@ pub(super) fn launch_lease(root: &Path) -> io::Result<Option<File>> {
     Ok(Some(File::from(dup_above_safe_min(file.as_raw_fd())?)))
 }
 
+pub(super) fn verification_lease(root: &Path) -> io::Result<Option<File>> {
+    match fs::symlink_metadata(root) {
+        Ok(_) => (),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    owned_directory(root)?;
+    let file = File::open(root)?;
+    flock_fd(&file, LOCK_SH | LOCK_NB)?;
+    Ok(Some(file))
+}
+
 pub(super) struct UpdateLease<'a> {
     roots: &'a LocalWrapperRoots,
     file: Option<File>,

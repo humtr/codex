@@ -18,7 +18,7 @@ The product has one public command, `codex`, built in two decoupled stages:
   beyond `libc` that provides Termux runtime compatibility (FD 33/34/35, wrapper `config.toml`,
   timezone TZif, TLS certs, browser helpers, sandbox guard, `app-server daemon` &
   `remote-control` passthrough), `codex update [--upstream] [--version <M.m.p>] [--force-rebuild] | --path <FILE_OR_DIR> | --rollback`,
-  `codex doctor [--color | --json]`, and `codex wrapper status [--verify] [--json]`.
+  and `codex update --verify [--json]`. Upstream provides `codex doctor`.
 - **Stage 2 (decoupled standalone tools & services):** lightweight `SHA256SUMS.sig`
   Ed25519 signed releases, standalone `codex-ext` (`cdx`) for profiles/notifications/switching,
   independent live MCP servers (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`),
@@ -102,7 +102,7 @@ active adapted upstream Codex generation; see
 Useful installer options (`./install.sh --help`):
 
 - `--prefix <DIR>`: override `$PREFIX` (defaults to `$PREFIX` or `/data/data/com.termux/files/usr`).
-- `--release <TAG>`: download signed `SHA256SUMS`, `SHA256SUMS.sig`, and `codex-wrapper-aarch64-linux-android.tar.gz` from a specific GitHub Release tag (defaults to `wrapper` rather than `/releases/latest`).
+- `--release <TAG>`: download signed `SHA256SUMS`, `SHA256SUMS.sig`, and `codex-aarch64-linux-android.tar.gz` from a specific GitHub Release tag (defaults to `wrapper` rather than `/releases/latest`).
 - `--all` / `--wrapper-only` / `--components <CSV>` / `--no-services`: install all Wrapper companion components and their `runit` services (default on Android `curl ... | sh`), limit to the core Wrapper, or select specific components (`codex-ext`, `tunnel-client`, `termux-shell-mcp`, `termux-codex-mcp`, `chatgpt-provider`, `termux-chatgpt-mcp`).
 - `--setup` / `--setup-only` / `--no-setup` / `--login-method <device|browser|api-key|skip>`: run guided account, `cdx` profile, ChatGPT Desktop AppHost, and tunnel setup, including **Device Code login** (`codex login --device-auth`, or `cdx use <ACCOUNT> login --device-auth` for additional profiles).
 - `--verify-key <PEM>` / `--key-sha256 <HEX>` / `--require-signed`: override or strictly pin the Ed25519 public key used to verify `SHA256SUMS.sig`.
@@ -188,7 +188,7 @@ Every generation is stored under `~/.codex/packages/standalone/releases/<id>/`
 - `--signed`, `--remote`, `--build-local`, and `--local` are disabled in Stage 1 and fail explicitly with exit status `2`.
 - Interactive updates display download progress (`downloaded / total`), Termux
   patching, and daemon restart progress on one terminal row.
-- A compatible active generation with the requested version and official archive SHA-256 is reused by default. Use `--force-rebuild` with an official upstream update to re-adapt it explicitly.
+- A compatible active generation with the requested version and official archive SHA-256 is reused after its assets and runtime probe pass. Use `--force-rebuild` with an official upstream update to re-adapt it explicitly.
 - External launchers/addons may isolate `auth.json` per profile (`CODEX_HOME=<profile_home>`) while sharing sessions, SQLite databases (`CODEX_SQLITE_HOME`), and `config.toml`/skills via `CODEX_SHARED_HOME="$HOME/.codex"` without adding profile CRUD to the standalone Wrapper.
 - Upstream updates in Stage 1 resolve the latest stable release via GitHub Releases (`openai/codex/releases/latest`) or a requested release via `https://releases.openai.com/codex/releases/<version>/release.json`, and verify the official `codex-package-aarch64-unknown-linux-musl.tar.gz` SHA-256 digest over TLS 1.2+.
 - Latest discovery is cross-checked against the exact-version official descriptor.
@@ -218,8 +218,8 @@ An explicitly set `CODEX_TERMUX_UPDATE_VERSION` also skips it.
 
 If a regular file or directory occupies `$HOME/.codex/packages/standalone/current`,
 update and rollback fail without replacing it or changing the active generation.
-If an interrupted update leaves its result uncertain, use `codex wrapper status`
-to recover and inspect the selection before deciding whether to roll back again.
+If an interrupted update leaves its result uncertain, use `codex update --verify`
+to inspect the selection before deciding whether to roll back again.
 
 ### Managed daemon binaries and profiles
 
@@ -322,29 +322,20 @@ index merges preserve separate entries for renamed threads.
 ## Diagnostics and Upstream Passthrough
 
 ```sh
-# Check both upstream health checks and Termux wrapper checks (FDs 33/34/35, TLS, TZif, generation)
-codex doctor
-codex doctor --color
+codex update --verify          # Check installed generation offline
+codex update --verify --json
+codex update --check          # Inspect official release inputs
+codex doctor                  # Run upstream diagnostics
 codex doctor --json
-
-# Inspect active wrapper generation and layout
-codex wrapper status
-codex wrapper status --json
-
-# Direct upstream subcommands supported seamlessly under Termux runtime prep
-codex app-server daemon start
-codex app-server daemon version
-codex remote-control
 ```
 
-`codex doctor` is read-only. It inspects generation state and shared-home
-bindings without repairing them, and uses disposable runtime preparation under
-`$TMPDIR`. The output reports Wrapper health and embeds the upstream diagnosis.
-An overall `healthy` result can include upstream warnings such as
-`state.rollout_db_parity`.
+Verification checks the selected generation's compatibility, file digests, and
+runtime probe without changing installed state. Exit `10` indicates that a
+new activation is needed. Exit `11` indicates that verification was blocked.
 
-Run Wrapper commands directly. Leading upstream options on commands such as
-`codex -c k=v doctor` or `codex -c k=v wrapper status` return exit `2`.
+Wrapper handles `codex update` directly. Upstream handles other commands using
+the same arguments and streams after Termux launch preparation. Invoke
+`codex update` without leading global options.
 
 If [daemon synchronization](#managed-daemon-binaries-and-profiles) reports a
 start failure after a confirmed stop, resolve the reported error and run
@@ -381,8 +372,8 @@ Fast inspection flags (`--version`, `-V`, `--help`, `-h`, and top-level `help`) 
 Every push or pull request on `main`, `wrapper`, or `rewrite/wrapper` runs:
 
 1. **`checks` (`ubuntu-24.04-arm`):** YAML syntax, `sh -n` and `shellcheck` for `install.sh`, workspace and lockfile scope, Git-tracked Markdown links and heading anchors, Rust formatting, clippy, and workspace tests including the emitted AArch64 `realpath` hook.
-2. **`android-package` (`ubuntu-24.04`):** cross-compiles `codex` and `codex-release-builder` for `aarch64-linux-android` (API 24, Android NDK `27.3.13750724`), verifies `ARM aarch64` ELF headers and `/system/bin/linker64`, bundles `codex-wrapper-aarch64-linux-android.tar.gz` + `.sha256` + `SHA256SUMS` + `install.sh`, and uploads the workflow artifact.
-3. **`android-smoke` (`ubuntu-24.04-arm`):** provisions pinned Android Runtime APEX `linker64` and Bionic libraries, installs the packaged bundle via `install.sh --skip-upstream`, and executes the real Android binary (`codex update --help`, `codex wrapper status --json`, `codex --sandbox read-only --version`, `codex sandbox linux true`).
+2. **`android-package` (`ubuntu-24.04`):** cross-compiles `codex` and `codex-release-builder` for `aarch64-linux-android` (API 24, Android NDK `27.3.13750724`), verifies `ARM aarch64` ELF headers and `/system/bin/linker64`, bundles `codex-aarch64-linux-android.tar.gz` + `.sha256` + `SHA256SUMS` + `install.sh`, and uploads the workflow artifact.
+3. **`android-smoke` (`ubuntu-24.04-arm`):** provisions pinned Android Runtime APEX `linker64` and Bionic libraries, installs the packaged bundle via `install.sh --skip-upstream`, and executes the real Android binary (`codex update --help`, `codex update --verify --json`, `codex --sandbox read-only --version`, `codex sandbox linux true`).
 4. **`release` (tag `wrapper`, `wrapper-*`, or `v*`, or manual `workflow_dispatch` with `publish_release=true`):** requires official upstream runtime qualification before signing `SHA256SUMS` + `SHA256SUMS.sig` (Ed25519 with monotonic `sequence`) and publishing the verified bundle, `.sha256`, `install.sh`, `SHA256SUMS`, and `SHA256SUMS.sig`. Publication is serialized per tag and succeeds only after readback verifies the peeled tag commit, notes, prerelease setting, Ed25519 signature, and uploaded asset bytes. A mismatched annotated tag requires manual reconciliation.
 
 Run the read-only upstream canary on `main` with the existing workflow.

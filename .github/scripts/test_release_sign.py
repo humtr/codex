@@ -44,7 +44,7 @@ class ReleaseSignTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.dist = self.root / "dist"
         self.dist.mkdir()
-        (self.dist / "codex-wrapper-aarch64-linux-android.tar.gz").write_bytes(b"tarball-bytes")
+        (self.dist / "codex-aarch64-linux-android.tar.gz").write_bytes(b"tarball-bytes")
         (self.dist / "install.sh").write_bytes(b"#!/bin/sh\nexit 0\n")
         self.priv, self.pub, self.pub_sha = gen_ed25519_keypair(self.root, "k1")
 
@@ -54,7 +54,7 @@ class ReleaseSignTests(unittest.TestCase):
             sequence=sequence,
             commit=COMMIT,
             dist=self.dist,
-            files=["codex-wrapper-aarch64-linux-android.tar.gz", "install.sh"],
+            files=["codex-aarch64-linux-android.tar.gz", "install.sh"],
             private_key=priv or self.priv,
         )
 

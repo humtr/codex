@@ -103,8 +103,8 @@ pub(super) fn wait_for_exit<E>(
 
 pub(super) enum OutputError {
     Io(io::Error),
-    TimedOut(Vec<u8>),
-    OutputTooLarge(Vec<u8>),
+    TimedOut,
+    OutputTooLarge,
 }
 
 pub(super) fn nonblocking_output_pipe() -> io::Result<(File, File)> {
@@ -145,14 +145,14 @@ pub(super) fn collect_bounded_output_and_wait(
                     let remaining = max_bytes - bytes.len();
                     if n > remaining {
                         bytes.extend_from_slice(&buf[..remaining]);
-                        return Err(OutputTooLarge(bytes));
+                        return Err(OutputTooLarge);
                     }
                     bytes.extend_from_slice(&buf[..n]);
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                     if Instant::now() >= deadline {
-                        return Err(TimedOut(bytes));
+                        return Err(TimedOut);
                     }
                 }
                 Err(err) => return Err(Io(err)),
@@ -164,7 +164,7 @@ pub(super) fn collect_bounded_output_and_wait(
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(TimedOut(bytes));
+            return Err(TimedOut);
         }
         let wait = remaining.min(Duration::from_millis(25));
         if eof {

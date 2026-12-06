@@ -393,8 +393,8 @@ impl DaemonUpdate<'_> {
             proc_exec::collect_bounded_output_and_wait(child, reader, timeout, 64 * 1024).map_err(
                 |err| match err {
                     proc_exec::OutputError::Io(err) => err.to_string(),
-                    proc_exec::OutputError::TimedOut(_) => format!("daemon {subcommand} timed out"),
-                    proc_exec::OutputError::OutputTooLarge(_) => {
+                    proc_exec::OutputError::TimedOut => format!("daemon {subcommand} timed out"),
+                    proc_exec::OutputError::OutputTooLarge => {
                         format!("daemon {subcommand} output exceeded its bound")
                     }
                 },

@@ -198,7 +198,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bundle="$RUNNER_TEMP/codex-wrapper-aarch64-linux-android"
+          bundle="$RUNNER_TEMP/codex-aarch64-linux-android"
           dist="$RUNNER_TEMP/dist"
           rm -rf "$bundle" "$dist"
           mkdir -p "$bundle/bin" "$dist"
@@ -215,7 +215,7 @@ jobs:
             sha256sum -c SHA256SUMS
           )
 
-          tarball="codex-wrapper-aarch64-linux-android.tar.gz"
+          tarball="codex-aarch64-linux-android.tar.gz"
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -cf - -C "$bundle" . | gzip -n -9 > "$dist/$tarball"
           (
@@ -326,7 +326,7 @@ jobs:
           bundle="$RUNNER_TEMP/unpacked"
           smoke_home="$RUNNER_TEMP/smoke-home"
           prefix="/data/data/com.termux/files/usr"
-          tarball="codex-wrapper-aarch64-linux-android.tar.gz"
+          tarball="codex-aarch64-linux-android.tar.gz"
 
           (
             cd "$dist"
@@ -348,16 +348,16 @@ jobs:
           "$codex_bin" update --help | grep -F -- '--force-rebuild'
 
           set +e
-          status_json="$(HOME="$smoke_home" PREFIX="$prefix" TMPDIR="$prefix/tmp" "$codex_bin" wrapper status --json)"
-          status_rc=$?
+          verify_json="$(HOME="$smoke_home" PREFIX="$prefix" TMPDIR="$prefix/tmp" "$codex_bin" update --verify --json)"
+          verify_rc=$?
           HOME="$smoke_home" PREFIX="$prefix" TMPDIR="$prefix/tmp" "$codex_bin" --sandbox read-only --version >/dev/null 2>&1
           sandbox_rc=$?
           HOME="$smoke_home" PREFIX="$prefix" TMPDIR="$prefix/tmp" "$codex_bin" sandbox linux true >/dev/null 2>&1
           subcmd_sandbox_rc=$?
           set -e
 
-          test "$status_rc" -eq 1
-          printf '%s\n' "$status_json" | grep -F '"status":"uninitialized"'
+          test "$verify_rc" -eq 10
+          printf '%s\n' "$verify_json" | grep -F '"qualified":false'
           test "$sandbox_rc" -eq 2
           test "$subcmd_sandbox_rc" -eq 2
 
@@ -365,17 +365,48 @@ jobs:
           smoke_codex() {
             HOME="$smoke_home" PREFIX="$prefix" TMPDIR="$prefix/tmp" "$codex_bin" "$@"
           }
-          for command in doctor wrapper; do
-            flag_rc=0
-            flag_error="$(smoke_codex -c k=v "$command" 2>&1)" || flag_rc=$?
-            test "$flag_rc" -eq 2
-            printf '%s\n' "$flag_error" | grep -F "run 'codex $command' directly"
-          done
-          for retired in setup --bare --with; do
-            retired_rc=0
-            smoke_codex wrapper "$retired" >/dev/null 2>&1 || retired_rc=$?
-            test "$retired_rc" -eq 2
-          done
+          flag_rc=0
+          flag_error="$(smoke_codex -c k=v update 2>&1)" || flag_rc=$?
+          test "$flag_rc" -eq 2
+          printf '%s\n' "$flag_error" | grep -F 'upstream self-updater is disabled'
+
+          # This fixture exercises the real Wrapper exec boundary offline.
+          # The upstream release gate below exercises the actual doctor.
+          mkdir -p "$prefix/etc/tls"
+          printf 'nameserver 1.1.1.1\n' > "$prefix/etc/resolv.conf"
+          : > "$prefix/etc/tls/cert.pem"
+          python3 - "$RUNNER_TEMP/prepared" <<'PYFIXTURE'
+          import hashlib
+          import sys
+          from pathlib import Path
+
+          generation = Path(sys.argv[1])
+          runtime = generation / "bin/codex"
+          runtime.parent.mkdir(parents=True)
+          runtime.write_text("#!/bin/sh\ncase \"$1\" in\n"
+                             "  --version) echo codex-cli 1.2.3 ;;\n"
+                             "  doctor) printf 'upstream:%s\\n' \"$*\"; exit 7 ;;\n"
+                             "esac\n")
+          runtime.chmod(0o755)
+          (generation / "codex-package.json").write_text("{}\n")
+          fields = dict(generation_id="prepared", upstream_package_identity="codex",
+                        upstream_package_version="1.2.3", source_artifact_digest="a" * 64,
+                        expected_platform="android", expected_architecture="aarch64",
+                        patch_policy_id="termux-fd-remap", patch_report="fixture",
+                        runtime_digest=hashlib.sha256(runtime.read_bytes()).hexdigest(),
+                        wrapper_artifact_digest="b" * 64, wrapper_api_identity="wrapper-api",
+                        persistent_schema_identity="schema", qualification="qualified",
+                        creation_metadata="fixture", helper_count="0")
+          (generation / "generation.meta").write_text(
+              "codex-local-generation\n" + "".join(f"{key}\t{value}\n" for key, value in fields.items()))
+          PYFIXTURE
+          smoke_codex update --path "$RUNNER_TEMP/prepared"
+          smoke_codex update --verify --json | grep -F '"qualified":true'
+          doctor_rc=0
+          doctor_out="$(smoke_codex doctor --json)" || doctor_rc=$?
+          test "$doctor_rc" -eq 7
+          test "$doctor_out" = 'upstream:doctor --json'
+          test ! -e "$smoke_home/.codex/packages/app-server-daemon/current"
 
       - name: Exercise installer rollback and concurrency guards on Android Bionic
         shell: bash
@@ -410,7 +441,16 @@ jobs:
             cp "$(command -v "$tool")" "$prefix/bin/$tool"
           done
           # Bootstrap must reach curl and fail deterministically, offline.
-          printf '#!/bin/sh\n: > "%s"\nexit 57\n' "$recovery/curl-invoked" > "$prefix/bin/curl"
+          cat > "$prefix/bin/curl" <<'SH'
+          #!/bin/sh
+          : > "$HOME/../curl-invoked"
+          n=0
+          while [ ! -f "$PREFIX/bin/.codex-install.lock/updater" ] && [ "$n" -lt 150 ]; do
+            n=$((n+1))
+            sleep 0.02
+          done
+          exit 57
+          SH
           chmod 0755 "$prefix/bin/curl"
           printf '%s\n' '#!/bin/sh' 'echo ORIGINAL_WRAPPER' > "$prefix/bin/codex"
           chmod 0755 "$prefix/bin/codex"

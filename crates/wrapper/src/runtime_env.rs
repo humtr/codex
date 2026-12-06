@@ -598,23 +598,13 @@ struct UpstreamRuntimeHost<'a> {
 }
 
 pub(super) fn prepare_shared_home_from_env() -> io::Result<Option<PathBuf>> {
-    shared_home_from_env(crate::shared_home::prepare_shared_home)
-}
-
-pub(super) fn inspect_shared_home_from_env() -> io::Result<Option<PathBuf>> {
-    shared_home_from_env(crate::shared_home::inspect_shared_home)
-}
-
-fn shared_home_from_env(
-    handle_binding: impl FnOnce(&Path, &OsStr) -> io::Result<Option<PathBuf>>,
-) -> io::Result<Option<PathBuf>> {
     let Some(codex_home) = resolve_codex_home() else {
         return Ok(None);
     };
     let Some(shared_home) = std::env::var_os("CODEX_SHARED_HOME").filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    match handle_binding(&codex_home, &shared_home)? {
+    match crate::shared_home::prepare_shared_home(&codex_home, &shared_home)? {
         Some(shared_dir) if std::env::var_os("CODEX_SQLITE_HOME").is_none_or(|v| v.is_empty()) => {
             Ok(Some(shared_dir))
         }

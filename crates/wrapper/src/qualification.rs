@@ -1,5 +1,5 @@
 //! Bounded, account-free version and configuration admission of a candidate.
-//! Never entered by ordinary launch, status, doctor, or release inspection.
+//! Used by update admission and offline installed-generation verification.
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -14,7 +14,7 @@ use crate::generation::{termux_browser_helper_paths, LocalWrapperRoots, Qualifie
 use crate::proc_exec;
 use crate::runtime_env::{
     apply_child_env_plan_and_fence, plan_termux_env, RuntimeFdSources, TermuxBaseEnvPlan,
-    TermuxProcessEnvSnapshot,
+    TermuxProcessEnvSnapshot, TERMUX_WRAPPER_CONFIG_CONTENT,
 };
 
 const OUTPUT_LIMIT: u64 = 64 * 1024;
@@ -97,7 +97,12 @@ impl Probe<'_> {
             .stderr(Stdio::from(stderr));
         crate::timezone::configure_with_cache(&mut command, Some(self.home));
         self.fds.configure(&mut command);
-        let child = command.spawn().map_err(io_error)?;
+        let child = command.spawn().map_err(|err| match err.raw_os_error() {
+            Some(libc::ENOEXEC | libc::ENOENT | libc::EACCES) => {
+                rejected("candidate runtime could not be executed")
+            }
+            _ => io_error(err),
+        })?;
         proc_exec::wait_for_exit(child, timeout, io_error, || {
             if output_watch.metadata().map_err(io_error)?.len() > OUTPUT_LIMIT
                 || error_watch.metadata().map_err(io_error)?.len() > OUTPUT_LIMIT
@@ -134,11 +139,25 @@ pub(super) fn probe(
         roots.cert_file.as_os_str(),
         Some(roots.cert_dir.as_os_str()),
     )
-    .map_err(|_| rejected("candidate Termux environment unavailable"))?;
+    .map_err(|err| {
+        LocalProductError::Dispatch(crate::error::RuntimeLaunchError::Environment(err))
+    })?;
     let home = temporary_home().map_err(io_error)?;
     let result = (|| {
+        let config = home.join("config");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&config)
+            .map_err(io_error)?;
+        fs::write(config.join("config.toml"), TERMUX_WRAPPER_CONFIG_CONTENT).map_err(io_error)?;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(fs_util::O_DIRECTORY | fs_util::O_NOFOLLOW)
+            .open(config)
+            .map_err(io_error)?;
         let fds =
-            RuntimeFdSources::open(&roots.resolver_path, &roots.config_dir).map_err(io_error)?;
+            RuntimeFdSources::open_with_resolver_cache(&roots.resolver_path, &directory, false)
+                .map_err(io_error)?;
         let mut probe = Probe {
             program: selection.runtime.program_path,
             home: &home,

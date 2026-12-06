@@ -13,14 +13,11 @@ consult [CURRENT.md](../../CURRENT.md).
 
 ### 1.1 Public dispatch and failure scoping
 
-- Wrapper (`$PREFIX/bin/codex`) owns top-level `update`, `doctor`, and `wrapper`
-  (`codex wrapper status [--verify [--wrapper-sha256 <SHA256>] [--upstream-version <VER>]] [--json]`,
-  `codex wrapper --help`).
-- Invoking `update`, `doctor`, or `wrapper` after leading upstream global flags
-  (e.g. `codex -c k=v doctor`) fails closed with exit status `2` and directs
-  the caller to invoke `codex <subcommand>` directly.
-- Retired Phase 2.1 flags (`codex wrapper setup`, `--bare`, `--with`) fail
-  closed with exit status `2`.
+- Wrapper (`$PREFIX/bin/codex`) owns top-level `update`. Leading global flags
+  before `update` return exit `2` with direct-invocation guidance.
+- Other arguments pass directly to upstream over the original streams and TTY.
+  Upstream owns `doctor` and its diagnostic output. `codex update --verify`
+  provides Wrapper's read-only installed-generation check.
 - Unsupported Android Landlock sandbox modes (`--sandbox read-only|workspace-write`,
   `-sread-only`, `-sworkspace-write`, `sandbox linux`) fail closed with exit
   status `2`.
@@ -114,7 +111,7 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
     `$HOME/.local/state/codex/ext/sessions/<pid>.json` containing `pid`,
     `/proc/<pid>/stat` `start_ticks`, `account`, `codex_home`, and `cwd`. Stale
     records whose `(pid, start_ticks)` no longer match a live non-zombie process
-    are pruned automatically.
+    are pruned during live handoff matching.
   - `!cdx use` / `!cdx provider` matches live sessions by `(CODEX_HOME, cwd)`
     unless `--session <PID>` is specified. Multiple matching windows fail closed
     (exit `2`) listing every candidate PID.
@@ -190,6 +187,11 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
   The delete prompt describes removal of the full profile directory. Auth
   indicators in the profile status report `auth.json` presence.
 - Replaces and retires `contrib/codex-account`.
+
+`cdx status [--json]` and `cdx profile list` inspect existing profiles without
+creating directories or changing permissions. Status excludes stale session
+records from its output and leaves session files and the handoff lock untouched.
+Daemon status comes from the existing control socket and its observable peer.
 
 ### 2.4 Notifications (`cdx notify` — Option A)
 

@@ -9,7 +9,7 @@ It is **not** an implementation map, a development checkpoint list, a release
 ledger, or a Stage 2 feature backlog.
 
 - Detailed normative contracts: [DELIVERY.md](docs/spec/DELIVERY.md) (installation,
-  updates, rollback, doctor, Termux compatibility), [USER_INTERFACES.md](docs/spec/USER_INTERFACES.md)
+  updates, rollback, offline verification, Termux compatibility), [USER_INTERFACES.md](docs/spec/USER_INTERFACES.md)
   (CLI failure scoping, external profile binding, conditional Stage 2 UI/Manager),
   and [BRIDGE.md](docs/spec/BRIDGE.md) (Stage 2 Native/Provider/3-MCP bridges).
 - Current implemented code & owners: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -82,27 +82,21 @@ product invariant.
 
 ## 3. Public Command Contract
 
-Wrapper owns top-level `update`, `doctor`, and `wrapper` commands and blocks
-all attempts to invoke upstream's unadapted self-updater `update` (including
-after leading global flags). Invoking `update`,
-`doctor`, or `wrapper` after leading upstream global flags (e.g.
-`codex -c k=v doctor`) fails with usage status `2` and instructs the user to
-call `codex <subcommand>` directly. Every zero-arg or upstream argument vector
-— including `app-server daemon`, `remote-control`, option values, and post-`--`
-prompts — passes through to the active adapted upstream runtime.
+Wrapper owns the top-level `update` command. Leading upstream global flags
+before `update` (for example `codex -c k=v update`) return usage status `2`.
+Other invocations, including `doctor`, pass to upstream with Termux runtime
+preparation and the sandbox guard.
 
 | Command | Owner | Required Invariant |
 | --- | --- | --- |
 | `codex` / `codex [UPSTREAM_ARGS...]` | Wrapper → upstream | On an interactive bare `codex` launch (zero args, stdin/stdout/stderr all TTYs, neither `CODEX_DISABLE_UPDATE_PROMPT` nor an explicit release pin set), check official stable release metadata using a 15-minute local cache (`update-check.cache`) and short fail-open timeout. Prompt `Update now? [y/N]` when a newer release exists. A single `y` or `Y` runs the Wrapper updater for the offered release. Continue with the active generation after a decline or update failure. Then prepare FD 33/34/35, Termux env/timezone, optional `CODEX_SHARED_HOME`/`CODEX_SQLITE_HOME` binding, and sandbox guard, and `exec` upstream directly with argv preserved byte-for-byte (rejecting Linux Landlock `--sandbox read-only`/`workspace-write`, `-sread-only`/`-sworkspace-write`, and `sandbox linux` with exit `2`) |
 | `codex --version`, `-V`, `--help`, `-h`, `help`, `-hV` | Upstream (fast path) | Bypass daemon settings, shared-home writes, and timezone extraction; print exact upstream output with zero added Wrapper rows (`codex version` is not introduced) |
-| `codex update [--upstream] [--version <M.m.p>] [--force-rebuild]` | Wrapper | Resolve & cross-check official stable release metadata, verify SHA-256 internally, skip rebuild if active generation is compatible and matches `(version, archive_sha256)` unless `--force-rebuild`, otherwise adapt `bin/*`, verify runtime/helper/companion digests, probe in disposable home, and atomically activate. Recover even if `current` is damaged. Synchronize eligible daemon homes on success, including when the generation is already current |
+| `codex update [--upstream] [--version <M.m.p>] [--force-rebuild]` | Wrapper | Resolve & cross-check official stable release metadata, verify SHA-256 internally, skip rebuild if active generation is compatible and matches `(version, archive_sha256)` and passes the asset and probe checks, unless `--force-rebuild`, otherwise adapt `bin/*`, verify runtime/helper/companion digests, probe in disposable home, and atomically activate. Recover even if `current` is damaged. Synchronize eligible daemon homes on success, including when the generation is already current |
 | `codex update --path <FILE_OR_DIR>` | Wrapper | Adapt an offline official `.tar.gz` archive or validate, probe, and activate a prepared `package-root` generation directory. Recover even if `current` is damaged. Synchronize eligible daemon homes on success |
 | `codex update --check [--version <M.m.p>] [--json]` | Wrapper | Resolve & cross-check official metadata and compare against the active generation (`current` / `available` / `older`) with zero downloads, activation, journal recovery, or installed-state writes |
+| `codex update --verify [--wrapper-sha256 <SHA>] [--upstream-version <VER>] [--json]` | Wrapper | Verify installed generation compatibility, asset digests, and an isolated runtime probe offline without installed-state writes |
 | `codex update --rollback` | Wrapper | Independently validate the retained `previous` complete generation even if `current` is damaged, atomically swap `current` and `previous`, and synchronize eligible daemon homes to the rolled-back generation |
 | `codex update --help` / `[INVALID_ARGS...]` | Wrapper | Print usage (`0`) or reject unsupported/conflicting options (`2`) without invoking upstream or mutating state |
-| `codex doctor [--color \| --json]` | Wrapper | Read-only composition of bounded upstream doctor (with timeout, bounded stderr/stdout capture, child-group reap, and secret redaction) and Wrapper/Termux checks with explicit component attribution; never mutates upstream DBs, `$CODEX_HOME`, or Wrapper state |
-| `codex wrapper status [--verify [--wrapper-sha256 <SHA256>] [--upstream-version <VER>]] [--json]` | Wrapper | Report active/previous generation, layout, patch report, and roots under a generation launch lease; `--verify` qualifies clean journal state, compatibility, on-disk asset digests, optional Wrapper/version bindings, and candidate probe |
-| `codex wrapper --help` | Wrapper | Print `codex wrapper` usage (`0`) and reject unsupported subcommands/flags (`2`) without mutating state |
 
 ---
 
@@ -122,7 +116,7 @@ second executor, conversation database, credential store, or update controller.
     `$HOME/.local/share/codex/wrapper/` (keeping `standalone/current` synchronized
     under `activation_lock` without clobbering ordinary files/directories);
   - FD 33/34/35 preparation, Termux environment/timezone/TLS setup, bounded
-    post-update artifact retention, and read-only `doctor` composition.
+    post-update artifact retention, and read-only installed-generation verification.
 - **Upstream Codex** exclusively owns authentication (`auth.json`), `$CODEX_HOME`
   threads/rollout/SQLite databases, model/route decisions, approvals, Native
   tool execution, compaction, writer locks, idle thread lifetime
@@ -232,7 +226,7 @@ boundary never implies a later one:
    16 KiB ELF alignment geometry);
 4. **Actual Android/Termux isolated execution** (disposable `HOME`/`PREFIX`/
    `CODEX_HOME`/`TMPDIR` with real official archives, upgrade/rollback, daemon
-   lifecycle, PTY, read-only `doctor`, and `CODEX_SHARED_HOME`);
+   lifecycle, PTY, upstream `doctor`, offline verification, and `CODEX_SHARED_HOME`);
 5. **Authenticated / external-client flows** (real account inference, external
    Remote Control pairing — distinct from account-free qualification);
 6. **Public publication readback** (exact peeled Git tag commit, release

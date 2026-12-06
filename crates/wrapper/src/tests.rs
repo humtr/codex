@@ -1,7 +1,7 @@
 use super::*;
 use crate::fs_util::{copy_local_directory_tree, LOCK_EX as FLOCK_EX, LOCK_NB as FLOCK_NB};
-use crate::generation::{load_local_generation, probe_release_candidate, sha256_regular_file};
-use crate::runtime_env::prepare_wrapper_config;
+use crate::generation::{load_local_generation, sha256_regular_file};
+use crate::runtime_env::{prepare_wrapper_config, TermuxProcessEnvSnapshot};
 use crate::state::generation_state;
 
 use std::ffi::OsString;
@@ -168,10 +168,10 @@ pub(crate) fn write_sample_generation(dir: &Path, generation_id: &str, with_code
 }
 
 #[test]
-fn wrapper_status_holds_generation_lease_during_verification() {
+fn update_verify_holds_generation_lease() {
     const CHILD: &str = "CODEX_WP3_STATUS_LEASE_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        std::process::exit(run_public_main(os_vec(&["wrapper", "status", "--verify"])));
+        std::process::exit(run_public_main(os_vec(&["update", "--verify"])));
     }
     let root = temp_root("status-launch-lease");
     let home = root.join("home");
@@ -202,6 +202,7 @@ fn wrapper_status_holds_generation_lease_during_verification() {
         format!(
             r#"#!{shell}
 if [ "$1" = --version ]; then
+    test /proc/self/fd/35 -ef "$TMPDIR" || exit 31
     : > '{}'
     while [ ! -f '{}' ]; do sleep 0.02; done
     echo codex-cli 1.2.3
@@ -230,7 +231,7 @@ fi
     let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "tests::wrapper_status_holds_generation_lease_during_verification",
+            "tests::update_verify_holds_generation_lease",
             "--nocapture",
         ])
         .env(CHILD, "1")
@@ -258,7 +259,7 @@ fi
 }
 
 #[test]
-fn e2e_activation_doctor_status_and_rollback_in_isolated_roots() {
+fn e2e_activation_verify_and_rollback_in_isolated_roots() {
     const LAUNCH_CHILD: &str = "CODEX_TEST_MISSING_ADDON_LAUNCH";
     if std::env::var_os(LAUNCH_CHILD).is_some() {
         std::process::exit(run_public_main(os_vec(&["exec", "hi"])));
@@ -290,7 +291,14 @@ fn e2e_activation_doctor_status_and_rollback_in_isolated_roots() {
     ]);
 
     let roots = LocalWrapperRoots::from_environment().unwrap();
-    let state_paths = generation_state::WrapperStatePaths::new(&roots.state_root).unwrap();
+    assert_eq!(
+        run_public_main(os_vec(&["update", "--verify", "--json"])),
+        10
+    );
+    assert!(!roots.state_root.exists());
+    let state_paths = generation_state::WrapperStatePaths::new(&roots.state_root)
+        .unwrap()
+        .with_generation_root(&roots.generation_root);
     generation_state::prepare_wrapper_state_paths(&state_paths).unwrap();
     prepare_wrapper_config(&roots.config_dir).unwrap();
     copy_local_directory_tree(&gen1, &roots.generation_root.join("gen-1")).unwrap();
@@ -320,14 +328,11 @@ fn e2e_activation_doctor_status_and_rollback_in_isolated_roots() {
     drop(lock);
 
     let loaded = load_local_generation(&roots.generation_root.join("gen-2")).unwrap();
-    let snap = capture_termux_process_env();
-    probe_release_candidate(&loaded, &roots, &snap).unwrap();
+    fs::remove_dir_all(&roots.config_dir).unwrap();
 
-    assert_eq!(run_public_main(os_vec(&["wrapper", "status", "--json"])), 0);
     assert_eq!(
         run_public_main(os_vec(&[
-            "wrapper",
-            "status",
+            "update",
             "--verify",
             "--wrapper-sha256",
             &"a".repeat(64),
@@ -339,14 +344,57 @@ fn e2e_activation_doctor_status_and_rollback_in_isolated_roots() {
     );
     assert_eq!(
         run_public_main(os_vec(&[
-            "wrapper",
-            "status",
+            "update",
             "--verify",
             "--wrapper-sha256",
             &"b".repeat(64)
         ])),
-        1
+        10
     );
+    assert!(!roots.config_dir.exists());
+    assert!(!roots.state_root.join("resolv.conf").exists());
+    assert!(!roots.state_root.join(".resolv.conf.lock").exists());
+
+    for pending in [
+        &state_paths.activation_journal,
+        &state_paths.activation_journal_temp,
+        &state_paths.activation_state_temp,
+    ] {
+        fs::write(pending, "pending").unwrap();
+        assert_eq!(run_public_main(os_vec(&["update", "--verify"])), 11);
+        assert_eq!(fs::read_to_string(pending).unwrap(), "pending");
+        fs::remove_file(pending).unwrap();
+    }
+    let writer = fs::File::open(&roots.generation_root).unwrap();
+    crate::fs_util::flock_fd(&writer, FLOCK_EX | FLOCK_NB).unwrap();
+    assert_eq!(run_public_main(os_vec(&["update", "--verify"])), 11);
+    drop(writer);
+
+    let current = roots.generation_root.parent().unwrap().join("current");
+    fs::remove_file(&current).unwrap();
+    fs::write(&current, "not a link").unwrap();
+    assert_eq!(run_public_main(os_vec(&["update", "--verify"])), 11);
+    assert_eq!(fs::read_to_string(&current).unwrap(), "not a link");
+    fs::remove_file(&current).unwrap();
+
+    let state_before = fs::read(&state_paths.activation_state).unwrap();
+    fs::write(&state_paths.activation_state, "broken").unwrap();
+    assert_eq!(run_public_main(os_vec(&["update", "--verify"])), 11);
+    fs::write(&state_paths.activation_state, &state_before).unwrap();
+    fs::remove_file(&roots.resolver_path).unwrap();
+    assert_eq!(run_public_main(os_vec(&["update", "--verify"])), 11);
+    fs::write(&roots.resolver_path, b"nameserver 1.1.1.1\n").unwrap();
+    assert_eq!(run_public_main(os_vec(&["update", "--verify"])), 0);
+    assert!(!current.exists(), "verify must not repair the link");
+    assert_eq!(
+        fs::read(&state_paths.activation_state).unwrap(),
+        state_before
+    );
+    assert_eq!(
+        run_public_main(os_vec(&["update", "--verify", "--force-rebuild"])),
+        2
+    );
+
     let descriptor = loaded.generation_dir.join("generation.meta");
     let compatible = fs::read_to_string(&descriptor).unwrap();
     let incompatible = compatible.replace(
@@ -358,44 +406,119 @@ fn e2e_activation_doctor_status_and_rollback_in_isolated_roots() {
     );
     fs::write(&descriptor, incompatible).unwrap();
     assert_eq!(
-        run_public_main(os_vec(&["wrapper", "status", "--verify", "--json"])),
-        1
+        run_public_main(os_vec(&["update", "--verify", "--json"])),
+        10
     );
+    // Run the actual exec boundary in a child, preserving this test runner.
+    let launch = || {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::e2e_activation_verify_and_rollback_in_isolated_roots",
+                "--nocapture",
+            ])
+            .env(LAUNCH_CHILD, "1")
+            .output()
+            .unwrap()
+    };
+    let rejected = launch();
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("patch policy is incompatible"));
     fs::write(&descriptor, compatible).unwrap();
-    let outcome = execute_activated_route(
-        PublicDispatchRoute::Doctor(os_vec(&["--json"])),
-        &roots,
-        &snap,
-    )
-    .unwrap();
-    let PublicDispatchCompletion::Doctor(doc) = outcome;
-    assert!(doc.output.contains("\"schema_version\":1"));
-    assert!(doc.output.contains("\"layout\":\"package-root\""));
-    assert!(doc.output.contains("\"status\":\"healthy\""));
-
     assert_eq!(run_public_main(os_vec(&["update", "--rollback"])), 0);
     let recovered = generation_state::recover_activation_state(&state_paths)
         .unwrap()
         .unwrap();
     assert_eq!(recovered.current, "gen-1");
-    assert_eq!(run_public_main(os_vec(&["doctor", "--json"])), 0);
-    assert_eq!(run_public_main(os_vec(&["wrapper", "status"])), 0);
-    assert_eq!(run_public_main(os_vec(&["wrapper", "status", "--json"])), 0);
+    assert_eq!(run_public_main(os_vec(&["update", "--verify"])), 0);
 
-    // Run the actual exec boundary in a child, preserving this test runner.
-    let launch = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "tests::e2e_activation_doctor_status_and_rollback_in_isolated_roots",
-            "--nocapture",
-        ])
-        .env(LAUNCH_CHILD, "1")
-        .output()
-        .unwrap();
+    let launch = launch();
     assert!(launch.status.success(), "{launch:?}");
     assert!(String::from_utf8_lossy(&launch.stdout).contains("codex 1.2.3"));
 
     drop(_env_guard);
+    remove_temp_root(root);
+}
+
+#[test]
+fn first_activation_race_reselects_under_retention_lease() {
+    const CHILD: &str = "CODEX_TEST_FIRST_ACTIVATION_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        std::process::exit(run_public_main(os_vec(&["--version"])));
+    }
+    let root = temp_root("first-activation");
+    let home = root.join("home");
+    let prefix = root.join("prefix");
+    let _env = EnvRestoreGuard::new(&[
+        ("HOME", Some(&home)),
+        ("PREFIX", Some(&prefix)),
+        ("TMPDIR", Some(&root)),
+    ]);
+    let roots = LocalWrapperRoots::from_environment().unwrap();
+    let parent = roots.generation_root.parent().unwrap();
+    create_private_test_dirs(parent);
+    create_private_test_dirs(roots.resolver_path.parent().unwrap());
+    fs::write(&roots.resolver_path, b"nameserver 1.1.1.1\n").unwrap();
+
+    create_private_test_dirs(&roots.state_root);
+    let paths = generation_state::WrapperStatePaths::new(&roots.state_root)
+        .unwrap()
+        .with_generation_root(&roots.generation_root);
+    generation_state::prepare_wrapper_state_paths(&paths).unwrap();
+    let retention = fs::File::open(parent).unwrap();
+    crate::fs_util::flock_fd(&retention, FLOCK_EX | FLOCK_NB).unwrap();
+    let state = generation_state::acquire_activation_lock(&paths).unwrap();
+
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::first_activation_race_reselects_under_retention_lease",
+        ])
+        .env(CHILD, "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let fds = PathBuf::from(format!("/proc/{}/fd", child.id()));
+    let opened = |path: &Path| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            if fs::read_dir(&fds)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| fs::read_link(entry.path()).is_ok_and(|target| target == path))
+            {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let saw_missing_catalog = opened(&roots.state_root);
+    write_sample_generation(&roots.generation_root.join("first"), "first", false);
+    let pointer = generation_state::plan_initial_pointer_state("first").unwrap();
+    generation_state::activate_pointer_state_locked(
+        &paths,
+        generation_state::ActivationOperation::Update,
+        None,
+        &pointer,
+        &mut generation_state::FsActivationIo,
+        &state,
+    )
+    .unwrap();
+    drop(state);
+    let waited_for_retention = opened(parent);
+    drop(retention);
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        saw_missing_catalog && waited_for_retention && result.status.success(),
+        "{result:?}"
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("codex-cli 1.2.3"));
+    drop(_env);
     remove_temp_root(root);
 }
 
@@ -515,15 +638,9 @@ fn daemon_settings_corruption_and_shared_home_scope_in_isolated_roots() {
         assert!(result.status.success(), "{result:?}");
         assert!(String::from_utf8_lossy(&result.stdout).contains(expected));
     }
-    for (args, expected) in [
-        ("-c\x1ffoo=bar\x1fdoctor", "codex doctor"),
-        ("-c\x1ffoo=bar\x1fwrapper\x1fstatus", "codex wrapper"),
-    ] {
-        let result = run_child(args, None);
-        assert_eq!(result.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
-        assert!(!String::from_utf8_lossy(&result.stdout).contains("ARGS:"));
-    }
+    let result = run_child("-c\x1ffoo=bar\x1fdoctor", None);
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("ARGS:-c foo=bar doctor"));
 
     // Non-daemon routes succeed despite corrupt daemon settings and without overwriting them.
     let features = run_child("features\x1flist", None);
@@ -547,6 +664,9 @@ fn daemon_settings_corruption_and_shared_home_scope_in_isolated_roots() {
 
     // Removing corrupt daemon settings lets `CODEX_SHARED_HOME` bind SQLite default cleanly.
     fs::remove_file(&settings_path).unwrap();
+    let result = run_child("-c\x1ffoo=bar\x1fwrapper\x1fstatus", None);
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("ARGS:-c foo=bar wrapper status"));
     let literal = run_child("--\x1fdoctor", None);
     assert!(literal.status.success(), "{literal:?}");
     assert!(String::from_utf8_lossy(&literal.stdout).contains("ARGS:-- doctor"));
@@ -637,6 +757,7 @@ fn upstream_launch_prepares_default_daemon_link_only_for_daemon_init_routes() {
     // 1. Non-daemon / query paths must NOT create `packages/app-server-daemon/current`.
     let home_query = root.join("home-query");
     for args in [
+        "doctor\x1f--json",
         "exec\x1fhi",
         "login\x1fstatus",
         "app-server\x1fdaemon\x1fversion",
@@ -677,16 +798,4 @@ fn upstream_launch_prepares_default_daemon_link_only_for_daemon_init_routes() {
 
     drop(_env);
     remove_temp_root(root);
-}
-
-fn execute_activated_route(
-    route: PublicDispatchRoute,
-    roots: &LocalWrapperRoots,
-    process_env: &TermuxProcessEnvSnapshot,
-) -> Result<PublicDispatchCompletion, LocalProductError> {
-    let scan = match &route {
-        PublicDispatchRoute::Upstream(args) => UpstreamArgScan::new(args),
-        _ => UpstreamArgScan::default(),
-    };
-    super::execute_activated_route(route, roots, process_env, &scan)
 }

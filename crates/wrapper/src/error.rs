@@ -1,4 +1,3 @@
-use crate::doctor;
 use crate::generation::{GenerationManifestError, RuntimeAssetError};
 use crate::runtime_env::TermuxProcessEnvError;
 use crate::state::generation_state;
@@ -37,7 +36,7 @@ pub(super) enum LocalProductError {
     CandidateProbe(&'static str),
     Manifest(GenerationManifestError),
     Runtime(RuntimeAssetError),
-    Dispatch(PublicDispatchExecutionError),
+    Dispatch(RuntimeLaunchError),
 }
 
 impl std::fmt::Display for LocalProductError {
@@ -127,20 +126,3 @@ impl std::fmt::Display for RuntimeLaunchError {
 }
 
 impl std::error::Error for RuntimeLaunchError {}
-
-#[derive(Debug)]
-pub(super) enum PublicDispatchExecutionError {
-    Upstream(RuntimeLaunchError),
-    Doctor(doctor::LocalDoctorCommandError),
-}
-
-impl std::fmt::Display for PublicDispatchExecutionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PublicDispatchExecutionError::Upstream(err) => err.fmt(f),
-            PublicDispatchExecutionError::Doctor(err) => err.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for PublicDispatchExecutionError {}

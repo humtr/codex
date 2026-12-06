@@ -1,11 +1,13 @@
 use crate::paths::{
     atomic_write_private, current_uid, ensure_private_dir, require_owned_regular_file, ExtPaths,
 };
-use codex_daemon_client::daemon_version_via_cli;
+use codex_daemon_client::{daemon_version_via_cli, discover_control_socket, DaemonError};
 use serde::Serialize;
 use std::env;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -137,20 +139,29 @@ pub fn resolve_profile(paths: &ExtPaths, name: &str) -> Result<ProfileTarget, St
     validate_profile_name(name)?;
     ensure_private_dir(&paths.manager_dir)?;
     ensure_private_dir(&paths.profiles_dir)?;
+    inspect_profile(paths, name)
+}
+
+fn owned_directory(dir: &Path) -> Result<fs::Metadata, String> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|err| format!("cannot inspect {}: {err}", dir.display()))?;
+    if !meta.is_dir() || meta.uid() != current_uid() {
+        return Err(format!(
+            "unsafe or unowned profile directory: {}",
+            dir.display()
+        ));
+    }
+    Ok(meta)
+}
+
+fn inspect_profile(paths: &ExtPaths, name: &str) -> Result<ProfileTarget, String> {
     let profile_dir = paths.profiles_dir.join(name);
     let profile_home = profile_dir.join("home");
     let meta_path = profile_dir.join("profile.meta");
-    let uid = current_uid();
     for dir in [&profile_dir, &profile_home] {
-        let meta = fs::symlink_metadata(dir)
-            .map_err(|_| format!("profile '{name}' does not exist ({})", dir.display()))?;
-        if meta.file_type().is_symlink()
-            || !meta.is_dir()
-            || meta.uid() != uid
-            || meta.mode() & 0o077 != 0
-        {
+        if owned_directory(dir)?.mode() & 0o077 != 0 {
             return Err(format!(
-                "unsafe or unowned profile directory: {}",
+                "unsafe profile directory permissions: {}",
                 dir.display()
             ));
         }
@@ -210,12 +221,43 @@ pub fn is_daemon_running(paths: &ExtPaths, target: &ProfileTarget) -> (String, O
     }
 }
 
+fn inspect_daemon_socket(paths: &ExtPaths, target: &ProfileTarget) -> (String, Option<u32>) {
+    let home = target.codex_home(paths);
+    let socket = match discover_control_socket(&home, &paths.tmpdir) {
+        Ok(socket) => socket,
+        Err(DaemonError::SocketNotFound(_)) => return ("stopped".to_owned(), None),
+        Err(_) => return ("unknown".to_owned(), None),
+    };
+    let pid = UnixStream::connect(&socket.connect_path)
+        .ok()
+        .and_then(|stream| {
+            let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+            let mut size = std::mem::size_of_val(&credentials) as libc::socklen_t;
+            // SO_PEERCRED provides the kernel identity of this socket's listener.
+            let result = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    std::ptr::from_mut(&mut credentials).cast(),
+                    &mut size,
+                )
+            };
+            (result == 0 && credentials.uid == current_uid() && credentials.pid > 0)
+                .then_some(credentials.pid as u32)
+        });
+    (
+        if pid.is_some() { "running" } else { "unknown" }.to_owned(),
+        pid,
+    )
+}
+
 pub fn list_profiles(paths: &ExtPaths, query_daemons: bool) -> Result<Vec<ProfileInfo>, String> {
     let default_name = read_default_profile(paths)?.unwrap_or_else(|| "default".to_owned());
     let mut out = Vec::new();
 
     let (def_status, def_pid) = if query_daemons {
-        is_daemon_running(paths, &ProfileTarget::Default)
+        inspect_daemon_socket(paths, &ProfileTarget::Default)
     } else {
         ("unchecked".to_owned(), None)
     };
@@ -228,8 +270,12 @@ pub fn list_profiles(paths: &ExtPaths, query_daemons: bool) -> Result<Vec<Profil
         daemon_pid: def_pid,
     });
 
-    if !paths.profiles_dir.exists() {
-        return Ok(out);
+    match fs::symlink_metadata(&paths.profiles_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        _ => {
+            owned_directory(&paths.manager_dir)?;
+            owned_directory(&paths.profiles_dir)?;
+        }
     }
     let mut names = Vec::new();
     for entry in
@@ -240,17 +286,19 @@ pub fn list_profiles(paths: &ExtPaths, query_daemons: bool) -> Result<Vec<Profil
         let Some(name) = fname.to_str() else {
             continue;
         };
-        if validate_profile_name(name).is_ok() && resolve_profile(paths, name).is_ok() {
-            names.push(name.to_owned());
+        if validate_profile_name(name).is_ok() {
+            if let Ok(target) = inspect_profile(paths, name) {
+                names.push(target);
+            }
         }
     }
-    names.sort();
+    names.sort_by(|a, b| a.name().cmp(b.name()));
 
-    for name in names {
-        let target = resolve_profile(paths, &name)?;
+    for target in names {
+        let name = target.name().to_owned();
         let home = target.codex_home(paths);
         let (daemon_status, daemon_pid) = if query_daemons {
-            is_daemon_running(paths, &target)
+            inspect_daemon_socket(paths, &target)
         } else {
             ("unchecked".to_owned(), None)
         };

@@ -17,6 +17,8 @@ import unittest
 from unittest import mock
 
 INSTALL = Path(__file__).resolve().parents[2] / "install.sh"
+ARCHIVE = "codex-aarch64-linux-android.tar.gz"
+OLD_ARCHIVE = "codex-wrapper-aarch64-linux-android.tar.gz"
 IS_ANDROID_LINKER = Path("/system/bin/linker64").is_file()
 
 
@@ -44,50 +46,54 @@ if [ "${1:-}" = update ] && [ "${2:-}" = --help ]; then
       sleep 0.05; x=$((x+1))
     done
   fi
+  if [ ! -f "$HOME/legacy-capability" ]; then echo 'usage: codex update --verify'; fi
   exit 0
 fi
-if [ "${1:-}" = wrapper ]; then
+if { [ "${1:-}" = update ] && [ "${2:-}" = --verify ]; } ||
+   { [ "${1:-}" = wrapper ] && [ "${2:-}" = status ] && [ -f "$HOME/legacy-capability" ]; }; then
   printf '%s\n' "$*" >> "$HOME/verify-args"
+  if [ -f "$HOME/verify-exit" ]; then exit "$(cat "$HOME/verify-exit")"; fi
   state="$HOME/.local/share/codex/wrapper/activation-state"
-  [ -f "$state" ] || exit 1
-  shift
-  if [ "${1:-}" = status ]; then
+  [ -f "$state" ] || exit 10
+  if [ "$1" = wrapper ]; then shift; fi
+  shift 2
+  req_sha=; req_ver=
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --wrapper-sha256) shift; req_sha=${1:-} ;;
+      --upstream-version) shift; req_ver=${1:-} ;;
+      --json) ;;
+    esac
     shift
-    verify=0; req_sha=; req_ver=
-    while [ $# -gt 0 ]; do
-      case "$1" in
-        --verify) verify=1 ;;
-        --wrapper-sha256) shift; req_sha=${1:-} ;;
-        --upstream-version) shift; req_ver=${1:-} ;;
-        --json) ;;
-      esac
-      shift
-    done
-    if [ "$verify" -eq 1 ]; then
-      [ ! -f "$HOME/reject-verify" ] || exit 1
-      gen=$(awk -F= '$1 == "current" { print $2 }' "$state")
-      meta="$HOME/.codex/packages/standalone/releases/$gen/generation.meta"
-      [ -f "$meta" ] || exit 1
-      policy=$(awk -F '\t' '$1 == "patch_policy_id" { print $2 }' "$meta")
-      [ "$policy" = termux-fd-remap ] || exit 1
-      if [ -n "$req_sha" ]; then
-        meta_sha=$(awk -F '\t' '$1 == "wrapper_artifact_digest" { print $2 }' "$meta")
-        [ "$meta_sha" = "$req_sha" ] || exit 1
-      fi
-      if [ -n "$req_ver" ]; then
-        meta_ver=$(awk -F '\t' '$1 == "upstream_package_version" { print $2 }' "$meta")
-        [ "$meta_ver" = "$req_ver" ] || exit 1
-      fi
-    fi
+  done
+  [ ! -f "$HOME/reject-verify" ] || exit 10
+  gen=$(awk -F= '$1 == "current" { print $2 }' "$state")
+  meta="$HOME/.codex/packages/standalone/releases/$gen/generation.meta"
+  [ -f "$meta" ] || exit 10
+  policy=$(awk -F '\t' '$1 == "patch_policy_id" { print $2 }' "$meta")
+  [ "$policy" = termux-fd-remap ] || exit 10
+  if [ -n "$req_sha" ]; then
+    meta_sha=$(awk -F '\t' '$1 == "wrapper_artifact_digest" { print $2 }' "$meta")
+    [ "$meta_sha" = "$req_sha" ] || exit 10
   fi
-  printf '{"status":"active","qualified":true}\n'
+  if [ -n "$req_ver" ]; then
+    meta_ver=$(awk -F '\t' '$1 == "upstream_package_version" { print $2 }' "$meta")
+    [ "$meta_ver" = "$req_ver" ] || exit 10
+  fi
+  printf '{"qualified":true}\n'
   exit 0
 fi
 if [ "${1:-}" = update ] && [ "${2:-}" = --upstream ]; then
   echo "$$" > "$HOME/updater-pid"
   : > "$HOME/update-started"
   mode=$(cat "$HOME/mode")
-  if [ "$mode" = fail ]; then exit 57; fi
+  if [ "$mode" = fail ]; then
+    retries=0
+    while [ ! -f "$PREFIX/bin/.codex-install.lock/updater" ] && [ "$retries" -lt 150 ]; do
+      sleep 0.02; retries=$((retries+1))
+    done
+    exit 57
+  fi
   if [ "$mode" = block ]; then
     x=0
     while [ ! -f "$HOME/release-updater" ] && [ "$x" -lt 200 ]; do
@@ -323,17 +329,17 @@ exec "$real" "$@"
         self.assertFalse((self.home / "update-started").exists())
         self.assertFalse(self.has_lock())
         self.assertEqual((self.home / "verify-args").read_text().splitlines(),
-                         [expected_verify, expected_verify])
+                         [expected_verify])
 
     @unittest.skipUnless(IS_ANDROID_LINKER, "requires real Android linker branch")
     def test_compatible_generation_skips_updater_and_preserves_previous(self):
-        self.assert_wrapper_only_upgrade(expected_verify="wrapper status --verify --json")
+        self.assert_wrapper_only_upgrade(expected_verify="update --verify --json")
 
     @unittest.skipUnless(IS_ANDROID_LINKER, "requires real Android linker branch")
     def test_matching_explicit_version_skips_updater_and_preserves_previous(self):
         self.assert_wrapper_only_upgrade(
             "--version", "0.169.0",
-            expected_verify="wrapper status --verify --upstream-version 0.169.0 --json",
+            expected_verify="update --verify --upstream-version 0.169.0 --json",
         )
 
     @unittest.skipUnless(IS_ANDROID_LINKER, "requires real Android linker branch")
@@ -347,8 +353,8 @@ exec "$real" "$@"
         self.assertFalse(self.has_lock())
         candidate_sha = hashlib.sha256(self.new.read_bytes()).hexdigest()
         self.assertEqual((self.home / "verify-args").read_text().splitlines(), [
-            "wrapper status --verify --upstream-version 0.169.0 --json",
-            f"wrapper status --verify --wrapper-sha256 {candidate_sha} --upstream-version 0.169.0 --json",
+            "update --verify --upstream-version 0.169.0 --json",
+            f"update --verify --wrapper-sha256 {candidate_sha} --upstream-version 0.169.0 --json",
         ])
 
     @unittest.skipUnless(IS_ANDROID_LINKER, "requires real Android linker branch")
@@ -591,7 +597,7 @@ exit 22
 
     def _build_signed_release_dir(self, release_dir: Path, priv: Path, sequence: int,
                                   payload_script: bytes, rot_pub: Path | None = None,
-                                  rot_sig: Path | None = None):
+                                  rot_sig: Path | None = None, *, archive=ARCHIVE, installer=INSTALL):
         import importlib.util, tarfile
         spec = importlib.util.spec_from_file_location(
             "release_sign", Path(__file__).with_name("release_sign.py")
@@ -607,21 +613,21 @@ exit 22
         bin_path.chmod(0o755)
         bin_sha = hashlib.sha256(payload_script).hexdigest()
         (bundle / "SHA256SUMS").write_text(f"{bin_sha}  bin/codex\n")
-        tarball = release_dir / "codex-wrapper-aarch64-linux-android.tar.gz"
+        tarball = release_dir / archive
         with tarfile.open(tarball, "w:gz") as tf:
             tf.add(bin_path, arcname="bin/codex")
             tf.add(bundle / "SHA256SUMS", arcname="SHA256SUMS")
         tar_sha = hashlib.sha256(tarball.read_bytes()).hexdigest()
-        (release_dir / "codex-wrapper-aarch64-linux-android.tar.gz.sha256").write_text(
-            f"{tar_sha}  codex-wrapper-aarch64-linux-android.tar.gz\n"
+        (release_dir / (archive + ".sha256")).write_text(
+            f"{tar_sha}  {archive}\n"
         )
-        (release_dir / "install.sh").write_bytes(INSTALL.read_bytes())
+        (release_dir / "install.sh").write_bytes(installer.read_bytes())
         rs.sign_release(
             component="wrapper",
             sequence=sequence,
             commit="a" * 40,
             dist=release_dir,
-            files=["codex-wrapper-aarch64-linux-android.tar.gz", "install.sh"],
+            files=[archive, "install.sh"],
             private_key=priv,
         )
         if rot_pub and rot_sig:
@@ -649,12 +655,127 @@ exit 22
         )
         curl.chmod(0o755)
 
-    def _run_release_install(self, *args):
+    def _run_release_install(self, *args, installer=INSTALL):
         return subprocess.run(
-            ["/bin/sh", str(INSTALL), "--prefix", str(self.prefix),
+            ["/bin/sh", str(installer), "--prefix", str(self.prefix),
              "--release", "wrapper", "--skip-upstream", *args],
             env=self.env, capture_output=True, text=True,
         )
+
+    def test_archive_transition_rejects_mixed_release_before_replacement(self):
+        previous_installer = self.root / "previous-install.sh"
+        snapshot = subprocess.run(
+            ["git", "show", "a498398505538c6828708be21d36ebde1b7cf85a:install.sh"],
+            cwd=INSTALL.parent, capture_output=True,
+        )
+        # Shallow CI checkouts may no longer contain the original installer.
+        # The release verification path uses the same code and its old basename.
+        previous_installer.write_bytes(snapshot.stdout if snapshot.returncode == 0 else
+                                       INSTALL.read_bytes().replace(ARCHIVE.encode(), OLD_ARCHIVE.encode()))
+        priv, pub, _ = self._gen_key("archive-transition")
+        old = self.root / "old-release"
+        new = self.root / "new-release"
+        mixed = self.root / "mixed-release"
+        self._build_signed_release_dir(old, priv, 1, self.old.read_bytes(),
+                                       archive=OLD_ARCHIVE, installer=previous_installer)
+        self._build_signed_release_dir(new, priv, 2, self.new.read_bytes())
+        mixed.mkdir()
+        self._install_curl_shim(mixed)
+
+        scenarios = [
+            (previous_installer, new, new, (old, new)),
+            (INSTALL, old, old, (old, new)),
+            (INSTALL, new, old, (old, new)),
+            (INSTALL, old, new, (old, new)),
+            (INSTALL, new, new, (old,)),
+            (previous_installer, new, new, (new,)),
+        ]
+        for installer, manifest, signature, archives in scenarios:
+            with self.subTest(installer=installer.name, manifest=manifest.name,
+                              signature=signature.name, archives=archives):
+                for file in mixed.iterdir():
+                    file.unlink()
+                shutil.copyfile(manifest / "SHA256SUMS", mixed / "SHA256SUMS")
+                shutil.copyfile(signature / "SHA256SUMS.sig", mixed / "SHA256SUMS.sig")
+                for release in archives:
+                    archive = OLD_ARCHIVE if release == old else ARCHIVE
+                    for name in (archive, archive + ".sha256"):
+                        shutil.copyfile(release / name, mixed / name)
+                result = self._run_release_install("--verify-key", str(pub), installer=installer)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("SHA256SUMS", result.stderr + result.stdout)
+                self.assertNotIn("installed codex wrapper to", result.stdout)
+                self.assertTrue(self.old_bytes())
+                self.assertFalse(self.has_lock())
+                self.assertFalse(list((self.prefix / "bin").glob(".codex.previous.*")))
+                self.assertFalse((self.home / "update-started").exists())
+
+    @unittest.skipUnless(IS_ANDROID_LINKER, "requires real Android linker branch")
+    def test_blocked_verification_never_starts_updater(self):
+        for code in (11, 42):
+            with self.subTest(code=code):
+                (self.home / "verify-exit").write_text(str(code))
+                result = self.run_install()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"verification blocked (exit {code})", result.stderr)
+                self.assertTrue(self.old_bytes())
+                self.assertFalse((self.home / "update-started").exists())
+
+    def test_staged_candidate_requires_verify_even_when_skipping_upstream(self):
+        (self.home / "legacy-capability").touch()
+        result = self.run_install("--skip-upstream")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not advertise update --verify", result.stderr)
+        self.assertTrue(self.old_bytes())
+        self.assertFalse(self.has_lock())
+
+    @unittest.skipUnless(IS_ANDROID_LINKER, "requires real Android linker branch")
+    def test_caught_signal_preserves_transaction_while_updater_can_write(self):
+        self.assert_caught_signal_preserves_transaction(missing_receipt=False)
+
+    @unittest.skipUnless(IS_ANDROID_LINKER, "requires real Android linker branch")
+    def test_caught_signal_preserves_transaction_without_receipt(self):
+        self.assert_caught_signal_preserves_transaction(missing_receipt=True)
+
+    def assert_caught_signal_preserves_transaction(self, *, missing_receipt):
+        (self.home / "mode").write_text("block")
+        process = self.launch()
+        receipt = self.await_updater_receipt()
+        observed = self.root / "observed-updater"
+        shutil.copyfile(receipt, observed)
+        if missing_receipt:
+            receipt.unlink()
+        try:
+            process.terminate()
+            self.assertEqual(process.wait(timeout=8), 1, self.log.read_text())
+            self.assertFalse(self.old_bytes())
+            self.assertTrue(self.has_lock())
+            self.assertTrue(list((self.prefix / "bin").glob(".codex.previous.*")))
+        finally:
+            (self.home / "release-updater").touch()
+            self.await_updater_quiescent(observed)
+
+    def test_updated_legacy_candidate_uses_old_verify_only_in_recovery(self):
+        (self.home / "legacy-capability").touch()
+        candidate = self.prefix / "bin/codex"
+        shutil.copyfile(self.new, candidate)
+        candidate.chmod(0o755)
+        candidate_sha = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        _, active, _ = self.seed_existing_activation()
+        active.write_text(active.read_text().replace(hashlib.sha256(self.old.read_bytes()).hexdigest(), candidate_sha))
+        lock = self.prefix / "bin/.codex-install.lock"
+        lock.mkdir()
+        (lock / "owner").write_text("pid=12345\nstart=1\nboot=prior-boot\n")
+        (lock / "transaction").write_text(
+            "format=codex-install-v1\nphase=updated\nold_sha=none\n"
+            f"new_sha={candidate_sha}\nstate_before=none\nskip_upstream=0\nrequested_version=none\n"
+        )
+        result = self.recover()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.has_lock())
+        self.assertEqual((self.home / "verify-args").read_text().strip(),
+                         f"wrapper status --verify --wrapper-sha256 {candidate_sha} --json")
+        self.assertFalse((self.home / "update-started").exists())
 
     def _gen_key(self, name):
         priv = self.root / f"{name}.priv.pem"
@@ -760,6 +881,7 @@ exit 22
         priv2, pub2, sha2 = self._gen_key("new")
         rel = self.root / "release-srv"
         self._install_curl_shim(rel)
+        self.old.write_bytes(self.new.read_bytes() + b"\n# previous capable wrapper\n")
         self._build_signed_release_dir(rel, priv1, 5, self.old.read_bytes())
         result = self._run_release_install("--verify-key", str(pub1), "--key-sha256", sha1)
         self.assertEqual(result.returncode, 0, result.stderr)

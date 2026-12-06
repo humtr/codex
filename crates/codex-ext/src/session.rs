@@ -233,15 +233,21 @@ fn read_claimed_handoff(claimed: &Path) -> Result<HandoffTicket, String> {
     serde_json::from_str(&raw).map_err(|e| format!("corrupt handoff ticket: {e}"))
 }
 
-pub fn list_live_sessions(paths: &ExtPaths) -> Result<Vec<SessionRecord>, String> {
-    if !paths.sessions_dir.exists() {
-        return Ok(Vec::new());
-    }
-    let _lock = lock_handoff(paths)?;
+pub fn inspect_live_sessions(paths: &ExtPaths) -> Result<Vec<SessionRecord>, String> {
+    scan_live_sessions(paths, |_| {})
+}
+
+fn scan_live_sessions(
+    paths: &ExtPaths,
+    stale: impl Fn(&Path),
+) -> Result<Vec<SessionRecord>, String> {
+    let entries = match fs::read_dir(&paths.sessions_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("cannot read sessions dir: {err}")),
+    };
     let mut live = Vec::new();
-    for entry in
-        fs::read_dir(&paths.sessions_dir).map_err(|e| format!("cannot read sessions dir: {e}"))?
-    {
+    for entry in entries {
         let entry = entry.map_err(|e| format!("sessions dir entry error: {e}"))?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -259,8 +265,7 @@ pub fn list_live_sessions(paths: &ExtPaths) -> Result<Vec<SessionRecord>, String
         if rec.start_ticks > 0 && is_live_matching_process(rec.pid, rec.start_ticks) {
             live.push(rec);
         } else {
-            // Stale dead session file: prune quietly.
-            let _ = fs::remove_file(&path);
+            stale(&path);
         }
     }
     live.sort_by_key(|s| s.pid);
@@ -273,7 +278,14 @@ pub fn find_matching_session(
     current_codex_home: &Path,
     current_cwd: &Path,
 ) -> Result<SessionMatch, String> {
-    let live = list_live_sessions(paths)?;
+    let live = if paths.sessions_dir.exists() {
+        let _lock = lock_handoff(paths)?;
+        scan_live_sessions(paths, |path| {
+            let _ = fs::remove_file(path);
+        })?
+    } else {
+        Vec::new()
+    };
     if let Some(pid) = explicit_pid {
         return match live.into_iter().find(|s| s.pid == pid) {
             Some(rec) => Ok(SessionMatch::Exact(rec)),

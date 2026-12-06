@@ -78,7 +78,7 @@ fn err_invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-fn validate_owned_real_dir(path: &Path, create: bool) -> io::Result<()> {
+fn validate_owned_real_dir(path: &Path) -> io::Result<()> {
     if !fs_util::wrapper_safe_absolute_path(path) {
         return Err(err_invalid(format!(
             "CODEX_SHARED_HOME/CODEX_HOME path must be safe and absolute: {}",
@@ -102,9 +102,6 @@ fn validate_owned_real_dir(path: &Path, create: bool) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if !create {
-                return Ok(());
-            }
             // Create parent chain privately when needed without altering existing dirs.
             let mut cursor = PathBuf::from("/");
             for component in path.components().skip(1) {
@@ -161,14 +158,9 @@ fn ensure_symlink_target(link_path: &Path, expected_target: &Path) -> io::Result
     Ok(())
 }
 
-fn check_shared_dir_entry(
-    codex_home: &Path,
-    shared_home: &Path,
-    name: &str,
-    prepare: bool,
-) -> io::Result<()> {
+fn check_shared_dir_entry(codex_home: &Path, shared_home: &Path, name: &str) -> io::Result<()> {
     let shared_target = shared_home.join(name);
-    validate_owned_real_dir(&shared_target, prepare)?;
+    validate_owned_real_dir(&shared_target)?;
     let link_path = codex_home.join(name);
     match fs::symlink_metadata(&link_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -186,11 +178,9 @@ fn check_shared_dir_entry(
         }
         Ok(meta) if meta.is_dir() => {
             if fs::read_dir(&link_path)?.next().is_none() {
-                if prepare {
-                    fs::remove_dir(&link_path)?;
-                    std::os::unix::fs::symlink(&shared_target, &link_path)?;
-                    fs_util::sync_directory(codex_home)?;
-                }
+                fs::remove_dir(&link_path)?;
+                std::os::unix::fs::symlink(&shared_target, &link_path)?;
+                fs_util::sync_directory(codex_home)?;
                 Ok(())
             } else {
                 Err(err_invalid(format!(
@@ -205,10 +195,8 @@ fn check_shared_dir_entry(
             shared_target.display()
         ))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if prepare {
-                std::os::unix::fs::symlink(&shared_target, &link_path)?;
-                fs_util::sync_directory(codex_home)?;
-            }
+            std::os::unix::fs::symlink(&shared_target, &link_path)?;
+            fs_util::sync_directory(codex_home)?;
             Ok(())
         }
         Err(err) => Err(err),
@@ -236,12 +224,7 @@ fn read_capped_text(path: &Path) -> io::Result<String> {
         .map_err(|_| err_invalid(format!("shared log '{}' is not UTF-8", path.display())))
 }
 
-fn reconcile_append_log(
-    codex_home: &Path,
-    shared_home: &Path,
-    name: &str,
-    prepare: bool,
-) -> io::Result<()> {
+fn reconcile_append_log(codex_home: &Path, shared_home: &Path, name: &str) -> io::Result<()> {
     let shared_file = shared_home.join(name);
     let expected_uid = fs_util::current_uid()?;
     match fs::symlink_metadata(&shared_file) {
@@ -252,7 +235,6 @@ fn reconcile_append_log(
                 shared_file.display()
             )));
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound && !prepare => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             match OpenOptions::new()
                 .write(true)
@@ -287,9 +269,6 @@ fn reconcile_append_log(
             }
         }
         Ok(meta) if meta.file_type().is_file() && meta.uid() == expected_uid => {
-            if !prepare {
-                return Ok(());
-            }
             // Upstream atomic rename can detach symlinked JSONL files; merge unseen lines into
             // the shared log under flock before relinking.
             let lock_path = shared_home.join(format!(".{name}.wrapper-merge.lock"));
@@ -383,10 +362,8 @@ fn reconcile_append_log(
             profile_file.display()
         ))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if prepare {
-                std::os::unix::fs::symlink(&shared_file, &profile_file)?;
-                fs_util::sync_directory(codex_home)?;
-            }
+            std::os::unix::fs::symlink(&shared_file, &profile_file)?;
+            fs_util::sync_directory(codex_home)?;
             Ok(())
         }
         Err(err) => Err(err),
@@ -397,7 +374,6 @@ fn ensure_optional_shared_file(
     codex_home: &Path,
     shared_home: &Path,
     name: &str,
-    prepare: bool,
 ) -> io::Result<()> {
     let shared_file = shared_home.join(name);
     let expected_uid = fs_util::current_uid()?;
@@ -438,9 +414,7 @@ fn ensure_optional_shared_file(
                 )
             };
             if read(&shared_file)? == read(&profile_file)? {
-                if prepare {
-                    ensure_symlink_target(&profile_file, &shared_file)?;
-                }
+                ensure_symlink_target(&profile_file, &shared_file)?;
                 Ok(())
             } else {
                 Err(err_invalid(format!(
@@ -455,10 +429,8 @@ fn ensure_optional_shared_file(
             profile_file.display()
         ))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if prepare {
-                std::os::unix::fs::symlink(&shared_file, &profile_file)?;
-                fs_util::sync_directory(codex_home)?;
-            }
+            std::os::unix::fs::symlink(&shared_file, &profile_file)?;
+            fs_util::sync_directory(codex_home)?;
             Ok(())
         }
         Err(err) => Err(err),
@@ -472,43 +444,25 @@ pub(super) fn prepare_shared_home(
     shared_home_raw: &OsStr,
 ) -> io::Result<Option<PathBuf>> {
     let extra = std::env::var_os("CODEX_SHARED_EXTRA_FILES").unwrap_or_default();
-    bind_shared_home(codex_home, shared_home_raw, extra_files(&extra)?, true)
-}
-
-/// Checks the same paths and bindings as a launch without reconciling them.
-pub(super) fn inspect_shared_home(
-    codex_home: &Path,
-    shared_home_raw: &OsStr,
-) -> io::Result<Option<PathBuf>> {
-    let extra = std::env::var_os("CODEX_SHARED_EXTRA_FILES").unwrap_or_default();
-    bind_shared_home(codex_home, shared_home_raw, extra_files(&extra)?, false)
-}
-
-fn bind_shared_home(
-    codex_home: &Path,
-    shared_home_raw: &OsStr,
-    extra: Vec<&str>,
-    prepare: bool,
-) -> io::Result<Option<PathBuf>> {
+    let extra = extra_files(&extra)?;
     let shared_home = Path::new(shared_home_raw);
-    validate_owned_real_dir(shared_home, prepare)?;
-    validate_owned_real_dir(codex_home, prepare)?;
+    validate_owned_real_dir(shared_home)?;
+    validate_owned_real_dir(codex_home)?;
 
-    // Validation has excluded symlinks in both paths. Normalize separators even
-    // when the read-only check encounters a directory that does not exist yet.
+    // Validation has excluded symlinks in both paths. Normalize separators.
     let shared_home: PathBuf = shared_home.components().collect();
     if shared_home == codex_home {
         return Ok(None);
     }
 
     for dir in SHARED_DIRS {
-        check_shared_dir_entry(codex_home, &shared_home, dir, prepare)?;
+        check_shared_dir_entry(codex_home, &shared_home, dir)?;
     }
     for log_name in SHARED_APPEND_LOGS {
-        reconcile_append_log(codex_home, &shared_home, log_name, prepare)?;
+        reconcile_append_log(codex_home, &shared_home, log_name)?;
     }
     for file_name in SHARED_OPTIONAL_FILES.iter().copied().chain(extra) {
-        ensure_optional_shared_file(codex_home, &shared_home, file_name, prepare)?;
+        ensure_optional_shared_file(codex_home, &shared_home, file_name)?;
     }
     Ok(Some(shared_home))
 }
@@ -690,13 +644,6 @@ mod tests {
             format!("{original}\n{renamed}\n{renamed}\n"),
         )
         .unwrap();
-        assert_eq!(
-            inspect_shared_home(&profile, shared.as_os_str()).unwrap(),
-            Some(shared.clone())
-        );
-        assert_eq!(fs::read_to_string(shared.join(name)).unwrap(), original);
-        assert!(fs::symlink_metadata(profile.join(name)).unwrap().is_file());
-        assert!(!shared.join("sessions").exists());
         prepare_shared_home(&profile, shared.as_os_str()).unwrap();
         assert_eq!(
             fs::read_to_string(shared.join(name)).unwrap(),

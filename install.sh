@@ -7,7 +7,7 @@ export LC_ALL
 DEFAULT_PREFIX='/data/data/com.termux/files/usr'
 DEFAULT_REPO='humtr/codex'
 DEFAULT_RELEASE_TAG='wrapper'
-ASSET_NAME='codex-wrapper-aarch64-linux-android.tar.gz'
+ASSET_NAME='codex-aarch64-linux-android.tar.gz'
 PINNED_RELEASE_PUBKEY_SHA256='0df170dae2d7234b4425fcdddaa4bd9b6e2104794d0541955b022631b1105fca'
 MAX_TARBALL_BYTES=20971520
 MAX_COMPONENT_TARBALL_BYTES=67108864
@@ -456,27 +456,25 @@ install_record_owner() {
   publish_install_file "$install_lock/owner.next" "$install_lock/owner"
 }
 
-qualified_generation_status() {
-  state=$(activation_state_file)
-  [ -f "$state" ] && [ ! -L "$state" ] || return 1
-  root="$HOME/.local/share/codex/wrapper"
-  for name in activation-journal activation-journal.tmp activation-state.tmp; do
-    [ ! -e "$root/$name" ] && [ ! -L "$root/$name" ] || return 1
-  done
-  [ "$(sed -n '1p' "$state")" = 'format=codex-activation-state' ] || return 1
-  gen=$(record_value current "$state") || return 1
-  case $gen in ''|.|..|*/*) return 1 ;; esac
-  meta="$HOME/.codex/packages/standalone/releases/$gen/generation.meta"
-  [ -f "$meta" ] && [ ! -L "$meta" ] || return 1
-  if [ -n "$upstream_version" ]; then
-    set -- "$@" --upstream-version "$upstream_version"
-  fi
-  "$dest_bin" wrapper status --verify "$@" --json >/dev/null 2>&1
+advertises_verify() {
+  printf '%s\n' "$1" | grep -Eq '(^|[[:space:]])--verify([[:space:]]|$)'
 }
 
-# Recovery uses the candidate binding as evidence of the updater's activation.
-qualified_new_activation() {
-  qualified_generation_status --wrapper-sha256 "$candidate_sha"
+qualified_generation_status() {
+  [ -z "$upstream_version" ] || set -- "$@" --upstream-version "$upstream_version"
+  "$dest_bin" update --verify "$@" --json
+}
+
+# Only recovery of an exact previously staged executable can use the old CLI.
+qualified_recovered_activation() {
+  recovery_help=$("$dest_bin" update --help) || return 1
+  if advertises_verify "$recovery_help"; then
+    qualified_generation_status --wrapper-sha256 "$candidate_sha"
+  else
+    set -- --wrapper-sha256 "$candidate_sha"
+    [ -z "$upstream_version" ] || set -- "$@" --upstream-version "$upstream_version"
+    "$dest_bin" wrapper status --verify "$@" --json
+  fi
 }
 
 # Do not infer a dead owner solely from kill -0; same-boot PID reuse, unreadable
@@ -648,7 +646,7 @@ recover_install_lock() {
       ;;
     updating|updated)
       [ "$recovered_phase" != updating ] || updater_is_quiescent
-      if ! { [ "$actual_sha" = "$candidate_sha" ] && qualified_new_activation; }; then
+      if ! { [ "$actual_sha" = "$candidate_sha" ] && qualified_recovered_activation; }; then
         [ "$recovered_phase" != updated ] || fail 'completed updater receipt contradicts activation metadata'
         fail 'updater outcome remains uncertain; preserving executable, backup and lock'
       fi
@@ -884,6 +882,7 @@ recovery_gate=''
 lock_owned=0
 recovery_gate_owned=0
 swap_pending=0
+updater_launched=0
 install_committed=0
 signed_commit_started=0
 before_sha=none
@@ -898,9 +897,13 @@ finish_install() {
   if [ "$swap_pending" -eq 1 ] && [ "$install_committed" -eq 0 ] && [ "$signed_commit_started" -eq 0 ]; then
     # A failed updater may already have committed the new generation. Never
     # restore an old Wrapper over changed authoritative activation state.
-    installed_now=$(digest_or_none "$dest_bin")
-    state_now=$(activation_snapshot)
-    if [ "$state_now" = "$state_before_sha" ] &&
+    if { [ "$updater_launched" -eq 0 ] || (
+      owner_boot=$(record_value boot "$install_lock/owner") &&
+      now_boot=$(boot_identity) && [ -n "$now_boot" ] && updater_is_quiescent
+    ); } &&
+       installed_now=$(digest_or_none "$dest_bin") &&
+       state_now=$(activation_snapshot) &&
+       [ "$state_now" = "$state_before_sha" ] &&
        restore_prior_executable "$installed_now" "$backup_bin"; then
       swap_pending=0
       note 'restored verified previous executable after failed install'
@@ -1959,9 +1962,16 @@ chmod 0755 "$staged_tmp"
 install_sync "$staged_tmp"
 install_sync "$dest_dir"
 
-if [ -x /system/bin/linker64 ]; then
-  "$staged_tmp" update --help >/dev/null 2>&1 ||
-    fail 'staged codex wrapper failed execution check under /system/bin/linker64'
+if staged_help=$("$staged_tmp" update --help); then
+  advertises_verify "$staged_help" ||
+    fail 'staged codex wrapper does not advertise update --verify'
+else
+  # A foreign Android ELF cannot execute without its interpreter. A native
+  # candidate's failed help is otherwise fatal, even with --skip-upstream.
+  if [ -x /system/bin/linker64 ] ||
+     ! readelf -l "$staged_tmp" 2>/dev/null | grep -Fq '[Requesting program interpreter: /system/bin/linker64]'; then
+    fail 'staged codex wrapper failed execution check'
+  fi
 fi
 
 if [ "$before_sha" != none ]; then
@@ -1992,18 +2002,23 @@ note "installed codex wrapper to $dest_bin"
 if [ "$skip_upstream" -eq 1 ]; then
   note "skipped upstream bootstrap (--skip-upstream); run '$dest_bin update --upstream' when ready"
 elif [ -x /system/bin/linker64 ]; then
-  needs_update=1
-  if qualified_generation_status; then
-    note 'retaining the qualified active upstream generation'
-    needs_update=0
-  elif [ -n "$upstream_version" ]; then
-    note "fetching upstream Codex v$upstream_version"
-  else
-    note 'bootstrapping or requalifying upstream generation for the new Wrapper'
-  fi
-  if [ "$needs_update" -eq 1 ]; then
+  verification_rc=0
+  qualified_generation_status || verification_rc=$?
+  case $verification_rc in
+    0) note 'retaining the qualified active upstream generation' ;;
+    10)
+      if [ -n "$upstream_version" ]; then
+        note "fetching upstream Codex v$upstream_version"
+      else
+        note 'bootstrapping or requalifying upstream generation for the new Wrapper'
+      fi
+      ;;
+    *) fail "installed generation verification blocked (exit $verification_rc); inspect with codex update --verify" ;;
+  esac
+  if [ "$verification_rc" -eq 10 ]; then
     [ "$(activation_snapshot)" = "$state_before_sha" ] ||
       fail 'activation changed before updater admission'
+    updater_launched=1
     write_install_phase updating
     update_group=0
     set -- "$dest_bin" update --upstream
@@ -2034,13 +2049,10 @@ elif [ -x /system/bin/linker64 ]; then
       result=$?
       fail "upstream updater exited with status $result; activation must be reconciled"
     fi
-    qualified_new_activation ||
+    qualified_generation_status --wrapper-sha256 "$candidate_sha" ||
       fail 'updater returned but active generation is not qualified against this Wrapper SHA-256'
-  else
-    qualified_generation_status ||
-      fail 'retained active generation is no longer qualified'
   fi
-  note "installation complete; try '$dest_bin doctor' or '$dest_bin wrapper status'"
+  note "installation complete; try '$dest_bin update --verify' or '$dest_bin update --check'"
 else
   note "non-Android host detected; skipping on-device upstream bootstrap"
 fi

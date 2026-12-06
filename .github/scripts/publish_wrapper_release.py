@@ -21,7 +21,9 @@ _SIGN_SPEC = importlib.util.spec_from_file_location(
 release_sign = importlib.util.module_from_spec(_SIGN_SPEC)
 _SIGN_SPEC.loader.exec_module(release_sign)
 
-ARCHIVE = "codex-wrapper-aarch64-linux-android.tar.gz"
+ARCHIVE = "codex-aarch64-linux-android.tar.gz"
+RETIRED_ARCHIVE = "codex-wrapper-aarch64-linux-android.tar.gz"
+RETIRED_ASSETS = (RETIRED_ARCHIVE, RETIRED_ARCHIVE + ".sha256")
 ASSETS = (ARCHIVE, ARCHIVE + ".sha256", "install.sh", "SHA256SUMS")
 SIGNED_EXTRA_ASSETS = ("SHA256SUMS.sig",)
 ROTATION_ASSETS = ("release-public-key.pem", "release-public-key.pem.sig")
@@ -255,7 +257,7 @@ class Publication:
         if target != self.source:
             print(f"WARNING: target_commitish={target!r}; peeled Git tag and bytes "
                   "have separate authoritative SHA verification.", file=sys.stderr)
-        return target
+        return target, names
 
     def enforce_monotonic_sequence(self, existing_release):
         if existing_release is None:
@@ -270,12 +272,14 @@ class Publication:
             raise PublicationError("incomplete existing signed release")
         if signed and not self.signed:
             raise PublicationError("refusing signed release downgrade")
+        if not self.signed and any(name in RETIRED_ASSETS for name in names):
+            raise PublicationError("retired Wrapper archive migration requires signed publication")
         if rotated and not self.has_rotation:
             raise PublicationError("existing rotation assets require reconciliation")
         if not signed:
             if "- Signature: Ed25519" in (existing_release.get("body") or ""):
                 raise PublicationError("existing release advertises a missing signature")
-            if any(name not in ASSETS for name in names):
+            if any(name not in (*ASSETS, *RETIRED_ASSETS) for name in names):
                 raise PublicationError("unrecognized existing unsigned release assets")
             if "SHA256SUMS" in names:
                 with tempfile.TemporaryDirectory(prefix="wrapper-legacy-") as tmp:
@@ -349,8 +353,18 @@ class Publication:
                          *(str(self.dist / name) for name in self.assets), *flags)
 
         self.verify_tag()
-        target = self.notes_and_asset_readback()
-        self.verify_tag()  # Detect a tag move between upload and readback.
+        target, names = self.notes_and_asset_readback()
+        self.verify_tag()
+        retired = [name for name in RETIRED_ASSETS if name in names]
+        if retired and not self.signed:
+            raise PublicationError("retired Wrapper assets require signed readback before removal")
+        for name in retired:
+            self.command("release", "delete-asset", self.tag, name, "--repo", self.repo, "--yes")
+        if retired:
+            current_release = self.api(f"releases/tags/{self.tag}")
+            if any(asset["name"] in RETIRED_ASSETS for asset in current_release.get("assets", [])):
+                raise PublicationError("retired Wrapper archive assets remain on the release")
+            self.verify_tag()
         extra = (
             f" signed=True sequence={self.sequence} key_sha256={self.public_key_sha256}"
             if self.signed

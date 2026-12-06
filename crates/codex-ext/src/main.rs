@@ -18,7 +18,7 @@ use crate::profiles::{
     create_profile, delete_profile, effective_current_profile, list_profiles, read_default_profile,
     rename_profile, resolve_default_target, resolve_profile, write_default_profile, ProfileTarget,
 };
-use crate::session::list_live_sessions;
+use crate::session::inspect_live_sessions;
 use serde_json::json;
 use std::env;
 use std::ffi::OsString;
@@ -354,7 +354,7 @@ fn run_notify_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
 fn run_status_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     let as_json = parse_optional_flag(args, "--json", "status")?;
     let profiles = list_profiles(paths, true)?;
-    let sessions = list_live_sessions(paths)?;
+    let sessions = inspect_live_sessions(paths)?;
     let notify = load_notify_config(paths)?;
     let stop_configured = config_toml_has_stop_notify(&paths.shared_home.join("config.toml"))?;
     let hooks_events = list_configured_hooks_json_events(&paths.shared_home.join("hooks.json"))?;
@@ -510,7 +510,6 @@ fn is_codex_subcommand(s: &str) -> bool {
             | "help"
             | "doctor"
             | "update"
-            | "wrapper"
     )
 }
 

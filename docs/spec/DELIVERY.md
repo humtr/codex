@@ -11,7 +11,7 @@ while [CURRENT](../../CURRENT.md) records its separate CI, device,
 published-asset and operating proofs.
 
 > **Quick navigation (Stage 1 active vs Stage 2 conditional):**
-> - **Active Stage 1 delivery & runtime contracts:** [State & generation model](#7-state-and-generation-model) · [Stage 1 `install.sh`](#stage-1-standalone-installation-installsh) · [Stage 1 `codex update`](#stage-1-standalone-update-lifecycle-codex-update) · [Artifact retention](#bounded-installed-artifact-retention) · [Doctor contract](#9-doctor-contract) · [Termux compatibility](#9a-termux-compatibility-extension) · [Release execution](#release-execution)
+> - **Active Stage 1 delivery & runtime contracts:** [State & generation model](#7-state-and-generation-model) · [Stage 1 `install.sh`](#stage-1-standalone-installation-installsh) · [Stage 1 `codex update`](#stage-1-standalone-update-lifecycle-codex-update) · [Artifact retention](#bounded-installed-artifact-retention) · [Upstream diagnostics](#9-upstream-diagnostics) · [Termux compatibility](#9a-termux-compatibility-extension) · [Release execution](#release-execution)
 > - **Deferred Stage 2 conditional contracts:** [Base qualification & lanes](#base-qualification) · [Signed / source-built qualification](#6-artifact-and-patch-qualification) · [Stage 2 lightweight signed releases](#stage-2-lightweight-signed-releases-and-bootstrap-trust-slice-1) · Roadmap in [ROADMAP.md](../ROADMAP.md).
 
 ## Base qualification
@@ -329,7 +329,7 @@ released by the kernel when the owning process exits. A contending writer
 fails or retries before touching journal/state files. Launch must never observe
 a mixed or partially constructed generation.
 
-Normal execution, `wrapper status`, `doctor`, updater recovery and rollback
+Normal execution, updater recovery and rollback
 must evaluate a published activation journal even when the authoritative
 `activation-state` file is missing (initial activation `before=None`). Stage 1
 checks that `standalone/current` is missing or is a symlink under the activation
@@ -352,7 +352,7 @@ Repeated recovery preserves the same authoritative pointer. When an installer
 interrupt recovery or startup check qualifies a candidate activation, `install.sh`
 retains ownership of the executable/updater receipts while delegating active
 generation compatibility, digest, requested version, and candidate probe checks
-to Wrapper's authoritative `codex wrapper status --verify` path.
+to Wrapper's authoritative `codex update --verify` path.
 
 `previous` is the only rollback pointer and is not permission to build a
 fallback ladder. Rollback is an explicit bounded activation-state transition;
@@ -395,9 +395,9 @@ install.sh --prefix <DIR> --recover
   (unless `--no-services`), and launches guided account/device-code setup
   (`codex login --device-auth`) when a TTY is available (or directly via
   `--setup-only` / `--login-method`).
-- On Android AArch64, `install.sh` runs a non-mutating `/system/bin/linker64`
-  `update --help` sanity probe on the staged binary before atomically publishing it to
-  `$PREFIX/bin/codex`.
+- On an executable host, staged `update --help` must advertise `--verify`
+  before the candidate can replace `$PREFIX/bin/codex`. This applies to all
+  executable sources and to `--skip-upstream`.
 - A single exclusive installer writer stores a synced owner identity plus
   a phased SHA-256 receipt for the prior/new executable and the original
   `activation-state`, and a verified same-directory previous executable before
@@ -407,20 +407,21 @@ install.sh --prefix <DIR> --recover
   generation pointer and its separate activation journal. Neither may guess
   the other's commit status or replay an uncertain updater.
 - Unless `--skip-upstream` was requested:
-  - When the existing active generation passes `codex wrapper status --verify
+  - When the existing active generation passes `codex update --verify
     --json` (valid descriptor, compatibility with `(wrapper_api_identity,
     persistent_schema_identity, patch_policy_id)`, verified runtime/helper/companion
     SHA-256 digests, and candidate probe), the installer retains it without
     calling the updater. An explicit `--version` adds `--upstream-version` to
     this qualification. Retaining a compatible generation preserves the
     `previous` upstream rollback slot and allows offline Wrapper upgrades.
-  - When the active generation is absent or fails qualification (including a
-    requested version mismatch), `install.sh` launches `codex update --upstream`
-    and verifies the resulting activation via `codex wrapper status --verify
+  - When verification returns `10` (fresh activation required), `install.sh` launches `codex update --upstream`
+    and verifies the resulting activation via `codex update --verify
     --wrapper-sha256 <candidate_sha>` (and `--upstream-version` if requested).
-- A caught bootstrap failure restores the previous executable only when the
-  activation state has not changed; otherwise the executable, backup and receipt
-  are preserved and installation returns failure. An interrupted install may
+  - Any other verification status stops the install before launching an updater.
+- After updater admission, a caught failure may restore the previous executable
+  only after proving updater and group quiescence from the recorded receipt and
+  confirming the original state digest. Otherwise the candidate, backup and
+  installer receipt are preserved for recovery. An interrupted install may
   resume after proving that the old writer is gone and any recorded updater and
   its process group cannot mutate state (treating zombie/dead `Z`/`X` updater
   PIDs with matching start ticks as quiescent, not PID reuse). Partial ownership
@@ -428,9 +429,11 @@ install.sh --prefix <DIR> --recover
   performs reconciliation without launching a new updater, and ordinary installs
   recover only the provably safe states before continuing. During post-updater
   recovery (`updating`/`updated`), `install.sh` continues requiring `--wrapper-sha256`
-  on `wrapper status --verify` so an interrupted updater is never confused with a
-  pre-existing generation. Activation-journal recovery is separate and is not
-  bypassed by the installer.
+  on `update --verify` so an interrupted updater is never confused with a
+  pre-existing generation. Recovery checks the candidate executable SHA-256
+  first and uses the old `wrapper status --verify` spelling only for an exact
+  recovered binary whose successful help lacks the new capability.
+  Activation-journal recovery remains owned by Wrapper.
 
 For existing supervised components, a staged install without service activation
 (`--no-services`, or unavailable supervisor prerequisites) preserves an existing
@@ -475,7 +478,8 @@ After installation, Wrapper exclusively owns `codex update`:
   `~/.codex/packages/standalone/current`). When the currently active generation
   already matches the target `(upstream_package_version, source_artifact_digest)`
   and is compatible with `(wrapper_api_identity, persistent_schema_identity,
-  patch_policy_id)`, `codex update` reports already current without redownloading
+  patch_policy_id)`, with matching asset digests and a passing isolated probe,
+  `codex update` reports already current without redownloading
   or evicting `previous`. The explicit `--force-rebuild` flag downloads the archive
   again, verifies it, and builds and activates a new generation. A damaged
   current generation does not block forward recovery via `codex update` or `--path`.
@@ -494,12 +498,12 @@ After installation, Wrapper exclusively owns `codex update`:
   finishes a published update, rollback operates on the recovered pair. For
   an older journal without an operation whose committed pair could represent
   either command, direct rollback recovers the selection and reports ambiguity.
-  Inspect the selection with `codex wrapper status` before choosing a new rollback.
+  Inspect the selection with `codex update --verify` before choosing a new rollback.
   An error syncing an
   already-published state returns exit status `3` and keeps its journal for
   recovery. Failure to clean up the journal after a durable commit is reported
   as a warning. If the outcome of an interrupted command is uncertain, inspect
-  `codex wrapper status` before issuing a new rollback. Once recovery has
+  `codex update --verify` before issuing a new rollback. Once recovery has
   cleared the journal, a new rollback operates on the current retained pair.
 - `codex update --check [--version <MAJOR.MINOR.PATCH>] [--json]`: uses the same
   official resolver and bounded HTTPS transport in an owned disposable temporary
@@ -511,6 +515,19 @@ After installation, Wrapper exclusively owns `codex update`:
   patch_policy_id)`, `older` when the requested version is lower, and `available`
   otherwise — without activation, retention, artifact download, journal recovery,
   or installed-state writes.
+- `codex update --verify [--wrapper-sha256 <SHA>] [--upstream-version <VER>] [--json]`
+  reads authoritative state under the shared state-root lock. When the catalog
+  exists it also holds its shared nonblocking updater lock, after the catalog
+  parent retention lease. It rejects pending journal/state temporary files,
+  validates the compatibility link's type and leaves the link unchanged. It
+  verifies compatibility, actual asset digests and the isolated candidate probe.
+  The probe uses disposable HOME/CODEX_HOME and FD 34 config, avoids the
+  installed resolver cache and binds FD 35 read-only to the actual TMPDIR.
+  Verification performs no network requests or installed-state writes.
+  Exit `0` means qualified. Exit `10` means missing, incompatible, damaged,
+  or mismatched generation and permits a new activation. Exit `11` means
+  pending or invalid activation state, busy writer, unsafe link type, or
+  verification environment failure. Exit `2` indicates invalid arguments.
 - Removed/Stage 2 flags (`--signed`, `--remote`, `--local`, `--build-local`) fail
   explicitly in Stage 1 with exit status `2` and zero state mutation. No compiler toolchain,
   signing key, or upstream self-updater is ever invoked in Stage 1.
@@ -539,12 +556,6 @@ After installation, Wrapper exclusively owns `codex update`:
   within the terminal width and are cleared before final results or warnings are
   printed. Non-interactive streams emit neither transient progress nor terminal
   control sequences.
-- `codex doctor`
-  combines its upstream and
-  Wrapper checks; it is not an upstream `state_*.db` or rollout inventory
-  repair API. A healthy Wrapper diagnosis does not imply that every upstream
-  check reports no warnings.
-
 Browser helpers occupy the fixed package-root paths `browser/open/curl` (`termux-browser-open`)
 and `browser/manual/curl` (`termux-browser-manual`), with `helper_count = 2`. No indexed
 `helpers/0` / `helpers/1` compatibility bridge is retained.
@@ -724,97 +735,13 @@ not require the full upstream `codex doctor` command to exit zero: credential,
 provider, and external-network health belong to the diagnostic surface, not to
 release-runtime integrity.
 
-## 9. Doctor contract
+## 9. Upstream diagnostics
 
-`codex doctor` (`codex doctor [--color | --json]`) is read-only. It runs the raw
-upstream doctor when supported and adds a Termux Wrapper diagnosis (plus optional
-Stage 2 Manager status only when Stage 2 modules are active) without recursively invoking
-the public launcher. Human output begins with the bounded, sanitized upstream doctor
-output itself, preserving the upstream doctor's own header, layout, and safe
-ANSI SGR sequences (or emits `"Upstream doctor output unavailable: <status>"` when
-unsupported/failed), followed by `\n[Termux doctor]\n`, the `Codex Termux Wrapper Doctor`
-header, and grouped diagnostics. `--json` emits one redacted envelope:
+`codex doctor` runs upstream directly with the caller's arguments, standard
+streams, and terminal. Upstream owns the diagnostic fields and exit status.
+Use `codex update --verify` for an offline, read-only Wrapper integrity check,
+and `codex update --check` for official release discovery.
 
-```json
-{
-  "schema_version": 1,
-  "upstream": {"status": "healthy", "output": "..."},
-  "termux_wrapper": {
-    "status": "healthy",
-    "generation_id": "...",
-    "layout": "package-root",
-    "runtime": {"status": "healthy"},
-    "code_mode_host": {"status": "healthy"},
-    "sandbox": {"status": "unsupported", "reason": "bwrap is not used"}
-  },
-  "summary": {"status": "healthy"}
-}
-```
-
-(When optional Stage 2 Manager diagnostics attach, an optional `"manager"` object may
-also be included; standalone Stage 1 omits `"manager"`.)
-
-When human output is connected to a TTY and `NO_COLOR` is absent, Wrapper gives the
-upstream doctor a bounded pseudo-terminal so its own headings, progress
-cleanup, and ANSI SGR markup retain the upstream layout. `--color` is the
-explicit exception for an interactive caller whose outer Termux/AI wrapper
-injected `NO_COLOR`; Wrapper removes that variable only from the upstream child
-and enables the same bounded PTY path. Non-TTY output remains plain, and
-explicit `NO_COLOR` remains plain unless `--color` was requested. Wrapper
-normalizes carriage-return/erase controls and preserves only safe SGR sequences
-before composition. If the upstream doctor is unsupported or produces no
-output, Wrapper emits the concise unavailable status line before `[Termux doctor]`.
-The Termux doctor section emits `Codex Termux Wrapper Doctor · generation <id> · status <status>`,
-the `Runtime`, `Support`, `Wrapper`, and `State` groups, and the `[Summary]` section,
-with colored health rows when enabled. It reports the selected generation,
-`bin/codex-code-mode-host` companion status (`Support`/`Runtime`), and the explicit
-reason that Linux bwrap sandboxing is not used.
-
-Unsupported upstream or Manager diagnostics are represented explicitly and do
-not fabricate success. Diagnostic failure returns nonzero while preserving a
-valid machine report when `--json` was requested. After valid doctor argument
-parsing:
-- A Wrapper runtime-preparation failure (e.g. missing resolver, config dir, or
-  invalid generation state) marks `termux_wrapper.status = "unhealthy"` (with a
-  bounded `"reason"` field when applicable) and `upstream.status = "not_run"`
-  without spawning the upstream binary.
-- An executed upstream probe tracks a bounded wall-clock deadline covering both
-  stdout collection and child process wait (`SIGTERM` -> short wait -> `SIGKILL`
-  + reap on timeout or > 64 KiB output), reporting `upstream.status` as
-  `"healthy"`, `"unhealthy"` (nonzero exit), `"timed_out"`, or
-  `"output_exceeded"` cleanly in both human output and `--json` while preserving
-  redacted diagnostic capture.
-Upstream doctor output is capped at 64 KiB, has terminal control sequences and credential-like
-values redacted before composition, and is emitted as a JSON string in the
-envelope. Usage errors remain distinct from health failures and API
-incompatibility.
-
-A credential-free disposable release proof therefore does not require doctor
-exit zero. It may accept only the documented success or health-failure exit
-class when the bounded JSON envelope is valid, Termux Wrapper/runtime/code-mode
-health is `healthy` for the exact activated generation, and the upstream
-section proves that the real upstream diagnostic ran by reporting
-`healthy` or `unhealthy` rather than `unsupported`. The exit code must agree
-with the composed summary. Missing user credentials or external provider
-reachability may make the upstream diagnostic unhealthy, but must not be
-reclassified as candidate runtime-integrity failure.
-
-Doctor must not expose tokens, OAuth data, cookies, auth-derived private data,
-notification content, or unredacted session content. A filesystem snapshot of
-`$HOME`, `$CODEX_HOME`, `$CODEX_SHARED_HOME`, and `$PREFIX` before and after
-`codex doctor` must be unchanged except for operating-system access metadata
-outside product control (when `$HOME/.local/share/codex/wrapper/config/config.toml`
-is absent or drifted, `doctor` does not write to the state root; it supplies FD 34
-from an ephemeral read-only temporary directory cleaned before exit and reports the
-config drift in the Termux wrapper section, and validates `CODEX_SHARED_HOME`
-read-only without creating symlinks or mutating logs). Non-PTY execution also
-captures bounded `stderr` diagnostics instead of discarding them.
-
-Generation descriptors written by `codex-release-builder` and `codex update` use
-`codex-local-generation` and the `package-root` layout (`bin/codex`, optional
-`bin/codex-code-mode-host`/`bin/codex-exec-server`/`codex-path/`/`codex-resources/`,
-`codex-package.json`, `browser/{open,manual}/curl`, `wrapper`, `generation.meta`),
-without reading legacy v1/v2 descriptor formats or `compat/` layouts.
 ## 9A. Termux compatibility extension
 
 The upstream runtime remains the official `aarch64-unknown-linux-musl` Codex
@@ -1131,6 +1058,11 @@ only by explicitly authorized publication, never to conceal a failed update;
 a mismatched annotated tag is preserved and requires manual reconciliation.
 Tag readback must succeed before upload and after all asset readbacks. Upload
 or tag API failures cannot be suppressed or retried blindly.
+
+The published archive is `codex-aarch64-linux-android.tar.gz`. After the
+new assets pass signed readback, the publisher removes the retired archive
+and checksum sidecar and verifies their absence. Signed manifests bind only
+the archive basename for their respective installer.
 
 Each upload is followed by GitHub API metadata and a fresh download of the exact
 assets; local and downloaded SHA-256, byte size, archive checksum and Release

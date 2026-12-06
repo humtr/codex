@@ -204,23 +204,29 @@ class Qualification:
         return self.run(label, [self.binary, *args], **kwargs)
 
     def status(self, label):
-        return json.loads(self.cli(label, "wrapper", "status", "--json"))
-
-    def read_only_doctor(self, label, *homes, env=None, upstream_arg0_homes=()):
-        roots = (self.home, self.prefix, *homes)
+        state_root = self.home / ".local/share/codex/wrapper"
+        generation_root = self.home / ".codex/packages/standalone/releases"
+        roots = (self.home, self.prefix)
         before = filesystem_snapshot(roots)
-        try:
-            output = self.cli(label, "doctor", "--json", expected=(0, 1), timeout=120, env=env)
-        finally:
-            require_unchanged(label, before, roots, upstream_arg0_homes=upstream_arg0_homes)
-        doctor = json.loads(output)
-        if doctor["termux_wrapper"]["status"] != "healthy":
-            raise RuntimeError(f"{label}: Wrapper diagnosis is unhealthy")
-        if doctor["upstream"]["status"] not in ("healthy", "unhealthy"):
-            raise RuntimeError(f"{label}: upstream doctor did not complete")
-        native = json.loads(doctor["upstream"]["output"])
-        self.report["steps"][label]["read_only"] = True
-        return doctor, native["checks"]
+        verdict = json.loads(self.cli(label, "update", "--verify", "--json"))
+        require_unchanged(label, before, roots)
+        if verdict["qualified"] is not True:
+            raise RuntimeError(f"{label}: installed generation did not qualify")
+
+        fields = dict(line.split("=", 1) for line in
+                      (state_root / "activation-state").read_text().splitlines())
+        generation_id = fields["current"]
+        generation = generation_root / generation_id
+        rows = (generation / "generation.meta").read_text().splitlines()[1:]
+        meta = dict(line.split("\t", 1) for line in rows
+                    if not line.startswith(("helper\t", "companion\t")))
+        if meta["generation_id"] != generation_id:
+            raise RuntimeError(f"{label}: descriptor and selection disagree")
+        return {"generation_id": generation_id,
+                "previous_generation_id": fields["previous"] or None,
+                "upstream_version": meta["upstream_package_version"],
+                "runtime_path": str(generation / "bin/codex"),
+                "state_root": str(state_root), "generation_root": str(generation_root)}
 
     def verify_shared_profiles(self, version):
         shared = self.root / "shared-home"
@@ -251,8 +257,6 @@ class Qualification:
             if output != f"codex-cli {version}\n".encode():
                 raise RuntimeError(f"{profile.name}: fast version output differs from qualified release")
         require_unchanged("shared profile fast path", before, roots, upstream_arg0_homes=profiles)
-        self.read_only_doctor("shared-doctor", *profiles, shared,
-                              env=profile_envs[0], upstream_arg0_homes=(profiles[0],))
 
         for profile, env in zip(profiles, profile_envs):
             self.cli(f"{profile.name}-features", "features", "list", env=env)
@@ -298,7 +302,7 @@ class Qualification:
             curl.chmod(0o755)
             output = self.run("wrapper-upgrade", [self.prefix / "bin/sh", installer,
                                                   "--binary", replacement, "--prefix", self.prefix])
-            status = json.loads(self.cli("wrapper-upgrade-status", "wrapper", "status", "--verify", "--json"))
+            status = self.status("wrapper-upgrade-status")
         finally:
             original_curl.replace(curl)
         if curl_called.exists() or b"retaining the qualified active upstream generation\n" not in output:
@@ -355,15 +359,16 @@ class Qualification:
                                            "cwd": str(self.workspace), "timeoutMs": 5000})
             if result["exitCode"] != 0 or result["stdout"] != nonce or proof.read_bytes() != (nonce + "\n").encode():
                 raise RuntimeError("Native command did not produce the requested independent file effect")
-            path_probe = "command -v codex; codex wrapper status --json; codex update --help"
+            path_probe = 'set -e; command -v codex; printf "%s\\n" "$CODEX_HOME"; codex update --verify --json; codex update --help'
             path_result = rpc(4, "command/exec", {"command": [str(self.prefix / "bin/sh"), "-c", path_probe],
                                                   "cwd": str(self.workspace), "timeoutMs": 8000})
             if path_result["exitCode"] != 0:
                 raise RuntimeError(f"Native child shell Wrapper dispatch failed: {path_result}")
             lines = path_result["stdout"].splitlines()
             if (len(lines) < 3 or lines[0] != str(self.binary)
-                    or json.loads(lines[1]).get("codex_home") != str(self.codex_home)
-                    or not any("--rollback" in line for line in lines[2:])):
+                    or lines[1] != str(self.codex_home)
+                    or json.loads(lines[2]).get("qualified") is not True
+                    or not any("--verify" in line for line in lines[3:])):
                 raise RuntimeError(f"Native child shell resolved unexpected codex entrypoint: {lines[:3]}")
             self.report["native_rpc"] = {"initialize": True, "config_read": True, "command_exec": True,
                                           "native_shell_codex": lines[0], "file_sha256": digest(proof)}
@@ -602,17 +607,11 @@ class Qualification:
         running = json.loads(self.cli("daemon-version", "app-server", "daemon", "version"))
         if running["status"] != "running" or running["appServerVersion"] != selected["upstream_version"]:
             raise RuntimeError("daemon control connection failed")
-        # While the live upstream app-server daemon owns SQLite WAL/SHM and `.tmp`
-        # inside `self.codex_home`, verify that `$HOME`, `$PREFIX`, and Wrapper-managed
-        # daemon files remain untouched by `codex doctor`.
-        doctor, checks = self.read_only_doctor(
-            "doctor",
-            self.codex_home / "app-server-daemon/settings.json",
-            package_link,
-        )
+        doctor = json.loads(self.cli("doctor", "doctor", "--json", expected=(0, 1), timeout=120))
+        checks = doctor["checks"]
         if checks["app_server.status"]["status"] != "ok":
             raise RuntimeError("actual app-server diagnosis is unhealthy")
-        self.report["doctor"] = {"wrapper": "healthy", "app_server": "ok", "overall": doctor["summary"]["status"],
+        self.report["doctor"] = {"app_server": "ok",
                                   "upstream_failed_checks": [name for name, value in checks.items() if value["status"] == "fail"],
                                   "upstream_warnings": [name for name, value in checks.items() if value["status"] == "warning"]}
         self.cli("daemon-stop", "app-server", "daemon", "stop")

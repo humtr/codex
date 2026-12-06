@@ -29,19 +29,6 @@ const TERMUX_BROWSER_MANUAL_HELPER_IDENTITY: &str = "termux-browser-manual";
 // One digest row per archive entry, including full-length bin paths.
 const LOCAL_GENERATION_MAX_BYTES: usize = 512 * 1024;
 const LOCAL_RELEASE_MAX_FILES: usize = 64;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GenerationLayout {
-    PackageRoot,
-}
-
-impl GenerationLayout {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            GenerationLayout::PackageRoot => "package-root",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GenerationHelperDigest {
     pub(super) identity: String,
@@ -73,6 +60,7 @@ pub(super) enum GenerationManifestError {
     ArchitectureMismatch,
     WrapperApiMismatch,
     PersistentSchemaMismatch,
+    PatchPolicyMismatch,
     DuplicateHelperIdentity { first: usize, duplicate: usize },
 }
 
@@ -94,6 +82,9 @@ impl std::fmt::Display for GenerationManifestError {
             GenerationManifestError::PersistentSchemaMismatch => {
                 f.write_str("generation manifest persistent schema identity is incompatible")
             }
+            GenerationManifestError::PatchPolicyMismatch => {
+                f.write_str("generation manifest patch policy is incompatible")
+            }
             GenerationManifestError::DuplicateHelperIdentity { first, duplicate } => write!(
                 f,
                 "generation manifest helper {duplicate} duplicates helper {first}"
@@ -104,7 +95,7 @@ impl std::fmt::Display for GenerationManifestError {
 
 impl std::error::Error for GenerationManifestError {}
 
-fn qualify_generation_manifest(
+pub(super) fn qualify_generation_manifest(
     manifest: &GenerationManifest,
 ) -> Result<(), GenerationManifestError> {
     for (name, value) in [
@@ -138,6 +129,9 @@ fn qualify_generation_manifest(
     }
     if manifest.persistent_schema_identity != PERSISTENT_SCHEMA_IDENTITY {
         return Err(GenerationManifestError::PersistentSchemaMismatch);
+    }
+    if manifest.patch_policy_id != codex_release_builder::PATCH_POLICY_ID {
+        return Err(GenerationManifestError::PatchPolicyMismatch);
     }
     for i in 0..manifest.helper_digests.len() {
         for j in (i + 1)..manifest.helper_digests.len() {
@@ -322,9 +316,7 @@ impl LocalWrapperRoots {
 pub(super) struct LoadedLocalGeneration {
     pub(super) generation_id: String,
     pub(super) manifest: GenerationManifest,
-    pub(super) generation_layout: GenerationLayout,
     pub(super) runtime_path: PathBuf,
-    pub(super) code_mode_host_path: Option<PathBuf>,
     pub(super) generation_dir: PathBuf,
     pub(super) helper_paths: Vec<PathBuf>,
 }
@@ -383,14 +375,11 @@ pub(super) fn load_local_generation(
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| LocalProductError::Descriptor("generation descriptor is not UTF-8"))?;
     let mut lines = text.lines();
-    let generation_layout = match lines.next() {
-        Some(LOCAL_GENERATION_FORMAT) => GenerationLayout::PackageRoot,
-        _ => {
-            return Err(LocalProductError::Descriptor(
-                "generation descriptor format is unsupported",
-            ))
-        }
-    };
+    if lines.next() != Some(LOCAL_GENERATION_FORMAT) {
+        return Err(LocalProductError::Descriptor(
+            "generation descriptor format is unsupported",
+        ));
+    }
 
     let generation_id = descriptor_field(lines.next(), "generation_id")?;
     generation_state::validate_generation_identity(generation_id, "generation_id")
@@ -527,16 +516,15 @@ pub(super) fn load_local_generation(
     )?;
 
     let code_mode_host = generation_dir.join(WRAPPER_CODE_MODE_HOST_PATH);
-    let code_mode_host_path = match fs::symlink_metadata(&code_mode_host) {
+    match fs::symlink_metadata(&code_mode_host) {
         Ok(_) => {
             ensure_regular_file(
                 &code_mode_host,
                 "inspect activated generation code-mode host",
                 "activated generation code-mode host must be a regular file",
             )?;
-            Some(code_mode_host)
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(source) => {
             return Err(LocalProductError::Io {
                 operation: "inspect activated generation code-mode host",
@@ -624,15 +612,13 @@ pub(super) fn load_local_generation(
     Ok(LoadedLocalGeneration {
         generation_id: generation_id.to_owned(),
         manifest,
-        generation_layout,
         runtime_path,
-        code_mode_host_path,
         generation_dir: generation_dir.to_path_buf(),
         helper_paths,
     })
 }
 
-fn validate_and_load_generation(
+pub(super) fn validate_and_load_generation(
     roots: &LocalWrapperRoots,
     generation_id: &str,
 ) -> Result<LoadedLocalGeneration, LocalProductError> {
@@ -705,29 +691,6 @@ pub(super) fn load_activated_generation(
         .map_err(LocalProductError::State)?
         .ok_or(LocalProductError::NoCurrentGeneration)?;
     reconcile_standalone_current_and_load(roots, &state_paths, pointer_state)
-}
-
-pub(super) fn inspect_activated_generation(
-    roots: &LocalWrapperRoots,
-) -> Result<LoadedLocalGeneration, LocalProductError> {
-    let paths = generation_state::WrapperStatePaths::new(&roots.state_root)
-        .map_err(LocalProductError::StateFormat)?
-        .with_generation_root(&roots.generation_root);
-    let _lock =
-        generation_state::acquire_activation_read_lock(&paths).map_err(LocalProductError::State)?;
-    if generation_state::has_pending_activation(&paths).map_err(LocalProductError::State)? {
-        return Err(LocalProductError::Descriptor(
-            "wrapper activation has a pending transaction",
-        ));
-    }
-    let pointer = generation_state::read_pointer_state(&paths)
-        .map_err(LocalProductError::State)?
-        .ok_or(LocalProductError::NoCurrentGeneration)?;
-    // Validate the compatibility link's type without repairing it.
-    paths
-        .read_standalone_current()
-        .map_err(LocalProductError::State)?;
-    validate_and_load_generation(roots, &pointer.current)
 }
 
 pub(super) fn with_qualified_loaded_runtime<'loaded, T, F>(
@@ -877,12 +840,9 @@ mod tests {
         write_sample_generation(&g2, "gen-without-cmh", false);
 
         let l1 = load_local_generation(&g1).unwrap();
-        assert!(l1.code_mode_host_path.is_some());
-        assert_eq!(l1.generation_layout.as_str(), "package-root");
         with_qualified_loaded_runtime(&l1, |_| Ok(())).unwrap();
 
-        let l2 = load_local_generation(&g2).unwrap();
-        assert!(l2.code_mode_host_path.is_none());
+        load_local_generation(&g2).unwrap();
 
         // Unexpected legacy files inside a package-root generation are rejected.
         fs::create_dir_all(g2.join("compat")).unwrap();

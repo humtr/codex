@@ -301,11 +301,11 @@ pub(super) fn fetch_redirect_location(
     )
     .map_err(|err| match err {
         proc_exec::OutputError::Io(source) => transfer_io(source),
-        proc_exec::OutputError::TimedOut(_) => transfer_io(std::io::Error::new(
+        proc_exec::OutputError::TimedOut => transfer_io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "release redirect discovery timed out",
         )),
-        proc_exec::OutputError::OutputTooLarge(_) => LocalProductError::RemoteResponseTooLarge,
+        proc_exec::OutputError::OutputTooLarge => LocalProductError::RemoteResponseTooLarge,
     })?;
     if !status.success() {
         return Err(LocalProductError::RemoteTransportFailed {

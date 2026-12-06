@@ -5,9 +5,9 @@ use crate::fs_util::{
     sync_generation_directory, LOCAL_STAGING_COUNTER,
 };
 use crate::generation::{
-    load_local_generation, probe_release_candidate, sha256_regular_file, valid_sha256_hex,
-    verify_generation_asset_digests, GenerationManifest, LoadedLocalGeneration, LocalWrapperRoots,
-    PERSISTENT_SCHEMA_IDENTITY, WRAPPER_API_IDENTITY,
+    load_local_generation, probe_release_candidate, qualify_generation_manifest,
+    sha256_regular_file, valid_sha256_hex, validate_and_load_generation,
+    verify_generation_asset_digests, LoadedLocalGeneration, LocalWrapperRoots,
 };
 use crate::maintenance;
 use crate::progress::{format_bytes, prompt_update_confirmation, UpdatePresentation};
@@ -33,7 +33,7 @@ const UPDATE_CHECK_CACHE_HEADER: &str = "codex-update-check-v1";
 pub(super) const UPDATE_CHECK_CACHE_TTL_SECS: u64 = 15 * 60;
 const UPDATE_CHECK_CACHE_MAX_BYTES: u64 = 4096;
 const DISABLE_UPDATE_PROMPT_ENV: &str = "CODEX_DISABLE_UPDATE_PROMPT";
-const UPDATE_USAGE: &str = "usage: codex update [--upstream] [--version <MAJOR.MINOR.PATCH>] [--force-rebuild] | --check [--version <MAJOR.MINOR.PATCH>] [--json] | --path <FILE_OR_DIR> | --rollback | --help";
+const UPDATE_USAGE: &str = "usage: codex update [--upstream] [--version <MAJOR.MINOR.PATCH>] [--force-rebuild] | --check [--version <MAJOR.MINOR.PATCH>] [--json] | --verify [--wrapper-sha256 <SHA>] [--upstream-version <VER>] [--json] | --path <FILE_OR_DIR> | --rollback | --help";
 
 pub(super) fn print_update_usage() {
     println!("{UPDATE_USAGE}");
@@ -43,6 +43,7 @@ pub(super) fn print_update_usage() {
     println!("  --path <FILE_OR_DIR>      adapt an offline official package .tar.gz or stage a prepared generation directory");
     println!("  --rollback                atomically switch back to the previous generation");
     println!("  --check [--json]          inspect exact official release inputs without installing or changing state");
+    println!("  --verify [--json]         verify the installed upstream generation offline");
     println!("  --help                    show this help");
 }
 
@@ -55,6 +56,11 @@ pub(super) enum UpdateAction {
     },
     Check {
         version: Option<String>,
+        json: bool,
+    },
+    Verify {
+        wrapper_sha256: Option<String>,
+        upstream_version: Option<String>,
         json: bool,
     },
     Path(PathBuf),
@@ -89,6 +95,9 @@ pub(super) fn parse_update_args(args: &[OsString]) -> Result<UpdateAction, Updat
     let mut upstream_flag = false;
     let mut force_rebuild = false;
     let mut check = false;
+    let mut verify = false;
+    let mut wrapper_sha256 = None;
+    let mut upstream_version = None;
     let mut json = false;
     let mut version: Option<String> = None;
     let mut local_path: Option<PathBuf> = None;
@@ -102,6 +111,29 @@ pub(super) fn parse_update_args(args: &[OsString]) -> Result<UpdateAction, Updat
         if flag == "--check" && !check {
             check = true;
             idx += 1;
+        } else if flag == "--verify" && !verify {
+            verify = true;
+            idx += 1;
+        } else if flag == "--wrapper-sha256" && wrapper_sha256.is_none() {
+            wrapper_sha256 = Some(
+                args.get(idx + 1)
+                    .and_then(|value| value.to_str())
+                    .filter(|value| valid_sha256_hex(value))
+                    .ok_or(UpdateCliError::Usage(
+                        "codex update: --wrapper-sha256 requires a lowercase SHA-256 digest",
+                    ))?
+                    .to_owned(),
+            );
+            idx += 2;
+        } else if flag == "--upstream-version" && upstream_version.is_none() {
+            upstream_version = Some(
+                args.get(idx + 1)
+                    .and_then(|value| value.to_str())
+                    .filter(|value| valid_update_version(value))
+                    .ok_or(UpdateCliError::InvalidVersion)?
+                    .to_owned(),
+            );
+            idx += 2;
         } else if flag == "--json" && !json {
             json = true;
             idx += 1;
@@ -172,6 +204,22 @@ pub(super) fn parse_update_args(args: &[OsString]) -> Result<UpdateAction, Updat
         }
     }
 
+    if verify {
+        if upstream_flag || force_rebuild || check || version.is_some() || local_path.is_some() {
+            return Err(UpdateCliError::Usage("codex update: --verify cannot be combined with another update action or its options"));
+        }
+        return Ok(UpdateAction::Verify {
+            wrapper_sha256,
+            upstream_version,
+            json,
+        });
+    }
+    if wrapper_sha256.is_some() || upstream_version.is_some() {
+        return Err(UpdateCliError::Usage(
+            "codex update: --wrapper-sha256 and --upstream-version require --verify",
+        ));
+    }
+
     if force_rebuild && (local_path.is_some() || check) {
         return Err(UpdateCliError::Usage(
             "codex update: --force-rebuild requires an upstream update",
@@ -201,10 +249,103 @@ pub(super) fn parse_update_args(args: &[OsString]) -> Result<UpdateAction, Updat
     })
 }
 
-fn generation_compatible_with_wrapper(manifest: &GenerationManifest) -> bool {
-    manifest.wrapper_api_identity == WRAPPER_API_IDENTITY
-        && manifest.persistent_schema_identity == PERSISTENT_SCHEMA_IDENTITY
-        && manifest.patch_policy_id == codex_release_builder::PATCH_POLICY_ID
+const ACTIVATION_REQUIRED: i32 = 10;
+const VERIFICATION_BLOCKED: i32 = 11;
+
+fn verify_installed(
+    wrapper_sha256: Option<&str>,
+    upstream_version: Option<&str>,
+    json: bool,
+) -> i32 {
+    let result = (|| {
+        let blocked = |err| (VERIFICATION_BLOCKED, err);
+        let rebuild = |err| (ACTIVATION_REQUIRED, err);
+        let roots = LocalWrapperRoots::from_environment().map_err(blocked)?;
+        let lock_error = |source| {
+            blocked(LocalProductError::Io {
+                operation: "lease installed generation during verification",
+                source,
+            })
+        };
+        let retention = maintenance::launch_lease(&roots.generation_root).map_err(lock_error)?;
+        let writer = maintenance::verification_lease(&roots.generation_root).map_err(lock_error)?;
+        let paths = activation_paths(&roots).map_err(blocked)?;
+        let _state = generation_state::acquire_activation_read_lock(&paths)
+            .map_err(LocalProductError::State)
+            .map_err(blocked)?;
+        if generation_state::has_pending_activation(&paths)
+            .map_err(LocalProductError::State)
+            .map_err(blocked)?
+        {
+            return Err(blocked(LocalProductError::State(
+                generation_state::ActivationTransactionError::PendingJournal,
+            )));
+        }
+        paths
+            .read_standalone_current()
+            .map_err(LocalProductError::State)
+            .map_err(blocked)?;
+        let pointer = generation_state::read_pointer_state(&paths)
+            .map_err(LocalProductError::State)
+            .map_err(blocked)?;
+        if retention.is_none() || writer.is_none() {
+            match std::fs::symlink_metadata(&roots.generation_root) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                Err(err) => return Err(lock_error(err)),
+                Ok(_) => {
+                    return Err(blocked(LocalProductError::LocalUpdate(
+                        "generation catalog appeared during verification; retry the check",
+                    )))
+                }
+            }
+        }
+        let pointer = pointer.ok_or_else(|| rebuild(LocalProductError::NoCurrentGeneration))?;
+        let loaded = validate_and_load_generation(&roots, &pointer.current).map_err(rebuild)?;
+        if wrapper_sha256.is_some_and(|sha| sha != loaded.manifest.wrapper_artifact_digest) {
+            return Err(rebuild(LocalProductError::LocalUpdate(
+                "installed generation belongs to a different Wrapper SHA-256",
+            )));
+        }
+        if upstream_version
+            .is_some_and(|version| version != loaded.manifest.upstream_package_version)
+        {
+            return Err(rebuild(LocalProductError::LocalUpdate(
+                "installed upstream version differs from the requested version",
+            )));
+        }
+        verify_generation_asset_digests(&loaded).map_err(rebuild)?;
+        probe_release_candidate(&loaded, &roots, &capture_termux_process_env()).map_err(|err| {
+            if matches!(err, LocalProductError::CandidateProbe(_)) {
+                rebuild(err)
+            } else {
+                blocked(err)
+            }
+        })
+    })();
+    match result {
+        Ok(()) => {
+            println!(
+                "{}",
+                if json {
+                    r#"{"qualified":true}"#
+                } else {
+                    "Installed Codex generation verified."
+                }
+            );
+            0
+        }
+        Err((code, err)) => {
+            if json {
+                println!(
+                    r#"{{"qualified":false,"error":"{}"}}"#,
+                    crate::json::json_escape(&err.to_string())
+                );
+            } else {
+                eprintln!("codex update --verify: {err}");
+            }
+            code
+        }
+    }
 }
 
 fn check_release(
@@ -241,7 +382,7 @@ fn check_release(
             Some(old)
                 if old.manifest.upstream_package_version == metadata.version
                     && old.manifest.source_artifact_digest == metadata.package_sha256
-                    && generation_compatible_with_wrapper(&old.manifest) =>
+                    && qualify_generation_manifest(&old.manifest).is_ok() =>
             {
                 "current"
             }
@@ -514,10 +655,7 @@ fn install_built_generation_dir(
             // An interrupted update can leave its complete generation in the
             // catalog. Reuse an exact, verified admission without rewriting it.
             let existing = load_local_generation(&final_dir)?;
-            if existing.generation_id != generation_id
-                || existing.generation_layout != loaded.generation_layout
-                || existing.manifest != loaded.manifest
-            {
+            if existing.generation_id != generation_id || existing.manifest != loaded.manifest {
                 return Err(LocalProductError::GenerationCollision);
             }
             sync_tree_recursive(&final_dir)?;
@@ -755,12 +893,17 @@ fn run_upstream_update(
             if let Some(current) = before_loaded.filter(|current| {
                 current.manifest.upstream_package_version == metadata.version
                     && current.manifest.source_artifact_digest == metadata.package_sha256
-                    && generation_compatible_with_wrapper(&current.manifest)
             }) {
-                return Ok(UpstreamOutcome::AlreadyCurrent {
-                    generation_id: current.generation_id.clone(),
-                    version: metadata.version,
-                });
+                match probe_release_candidate(current, roots, process_env) {
+                    Ok(()) => {
+                        return Ok(UpstreamOutcome::AlreadyCurrent {
+                            generation_id: current.generation_id.clone(),
+                            version: metadata.version,
+                        })
+                    }
+                    Err(LocalProductError::CandidateProbe(_)) => (),
+                    Err(err) => return Err(err),
+                }
             }
         }
 
@@ -954,7 +1097,7 @@ fn run_rollback(
     if let Some(journal) = committed {
         if journal.operation == ActivationOperation::Legacy && journal.is_rollback_transition() {
             return Err(LocalProductError::LocalUpdate(
-                "recovered an older activation journal with ambiguous operation; inspect codex wrapper status before retrying",
+                "recovered an older activation journal with ambiguous operation; run codex update --verify before retrying",
             ));
         }
         if journal.operation == ActivationOperation::Rollback {
@@ -1300,7 +1443,7 @@ fn execute_mutating_update(
             }),
             UpstreamOutcome::Activated(outcome) => Ok(UpdateSuccess::Activated(outcome)),
         },
-        UpdateAction::Help | UpdateAction::Check { .. } => {
+        UpdateAction::Help | UpdateAction::Check { .. } | UpdateAction::Verify { .. } => {
             unreachable!("non-mutating update actions handled before update lease")
         }
     }
@@ -1328,6 +1471,18 @@ fn run_update_action_confirmed(
         return 0;
     }
 
+    if let UpdateAction::Verify {
+        wrapper_sha256,
+        upstream_version,
+        json,
+    } = &action
+    {
+        return verify_installed(
+            wrapper_sha256.as_deref(),
+            upstream_version.as_deref(),
+            *json,
+        );
+    }
     let mut presentation = UpdatePresentation::new();
     let roots = match LocalWrapperRoots::from_environment() {
         Ok(roots) => roots,
@@ -1371,6 +1526,7 @@ fn run_update_action_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generation::{PERSISTENT_SCHEMA_IDENTITY, WRAPPER_API_IDENTITY};
     use crate::json::JsonParser as JsonCursor;
     use crate::tests::{remove_temp_root, temp_root, test_process_env, write_sample_generation};
     use crate::upstream_metadata::{parse_official_release_metadata, OfficialReleaseMetadata};
@@ -1671,6 +1827,16 @@ esac
                 .contains("\"status\":\"available\""));
             assert_download(false, &mut presentation);
         }
+        let runtime = generation.join("bin/codex");
+        let original_digest = sha256_regular_file(&runtime).unwrap();
+        fs::write(&runtime, format!("#!{shell}\nexit 7\n")).unwrap();
+        let failed_probe_digest = sha256_regular_file(&runtime).unwrap();
+        fs::write(
+            &descriptor,
+            compatible.replace(&original_digest, &failed_probe_digest),
+        )
+        .unwrap();
+        assert_download(false, &mut presentation);
         fs::write(descriptor, compatible).unwrap();
         fs::write(generation.join("bin/codex"), b"corrupted bytes").unwrap();
         assert_download(false, &mut presentation);

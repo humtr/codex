@@ -29,7 +29,7 @@ Operator / shell / existing ChatGPT or terminal client
   |
   +-- install.sh (Ed25519 SHA256SUMS.sig) --> $PREFIX/bin/codex  [installer owns replacement]
   |                                             |                [Wrapper process]
-  |                                             +-- update / doctor / wrapper status
+  |                                             +-- update
   |                                             +-- normal upstream argv -> package-root/bin/codex
   |                                                 |            [official upstream process]
   |                                                 +-- Native threads / approvals / tools / history
@@ -72,7 +72,7 @@ scenario has passed. See CURRENT for exact receipts.
 
 | Feature and observed contract | Responsible implementation | State / boundary |
 | --- | --- | --- |
-| `codex` routes top-level `update`, `doctor`, and `wrapper` to the Wrapper. `codex -c k=v update\|doctor\|wrapper` returns exit `2` with direct-invocation guidance | [main.rs](../crates/wrapper/src/main.rs), [cli.rs](../crates/wrapper/src/cli.rs), [error.rs](../crates/wrapper/src/error.rs), [wrapper_cli.rs](../crates/wrapper/src/wrapper_cli.rs) | **Stage 1 implemented**. Other argv pass to upstream, including `app-server daemon`, `remote-control`, option values, and post-`--` prompts |
+| Wrapper owns `update`. Leading global flags before `update` return exit `2`. All other argv pass to upstream, including `doctor` | [main.rs](../crates/wrapper/src/main.rs), [cli.rs](../crates/wrapper/src/cli.rs), [error.rs](../crates/wrapper/src/error.rs) | **Stage 1 implemented**. Raw argv, streams and TTY reach upstream with Termux runtime preparation |
 | Fast `--version`/`-V`/`--help`/`-h`/`help` and combined flags such as `-hV` bypass daemon settings, shared-home binding, and timezone extraction | [cli.rs](../crates/wrapper/src/cli.rs), [runtime_env.rs](../crates/wrapper/src/runtime_env.rs) | **Stage 1 implemented**. Fast paths still load the selected generation |
 | Unsupported Android sandbox modes, including attached `-sread-only` and `-sworkspace-write`, return exit `2` | [cli.rs](../crates/wrapper/src/cli.rs) | **Stage 1 implemented**. `danger-full-access` is the compatibility default |
 | FD 33 DNS, FD 34 Wrapper config, FD 35 temp/socket, Termux environment, TLS, browser helpers, and TZif | [runtime_env.rs](../crates/wrapper/src/runtime_env.rs), [timezone.rs](../crates/wrapper/src/timezone.rs) | **Stage 1 implemented**. Wrapper places `$PREFIX/bin` before the inherited PATH entries and invokes the generation executable by absolute path. Upstream locates its package resources and adds its arg0 helpers |
@@ -81,9 +81,9 @@ scenario has passed. See CURRENT for exact receipts.
 | Upstream updates reuse a compatible active generation when the version and archive SHA-256 match. `--force-rebuild` downloads, verifies, and adapts the archive again. `--path` admits a local archive or a prepared generation. Rollback verifies the retained generation independently. Successful updates, including already-current results, align eligible daemon homes to `standalone/current` | [update.rs](../crates/wrapper/src/update.rs), [daemon_sync.rs](../crates/wrapper/src/daemon_sync.rs), [daemon_settings.rs](../crates/wrapper/src/daemon_settings.rs), [generation.rs](../crates/wrapper/src/generation.rs), [qualification.rs](../crates/wrapper/src/qualification.rs) | **Stage 1 implemented**. Wrapper serializes updates through [daemon synchronization](spec/DELIVERY.md#managed-daemon-synchronization), checks executable identity and readiness after replacement, defers stopping an ancestor daemon of the update process itself, and prints a concise per-profile summary with detailed stderr warnings on failures |
 | Static-musl AArch64 FD 33/34 remap, UDS FD 35 `realpath`/socket handling (forward and backward BL), and runtime, helper, and `bin/*` companion SHA-256 digests | [builder](../crates/release-builder/src/lib.rs), [runtime_patch.rs](../crates/release-builder/src/runtime_patch.rs), [sha256.rs](../crates/release-builder/src/sha256.rs), [generation.rs](../crates/wrapper/src/generation.rs) | **Stage 1 implemented**. Wrapper and builder share the pure-Rust SHA-256 implementation. Generations predating companion rows still load |
 | Immutable `package-root`, `generation.meta`, authoritative `activation-state`, journal recovery, `standalone/current` symlink reconciliation, and one prior generation | [state.rs](../crates/wrapper/src/state.rs), [generation.rs](../crates/wrapper/src/generation.rs), [update.rs](../crates/wrapper/src/update.rs) | **Stage 1 implemented**. Activation and recovery use lock-protected pointer changes and preserve ordinary files and directories at the link path |
-| Installer executable transaction, SHA-256 receipts, and `--recover`. `wrapper status --verify` qualifies an existing generation by Wrapper API, persistent schema, and patch policy. A compatible local Wrapper upgrade retains both generation slots offline | [install.sh](../install.sh), [wrapper_cli.rs](../crates/wrapper/src/wrapper_cli.rs), [generation.rs](../crates/wrapper/src/generation.rs), [installer recovery tests](../.github/scripts/test_install_recovery.py) | **Stage 1 implemented**. `wrapper_artifact_digest` records provenance and provides exact binding when verifying new activation or interrupted bootstrap |
+| Installer executable transaction, SHA-256 receipts, and `--recover`. `update --verify` qualifies an existing generation by Wrapper API, persistent schema, and patch policy. A compatible local Wrapper upgrade retains both generation slots offline | [install.sh](../install.sh), [update.rs](../crates/wrapper/src/update.rs), [generation.rs](../crates/wrapper/src/generation.rs), [installer recovery tests](../.github/scripts/test_install_recovery.py) | **Stage 1 implemented**. `wrapper_artifact_digest` records provenance and provides exact binding when verifying new activation or interrupted bootstrap |
 | Bounded generated-artifact retention after explicit updater, prepared catalog lease BEFORE staging, and FD protection on launch | [maintenance.rs](../crates/wrapper/src/maintenance.rs), [update.rs](../crates/wrapper/src/update.rs) | **Stage 1 implemented**; never delete sessions/auth/foreign roots as 'cleanup' |
-| Read-only `codex doctor [--json\|--color]` composes bounded, redacted upstream diagnostics and attributed Termux checks. An absent or drifted FD 34 config uses a disposable copy | [doctor.rs](../crates/wrapper/src/doctor.rs), [generation.rs](../crates/wrapper/src/generation.rs), [runtime_env.rs](../crates/wrapper/src/runtime_env.rs) | **Stage 1 implemented**. Generation pointers and shared-home bindings are inspected in place |
+| Offline `codex update --verify` inspects state without repair, checks asset digests and runs an isolated probe. `codex doctor` runs upstream directly | [update.rs](../crates/wrapper/src/update.rs), [qualification.rs](../crates/wrapper/src/qualification.rs), [generation.rs](../crates/wrapper/src/generation.rs) | **Stage 1 implemented**. Verification avoids installed config and resolver writes |
 | Initial `$CODEX_HOME/packages/app-server-daemon/current -> $HOME/.codex/packages/standalone/current` for eligible TUI and daemon start routes, plus `settings.json` `autoUpdateEnabled=false` | [cli.rs](../crates/wrapper/src/cli.rs), [runtime_env.rs](../crates/wrapper/src/runtime_env.rs), [daemon_settings.rs](../crates/wrapper/src/daemon_settings.rs) | **Stage 1 implemented**. Default link preparation preserves existing dedicated selections. Invalid settings block routes that require auto-update suppression. Upstream owns `app-server daemon update --from-cli` |
 | Shared bounded JSON handling, child-process capture and reaping, and safe filesystem and locking primitives | [json.rs](../crates/wrapper/src/json.rs), [proc_exec.rs](../crates/wrapper/src/proc_exec.rs), [fs_util.rs](../crates/wrapper/src/fs_util.rs) | Internal utilities used by diagnostics, qualification, download, and state-management paths |
 | Source-bound Android NDK build, Linux+Bionic smoke, tests, lint, and official upstream qualification required for release jobs. Publisher checks peeled tag, notes, prerelease flag, and exact asset readback | [wrapper.yml](../.github/workflows/wrapper.yml), [wrapper-verify.yml](../.github/workflows/wrapper-verify.yml), [qualification harness](../.github/scripts/qualify_wrapper.py), [publisher](../.github/scripts/publish_wrapper_release.py) | **Stage 1 CI implemented**. Linux+Bionic qualification is a separate boundary from device activation and authenticated execution |
@@ -114,7 +114,7 @@ scenario has passed. See CURRENT for exact receipts.
 
 | State or effect | Sole writer / decision authority | Not authorized to do it |
 | --- | --- | --- |
-| `$PREFIX/bin/codex`, installer receipt, `.codex-install.lock`, previous executable | `install.sh` with verified ownership and exact-byte recovery | `codex update`, Manager, CI and read-only doctor |
+| `$PREFIX/bin/codex`, installer receipt, `.codex-install.lock`, previous executable | `install.sh` with verified ownership and exact-byte recovery | `codex update`, Manager, CI and offline verification |
 | `$HOME/.codex/packages/standalone/{releases/*,current}`, `activation-state`/`activation-journal`, `downloads/` | Installed Wrapper updater / activation transaction, mediated by builder | Installer manually switching pointers, remote publisher, optional Manager, Provider |
 | `$HOME/.local/share/codex/wrapper/config/` and resolver cache | Wrapper FD preparation | Native/Provider account or session manager |
 | `$CODEX_HOME` auth, config, threads, rollout files, `state_*.db` and active model/approval decisions | Official upstream Codex for that *specific* execution home | Wrapper, release-builder, generic installer, CI, deferred Manager; no credential copying across accounts |
@@ -133,20 +133,8 @@ scenario has passed. See CURRENT for exact receipts.
   journals, creating links, or merging logs. It uses an ephemeral directory under
   `$TMPDIR` for diagnostic runtime preparation and preserves `$HOME`,
   `$CODEX_HOME`, `$CODEX_SHARED_HOME`, and `$PREFIX`.
-- `codex doctor --json` is a Wrapper envelope; `upstream.output` holds the
-  **upstream doctor's serialized output**, including its own warnings. A
-  Wrapper summary of `healthy` can coexist with an upstream
-  `state.rollout_db_parity` **warning**, as in CURRENT. Wrapper does not own
-  upstream session DB reindex, deletion or cross-profile repairs.
-- `HOME` chooses the shared Wrapper generation/state root; `CODEX_HOME`
-  chooses an upstream account/session home. Neither implies the selected
-  ChatGPT Linux AppHost identity, and a saved profile label is not verified
-  authentication. Cross-home changes require their actual owner and evidence.
-- Physical power cut, 16 KiB kernel execution, another Android device,
-  external Remote Control pairing and authenticated **post-cutover** inference
-  are **not** closed by current Stage 1 acceptance. 16 KiB ELF alignment,
-  Linux+Bionic, actual API 37 Termux E2E and prior authenticated tests each
-  prove a different boundary.
+- `codex doctor --json` uses the upstream JSON contract. The offline Wrapper
+  verification result belongs to `codex update --verify --json`.
 
 ## 4. When source or behavior changes
 
