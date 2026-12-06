@@ -11,6 +11,48 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
+### 2026-12-06 — Signed Wrapper 166 and Provider 165
+
+Both signed releases identify source `7359a6b02dd61eab7826821a26ac9c5571052230`
+(Provider A6.1 commit `07ac31d1`, independent installer cleanup commit
+`7359a6b0`). The independent R3 review accepted both and the integrated tree
+with P0/P1/P2 = 0/0/0. New independent oracles covered six Native ordering
+scenarios, three Rust encoding/queue cases and four installer recovery cases.
+Ordinary local and official 0.174 synthetic consumer gates passed. The retained
+TUI request-body probe identified the second POST as a title utility, showed
+visible prefix before terminal settlement and one stored final answer; its
+forced fixture close does not qualify natural TUI exit.
+
+Both push CI and signed publication CI passed. Fresh public downloads matched
+CI assets, exact Git tags, pinned Ed25519 manifests, archive and bundle digests,
+and static Android 16 KiB ELF alignment. The Wrapper executable is byte-for-byte
+unchanged from 165; the signed installer removes the old recovery verification
+bridge. The retired Wrapper archive and checksum are absent.
+[Wrapper push CI](https://github.com/humtr/codex/actions/runs/47650773941) ·
+[Wrapper publication CI](https://github.com/humtr/codex/actions/runs/47650912381) ·
+[Provider push CI](https://github.com/humtr/codex/actions/runs/47650773914) ·
+[Provider publication CI](https://github.com/humtr/codex/actions/runs/47651075708)
+
+The verified installer selected Wrapper 166 and staged only Provider 165.
+`codex update --verify` qualified upstream 0.174.0; the activation-state bytes,
+current `0.174.0-9f1bb3` and previous `0.172.0-faf17b` were unchanged.
+New/old/new Provider readers (level 2) passed on disposable copies of all
+45 existing binding rows. The guarded group activation selected
+`0.1.0-7359a6b0` for all three Provider services; the observed running images
+matched the signed binary, all three health endpoints passed, and
+`0.1.0-27e85f73` remains the previous generation. All 45 binding rows and
+15 unrelated service states were preserved. AppHosts were cold after service
+restart; authenticated inference and physical UI checks were not performed
+as part of this cutover.
+
+| Entry point | Installed SHA-256 |
+| --- | --- |
+| `$PREFIX/bin/codex` | `cc16d3dd754f1e23bfc6d63d4fe20b0180ae2ebbc3a0ba0ffdc842db5791a3b0` |
+| `providers/chatgpt/current/chatgpt-provider` | `be3dea10b3223582be6a862c0000665df791ef17c83237caf8f76aeb85a0a70f` |
+
+Local release readback and cutover proof:
+`~/.local/state/codex/a61-w1-20261206/publication/`.
+
 ### 2026-12-06 — Signed Wrapper 165 and Codex-Ext 86
 
 Both releases and their Git tags identify source `e351628e1f6a`. Independent
