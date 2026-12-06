@@ -192,6 +192,9 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
 creating directories or changing permissions. Status excludes stale session
 records from its output and leaves session files and the handoff lock untouched.
 Daemon status comes from the existing control socket and its observable peer.
+A missing socket is reported as `stopped`. If an existing socket cannot be
+reached immediately, the lookup reports `unknown` with no PID and continues
+listing profiles and sessions.
 
 ### 2.4 Notifications (`cdx notify` — Option A)
 

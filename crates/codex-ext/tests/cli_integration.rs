@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -134,6 +135,56 @@ fn status_observes_profiles_sessions_and_daemon_without_writes() {
     assert!(!trace.exists());
     drop(listener);
     fs::remove_dir_all(socket_root).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn status_and_profile_list_return_when_daemon_queue_is_full() {
+    let root = temp_root("cdx-queue");
+    let socket_path = root.join("sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    // With backlog zero, the first pending connection fills the accept queue.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _filler = UnixStream::connect(&socket_path).unwrap();
+    let control = root.join(".codex/app-server-control");
+    fs::create_dir_all(&control).unwrap();
+    std::os::unix::fs::symlink(
+        "/proc/self/fd/35/sock",
+        control.join("app-server-control.sock"),
+    )
+    .unwrap();
+    for (args, profile_key) in [
+        (&["status", "--json"][..], Some("profiles")),
+        (&["profile", "list", "--json"][..], None),
+    ] {
+        let mut child = Command::new(ext_bin())
+            .env("HOME", &root)
+            .env("TMPDIR", &root)
+            .args(args)
+            .stdout(fs::File::create(root.join("stdout")).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                fs::remove_dir_all(&root).unwrap();
+                panic!("{args:?} blocked on the full daemon accept queue");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "{args:?}: {status}");
+        let report: Value =
+            serde_json::from_slice(&fs::read(root.join("stdout")).unwrap()).unwrap();
+        let profiles = profile_key.map_or(&report, |key| &report[key]);
+        assert_eq!(profiles[0]["name"], "default");
+        assert_eq!(profiles[0]["daemon_status"], "unknown");
+        assert!(profiles[0]["daemon_pid"].is_null());
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

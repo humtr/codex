@@ -5,9 +5,9 @@ use codex_daemon_client::{daemon_version_via_cli, discover_control_socket, Daemo
 use serde::Serialize;
 use std::env;
 use std::fs;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -221,6 +221,44 @@ pub fn is_daemon_running(paths: &ExtPaths, target: &ProfileTarget) -> (String, O
     }
 }
 
+fn connect_for_peer_credentials(path: &Path) -> Option<OwnedFd> {
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un is a C struct with integer fields. Zeroes also
+    // provide the terminating NUL after the validated pathname.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return None;
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (destination, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *destination = *byte as libc::c_char;
+    }
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+
+    // Set nonblocking mode before connect: a full listener queue can block
+    // even though no bytes will be read from this socket.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: socket returned a fresh descriptor. address covers length bytes.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let result = unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            std::ptr::from_ref(&address).cast(),
+            length as libc::socklen_t,
+        )
+    };
+    (result == 0).then_some(socket)
+}
+
 fn inspect_daemon_socket(paths: &ExtPaths, target: &ProfileTarget) -> (String, Option<u32>) {
     let home = target.codex_home(paths);
     let socket = match discover_control_socket(&home, &paths.tmpdir) {
@@ -228,28 +266,26 @@ fn inspect_daemon_socket(paths: &ExtPaths, target: &ProfileTarget) -> (String, O
         Err(DaemonError::SocketNotFound(_)) => return ("stopped".to_owned(), None),
         Err(_) => return ("unknown".to_owned(), None),
     };
-    let pid = UnixStream::connect(&socket.connect_path)
-        .ok()
-        .and_then(|stream| {
-            let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-            let credential_size = std::mem::size_of_val(&credentials) as libc::socklen_t;
-            let mut size = credential_size;
-            // SO_PEERCRED provides the kernel identity of this socket's listener.
-            let result = unsafe {
-                libc::getsockopt(
-                    stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_PEERCRED,
-                    std::ptr::from_mut(&mut credentials).cast(),
-                    &mut size,
-                )
-            };
-            (result == 0
-                && size == credential_size
-                && credentials.uid == current_uid()
-                && credentials.pid > 0)
-                .then_some(credentials.pid as u32)
-        });
+    let pid = connect_for_peer_credentials(&socket.connect_path).and_then(|stream| {
+        let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+        let credential_size = std::mem::size_of_val(&credentials) as libc::socklen_t;
+        let mut size = credential_size;
+        // SO_PEERCRED provides the kernel identity of this socket's listener.
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                std::ptr::from_mut(&mut credentials).cast(),
+                &mut size,
+            )
+        };
+        (result == 0
+            && size == credential_size
+            && credentials.uid == current_uid()
+            && credentials.pid > 0)
+            .then_some(credentials.pid as u32)
+    });
     (
         if pid.is_some() { "running" } else { "unknown" }.to_owned(),
         pid,
