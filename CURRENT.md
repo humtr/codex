@@ -11,6 +11,44 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
+### 2026-12-06 — Signed Wrapper 165 and Codex-Ext 86
+
+Both releases and their Git tags identify source `e351628e1f6a`. Independent
+downloads matched the CI archives and pinned Ed25519 manifests. The Wrapper
+release serves `codex-aarch64-linux-android.tar.gz`. The retired
+`codex-wrapper-aarch64-linux-android.tar.gz` and its checksum are absent from
+the release. Both executables passed static 16 KiB ELF alignment.
+[Wrapper release](https://github.com/humtr/codex/releases/tag/wrapper) ·
+[Codex-Ext release](https://github.com/humtr/codex/releases/tag/codex-ext)
+
+The Wrapper push and publication gates passed, including the Bionic installer
+recovery suite and official 0.174.0 and 0.172.0 qualification. A separate
+disposable Termux API 37 run passed cross-version rollback and return,
+Wrapper-only offline upgrade, upstream doctor App Server status, daemon
+lifecycle and Native RPC. The signed CDX 86 binary returned `unknown` with
+a null PID for both read-only listings on a saturated FD 35 socket and
+returned the expected PID after the queue drained.
+[Wrapper push CI](https://github.com/humtr/codex/actions/runs/47616002427) ·
+[Wrapper publication CI](https://github.com/humtr/codex/actions/runs/47616246057) ·
+[Codex-Ext push CI](https://github.com/humtr/codex/actions/runs/47616002296) ·
+[Codex-Ext publication CI](https://github.com/humtr/codex/actions/runs/47616246447)
+
+The verified installer selected only Wrapper 165 and CDX 86 on the device.
+`codex update --verify` passed for 0.174.0. The activation-state bytes,
+the `0.174.0-9f1bb3` current link and the `0.172.0-faf17b` rollback
+generation were preserved. CDX selected `0.1.0-e351628e` and retained
+`0.1.0-10a799c2` as previous. Fourteen observed pre-cutover processes kept
+their start ticks and executable inodes, including the open CDX session
+and the MCP, Provider and tunnel processes.
+
+| Entry point | Installed SHA-256 |
+| --- | --- |
+| `$PREFIX/bin/codex` | `cc16d3dd754f1e23bfc6d63d4fe20b0180ae2ebbc3a0ba0ffdc842db5791a3b0` |
+| `$PREFIX/bin/codex-ext` (also `cdx`) | `e1cd28263cf3b3b437ae966ff3bea01cf811cd50a770c6beee61f18ed09fcf1b` |
+
+Private readback, activation evidence and the preceding signed assets are in
+`~/.local/state/codex/verification/wrapper-cdx-e351628e/`.
+
 ### Signed Termux MCP bundle 80
 
 The [Termux MCP release](https://github.com/humtr/codex/releases/tag/termux-mcp)
