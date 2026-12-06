@@ -129,10 +129,10 @@ scenario has passed. See CURRENT for exact receipts.
   can reject ambiguous state. An executable swap does not prove an upstream
   update completed, nor does a changed generation authorize reverting the
   executable without receipt reconciliation.
-- Doctor inspects installed state and shared-home bindings without recovering
-  journals, creating links, or merging logs. It uses an ephemeral directory under
-  `$TMPDIR` for diagnostic runtime preparation and preserves `$HOME`,
-  `$CODEX_HOME`, `$CODEX_SHARED_HOME`, and `$PREFIX`.
+- `codex update --verify` checks installed activation state, generation
+  metadata, and asset digests. It runs a candidate probe in a disposable
+  home under `$TMPDIR`. Journal recovery, link creation, and installed
+  configuration writes are outside this read-only path.
 - `codex doctor --json` uses the upstream JSON contract. The offline Wrapper
   verification result belongs to `codex update --verify --json`.
 

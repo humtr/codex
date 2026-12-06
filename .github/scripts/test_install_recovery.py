@@ -87,13 +87,7 @@ if [ "${1:-}" = update ] && [ "${2:-}" = --upstream ]; then
   echo "$$" > "$HOME/updater-pid"
   : > "$HOME/update-started"
   mode=$(cat "$HOME/mode")
-  if [ "$mode" = fail ]; then
-    retries=0
-    while [ ! -f "$PREFIX/bin/.codex-install.lock/updater" ] && [ "$retries" -lt 150 ]; do
-      sleep 0.02; retries=$((retries+1))
-    done
-    exit 57
-  fi
+  if [ "$mode" = fail ]; then exit 57; fi
   if [ "$mode" = block ]; then
     x=0
     while [ ! -f "$HOME/release-updater" ] && [ "$x" -lt 200 ]; do
@@ -490,9 +484,7 @@ exit 22
         (self.home / "mode").write_text("commit-block")
         p = self.launch("--version", "0.169.0")
         self.await_marker("activation-committed")
-        # A very fast child can commit activation before the parent publishes
-        # its updater receipt. That ambiguous interval must fail closed, not be
-        # mistaken for the quiescent, durably admitted recovery case here.
+        # Capture the receipt so recovery can check the same admitted updater.
         receipt = self.await_updater_receipt()
         self.interrupt(p)
         r = self.recover()
@@ -564,6 +556,41 @@ exit 22
         r = self.run_install("--version", "0.169.0")
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse((self.prefix / "bin/codex").exists())
+        self.assertFalse(self.has_lock())
+
+    @unittest.skipUnless(IS_ANDROID_LINKER, "requires real Android linker branch")
+    def test_instant_updater_failure_restores_and_leaves_recovery_clear(self):
+        header, script = self.new.read_text().split("\n", 1)
+        self.new.write_text(header + '\nif [ "$1 $2" = "update --upstream" ]; then exit 57; fi\n' + script)
+        result = self.run_install()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("upstream updater exited with status 57", result.stderr)
+        self.assertIn("restored verified previous executable", result.stdout)
+        self.assertNotIn('"qualified"', result.stdout)
+        self.assertTrue(self.old_bytes())
+        self.assertFalse(self.has_lock())
+        self.assertFalse(list((self.prefix / "bin").glob(".codex.previous.*")))
+        recovery = self.recover()
+        self.assertEqual(recovery.returncode, 0, recovery.stderr)
+        self.assertTrue(self.old_bytes())
+
+    @unittest.skipUnless(IS_ANDROID_LINKER, "requires real Android linker branch")
+    def test_updater_starts_with_its_own_process_identity_durably_recorded(self):
+        header, script = self.new.read_text().split("\n", 1)
+        check = r'''
+if [ "$1 $2" = "update --upstream" ]; then
+  receipt="$PREFIX/bin/.codex-install.lock/updater"
+  expected=$(awk -v pid="$$" '
+    { sub(/^.*[)] /, ""); printf "pid=%s\nstart=%s\npgid=%s", pid, $20, $3 }
+  ' "/proc/$$/stat")
+  [ "$(cat "$receipt")" = "$expected" ] || exit 58
+  exit 57
+fi
+'''
+        self.new.write_text(header + check + script)
+        result = self.run_install()
+        self.assertIn("upstream updater exited with status 57", result.stderr)
+        self.assertTrue(self.old_bytes())
         self.assertFalse(self.has_lock())
 
     def test_i14_skip_upstream(self):

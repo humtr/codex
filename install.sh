@@ -462,18 +462,18 @@ advertises_verify() {
 
 qualified_generation_status() {
   [ -z "$upstream_version" ] || set -- "$@" --upstream-version "$upstream_version"
-  "$dest_bin" update --verify "$@" --json
+  "$dest_bin" update --verify "$@" --json >/dev/null 2>&1
 }
 
 # Only recovery of an exact previously staged executable can use the old CLI.
 qualified_recovered_activation() {
-  recovery_help=$("$dest_bin" update --help) || return 1
+  recovery_help=$("$dest_bin" update --help 2>/dev/null) || return 1
   if advertises_verify "$recovery_help"; then
     qualified_generation_status --wrapper-sha256 "$candidate_sha"
   else
     set -- --wrapper-sha256 "$candidate_sha"
     [ -z "$upstream_version" ] || set -- "$@" --upstream-version "$upstream_version"
-    "$dest_bin" wrapper status --verify "$@" --json
+    "$dest_bin" wrapper status --verify "$@" --json >/dev/null 2>&1
   fi
 }
 
@@ -1962,7 +1962,7 @@ chmod 0755 "$staged_tmp"
 install_sync "$staged_tmp"
 install_sync "$dest_dir"
 
-if staged_help=$("$staged_tmp" update --help); then
+if staged_help=$("$staged_tmp" update --help 2>/dev/null); then
   advertises_verify "$staged_help" ||
     fail 'staged codex wrapper does not advertise update --verify'
 else
@@ -2020,30 +2020,43 @@ elif [ -x /system/bin/linker64 ]; then
       fail 'activation changed before updater admission'
     updater_launched=1
     write_install_phase updating
-    update_group=0
     set -- "$dest_bin" update --upstream
     [ -z "$upstream_version" ] || set -- "$@" --version "$upstream_version"
+
+    # Keep setsid in the installer job's group until it creates its session,
+    # so it can exec in place and wait observes the actual updater.
+    set +m
+    updater_session=''
     if command -v setsid >/dev/null 2>&1; then
-      setsid "$@" &
-      updater_pid=$!
-      observed_group=0
-      retries=0
-      while [ "$retries" -lt 30 ]; do
-        observed_group=$(sed 's/^.*) //' "/proc/$updater_pid/stat" 2>/dev/null | awk '{print $3}')
-        [ "$observed_group" != "$updater_pid" ] || break
-        retries=$((retries+1))
-        sleep 0.01
-      done
-      if [ "$observed_group" = "$updater_pid" ]; then update_group=$updater_pid; fi
-    else
-      "$@" &
-      updater_pid=$!
+      updater_session=setsid
     fi
-    updater_start=$(proc_start_ticks "$updater_pid" || :)
-    if [ -z "$updater_start" ]; then updater_start=0; fi
-    printf 'pid=%s\nstart=%s\npgid=%s\n' "$updater_pid" "$updater_start" "$update_group" > "$install_lock/updater.next"
-    publish_install_file "$install_lock/updater.next" "$install_lock/updater"
-    if wait "$updater_pid"; then
+    updater_script=$(cat <<'UPDATER'
+lock=$1
+isolated=$2
+shift 2
+identity=$(awk -v pid="$$" -v isolated="$isolated" '
+  {
+    sub(/^.*[)] /, "")
+    if (NF >= 20 && $20 ~ /^[1-9][0-9]*$/ &&
+        (isolated == "" || ($3 == pid && $4 == pid))) {
+      printf "pid=%s\nstart=%s\npgid=%s\n", pid, $20, isolated == "" ? 0 : $3
+    }
+  }
+' "/proc/$$/stat")
+if [ -z "$identity" ]; then
+  printf '%s\n' 'codex install: cannot establish updater process identity' >&2
+  exit 1
+fi
+# Publish the identity of this same process before it can mutate activation.
+printf '%s\n' "$identity" > "$lock/updater.next"
+sync "$lock/updater.next"
+mv -f "$lock/updater.next" "$lock/updater"
+sync "$lock"
+exec "$@"
+UPDATER
+    )
+    ${updater_session:+"$updater_session"} sh -ec "$updater_script" codex-install "$install_lock" "$updater_session" "$@" &
+    if wait "$!"; then
       write_install_phase updated
     else
       result=$?

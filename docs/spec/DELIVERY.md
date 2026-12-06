@@ -418,6 +418,11 @@ install.sh --prefix <DIR> --recover
     and verifies the resulting activation via `codex update --verify
     --wrapper-sha256 <candidate_sha>` (and `--upstream-version` if requested).
   - Any other verification status stops the install before launching an updater.
+- With `setsid`, the updater session leader durably records its own PID,
+  process start time, and group before it execs the updater. An updater that
+  exits immediately therefore leaves the identity needed for reconciliation.
+  Without an independent group, same-boot restoration after updater admission
+  remains blocked.
 - After updater admission, a caught failure may restore the previous executable
   only after proving updater and group quiescence from the recorded receipt and
   confirming the original state digest. Otherwise the candidate, backup and

@@ -441,16 +441,7 @@ jobs:
             cp "$(command -v "$tool")" "$prefix/bin/$tool"
           done
           # Bootstrap must reach curl and fail deterministically, offline.
-          cat > "$prefix/bin/curl" <<'SH'
-          #!/bin/sh
-          : > "$HOME/../curl-invoked"
-          n=0
-          while [ ! -f "$PREFIX/bin/.codex-install.lock/updater" ] && [ "$n" -lt 150 ]; do
-            n=$((n+1))
-            sleep 0.02
-          done
-          exit 57
-          SH
+          printf '#!/bin/sh\n: > "%s"\nexit 57\n' "$recovery/curl-invoked" > "$prefix/bin/curl"
           chmod 0755 "$prefix/bin/curl"
           printf '%s\n' '#!/bin/sh' 'echo ORIGINAL_WRAPPER' > "$prefix/bin/codex"
           chmod 0755 "$prefix/bin/codex"

@@ -232,7 +232,8 @@ fn inspect_daemon_socket(paths: &ExtPaths, target: &ProfileTarget) -> (String, O
         .ok()
         .and_then(|stream| {
             let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-            let mut size = std::mem::size_of_val(&credentials) as libc::socklen_t;
+            let credential_size = std::mem::size_of_val(&credentials) as libc::socklen_t;
+            let mut size = credential_size;
             // SO_PEERCRED provides the kernel identity of this socket's listener.
             let result = unsafe {
                 libc::getsockopt(
@@ -243,7 +244,10 @@ fn inspect_daemon_socket(paths: &ExtPaths, target: &ProfileTarget) -> (String, O
                     &mut size,
                 )
             };
-            (result == 0 && credentials.uid == current_uid() && credentials.pid > 0)
+            (result == 0
+                && size == credential_size
+                && credentials.uid == current_uid()
+                && credentials.pid > 0)
                 .then_some(credentials.pid as u32)
         });
     (
