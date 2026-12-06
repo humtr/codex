@@ -58,13 +58,13 @@ pub enum AssembledContent {
 }
 
 impl AssembledContent {
-    fn phase(&self, state: ContentState) -> &str {
+    fn phase(&self, state: ContentState) -> Option<&'static str> {
         match self {
-            Self::ReasoningSummary(_) => "",
-            Self::Commentary(_) => "commentary",
-            Self::PartialAnswer(_) => "partial_answer",
-            Self::Answer(_) if state != ContentState::Committed => "partial_answer",
-            Self::Answer(_) => "final_answer",
+            Self::ReasoningSummary(_) => None,
+            Self::Commentary(_) => Some("commentary"),
+            Self::PartialAnswer(_) if state == ContentState::Committed => Some("partial_answer"),
+            Self::Answer(_) if state == ContentState::Committed => Some("final_answer"),
+            Self::PartialAnswer(_) | Self::Answer(_) => None,
         }
     }
     fn text(&self) -> &str {
@@ -82,8 +82,9 @@ pub struct AssembledItem {
     pub id: String,
     pub state: ContentState,
     pub content: AssembledContent,
-    // Latest snapshot represented by the sequential encoder, possibly open.
-    pub emitted: bool,
+    // Last closed wire part for this source; its text and phase live only
+    // in the encoder. Active parts are identified by OpenTextItem.part_id.
+    represented: Option<(usize, usize)>,
 }
 
 const MAX_FINAL_ANSWER_BYTES: usize = 1024 * 1024;
@@ -121,13 +122,6 @@ impl TurnAssembly {
             StreamItemKind::Answer => AssembledContent::Answer(text),
         };
         if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
-            // A closure or duplicate does not repeat an already published
-            // snapshot. A real change of phase needs a new wire item.
-            if item.content.text() != content.text()
-                || item.content.phase(item.state) != content.phase(state)
-            {
-                item.emitted = false;
-            }
             item.state = state;
             item.content = content;
         } else {
@@ -135,7 +129,7 @@ impl TurnAssembly {
                 id,
                 state,
                 content,
-                emitted: false,
+                represented: None,
             });
         }
     }
@@ -182,8 +176,8 @@ impl TurnAssembly {
             ));
         }
         // The Page Driver already normalized the latest public snapshots.
-        // Keep their supplied order, and retain only exact emission marks;
-        // completed wire segments belong to the encoder, not this projection.
+        // Keep their supplied order and the last represented position of
+        // each surviving source. Closed wire parts belong to the encoder.
         let prior = std::mem::take(&mut self.items);
         if let Some(items) = driver_res["items"].as_array() {
             for entry in items {
@@ -215,12 +209,10 @@ impl TurnAssembly {
                     ContentState::Committed,
                 );
                 if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
-                    item.emitted = prior.iter().any(|old| {
-                        old.id == id
-                            && old.emitted
-                            && old.content.text() == item.content.text()
-                            && old.content.phase(old.state) == item.content.phase(item.state)
-                    });
+                    item.represented = prior
+                        .iter()
+                        .find(|old| old.id == id)
+                        .and_then(|old| old.represented);
                 }
             }
         }
@@ -372,47 +364,78 @@ impl ResponsesEncoder {
         }
     }
 
-    fn complete_part(&mut self, frames: &mut Vec<Value>) {
+    fn same_family(item: &Value, reasoning: bool, phase: Option<&str>) -> bool {
+        (item["type"] == "reasoning") == reasoning
+            && (reasoning || (item["phase"] == "commentary") == (phase == Some("commentary")))
+    }
+
+    fn matches_representation(
+        &self,
+        (index, part): (usize, usize),
+        reasoning: bool,
+        phase: Option<&str>,
+        text: &str,
+    ) -> bool {
+        let item = self.completed_output.get(index).or_else(|| {
+            (index == self.completed_output.len())
+                .then(|| self.open.as_ref().map(|open| &open.item))
+                .flatten()
+        });
+        item.is_some_and(|item| {
+            Self::same_family(item, reasoning, phase)
+                && (reasoning || phase.is_none() || item["phase"].as_str() == phase)
+                && item[if reasoning { "summary" } else { "content" }][part]["text"] == text
+        })
+    }
+
+    fn complete_part(
+        &mut self,
+        assembly: &mut TurnAssembly,
+        frames: &mut Vec<Value>,
+        qualified_phase: Option<&str>,
+    ) {
         let index = self.completed_output.len();
         let open = self.open.as_mut().unwrap();
         let part = open.part(&open.text);
         frames.push(open.frame(index, "done", "text", json!(open.text)));
         frames.push(open.frame(index, "done", "part", part.clone()));
         let key = open.part_key();
-        open.item[key].as_array_mut().unwrap().push(part);
-        open.part_id = None;
+        let parts = open.item[key].as_array_mut().unwrap();
+        let position = (index, parts.len());
+        parts.push(part);
+        let source = open.part_id.take().unwrap();
+        if let Some(item) = assembly.items.iter_mut().find(|item| item.id == source) {
+            item.represented = Some(position);
+        }
         open.text.clear();
         if !open.reasoning() {
+            if open.item.get("phase").is_none() {
+                open.item["phase"] = json!(qualified_phase.unwrap_or("partial_answer"));
+            }
             self.close_open(frames);
         }
     }
 
     pub fn flush_ready(&mut self, assembly: &mut TurnAssembly) -> Vec<Value> {
         let mut frames = vec![];
-        // A withdrawn source or a buffered reclassification cannot append
-        // more bytes to its previously open item.
+        // A withdrawn source or buffered revision cannot extend an open part.
         if let Some(id) = self.open.as_ref().and_then(|open| open.part_id.as_ref()) {
             if !assembly
                 .items
                 .iter()
                 .any(|item| &item.id == id && item.state != ContentState::Mutable)
             {
-                self.complete_part(&mut frames);
+                self.complete_part(assembly, &mut frames, None);
             }
         }
-        for item in &mut assembly.items {
+        for item_index in 0..assembly.items.len() {
+            let item = &assembly.items[item_index];
             if item.state == ContentState::Mutable {
                 continue;
             }
             let phase = item.content.phase(item.state);
-            let reasoning = phase.is_empty();
+            let reasoning = matches!(item.content, AssembledContent::ReasoningSummary(_));
             let committed = item.state == ContentState::Committed;
-            if item.emitted
-                && !(committed
-                    && self.open.as_ref().and_then(|open| open.part_id.as_ref()) == Some(&item.id))
-            {
-                continue;
-            }
             let text = item.content.text();
             let rendered = if reasoning || assembly.preserve_text {
                 text.to_owned()
@@ -421,20 +444,31 @@ impl ResponsesEncoder {
             } else {
                 crate::presentation::render_stream_prefix(text)
             };
+            let active_source =
+                self.open.as_ref().and_then(|open| open.part_id.as_ref()) == Some(&item.id);
             if rendered.is_empty() {
-                if self.open.as_ref().and_then(|o| o.part_id.as_ref()) == Some(&item.id) {
-                    self.complete_part(&mut frames);
+                if active_source {
+                    self.complete_part(assembly, &mut frames, None);
                 }
-                item.emitted = committed;
+                continue;
+            }
+            // Decide whether this candidate needs any bytes before interrupting
+            // another source. Compare with the actual closed part, not raw text.
+            if !active_source
+                && item.represented.is_some_and(|position| {
+                    self.matches_representation(position, reasoning, phase, &rendered)
+                })
+            {
                 continue;
             }
             if let Some(open) = self.open.as_ref().filter(|o| o.part_id.is_some()) {
-                let same = open.part_id.as_ref() == Some(&item.id)
-                    && open.reasoning() == reasoning
-                    && (reasoning || open.item["phase"] == phase)
+                let old_phase = open.item["phase"].as_str();
+                let same = active_source
+                    && Self::same_family(&open.item, reasoning, phase)
+                    && (old_phase.is_none() || phase.is_none() || old_phase == phase)
                     && rendered.starts_with(&open.text);
                 if !same {
-                    self.complete_part(&mut frames);
+                    self.complete_part(assembly, &mut frames, None);
                 }
             }
             if self
@@ -455,11 +489,14 @@ impl ResponsesEncoder {
                     if reasoning { "rs" } else { "msg" },
                     self.id
                 );
-                let output = if reasoning {
+                let mut output = if reasoning {
                     json!({"id":id,"type":"reasoning","summary":[],"status":"in_progress"})
                 } else {
-                    json!({"id":id,"type":"message","role":"assistant","phase":phase,"content":[],"status":"in_progress"})
+                    json!({"id":id,"type":"message","role":"assistant","content":[],"status":"in_progress"})
                 };
+                if let Some(phase) = phase {
+                    output["phase"] = json!(phase);
+                }
                 let open = OpenTextItem {
                     item: output,
                     part_id: None,
@@ -474,7 +511,7 @@ impl ResponsesEncoder {
             }
             let open = self.open.as_mut().unwrap();
             if open.part_id.is_none() {
-                open.part_id = Some(item.id.clone());
+                open.part_id = Some(assembly.items[item_index].id.clone());
                 frames.push(open.frame(index, "added", "part", open.part("")));
             }
             if let Some(suffix) = rendered.strip_prefix(&open.text) {
@@ -483,9 +520,8 @@ impl ResponsesEncoder {
                     open.text = rendered;
                 }
             }
-            item.emitted = true;
             if committed {
-                self.complete_part(&mut frames);
+                self.complete_part(assembly, &mut frames, phase);
             }
         }
         frames.into_iter().map(|frame| self.stamp(frame)).collect()
@@ -499,7 +535,7 @@ impl ResponsesEncoder {
             .as_ref()
             .is_some_and(|open| open.part_id.is_some())
         {
-            self.complete_part(&mut closing);
+            self.complete_part(assembly, &mut closing, None);
         }
         self.close_open(&mut closing);
         let usage = &settled["usage"];

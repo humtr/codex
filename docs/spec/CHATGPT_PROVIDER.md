@@ -218,11 +218,17 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     and Ctrl+T supply local work history; no extra transcript store.
   - **Live streaming and final output:** Ordinary visible output streams
     through one sequential Responses encoder. Actual commentary uses
-    `commentary`, partial answer prefixes use `partial_answer`, and qualified
-    final items use `final_answer`; phases stay fixed from item-added to
-    item-done. A new source/phase or nonprefix revision closes the active item
-    before the next; the real revised snapshot may repeat a visible prefix,
-    but no fabricated correction prose or final aggregate is introduced.
+    `commentary`. Both unfinished answer kinds omit phase at item-added;
+    qualified closure assigns `partial_answer` or `final_answer` on the same
+    item when its rendered prefix is append-compatible. A genuinely emitted
+    interruption, withdrawal, nonprefix revision or incompatible authoritative
+    phase closes the active part; an unknown answer closed before qualification
+    becomes partial. Closed items are immutable. The encoder compares later
+    snapshots with the last actually represented part of that source, not raw
+    text or a global history. A real revision or later qualified final may
+    repeat a visible prefix; no fabricated correction or aggregate is added.
+    Uncommitted same-source, same-text answer snapshots do not downgrade a
+    committed Native projection.
     Preserve independently equal-text source items and meaningful observation
     order; terminal drain uses the same encoder. JSON and Control may omit
     superseded un-emitted drafts. The binding records the actual delivered

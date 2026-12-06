@@ -2383,11 +2383,13 @@
       if (!text?.trim()) return;
       if (!["answer", "partial_answer"].includes(kind)) text = truncate(text);
       const old = turn.items.get(id);
+      if (old && old.committed && !committed && old.text === text &&
+          ["answer", "partial_answer"].includes(old.kind) && ["answer", "partial_answer"].includes(kind)) return;
       if (old && old.kind === kind && old.text === text && old.committed === committed && old.streamable === streamable) return;
-      // A surviving revision belongs at its meaningful observation, not the
-      // superseded draft's slot. Mere closure of an already visible phase does not move it.
+      // Revisions and newly qualified finals retain their Native observation
+      // order in settled output, including when no draft was emitted (exact/JSON).
       if (old && (old.kind !== kind || old.text !== text ||
-          (kind === "answer" && old.committed !== committed) ||
+          (kind === "answer" && committed && !old.committed) ||
           (!old.committed && !old.streamable && (committed || streamable)))) turn.items.delete(id);
       const item = { id, kind, text, committed, streamable, sourceMessageId };
       turn.items.set(id, item);
@@ -2442,9 +2444,8 @@
               put("commentary", "commentary", text);
             } else if (msg.channel == null || msg.channel === "final") {
               const partial = msg.end_turn === false || msg.status === "finished_partial_completion";
-              // A finished native final-channel item has a stable public phase;
-              // it does not prove the request outcome. Incomplete candidates
-              // use the encoder's partial phase until a qualified closure.
+              // Unfinished answer kinds are provisional hints, not wire phases.
+              // Qualified closure fixes the public phase, not the request outcome.
               put("answer", partial ? "partial_answer" : "answer", text, committed, true);
             }
           }

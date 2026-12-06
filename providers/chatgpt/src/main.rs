@@ -1277,18 +1277,20 @@ mod tests {
             .iter()
             .filter(|(_, e)| e["type"] == "response.output_text.delta")
             .collect();
-        assert_eq!(out_deltas.len(), 3);
+        assert_eq!(out_deltas.len(), 2);
         assert_eq!(out_deltas[0].1["delta"], "Final");
         assert_eq!(out_deltas[1].1["delta"], " answer");
-        assert_eq!(out_deltas[2].1["delta"], "Final answer");
-        assert!(out_deltas[2].0 < time("response.completed"));
+        assert!(out_deltas[1].0 < time("response.completed"));
         assert_eq!(
             observed.last().unwrap().1["response"]["output"][1]["phase"],
-            "partial_answer"
+            "final_answer"
         );
         assert_eq!(
-            observed.last().unwrap().1["response"]["output"][2]["phase"],
-            "final_answer"
+            observed.last().unwrap().1["response"]["output"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
         );
         let response = &observed.last().unwrap().1["response"];
         assert!(response["usage"]["input_tokens"].as_u64().unwrap() > 0);
@@ -1579,7 +1581,17 @@ mod tests {
             config::random_hex(8).unwrap()
         ));
         for mode in [
-            "final", "normal", "revised", "empty", "partial", "exact", "stopped", "policy",
+            "final",
+            "normal",
+            "revised",
+            "uninterrupted",
+            "late-partial",
+            "interrupted-final",
+            "empty",
+            "partial",
+            "exact",
+            "stopped",
+            "policy",
             "unknown",
         ] {
             let root = root.join(mode);
@@ -1668,7 +1680,15 @@ stream_max_retries = 0
             let stderr = String::from_utf8(output.stderr).unwrap();
             let success = matches!(
                 mode,
-                "final" | "normal" | "revised" | "empty" | "partial" | "exact"
+                "final"
+                    | "normal"
+                    | "revised"
+                    | "uninterrupted"
+                    | "late-partial"
+                    | "interrupted-final"
+                    | "empty"
+                    | "partial"
+                    | "exact"
             );
             assert_eq!(
                 output.status.success(),
@@ -1711,6 +1731,9 @@ stream_max_retries = 0
                     expected_rendered.as_str(),
                     "TRAILING_PUBLIC_PROGRESS",
                 ],
+                "uninterrupted" => vec!["SINGLE_SOURCE_BEGIN END"],
+                "late-partial" => vec!["Draft", "Working", "Final"],
+                "interrupted-final" => vec!["Draft", "Working", "Draft"],
                 "partial" => vec!["PARTIAL_ONLY"],
                 "exact" => vec![
                     "EXACT_PUBLIC_PROGRESS",
@@ -1794,7 +1817,14 @@ stream_max_retries = 0
                 })
                 .collect()
         };
-        for mode in ["normal", "revised", "exact"] {
+        for mode in [
+            "normal",
+            "revised",
+            "uninterrupted",
+            "late-partial",
+            "interrupted-final",
+            "exact",
+        ] {
             let driver = fixture(mode);
             let request = |stream| {
                 let mut request = body(stream);
@@ -1828,8 +1858,16 @@ stream_max_retries = 0
                     "response.output_item.done" => {
                         let start = active.take().unwrap();
                         assert_eq!(event["output_index"], done.len());
-                        for field in ["id", "type", "phase"] {
+                        for field in ["id", "type"] {
                             assert_eq!(event["item"][field], start[field]);
+                        }
+                        if start["type"] == "message" && start.get("phase").is_none() {
+                            assert!(matches!(
+                                event["item"]["phase"].as_str(),
+                                Some("partial_answer" | "final_answer")
+                            ));
+                        } else {
+                            assert_eq!(event["item"]["phase"], start["phase"]);
                         }
                         done.push(event["item"].clone());
                     }
@@ -1855,6 +1893,29 @@ stream_max_retries = 0
                     assert_eq!(item["content"][0]["text"], text);
                 }
                 assert!(!String::from_utf8_lossy(&bytes).contains("DRAFT_NOT_EXACT"));
+            } else if matches!(mode, "uninterrupted" | "late-partial" | "interrupted-final") {
+                let expected = match mode {
+                    "uninterrupted" => vec![("final_answer", "SINGLE_SOURCE_BEGIN END")],
+                    "late-partial" => vec![
+                        ("partial_answer", "Draft"),
+                        ("commentary", "Working"),
+                        ("final_answer", "Final"),
+                    ],
+                    _ => vec![
+                        ("partial_answer", "Draft"),
+                        ("commentary", "Working"),
+                        ("final_answer", "Draft"),
+                    ],
+                };
+                assert_eq!(
+                    done.iter()
+                        .map(|item| (
+                            item["phase"].as_str().unwrap(),
+                            item["content"][0]["text"].as_str().unwrap()
+                        ))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
             } else {
                 assert_eq!(
                     done.iter()
@@ -1912,6 +1973,9 @@ stream_max_retries = 0
                     .as_array_mut()
                     .unwrap()
                     .extend(tool_progress["summary"].as_array().unwrap().iter().cloned());
+            }
+            if mode == "interrupted-final" {
+                surviving.remove(0);
             }
             assert_eq!(items.len(), surviving.len(), "{mode}: {items:?}");
             for (a, b) in items.iter().zip(surviving) {
@@ -3726,18 +3790,18 @@ stream_max_retries = 0
             ),
             ("<MemoryCite id='private'/>", "", "", "", false),
             ("<MemoryCite id='private'/>", "", "", "", true),
-            ("Draft continues", "Draft", "Draft continues", "Draft continues", true),
+            ("Draft continues", "Draft", "", "Draft continues", true),
             (
                 "Stable <box audit-panic><text>한국어 {user.secret}</text></box><MemoryCite>private citation</MemoryCite><FileCite>private file</FileCite><Cite>private source</Cite><FollowUp>private followup</FollowUp> after",
                 "Stable ",
-                "Stable ",
+                "",
                 "Stable 한국어  after",
                 true,
             ),
             (
                 "Stable <box audit-panic><b\0adge>OK</badge> <Chart content={{\n\nFollowing prose.",
                 "Stable ",
-                "Stable ",
+                "",
                 "Stable OK \n\nFollowing prose.",
                 true,
             ),
@@ -3751,7 +3815,8 @@ stream_max_retries = 0
             let driver = MockDriver::new(json!({
                 "state":"settled", "chat_id":"conv-projected", "account_id":"acct-projected",
                 "remote_head":"head-projected", "assistant_text":raw, "test_delay_ms":5,
-                "test_snapshots":snapshots
+                "test_snapshots":snapshots,
+                "items":[{"id":"draft","kind":"answer","text":raw}]
             }));
             let threads = Arc::new(crate::responses::ResponseThreadMap::default());
             let response = crate::responses::handle_responses_with_metadata(
@@ -3799,11 +3864,11 @@ stream_max_retries = 0
                 assert_eq!(completed["response"]["output"], json!(done));
                 if snapshot == "Draft" {
                     let added: Vec<_> = events.iter().filter(|event| event["type"] == "response.output_item.added").collect();
-                    assert_eq!(added.len(), 2);
-                    assert_eq!(added[0]["item"]["phase"], "partial_answer");
-                    assert_eq!(added[1]["item"]["phase"], "final_answer");
+                    assert_eq!(added.len(), 1);
+                    assert!(added[0]["item"].get("phase").is_none());
+                    assert_eq!(done[0]["phase"], "final_answer");
                     let deltas: Vec<_> = events.iter().filter(|event| event["type"] == "response.output_text.delta").map(|event| event["delta"].as_str().unwrap()).collect();
-                    assert_eq!(deltas, ["Draft", " continues", "Draft continues"]);
+                    assert_eq!(deltas, ["Draft", " continues"]);
                 }
                 completed["response"].clone()
             } else {

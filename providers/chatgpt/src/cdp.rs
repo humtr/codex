@@ -192,16 +192,14 @@ impl LaneSender {
                                 item_id,
                                 item_kind,
                                 text,
-                                committed,
                                 streamable,
+                                ..
                             },
                         ) => {
                             old_id == item_id
                                 && old_kind == item_kind
                                 && (!old_streamable
-                                    || (*streamable
-                                        && text.starts_with(old_text.as_str())
-                                        && !(*old_kind == StreamItemKind::Answer && *committed)))
+                                    || (*streamable && text.starts_with(old_text.as_str())))
                         }
                         (
                             StreamEvent::ItemUpsert {
@@ -990,6 +988,39 @@ mod tests {
             matches!(rx.try_recv(), Ok(StreamEvent::ItemUpsert {text, streamable: true, ..}) if text == "different")
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn lane_coalesces_unseen_same_kind_answer_closure_without_crossing_progress() {
+        for kind in [StreamItemKind::Answer, StreamItemKind::PartialAnswer] {
+            let (tx, mut rx) = lane_channel();
+            let upsert = |text: &str, committed| StreamEvent::ItemUpsert {
+                item_id: "answer:a".into(),
+                item_kind: kind,
+                text: text.into(),
+                committed,
+                streamable: true,
+            };
+            let draft = upsert("Draft", false);
+            let final_item = upsert("Draft continues", true);
+            assert!(tx.send_nonblocking(draft.clone()));
+            assert!(tx.send_nonblocking(final_item.clone()));
+            assert_eq!(rx.try_recv().unwrap(), final_item);
+            assert!(rx.try_recv().is_err());
+            let progress = StreamEvent::ItemUpsert {
+                item_id: "commentary:t".into(),
+                item_kind: StreamItemKind::Commentary,
+                text: "Working".into(),
+                committed: true,
+                streamable: false,
+            };
+            for event in [&draft, &progress, &final_item] {
+                assert!(tx.send_nonblocking(event.clone()));
+            }
+            for event in [draft, progress, final_item] {
+                assert_eq!(rx.try_recv().unwrap(), event);
+            }
+        }
     }
 
     #[test]

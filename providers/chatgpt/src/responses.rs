@@ -1103,9 +1103,7 @@ mod tests {
         let output = response["output"].as_array().unwrap();
         assert_eq!(output.last().unwrap()["phase"], "final_answer");
         assert_eq!(output.last().unwrap()["content"][0]["text"], expected);
-        assert!(output[..output.len() - 1]
-            .iter()
-            .all(|i| i["phase"] == "partial_answer"));
+        assert_eq!(output.len(), 1, "{output:?}");
         assert_sequential_messages(&frames, &response);
         let mut nonstream = TurnAssembly::default();
         nonstream.reconcile_settled(&settled).unwrap();
@@ -1142,7 +1140,14 @@ mod tests {
                 "response.content_part.done" => assert_eq!(frame["part"]["text"], delta),
                 "response.output_item.done" => {
                     assert_eq!(Some(&frame["item"]["id"]), active.as_ref());
-                    assert_eq!(frame["item"]["phase"], phase);
+                    if phase.is_null() {
+                        assert!(matches!(
+                            frame["item"]["phase"].as_str(),
+                            Some("partial_answer" | "final_answer")
+                        ));
+                    } else {
+                        assert_eq!(frame["item"]["phase"], phase);
+                    }
                     assert_eq!(frame["item"]["content"][0]["text"], delta);
                     assert_eq!(frame["item"], response["output"][next_index]);
                     active = None;
@@ -1271,6 +1276,260 @@ mod tests {
         assert_eq!(items[2]["content"][0]["text"], "Provisional extended");
         assert_eq!(items[3]["phase"], "final_answer");
         assert_eq!(items[3]["content"][0]["text"], "Authoritative final");
+    }
+
+    #[test]
+    fn answer_phase_is_resolved_once_and_closed_parts_are_not_replayed() {
+        use ContentState::{Committed, Streaming};
+        use StreamItemKind::{Answer, Commentary, PartialAnswer};
+        let a = |kind, text: &'static str, state| ("a", kind, text, state);
+        let t = ("t", Commentary, "Working", Committed);
+        let b = ("b", Answer, "Final", Committed);
+        let cases = [
+            (
+                vec![
+                    a(PartialAnswer, "Draft", Streaming),
+                    a(Answer, "Draft continues", Streaming),
+                ],
+                vec![("a", "answer", "Draft continues")],
+                vec![("final_answer", "Draft continues")],
+            ),
+            (
+                vec![
+                    a(Answer, "Draft", Streaming),
+                    t,
+                    b,
+                    a(PartialAnswer, "Draft", Committed),
+                ],
+                vec![
+                    ("a", "partial_answer", "Draft"),
+                    ("t", "commentary", "Working"),
+                    ("b", "answer", "Final"),
+                ],
+                vec![
+                    ("partial_answer", "Draft"),
+                    ("commentary", "Working"),
+                    ("final_answer", "Final"),
+                ],
+            ),
+            (
+                vec![
+                    a(PartialAnswer, "Draft", Streaming),
+                    t,
+                    a(PartialAnswer, "Draft", Committed),
+                ],
+                vec![
+                    ("a", "partial_answer", "Draft"),
+                    ("t", "commentary", "Working"),
+                ],
+                vec![("partial_answer", "Draft"), ("commentary", "Working")],
+            ),
+            (
+                vec![
+                    a(Answer, "Draft", Streaming),
+                    t,
+                    a(Answer, "Draft", Committed),
+                ],
+                vec![("t", "commentary", "Working"), ("a", "answer", "Draft")],
+                vec![
+                    ("partial_answer", "Draft"),
+                    ("commentary", "Working"),
+                    ("final_answer", "Draft"),
+                ],
+            ),
+            (
+                vec![
+                    a(Answer, "Draft", Streaming),
+                    t,
+                    a(Answer, "Draft continues", Committed),
+                ],
+                vec![
+                    ("t", "commentary", "Working"),
+                    ("a", "answer", "Draft continues"),
+                ],
+                vec![
+                    ("partial_answer", "Draft"),
+                    ("commentary", "Working"),
+                    ("final_answer", "Draft continues"),
+                ],
+            ),
+            (
+                vec![
+                    a(Answer, "X", Streaming),
+                    t,
+                    a(Answer, "Y", Streaming),
+                    a(Answer, "X", Committed),
+                ],
+                vec![("t", "commentary", "Working"), ("a", "answer", "X")],
+                vec![
+                    ("partial_answer", "X"),
+                    ("commentary", "Working"),
+                    ("partial_answer", "Y"),
+                    ("final_answer", "X"),
+                ],
+            ),
+            (
+                vec![
+                    a(Answer, "Same", Committed),
+                    a(Answer, "Same", Streaming),
+                    a(Answer, "Same", Committed),
+                    a(PartialAnswer, "Same", Committed),
+                ],
+                vec![("a", "partial_answer", "Same"), ("b", "answer", "Same")],
+                vec![
+                    ("final_answer", "Same"),
+                    ("partial_answer", "Same"),
+                    ("final_answer", "Same"),
+                ],
+            ),
+            (
+                vec![
+                    a(Answer, "Draft", Streaming),
+                    (
+                        "hidden",
+                        Commentary,
+                        "<MemoryCite id='private'/>",
+                        Committed,
+                    ),
+                    a(Answer, "Draft continues", Committed),
+                ],
+                vec![
+                    ("hidden", "commentary", "<MemoryCite id='private'/>"),
+                    ("a", "answer", "Draft continues"),
+                ],
+                vec![("final_answer", "Draft continues")],
+            ),
+        ];
+        for (updates, settled, expected) in cases {
+            let mut assembly = TurnAssembly::default();
+            let mut enc = ResponsesEncoder::new("resp_a61".into(), "model".into());
+            let mut frames = enc.start();
+            for (id, kind, text, state) in updates {
+                assembly.upsert_text(id.into(), kind, text.into(), state);
+                frames.extend(enc.flush_ready(&mut assembly));
+            }
+            let settled = json!({"state":"settled", "items":settled.into_iter().map(|(id,kind,text)| json!({"id":id,"kind":kind,"text":text})).collect::<Vec<_>>()});
+            assembly.reconcile_settled(&settled).unwrap();
+            let (tail, response) = enc.finish(&mut assembly, &settled);
+            frames.extend(tail);
+            let actual = response["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    (
+                        item["phase"].as_str().unwrap(),
+                        item["content"][0]["text"].as_str().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{frames:?}");
+            assert_sequential_messages(&frames, &response);
+        }
+    }
+
+    #[test]
+    fn grouped_reasoning_part_references_survive_item_close_and_withdrawal() {
+        use ContentState::{Committed, Streaming};
+        use StreamItemKind::{Answer, ReasoningSummary};
+        let mut assembly = TurnAssembly::default();
+        let mut enc = ResponsesEncoder::new("resp_parts".into(), "model".into());
+        let mut frames = enc.start();
+        for (id, kind, text, state) in [
+            ("r1", ReasoningSummary, "one", Committed),
+            ("r2", ReasoningSummary, "two", Committed),
+            ("r1", ReasoningSummary, "one", Committed),
+            ("a", Answer, "draft", Streaming),
+            ("r2", ReasoningSummary, "two", Committed),
+        ] {
+            assembly.upsert_text(id.into(), kind, text.into(), state);
+            frames.extend(enc.flush_ready(&mut assembly));
+        }
+        assembly.apply_event(StreamEvent::ItemRemove {
+            item_id: "r1".into(),
+        });
+        frames.extend(enc.flush_ready(&mut assembly));
+        assembly.upsert_text("r1".into(), ReasoningSummary, "one".into(), Committed);
+        frames.extend(enc.flush_ready(&mut assembly));
+        let settled = json!({"state":"settled","items":[
+            {"id":"r2","kind":"reasoning_summary","text":"two"},
+            {"id":"r1","kind":"reasoning_summary","text":"one"},
+            {"id":"a","kind":"answer","text":"draft"}
+        ]});
+        assembly.reconcile_settled(&settled).unwrap();
+        let (tail, response) = enc.finish(&mut assembly, &settled);
+        frames.extend(tail);
+        let output = response["output"].as_array().unwrap();
+        assert_eq!(output.len(), 4, "{output:?}");
+        assert_eq!(
+            output[0]["summary"],
+            json!([
+                {"type":"summary_text","text":"one"}, {"type":"summary_text","text":"two"}
+            ])
+        );
+        assert_eq!(output[1]["phase"], "partial_answer");
+        assert_eq!(
+            output[2]["summary"],
+            json!([{"type":"summary_text","text":"one"}])
+        );
+        assert_eq!(output[3]["phase"], "final_answer");
+        let mut active = None;
+        let mut done = 0;
+        for (seq, frame) in frames.iter().enumerate() {
+            assert_eq!(frame["sequence_number"], seq);
+            match frame["type"].as_str().unwrap() {
+                "response.output_item.added" => {
+                    assert!(active.is_none());
+                    assert_eq!(frame["output_index"], done);
+                    active = Some(frame["item"]["id"].clone());
+                }
+                "response.output_item.done" => {
+                    assert_eq!(active.take().unwrap(), frame["item"]["id"]);
+                    assert_eq!(frame["item"], output[done]);
+                    done += 1;
+                }
+                _ if frame.get("item_id").is_some() => {
+                    assert_eq!(Some(&frame["item_id"]), active.as_ref());
+                    assert_eq!(frame["output_index"], done);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(done, 4);
+        assert!(active.is_none());
+    }
+
+    #[test]
+    fn qualification_compares_rendered_bytes_even_when_raw_text_is_unchanged() {
+        let raw = "Stable <box audit-panic><text>한국어 {user.secret}</text></box> after";
+        let prefix = crate::presentation::render_stream_prefix(raw);
+        let final_text = crate::presentation::render_for_codex_tui(raw);
+        assert!(!prefix.is_empty() && final_text.starts_with(&prefix) && prefix != final_text);
+        let mut assembly = TurnAssembly::default();
+        let mut enc = ResponsesEncoder::new("resp_render".into(), "model".into());
+        let mut frames = enc.start();
+        assembly.upsert_text(
+            "a".into(),
+            StreamItemKind::PartialAnswer,
+            raw.into(),
+            ContentState::Streaming,
+        );
+        frames.extend(enc.flush_ready(&mut assembly));
+        let settled = json!({"state":"settled","items":[{"id":"a","kind":"answer","text":raw}]});
+        assembly.reconcile_settled(&settled).unwrap();
+        let (tail, response) = enc.finish(&mut assembly, &settled);
+        frames.extend(tail);
+        assert_eq!(response["output"].as_array().unwrap().len(), 1);
+        assert_eq!(response["output"][0]["content"][0]["text"], final_text);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["type"] == "response.output_text.delta")
+                .map(|f| f["delta"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [prefix.as_str(), final_text.strip_prefix(&prefix).unwrap()]
+        );
+        assert_sequential_messages(&frames, &response);
     }
 
     #[test]

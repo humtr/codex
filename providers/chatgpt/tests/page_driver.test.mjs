@@ -5190,7 +5190,7 @@ function latestPublicEvents(events) {
     if(e.kind==="item_upsert") {
       const old=latest.get(e.item_id);
       if(old && (old.item_kind!==e.item_kind || old.text!==e.text ||
-        (e.item_kind==="answer" && old.committed!==e.committed) ||
+        (e.item_kind==="answer" && e.committed && !old.committed) ||
         (!old.committed && !old.streamable && (e.committed || e.streamable)))) latest.delete(e.item_id);
       latest.set(e.item_id,e);
     } else if(e.kind==="item_remove") latest.delete(e.item_id);
@@ -5611,6 +5611,8 @@ test("VA settled revisions retain meaningful positions, not duplicate or closure
     ["duplicate after trailing progress",[a,b,a],[final,progress]],
     ["same text explicit phase change",[draft,b,a,c,a],[progress,final,trailing]],
     ["same kind final closure",[{...a,status:"in_progress"},b,a,c],[progress,final,trailing]],
+    ["stale unfinished hint",[a,b,draft,c],[final,progress,trailing]],
+    ["stale same kind",[a,b,{...a,status:"in_progress"},c],[final,progress,trailing]],
     ["nonprefix revision",[a,b,changed,c,changed],[progress,revised,trailing]],
     ["reclassified and restored",[draft,b,asCommentary,c,a],[progress,trailing,final]],
     ["hidden then restored",[a,b,hidden,c,a],[progress,trailing,final]],
@@ -5629,7 +5631,7 @@ test("VA settled revisions retain meaningful positions, not duplicate or closure
       assert.ok(!h.perUpdate.flat().some(e=>e.kind==="item_upsert"&&["answer","partial_answer"].includes(e.item_kind)),label);
       assert.deepEqual(h.events.filter(e=>e.kind==="item_upsert"&&e.item_kind==="answer").map(e=>[e.item_id,e.item_kind,e.text]),expected.filter(i=>i[1]==="answer"),label);
     }
-    for(let i=1;i<updates.length;i++) if(updates[i]===updates[i-1] || (label==="duplicate after trailing progress"&&i===2))
+    for(let i=1;i<updates.length;i++) if(updates[i]===updates[i-1] || ((label==="duplicate after trailing progress"||label.startsWith("stale "))&&i===2))
       assert.ok(!h.perUpdate[i].some(e=>e.kind==="item_upsert"),label);
   }
 });
@@ -6203,7 +6205,7 @@ test("native Core echoes a submitted developer as hidden system input", async ()
 test("A5 native callback fixture for official Responses consumer", async () => {
   const external=process.env.TERMUX_TEST_A5_SEND;
   const input=external?JSON.parse(external):null;
-  const modes=input?[input.mode]:["normal","final","revised","empty","partial","exact","stopped","policy","unknown","conflict"];
+  const modes=input?[input.mode]:["normal","final","revised","uninterrupted","late-partial","interrupted-final","empty","partial","exact","stopped","policy","unknown","conflict"];
   for (const mode of modes) {
     const chat="chat-native-1", account=input?.params.expected_account_id || "acct-native-1";
     const reads=[];
@@ -6235,6 +6237,14 @@ test("A5 native callback fixture for official Responses consumer", async () => {
           pair(deliveryMessage("hidden",{channel:"analysis",metadata:{is_visually_hidden_from_conversation:true},content:{content_type:"text",parts:["FIXTURE_PRIVATE_ANALYSIS"]}}));
           pair(deliveryMessage(mode==="revised"?"draft":"final",{end_turn:true,content:{content_type:"text",parts:['VISIBLE_FIXTURE_ANSWER <badge color="success">Ready</badge> `Vec<T>`']}}));
           if(mode!=="final")independent(deliveryMessage("trailing",{channel:"commentary",end_turn:false,content:{content_type:"text",parts:["TRAILING_PUBLIC_PROGRESS"]}}));
+        } else if (mode==="uninterrupted") {
+          pair(deliveryMessage("single",{status:"in_progress",end_turn:false,content:{content_type:"text",parts:["SINGLE_SOURCE_BEGIN"]}}));
+          pair(deliveryMessage("single",{status:"in_progress",end_turn:false,content:{content_type:"text",parts:["SINGLE_SOURCE_BEGIN END"]}}));
+          pair(deliveryMessage("single",{end_turn:true,content:{content_type:"text",parts:["SINGLE_SOURCE_BEGIN END"]}}));
+        } else if (mode==="late-partial" || mode==="interrupted-final") {
+          pair(deliveryMessage("late-a",{status:"in_progress",end_turn:true,content:{content_type:"text",parts:["Draft"]}}));
+          pair(deliveryMessage("late-t",{channel:"commentary",end_turn:false,content:{content_type:"text",parts:["Working"]}}));
+          pair(deliveryMessage(mode==="late-partial"?"late-b":"late-a",{end_turn:true,content:{content_type:"text",parts:[mode==="late-partial"?"Final":"Draft"]}}));
         } else if (mode==="partial") {
           pair(deliveryMessage("partial",{status:"finished_partial_completion",end_turn:false,content:{content_type:"text",parts:["PARTIAL_ONLY"]}}));
         } else if (mode==="exact") {
@@ -6282,6 +6292,25 @@ test("A5 native callback fixture for official Responses consumer", async () => {
         ["thought:summary:1","reasoning_summary"],["mcp:tool-call","reasoning_summary"],["mcp:tool-result","reasoning_summary"],
         ["commentary:progress-a","commentary"],["commentary:progress-b","commentary"],["answer:draft","answer"],["commentary:trailing","commentary"],
       ]);
+    } else if (mode==="uninterrupted") {
+      assert.deepEqual(events.map(e=>[e.item_id,e.item_kind,e.committed,e.text]),[
+        ["answer:single","partial_answer",false,"SINGLE_SOURCE_BEGIN"],
+        ["answer:single","partial_answer",false,"SINGLE_SOURCE_BEGIN END"],
+        ["answer:single","answer",true,"SINGLE_SOURCE_BEGIN END"],
+      ]);
+      assert.equal(result.assistant_text,"SINGLE_SOURCE_BEGIN END");
+    } else if (mode==="late-partial" || mode==="interrupted-final") {
+      const partial=mode==="late-partial";
+      assert.deepEqual(events.map(e=>[e.item_id,e.item_kind,e.committed]),[
+        ["answer:late-a","answer",false],
+        ["commentary:late-t","commentary",true],
+        [partial?"answer:late-b":"answer:late-a","answer",true],
+        ...(partial?[["answer:late-a","partial_answer",true]]:[]),
+      ]);
+      assert.equal(result.assistant_text,partial?"Final":"Draft");
+      assert.deepEqual(Array.from(result.items,i=>[i.id,i.kind]),partial?[
+        ["answer:late-a","partial_answer"],["commentary:late-t","commentary"],["answer:late-b","answer"],
+      ]:[["commentary:late-t","commentary"],["answer:late-a","answer"]]);
     } else if (mode==="empty" || mode==="partial") {
       assert.equal(result.output_unavailable,true);assert.equal(result.assistant_text,"");
       assert.equal(result.items.length,mode==="partial"?1:0);

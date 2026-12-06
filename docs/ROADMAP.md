@@ -344,8 +344,9 @@ one fresh start. Compare equivalent workloads.
 
 Sequences 96 and 159 shipped single-owner stream normalization, removed the
 retired tool-call route, and restored live answer prefixes alongside public
-progress. Follow-up qualification covers source-ID progress, late-progress
-interruption, final revisions, exact-output bypass and Core continuation
+progress. Follow-up qualification covers single-item answer phase resolution, source-ID
+progress, late-progress interruption without terminal replay, real revisions,
+exact-output bypass and Core continuation
 under the [Provider contract](spec/CHATGPT_PROVIDER.md). See §6 and §8 for
 integrated cases.
 
