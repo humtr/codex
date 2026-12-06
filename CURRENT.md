@@ -11,6 +11,32 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
+### Signed Termux MCP bundle 80
+
+The [Termux MCP release](https://github.com/humtr/codex/releases/tag/termux-mcp)
+publishes three distinct Android archives under one signed manifest from
+`0b2c970f`. Independent downloads matched CI and verified the pinned Ed25519
+signature, the archive and executable hashes, and static 16 KiB ELF alignment.
+The published installer updated only Codex in a disposable selection test.
+[MCP CI](https://github.com/humtr/codex/actions/runs/47585553545)
+
+The device installed Wrapper 164 and Tunnel Client 77. The existing supervisor
+restarted the three MCP workers on generation `0.1.0-0b2c970f-80` and the
+three independent tunnels on `v0.0.22-0b2c970f`. The six running executables
+matched their signed packages. The three tunnels passed `/readyz` and the
+private MCP sockets returned 1, 5 and 6 tools. The supervisor verified the
+three retained worker rollback generations. The cutover preserved 1,987 MCP
+receipts, 44 Provider binding rows and 12 other service identities. The active
+`szob` Codex session stayed up. Official upstream 0.174.0 is current and the
+Wrapper qualified its selected generation. The signed Shell binary also
+passed exact receipt replay in a disposable store. The live Codex filtered
+list and ChatGPT catalog responded after restart.
+[Wrapper CI](https://github.com/humtr/codex/actions/runs/47585553748) ·
+[Tunnel CI](https://github.com/humtr/codex/actions/runs/47585553428)
+
+Private readback and activation evidence is in
+`~/.local/state/codex/verification/mcp-bundle-0b2c970f/`.
+
 ### 2026-12-06 — Independent companion management
 
 Wrapper 163, `codex-ext` 85 and Tunnel Client 76 were published and installed
