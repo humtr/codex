@@ -34,6 +34,13 @@ pub enum StreamItemKind {
     Answer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemOrder {
+    Keep,
+    Tail,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StreamEvent {
@@ -47,6 +54,7 @@ pub enum StreamEvent {
         committed: bool,
         #[serde(default)]
         streamable: bool,
+        order: ItemOrder,
     },
     ItemRemove {
         item_id: String,
@@ -82,6 +90,34 @@ struct BindingUpdate {
     lane_id: String,
     #[serde(flatten)]
     event: BindingEvent,
+}
+
+impl BindingUpdate {
+    fn admissible(&self, payload_bytes: usize) -> bool {
+        fn bounded_id(id: &str, max: usize) -> bool {
+            !id.is_empty()
+                && id.len() <= max
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }
+        match &self.event {
+            BindingEvent::Stream(StreamEvent::ItemUpsert {
+                item_kind: StreamItemKind::Answer | StreamItemKind::PartialAnswer,
+                item_id,
+                text,
+                ..
+            }) => {
+                !text.is_empty()
+                    && text.len() <= crate::stream::MAX_FINAL_ANSWER_BYTES
+                    && bounded_id(&self.lane_id, 128)
+                    && item_id
+                        .strip_prefix("answer:")
+                        .is_some_and(|id| bounded_id(id, 256))
+            }
+            _ => payload_bytes <= 512 * 1024,
+        }
+    }
 }
 
 // One FIFO owns the order of all meaningful observations. Unpublished
@@ -157,7 +193,7 @@ pub fn lane_channel() -> (LaneSender, LaneReceiver) {
 impl LaneSender {
     /// Non-blocking enqueue: a stalled lane never backpressures the shared pipe.
     /// Coalesce only adjacent superseded snapshots, never across another source.
-    pub fn send_nonblocking(&self, event: StreamEvent) -> bool {
+    pub fn send_nonblocking(&self, mut event: StreamEvent) -> bool {
         let Ok(mut q) = self.shared.queue.lock() else {
             return false;
         };
@@ -187,6 +223,7 @@ impl LaneSender {
                                 text: old_text,
                                 committed: false,
                                 streamable: old_streamable,
+                                ..
                             },
                             StreamEvent::ItemUpsert {
                                 item_id,
@@ -214,6 +251,16 @@ impl LaneSender {
                 if supersedes {
                     let old = q.events.pop_back().unwrap();
                     q.remove_charge(&old);
+                    if let (
+                        StreamEvent::ItemUpsert {
+                            order: ItemOrder::Tail,
+                            ..
+                        },
+                        StreamEvent::ItemUpsert { order, .. },
+                    ) = (old.event, &mut event)
+                    {
+                        *order = ItemOrder::Tail;
+                    }
                 }
                 let bytes = serde_json::to_vec(&event).map_or(usize::MAX, |b| b.len());
                 let exceeded = if mutable {
@@ -520,9 +567,10 @@ impl CdpClient {
                         {
                             let sid = msg["sessionId"].as_str();
                             let payload = msg["params"]["payload"].as_str()
-                                .filter(|data| data.len() <= 512 * 1024);
+                                .filter(|data| data.len() <= MAX_LANE_COMMITTED_BYTES);
                             if let (Some(sid), Some(payload)) = (sid, payload) {
                                 if let Ok(update) = serde_json::from_str::<BindingUpdate>(payload) {
+                                    if !update.admissible(payload.len()) { continue; }
                                     if let Ok(routes) = routes.lock() {
                                         if let Some(route) = routes.get(&(sid.to_owned(), update.lane_id)) {
                                             match update.event {
@@ -979,6 +1027,7 @@ mod tests {
                 text: text.into(),
                 committed: false,
                 streamable: true,
+                order: ItemOrder::Tail,
             }));
         }
         assert!(
@@ -1000,6 +1049,7 @@ mod tests {
                 text: text.into(),
                 committed,
                 streamable: true,
+                order: ItemOrder::Tail,
             };
             let draft = upsert("Draft", false);
             let final_item = upsert("Draft continues", true);
@@ -1013,6 +1063,7 @@ mod tests {
                 text: "Working".into(),
                 committed: true,
                 streamable: false,
+                order: ItemOrder::Tail,
             };
             for event in [&draft, &progress, &final_item] {
                 assert!(tx.send_nonblocking(event.clone()));
@@ -1033,6 +1084,7 @@ mod tests {
                 text: text.into(),
                 committed: false,
                 streamable: true,
+                order: ItemOrder::Tail,
             }));
         }
         assert!(matches!(rx.try_recv(), Ok(StreamEvent::ItemUpsert {text, ..}) if text == "abc"));
@@ -1046,6 +1098,7 @@ mod tests {
             text: "withdrawn".into(),
             committed: false,
             streamable: true,
+            order: ItemOrder::Tail,
         }));
         assert!(tx.send_nonblocking(StreamEvent::ItemRemove {
             item_id: "answer:source".into()
@@ -1064,6 +1117,7 @@ mod tests {
                 text: "x".to_owned(),
                 committed: false,
                 streamable: false,
+                order: ItemOrder::Tail,
             }));
         }
         assert!(!tx.send_nonblocking(StreamEvent::ItemUpsert {
@@ -1072,6 +1126,7 @@ mod tests {
             text: "x".to_owned(),
             committed: false,
             streamable: false,
+            order: ItemOrder::Tail,
         }));
         assert!(matches!(rx.try_recv(), Ok(StreamEvent::Overflow)));
         assert!(matches!(
@@ -1097,7 +1152,7 @@ mod tests {
             let msg = json!({
                 "method":"Runtime.bindingCalled", "sessionId":session, "params":{
                     "name":STREAM_BINDING, "payload":json!({
-                        "kind":"item_upsert",
+                        "kind":"item_upsert","order":"tail",
                         "lane_id":lane,
                         "item_id":"thought:1",
                         "item_kind":"reasoning_summary",
@@ -1135,6 +1190,7 @@ mod tests {
                 text: format!("draft-{i}"),
                 committed: false,
                 streamable: false,
+                order: ItemOrder::Tail,
             }));
         }
         assert!(tx_a.send_nonblocking(StreamEvent::ItemUpsert {
@@ -1143,6 +1199,7 @@ mod tests {
             text: "committed thought".to_owned(),
             committed: true,
             streamable: false,
+            order: ItemOrder::Tail,
         }));
         assert!(tx_a.send_nonblocking(StreamEvent::ItemUpsert {
             item_id: "answer:1".to_owned(),
@@ -1150,6 +1207,7 @@ mod tests {
             text: "final".to_owned(),
             committed: true,
             streamable: false,
+            order: ItemOrder::Tail,
         }));
         assert!(tx_b.send_nonblocking(StreamEvent::ItemUpsert {
             item_id: "answer:b".to_owned(),
@@ -1157,6 +1215,7 @@ mod tests {
             text: "sibling lane ok".to_owned(),
             committed: true,
             streamable: false,
+            order: ItemOrder::Tail,
         }));
         tx_a.close();
         tx_b.close();
@@ -1170,6 +1229,7 @@ mod tests {
                 text: "sibling lane ok".to_owned(),
                 committed: true,
                 streamable: false,
+                order: ItemOrder::Tail,
             })
         );
         assert_eq!(rx_b.recv().await, None);
@@ -1188,6 +1248,7 @@ mod tests {
                     text: "draft-999".to_owned(),
                     committed: false,
                     streamable: false,
+                    order: ItemOrder::Tail,
                 },
                 StreamEvent::ItemUpsert {
                     item_id: "thought:1".to_owned(),
@@ -1195,6 +1256,7 @@ mod tests {
                     text: "committed thought".to_owned(),
                     committed: true,
                     streamable: false,
+                    order: ItemOrder::Tail,
                 },
                 StreamEvent::ItemUpsert {
                     item_id: "answer:1".to_owned(),
@@ -1202,6 +1264,7 @@ mod tests {
                     text: "final".to_owned(),
                     committed: true,
                     streamable: false,
+                    order: ItemOrder::Tail,
                 },
             ]
         );
@@ -1216,6 +1279,7 @@ mod tests {
             text: text.into(),
             committed,
             streamable: true,
+            order: ItemOrder::Tail,
         };
         let p = upsert("p", StreamItemKind::Answer, "part", false);
         let t = upsert("t", StreamItemKind::Commentary, "working", true);
@@ -1279,5 +1343,936 @@ mod tests {
             .unwrap();
         assert_eq!(val["n"], 42);
         srv.await.unwrap();
+    }
+
+    fn snapshot(
+        id: &str,
+        kind: StreamItemKind,
+        text: &str,
+        committed: bool,
+        streamable: bool,
+        order: ItemOrder,
+    ) -> StreamEvent {
+        StreamEvent::ItemUpsert {
+            item_id: id.into(),
+            item_kind: kind,
+            text: text.into(),
+            committed,
+            streamable,
+            order,
+        }
+    }
+
+    #[test]
+    fn actual_mailbox_and_reducer_order_algebra_all_four_event_partitions() {
+        use crate::stream::{AssembledContent, ContentState, TurnAssembly};
+        use ItemOrder::{Keep, Tail};
+        use StreamItemKind::{Answer, Commentary, PartialAnswer};
+        type Row = (String, StreamItemKind, String, ContentState);
+        // Independent list oracle: no mailbox, no representation state and no renderer.
+        fn apply(rows: &mut Vec<Row>, event: &StreamEvent) {
+            match event {
+                StreamEvent::ItemUpsert {
+                    item_id,
+                    item_kind,
+                    text,
+                    committed,
+                    streamable,
+                    order,
+                } => {
+                    let state = match (*committed, *streamable) {
+                        (true, _) => ContentState::Committed,
+                        (false, true) => ContentState::Streaming,
+                        _ => ContentState::Mutable,
+                    };
+                    let row = (item_id.clone(), *item_kind, text.clone(), state);
+                    match rows.iter().position(|r| r.0 == *item_id) {
+                        Some(i) if *order == Keep => rows[i] = row,
+                        Some(i) => {
+                            rows.remove(i);
+                            rows.push(row);
+                        }
+                        None => rows.push(row),
+                    }
+                }
+                StreamEvent::ItemRemove { item_id } => rows.retain(|r| r.0 != *item_id),
+                _ => panic!("unexpected observation: {event:?}"),
+            }
+        }
+        fn actual(assembly: &TurnAssembly) -> Vec<Row> {
+            assembly
+                .items
+                .iter()
+                .map(|i| {
+                    let (kind, text) = match &i.content {
+                        AssembledContent::Answer(t) => (Answer, t),
+                        AssembledContent::PartialAnswer(t) => (PartialAnswer, t),
+                        AssembledContent::Commentary(t) => (Commentary, t),
+                        AssembledContent::ReasoningSummary(t) => {
+                            (StreamItemKind::ReasoningSummary, t)
+                        }
+                    };
+                    (i.id.clone(), kind, text.clone(), i.state)
+                })
+                .collect()
+        }
+        let cases = [
+            snapshot("a", Answer, "a", false, false, Keep),
+            snapshot("a", Answer, "z", false, false, Tail),
+            snapshot("a", Answer, "a", false, true, Tail),
+            snapshot("a", Answer, "ab", false, true, Keep),
+            snapshot("a", Answer, "z", false, true, Tail),
+            snapshot("a", Answer, "ab", true, true, Keep),
+            snapshot("a", Answer, "ab", true, true, Tail),
+            snapshot("a", PartialAnswer, "a", false, true, Tail),
+            snapshot("a", PartialAnswer, "a", true, true, Keep),
+            snapshot("b", Commentary, "a", false, true, Tail),
+            snapshot("b", Commentary, "a", true, true, Keep),
+            StreamEvent::ItemRemove {
+                item_id: "a".into(),
+            },
+        ];
+        let seeds = [
+            snapshot("b", Commentary, "before", true, true, Tail),
+            snapshot("a", Answer, "prior", true, true, Tail),
+            snapshot("c", Commentary, "after", true, true, Tail),
+        ];
+        let mut schedules = 0;
+        for a in 0..cases.len() {
+            for b in 0..cases.len() {
+                for c in 0..cases.len() {
+                    for d in 0..cases.len() {
+                        let indices = [a, b, c, d];
+                        // Alternate prior slot/absence; the separate pair matrix covers every prior slot.
+                        let start = if (a + b + c + d) % 2 == 0 {
+                            &seeds[..]
+                        } else {
+                            &seeds[2..]
+                        };
+                        let mut initial = vec![];
+                        for seed in start {
+                            apply(&mut initial, seed);
+                        }
+                        let mut expected = initial.clone();
+                        for i in indices {
+                            apply(&mut expected, &cases[i]);
+                        }
+                        for partition in 0..8 {
+                            let mut assembly = TurnAssembly::default();
+                            for seed in start {
+                                assembly.apply_event(seed.clone());
+                            }
+                            assert_eq!(actual(&assembly), initial);
+                            let (tx, mut rx) = lane_channel();
+                            for (j, i) in indices.into_iter().enumerate() {
+                                assert!(tx.send_nonblocking(cases[i].clone()));
+                                if j == 3 || partition & (1 << j) != 0 {
+                                    while let Ok(event) = rx.try_recv() {
+                                        assembly.apply_event(event);
+                                    }
+                                }
+                            }
+                            assert_eq!(
+                                actual(&assembly),
+                                expected,
+                                "events {indices:?}, partition {partition}"
+                            );
+                            schedules += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(schedules, 165888);
+        // All pair combinations, explicit independent predicate and order truth table.
+        for first in [Keep, Tail] {
+            for second in [Keep, Tail] {
+                for old_committed in [false, true] {
+                    for old_ready in [false, true] {
+                        for new_ready in [false, true] {
+                            for new_committed in [false, true] {
+                                for (id, kind, text, same_id, same_kind, prefix) in [
+                                    ("a", Answer, "abc", true, true, true),
+                                    ("a", Answer, "z", true, true, false),
+                                    ("a", PartialAnswer, "abc", true, false, true),
+                                    ("b", Answer, "abc", false, true, true),
+                                ] {
+                                    let old = snapshot(
+                                        "a",
+                                        Answer,
+                                        "ab",
+                                        old_committed,
+                                        old_ready,
+                                        first,
+                                    );
+                                    let new =
+                                        snapshot(id, kind, text, new_committed, new_ready, second);
+                                    let merge = !old_committed
+                                        && same_id
+                                        && same_kind
+                                        && (!old_ready || (new_ready && prefix));
+                                    let expected_events = if merge {
+                                        vec![snapshot(
+                                            id,
+                                            kind,
+                                            text,
+                                            new_committed,
+                                            new_ready,
+                                            match (first, second) {
+                                                (Keep, Keep) => Keep,
+                                                _ => Tail,
+                                            },
+                                        )]
+                                    } else {
+                                        vec![old.clone(), new.clone()]
+                                    };
+                                    let (tx, mut rx) = lane_channel();
+                                    assert!(tx.send_nonblocking(old.clone()));
+                                    assert!(tx.send_nonblocking(StreamEvent::Activity));
+                                    assert!(tx.send_nonblocking(new.clone()));
+                                    let drained = expected_events
+                                        .iter()
+                                        .map(|e| {
+                                            let got = rx.try_recv().unwrap();
+                                            assert_eq!(&got, e);
+                                            got
+                                        })
+                                        .collect::<Vec<_>>();
+                                    assert_eq!(rx.try_recv().unwrap(), StreamEvent::Activity);
+                                    assert!(rx.try_recv().is_err());
+                                    for prior in [
+                                        vec![],
+                                        vec![0],
+                                        vec![1, 0, 2],
+                                        vec![0, 2, 1],
+                                        vec![2, 0, 1],
+                                        vec![0, 2],
+                                    ] {
+                                        let mut asm = TurnAssembly::default();
+                                        let mut oracle = vec![];
+                                        for k in prior {
+                                            asm.apply_event(seeds[k].clone());
+                                            apply(&mut oracle, &seeds[k]);
+                                        }
+                                        apply(&mut oracle, &old);
+                                        apply(&mut oracle, &new);
+                                        for event in &drained {
+                                            asm.apply_event(event.clone());
+                                        }
+                                        assert_eq!(actual(&asm), oracle);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Explicit withdrawal/reappearance, including committed boundary.
+        for committed in [false, true] {
+            let (tx, mut rx) = lane_channel();
+            let first = snapshot("a", Answer, "draft", committed, true, Tail);
+            let remove = StreamEvent::ItemRemove {
+                item_id: "a".into(),
+            };
+            let next = snapshot("a", Answer, "new", false, true, Tail);
+            for e in [&first, &remove, &next] {
+                assert!(tx.send_nonblocking(e.clone()));
+            }
+            if committed {
+                assert_eq!(rx.try_recv().unwrap(), first);
+            }
+            assert_eq!(rx.try_recv().unwrap(), remove);
+            assert_eq!(rx.try_recv().unwrap(), next);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    fn assert_queue_charge(tx: &LaneSender) -> (usize, usize, usize, usize, bool) {
+        let q = tx.shared.queue.lock().unwrap();
+        let (mut mutable_count, mut mutable_bytes, mut meaningful_count, mut meaningful_bytes) =
+            (0, 0, 0, 0);
+        for item in &q.events {
+            let charge = if item.event == StreamEvent::Overflow {
+                0
+            } else {
+                serde_json::to_vec(&item.event).unwrap().len()
+            };
+            assert_eq!(item.bytes, charge);
+            if item.mutable {
+                mutable_count += 1;
+                mutable_bytes += charge;
+            } else {
+                meaningful_count += 1;
+                meaningful_bytes += charge;
+            }
+        }
+        assert_eq!(
+            (q.mutable_count, q.mutable_bytes, q.committed_bytes),
+            (mutable_count, mutable_bytes, meaningful_bytes)
+        );
+        (
+            mutable_count,
+            mutable_bytes,
+            meaningful_count,
+            meaningful_bytes,
+            q.closed,
+        )
+    }
+
+    #[test]
+    fn actual_mailbox_exact_count_byte_boundaries_and_replacement_charges() {
+        use ItemOrder::{Keep, Tail};
+        use StreamItemKind::Answer;
+        let (tx, mut rx) = lane_channel();
+        let old = snapshot("answer:a", Answer, "a", false, false, Tail);
+        let replacement = snapshot("answer:a", Answer, "abcdef", false, false, Keep);
+        let composed = snapshot("answer:a", Answer, "abcdef", false, false, Tail);
+        assert!(tx.send_nonblocking(old));
+        assert!(tx.send_nonblocking(replacement));
+        let bytes = serde_json::to_vec(&composed).unwrap().len();
+        assert_eq!(assert_queue_charge(&tx), (1, bytes, 0, 0, false));
+        assert_eq!(rx.try_recv().unwrap(), composed);
+        assert_eq!(assert_queue_charge(&tx), (0, 0, 0, 0, false));
+        assert!(tx.send_nonblocking(snapshot("answer:a", Answer, "a", false, false, Tail)));
+        let final_event = snapshot("answer:a", Answer, "final", true, true, Tail);
+        assert!(tx.send_nonblocking(snapshot("answer:a", Answer, "final", true, true, Keep)));
+        let bytes = serde_json::to_vec(&final_event).unwrap().len();
+        assert_eq!(assert_queue_charge(&tx), (0, 0, 1, bytes, false));
+        assert_eq!(rx.try_recv().unwrap(), final_event);
+        assert!(tx.send_nonblocking(snapshot("answer:a", Answer, "a", false, false, Tail)));
+        let remove = StreamEvent::ItemRemove {
+            item_id: "answer:a".into(),
+        };
+        assert!(tx.send_nonblocking(remove.clone()));
+        assert_eq!(
+            assert_queue_charge(&tx),
+            (0, 0, 1, serde_json::to_vec(&remove).unwrap().len(), false)
+        );
+        assert_eq!(rx.try_recv().unwrap(), remove);
+        assert_eq!(assert_queue_charge(&tx), (0, 0, 0, 0, false));
+        for mutable in [false, true] {
+            let limit = if mutable {
+                MAX_LANE_MUTABLE_EVENTS
+            } else {
+                MAX_LANE_COMMITTED_EVENTS
+            };
+            let (tx, mut rx) = lane_channel();
+            let (sibling, mut sr) = lane_channel();
+            for i in 0..limit {
+                assert!(tx.send_nonblocking(snapshot(
+                    &format!("answer:{i}"),
+                    Answer,
+                    "x",
+                    !mutable,
+                    !mutable,
+                    Tail
+                )));
+                if i + 1 >= limit - 1 {
+                    let charge = assert_queue_charge(&tx);
+                    assert_eq!(if mutable { charge.0 } else { charge.2 }, i + 1);
+                    assert!(!charge.4);
+                }
+            }
+            assert!(!tx.send_nonblocking(snapshot(
+                "answer:overflow",
+                Answer,
+                "x",
+                !mutable,
+                !mutable,
+                Tail
+            )));
+            let charge = assert_queue_charge(&tx);
+            assert_eq!(charge.0, 0);
+            assert_eq!(charge.2, if mutable { 1 } else { limit + 1 });
+            assert!(charge.4);
+            if !mutable {
+                for i in 0..limit {
+                    assert_eq!(
+                        rx.try_recv().unwrap(),
+                        snapshot(&format!("answer:{i}"), Answer, "x", true, true, Tail)
+                    );
+                }
+            }
+            assert_eq!(rx.try_recv().unwrap(), StreamEvent::Overflow);
+            assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+            assert!(!tx.send_nonblocking(StreamEvent::Activity));
+            assert!(sibling.send_nonblocking(StreamEvent::Activity));
+            assert_eq!(sr.try_recv().unwrap(), StreamEvent::Activity);
+            assert_eq!(assert_queue_charge(&tx), (0, 0, 0, 0, true));
+
+            for offset in [-1isize, 0, 1] {
+                let (tx, mut rx) = lane_channel();
+                let cap = if mutable {
+                    MAX_LANE_MUTABLE_BYTES
+                } else {
+                    MAX_LANE_COMMITTED_BYTES
+                };
+                let wanted = (cap as isize + offset) as usize;
+                let mut last = None;
+                for i in 0..8 {
+                    let id = format!("answer:{i}");
+                    let blank = snapshot(&id, Answer, "", !mutable, !mutable, Tail);
+                    let overhead = serde_json::to_vec(&blank).unwrap().len();
+                    let charge = if i == 7 {
+                        wanted - 7 * (cap / 8)
+                    } else {
+                        cap / 8
+                    };
+                    let text = "x".repeat(charge - overhead);
+                    assert!(text.len() <= crate::stream::MAX_FINAL_ANSWER_BYTES);
+                    let event = snapshot(&id, Answer, &text, !mutable, !mutable, Tail);
+                    assert_eq!(serde_json::to_vec(&event).unwrap().len(), charge);
+                    if i == 7 {
+                        last = Some(event.clone());
+                    }
+                    assert_eq!(tx.send_nonblocking(event), i != 7 || offset <= 0);
+                }
+                let totals = assert_queue_charge(&tx);
+                if offset <= 0 {
+                    assert_eq!(if mutable { totals.1 } else { totals.3 }, wanted);
+                    for i in 0..8 {
+                        let event = rx.try_recv().unwrap();
+                        if i == 7 {
+                            assert_eq!(Some(event), last.clone());
+                        }
+                    }
+                    assert_eq!(assert_queue_charge(&tx), (0, 0, 0, 0, false));
+                } else {
+                    assert!(totals.4);
+                    if !mutable {
+                        assert_eq!(totals.3, 7 * (cap / 8));
+                        for _ in 0..7 {
+                            assert!(matches!(
+                                rx.try_recv().unwrap(),
+                                StreamEvent::ItemUpsert { .. }
+                            ));
+                        }
+                    }
+                    assert_eq!(rx.try_recv().unwrap(), StreamEvent::Overflow);
+                    assert_eq!(assert_queue_charge(&tx), (0, 0, 0, 0, true));
+                }
+            }
+        }
+        // Mutable byte/count overflow must preserve prior meaningful observations.
+        let (tx, mut rx) = lane_channel();
+        let committed = snapshot("answer:done", Answer, "done", true, true, Tail);
+        assert!(tx.send_nonblocking(committed.clone()));
+        for i in 0..MAX_LANE_MUTABLE_EVENTS {
+            assert!(tx.send_nonblocking(snapshot(
+                &format!("answer:m{i}"),
+                Answer,
+                "draft",
+                false,
+                false,
+                Tail
+            )));
+        }
+        assert!(!tx.send_nonblocking(snapshot(
+            "answer:overflow",
+            Answer,
+            "draft",
+            false,
+            false,
+            Tail
+        )));
+        assert_eq!(rx.try_recv().unwrap(), committed);
+        assert_eq!(rx.try_recv().unwrap(), StreamEvent::Overflow);
+        assert!(rx.try_recv().is_err());
+    }
+
+    async fn node_binding_frame(spec: &Value) -> (Value, Vec<u8>) {
+        let output = tokio::process::Command::new("node")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["tests/a62_ingress_fixture.mjs", &spec.to_string()])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = output.stdout.iter().position(|b| *b == b'\n').unwrap();
+        let meta: Value = serde_json::from_slice(&output.stdout[..line]).unwrap();
+        let frame = output.stdout[line + 1..].to_vec();
+        assert_eq!(meta["frame"], frame.len());
+        assert_eq!(frame.last(), Some(&0));
+        (meta, frame)
+    }
+
+    async fn binding_barrier(
+        client: &CdpClient,
+        peer: &mut BufReader<tokio::io::DuplexStream>,
+        frames: &[&[u8]],
+        disconnected: bool,
+    ) {
+        let (result, ()) = tokio::join!(
+            client.evaluate_json("session", "fixture barrier", Duration::from_secs(30)),
+            async {
+                let mut request = vec![];
+                peer.read_until(0, &mut request).await.unwrap();
+                let request: Value = serde_json::from_slice(&request[..request.len() - 1]).unwrap();
+                for frame in frames {
+                    peer.write_all(frame).await.unwrap();
+                }
+                if !disconnected {
+                    let reply = json!({"id":request["id"],"result":{"result":{"value":true}}});
+                    peer.write_all(format!("{reply}\0").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            }
+        );
+        if disconnected {
+            assert_eq!(result.unwrap_err().code, "cdp_disconnected");
+        } else {
+            assert_eq!(result.unwrap(), true);
+        }
+    }
+
+    // The expected classification comes from the test case, not a Rust copy
+    // of the gate. All notifications are real Node-stringified inner/outer
+    // JSON frames consumed by the production NUL-delimited CDP reader.
+    #[tokio::test]
+    #[ignore = "requires Node.js for real JSON.stringify binding/frame boundaries"]
+    async fn a62_actual_cdp_scoped_binding_admission_boundaries() {
+        use crate::stream::TurnAssembly;
+        let normal = format!("resp_{}", "a".repeat(16));
+        let handoff = format!("resp_handoff_{}", "b".repeat(64));
+        let max_source = format!("answer:{}", "m".repeat(256));
+        let old_cap = 512 * 1024;
+        let raw_cap = crate::stream::MAX_FINAL_ANSWER_BYTES;
+        let hard_cap = MAX_LANE_COMMITTED_BYTES;
+        let answer = |lane: &str, source: &str, kind: &str, order: &str| {
+            json!({
+                "kind":"item_upsert","lane_id":lane,"item_id":source,"item_kind":kind,
+                "text":"fixture","committed":order=="keep","streamable":true,"order":order
+            })
+        };
+        let mut cases: Vec<(String, Value, bool)> = vec![];
+        let mut add =
+            |label: &str, spec: Value, accepted: bool| cases.push((label.into(), spec, accepted));
+        for lane in [&normal, &handoff] {
+            for (kind, order) in [("answer", "tail"), ("partial_answer", "keep")] {
+                for offset in [-1isize, 0, 1] {
+                    add(
+                        &format!("old threshold {lane} {kind} {order} {offset}"),
+                        json!({
+                            "event":answer(lane,&max_source,kind,order),
+                            "text_to_payload":(old_cap as isize+offset) as usize
+                        }),
+                        true,
+                    );
+                }
+            }
+        }
+        // V1's concrete same-raw-size transition: Tail crosses old ingress
+        // while Keep is exactly at its old ceiling.
+        for order in ["tail", "keep"] {
+            add(
+                &format!("V1 concrete {order}"),
+                json!({
+                    "event":answer(&normal,&max_source,"answer",order),
+                    "raw_bytes":523875,
+                    "expect_payload": if order=="tail" {524289} else {524288}
+                }),
+                true,
+            );
+        }
+        for (kind, order) in [("answer", "tail"), ("partial_answer", "keep")] {
+            for (unit, name) in [("x", "ascii"), ("😀", "multibyte"), ("\u{1}", "escaped")] {
+                for offset in [-1isize, 0, 1] {
+                    add(
+                        &format!("raw {kind} {name} {offset}"),
+                        json!({
+                            "event":answer(&normal,&max_source,kind,order),
+                            "raw_bytes":(raw_cap as isize+offset) as usize,"unit":unit
+                        }),
+                        offset <= 0,
+                    );
+                }
+            }
+        }
+        for lane in [
+            "a".to_owned(),
+            "a_-Z9".repeat(25) + "abc",
+            "a".repeat(129),
+            "".to_owned(),
+            "a b".to_owned(),
+            "a.b".to_owned(),
+            "한".to_owned(),
+        ] {
+            let accepted = matches!(lane.len(), 1 | 128) && lane.is_ascii();
+            add(
+                &format!("lane length {} valid {accepted}", lane.len()),
+                json!({
+                    "event":answer(&lane,"answer:m","answer","tail"),"route":lane
+                }),
+                accepted,
+            );
+        }
+        for (source, accepted) in [
+            ("answer:a".to_owned(), true),
+            (max_source.clone(), true),
+            (format!("answer:{}", "m".repeat(257)), false),
+            ("answer:".to_owned(), false),
+            ("partial_answer:a".to_owned(), false),
+            ("answer:a.b".to_owned(), false),
+            ("answer:한".to_owned(), false),
+            ("answer:a b".to_owned(), false),
+            ("a".to_owned(), false),
+        ] {
+            add(
+                &format!("source {:?} valid {accepted}", source),
+                json!({
+                    "event":answer(&normal,&source,"partial_answer","keep")
+                }),
+                accepted,
+            );
+        }
+        for padded in [false, true] {
+            let mut spec = json!({"event":answer(&normal,"answer:seed","answer","tail"),"raw_bytes":0,"seed_mutable":true});
+            if padded {
+                spec["payload_bytes"] = json!(old_cap + 1);
+            }
+            add(
+                if padded {
+                    "zero padded"
+                } else {
+                    "zero ordinary"
+                },
+                spec,
+                false,
+            );
+        }
+        // All legacy categories keep their inclusive ORIGINAL envelope bound,
+        // even when the route and the identity/token itself are valid.
+        let legacy = [
+            json!({"kind":"reserved","lane_id":normal,"token":"token"}),
+            json!({"kind":"admission","lane_id":normal,"token":"token","identity":{
+                "account_id":"account","project_id":null,"chat_id":null,
+                "user_message_id":"user","parent_message_id":"parent"}}),
+            json!({"kind":"conversation_identity","lane_id":normal,"token":"token","chat_id":"chat"}),
+            json!({"kind":"activity","lane_id":normal}),
+            json!({"kind":"item_remove","lane_id":normal,"item_id":"answer:seed"}),
+            json!({"kind":"overflow","lane_id":normal}),
+            json!({"kind":"item_upsert","lane_id":normal,"item_id":"commentary:a","item_kind":"commentary",
+                "text":"public","committed":false,"streamable":true,"order":"tail"}),
+            json!({"kind":"item_upsert","lane_id":normal,"item_id":"thought:a","item_kind":"reasoning_summary",
+                "text":"public","committed":true,"streamable":false,"order":"keep"}),
+        ];
+        for event in &legacy {
+            for offset in [-1isize, 0, 1] {
+                add(
+                    &format!("legacy {} {:?} {offset}", event["kind"], event["item_kind"]),
+                    json!({
+                        "event":event,"payload_bytes":(old_cap as isize+offset) as usize
+                    }),
+                    offset <= 0,
+                );
+            }
+        }
+        // The answer-only lane grammar must not change unrelated identity/progress IDs.
+        for event in &legacy {
+            let mut event = event.clone();
+            event["lane_id"] = json!("legacy route. with spaces");
+            add(
+                "legacy lane unchanged",
+                json!({"event":event,"route":"legacy route. with spaces"}),
+                true,
+            );
+        }
+        for offset in [-1isize, 0, 1] {
+            add(
+                &format!("hard payload {offset}"),
+                json!({
+                    "event":answer(&normal,&max_source,"answer","tail"),"payload_bytes":(hard_cap as isize+offset) as usize
+                }),
+                offset <= 0,
+            );
+            add(
+                &format!("frame including NUL {offset}"),
+                json!({
+                    "event":answer(&normal,&max_source,"answer","tail"),
+                    "frame_bytes":(MAX_FRAME_BYTES as isize+offset) as usize
+                }),
+                offset <= 0,
+            );
+        }
+        let valid = answer(&normal, "answer:a", "answer", "tail");
+        for order in [
+            Value::Null,
+            json!("unknown"),
+            json!(true),
+            json!("Tail"),
+            json!(3),
+        ] {
+            let mut event = valid.clone();
+            if order.is_null() {
+                event.as_object_mut().unwrap().remove("order");
+            } else {
+                event["order"] = order;
+            }
+            add("invalid mandatory order", json!({"event":event}), false);
+        }
+        for (field, value) in [
+            ("text", json!(7)),
+            ("item_kind", json!("unknown")),
+            ("committed", json!("yes")),
+        ] {
+            let mut event = valid.clone();
+            event[field] = value;
+            add("malformed typed event", json!({"event":event}), false);
+        }
+        let mut missing_lane = valid.clone();
+        missing_lane.as_object_mut().unwrap().remove("lane_id");
+        add(
+            "missing lane",
+            json!({"event":missing_lane,"route":normal}),
+            false,
+        );
+        add(
+            "malformed JSON",
+            json!({"event":valid,"malformed":"{not-json"}),
+            false,
+        );
+        add(
+            "foreign session",
+            json!({"event":valid,"session":"foreign"}),
+            false,
+        );
+        add(
+            "absent session",
+            json!({"event":valid,"session":null}),
+            false,
+        );
+        add(
+            "foreign binding",
+            json!({"event":valid,"binding":"foreign"}),
+            false,
+        );
+        add(
+            "foreign lane",
+            json!({"event":valid,"route":"foreign"}),
+            false,
+        );
+        // A valid 6 MiB escaped event is admitted; the second such meaningful
+        // observation exceeds remaining lane bytes and must signal Overflow.
+        let overflow = answer(&normal, "answer:big", "answer", "keep");
+        add(
+            "admitted capacity overflow",
+            json!({"event":overflow,"raw_bytes":raw_cap,"unit":"\u{1}","twice":true}),
+            true,
+        );
+
+        let count = cases.len();
+        for (label, spec, accepted) in cases {
+            let event = &spec["event"];
+            let lane = spec["route"]
+                .as_str()
+                .or_else(|| event["lane_id"].as_str())
+                .unwrap();
+            let (meta, frame) = node_binding_frame(&spec).await;
+            if let Some(wanted) = spec["text_to_payload"]
+                .as_u64()
+                .or(spec["payload_bytes"].as_u64())
+                .or(spec["expect_payload"].as_u64())
+            {
+                assert_eq!(meta["payload"], wanted, "{label}");
+            }
+            if let Some(wanted) = spec["raw_bytes"].as_u64() {
+                assert_eq!(meta["raw"], wanted, "{label}");
+            }
+            let (pipe, peer) = tokio::io::duplex(65536);
+            let (reader, writer) = tokio::io::split(pipe);
+            let client = CdpClient::from_pipe(reader, writer, "a62-real-boundary".into());
+            let mut peer = BufReader::new(peer);
+            let (tx, mut rx) = lane_channel();
+            let (itx, mut irx) = mpsc::channel(3);
+            let _route = client
+                .route_stream("session", lane, Some(tx.clone()), Some(itx))
+                .unwrap();
+            let (sibling, mut sr) = lane_channel();
+            let _other = client
+                .route_stream("session", "sibling", Some(sibling.clone()), None)
+                .unwrap();
+            let mutable = spec["seed_mutable"] == true;
+            let seed = snapshot(
+                "answer:seed",
+                StreamItemKind::Answer,
+                "prior",
+                !mutable,
+                !mutable,
+                ItemOrder::Tail,
+            );
+            assert!(tx.send_nonblocking(seed.clone()));
+            let before = assert_queue_charge(&tx);
+            let disconnected = frame.len() > MAX_FRAME_BYTES;
+            let twice = spec["twice"] == true;
+            let frames = if twice {
+                vec![frame.as_slice(), frame.as_slice()]
+            } else {
+                vec![frame.as_slice()]
+            };
+            binding_barrier(&client, &mut peer, &frames, disconnected).await;
+            eprintln!(
+                "ingress {label}: payload={} raw={} frame={} admitted={accepted}",
+                meta["payload"], meta["raw"], meta["frame"]
+            );
+            if !accepted {
+                let after = assert_queue_charge(&tx);
+                assert_eq!(
+                    (after.0, after.1, after.2, after.3),
+                    (before.0, before.1, before.2, before.3),
+                    "{label}"
+                );
+                assert_eq!(after.4, disconnected, "{label}");
+            }
+            assert_eq!(rx.try_recv().unwrap(), seed, "{label}");
+            let identity_kind = matches!(
+                event["kind"].as_str(),
+                Some("reserved" | "admission" | "conversation_identity")
+            );
+            if accepted && identity_kind {
+                let actual = irx.try_recv().unwrap();
+                match (event["kind"].as_str().unwrap(), actual) {
+                    ("reserved", IdentityEvent::Reserved { token }) => assert_eq!(token, "token"),
+                    ("admission", IdentityEvent::Admission { token, identity }) => {
+                        assert_eq!(token, "token");
+                        assert_eq!(serde_json::to_value(identity).unwrap(), event["identity"]);
+                    }
+                    (
+                        "conversation_identity",
+                        IdentityEvent::ConversationIdentity { token, chat_id },
+                    ) => {
+                        assert_eq!(token, "token");
+                        assert_eq!(chat_id, "chat");
+                    }
+                    (_, other) => panic!("{label}: {other:?}"),
+                }
+            } else if accepted {
+                let mut expected = event.clone();
+                if spec["raw_bytes"].is_number() || spec["text_to_payload"].is_number() {
+                    let n = meta["raw"].as_u64().unwrap() as usize;
+                    let unit = spec["unit"].as_str().unwrap_or("x");
+                    expected["text"] =
+                        json!(unit.repeat(n / unit.len()) + &"x".repeat(n % unit.len()));
+                }
+                let expected: StreamEvent = serde_json::from_value(expected).unwrap();
+                assert_eq!(rx.try_recv().unwrap(), expected, "{label}");
+                if twice {
+                    assert_eq!(rx.try_recv().unwrap(), StreamEvent::Overflow);
+                    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+                }
+            } else if mutable {
+                // The invalid empty upsert could otherwise be reflected as
+                // withdrawal. Feed actual drained history into the reducer.
+                let mut assembly = TurnAssembly::default();
+                assembly.apply_event(seed);
+                assert_eq!(assembly.items.len(), 1);
+                assert_eq!(assembly.items[0].id, "answer:seed");
+            }
+            assert!(rx.try_recv().is_err(), "{label}: extra routed stream event");
+            assert!(
+                irx.try_recv().is_err(),
+                "{label}: extra routed identity event"
+            );
+            assert!(sr.try_recv().is_err(), "{label}: wrong lane effect");
+            if !disconnected {
+                let (_, sibling_frame) =
+                    node_binding_frame(&json!({"event":{"kind":"activity","lane_id":"sibling"}}))
+                        .await;
+                binding_barrier(&client, &mut peer, &[&sibling_frame], false).await;
+                assert_eq!(sr.try_recv().unwrap(), StreamEvent::Activity, "{label}");
+            }
+        }
+
+        // A real partial-hint Tail followed by same-kind explicit closure Keep:
+        // equal raw text, original envelopes on opposite sides of 512 KiB.
+        let tail = answer(&normal, &max_source, "partial_answer", "tail");
+        let keep = answer(&normal, &max_source, "partial_answer", "keep");
+        let (meta_t, frame_t) = node_binding_frame(&json!({"event":tail,"raw_bytes":523867})).await;
+        let (meta_k, frame_k) = node_binding_frame(&json!({"event":keep,"raw_bytes":523867})).await;
+        assert_eq!(meta_t["payload"], 524289);
+        assert_eq!(meta_k["payload"], 524288);
+        for burst in [false, true] {
+            let (pipe, peer) = tokio::io::duplex(65536);
+            let (reader, writer) = tokio::io::split(pipe);
+            let client = CdpClient::from_pipe(reader, writer, "a62-threshold-order".into());
+            let mut peer = BufReader::new(peer);
+            let (tx, mut rx) = lane_channel();
+            let _route = client
+                .route_stream("session", &normal, Some(tx.clone()), None)
+                .unwrap();
+            let mut assembly = TurnAssembly::default();
+            assembly.apply_event(snapshot(
+                &max_source,
+                StreamItemKind::Answer,
+                "prior",
+                false,
+                true,
+                ItemOrder::Tail,
+            ));
+            assembly.apply_event(snapshot(
+                "answer:b",
+                StreamItemKind::Answer,
+                "later",
+                false,
+                true,
+                ItemOrder::Tail,
+            ));
+            if burst {
+                binding_barrier(&client, &mut peer, &[&frame_t, &frame_k], false).await;
+            } else {
+                binding_barrier(&client, &mut peer, &[&frame_t], false).await;
+                let expected = snapshot(
+                    &max_source,
+                    StreamItemKind::PartialAnswer,
+                    &"x".repeat(523867),
+                    false,
+                    true,
+                    ItemOrder::Tail,
+                );
+                let actual = rx.try_recv().unwrap();
+                assert_eq!(actual, expected);
+                assembly.apply_event(actual);
+                binding_barrier(&client, &mut peer, &[&frame_k], false).await;
+            }
+            let expected = snapshot(
+                &max_source,
+                StreamItemKind::PartialAnswer,
+                &"x".repeat(523867),
+                true,
+                true,
+                if burst {
+                    ItemOrder::Tail
+                } else {
+                    ItemOrder::Keep
+                },
+            );
+            assert_eq!(
+                assert_queue_charge(&tx),
+                (0, 0, 1, serde_json::to_vec(&expected).unwrap().len(), false)
+            );
+            let actual = rx.try_recv().unwrap();
+            assert_eq!(actual, expected);
+            assembly.apply_event(actual);
+            assert!(rx.try_recv().is_err());
+            assert_eq!(
+                assembly
+                    .items
+                    .iter()
+                    .map(|i| i.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["answer:b", &max_source]
+            );
+            assert_eq!(
+                assembly.items[1].state,
+                crate::stream::ContentState::Committed
+            );
+        }
+        eprintln!("actual V1 threshold Tail/Keep pair: payload 524289/524288, both direct and burst order B,A");
+        eprintln!("{count} actual Node/CDP envelope cases (plus sibling barriers)");
     }
 }

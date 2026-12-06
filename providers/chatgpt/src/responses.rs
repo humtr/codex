@@ -762,9 +762,9 @@ async fn dispatch_responses_turn(
                 event = event_rx.recv(), if event_open && pending_frames.is_empty() => {
                     if let Some(event) = event {
                         idle.as_mut().reset(tokio::time::Instant::now() + sse_idle);
-                        assembly.apply_event(event);
+                        let change = assembly.apply_event(event);
                         if sse.is_some() {
-                            pending_frames.extend(encoder.flush_ready(&mut assembly).iter().map(format_sse_frame));
+                            pending_frames.extend(encoder.flush_update(&mut assembly, change).iter().map(format_sse_frame));
                         }
                         None
                     } else { event_open = false; None }
@@ -793,11 +793,11 @@ async fn dispatch_responses_turn(
         };
         let result = outcome.and_then(|settled| {
             while let Ok(event) = event_rx.try_recv() {
-                assembly.apply_event(event);
+                let change = assembly.apply_event(event);
                 if matches!(&delivery, Delivery::Sse(_)) {
                     pending_frames.extend(
                         encoder
-                            .flush_ready(&mut assembly)
+                            .flush_update(&mut assembly, change)
                             .iter()
                             .map(format_sse_frame),
                     );
@@ -871,7 +871,7 @@ use axum::body::Body;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cdp::{StreamEvent, StreamItemKind};
+    use crate::cdp::{ItemOrder, StreamEvent, StreamItemKind};
     use crate::stream::ContentState;
     use crate::turn::{format_mcp_bridge_directive, TurnPlan};
 
@@ -1031,26 +1031,28 @@ mod tests {
         enc.input_tokens = 20;
         let _ = enc.start();
 
-        assembly.apply_event(StreamEvent::ItemUpsert {
+        let change = assembly.apply_event(StreamEvent::ItemUpsert {
             item_id: "r1".into(),
             item_kind: StreamItemKind::ReasoningSummary,
             text: "Running TermuxShell".into(),
             committed: false,
             streamable: true,
+            order: ItemOrder::Tail,
         });
-        let f1 = enc.flush_ready(&mut assembly);
+        let f1 = enc.flush_update(&mut assembly, change);
         assert!(f1
             .iter()
             .any(|f| f["type"] == "response.reasoning_summary_text.delta"));
 
-        assembly.apply_event(StreamEvent::ItemUpsert {
+        let change = assembly.apply_event(StreamEvent::ItemUpsert {
             item_id: "r1".into(),
             item_kind: StreamItemKind::ReasoningSummary,
             text: "Running TermuxShell: git status".into(),
             committed: true,
             streamable: true,
+            order: ItemOrder::Tail,
         });
-        let f2 = enc.flush_ready(&mut assembly);
+        let f2 = enc.flush_update(&mut assembly, change);
         assert!(f2
             .iter()
             .any(|f| f["type"] == "response.reasoning_summary_text.done"));
@@ -1085,13 +1087,14 @@ mod tests {
         let mut assembly = TurnAssembly::default();
         let mut frames = enc.start();
         for (end, _) in raw.char_indices().skip(1) {
-            assembly.upsert_text(
+            let change = assembly.upsert_text(
                 "a".into(),
                 StreamItemKind::Answer,
                 raw[..end].to_owned(),
                 ContentState::Streaming,
+                ItemOrder::Tail,
             );
-            frames.extend(enc.flush_ready(&mut assembly));
+            frames.extend(enc.flush_update(&mut assembly, change));
         }
         assert!(frames
             .iter()
@@ -1164,13 +1167,14 @@ mod tests {
     fn answer_drafts_are_held_until_settlement_and_emitted_last() {
         let mut enc = ResponsesEncoder::new("resp_held".into(), "gpt-6-2".into());
         let mut assembly = TurnAssembly::default();
-        assembly.upsert_text(
+        let change = assembly.upsert_text(
             "a".into(),
             StreamItemKind::Answer,
             "Draft".into(),
             ContentState::Mutable,
+            ItemOrder::Tail,
         );
-        let live_frames = enc.flush_ready(&mut assembly);
+        let live_frames = enc.flush_update(&mut assembly, change);
         assert!(live_frames.is_empty());
 
         let settled = json!({
@@ -1198,19 +1202,20 @@ mod tests {
         let mut assembly = TurnAssembly::default();
         let mut frames = enc.start();
         for text in ["Original", "Original text", "Different"] {
-            assembly.apply_event(StreamEvent::ItemUpsert {
+            let change = assembly.apply_event(StreamEvent::ItemUpsert {
                 item_id: "answer:source".into(),
                 item_kind: StreamItemKind::Answer,
                 text: text.into(),
                 committed: false,
                 streamable: true,
+                order: ItemOrder::Tail,
             });
-            frames.extend(enc.flush_ready(&mut assembly));
+            frames.extend(enc.flush_update(&mut assembly, change));
         }
-        assembly.apply_event(StreamEvent::ItemRemove {
+        let change = assembly.apply_event(StreamEvent::ItemRemove {
             item_id: "answer:source".into(),
         });
-        frames.extend(enc.flush_ready(&mut assembly));
+        frames.extend(enc.flush_update(&mut assembly, change));
         let settled = json!({"state":"settled","items":[{"id":"new-final","kind":"answer","text":"Correct <bold>answer</bold>"}]});
         assembly.reconcile_settled(&settled).unwrap();
         let (tail, response) = enc.finish(&mut assembly, &settled);
@@ -1239,28 +1244,30 @@ mod tests {
             text: text.into(),
             committed: false,
             streamable: true,
+            order: ItemOrder::Tail,
         };
-        assembly.apply_event(answer("Provisional"));
+        let change = assembly.apply_event(answer("Provisional"));
         assert!(enc
-            .flush_ready(&mut assembly)
+            .flush_update(&mut assembly, change)
             .iter()
             .any(|f| f["delta"] == "Provisional"));
-        assembly.apply_event(StreamEvent::ItemUpsert {
+        let change = assembly.apply_event(StreamEvent::ItemUpsert {
             item_id: "late".into(),
             item_kind: StreamItemKind::Commentary,
             text: "More work".into(),
             committed: true,
             streamable: false,
+            order: ItemOrder::Tail,
         });
-        let frames = enc.flush_ready(&mut assembly);
+        let frames = enc.flush_update(&mut assembly, change);
         assert!(frames.iter().any(|f| f["delta"] == "More work"));
         assert!(frames
             .iter()
             .any(|f| f["type"] == "response.output_item.done"
                 && f["item"]["phase"] == "partial_answer"));
-        assembly.apply_event(answer("Provisional extended"));
+        let change = assembly.apply_event(answer("Provisional extended"));
         assert!(enc
-            .flush_ready(&mut assembly)
+            .flush_update(&mut assembly, change)
             .iter()
             .any(|f| f["delta"] == "Provisional extended"));
         let settled = json!({"state":"settled","items":[
@@ -1282,24 +1289,25 @@ mod tests {
     fn answer_phase_is_resolved_once_and_closed_parts_are_not_replayed() {
         use ContentState::{Committed, Streaming};
         use StreamItemKind::{Answer, Commentary, PartialAnswer};
-        let a = |kind, text: &'static str, state| ("a", kind, text, state);
-        let t = ("t", Commentary, "Working", Committed);
-        let b = ("b", Answer, "Final", Committed);
+        let a = |kind, text: &'static str, state, order| ("a", kind, text, state, order);
+        use ItemOrder::{Keep, Tail};
+        let t = ("t", Commentary, "Working", Committed, Tail);
+        let b = ("b", Answer, "Final", Committed, Tail);
         let cases = [
             (
                 vec![
-                    a(PartialAnswer, "Draft", Streaming),
-                    a(Answer, "Draft continues", Streaming),
+                    a(PartialAnswer, "Draft", Streaming, Tail),
+                    a(Answer, "Draft continues", Streaming, Tail),
                 ],
                 vec![("a", "answer", "Draft continues")],
                 vec![("final_answer", "Draft continues")],
             ),
             (
                 vec![
-                    a(Answer, "Draft", Streaming),
+                    a(Answer, "Draft", Streaming, Tail),
                     t,
                     b,
-                    a(PartialAnswer, "Draft", Committed),
+                    a(PartialAnswer, "Draft", Committed, Keep),
                 ],
                 vec![
                     ("a", "partial_answer", "Draft"),
@@ -1314,9 +1322,9 @@ mod tests {
             ),
             (
                 vec![
-                    a(PartialAnswer, "Draft", Streaming),
+                    a(PartialAnswer, "Draft", Streaming, Tail),
                     t,
-                    a(PartialAnswer, "Draft", Committed),
+                    a(PartialAnswer, "Draft", Committed, Keep),
                 ],
                 vec![
                     ("a", "partial_answer", "Draft"),
@@ -1326,9 +1334,9 @@ mod tests {
             ),
             (
                 vec![
-                    a(Answer, "Draft", Streaming),
+                    a(Answer, "Draft", Streaming, Tail),
                     t,
-                    a(Answer, "Draft", Committed),
+                    a(Answer, "Draft", Committed, Tail),
                 ],
                 vec![("t", "commentary", "Working"), ("a", "answer", "Draft")],
                 vec![
@@ -1339,9 +1347,9 @@ mod tests {
             ),
             (
                 vec![
-                    a(Answer, "Draft", Streaming),
+                    a(Answer, "Draft", Streaming, Tail),
                     t,
-                    a(Answer, "Draft continues", Committed),
+                    a(Answer, "Draft continues", Committed, Tail),
                 ],
                 vec![
                     ("t", "commentary", "Working"),
@@ -1355,10 +1363,10 @@ mod tests {
             ),
             (
                 vec![
-                    a(Answer, "X", Streaming),
+                    a(Answer, "X", Streaming, Tail),
                     t,
-                    a(Answer, "Y", Streaming),
-                    a(Answer, "X", Committed),
+                    a(Answer, "Y", Streaming, Tail),
+                    a(Answer, "X", Committed, Tail),
                 ],
                 vec![("t", "commentary", "Working"), ("a", "answer", "X")],
                 vec![
@@ -1370,10 +1378,10 @@ mod tests {
             ),
             (
                 vec![
-                    a(Answer, "Same", Committed),
-                    a(Answer, "Same", Streaming),
-                    a(Answer, "Same", Committed),
-                    a(PartialAnswer, "Same", Committed),
+                    a(Answer, "Same", Committed, Tail),
+                    a(Answer, "Same", Streaming, Keep),
+                    a(Answer, "Same", Committed, Tail),
+                    a(PartialAnswer, "Same", Committed, Tail),
                 ],
                 vec![("a", "partial_answer", "Same"), ("b", "answer", "Same")],
                 vec![
@@ -1384,14 +1392,15 @@ mod tests {
             ),
             (
                 vec![
-                    a(Answer, "Draft", Streaming),
+                    a(Answer, "Draft", Streaming, Tail),
                     (
                         "hidden",
                         Commentary,
                         "<MemoryCite id='private'/>",
                         Committed,
+                        Tail,
                     ),
-                    a(Answer, "Draft continues", Committed),
+                    a(Answer, "Draft continues", Committed, Tail),
                 ],
                 vec![
                     ("hidden", "commentary", "<MemoryCite id='private'/>"),
@@ -1404,9 +1413,9 @@ mod tests {
             let mut assembly = TurnAssembly::default();
             let mut enc = ResponsesEncoder::new("resp_a61".into(), "model".into());
             let mut frames = enc.start();
-            for (id, kind, text, state) in updates {
-                assembly.upsert_text(id.into(), kind, text.into(), state);
-                frames.extend(enc.flush_ready(&mut assembly));
+            for (id, kind, text, state, order) in updates {
+                let change = assembly.upsert_text(id.into(), kind, text.into(), state, order);
+                frames.extend(enc.flush_update(&mut assembly, change));
             }
             let settled = json!({"state":"settled", "items":settled.into_iter().map(|(id,kind,text)| json!({"id":id,"kind":kind,"text":text})).collect::<Vec<_>>()});
             assembly.reconcile_settled(&settled).unwrap();
@@ -1435,22 +1444,28 @@ mod tests {
         let mut assembly = TurnAssembly::default();
         let mut enc = ResponsesEncoder::new("resp_parts".into(), "model".into());
         let mut frames = enc.start();
-        for (id, kind, text, state) in [
-            ("r1", ReasoningSummary, "one", Committed),
-            ("r2", ReasoningSummary, "two", Committed),
-            ("r1", ReasoningSummary, "one", Committed),
-            ("a", Answer, "draft", Streaming),
-            ("r2", ReasoningSummary, "two", Committed),
+        for (id, kind, text, state, order) in [
+            ("r1", ReasoningSummary, "one", Committed, ItemOrder::Tail),
+            ("r2", ReasoningSummary, "two", Committed, ItemOrder::Tail),
+            ("r1", ReasoningSummary, "one", Committed, ItemOrder::Keep),
+            ("a", Answer, "draft", Streaming, ItemOrder::Tail),
+            ("r2", ReasoningSummary, "two", Committed, ItemOrder::Keep),
         ] {
-            assembly.upsert_text(id.into(), kind, text.into(), state);
-            frames.extend(enc.flush_ready(&mut assembly));
+            let change = assembly.upsert_text(id.into(), kind, text.into(), state, order);
+            frames.extend(enc.flush_update(&mut assembly, change));
         }
-        assembly.apply_event(StreamEvent::ItemRemove {
+        let change = assembly.apply_event(StreamEvent::ItemRemove {
             item_id: "r1".into(),
         });
-        frames.extend(enc.flush_ready(&mut assembly));
-        assembly.upsert_text("r1".into(), ReasoningSummary, "one".into(), Committed);
-        frames.extend(enc.flush_ready(&mut assembly));
+        frames.extend(enc.flush_update(&mut assembly, change));
+        let change = assembly.upsert_text(
+            "r1".into(),
+            ReasoningSummary,
+            "one".into(),
+            Committed,
+            ItemOrder::Tail,
+        );
+        frames.extend(enc.flush_update(&mut assembly, change));
         let settled = json!({"state":"settled","items":[
             {"id":"r2","kind":"reasoning_summary","text":"two"},
             {"id":"r1","kind":"reasoning_summary","text":"one"},
@@ -1508,13 +1523,14 @@ mod tests {
         let mut assembly = TurnAssembly::default();
         let mut enc = ResponsesEncoder::new("resp_render".into(), "model".into());
         let mut frames = enc.start();
-        assembly.upsert_text(
+        let change = assembly.upsert_text(
             "a".into(),
             StreamItemKind::PartialAnswer,
             raw.into(),
             ContentState::Streaming,
+            ItemOrder::Tail,
         );
-        frames.extend(enc.flush_ready(&mut assembly));
+        frames.extend(enc.flush_update(&mut assembly, change));
         let settled = json!({"state":"settled","items":[{"id":"a","kind":"answer","text":raw}]});
         assembly.reconcile_settled(&settled).unwrap();
         let (tail, response) = enc.finish(&mut assembly, &settled);
@@ -1533,17 +1549,684 @@ mod tests {
     }
 
     #[test]
+    fn local_part_closure_resolves_held_presentation_without_replay() {
+        use ContentState::{Committed, Streaming};
+        use StreamItemKind::{Answer, Commentary, PartialAnswer};
+        for (raw, safe) in [
+            ("Checking the `fixture`", "Checking the "),
+            ("Checking: $5", "Checking: "),
+            ("`fixture`", ""),
+            ("$5", ""),
+        ] {
+            assert_eq!(crate::presentation::render_stream_prefix(raw), safe);
+            assert_eq!(crate::presentation::render_for_codex_tui(raw), raw);
+            for kind in [Commentary, Answer, PartialAnswer] {
+                let mut assembly = TurnAssembly::default();
+                let mut enc = ResponsesEncoder::new("resp_local_close".into(), "model".into());
+                let mut frames = enc.start();
+                let change =
+                    assembly.upsert_text("a".into(), kind, raw.into(), Streaming, ItemOrder::Tail);
+                let live = enc.flush_update(&mut assembly, change);
+                assert_eq!(
+                    live.iter()
+                        .filter(|f| f["type"] == "response.output_text.delta")
+                        .map(|f| f["delta"].as_str().unwrap())
+                        .collect::<String>(),
+                    safe
+                );
+                if safe.is_empty() {
+                    assert!(live.is_empty());
+                }
+                frames.extend(live);
+                // An actually invisible projection must not force local closure.
+                let change = assembly.upsert_text(
+                    "invisible".into(),
+                    Commentary,
+                    "<MemoryCite/>".into(),
+                    Committed,
+                    ItemOrder::Tail,
+                );
+                assert!(enc.flush_update(&mut assembly, change).is_empty());
+                let change = assembly.upsert_text(
+                    "b".into(),
+                    Commentary,
+                    "Working".into(),
+                    Streaming,
+                    ItemOrder::Tail,
+                );
+                let switched = enc.flush_update(&mut assembly, change);
+                let old_phase = if kind == Commentary {
+                    "commentary"
+                } else {
+                    "partial_answer"
+                };
+                let closed = switched
+                    .iter()
+                    .find(|f| f["type"] == "response.output_item.done")
+                    .unwrap();
+                assert_eq!(closed["item"]["phase"], old_phase);
+                assert_eq!(closed["item"]["content"][0]["text"], raw);
+                frames.extend(switched);
+                // Neither an unchanged live snapshot nor later native closure
+                // may interrupt the active second source or replay the first.
+                let change =
+                    assembly.upsert_text("a".into(), kind, raw.into(), Streaming, ItemOrder::Keep);
+                assert!(enc.flush_update(&mut assembly, change).is_empty());
+                let closed_kind = if kind == Commentary {
+                    Commentary
+                } else {
+                    PartialAnswer
+                };
+                let change = assembly.upsert_text(
+                    "a".into(),
+                    closed_kind,
+                    raw.into(),
+                    Committed,
+                    ItemOrder::Keep,
+                );
+                assert!(enc.flush_update(&mut assembly, change).is_empty());
+                let change = assembly.upsert_text(
+                    "f".into(),
+                    Answer,
+                    "Final".into(),
+                    Committed,
+                    ItemOrder::Tail,
+                );
+                frames.extend(enc.flush_update(&mut assembly, change));
+                let settled = json!({"state":"settled","items":[
+                    {"id":"a","kind":old_phase,"text":raw},
+                    {"id":"b","kind":"commentary","text":"Working"},
+                    {"id":"f","kind":"answer","text":"Final"}
+                ]});
+                assembly.reconcile_settled(&settled).unwrap();
+                let (tail, response) = enc.finish(&mut assembly, &settled);
+                frames.extend(tail);
+                let output = response["output"].as_array().unwrap();
+                assert_eq!(output.len(), 3, "{kind:?} {raw:?}: {output:?}");
+                for (item, (phase, text)) in output.iter().zip([
+                    (old_phase, raw),
+                    ("commentary", "Working"),
+                    ("final_answer", "Final"),
+                ]) {
+                    assert_eq!(item["phase"], phase);
+                    assert_eq!(item["content"][0]["text"], text);
+                }
+                assert_sequential_messages(&frames, &response);
+            }
+        }
+    }
+
+    #[test]
+    fn local_part_closure_keeps_real_revisions_and_withdrawal_distinct() {
+        use ContentState::{Committed, Streaming};
+        use StreamItemKind::{Answer, Commentary};
+        let mut assembly = TurnAssembly::default();
+        let mut enc = ResponsesEncoder::new("resp_local_revision".into(), "model".into());
+        let mut frames = enc.start();
+        for (id, kind, text, state, order) in [
+            ("a", Commentary, "Check `old`", Streaming, ItemOrder::Tail),
+            ("b", Commentary, "Working", Committed, ItemOrder::Tail),
+            ("a", Commentary, "Check `new`", Streaming, ItemOrder::Tail),
+            (
+                "a",
+                Commentary,
+                "Check `new` and $5",
+                Streaming,
+                ItemOrder::Tail,
+            ),
+            ("c", Commentary, "Working", Committed, ItemOrder::Tail),
+            (
+                "a",
+                Commentary,
+                "Check `new` and $5",
+                Committed,
+                ItemOrder::Keep,
+            ),
+            (
+                "a",
+                Commentary,
+                "Old `withheld`",
+                Streaming,
+                ItemOrder::Tail,
+            ),
+            (
+                "a",
+                Commentary,
+                "New `withdrawn`",
+                Streaming,
+                ItemOrder::Tail,
+            ),
+        ] {
+            let change = assembly.upsert_text(id.into(), kind, text.into(), state, order);
+            frames.extend(enc.flush_update(&mut assembly, change));
+        }
+        let change = assembly.apply_event(StreamEvent::ItemRemove {
+            item_id: "a".into(),
+        });
+        frames.extend(enc.flush_update(&mut assembly, change));
+        let change = assembly.upsert_text(
+            "a".into(),
+            Commentary,
+            "New `withdrawn`".into(),
+            Streaming,
+            ItemOrder::Tail,
+        );
+        frames.extend(enc.flush_update(&mut assembly, change));
+        let change = assembly.upsert_text(
+            "f".into(),
+            Answer,
+            "Final".into(),
+            Committed,
+            ItemOrder::Tail,
+        );
+        frames.extend(enc.flush_update(&mut assembly, change));
+        // An actual later native revision must still be delivered, even after
+        // the final source. Only status/local-render-only replay is removed.
+        let change = assembly.upsert_text(
+            "a".into(),
+            Commentary,
+            "Actual late $6".into(),
+            Committed,
+            ItemOrder::Tail,
+        );
+        frames.extend(enc.flush_update(&mut assembly, change));
+        let settled = json!({"state":"settled","items":[
+            {"id":"b","kind":"commentary","text":"Working"},
+            {"id":"c","kind":"commentary","text":"Working"},
+            {"id":"f","kind":"answer","text":"Final"},
+            {"id":"a","kind":"commentary","text":"Actual late $6"}
+        ]});
+        assembly.reconcile_settled(&settled).unwrap();
+        let (tail, response) = enc.finish(&mut assembly, &settled);
+        frames.extend(tail);
+        let actual = response["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                (
+                    item["phase"].as_str().unwrap(),
+                    item["content"][0]["text"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [
+                ("commentary", "Check `old`"),
+                ("commentary", "Working"),
+                ("commentary", "Check `new` and $5"),
+                ("commentary", "Working"),
+                ("commentary", "Old "),
+                ("commentary", "New "),
+                ("commentary", "New `withdrawn`"),
+                ("final_answer", "Final"),
+                ("commentary", "Actual late $6"),
+            ]
+        );
+        assert_sequential_messages(&frames, &response);
+    }
+
+    #[test]
+    fn fully_held_public_sources_keep_latest_observation_order() {
+        use ContentState::{Committed, Streaming};
+        use StreamItemKind::{Answer, Commentary};
+        for (updates, settled, expected) in [
+            (
+                vec![
+                    ("a", Commentary, "$5", Streaming),
+                    ("b", Commentary, "`fixture`", Streaming),
+                    ("a", Commentary, "$6", Streaming),
+                    ("f", Answer, "Final", Committed),
+                ],
+                vec![
+                    ("b", "commentary", "`fixture`"),
+                    ("a", "commentary", "$6"),
+                    ("f", "answer", "Final"),
+                ],
+                vec![
+                    ("commentary", "`fixture`"),
+                    ("commentary", "$6"),
+                    ("final_answer", "Final"),
+                ],
+            ),
+            (
+                vec![
+                    ("a", Answer, "Draft", Streaming),
+                    ("b", Commentary, "$5", Streaming),
+                    ("a", Answer, "Draft", Committed),
+                ],
+                vec![("b", "commentary", "$5"), ("a", "answer", "Draft")],
+                vec![
+                    ("partial_answer", "Draft"),
+                    ("commentary", "$5"),
+                    ("final_answer", "Draft"),
+                ],
+            ),
+        ] {
+            let mut assembly = TurnAssembly::default();
+            let mut enc = ResponsesEncoder::new("resp_held_order".into(), "model".into());
+            let mut frames = enc.start();
+            for (id, kind, text, state) in updates {
+                let change =
+                    assembly.upsert_text(id.into(), kind, text.into(), state, ItemOrder::Tail);
+                frames.extend(enc.flush_update(&mut assembly, change));
+            }
+            let settled = json!({"state":"settled","items":settled.into_iter().map(|(id,kind,text)| json!({"id":id,"kind":kind,"text":text})).collect::<Vec<_>>()});
+            assembly.reconcile_settled(&settled).unwrap();
+            let (tail, response) = enc.finish(&mut assembly, &settled);
+            frames.extend(tail);
+            let actual = response["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    (
+                        item["phase"].as_str().unwrap(),
+                        item["content"][0]["text"].as_str().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+            assert_sequential_messages(&frames, &response);
+        }
+    }
+
+    #[test]
+    fn r3_adjacent_hint_coalescing_order_boundary() {
+        use ItemOrder::{Keep, Tail};
+        use StreamItemKind::{Answer, PartialAnswer};
+        let upsert = |id: &str, kind, text: &str, committed, order| StreamEvent::ItemUpsert {
+            item_id: id.into(),
+            item_kind: kind,
+            text: text.into(),
+            committed,
+            streamable: true,
+            order,
+        };
+        let observed = [
+            upsert("answer:a", Answer, "$5", false, Tail),
+            upsert("answer:b", Answer, "$6", false, Tail),
+            upsert("answer:a", PartialAnswer, "$5", false, Tail),
+            upsert("answer:a", PartialAnswer, "$5", true, Keep),
+            upsert("answer:f", Answer, "Final", true, Tail),
+        ];
+        let settled = json!({"state":"settled","items":[
+            {"id":"answer:b","kind":"partial_answer","text":"$6"},
+            {"id":"answer:a","kind":"partial_answer","text":"$5"},
+            {"id":"answer:f","kind":"answer","text":"Final"}
+        ]});
+        for schedule in 0..16 {
+            let (tx, mut rx) = crate::cdp::lane_channel();
+            let mut assembly = TurnAssembly::default();
+            let mut enc = ResponsesEncoder::new("r3_coalescing".into(), "model".into());
+            let mut frames = enc.start();
+            let mut drained = vec![];
+            for (i, event) in observed.iter().enumerate() {
+                assert!(tx.send_nonblocking(event.clone()));
+                if i == 4 || schedule & (1 << i) != 0 {
+                    while let Ok(event) = rx.try_recv() {
+                        drained.push(event.clone());
+                        let change = assembly.apply_event(event);
+                        frames.extend(enc.flush_update(&mut assembly, change));
+                    }
+                }
+            }
+            if schedule == 0 {
+                assert_eq!(
+                    drained,
+                    vec![
+                        observed[0].clone(),
+                        observed[1].clone(),
+                        upsert("answer:a", PartialAnswer, "$5", true, Tail),
+                        observed[4].clone()
+                    ]
+                );
+            } else if schedule == 15 {
+                assert_eq!(drained, observed);
+            }
+            assert_eq!(
+                assembly
+                    .items
+                    .iter()
+                    .map(|i| i.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["answer:b", "answer:a", "answer:f"]
+            );
+            assembly.reconcile_settled(&settled).unwrap();
+            let (tail, response) = enc.finish(&mut assembly, &settled);
+            frames.extend(tail);
+            assert_sequential_messages(&frames, &response);
+            let actual = response["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    (
+                        i["phase"].as_str().unwrap(),
+                        i["content"][0]["text"].as_str().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual,
+                vec![
+                    ("partial_answer", "$6"),
+                    ("partial_answer", "$5"),
+                    ("final_answer", "Final")
+                ],
+                "{schedule}"
+            );
+        }
+    }
+
+    #[test]
+    fn observation_order_distinguishes_partial_closure_from_revision() {
+        use ContentState::{Committed, Mutable, Streaming};
+        use StreamItemKind::{Answer, Commentary, PartialAnswer, ReasoningSummary};
+        // Source order is independent of whether the old snapshot rendered
+        // any bytes. Explicit hint changes preserve Native observation order;
+        // closing an unchanged provisional answer as partial does not.
+        for (old_kind, old_state, kind, state, text, moves) in [
+            (Answer, Streaming, Answer, Streaming, "$5", false),
+            (
+                PartialAnswer,
+                Streaming,
+                PartialAnswer,
+                Streaming,
+                "$5",
+                false,
+            ),
+            (Answer, Streaming, PartialAnswer, Streaming, "$5", true),
+            (PartialAnswer, Streaming, Answer, Streaming, "$5", true),
+            (Answer, Streaming, PartialAnswer, Committed, "$5", false),
+            (
+                PartialAnswer,
+                Streaming,
+                PartialAnswer,
+                Committed,
+                "$5",
+                false,
+            ),
+            (Answer, Streaming, PartialAnswer, Committed, "$7", true),
+            (PartialAnswer, Streaming, Answer, Committed, "$5", true),
+            (Answer, Streaming, Answer, Committed, "$5", true),
+            (Answer, Committed, PartialAnswer, Committed, "$5", true),
+            (PartialAnswer, Committed, Answer, Committed, "$5", true),
+            (Answer, Committed, Answer, Committed, "$5", false),
+            (
+                PartialAnswer,
+                Committed,
+                PartialAnswer,
+                Committed,
+                "$7",
+                true,
+            ),
+            (Answer, Streaming, Answer, Streaming, "$5 more", true),
+            (Commentary, Streaming, Commentary, Committed, "$5", false),
+            (Commentary, Streaming, Answer, Streaming, "$5", true),
+            (
+                ReasoningSummary,
+                Mutable,
+                ReasoningSummary,
+                Streaming,
+                "$5",
+                true,
+            ),
+            (
+                ReasoningSummary,
+                Mutable,
+                ReasoningSummary,
+                Committed,
+                "$5",
+                true,
+            ),
+            (Answer, Mutable, PartialAnswer, Committed, "$5", true),
+            (
+                ReasoningSummary,
+                Streaming,
+                ReasoningSummary,
+                Committed,
+                "$5",
+                false,
+            ),
+        ] {
+            let mut assembly = TurnAssembly::default();
+            assembly.upsert_text(
+                "a".into(),
+                old_kind,
+                "$5".into(),
+                old_state,
+                ItemOrder::Tail,
+            );
+            assembly.upsert_text("b".into(), Answer, "$5".into(), Streaming, ItemOrder::Tail);
+            assembly.upsert_text(
+                "a".into(),
+                kind,
+                text.into(),
+                state,
+                if moves {
+                    ItemOrder::Tail
+                } else {
+                    ItemOrder::Keep
+                },
+            );
+            let actual = assembly
+                .items
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual,
+                if moves {
+                    vec!["b", "a"]
+                } else {
+                    vec!["a", "b"]
+                },
+                "{old_kind:?} {old_state:?} -> {kind:?} {state:?}: {text}"
+            );
+            assert_eq!(
+                assembly.items.iter().find(|i| i.id == "a").unwrap().state,
+                state
+            );
+        }
+    }
+
+    #[test]
+    fn r2_independent_active_revision_after_held_sources() {
+        use ContentState::{Committed, Streaming};
+        use StreamItemKind::{Answer, Commentary};
+        for (initial, changed, expected_old, expected_new) in [
+            ("Initial", "Initial again $6", "Initial", "Initial again $6"),
+            ("Initial", "`new`", "Initial", "`new`"),
+            ("Check `old`", "Revised `new`", "Check ", "Revised `new`"),
+            ("Check `old`", "Check `new`", "Check ", "Check `new`"),
+        ] {
+            let mut assembly = TurnAssembly::default();
+            let mut enc = ResponsesEncoder::new("r2_active_revision".into(), "model".into());
+            let mut frames = enc.start();
+            let change = assembly.upsert_text(
+                "a".into(),
+                Commentary,
+                initial.into(),
+                Streaming,
+                ItemOrder::Tail,
+            );
+            frames.extend(enc.flush_update(&mut assembly, change));
+            for (id, text) in [("b", "$5"), ("c", "`held`")] {
+                let change = assembly.upsert_text(
+                    id.into(),
+                    Commentary,
+                    text.into(),
+                    Streaming,
+                    ItemOrder::Tail,
+                );
+                assert!(enc.flush_update(&mut assembly, change).is_empty());
+            }
+            // A real later revision may supersede the old active source;
+            // earlier held sources must precede the new source revision.
+            let change = assembly.upsert_text(
+                "a".into(),
+                Commentary,
+                changed.into(),
+                Streaming,
+                ItemOrder::Tail,
+            );
+            frames.extend(enc.flush_update(&mut assembly, change));
+            let change = assembly.upsert_text(
+                "f".into(),
+                Answer,
+                "Final".into(),
+                Committed,
+                ItemOrder::Tail,
+            );
+            frames.extend(enc.flush_update(&mut assembly, change));
+            // Native commitment of unchanged commentary is not a new item.
+            for (id, text) in [("a", changed), ("b", "$5"), ("c", "`held`")] {
+                let change = assembly.upsert_text(
+                    id.into(),
+                    Commentary,
+                    text.into(),
+                    Committed,
+                    ItemOrder::Keep,
+                );
+                assert!(
+                    enc.flush_update(&mut assembly, change).is_empty(),
+                    "{initial:?} -> {changed:?}: {id}"
+                );
+            }
+            let settled = json!({"state":"settled","items":[
+                {"id":"b","kind":"commentary","text":"$5"},
+                {"id":"c","kind":"commentary","text":"`held`"},
+                {"id":"a","kind":"commentary","text":changed},
+                {"id":"f","kind":"answer","text":"Final"}
+            ]});
+            assembly.reconcile_settled(&settled).unwrap();
+            let (tail, response) = enc.finish(&mut assembly, &settled);
+            frames.extend(tail);
+            let actual = response["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    (
+                        i["phase"].as_str().unwrap(),
+                        i["content"][0]["text"].as_str().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            eprintln!("R2 revision {initial:?} -> {changed:?}: {actual:?}");
+            assert_eq!(
+                actual,
+                vec![
+                    ("commentary", expected_old),
+                    ("commentary", "$5"),
+                    ("commentary", "`held`"),
+                    ("commentary", expected_new),
+                    ("final_answer", "Final")
+                ]
+            );
+            assert_sequential_messages(&frames, &response);
+        }
+    }
+
+    #[test]
+    fn w2_terminal_raw_joined_bounds_and_defensive_reconciliation() {
+        let limit = crate::stream::MAX_FINAL_ANSWER_BYTES;
+        for multibyte in [false, true] {
+            for offset in [-1isize, 0, 1] {
+                let first = if multibyte {
+                    "한".repeat(174762)
+                } else {
+                    "a".repeat(524287)
+                };
+                let total = (limit as isize + offset) as usize;
+                let remainder = total - first.len() - 2;
+                let last = if multibyte {
+                    "😀".repeat(remainder / 4) + &"x".repeat(remainder % 4)
+                } else {
+                    "b".repeat(remainder)
+                };
+                assert_eq!(first.len() + 2 + last.len(), total);
+                for exact in [false, true] {
+                    let mut assembly = TurnAssembly::new(exact);
+                    let settled = json!({"state":"settled","items":[
+                        {"id":"a","kind":"answer","text":first},
+                        {"id":"b","kind":"answer","text":last}
+                    ]});
+                    let result = assembly.reconcile_settled(&settled);
+                    if offset <= 0 {
+                        result.unwrap();
+                        assert_eq!(assembly.items.len(), 2);
+                        assert_eq!(
+                            assembly.items[0].content,
+                            crate::stream::AssembledContent::Answer(first.clone())
+                        );
+                        assert_eq!(
+                            assembly.items[1].content,
+                            crate::stream::AssembledContent::Answer(last.clone())
+                        );
+                    } else {
+                        assert_eq!(result.unwrap_err().code, "native_content_bound");
+                    }
+                }
+            }
+        }
+        let mut assembly = TurnAssembly::default();
+        let settled = json!({"state":"settled","items":[
+            {"id":"a","kind":"commentary","text":"old"},
+            {"id":"","kind":"answer","text":"ignored"},
+            {"id":"b","kind":"answer","text":"final"},
+            {"id":"a","kind":"commentary","text":"new"},
+            {"id":"b","kind":"unknown","text":"ignored"},
+            {"id":"a","kind":"commentary","text":""}
+        ]});
+        assembly.reconcile_settled(&settled).unwrap();
+        assert_eq!(
+            assembly
+                .items
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            assembly.items[0].content,
+            crate::stream::AssembledContent::Commentary("new".into())
+        );
+        assert_eq!(
+            assembly.items[1].content,
+            crate::stream::AssembledContent::Answer("final".into())
+        );
+        for kind in ["answer", "partial_answer"] {
+            let mut assembly = TurnAssembly::default();
+            let bad = json!({"state":"settled","items":[{"id":"a","kind":kind,"text":"x".repeat(limit+1)}]});
+            assert_eq!(
+                assembly.reconcile_settled(&bad).unwrap_err().code,
+                "native_content_bound"
+            );
+        }
+        let mut assembly = TurnAssembly::default();
+        assembly.apply_event(StreamEvent::Overflow);
+        assert_eq!(
+            assembly.reconcile_settled(&settled).unwrap_err().code,
+            "cdp_lane_overflow"
+        );
+    }
+
+    #[test]
     fn exact_output_does_not_stream_provisional_text() {
         let mut enc = ResponsesEncoder::new("resp_exact".into(), "model".into());
         let mut assembly = TurnAssembly::new(true);
-        assembly.apply_event(StreamEvent::ItemUpsert {
+        let change = assembly.apply_event(StreamEvent::ItemUpsert {
             item_id: "answer:live".into(),
             item_kind: StreamItemKind::Answer,
             text: "draft".into(),
             committed: false,
             streamable: true,
+            order: ItemOrder::Tail,
         });
-        assert!(enc.flush_ready(&mut assembly).is_empty());
+        assert!(enc.flush_update(&mut assembly, change).is_empty());
         let raw = "{\"value\":\"<bold>literal</bold>\"}";
         let settled =
             json!({"state":"settled","items":[{"id":"final","kind":"answer","text":raw}]});

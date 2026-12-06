@@ -204,10 +204,15 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     the result. Use the generic `MCP tool` label when the envelope supplies
     no public name.
   - **Ordered, bounded transport:** LaneMailbox preserves meaningful event
-    order and terminal/committed observations; coalesce only superseded
-    mutable snapshots within safe boundaries, with bounded memory and
-    backpressure isolated per lane. TurnAssembly reduces normalized
-    source items once. Native SSE output uses sequential compatible items;
+    order and terminal/committed observations; coalesce only adjacent
+    superseded snapshots within safe boundaries, composing the Page Driver's
+    explicit keep/tail order operation, with bounded memory and backpressure
+    isolated per lane. TurnAssembly reflects that order once. Bounded answer
+    and partial-answer events admit up to 1 MiB raw UTF-8 under the existing
+    8 MiB binding-payload and 16 MiB frame limits. Answer events require
+    the existing bounded ASCII lane and answer-source envelope. Other
+    binding categories retain the 512 KiB envelope limit. Invalid envelopes
+    have no routed effect. Native SSE output uses sequential compatible items;
     publish public progress promptly without blocking behind an indefinitely
     open item or mutable final candidate. Use native same-item consolidation
     only where verified, not unsupported concurrent item interleaving.
@@ -230,7 +235,10 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     Uncommitted same-source, same-text answer snapshots do not downgrade a
     committed Native projection.
     Preserve independently equal-text source items and meaningful observation
-    order; terminal drain uses the same encoder. JSON and Control may omit
+    order; drain actual observations before the one ordered settled snapshot,
+    without synthetic terminal events. Live exact-answer upserts are suppressed;
+    an overbound live answer withdraws its obsolete local projection without
+    changing Native execution. JSON and Control may omit
     superseded un-emitted drafts. The binding records the actual delivered
     sequence and phases. Ordinary settled empty/partial-only output completes
     with `end_turn: true`; missing required exact text is a delivery error

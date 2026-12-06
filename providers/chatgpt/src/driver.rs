@@ -839,6 +839,8 @@ pub(crate) async fn fixture_page_driver_stream(
         json!(lane),
         json!(token)
     );
+    let inline_gap = mode.starts_with("review-inline-");
+    let r2_gap = mode.starts_with("r2-") || mode.starts_with("r3-") || mode.starts_with("w2-");
     let peer = tokio::spawn(async move {
         let mut reader = BufReader::new(rr);
         let mut frame = Vec::new();
@@ -872,10 +874,16 @@ pub(crate) async fn fixture_page_driver_stream(
         for event in &identity[2..] {
             rw.write_all(envelope(event).as_bytes()).await.unwrap();
         }
-        // Everything before final is a burst; the deliberate gap exercises
-        // sequenced keepalive through the real official consumer idle limit.
+        // Delay later callbacks, not the initial public progress. For
+        // held presentation fixtures also separate the first source switch
+        // from the initial snapshot. The final gap exercises the idle limit.
         for event in proof["events"].as_array().unwrap() {
-            if event["item_id"] == "answer:final" && !gap.is_zero() {
+            if (r2_gap
+                || event["item_id"] == "answer:final"
+                || event["item_id"] == "mcp:result"
+                || (inline_gap && event["item_id"] == "mcp:call" && event["committed"] == false))
+                && !gap.is_zero()
+            {
                 tokio::time::sleep(gap).await;
             }
             rw.write_all(envelope(event).as_bytes()).await.unwrap();

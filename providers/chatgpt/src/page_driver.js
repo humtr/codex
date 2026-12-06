@@ -2367,13 +2367,16 @@
     let scopeConflict = null;
     let nativeStop = null, terminalConflict = false, adverseOutcome = false, ambiguousStop = false;
     let terminalId = null;
-    const publishItem = (item, settled = false) => {
-      // Exact output is delivered from the qualified terminal snapshot only.
-      if (preserveText && (item.kind === "partial_answer" || (!settled && item.kind === "answer"))) return;
-      if (["answer", "partial_answer"].includes(item.kind) &&
-          new TextEncoder().encode(item.text).byteLength > MAX_FINAL_BYTES) return;
+    const publishable = item => !["answer", "partial_answer"].includes(item.kind) ||
+      (!preserveText && new TextEncoder().encode(item.text).byteLength <= MAX_FINAL_BYTES);
+    const publishItem = (item, order, old) => {
+      if (!publishable(item)) {
+        // Withdraw an obsolete local live projection, not the Native source.
+        if (old && publishable(old)) emitStream({ kind: "item_remove", item_id: item.id });
+        return;
+      }
       emitStream({ kind: "item_upsert", item_id: item.id, item_kind: item.kind,
-        text: item.text, committed: item.committed, streamable: item.streamable });
+        text: item.text, committed: item.committed, streamable: item.streamable, order });
     };
     const removeItem = id => {
       if (!turn.items.delete(id)) return;
@@ -2386,14 +2389,17 @@
       if (old && old.committed && !committed && old.text === text &&
           ["answer", "partial_answer"].includes(old.kind) && ["answer", "partial_answer"].includes(kind)) return;
       if (old && old.kind === kind && old.text === text && old.committed === committed && old.streamable === streamable) return;
-      // Revisions and newly qualified finals retain their Native observation
-      // order in settled output, including when no draft was emitted (exact/JSON).
-      if (old && (old.kind !== kind || old.text !== text ||
-          (kind === "answer" && committed && !old.committed) ||
-          (!old.committed && !old.streamable && (committed || streamable)))) turn.items.delete(id);
+      // Choose Native observation order once, including the operation sent
+      // to the live projection. Same-text explicit partial closure keeps its slot.
+      const partialClosure = old && !old.committed && committed &&
+        old.kind === "answer" && kind === "partial_answer" && old.text === text;
+      const tail = !old || old.text !== text || (old.kind !== kind && !partialClosure) ||
+        (kind === "answer" && committed && !old.committed) ||
+        (!old.committed && !old.streamable && (committed || streamable));
+      if (old && tail) turn.items.delete(id);
       const item = { id, kind, text, committed, streamable, sourceMessageId };
       turn.items.set(id, item);
-      publishItem(item);
+      publishItem(item, tail ? "tail" : "keep", old);
     };
 
     // Both native callbacks supply snapshots, not a reconstruction of the
@@ -2425,7 +2431,8 @@
       if (isPublicMessage(msg)) {
         const mcp = extractMcpProgressLabel(msg);
         if (mcp !== null) {
-          if (mcp) summary("mcp", mcp, committed);
+          if (mcp && msg.author?.role === "assistant") put("mcp", "reasoning_summary", mcp, committed, true);
+          else if (mcp) summary("mcp", mcp, committed);
         } else if (canExposeReasoning(msg) && type === "thoughts") {
           if (Array.isArray(content.thoughts)) {
             content.thoughts.forEach((entry, i, all) => summary(`thought:${i + 1}`, formatThoughtEntry(entry),
@@ -2441,7 +2448,7 @@
           if (isVisibleAssistantMessage(msg) && !messageError(msg) && ["text", "multimodal_text"].includes(type)) {
             const text = extractRawPartsText(msg);
             if (msg.channel === "commentary" || msg.metadata?.is_thinking_preamble_message === true) {
-              put("commentary", "commentary", text);
+              put("commentary", "commentary", text, committed, true);
             } else if (msg.channel == null || msg.channel === "final") {
               const partial = msg.end_turn === false || msg.status === "finished_partial_completion";
               // Unfinished answer kinds are provisional hints, not wire phases.
@@ -2589,13 +2596,10 @@
         if ((item.kind === "answer" && overBound) || (item.kind === "partial_answer" &&
             new TextEncoder().encode(item.text).byteLength > MAX_FINAL_BYTES)) {
           turn.error = { code: "native_content_bound", detail: "answer exceeds 1 MiB UTF-8 limit" };
-          removeItem(item.id);
+          turn.items.delete(item.id);
           continue;
         }
-        if (!item.committed || preserveText && ["answer", "partial_answer"].includes(item.kind)) {
-          item.committed = true;
-          publishItem(item, true);
-        }
+        item.committed = true;
       }
       turn.messageId = terminalId || final?.sourceMessageId || null;
     };

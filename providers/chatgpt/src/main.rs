@@ -666,6 +666,7 @@ mod tests {
                                 text,
                                 committed,
                                 streamable: snapshot["streamable"].as_bool().unwrap_or(false),
+                                order: serde_json::from_value(snapshot["order"].clone()).unwrap(),
                             }
                         };
                         tx.send_nonblocking(event);
@@ -920,7 +921,7 @@ mod tests {
             "assistant_text": "Checking files",
             "test_snapshots": [{
                 "item_id": "mcp:termux-shell-exec",
-                "kind": "reasoning_summary",
+                "order":"tail","kind": "reasoning_summary",
                 "text": "Running TermuxShell.exec",
                 "committed": true,
                 "streamable": false,
@@ -1228,12 +1229,12 @@ mod tests {
             "assistant_text": "Final answer",
             "items": [{"id":"r","kind":"reasoning_summary","text":"Visible summary"}, {"id":"a","kind":"answer","text":"Final answer"}],
             "test_snapshots": [
-                {"item_id":"r","kind":"reasoning","text":"Visible","committed":false,"streamable":true,"delay_ms":1000},
-                {"item_id":"r","kind":"reasoning","text":"Visible summary","committed":false,"streamable":true,"delay_ms":1000},
-                {"item_id":"r","kind":"reasoning","text":"Visible summary","committed":true,"delay_ms":1000},
-                {"item_id":"a","kind":"answer","text":"Final","committed":false,"streamable":true,"delay_ms":1000},
-                {"item_id":"a","kind":"answer","text":"Final answer","committed":false,"streamable":true,"delay_ms":1000},
-                {"item_id":"a","kind":"answer","text":"Final answer","committed":true,"delay_ms":250000}
+                {"item_id":"r","order":"tail","kind":"reasoning","text":"Visible","committed":false,"streamable":true,"delay_ms":1000},
+                {"item_id":"r","order":"tail","kind":"reasoning","text":"Visible summary","committed":false,"streamable":true,"delay_ms":1000},
+                {"item_id":"r","order":"keep","kind":"reasoning","text":"Visible summary","committed":true,"delay_ms":1000},
+                {"item_id":"a","order":"tail","kind":"answer","text":"Final","committed":false,"streamable":true,"delay_ms":1000},
+                {"item_id":"a","order":"tail","kind":"answer","text":"Final answer","committed":false,"streamable":true,"delay_ms":1000},
+                {"item_id":"a","order":"tail","kind":"answer","text":"Final answer","committed":true,"delay_ms":250000}
             ]
         }));
         let start = tokio::time::Instant::now();
@@ -1575,12 +1576,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires an installed official Termux Codex CLI"]
     async fn native_codex_reads_provider_summary_and_answer_items() {
-        use std::time::Duration;
-        let root = std::env::temp_dir().join(format!(
-            "provider-native-{}",
-            config::random_hex(8).unwrap()
-        ));
-        for mode in [
+        native_codex_fixture(&[
             "final",
             "normal",
             "revised",
@@ -1593,7 +1589,731 @@ mod tests {
             "stopped",
             "policy",
             "unknown",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an installed official Termux Codex CLI"]
+    async fn a62_native_progress_committed() {
+        native_codex_fixture(&["progress-committed", "review-inline-committed"]).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an installed official Termux Codex CLI"]
+    async fn a62_native_progress_mutable() {
+        native_codex_fixture(&[
+            "progress-mutable",
+            "review-inline-mutable",
+            "review-inline-currency",
+            "review-inline-revision",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an installed official Termux Codex CLI"]
+    async fn a62_native_progress_missing_status() {
+        native_codex_fixture(&[
+            "progress-missing-status",
+            "review-inline-missing",
+            "review-inline-wholly-held",
+            "review-inline-answer",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "R2 independent local synthetic official CLI fixture"]
+    async fn r2_independent_cli() {
+        native_codex_fixture(&["r2-order", "r2-withdraw"]).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "R2 independent local JS/CDP/Responses regression"]
+    async fn r2_independent_wire() {
+        use futures_util::StreamExt;
+        let history = config::HistoryConfig {
+            auto_project: false,
+            ..Default::default()
+        };
+        for mode in ["r2-order", "r2-withdraw"] {
+            let driver = MockDriver::new(json!({"test_native_fixture":mode,"test_gap_ms":180}));
+            let threads = Arc::new(crate::session::ResponseThreadMap::default());
+            let request = json!({"input":"synthetic R2 public progress","stream":true});
+            let response = crate::responses::handle_responses(
+                driver.clone(),
+                &Default::default(),
+                &history,
+                threads.clone(),
+                Some("r2-order".into()),
+                request.clone(),
+            )
+            .await
+            .unwrap();
+            let mut stream = response.into_body().into_data_stream();
+            let mut frames = vec![];
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.unwrap();
+                for raw in std::str::from_utf8(&chunk)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                {
+                    frames.push(serde_json::from_str::<Value>(raw).unwrap());
+                }
+            }
+            let mut active = None;
+            let mut done = vec![];
+            for (seq, f) in frames.iter().enumerate() {
+                assert_eq!(f["sequence_number"], seq);
+                assert!(!f.to_string().contains("FIXTURE_PRIVATE_"));
+                match f["type"].as_str().unwrap() {
+                    "response.output_item.added" => {
+                        assert!(active.is_none());
+                        assert_eq!(f["output_index"], done.len());
+                        active = Some(f["item"]["id"].clone());
+                    }
+                    "response.output_item.done" => {
+                        assert_eq!(active.take().unwrap(), f["item"]["id"]);
+                        assert_eq!(f["output_index"], done.len());
+                        done.push(f["item"].clone());
+                    }
+                    _ if f.get("item_id").is_some() => {
+                        assert_eq!(active.as_ref().unwrap(), &f["item_id"]);
+                        assert_eq!(f["output_index"], done.len());
+                    }
+                    _ => {}
+                }
+            }
+            assert!(active.is_none());
+            let terminal = frames.last().unwrap();
+            assert_eq!(terminal["type"], "response.completed");
+            assert_eq!(terminal["response"]["output"], json!(done));
+            let actual = done
+                .iter()
+                .filter(|i| i["type"] == "message")
+                .map(|i| {
+                    (
+                        i["phase"].as_str().unwrap(),
+                        i["content"][0]["text"].as_str().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            eprintln!("R2 INDEPENDENT {mode} messages={actual:?} output={done:?}");
+            let expected = if mode == "r2-order" {
+                vec![
+                    ("partial_answer", "Draft"),
+                    ("commentary", "`held`"),
+                    ("commentary", "$6"),
+                    ("final_answer", "Draft"),
+                    ("commentary", "Actual late $7"),
+                    ("commentary", "Actual late $8"),
+                ]
+            } else {
+                vec![
+                    ("commentary", "Check `a`"),
+                    ("commentary", "$5"),
+                    ("commentary", "$5"),
+                    ("commentary", "Working"),
+                    ("commentary", "Revised "),
+                    ("commentary", "Revised `d`"),
+                    ("final_answer", "Final"),
+                ]
+            };
+            assert_eq!(actual, expected, "{mode}");
+            if mode == "r2-order" {
+                let reasons = done
+                    .iter()
+                    .filter(|i| i["type"] == "reasoning")
+                    .collect::<Vec<_>>();
+                assert_eq!(reasons.len(), 1);
+                assert_eq!(
+                    reasons[0]["summary"],
+                    json!([{"type":"summary_text","text":"Running MCP tool"},{"type":"summary_text","text":"Completed MCP tool"}])
+                );
+            }
+            let canon = done
+                .iter()
+                .map(|i| crate::turn::canonical_item(i).unwrap().unwrap())
+                .collect::<Vec<_>>();
+            let row = threads.get("session:r2-order").unwrap();
+            let input = crate::turn::canonical_input(&request).unwrap();
+            assert_eq!(row.input_len, input.len() + canon.len());
+            assert_eq!(
+                row.prefix_sha256,
+                crate::session::prefix_extend(
+                    crate::session::prefix_extend([0; 32], &input),
+                    &canon
+                )
+            );
+            assert!(row.sending.is_none());
+            assert_eq!(
+                driver
+                    .native_fixture_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "R2 independent terminal phase CLI fixture"]
+    async fn r2_terminal_phase_cli() {
+        native_codex_fixture(&["r2-phase-held", "r2-phase-visible"]).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "R2 independent terminal phase wire fixture"]
+    async fn r2_terminal_phase_wire() {
+        for mode in ["r2-phase-held", "r2-phase-visible"] {
+            for gap in [180, 0] {
+                assert_r2_terminal_phase_wire(mode, gap).await;
+            }
+        }
+    }
+
+    async fn assert_r2_terminal_phase_wire(mode: &str, gap: u64) {
+        use futures_util::StreamExt;
+        let first = if mode == "r2-phase-held" {
+            "$5"
+        } else {
+            "First"
+        };
+        let history = config::HistoryConfig {
+            auto_project: false,
+            ..Default::default()
+        };
+        let driver = MockDriver::new(json!({"test_native_fixture":mode,"test_gap_ms":gap}));
+        let threads = Arc::new(crate::session::ResponseThreadMap::default());
+        let request = json!({"input":"synthetic R2 terminal phase","stream":true});
+        let response = crate::responses::handle_responses(
+            driver.clone(),
+            &Default::default(),
+            &history,
+            threads.clone(),
+            Some("r2-phase".into()),
+            request.clone(),
+        )
+        .await
+        .unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        let mut frames = vec![];
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.unwrap();
+            for raw in std::str::from_utf8(&chunk)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+            {
+                frames.push(serde_json::from_str::<Value>(raw).unwrap());
+            }
+        }
+        let mut active = None;
+        let mut done = vec![];
+        for (seq, f) in frames.iter().enumerate() {
+            assert_eq!(f["sequence_number"], seq);
+            assert!(!f.to_string().contains("FIXTURE_PRIVATE_"));
+            match f["type"].as_str().unwrap() {
+                "response.output_item.added" => {
+                    assert!(active.is_none());
+                    assert_eq!(f["output_index"], done.len());
+                    active = Some(f["item"]["id"].clone());
+                }
+                "response.output_item.done" => {
+                    assert_eq!(active.take().unwrap(), f["item"]["id"]);
+                    assert_eq!(f["output_index"], done.len());
+                    done.push(f["item"].clone());
+                }
+                _ if f.get("item_id").is_some() => {
+                    assert_eq!(active.as_ref().unwrap(), &f["item_id"]);
+                    assert_eq!(f["output_index"], done.len());
+                }
+                _ => {}
+            }
+        }
+        assert!(active.is_none());
+        let terminal = frames.last().unwrap();
+        assert_eq!(terminal["type"], "response.completed");
+        assert_eq!(terminal["response"]["end_turn"], true);
+        assert_eq!(terminal["response"]["output"], json!(done));
+        let output = terminal["response"]["output"].as_array().unwrap();
+        let actual = output
+            .iter()
+            .map(|i| {
+                (
+                    i["phase"].as_str().unwrap(),
+                    i["content"][0]["text"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let deltas = frames
+            .iter()
+            .filter(|f| f["type"] == "response.output_text.delta")
+            .map(|f| f["delta"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        let canon = output
+            .iter()
+            .map(|i| crate::turn::canonical_item(i).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        let row = threads.get("session:r2-phase").unwrap();
+        let input = crate::turn::canonical_input(&request).unwrap();
+        assert_eq!(row.input_len, input.len() + canon.len());
+        assert_eq!(
+            row.prefix_sha256,
+            crate::session::prefix_extend(crate::session::prefix_extend([0; 32], &input), &canon)
+        );
+        assert!(row.sending.is_none());
+        assert_eq!(
+            driver
+                .native_fixture_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        eprintln!("R2 PHASE {mode} gap={gap}: output={actual:?} deltas={deltas:?} canonical={canon:?} input_len={}",row.input_len);
+        assert_eq!(
+            actual,
+            vec![("partial_answer", first), ("final_answer", "$6")],
+            "{mode}"
+        );
+        assert_eq!(deltas, vec![first, "$6"], "{mode}");
+        let expected_canonical = vec![
+            json!({"type":"message","role":"assistant","phase":"partial_answer","parts":[first]}),
+            json!({"type":"message","role":"assistant","phase":"final_answer","parts":["$6"]}),
+        ];
+        assert_eq!(canon, expected_canonical);
+        assert_eq!(row.input_len, 3);
+        assert!(!row.native.unwrap().output_unavailable);
+    }
+
+    // R3 independent oracle: explicit earlier partial closure and later
+    // actual observation/qualification, through the production JS and CDP lane.
+    fn r3_expected(mode: &str, stream: bool) -> Vec<(&'static str, &'static str)> {
+        match mode {
+            "r3-explicit-visible" => vec![("partial_answer", "First"), ("final_answer", "$6")],
+            "r3-explicit-equal" => vec![("partial_answer", "$5"), ("final_answer", "$5")],
+            "r3-explicit-revision" if stream => vec![
+                ("partial_answer", "$5"),
+                ("partial_answer", "$6"),
+                ("commentary", "Checking `fixture`"),
+                ("final_answer", "$6"),
+            ],
+            "r3-explicit-revision" => vec![
+                ("partial_answer", "$5"),
+                ("commentary", "Checking `fixture`"),
+                ("final_answer", "$6"),
+            ],
+            "r3-explicit-hint-final" => vec![
+                ("partial_answer", "$6"),
+                ("partial_answer", "$5"),
+                ("final_answer", "Final"),
+            ],
+            "r3-explicit-hint" if stream => vec![
+                ("partial_answer", "$6"),
+                ("partial_answer", "$5"),
+                ("final_answer", "$6"),
+            ],
+            "r3-explicit-hint" => vec![("final_answer", "$6"), ("partial_answer", "$5")],
+            "r3-explicit-committed-phase" if stream => vec![
+                ("partial_answer", "$5"),
+                ("partial_answer", "$6"),
+                ("final_answer", "$5"),
+            ],
+            "r3-explicit-committed-phase" => vec![("partial_answer", "$6"), ("final_answer", "$5")],
+            _ => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "R3 independent synthetic producer-wire and JSON fixture"]
+    async fn r3_independent_explicit_wire() {
+        let history = config::HistoryConfig {
+            auto_project: false,
+            ..Default::default()
+        };
+        let chosen = std::env::var("R3_EXPLICIT_MODE").ok();
+        let chosen_gap = std::env::var("R3_EXPLICIT_GAP").ok();
+        for mode in [
+            "r3-explicit-visible",
+            "r3-explicit-equal",
+            "r3-explicit-revision",
+            "r3-explicit-hint",
+            "r3-explicit-committed-phase",
+            "r3-explicit-hint-final",
         ] {
+            if chosen.as_deref().is_some_and(|m| m != mode) {
+                continue;
+            }
+            for (stream, gap) in [(true, 180), (true, 0), (false, 0)] {
+                if chosen_gap.as_deref().is_some_and(|g| {
+                    g != if !stream {
+                        "json"
+                    } else if gap == 0 {
+                        "0"
+                    } else {
+                        "180"
+                    }
+                }) {
+                    continue;
+                }
+                let driver = MockDriver::new(json!({"test_native_fixture":mode,"test_gap_ms":gap}));
+                let threads = Arc::new(crate::session::ResponseThreadMap::default());
+                let request =
+                    json!({"input":"synthetic R3 explicit partial closure","stream":stream});
+                let response = crate::responses::handle_responses(
+                    driver.clone(),
+                    &Default::default(),
+                    &history,
+                    threads.clone(),
+                    Some("r3-explicit".into()),
+                    request.clone(),
+                )
+                .await
+                .unwrap();
+                let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                let raw = std::str::from_utf8(&bytes).unwrap();
+                assert!(!raw.contains("FIXTURE_PRIVATE_"));
+                let output = if stream {
+                    let frames = raw
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data: "))
+                        .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+                        .collect::<Vec<_>>();
+                    let mut active = None;
+                    let mut done = vec![];
+                    for (seq, f) in frames.iter().enumerate() {
+                        assert_eq!(f["sequence_number"], seq);
+                        match f["type"].as_str().unwrap() {
+                            "response.output_item.added" => {
+                                assert!(active.is_none());
+                                assert_eq!(f["output_index"], done.len());
+                                active = Some(f["item"]["id"].clone());
+                            }
+                            "response.output_item.done" => {
+                                assert_eq!(active.take().unwrap(), f["item"]["id"]);
+                                assert_eq!(f["output_index"], done.len());
+                                done.push(f["item"].clone());
+                            }
+                            _ if f.get("item_id").is_some() => {
+                                assert_eq!(active.as_ref().unwrap(), &f["item_id"]);
+                                assert_eq!(f["output_index"], done.len());
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert!(active.is_none());
+                    let end = frames.last().unwrap();
+                    assert_eq!(end["type"], "response.completed");
+                    assert_eq!(end["response"]["end_turn"], true);
+                    assert_eq!(end["response"]["output"], json!(done));
+                    done
+                } else {
+                    let val: Value = serde_json::from_str(raw).unwrap();
+                    assert_eq!(val["status"], "completed");
+                    val["output"].as_array().unwrap().clone()
+                };
+                let actual = output
+                    .iter()
+                    .map(|i| {
+                        (
+                            i["phase"].as_str().unwrap(),
+                            i["content"][0]["text"].as_str().unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let expected = r3_expected(mode, stream);
+                let canon = output
+                    .iter()
+                    .map(|i| crate::turn::canonical_item(i).unwrap().unwrap())
+                    .collect::<Vec<_>>();
+                let expected_canon=expected.iter().map(|(phase,text)|json!({"type":"message","role":"assistant","phase":phase,"parts":[text]})).collect::<Vec<_>>();
+                let row = threads.get("session:r3-explicit").unwrap();
+                let input = crate::turn::canonical_input(&request).unwrap();
+                eprintln!("R3 INDEPENDENT mode={mode} stream={stream} gap={gap} actual={actual:?} canonical={canon:?} input_len={}",row.input_len);
+                assert_eq!(row.input_len, input.len() + canon.len());
+                let input_digest = crate::session::prefix_extend([0; 32], &input);
+                let actual_digest = crate::session::prefix_extend(input_digest, &canon);
+                let expected_digest = crate::session::prefix_extend(input_digest, &expected_canon);
+                assert_eq!(row.prefix_sha256, actual_digest);
+                assert!(row.sending.is_none());
+                assert_eq!(
+                    driver
+                        .native_fixture_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    1
+                );
+                eprintln!("R3 canonical committed digest={:02x?} expected={:02x?}; actual digest verified, pending clear, Native sends=1",row.prefix_sha256,expected_digest);
+                assert_eq!(actual, expected, "{mode} stream={stream} gap={gap}");
+                assert_eq!(canon, expected_canon);
+                assert_eq!(row.prefix_sha256, expected_digest);
+            }
+        }
+    }
+
+    // Explicit W2 cross-language oracles. These call real producer callbacks,
+    // the real CDP pipe, the public Responses handler and canonical binding.
+    #[tokio::test]
+    #[ignore = "requires Node.js for real revision, withdrawal and exact wire fixtures"]
+    async fn w2_actual_revision_overbound_and_exact_wire_matrix() {
+        let history = config::HistoryConfig {
+            auto_project: false,
+            ..Default::default()
+        };
+        let cases = [
+            ("w2-active-append", "Initial", "Initial again $6"),
+            ("w2-active-incompatible", "Check ", "Revised `new`"),
+            ("w2-active-same-prefix", "Check ", "Check `new`"),
+            ("w2-active-held", "Initial", "`new`"),
+            ("w2-overbound-reappear", "Check ", "New"),
+            ("w2-overbound-terminal", "Check ", ""),
+            ("r2-phase-held", "$5", "$6"),
+            ("r2-phase-visible", "First", "$6"),
+            ("r3-explicit-hint-final", "", "Final"),
+            ("r3-explicit-revision", "", "$6"),
+        ];
+        for (mode, old, changed) in cases {
+            for (stream, gap, exact) in [
+                (true, 180, false),
+                (true, 0, false),
+                (false, 0, false),
+                (true, 180, true),
+                (true, 0, true),
+                (false, 0, true),
+            ] {
+                // R2 phase already exercises both live schedules. Its additional
+                // JSON oracle here proves canonical output without synthetic events.
+                if mode.starts_with("r2-phase-") && (stream || exact) {
+                    continue;
+                }
+                // R3 normal wire schedules are preserved in the independent test.
+                if mode.starts_with("r3-") && !exact {
+                    continue;
+                }
+                if mode.starts_with("w2-active-") && exact {
+                    continue;
+                }
+                let failure = mode == "w2-overbound-terminal";
+                let mut request =
+                    json!({"input":"synthetic W2 ordered public projection","stream":stream});
+                if exact {
+                    request["text"] = json!({"format":{"type":"json_object"}});
+                }
+                let driver = MockDriver::new(json!({"test_native_fixture":mode,"test_gap_ms":gap}));
+                let threads = Arc::new(crate::session::ResponseThreadMap::default());
+                let result = crate::responses::handle_responses(
+                    driver.clone(),
+                    &Default::default(),
+                    &history,
+                    threads.clone(),
+                    Some("w2-wire".into()),
+                    request.clone(),
+                )
+                .await;
+                let mut done = vec![];
+                if !stream && failure {
+                    let err = result.expect_err("expected terminal bound error");
+                    assert_eq!(err.code, "chatgpt_driver_failed", "{mode} exact={exact}");
+                    assert!(err.detail.contains("native_content_bound"));
+                } else {
+                    let bytes = to_bytes(result.unwrap().into_body(), 1024 * 1024)
+                        .await
+                        .unwrap();
+                    let raw = std::str::from_utf8(&bytes).unwrap();
+                    assert!(!raw.contains("FIXTURE_PRIVATE_"));
+                    if stream {
+                        let frames = raw
+                            .lines()
+                            .filter_map(|l| l.strip_prefix("data: "))
+                            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                            .collect::<Vec<_>>();
+                        let mut active = None;
+                        let mut part = None;
+                        let mut emitted = String::new();
+                        for (seq, f) in frames.iter().enumerate() {
+                            assert_eq!(f["sequence_number"], seq);
+                            match f["type"].as_str().unwrap() {
+                                "response.output_item.added" => {
+                                    assert!(active.is_none());
+                                    assert!(part.is_none());
+                                    assert_eq!(f["output_index"], done.len());
+                                    active = Some(f["item"]["id"].clone());
+                                }
+                                "response.content_part.added" => {
+                                    assert_eq!(active.as_ref().unwrap(), &f["item_id"]);
+                                    assert_eq!(f["output_index"], done.len());
+                                    assert_eq!(f["content_index"], 0);
+                                    assert!(part.replace(f["content_index"].clone()).is_none());
+                                    emitted.clear();
+                                }
+                                "response.output_text.delta" => {
+                                    assert_eq!(active.as_ref().unwrap(), &f["item_id"]);
+                                    assert_eq!(part.as_ref().unwrap(), &f["content_index"]);
+                                    assert_eq!(f["output_index"], done.len());
+                                    let delta = f["delta"].as_str().unwrap();
+                                    assert!(!delta.is_empty());
+                                    emitted.push_str(delta);
+                                }
+                                "response.output_text.done" => {
+                                    assert_eq!(active.as_ref().unwrap(), &f["item_id"]);
+                                    assert_eq!(part.as_ref().unwrap(), &f["content_index"]);
+                                    assert_eq!(f["text"], emitted);
+                                }
+                                "response.content_part.done" => {
+                                    assert_eq!(active.as_ref().unwrap(), &f["item_id"]);
+                                    assert_eq!(part.take().unwrap(), f["content_index"]);
+                                    assert_eq!(f["part"]["text"], emitted);
+                                }
+                                "response.output_item.done" => {
+                                    assert_eq!(active.take().unwrap(), f["item"]["id"]);
+                                    assert!(part.is_none());
+                                    assert_eq!(f["output_index"], done.len());
+                                    assert_eq!(f["item"]["content"][0]["text"], emitted);
+                                    done.push(f["item"].clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                        let end = frames.last().unwrap();
+                        if failure {
+                            assert_eq!(end["type"], "response.failed");
+                            assert_eq!(end["response"]["error"]["code"], "chatgpt_driver_failed");
+                            assert!(end["response"]["error"]["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("native_content_bound"));
+                            assert!(!frames.iter().any(|f| f["type"] == "response.completed"));
+                            assert!(!raw.contains("Check `old`"));
+                            assert!(!raw.contains(&"x".repeat(1024)));
+                        } else {
+                            assert!(active.is_none());
+                            assert!(part.is_none());
+                            assert_eq!(end["type"], "response.completed");
+                            assert_eq!(end["response"]["end_turn"], true);
+                            assert_eq!(end["response"]["output"], json!(done));
+                            assert_eq!(
+                                frames
+                                    .iter()
+                                    .filter(|f| f["type"] == "response.completed")
+                                    .count(),
+                                1
+                            );
+                        }
+                    } else {
+                        let val: Value = serde_json::from_str(raw).unwrap();
+                        assert_eq!(val["status"], "completed");
+                        done = val["output"].as_array().unwrap().clone();
+                    }
+                }
+                let row = threads.get("session:w2-wire").unwrap();
+                assert!(row.sending.is_none(), "{mode}");
+                assert_eq!(row.chat_id, "chat-native-1");
+                assert_eq!(
+                    driver
+                        .native_fixture_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    1
+                );
+                let input = crate::turn::canonical_input(&request).unwrap();
+                let input_digest = crate::session::prefix_extend([0; 32], &input);
+                if failure {
+                    let binding = row.native.unwrap();
+                    assert!(binding.output_unavailable);
+                    assert_eq!(row.input_len, input.len());
+                    assert_eq!(row.prefix_sha256, input_digest);
+                    // No graph head was supplied by this Native callback fixture.
+                    assert!(binding.remote_head.is_none());
+                    assert!(binding.user_message_id.is_some());
+                    assert!(binding.parent_message_id.is_some());
+                    eprintln!("W2 bound failure {mode} stream={stream} gap={gap} exact={exact}: remote settled, pending clear, no canonical output");
+                    continue;
+                }
+                let expected = if mode.starts_with("w2-active-") {
+                    let mut items = vec![];
+                    if stream {
+                        items.push(("commentary", old));
+                    }
+                    items.extend([
+                        ("commentary", "$5"),
+                        ("commentary", "`held`"),
+                        ("commentary", changed),
+                        ("final_answer", "Final"),
+                    ]);
+                    items
+                } else if mode == "w2-overbound-reappear" {
+                    let mut items = vec![];
+                    if stream && !exact {
+                        items.push(("partial_answer", old));
+                    }
+                    items.push(("commentary", "$5"));
+                    if !exact {
+                        items.push(("partial_answer", changed));
+                    }
+                    items.push(("final_answer", "Final"));
+                    items
+                } else if mode.starts_with("r2-phase-") {
+                    vec![("partial_answer", old), ("final_answer", changed)]
+                } else if mode == "r3-explicit-revision" {
+                    vec![
+                        ("commentary", "Checking `fixture`"),
+                        ("final_answer", changed),
+                    ]
+                } else {
+                    vec![("final_answer", changed)]
+                };
+                let actual = done
+                    .iter()
+                    .map(|i| {
+                        (
+                            i["phase"].as_str().unwrap(),
+                            i["content"][0]["text"].as_str().unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    actual, expected,
+                    "{mode} stream={stream} gap={gap} exact={exact}"
+                );
+                let canon = done
+                    .iter()
+                    .map(|i| crate::turn::canonical_item(i).unwrap().unwrap())
+                    .collect::<Vec<_>>();
+                let expected_canon=expected.iter().map(|(phase,text)|json!({"type":"message","role":"assistant","phase":phase,"parts":[text]})).collect::<Vec<_>>();
+                assert_eq!(canon, expected_canon);
+                assert_eq!(row.input_len, input.len() + expected_canon.len());
+                let expected_digest = crate::session::prefix_extend(input_digest, &expected_canon);
+                assert_eq!(row.prefix_sha256, expected_digest);
+                assert!(!row.native.unwrap().output_unavailable);
+                eprintln!("W2 actual {mode} stream={stream} gap={gap} exact={exact}: {actual:?} digest={expected_digest:02x?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "R3 independent synthetic official CLI fixture"]
+    async fn r3_independent_explicit_cli() {
+        let chosen = std::env::var("R3_EXPLICIT_MODE").ok();
+        if let Some(mode) = chosen.as_deref() {
+            native_codex_fixture(&[mode]).await;
+        } else {
+            native_codex_fixture(&[
+                "r3-explicit-visible",
+                "r3-explicit-equal",
+                "r3-explicit-revision",
+                "r3-explicit-hint",
+                "r3-explicit-committed-phase",
+                "r3-explicit-hint-final",
+            ])
+            .await;
+        }
+    }
+
+    async fn native_codex_fixture(modes: &[&str]) {
+        use std::time::Duration;
+        let root = std::env::temp_dir().join(format!(
+            "provider-native-{}",
+            config::random_hex(8).unwrap()
+        ));
+        for &mode in modes {
             let root = root.join(mode);
             let home = root.join("codex");
             let cwd = root.join("work");
@@ -1604,7 +2324,7 @@ mod tests {
             let raw = "VISIBLE_FIXTURE_ANSWER <badge color=\"success\">Ready</badge> `Vec<T>`";
             let out_file = root.join("last-message.txt");
             let driver = MockDriver::new(
-                json!({"test_native_fixture":mode,"test_gap_ms":if mode=="final"{18000}else{0}}),
+                json!({"test_native_fixture":mode,"test_gap_ms":if mode.starts_with("r3-") && std::env::var("R3_EXPLICIT_GAP").as_deref()==Ok("0"){0}else if mode=="final"{18000}else if mode.starts_with("progress-") || mode.starts_with("review-inline-"){1200}else if mode.starts_with("r2-") || mode.starts_with("r3-"){180}else{0}}),
             );
             let router = build_router(
                 driver.clone(),
@@ -1689,7 +2409,21 @@ stream_max_retries = 0
                     | "empty"
                     | "partial"
                     | "exact"
-            );
+                    | "progress-committed"
+                    | "progress-mutable"
+                    | "progress-missing-status"
+                    | "review-inline-committed"
+                    | "review-inline-mutable"
+                    | "review-inline-missing"
+                    | "review-inline-currency"
+                    | "review-inline-wholly-held"
+                    | "review-inline-revision"
+                    | "review-inline-answer"
+                    | "r2-order"
+                    | "r2-withdraw"
+                    | "r2-phase-held"
+                    | "r2-phase-visible"
+            ) || mode.starts_with("r3-explicit-");
             assert_eq!(
                 output.status.success(),
                 success,
@@ -1731,6 +2465,41 @@ stream_max_retries = 0
                     expected_rendered.as_str(),
                     "TRAILING_PUBLIC_PROGRESS",
                 ],
+                "progress-committed" | "progress-mutable" | "progress-missing-status" => {
+                    vec!["PROBE_PUBLIC_PREAMBLE", "PROBE_FINAL"]
+                }
+                "review-inline-committed"
+                | "review-inline-mutable"
+                | "review-inline-missing"
+                | "review-inline-answer" => vec!["Checking the `fixture`", "PROBE_FINAL"],
+                "review-inline-currency" => vec!["Checking: $5", "PROBE_FINAL"],
+                "review-inline-wholly-held" => vec!["`fixture`", "PROBE_FINAL"],
+                "review-inline-revision" => {
+                    vec!["Checking the `fixture`", "Revised: $6", "PROBE_FINAL"]
+                }
+                m if m.starts_with("r3-explicit-") => r3_expected(m, true)
+                    .into_iter()
+                    .map(|(_, text)| text)
+                    .collect(),
+                "r2-phase-held" => vec!["$5", "$6"],
+                "r2-phase-visible" => vec!["First", "$6"],
+                "r2-order" => vec![
+                    "Draft",
+                    "`held`",
+                    "$6",
+                    "Draft",
+                    "Actual late $7",
+                    "Actual late $8",
+                ],
+                "r2-withdraw" => vec![
+                    "Check `a`",
+                    "$5",
+                    "$5",
+                    "Working",
+                    "Revised ",
+                    "Revised `d`",
+                    "Final",
+                ],
                 "uninterrupted" => vec!["SINGLE_SOURCE_BEGIN END"],
                 "late-partial" => vec!["Draft", "Working", "Final"],
                 "interrupted-final" => vec!["Draft", "Working", "Draft"],
@@ -1741,6 +2510,16 @@ stream_max_retries = 0
                 ],
                 _ => vec![],
             };
+            if mode.starts_with("progress-")
+                || mode.starts_with("review-inline-")
+                || mode.starts_with("r2-")
+                || mode.starts_with("r3-")
+            {
+                eprintln!(
+                    "progress CLI mode={mode} agent_messages={agent_messages:?} last_output={:?}",
+                    std::fs::read_to_string(&out_file).unwrap().trim_end()
+                );
+            }
             assert_eq!(agent_messages, expected, "{mode}: {stdout}");
             if success {
                 assert!(
@@ -1795,6 +2574,222 @@ stream_max_retries = 0
             std::fs::remove_dir_all(&root).unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Node.js for the actual Page Driver producer fixture"]
+    async fn a62_progress_visible_before_later_callback() {
+        assert_progress_wire(&[
+            "progress-committed",
+            "progress-mutable",
+            "progress-missing-status",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Node.js for the actual Page Driver producer fixture"]
+    async fn a62_inline_progress_closes_before_later_callback() {
+        assert_progress_wire(&[
+            "review-inline-committed",
+            "review-inline-mutable",
+            "review-inline-missing",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Node.js for the actual Page Driver producer fixture"]
+    async fn a62_held_progress_and_answer_revisions() {
+        assert_progress_wire(&[
+            "review-inline-currency",
+            "review-inline-wholly-held",
+            "review-inline-revision",
+            "review-inline-answer",
+        ])
+        .await;
+    }
+
+    async fn assert_progress_wire(modes: &[&str]) {
+        use futures_util::StreamExt;
+        let history = config::HistoryConfig {
+            auto_project: false,
+            ..Default::default()
+        };
+        for &mode in modes {
+            let (preamble, safe, phase, revised) = match mode {
+                "review-inline-committed" => (
+                    "Checking the `fixture`",
+                    "Checking the `fixture`",
+                    "commentary",
+                    false,
+                ),
+                "review-inline-mutable" | "review-inline-missing" => (
+                    "Checking the `fixture`",
+                    "Checking the ",
+                    "commentary",
+                    false,
+                ),
+                "review-inline-currency" => ("Checking: $5", "Checking: ", "commentary", false),
+                "review-inline-wholly-held" => ("`fixture`", "", "commentary", false),
+                "review-inline-revision" => (
+                    "Checking the `fixture`",
+                    "Checking the ",
+                    "commentary",
+                    true,
+                ),
+                "review-inline-answer" => (
+                    "Checking the `fixture`",
+                    "Checking the ",
+                    "partial_answer",
+                    false,
+                ),
+                _ => (
+                    "PROBE_PUBLIC_PREAMBLE",
+                    "PROBE_PUBLIC_PREAMBLE",
+                    "commentary",
+                    false,
+                ),
+            };
+            let driver = MockDriver::new(json!({"test_native_fixture":mode,"test_gap_ms":1200}));
+            let threads = Arc::new(crate::session::ResponseThreadMap::default());
+            let request = json!({"input":"synthetic public progress","stream":true});
+            let response = crate::responses::handle_responses(
+                driver.clone(),
+                &Default::default(),
+                &history,
+                threads.clone(),
+                Some("progress-timing".into()),
+                request.clone(),
+            )
+            .await
+            .unwrap();
+            let start = tokio::time::Instant::now();
+            let mut stream = response.into_body().into_data_stream();
+            let mut timeline = vec![];
+            let mut all = vec![];
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.unwrap();
+                for raw in std::str::from_utf8(&chunk)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                {
+                    let event: Value = serde_json::from_str(raw).unwrap();
+                    if matches!(
+                        event["type"].as_str(),
+                        Some(
+                            "response.output_text.delta" | "response.reasoning_summary_text.delta"
+                        )
+                    ) {
+                        timeline.push((
+                            start.elapsed().as_millis(),
+                            event["delta"].as_str().unwrap().to_owned(),
+                        ));
+                    }
+                    all.push(event);
+                }
+            }
+            eprintln!("progress wire mode={mode}: {timeline:?}");
+            let mut expected = vec![];
+            if !safe.is_empty() {
+                expected.push(safe);
+            }
+            if let Some(suffix) = preamble
+                .strip_prefix(safe)
+                .filter(|suffix| !suffix.is_empty())
+            {
+                expected.push(suffix);
+            }
+            expected.extend(["Running MCP tool", "Completed MCP tool"]);
+            if revised {
+                expected.extend(["Revised: ", "$6"]);
+            }
+            expected.push("PROBE_FINAL");
+            let labels = timeline
+                .iter()
+                .map(|entry| entry.1.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(labels, expected, "{mode}");
+            let timestamp = |label| timeline.iter().find(|entry| entry.1 == label).unwrap().0;
+            assert!(
+                timestamp("Completed MCP tool") - timestamp("Running MCP tool") >= 1000,
+                "{mode}"
+            );
+            assert!(
+                timestamp("PROBE_FINAL") - timestamp("Completed MCP tool") >= 1000,
+                "{mode}"
+            );
+            if mode.starts_with("review-inline-") && !safe.is_empty() {
+                assert!(
+                    timestamp("Running MCP tool") - timeline[0].0 >= 1000,
+                    "{mode}: initial safe bytes not early"
+                );
+            }
+            let mut active = None;
+            let mut done = vec![];
+            for (seq, event) in all.iter().enumerate() {
+                assert_eq!(event["sequence_number"], seq, "{mode}");
+                assert!(!event.to_string().contains("FIXTURE_PRIVATE_"), "{mode}");
+                match event["type"].as_str().unwrap() {
+                    "response.output_item.added" => {
+                        assert!(active.is_none());
+                        assert_eq!(event["output_index"], done.len());
+                        active = Some(event["item"]["id"].clone());
+                    }
+                    "response.output_item.done" => {
+                        assert_eq!(active.take().unwrap(), event["item"]["id"]);
+                        assert_eq!(event["output_index"], done.len());
+                        done.push(event["item"].clone());
+                    }
+                    _ if event.get("item_id").is_some() => {
+                        assert_eq!(active.as_ref().unwrap(), &event["item_id"]);
+                        assert_eq!(event["output_index"], done.len());
+                    }
+                    _ => {}
+                }
+            }
+            assert!(active.is_none());
+            let terminal = all.last().unwrap();
+            assert_eq!(terminal["type"], "response.completed");
+            assert_eq!(terminal["response"]["end_turn"], true);
+            assert_eq!(terminal["response"]["output"], json!(done));
+            let message = |phase, text| json!({"type":"message","role":"assistant","parts":[text],"phase":phase});
+            let mut canonical = vec![
+                message(phase, preamble),
+                json!({"type":"reasoning","summary":[{"type":"summary_text","text":"Running MCP tool"},{"type":"summary_text","text":"Completed MCP tool"}]}),
+            ];
+            if revised {
+                canonical.push(message("commentary", "Revised: $6"));
+            }
+            canonical.push(message("final_answer", "PROBE_FINAL"));
+            assert_eq!(
+                done.iter()
+                    .map(|item| crate::turn::canonical_item(item).unwrap().unwrap())
+                    .collect::<Vec<_>>(),
+                canonical,
+                "{mode}"
+            );
+            let row = threads.get("session:progress-timing").unwrap();
+            let input = crate::turn::canonical_input(&request).unwrap();
+            assert!(row.sending.is_none());
+            assert_eq!(row.input_len, input.len() + canonical.len());
+            assert_eq!(
+                row.prefix_sha256,
+                crate::session::prefix_extend(
+                    crate::session::prefix_extend([0; 32], &input),
+                    &canonical
+                ),
+                "{mode}"
+            );
+            assert!(!row.native.unwrap().output_unavailable);
+            assert_eq!(
+                driver
+                    .native_fixture_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+        }
     }
 
     #[tokio::test]
@@ -2977,14 +3972,14 @@ stream_max_retries = 0
             "reasoning_summary": "Checking files\n\nInspecting 한국어 🚀 diff",
             "test_delay_ms": 0,
             "test_snapshots": [
-                {"item_id": "thought:m1:1", "kind": "reasoning_summary", "text": "Wrong draft heading", "committed": false},
-                {"item_id": "thought:m1:1", "kind": "reasoning_summary", "text": "Checking files", "committed": true},
-                {"item_id": "answer:m3", "kind": "answer", "text": "Initial draft that gets completely replaced", "committed": false},
-                {"item_id": "thought:m1:2", "kind": "reasoning_summary", "text": "Inspecting 한국어 🚀 diff", "committed": true},
-                {"item_id": "commentary:m2", "kind": "commentary", "text": "Looking at src/main.rs now.", "committed": true},
-                {"item_id": "answer:m3", "kind": "answer", "text": "", "committed": false},
-                {"item_id": "answer:m3", "kind": "answer", "text": "  Preserved spaces\n다음 줄 OK  ", "committed": true},
-                {"item_id": "mcp:termux-shell-exec", "kind": "reasoning_summary", "text": "Running TermuxShell.exec", "committed": true, "streamable": false}
+                {"item_id": "thought:m1:1", "order":"tail","kind": "reasoning_summary", "text": "Wrong draft heading", "committed": false},
+                {"item_id": "thought:m1:1", "order":"tail","kind": "reasoning_summary", "text": "Checking files", "committed": true},
+                {"item_id": "answer:m3", "order":"tail","kind": "answer", "text": "Initial draft that gets completely replaced", "committed": false},
+                {"item_id": "thought:m1:2", "order":"tail","kind": "reasoning_summary", "text": "Inspecting 한국어 🚀 diff", "committed": true},
+                {"item_id": "commentary:m2", "order":"tail","kind": "commentary", "text": "Looking at src/main.rs now.", "committed": true},
+                {"event":{"kind":"item_remove","item_id":"answer:m3"}},
+                {"item_id": "answer:m3", "order":"tail","kind": "answer", "text": "  Preserved spaces\n다음 줄 OK  ", "committed": true},
+                {"item_id": "mcp:termux-shell-exec", "order":"tail","kind": "reasoning_summary", "text": "Running TermuxShell.exec", "committed": true, "streamable": false}
             ]
         });
         assert!(serde_json::from_str::<crate::cdp::StreamEvent>(
@@ -3378,8 +4373,8 @@ stream_max_retries = 0
             "items": [{"id": "a", "kind": "answer", "text": raw}],
             "test_delay_ms": 0,
             "test_snapshots": [
-                {"item_id":"a","kind":"answer","text":"  <badge", "committed":false,"streamable":true},
-                {"item_id":"a","kind":"answer","text":raw,"committed":true}
+                {"item_id":"a","order":"tail","kind":"answer","text":"  <badge", "committed":false,"streamable":true},
+                {"item_id":"a","order":"tail","kind":"answer","text":raw,"committed":true}
             ]
         }));
         let threads = Arc::new(crate::responses::ResponseThreadMap::default());
@@ -3492,7 +4487,7 @@ stream_max_retries = 0
             "items":[{"id":"c1","kind":"commentary","text":"Progress only"}],
             "test_delay_ms":5,
             "test_snapshots":[
-                {"item_id":"a","kind":"answer","text":"Original","committed":false,"streamable":true}
+                {"item_id":"a","order":"tail","kind":"answer","text":"Original","committed":false,"streamable":true}
             ]
         }));
         let history = config::HistoryConfig {
@@ -3633,9 +4628,9 @@ stream_max_retries = 0
             ],
             "test_delay_ms":0,
             "test_snapshots":[
-                {"item_id":"c","kind":"commentary","text":"{","committed":true},
-                {"item_id":"a","kind":"answer","text":"{\n\"summary\":\"<badge","committed":false,"streamable":true},
-                {"item_id":"a","kind":"answer","text":raw,"committed":true}
+                {"item_id":"c","order":"tail","kind":"commentary","text":"{","committed":true},
+                {"item_id":"a","order":"tail","kind":"answer","text":"{\n\"summary\":\"<badge","committed":false,"streamable":true},
+                {"item_id":"a","order":"tail","kind":"answer","text":raw,"committed":true}
             ]
         }));
         let history = config::HistoryConfig {
@@ -3716,7 +4711,7 @@ stream_max_retries = 0
         let driver = MockDriver::new(json!({
             "state":"settled", "chat_id":"conv-projected", "account_id":"acct-projected",
             "remote_head":"head-projected", "assistant_text":raw, "test_delay_ms":5,
-            "test_snapshots":[{"item_id":"answer:live","kind":"answer","text":"Provisional result","committed":false,"streamable":true}]
+            "test_snapshots":[{"item_id":"answer:live","order":"tail","kind":"answer","text":"Provisional result","committed":false,"streamable":true}]
         }));
         let threads = Arc::new(crate::responses::ResponseThreadMap::default());
         let history = config::HistoryConfig {
@@ -3806,11 +4801,11 @@ stream_max_retries = 0
                 true,
             ),
         ] {
-            let mut snapshots = vec![json!({"item_id":"draft","kind":"answer","text":snapshot,
+            let mut snapshots = vec![json!({"item_id":"draft","order":"tail","kind":"answer","text":snapshot,
                 "committed":false,"streamable":true})];
             if snapshot == "Draft" {
-                snapshots.push(json!({"item_id":"citation","kind":"commentary","text":"<MemoryCite id='private'/>"}));
-                snapshots.push(json!({"item_id":"draft","kind":"answer","text":raw,"committed":false,"streamable":true}));
+                snapshots.push(json!({"item_id":"citation","order":"tail","kind":"commentary","text":"<MemoryCite id='private'/>"}));
+                snapshots.push(json!({"item_id":"draft","order":"tail","kind":"answer","text":raw,"committed":false,"streamable":true}));
             }
             let driver = MockDriver::new(json!({
                 "state":"settled", "chat_id":"conv-projected", "account_id":"acct-projected",
@@ -3914,9 +4909,9 @@ stream_max_retries = 0
                 {"id": "answer:m3", "kind": "answer", "text": answer}
             ],
             "test_snapshots": [
-                {"item_id": "commentary:m1", "kind": "commentary", "text": dil_commentary, "committed": true},
-                {"item_id": "commentary:m2", "kind": "commentary", "text": dil_commentary, "committed": true},
-                {"item_id": "answer:m3", "kind": "answer", "text": answer, "committed": true}
+                {"item_id": "commentary:m1", "order":"tail","kind": "commentary", "text": dil_commentary, "committed": true},
+                {"item_id": "commentary:m2", "order":"tail","kind": "commentary", "text": dil_commentary, "committed": true},
+                {"item_id": "answer:m3", "order":"tail","kind": "answer", "text": answer, "committed": true}
             ]
         });
         let driver = MockDriver::new(reply);

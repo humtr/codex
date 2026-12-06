@@ -5150,7 +5150,10 @@ async function deliveryProjection(updates, {preserveText=false, reason="done", g
       args.onDecodedEvent(envelope?.event ?? {update});args.onUpdate(update);
       perUpdate.push(env.streamUpdates.slice(before));
     }
-    args.onComplete({reason});return {streamRequestId:"d3-original-request"};
+    const beforeDone=env.streamUpdates.length;
+    args.onComplete({reason});
+    assert.deepEqual(env.streamUpdates.slice(beforeDone).filter(e=>e.kind==="item_upsert"||e.kind==="item_remove"),[]);
+    return {streamRequestId:"d3-original-request"};
   }});
   const live=await env.driver.sendMessage({lane_id:lane,prompt:"synthetic",push_events:true,preserve_text:preserveText,
     ...(nativeCandidate?{native_candidate:nativeCandidate}:{})});
@@ -5179,7 +5182,7 @@ async function deliveryProjection(updates, {preserveText=false, reason="done", g
   }
   const history=await coldEnv.driver.readChat({chat_id:chat});
   assert.equal(coldReads,4);assert.equal(graphReads,2); // explicit history call only
-  return {live,cold,history,events:env.streamUpdates,perUpdate,callback,graph,env,origin,
+  return {live,cold,history,events:env.streamUpdates,perUpdate,callback,graph,env,origin,preserveText,
     setAccount: id => { accountId = id; },
     counts:()=>({reads,coldReads,statusReads,graphReads,starts:env.startCalls.length,stops:env.stopCalls.length})};
 }
@@ -5188,10 +5191,8 @@ function latestPublicEvents(events) {
   const latest=new Map();
   for(const e of events){
     if(e.kind==="item_upsert") {
-      const old=latest.get(e.item_id);
-      if(old && (old.item_kind!==e.item_kind || old.text!==e.text ||
-        (e.item_kind==="answer" && e.committed && !old.committed) ||
-        (!old.committed && !old.streamable && (e.committed || e.streamable)))) latest.delete(e.item_id);
+      assert.ok(e.order==="keep"||e.order==="tail");
+      if(e.order==="tail") latest.delete(e.item_id);
       latest.set(e.item_id,e);
     } else if(e.kind==="item_remove") latest.delete(e.item_id);
   }
@@ -5206,8 +5207,17 @@ function assertLiveOutput(h,text,terminal) {
   assert.equal(h.live.remote_head,undefined);
   const actual=h.live.items.filter(i=>i.kind==="answer");
   assert.equal(actual.map(i=>i.text).join("\n\n"),text);
-  const latest=[...latestPublicEvents(h.events).values()].filter(e=>e.item_kind==="answer"&&e.committed);
-  assert.deepEqual(latest.map(e=>[e.item_id,e.text]),Array.from(actual,i=>[i.id,i.text]));
+  // Exact answers and done-only qualification are snapshot-only. All
+  // actual committed answers remain in callback order unless settlement
+  // rejects the joined raw bound (which cannot retract delivered events).
+  const latest=[...latestPublicEvents(h.events).values()];
+  if(h.preserveText) {
+    assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&["answer","partial_answer"].includes(e.item_kind)));
+  } else if(h.live.error!=="native_content_bound") {
+    const finals=latest.filter(e=>e.item_kind==="answer"&&e.committed);
+    assert.deepEqual(finals.map(e=>[e.item_id,e.text]),Array.from(actual.filter(i=>finals.some(e=>e.item_id===i.id)),i=>[i.id,i.text]));
+    for(const i of actual) assert.ok(latest.some(e=>e.item_id===i.id&&e.item_kind==="answer"&&e.text===i.text),i.id);
+  }
 }
 
 function assertColdOutput(h,text,terminal) {
@@ -5524,7 +5534,7 @@ test("D9 excluded source may become eligible again in observation order", async 
     if(preserveText)assert.ok(!h.perUpdate.flat().some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"));
     const initial=await deliveryProjection([deliveryTerminal],{preserveText});
     assertDeliveryOutput(initial,"qualified-final",deliveryTerminal.id);
-    assert.equal(initial.events.filter(e=>e.kind==="item_upsert"&&e.item_id===`answer:${deliveryTerminal.id}`).length,1);
+    assert.equal(initial.events.filter(e=>e.kind==="item_upsert"&&e.item_id===`answer:${deliveryTerminal.id}`).length,preserveText?0:1);
   }
 });
 
@@ -5617,8 +5627,8 @@ test("VA settled revisions retain meaningful positions, not duplicate or closure
     ["reclassified and restored",[draft,b,asCommentary,c,a],[progress,trailing,final]],
     ["hidden then restored",[a,b,hidden,c,a],[progress,trailing,final]],
     ["same phase closure",[draft,b,partial,c],[prefix,progress,trailing]],
-    ["buffered commentary becomes visible",[{...asCommentary,status:"in_progress"},b,asCommentary,c],
-      [progress,["commentary:revision-a","commentary","A"],trailing]],
+    ["eligible commentary streams immediately",[{...asCommentary,status:"in_progress"},b,asCommentary,c],
+      [["commentary:revision-a","commentary","A"],progress,trailing]],
   ];
   for(const preserveText of [false,true]) for(const [label,updates,expected] of cases){
     const h=await deliveryProjection(updates,{preserveText});
@@ -5629,10 +5639,33 @@ test("VA settled revisions retain meaningful positions, not duplicate or closure
       assert.deepEqual(latest.map(e=>[e.item_id,e.item_kind,e.text]),expected,label);
     } else {
       assert.ok(!h.perUpdate.flat().some(e=>e.kind==="item_upsert"&&["answer","partial_answer"].includes(e.item_kind)),label);
-      assert.deepEqual(h.events.filter(e=>e.kind==="item_upsert"&&e.item_kind==="answer").map(e=>[e.item_id,e.item_kind,e.text]),expected.filter(i=>i[1]==="answer"),label);
+      assert.deepEqual(h.events.filter(e=>e.kind==="item_upsert"&&["answer","partial_answer"].includes(e.item_kind)),[],label);
     }
     for(let i=1;i<updates.length;i++) if(updates[i]===updates[i-1] || ((label==="duplicate after trailing progress"||label.startsWith("stale "))&&i===2))
       assert.ok(!h.perUpdate[i].some(e=>e.kind==="item_upsert"),label);
+  }
+});
+
+test("same-text answer qualification preserves source order and explicit hint changes remain ordered", async () => {
+  const a=deliveryMessage("order-a",{status:"in_progress",end_turn:true,content:{content_type:"text",parts:["$5"]}});
+  const b=deliveryMessage("order-b",{status:"in_progress",end_turn:true,content:{content_type:"text",parts:["$6"]}});
+  const partial={...a,status:"finished_successfully",end_turn:false};
+  const hint={...a,end_turn:false};
+  const committed={...a,status:"finished_successfully"};
+  const changed={...partial,content:{content_type:"text",parts:["$7"]}};
+  const cases=[
+    ["done only",[a,b],[["answer:order-a","partial_answer","$5"],["answer:order-b","answer","$6"]]],
+    ["explicit partial closure",[a,b,partial],[["answer:order-a","partial_answer","$5"],["answer:order-b","answer","$6"]]],
+    ["explicit partial closure with text revision",[a,b,changed],[["answer:order-b","answer","$6"],["answer:order-a","partial_answer","$7"]]],
+    ["explicit unfinished hint change",[a,b,hint],[["answer:order-b","answer","$6"],["answer:order-a","partial_answer","$5"]]],
+    ["explicit later answer hint",[hint,b,a],[["answer:order-b","partial_answer","$6"],["answer:order-a","answer","$5"]]],
+    ["qualified final after earlier partial",[partial,b,committed],[["answer:order-b","partial_answer","$6"],["answer:order-a","answer","$5"]]],
+    ["committed phase change",[committed,b,partial],[["answer:order-b","answer","$6"],["answer:order-a","partial_answer","$5"]]],
+  ];
+  for(const [label,updates,expected] of cases){
+    const h=await deliveryProjection(updates);
+    assert.equal(h.live.state,"settled",label);
+    assert.deepEqual(Array.from(h.live.items,x=>[x.id,x.kind,x.text]),expected,label);
   }
 });
 
@@ -6205,9 +6238,11 @@ test("native Core echoes a submitted developer as hidden system input", async ()
 test("A5 native callback fixture for official Responses consumer", async () => {
   const external=process.env.TERMUX_TEST_A5_SEND;
   const input=external?JSON.parse(external):null;
-  const modes=input?[input.mode]:["normal","final","revised","uninterrupted","late-partial","interrupted-final","empty","partial","exact","stopped","policy","unknown","conflict"];
+  const modes=input?[input.mode]:["normal","final","revised","uninterrupted","late-partial","interrupted-final","empty","partial","exact","stopped","policy","unknown","conflict","progress-committed","progress-mutable","progress-missing-status","review-inline-committed","review-inline-mutable","review-inline-missing","review-inline-currency","review-inline-wholly-held","review-inline-revision","review-inline-answer","r2-phase-held","r2-phase-visible","r2-order","r2-withdraw","r3-explicit-visible","r3-explicit-equal","r3-explicit-revision","r3-explicit-hint","r3-explicit-hint-final","r3-explicit-committed-phase","w2-active-append","w2-active-incompatible","w2-active-same-prefix","w2-active-held","w2-overbound-reappear","w2-overbound-terminal"];
   for (const mode of modes) {
+    const exact=input?.params.preserve_text===true||mode==="exact";
     const chat="chat-native-1", account=input?.params.expected_account_id || "acct-native-1";
+    const inlineText=mode==="review-inline-currency"?"Checking: $5":mode==="review-inline-wholly-held"?"`fixture`":"Checking the `fixture`";
     const reads=[];
     const apiMap={"GET /backend-api/me":{status:200,body:{account_id:account}}};
     const origin=input?.params.native_candidate?.previous_origin;
@@ -6237,6 +6272,136 @@ test("A5 native callback fixture for official Responses consumer", async () => {
           pair(deliveryMessage("hidden",{channel:"analysis",metadata:{is_visually_hidden_from_conversation:true},content:{content_type:"text",parts:["FIXTURE_PRIVATE_ANALYSIS"]}}));
           pair(deliveryMessage(mode==="revised"?"draft":"final",{end_turn:true,content:{content_type:"text",parts:['VISIBLE_FIXTURE_ANSWER <badge color="success">Ready</badge> `Vec<T>`']}}));
           if(mode!=="final")independent(deliveryMessage("trailing",{channel:"commentary",end_turn:false,content:{content_type:"text",parts:["TRAILING_PUBLIC_PROGRESS"]}}));
+        } else if (mode.startsWith("w2-active-")) {
+          const revisions={
+            "w2-active-append":["Initial","Initial again $6"],
+            "w2-active-incompatible":["Check `old`","Revised `new`"],
+            "w2-active-same-prefix":["Check `old`","Check `new`"],
+            "w2-active-held":["Initial","`new`"],
+          };
+          const [old,changed]=revisions[mode];
+          const say=(id,text,status="in_progress")=>deliveryMessage(id,{status,channel:"commentary",end_turn:false,content:{content_type:"text",parts:[text]}});
+          pair(say("a",old)); independent(say("b","$5")); pair(say("c","`held`"));
+          pair(say("a",changed));
+          pair(deliveryMessage("f",{end_turn:true,content:{content_type:"text",parts:["Final"]}}));
+          // Same-text real commitments must not replay closed public parts.
+          independent(say("a",changed,"finished_successfully"));pair(say("b","$5","finished_successfully"));pair(say("c","`held`","finished_successfully"));
+        } else if (mode.startsWith("w2-overbound-")) {
+          const answer=(text)=>deliveryMessage("a",{status:"in_progress",end_turn:true,content:{content_type:"text",parts:[text]}});
+          pair(answer("Check `old`"));
+          independent(deliveryMessage("b",{status:"in_progress",channel:"commentary",end_turn:false,content:{content_type:"text",parts:["$5"]}}));
+          pair(answer("x".repeat(1024*1024+1)));pair(answer("x".repeat(1024*1024+2)));
+          if(mode==="w2-overbound-reappear")pair(answer("New"));
+          pair(deliveryMessage("f",{end_turn:true,content:{content_type:"text",parts:["Final"]}}));
+        } else if (mode.startsWith("r3-explicit-")) {
+          const answer=(id,text,status="in_progress",end_turn=true)=>deliveryMessage(id,{status,channel:"final",end_turn,content:{content_type:"text",parts:[text]}});
+          const a=mode==="r3-explicit-visible"?"First":"$5";
+          const b=["r3-explicit-visible","r3-explicit-hint","r3-explicit-hint-final"].includes(mode)?"$6":"$5";
+          if(mode==="r3-explicit-committed-phase") {
+            pair(answer("a","$5","finished_partial_completion",false));
+            independent(answer("b","$6"));
+            pair(answer("a","$5","finished_successfully"));
+          } else {
+            pair(answer("a",a));
+            independent(answer("b",b));
+            if(mode==="r3-explicit-hint" || mode==="r3-explicit-hint-final") {
+              pair(answer("a",a,"in_progress",false));
+              independent(answer("a",a,"finished_partial_completion",false));
+            } else {
+              pair(answer("a",a,"finished_partial_completion",false));
+            }
+            if(mode==="r3-explicit-revision") {
+              pair(answer("b","$6"));
+              independent(deliveryMessage("comment",{status:"in_progress",channel:"commentary",end_turn:false,content:{content_type:"text",parts:["Checking `fixture`"]}}));
+              pair(answer("b","$6","finished_successfully"));
+            } else if(mode==="r3-explicit-hint-final") {
+              pair(answer("f","Final","finished_successfully"));
+            } else if(mode!=="r3-explicit-hint") {
+              pair(answer("b",b,"finished_successfully"));
+            }
+          }
+        } else if (mode.startsWith("w2-active-")) {
+      const revisions={
+        "w2-active-append":["Initial","Initial again $6"],
+        "w2-active-incompatible":["Check `old`","Revised `new`"],
+        "w2-active-same-prefix":["Check `old`","Check `new`"],
+        "w2-active-held":["Initial","`new`"],
+      };
+      const [old,changed]=revisions[mode];
+      assert.deepEqual(events.map(e=>[e.item_id,e.text,e.order,e.committed]),[
+        ["commentary:a",old,"tail",false],["commentary:b","$5","tail",false],["commentary:c","`held`","tail",false],
+        ["commentary:a",changed,"tail",false],...(!exact?[["answer:f","Final","tail",true]]:[]),
+        ["commentary:a",changed,"keep",true],["commentary:b","$5","keep",true],["commentary:c","`held`","keep",true],
+      ]);
+      assert.deepEqual(Array.from(result.items,i=>[i.id,i.text]),[
+        ["commentary:b","$5"],["commentary:c","`held`"],["commentary:a",changed],["answer:f","Final"],
+      ]);
+    } else if (mode.startsWith("w2-overbound-")) {
+      const reappear=mode==="w2-overbound-reappear";
+      assert.deepEqual(env.streamUpdates.filter(e=>e.kind==="item_upsert"||e.kind==="item_remove").map(e=>[e.kind,e.item_id,e.text??null,e.order??null]),[
+        ...(!exact?[["item_upsert","answer:a","Check `old`","tail"]]:[]),
+        ["item_upsert","commentary:b","$5","tail"],
+        ...(!exact?[["item_remove","answer:a",null,null],...(reappear?[["item_upsert","answer:a","New","tail"]]:[]),["item_upsert","answer:f","Final","tail"]]:[]),
+      ]);
+      assert.deepEqual(Array.from(result.items,i=>[i.id,i.kind,i.text]),[
+        ["commentary:b","commentary","$5"],...(reappear?[["answer:a","partial_answer","New"]]:[]),["answer:f","answer","Final"],
+      ]);
+      if(!reappear){assert.equal(result.error,"native_content_bound");assert.equal(result.message_id,"f");assert.equal(result.remote_head,undefined);}
+    } else if (mode.startsWith("r2-phase-")) {
+          const first=mode==="r2-phase-held"?"$5":"First";
+          pair(deliveryMessage("phase-a",{status:"in_progress",channel:"final",end_turn:true,content:{content_type:"text",parts:[first]}}));
+          independent(deliveryMessage("phase-b",{status:"in_progress",channel:"final",end_turn:true,content:{content_type:"text",parts:["$6"]}}));
+        } else if (mode === "r2-order") {
+          const say=(id,text,status="in_progress",extra={})=>deliveryMessage(id,{status,channel:"commentary",end_turn:false,content:{content_type:"text",parts:[text]},...extra});
+          const draft=deliveryMessage("draft",{status:"in_progress",end_turn:true,content:{content_type:"text",parts:["Draft"]}});
+          pair(draft);
+          pair(say("b","$5"));
+          independent(say("c","`held`"));
+          pair(say("b","$6"));
+          pair(say("hidden","FIXTURE_PRIVATE_HIDDEN","in_progress",{metadata:{is_visually_hidden_from_conversation:true}}));
+          pair({...draft,status:"finished_successfully"});
+          pair(say("c","`held`","finished_successfully"));
+          pair(say("b","$6","finished_successfully"));
+          pair(say("b","$6"));
+          independent(draft);
+          pair(say("late","Actual late $7"));
+          pair(deliveryMessage("call",{status:"in_progress",recipient:"native tool envelope",channel:"commentary",content:{content_type:"code",text:"FIXTURE_PRIVATE_ARG"},metadata:{connector_tool_payload:{}}}));
+          pair(deliveryMessage("result",{author:{role:"tool"},channel:"commentary",content:{content_type:"code",text:"FIXTURE_PRIVATE_RESULT"},metadata:{invoked_plugin:{},invoked_resource:{}}}));
+          pair(say("late","Actual late $8"));
+        } else if (mode === "r2-withdraw") {
+          const say=(id,text,status="in_progress",extra={})=>deliveryMessage(id,{status,channel:"commentary",end_turn:false,content:{content_type:"text",parts:[text]},...extra});
+          pair(say("a","Check `a`"));
+          pair(say("void","<MemoryCite/>"));
+          pair(say("c","$5"));
+          pair(say("c","FIXTURE_PRIVATE_HIDDEN","in_progress",{metadata:{is_visually_hidden_from_conversation:true}}));
+          pair(say("a","Check `a`","finished_successfully"));
+          independent(say("b","$5"));
+          pair(say("c","$5"));
+          pair(say("d","Working"));
+          pair(say("b","$5","finished_successfully"));
+          pair(say("d","Revised `d`"));
+          pair(say("d","FIXTURE_PRIVATE_HIDDEN","in_progress",{metadata:{is_visually_hidden_from_conversation:true}}));
+          independent(say("d","Revised `d`"));
+          pair(deliveryMessage("final",{end_turn:true,content:{content_type:"text",parts:["Final"]}}));
+          independent(say("a","Check `a`"));
+          pair(say("b","$5","finished_successfully"));
+        } else if (mode.startsWith("review-inline-")) {
+          const status=mode.endsWith("committed")?"finished_successfully":mode.endsWith("missing")?undefined:"in_progress";
+          const answer=mode==="review-inline-answer";
+          const preamble=deliveryMessage("preamble",{status,channel:answer?"final":"commentary",end_turn:answer,content:{content_type:"text",parts:[inlineText]}});
+          const call=deliveryMessage("call",{status:"in_progress",recipient:"native tool envelope",channel:"commentary",content:{content_type:"code",text:"FIXTURE_PRIVATE_ARG"},metadata:{connector_tool_payload:{}}});
+          pair(preamble); independent({...preamble}); pair(call);
+          pair(deliveryMessage("result",{author:{role:"tool"},channel:"commentary",content:{content_type:"code",text:"FIXTURE_PRIVATE_RESULT"},metadata:{invoked_plugin:{},invoked_resource:{}}}));
+          if(mode==="review-inline-revision")pair({...preamble,content:{content_type:"text",parts:["Revised: $6"]}});
+          pair(deliveryMessage("final",{end_turn:true,content:{content_type:"text",parts:["PROBE_FINAL"]}}));
+        } else if (mode.startsWith("progress-")) {
+          const status=mode==="progress-committed"?"finished_successfully":mode==="progress-mutable"?"in_progress":undefined;
+          const preamble=deliveryMessage("preamble",{status,channel:"commentary",end_turn:false,content:{content_type:"text",parts:["PROBE_PUBLIC_PREAMBLE"]}});
+          const call=deliveryMessage("call",{status,recipient:"native tool envelope",channel:"commentary",content:{content_type:"code",text:"FIXTURE_PRIVATE_TOOL_ARGUMENT"},metadata:{connector_tool_payload:{}}});
+          pair(preamble); independent({...preamble}); pair(call); independent({...call});
+          pair(deliveryMessage("hidden",{status,recipient:"native tool envelope",content:{content_type:"code",text:"FIXTURE_PRIVATE_HIDDEN"},metadata:{connector_tool_payload:{},is_visually_hidden_from_conversation:true}}));
+          pair(deliveryMessage("result",{author:{role:"tool"},channel:"commentary",content:{content_type:"code",text:"FIXTURE_PRIVATE_TOOL_RESULT"},metadata:{invoked_plugin:{},invoked_resource:{}}}));
+          pair(deliveryMessage("final",{end_turn:true,content:{content_type:"text",parts:["PROBE_FINAL"]}}));
         } else if (mode==="uninterrupted") {
           pair(deliveryMessage("single",{status:"in_progress",end_turn:false,content:{content_type:"text",parts:["SINGLE_SOURCE_BEGIN"]}}));
           pair(deliveryMessage("single",{status:"in_progress",end_turn:false,content:{content_type:"text",parts:["SINGLE_SOURCE_BEGIN END"]}}));
@@ -6249,7 +6414,7 @@ test("A5 native callback fixture for official Responses consumer", async () => {
           pair(deliveryMessage("partial",{status:"finished_partial_completion",end_turn:false,content:{content_type:"text",parts:["PARTIAL_ONLY"]}}));
         } else if (mode==="exact") {
           pair(deliveryMessage("draft",{status:"in_progress",end_turn:false,content:{content_type:"text",parts:["DRAFT_NOT_EXACT"]}}));
-          pair(deliveryMessage("exact-progress",{channel:"commentary",end_turn:false,content:{content_type:"text",parts:["EXACT_PUBLIC_PROGRESS"]}}));
+          pair(deliveryMessage("exact-progress",{status:"in_progress",channel:"commentary",end_turn:false,content:{content_type:"text",parts:["EXACT_PUBLIC_PROGRESS"]}}));
           pair(deliveryMessage("draft",{end_turn:true,content:{content_type:"text",parts:['{"literal":"<badge>exact</badge>"}']}}));
         } else if (mode==="stopped") {
           pair(deliveryMessage("stopped",{status:"finished_partial_completion",end_turn:true,metadata:{finish_details:{type:"interrupted",reason:"client_stopped"}}}));
@@ -6261,12 +6426,14 @@ test("A5 native callback fixture for official Responses consumer", async () => {
           const update={type:"message",conversationId:chat,message:deliveryTerminal};
           a.onDecodedEvent({update,payload:{conversation_id:"foreign-chat"}});a.onUpdate(update);
         }
+        const beforeDone=env.streamUpdates.length;
         a.onComplete({reason:mode==="unknown"?"eof":"done"});
+        assert.deepEqual(env.streamUpdates.slice(beforeDone).filter(e=>e.kind==="item_upsert"||e.kind==="item_remove"),[],mode);
         return {streamRequestId:"native-fixture-stream"};
       }});
     if(input && mode==="exact")assert.equal(input.params.preserve_text,true);
     const params=input?.params || {lane_id:"native-fixture-"+mode,prompt:"fixture"};
-    const result=await env.driver.sendMessage({...params,model:"fixture-model-thinking",push_events:true,preserve_text:mode==="exact"});
+    const result=await env.driver.sendMessage({...params,model:"fixture-model-thinking",push_events:true,preserve_text:exact});
     assert.equal(env.startCalls.length,1,mode);
     assert.deepEqual(reads,["/backend-api/me",...(origin?[`/backend-api/conversation/${chat}`]:[])],mode);
     if(origin)assert.equal(env.startCalls[0].request.parent_message_id,"committed-fixture-head");
@@ -6274,6 +6441,7 @@ test("A5 native callback fixture for official Responses consumer", async () => {
     assert.equal(result.state,expected,mode);
     assert.equal(result.chat_id,chat,mode);
     const events=env.streamUpdates.filter(e=>e.kind==="item_upsert");
+    assert.ok(events.every(e=>e.order==="tail"||e.order==="keep"),mode);
     assert.ok(!JSON.stringify({events,result}).includes("FIXTURE_PRIVATE_"));
     assert.ok(!JSON.stringify({events,result}).includes("FIXTURE_MALFORMED_PRIVATE"));
     if (["normal","final","revised"].includes(mode)) {
@@ -6282,7 +6450,6 @@ test("A5 native callback fixture for official Responses consumer", async () => {
         ["mcp:tool-call","reasoning_summary"],["mcp:tool-result","reasoning_summary"],
         ["commentary:progress-a","commentary"],["commentary:progress-b","commentary"],
         [mode==="revised"?"answer:draft":"answer:final","answer"],...(mode!=="final"?[["commentary:trailing","commentary"]]:[]),
-        ...(mode!=="revised"?[["answer:draft","partial_answer"]]:[]),
       ]);
       assert.equal(events[2].text,"Running TermuxFixture.no_effect");
       assert.equal(events[3].text,"Failed TermuxFixture.no_effect");
@@ -6292,6 +6459,81 @@ test("A5 native callback fixture for official Responses consumer", async () => {
         ["thought:summary:1","reasoning_summary"],["mcp:tool-call","reasoning_summary"],["mcp:tool-result","reasoning_summary"],
         ["commentary:progress-a","commentary"],["commentary:progress-b","commentary"],["answer:draft","answer"],["commentary:trailing","commentary"],
       ]);
+    } else if (mode.startsWith("r3-explicit-")) {
+      const a=mode==="r3-explicit-visible"?"First":"$5";
+      const b=["r3-explicit-visible","r3-explicit-hint","r3-explicit-hint-final"].includes(mode)?"$6":"$5";
+      const shape=events.map(e=>[e.item_id,e.item_kind,e.text,e.committed]);
+      const A=(text,kind,committed)=>["answer:a",kind,text,committed];
+      const B=(text,kind,committed)=>["answer:b",kind,text,committed];
+      const C=(committed)=>["commentary:comment","commentary","Checking `fixture`",committed];
+      let expected,settled;
+      if(mode==="r3-explicit-committed-phase") {
+        expected=[A("$5","partial_answer",true),B("$6","answer",false),A("$5","answer",true)];
+        settled=[["answer:b","partial_answer","$6"],["answer:a","answer","$5"]];
+      } else if(mode==="r3-explicit-hint-final") {
+        expected=[A(a,"answer",false),B(b,"answer",false),A(a,"partial_answer",false),A(a,"partial_answer",true),["answer:f","answer","Final",true]];
+        settled=[["answer:b","partial_answer",b],["answer:a","partial_answer",a],["answer:f","answer","Final"]];
+      } else if(mode==="r3-explicit-hint") {
+        expected=[A(a,"answer",false),B(b,"answer",false),A(a,"partial_answer",false),A(a,"partial_answer",true)];
+        settled=[["answer:b","answer",b],["answer:a","partial_answer",a]];
+      } else if(mode==="r3-explicit-revision") {
+        expected=[A(a,"answer",false),B(b,"answer",false),A(a,"partial_answer",true),B("$6","answer",false),C(false),B("$6","answer",true)];
+        settled=[["answer:a","partial_answer",a],["commentary:comment","commentary","Checking `fixture`"],["answer:b","answer","$6"]];
+      } else {
+        expected=[A(a,"answer",false),B(b,"answer",false),A(a,"partial_answer",true),B(b,"answer",true)];
+        settled=[["answer:a","partial_answer",a],["answer:b","answer",b]];
+      }
+      console.log("R3_JS="+JSON.stringify({mode,shape,items:result.items}));
+      assert.deepEqual(shape,exact?expected.filter(e=>!["answer","partial_answer"].includes(e[1])):expected,mode);
+      const orders=mode==="r3-explicit-committed-phase"?["tail","tail","tail"]:mode==="r3-explicit-hint-final"?["tail","tail","tail","keep","tail"]:mode==="r3-explicit-hint"?["tail","tail","tail","keep"]:mode==="r3-explicit-revision"?["tail","tail","keep","tail","tail","tail"]:["tail","tail","keep","tail"];
+      assert.deepEqual(events.map(e=>e.order),exact?orders.filter((_,i)=>!["answer","partial_answer"].includes(expected[i][1])):orders,mode);
+      assert.deepEqual(Array.from(result.items,x=>[x.id,x.kind,x.text]),settled,mode);
+      assert.equal(result.assistant_text,mode==="r3-explicit-hint-final"?"Final":mode==="r3-explicit-revision"?"$6":mode==="r3-explicit-committed-phase"?"$5":b);
+    } else if (mode.startsWith("r2-phase-")) {
+      const first=mode==="r2-phase-held"?"$5":"First";
+      const actual=events.map(e=>[e.item_id,e.item_kind,e.text,e.committed,e.streamable]);
+      assert.deepEqual(actual,[
+        ["answer:phase-a","answer",first,false,true],
+        ["answer:phase-b","answer","$6",false,true],
+      ]);
+      assert.deepEqual(Array.from(result.items,x=>[x.id,x.kind,x.text]),[
+        ["answer:phase-a","partial_answer",first],["answer:phase-b","answer","$6"],
+      ]);
+      assert.equal(result.assistant_text,"$6");
+      console.log("R2_PHASE_JS="+JSON.stringify({mode,actual,items:result.items}));
+
+    } else if (mode === "r2-order") {
+      assert.equal(result.assistant_text,"Draft");
+      assert.deepEqual(Array.from(result.items,x=>[x.id,x.text]),[
+        ["commentary:c","`held`"],["commentary:b","$6"],["answer:draft","Draft"],
+        ["mcp:call","Running MCP tool"],["mcp:result","Completed MCP tool"],["commentary:late","Actual late $8"],
+      ]);
+    } else if (mode === "r2-withdraw") {
+      assert.equal(result.assistant_text,"Final");
+      assert.equal(env.streamUpdates.filter(x=>x.kind==="item_remove"&&x.item_id==="commentary:c").length,1);
+      assert.equal(env.streamUpdates.filter(x=>x.kind==="item_remove"&&x.item_id==="commentary:d").length,1);
+
+    } else if (mode.startsWith("review-inline-")) {
+      const answer=mode==="review-inline-answer", revised=mode==="review-inline-revision";
+      const closed=mode.endsWith("committed"), id=answer?"answer:preamble":"commentary:preamble";
+      const observations=events.filter(e=>e.item_id===id);
+      assert.deepEqual(observations.map(e=>[e.text,e.committed,e.streamable]),[
+        [inlineText,closed,true],...(revised?[["Revised: $6",false,true]]:[]),
+      ]);
+      assert.deepEqual(Array.from(result.items,x=>[x.kind,x.text]),[
+        ...(!revised?[[answer?"partial_answer":"commentary",inlineText]]:[]),
+        ["reasoning_summary","Running MCP tool"],["reasoning_summary","Completed MCP tool"],
+        ...(revised?[["commentary","Revised: $6"]]:[]),["answer","PROBE_FINAL"],
+      ]);
+    } else if (mode.startsWith("progress-")) {
+      const closed=mode==="progress-committed";
+      assert.deepEqual(events.map(e=>[e.item_id,e.item_kind,e.committed,e.text]),[
+        ["commentary:preamble","commentary",closed,"PROBE_PUBLIC_PREAMBLE"],
+        ["mcp:call","reasoning_summary",closed,"Running MCP tool"],
+        ["mcp:result","reasoning_summary",true,"Completed MCP tool"],
+        ["answer:final","answer",true,"PROBE_FINAL"],
+      ]);
+      assert.deepEqual(Array.from(result.items,x=>x.text),["PROBE_PUBLIC_PREAMBLE","Running MCP tool","Completed MCP tool","PROBE_FINAL"]);
     } else if (mode==="uninterrupted") {
       assert.deepEqual(events.map(e=>[e.item_id,e.item_kind,e.committed,e.text]),[
         ["answer:single","partial_answer",false,"SINGLE_SOURCE_BEGIN"],
@@ -6305,7 +6547,6 @@ test("A5 native callback fixture for official Responses consumer", async () => {
         ["answer:late-a","answer",false],
         ["commentary:late-t","commentary",true],
         [partial?"answer:late-b":"answer:late-a","answer",true],
-        ...(partial?[["answer:late-a","partial_answer",true]]:[]),
       ]);
       assert.equal(result.assistant_text,partial?"Final":"Draft");
       assert.deepEqual(Array.from(result.items,i=>[i.id,i.kind]),partial?[
@@ -6317,11 +6558,10 @@ test("A5 native callback fixture for official Responses consumer", async () => {
     } else if (mode==="exact") {
       assert.ok(!events.some(e=>e.text==="DRAFT_NOT_EXACT"));
       assert.equal(result.assistant_text,'{"literal":"<badge>exact</badge>"}');
-      assert.deepEqual(events.map(e=>[e.item_id,e.item_kind,e.text]),[
-        ["commentary:exact-progress","commentary","EXACT_PUBLIC_PROGRESS"],
-        ["answer:draft","answer",'{"literal":"<badge>exact</badge>"}'],
+      assert.deepEqual(events.map(e=>[e.item_id,e.item_kind,e.committed,e.streamable,e.text]),[
+        ["commentary:exact-progress","commentary",false,true,"EXACT_PUBLIC_PROGRESS"],
       ]);
-      assert.deepEqual(Array.from(result.items,i=>[i.id,i.kind,i.text]),events.map(e=>[e.item_id,e.item_kind,e.text]));
+      assert.deepEqual(Array.from(result.items,i=>[i.id,i.kind,i.text]),[["commentary:exact-progress","commentary","EXACT_PUBLIC_PROGRESS"],["answer:draft","answer",'{"literal":"<badge>exact</badge>"}']]);
     } else if (mode==="policy") {
       assert.equal(result.error,"content_policy_violation");
       assert.equal(events.length,0);
@@ -6329,6 +6569,45 @@ test("A5 native callback fixture for official Responses consumer", async () => {
       assert.equal(result.error,"native_chat_changed");assert.equal(events.length,0);
     }
     if(external)console.log("A5_STREAM_RESULT="+Buffer.from(JSON.stringify({result,identity:env.identityUpdates,events:env.streamUpdates,sends:env.startCalls.length,reads})).toString("hex"));
+  }
+});
+
+test("public progress is ready independently of closure, with source revisions and exclusions", async () => {
+  for (const status of ["in_progress",undefined]) {
+    const commentary=deliveryMessage("progress-a",{status,channel:"commentary",end_turn:false,content:{content_type:"text",parts:["Observed"]}});
+    const other={...commentary,id:"progress-b"};
+    const revised={...commentary,content:{content_type:"text",parts:["Revised"]}};
+    const hidden={...revised,metadata:{is_visually_hidden_from_conversation:true},content:{content_type:"text",parts:["FIXTURE_PRIVATE_HIDDEN"]}};
+    const call=deliveryMessage("call-a",{status,recipient:"native tool envelope",channel:"commentary",content:{content_type:"code",text:"FIXTURE_PRIVATE_ARG"},metadata:{connector_tool_payload:{}}});
+    const named={...call,recipient:"TermuxFixture.no_effect",metadata:{chatgpt_sdk:{}}};
+    const withdrawn={...named,metadata:{clientOnlyMessage:{}}};
+    const result=deliveryMessage("result",{status,author:{role:"tool",name:"TermuxFixture.no_effect"},channel:"commentary",content:{content_type:"code",text:"FIXTURE_PRIVATE_RESULT"},metadata:{tool_response_metadata:{call_tool_result:{isError:true}}}});
+    const thought=deliveryMessage("thought",{status,channel:"analysis",content:{content_type:"thoughts",thoughts:[{summary:"Public thought"}]}});
+    const recap=deliveryMessage("recap",{status,channel:"analysis",content:{content_type:"reasoning_recap",content:"Public recap"}});
+    const reclassified={...other,channel:"final",end_turn:false};
+    const updates=[commentary,{...commentary},other,revised,hidden,call,{...call},named,withdrawn,result,
+      {...result,status:"finished_successfully"},thought,recap,reclassified,deliveryTerminal];
+    const h=await deliveryProjection(updates);
+    const observed=i=>h.perUpdate[i].filter(e=>e.kind==="item_upsert"||e.kind==="item_remove");
+    const ready=(id,text)=>["item_upsert",id,text,false,true];
+    const shape=i=>observed(i).map(e=>[e.kind,e.item_id,e.text,e.committed,e.streamable]);
+    assert.deepEqual(shape(0),[ready("commentary:progress-a","Observed")]);
+    assert.deepEqual(shape(1),[]);
+    assert.deepEqual(shape(2),[ready("commentary:progress-b","Observed")]);
+    assert.deepEqual(shape(3),[ready("commentary:progress-a","Revised")]);
+    assert.deepEqual(shape(4),[["item_remove","commentary:progress-a",undefined,undefined,undefined]]);
+    assert.deepEqual(shape(5),[ready("mcp:call-a","Running MCP tool")]);
+    assert.deepEqual(shape(6),[]);
+    assert.deepEqual(shape(7),[ready("mcp:call-a","Running TermuxFixture.no_effect")]);
+    assert.deepEqual(shape(8),[["item_remove","mcp:call-a",undefined,undefined,undefined]]);
+    assert.deepEqual(shape(9),[]);
+    assert.deepEqual(shape(10),[["item_upsert","mcp:result","Failed TermuxFixture.no_effect",true,false]]);
+    assert.deepEqual(shape(11),[["item_upsert","thought:thought:1","Public thought",false,false]]);
+    assert.deepEqual(shape(12),[["item_upsert","recap:recap","Public recap",false,false]]);
+    assert.deepEqual(shape(13),[ready("answer:progress-b","Observed"),["item_remove","commentary:progress-b",undefined,undefined,undefined]]);
+    assert.ok(!h.live.items.some(i=>["commentary:progress-a","commentary:progress-b","mcp:call-a"].includes(i.id)));
+    assert.ok(!JSON.stringify(h.events).includes("FIXTURE_PRIVATE_"));
+    assertLiveOutput(h,"qualified-final",deliveryTerminal.id);
   }
 });
 
@@ -6385,5 +6664,48 @@ test("A5 committed origin accepts structurally selected empty history, fences ac
     if(accept)assert.equal(env.startCalls[0].request.parent_message_id,current_node);
     else assert.ok(["generation_already_active","native_reconciliation_required"].includes(result.error),mode);
     assert.deepEqual(reads,["/backend-api/me",`/backend-api/conversation/${chat}`],mode);
+  }
+});
+
+test("A6.2 producer order, immediate readiness, exact suppression and local overbound withdrawal", async () => {
+  const a=deliveryMessage("order-a",{status:"in_progress",end_turn:true,content:{content_type:"text",parts:["$5"]}});
+  const b=deliveryMessage("order-b",{status:"in_progress",end_turn:true,content:{content_type:"text",parts:["$6"]}});
+  const hint={...a,end_turn:false};
+  const close={...hint,status:"finished_partial_completion"};
+  const final=deliveryMessage("order-final",{end_turn:true,content:{content_type:"text",parts:["Final"]}});
+  const trace=await deliveryProjection([a,b,hint,close,final]);
+  const ops=trace.events.filter(e=>e.kind==="item_upsert");
+  assert.deepEqual(ops.map(e=>[e.item_id,e.item_kind,e.order,e.committed]),[
+    ["answer:order-a","answer","tail",false],["answer:order-b","answer","tail",false],
+    ["answer:order-a","partial_answer","tail",false],["answer:order-a","partial_answer","keep",true],
+    ["answer:order-final","answer","tail",true],
+  ]);
+  assert.deepEqual(Array.from(trace.live.items,i=>[i.id,i.kind,i.text]),[
+    ["answer:order-b","partial_answer","$6"],["answer:order-a","partial_answer","$5"],["answer:order-final","answer","Final"],
+  ]);
+  const commentary=deliveryMessage("order-commentary",{status:undefined,channel:"commentary",end_turn:false,content:{content_type:"text",parts:["Checking "] }});
+  const request=deliveryMessage("order-request",{status:"in_progress",recipient:"TermuxFixture.no_effect",metadata:{chatgpt_sdk:{}},content:{content_type:"text",parts:["PRIVATE_PAYLOAD"]}});
+  const progress=await deliveryProjection([commentary,request,final]);
+  assert.deepEqual(progress.perUpdate.slice(0,2).map(events=>events.filter(e=>e.kind==="item_upsert").map(e=>[e.item_kind,e.streamable,e.committed,e.order,e.text])),[
+    [["commentary",true,false,"tail","Checking "]],
+    [["reasoning_summary",true,false,"tail","Running TermuxFixture.no_effect"]],
+  ]);
+  const bound=1024*1024;
+  const huge={...a,content:{content_type:"text",parts:["x".repeat(bound+1)]}};
+  const hugeAgain={...a,content:{content_type:"text",parts:["x".repeat(bound+2)]}};
+  const bounded={...a,content:{content_type:"text",parts:["Bounded"]}};
+  for(const preserveText of [false,true]){
+    const h=await deliveryProjection([a,huge,hugeAgain,bounded,final],{preserveText});
+    const events=h.events.filter(e=>e.kind==="item_upsert"||e.kind==="item_remove");
+    assert.deepEqual(events.map(e=>[e.kind,e.item_id,e.order??null]),preserveText?[]:[
+      ["item_upsert","answer:order-a","tail"],["item_remove","answer:order-a",null],
+      ["item_upsert","answer:order-a","tail"],["item_upsert","answer:order-final","tail"],
+    ]);
+    assert.deepEqual(Array.from(h.live.items,i=>[i.id,i.kind,i.text]),[
+      ["answer:order-a","partial_answer","Bounded"],["answer:order-final","answer","Final"],
+    ]);
+    const first=await deliveryProjection([huge,hugeAgain,final],{preserveText});
+    assert.ok(!first.events.some(e=>e.item_id==="answer:order-a"));
+    assert.equal(first.live.error,"native_content_bound");
   }
 });

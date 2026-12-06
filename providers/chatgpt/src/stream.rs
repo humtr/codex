@@ -1,11 +1,12 @@
 //! Ordered public-item projection and sequential Responses streaming,
 //! DIL-to-GFM projection, SSE framing and usage accounting.
 
-use crate::cdp::{StreamEvent, StreamItemKind};
+use crate::cdp::{ItemOrder, StreamEvent, StreamItemKind};
 use crate::error::{ProviderError, Result};
 use axum::body::Bytes;
 use futures_util::Stream;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -58,6 +59,14 @@ pub enum AssembledContent {
 }
 
 impl AssembledContent {
+    fn from_kind(kind: StreamItemKind, text: String) -> Self {
+        match kind {
+            StreamItemKind::ReasoningSummary => Self::ReasoningSummary(text),
+            StreamItemKind::Commentary => Self::Commentary(text),
+            StreamItemKind::PartialAnswer => Self::PartialAnswer(text),
+            StreamItemKind::Answer => Self::Answer(text),
+        }
+    }
     fn phase(&self, state: ContentState) -> Option<&'static str> {
         match self {
             Self::ReasoningSummary(_) => None,
@@ -87,7 +96,14 @@ pub struct AssembledItem {
     represented: Option<(usize, usize)>,
 }
 
-const MAX_FINAL_ANSWER_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_FINAL_ANSWER_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub enum Change {
+    Upsert(usize),
+    Remove,
+    None,
+}
 
 #[derive(Default)]
 pub struct TurnAssembly {
@@ -110,59 +126,63 @@ impl TurnAssembly {
         kind: StreamItemKind,
         text: String,
         state: ContentState,
-    ) {
+        order: ItemOrder,
+    ) -> Change {
         if id.is_empty() || text.is_empty() {
-            self.remove(&id);
-            return;
+            return self.remove(&id);
         }
-        let content = match kind {
-            StreamItemKind::ReasoningSummary => AssembledContent::ReasoningSummary(text),
-            StreamItemKind::Commentary => AssembledContent::Commentary(text),
-            StreamItemKind::PartialAnswer => AssembledContent::PartialAnswer(text),
-            StreamItemKind::Answer => AssembledContent::Answer(text),
-        };
-        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+        let content = AssembledContent::from_kind(kind, text);
+        let index = if let Some(index) = self.items.iter().position(|item| item.id == id) {
+            let item = &mut self.items[index];
             item.state = state;
             item.content = content;
+            if order == ItemOrder::Tail {
+                self.items[index..].rotate_left(1);
+                self.items.len() - 1
+            } else {
+                index
+            }
         } else {
+            let index = self.items.len();
             self.items.push(AssembledItem {
                 id,
                 state,
                 content,
                 represented: None,
             });
-        }
+            index
+        };
+        Change::Upsert(index)
     }
 
-    fn remove(&mut self, id: &str) {
+    fn remove(&mut self, id: &str) -> Change {
         self.items.retain(|item| item.id != id);
+        Change::Remove
     }
 
-    pub fn apply_event(&mut self, event: StreamEvent) {
+    pub fn apply_event(&mut self, event: StreamEvent) -> Change {
         match event {
-            StreamEvent::Activity => {}
-            StreamEvent::Overflow => self.lane_overflowed = true,
+            StreamEvent::Activity => Change::None,
+            StreamEvent::Overflow => {
+                self.lane_overflowed = true;
+                Change::None
+            }
             StreamEvent::ItemUpsert {
                 item_id,
                 item_kind,
                 text,
                 committed,
                 streamable,
+                order,
             } => {
-                let state = if self.preserve_text
-                    && matches!(
-                        item_kind,
-                        StreamItemKind::Answer | StreamItemKind::PartialAnswer
-                    ) {
-                    ContentState::Mutable
-                } else if committed {
+                let state = if committed {
                     ContentState::Committed
                 } else if streamable {
                     ContentState::Streaming
                 } else {
                     ContentState::Mutable
                 };
-                self.upsert_text(item_id, item_kind, text, state);
+                self.upsert_text(item_id, item_kind, text, state, order)
             }
             StreamEvent::ItemRemove { item_id } => self.remove(&item_id),
         }
@@ -178,7 +198,11 @@ impl TurnAssembly {
         // The Page Driver already normalized the latest public snapshots.
         // Keep their supplied order and the last represented position of
         // each surviving source. Closed wire parts belong to the encoder.
-        let prior = std::mem::take(&mut self.items);
+        let mut prior: HashMap<_, _> = self
+            .items
+            .drain(..)
+            .map(|item| (item.id, (item.represented, None::<usize>)))
+            .collect();
         if let Some(items) = driver_res["items"].as_array() {
             for entry in items {
                 let (Some(id), Some(text), Ok(kind)) = (
@@ -202,17 +226,18 @@ impl TurnAssembly {
                         "answer exceeds 1 MiB UTF-8 limit",
                     ));
                 }
-                self.upsert_text(
-                    id.to_owned(),
-                    kind,
-                    text.to_owned(),
-                    ContentState::Committed,
-                );
-                if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
-                    item.represented = prior
-                        .iter()
-                        .find(|old| old.id == id)
-                        .and_then(|old| old.represented);
+                let (represented, slot) = prior.entry(id.to_owned()).or_default();
+                let content = AssembledContent::from_kind(kind, text.to_owned());
+                if let Some(index) = *slot {
+                    self.items[index].content = content;
+                } else {
+                    *slot = Some(self.items.len());
+                    self.items.push(AssembledItem {
+                        id: id.to_owned(),
+                        state: ContentState::Committed,
+                        content,
+                        represented: *represented,
+                    });
                 }
             }
         }
@@ -287,6 +312,46 @@ impl OpenTextItem {
         frame[part_index] = json!(self.item[self.part_key()].as_array().unwrap().len());
         frame[field] = value;
         frame
+    }
+}
+
+// Per-visit presentation, never retained as a second source/history.
+struct Projection {
+    reasoning: bool,
+    phase: Option<&'static str>,
+    full: String,
+    prefix: Option<String>,
+}
+
+impl Projection {
+    fn new(item: &AssembledItem, preserve_text: bool, closed: bool) -> Self {
+        let reasoning = matches!(item.content, AssembledContent::ReasoningSummary(_));
+        let text = item.content.text();
+        let raw = reasoning || preserve_text;
+        let full = if raw {
+            text.to_owned()
+        } else {
+            crate::presentation::render_for_codex_tui(text)
+        };
+        let prefix = (!raw && !closed && item.state != ContentState::Committed)
+            .then(|| crate::presentation::render_stream_prefix(text));
+        Self {
+            reasoning,
+            phase: item.content.phase(item.state),
+            full,
+            prefix,
+        }
+    }
+
+    fn selected(&self) -> &str {
+        self.prefix.as_deref().unwrap_or(&self.full)
+    }
+
+    fn compatible(&self, open: &OpenTextItem) -> bool {
+        let old_phase = open.item["phase"].as_str();
+        ResponsesEncoder::same_family(&open.item, self.reasoning, self.phase)
+            && (old_phase.is_none() || self.phase.is_none() || old_phase == self.phase)
+            && self.full.starts_with(&open.text)
     }
 }
 
@@ -391,6 +456,7 @@ impl ResponsesEncoder {
     fn complete_part(
         &mut self,
         assembly: &mut TurnAssembly,
+        active: &mut Option<usize>,
         frames: &mut Vec<Value>,
         qualified_phase: Option<&str>,
     ) {
@@ -404,8 +470,9 @@ impl ResponsesEncoder {
         let position = (index, parts.len());
         parts.push(part);
         let source = open.part_id.take().unwrap();
-        if let Some(item) = assembly.items.iter_mut().find(|item| item.id == source) {
-            item.represented = Some(position);
+        if let Some(index) = active.take() {
+            debug_assert_eq!(assembly.items[index].id, source);
+            assembly.items[index].represented = Some(position);
         }
         open.text.clear();
         if !open.reasoning() {
@@ -416,85 +483,83 @@ impl ResponsesEncoder {
         }
     }
 
-    pub fn flush_ready(&mut self, assembly: &mut TurnAssembly) -> Vec<Value> {
-        let mut frames = vec![];
-        // A withdrawn source or buffered revision cannot extend an open part.
-        if let Some(id) = self.open.as_ref().and_then(|open| open.part_id.as_ref()) {
-            if !assembly
-                .items
-                .iter()
-                .any(|item| &item.id == id && item.state != ContentState::Mutable)
-            {
-                self.complete_part(assembly, &mut frames, None);
-            }
+    fn active_index(&self, assembly: &TurnAssembly) -> Option<usize> {
+        let id = self.open.as_ref()?.part_id.as_ref()?;
+        assembly.items.iter().position(|item| &item.id == id)
+    }
+
+    fn eligible_live(assembly: &TurnAssembly, index: usize) -> bool {
+        let item = &assembly.items[index];
+        item.state != ContentState::Mutable
+            && !(assembly.preserve_text
+                && matches!(
+                    item.content,
+                    AssembledContent::Answer(_) | AssembledContent::PartialAnswer(_)
+                ))
+    }
+
+    fn represented(&self, item: &AssembledItem, p: &Projection) -> bool {
+        item.represented.is_some_and(|position| {
+            self.matches_representation(position, p.reasoning, p.phase, &p.full)
+        })
+    }
+
+    fn close_actual(
+        &mut self,
+        assembly: &mut TurnAssembly,
+        active: &mut Option<usize>,
+        frames: &mut Vec<Value>,
+    ) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.part_id.is_some())
+        {
+            self.complete_part(assembly, active, frames, None);
         }
-        for item_index in 0..assembly.items.len() {
-            let item = &assembly.items[item_index];
-            if item.state == ContentState::Mutable {
-                continue;
+    }
+
+    // Shared visit: a later emission closes only the actually emitted bytes
+    // of another active source. Only visiting that source may add its suffix.
+    fn visit(
+        &mut self,
+        assembly: &mut TurnAssembly,
+        active: &mut Option<usize>,
+        frames: &mut Vec<Value>,
+        item_index: usize,
+        p: Projection,
+        closed: bool,
+    ) {
+        let complete = closed || assembly.items[item_index].state == ContentState::Committed;
+        let rendered = p.selected();
+        if *active == Some(item_index) && !p.compatible(self.open.as_ref().unwrap()) {
+            self.close_actual(assembly, active, frames);
+        }
+        if *active != Some(item_index) {
+            if rendered.is_empty() || self.represented(&assembly.items[item_index], &p) {
+                return;
             }
-            let phase = item.content.phase(item.state);
-            let reasoning = matches!(item.content, AssembledContent::ReasoningSummary(_));
-            let committed = item.state == ContentState::Committed;
-            let text = item.content.text();
-            let rendered = if reasoning || assembly.preserve_text {
-                text.to_owned()
-            } else if committed {
-                crate::presentation::render_for_codex_tui(text)
-            } else {
-                crate::presentation::render_stream_prefix(text)
-            };
-            let active_source =
-                self.open.as_ref().and_then(|open| open.part_id.as_ref()) == Some(&item.id);
-            if rendered.is_empty() {
-                if active_source {
-                    self.complete_part(assembly, &mut frames, None);
-                }
-                continue;
-            }
-            // Decide whether this candidate needs any bytes before interrupting
-            // another source. Compare with the actual closed part, not raw text.
-            if !active_source
-                && item.represented.is_some_and(|position| {
-                    self.matches_representation(position, reasoning, phase, &rendered)
-                })
-            {
-                continue;
-            }
-            if let Some(open) = self.open.as_ref().filter(|o| o.part_id.is_some()) {
-                let old_phase = open.item["phase"].as_str();
-                let same = active_source
-                    && Self::same_family(&open.item, reasoning, phase)
-                    && (old_phase.is_none() || phase.is_none() || old_phase == phase)
-                    && rendered.starts_with(&open.text);
-                if !same {
-                    self.complete_part(assembly, &mut frames, None);
-                }
-            }
+            self.close_actual(assembly, active, frames);
             if self
                 .open
                 .as_ref()
-                .is_some_and(|open| !reasoning || !open.reasoning())
-                && self
-                    .open
-                    .as_ref()
-                    .is_some_and(|open| open.part_id.is_none())
+                .is_some_and(|open| !p.reasoning || !open.reasoning())
             {
-                self.close_open(&mut frames);
+                self.close_open(frames);
             }
             let index = self.completed_output.len();
             if self.open.is_none() {
                 let id = format!(
                     "{}_{}_{index}",
-                    if reasoning { "rs" } else { "msg" },
+                    if p.reasoning { "rs" } else { "msg" },
                     self.id
                 );
-                let mut output = if reasoning {
+                let mut output = if p.reasoning {
                     json!({"id":id,"type":"reasoning","summary":[],"status":"in_progress"})
                 } else {
                     json!({"id":id,"type":"message","role":"assistant","content":[],"status":"in_progress"})
                 };
-                if let Some(phase) = phase {
+                if let Some(phase) = p.phase {
                     output["phase"] = json!(phase);
                 }
                 let open = OpenTextItem {
@@ -503,40 +568,85 @@ impl ResponsesEncoder {
                     text: String::new(),
                 };
                 let mut initial = open.item.clone();
-                if !reasoning {
+                if !p.reasoning {
                     initial["content"] = json!([open.part("")]);
                 }
-                frames.push(json!({"type":"response.output_item.added","output_index":index,"item":initial}));
+                frames.push(
+                    json!({"type":"response.output_item.added","output_index":index,"item":initial}),
+                );
                 self.open = Some(open);
             }
             let open = self.open.as_mut().unwrap();
-            if open.part_id.is_none() {
-                open.part_id = Some(assembly.items[item_index].id.clone());
-                frames.push(open.frame(index, "added", "part", open.part("")));
-            }
-            if let Some(suffix) = rendered.strip_prefix(&open.text) {
-                if !suffix.is_empty() {
-                    frames.push(open.frame(index, "delta", "delta", json!(suffix)));
-                    open.text = rendered;
+            open.part_id = Some(assembly.items[item_index].id.clone());
+            *active = Some(item_index);
+            frames.push(open.frame(index, "added", "part", open.part("")));
+        }
+        let open = self.open.as_mut().unwrap();
+        if let Some(suffix) = rendered.strip_prefix(&open.text).filter(|s| !s.is_empty()) {
+            frames.push(open.frame(self.completed_output.len(), "delta", "delta", json!(suffix)));
+            open.text.push_str(suffix);
+        }
+        if complete {
+            self.complete_part(assembly, active, frames, p.phase);
+        }
+    }
+
+    pub fn flush_update(&mut self, assembly: &mut TurnAssembly, change: Change) -> Vec<Value> {
+        if matches!(change, Change::None) {
+            return vec![];
+        }
+        let mut frames = vec![];
+        let mut active = self.active_index(assembly);
+        if active.is_none_or(|index| !Self::eligible_live(assembly, index)) {
+            self.close_actual(assembly, &mut active, &mut frames);
+        }
+        if let Change::Upsert(index) = change {
+            if Self::eligible_live(assembly, index) {
+                let p = Projection::new(&assembly.items[index], assembly.preserve_text, false);
+                if active == Some(index) && !p.compatible(self.open.as_ref().unwrap()) {
+                    self.close_actual(assembly, &mut active, &mut frames);
                 }
-            }
-            if committed {
-                self.complete_part(assembly, &mut frames, phase);
+                let trigger = if active == Some(index) {
+                    let open = self.open.as_ref().unwrap();
+                    p.selected()
+                        .strip_prefix(&open.text)
+                        .is_some_and(|s| !s.is_empty())
+                        || p.phase == Some("final_answer")
+                } else {
+                    !p.selected().is_empty() && !self.represented(&assembly.items[index], &p)
+                };
+                if trigger {
+                    for earlier in 0..index {
+                        if Self::eligible_live(assembly, earlier) {
+                            let p = Projection::new(
+                                &assembly.items[earlier],
+                                assembly.preserve_text,
+                                true,
+                            );
+                            self.visit(assembly, &mut active, &mut frames, earlier, p, true);
+                        }
+                    }
+                }
+                self.visit(assembly, &mut active, &mut frames, index, p, false);
             }
         }
         frames.into_iter().map(|frame| self.stamp(frame)).collect()
     }
 
     pub fn finish(&mut self, assembly: &mut TurnAssembly, settled: &Value) -> (Vec<Value>, Value) {
-        let mut frames = self.flush_ready(assembly);
         let mut closing = vec![];
-        if self
-            .open
-            .as_ref()
-            .is_some_and(|open| open.part_id.is_some())
-        {
-            self.complete_part(assembly, &mut closing, None);
+        let mut active = self.active_index(assembly);
+        if active.is_none_or(|index| {
+            !Projection::new(&assembly.items[index], assembly.preserve_text, true)
+                .compatible(self.open.as_ref().unwrap())
+        }) {
+            self.close_actual(assembly, &mut active, &mut closing);
         }
+        for index in 0..assembly.items.len() {
+            let p = Projection::new(&assembly.items[index], assembly.preserve_text, true);
+            self.visit(assembly, &mut active, &mut closing, index, p, true);
+        }
+        self.close_actual(assembly, &mut active, &mut closing);
         self.close_open(&mut closing);
         let usage = &settled["usage"];
         self.usage = match (
@@ -569,8 +679,10 @@ impl ResponsesEncoder {
         let mut response = self.response("completed", &self.completed_output);
         response["end_turn"] = json!(true);
         closing.push(json!({"type": "response.completed", "response": response}));
-        frames.extend(closing.into_iter().map(|v| self.stamp(v)));
-        (frames, response)
+        (
+            closing.into_iter().map(|v| self.stamp(v)).collect(),
+            response,
+        )
     }
 
     pub fn failed(&mut self, err: ProviderError) -> Value {
