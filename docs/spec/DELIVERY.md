@@ -436,8 +436,9 @@ install.sh --prefix <DIR> --recover
   recovery (`updating`/`updated`), `install.sh` continues requiring `--wrapper-sha256`
   on `update --verify` so an interrupted updater is never confused with a
   pre-existing generation. Recovery checks the candidate executable SHA-256
-  first and uses the old `wrapper status --verify` spelling only for an exact
-  recovered binary whose successful help lacks the new capability.
+  first and uses the same `update --verify --wrapper-sha256` contract as normal
+  installation. An unsupported or failed verifier leaves the candidate,
+  backup and recovery lock intact.
   Activation-journal recovery remains owned by Wrapper.
 
 For existing supervised components, a staged install without service activation

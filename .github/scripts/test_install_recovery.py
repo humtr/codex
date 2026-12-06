@@ -49,13 +49,12 @@ if [ "${1:-}" = update ] && [ "${2:-}" = --help ]; then
   if [ ! -f "$HOME/legacy-capability" ]; then echo 'usage: codex update --verify'; fi
   exit 0
 fi
-if { [ "${1:-}" = update ] && [ "${2:-}" = --verify ]; } ||
-   { [ "${1:-}" = wrapper ] && [ "${2:-}" = status ] && [ -f "$HOME/legacy-capability" ]; }; then
+if [ "${1:-}" = update ] && [ "${2:-}" = --verify ]; then
   printf '%s\n' "$*" >> "$HOME/verify-args"
+  [ ! -f "$HOME/legacy-capability" ] || exit 2
   if [ -f "$HOME/verify-exit" ]; then exit "$(cat "$HOME/verify-exit")"; fi
   state="$HOME/.local/share/codex/wrapper/activation-state"
   [ -f "$state" ] || exit 10
-  if [ "$1" = wrapper ]; then shift; fi
   shift 2
   req_sha=; req_ver=
   while [ $# -gt 0 ]; do
@@ -782,7 +781,7 @@ fi
             (self.home / "release-updater").touch()
             self.await_updater_quiescent(observed)
 
-    def test_updated_legacy_candidate_uses_old_verify_only_in_recovery(self):
+    def test_updated_unsupported_verifier_preserves_recovery_lock(self):
         (self.home / "legacy-capability").touch()
         candidate = self.prefix / "bin/codex"
         shutil.copyfile(self.new, candidate)
@@ -797,11 +796,17 @@ fi
             "format=codex-install-v1\nphase=updated\nold_sha=none\n"
             f"new_sha={candidate_sha}\nstate_before=none\nskip_upstream=0\nrequested_version=none\n"
         )
+        transaction = (lock / "transaction").read_bytes()
+        activation = active.read_bytes()
         result = self.recover()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.has_lock())
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("completed updater receipt contradicts activation metadata", result.stderr)
+        self.assertTrue(self.has_lock())
+        self.assertEqual((lock / "transaction").read_bytes(), transaction)
+        self.assertEqual(active.read_bytes(), activation)
+        self.assertEqual(candidate.read_bytes(), self.new.read_bytes())
         self.assertEqual((self.home / "verify-args").read_text().strip(),
-                         f"wrapper status --verify --wrapper-sha256 {candidate_sha} --json")
+                         f"update --verify --wrapper-sha256 {candidate_sha} --json")
         self.assertFalse((self.home / "update-started").exists())
 
     def _gen_key(self, name):

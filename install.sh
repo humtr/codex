@@ -465,18 +465,6 @@ qualified_generation_status() {
   "$dest_bin" update --verify "$@" --json >/dev/null 2>&1
 }
 
-# Only recovery of an exact previously staged executable can use the old CLI.
-qualified_recovered_activation() {
-  recovery_help=$("$dest_bin" update --help 2>/dev/null) || return 1
-  if advertises_verify "$recovery_help"; then
-    qualified_generation_status --wrapper-sha256 "$candidate_sha"
-  else
-    set -- --wrapper-sha256 "$candidate_sha"
-    [ -z "$upstream_version" ] || set -- "$@" --upstream-version "$upstream_version"
-    "$dest_bin" wrapper status --verify "$@" --json >/dev/null 2>&1
-  fi
-}
-
 # Do not infer a dead owner solely from kill -0; same-boot PID reuse, unreadable
 # /proc and a still-running updater are independent reasons to refuse.
 owner_is_quiescent() {
@@ -646,7 +634,7 @@ recover_install_lock() {
       ;;
     updating|updated)
       [ "$recovered_phase" != updating ] || updater_is_quiescent
-      if ! { [ "$actual_sha" = "$candidate_sha" ] && qualified_recovered_activation; }; then
+      if ! { [ "$actual_sha" = "$candidate_sha" ] && qualified_generation_status --wrapper-sha256 "$candidate_sha"; }; then
         [ "$recovered_phase" != updated ] || fail 'completed updater receipt contradicts activation metadata'
         fail 'updater outcome remains uncertain; preserving executable, backup and lock'
       fi
