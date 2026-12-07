@@ -130,16 +130,12 @@ def fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def ensure_private_dir(path: Path) -> None:
-    if path.is_symlink():
-        raise SupervisionError(f"refusing symlink directory: {path}")
-    path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
-
-
 def atomic_write_private(path: Path, body: str, mode: int = 0o600) -> None:
     parent = path.parent
-    ensure_private_dir(parent)
+    # Creators already establish the parent. A compatible existing directory
+    # is validated, never chmodded or recreated during a bound transaction.
+    real_dirs(parent)
+    owned(parent, stat.S_ISDIR)
     tmp = parent / f".{path.name}.tmp.{os.getpid()}.{time.time_ns()}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
@@ -165,7 +161,10 @@ def atomic_write_private(path: Path, body: str, mode: int = 0o600) -> None:
 
 def atomic_symlink(link_path: Path, target: str) -> None:
     parent = link_path.parent
-    ensure_private_dir(parent)
+    # Creators already establish the parent. A compatible existing directory
+    # is validated, never chmodded or recreated during a bound transaction.
+    real_dirs(parent)
+    owned(parent, stat.S_ISDIR)
     tmp = parent / f".{link_path.name}.tmp.{os.getpid()}.{time.time_ns()}"
     os.symlink(target, tmp)
     try:

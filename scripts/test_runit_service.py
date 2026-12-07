@@ -277,6 +277,7 @@ class RunitSupervisionTests(unittest.TestCase):
 
     def test_unregistered_offline_pair_positive_and_lock_contention(self):
         sup=self.sup();a,b,c=self.three(sup);before=self.snapshot(sup)
+        root_mode=stat.S_IMODE(sup.comp_root.stat().st_mode)
         with rs.stable_lock(sup.comp_root/".activation.lock"):
             self.assertIn("another activation",self.cli(sup,"select-offline",c,expected=1))
             self.cli(sup,"status",expected=1)
@@ -286,6 +287,7 @@ class RunitSupervisionTests(unittest.TestCase):
         self.assertEqual(self.pair(sup),("generations/"+c,"generations/"+b))
         self.cli(sup,"select-offline","--previous")
         self.assertEqual(self.pair(sup),("generations/"+b,"generations/"+c))
+        self.assertEqual(stat.S_IMODE(sup.comp_root.stat().st_mode),root_mode)
         self.assertFalse(sup.service_dir.exists())
         self.assertFalse(self.sv_log.exists())
 
