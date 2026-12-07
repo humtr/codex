@@ -11,7 +11,7 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
-### 2026-12-07 — Signed Provider 166 staged; activation pending
+### 2026-12-07 — Signed Provider 166 active
 
 A6.2 source `bf95db0fdac3a0f0984b5e26db1cb3f648becee6` (tree
 `8be767c22b226928625c965918ac544aa3e0881a`) received independent R4
@@ -32,21 +32,30 @@ readers passed on disposable copies of all 46 existing binding rows.
 
 The verified installer staged Provider generation `0.1.0-bf95db0f` (binary
 SHA-256 `92f0e445279eab59862194ae5cab13f36a6070c648af629dbc630e72e7d3b412`).
-The actual guarded group activation returned `pending_activation` because
-port 4321 reported one active turn (zero pending rows). **The selected and
-running Provider remains generation `0.1.0-7359a6b0` (Provider 165)** on all
-three services, with all three health endpoints passing and previous
-`0.1.0-27e85f73` retained. No service restarted; all 18 observed service
-states and all 46 binding rows were preserved. The installed signed sequence
-floor is 166, distinct from the selected/running generation. Wrapper 166
-bytes and upstream activation state/current 0.174.0 remained unchanged.
-No authenticated inference or O1 implementation was performed. A6.2 is
-published and installed, not yet active; the existing guarded group
-activation remains required once active work has cleared.
+At 10:01 KST the first guarded activation returned `pending_activation` due
+to one active turn on port 4321. At 10:30 KST all three profiles had zero
+active turns and zero pending binding rows. The same documented guarded
+group activation completed with `activation_state=active`, exit 0. **All
+three Provider services now run signed Provider 166 generation
+`0.1.0-bf95db0f`**; previous `0.1.0-7359a6b0` (Provider 165) is retained.
+New service PIDs 10977, 10957 and 10943 all resolve to the verified signed
+binary and all three health endpoints pass. All 46 binding row hashes,
+other 15 service observations, component sequences, Wrapper 166 bytes and
+upstream activation state/current 0.174.0 match the sealed staged snapshot.
 
-Independent acceptance and release evidence:
-`~/.local/state/codex/a62-redesign-20261207/R4-recheck/evidence/` and
-`~/.local/state/codex/a62-redesign-20261207/R4-recheck/publication/`.
+The service cutover closed the previous AppHost connection. The authorized
+`janmori101` AppHost restart preserved the login profile; after an initial
+loading-state status timeout, the existing MCP connector independently
+reported `host_running=true`, `authenticated`, `ui_state=ready`,
+`completion_ready=true`, and `generating=false`. The final busy/readiness
+checks passed. The other two AppHosts remain cold. No unrelated tunnel or
+MCP service was restarted; no authenticated inference or O1 implementation
+was performed. Connection/readiness is verified, not live output quality.
+
+Independent acceptance, publication and activation evidence:
+`~/.local/state/codex/a62-redesign-20261207/R4-recheck/evidence/`,
+`~/.local/state/codex/a62-redesign-20261207/R4-recheck/publication/`, and
+`~/.local/state/codex/a62-redesign-20261207/activation-20261207/`.
 
 ### 2026-12-06 — Signed Wrapper 166 and Provider 165
 
