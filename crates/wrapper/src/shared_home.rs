@@ -2,7 +2,7 @@
 //! Minimal Wrapper owns no profile registry or CRUD; callers set `CODEX_HOME`
 //! for per-account auth/daemon state and `CODEX_SHARED_HOME` to share
 //! conversations, SQLite state, and configuration without touching `auth.json`.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -12,6 +12,7 @@ use std::os::unix::fs::{
 use std::path::{Path, PathBuf};
 
 use crate::fs_util;
+use crate::json::{JsonParser, JsonValue};
 
 const SHARED_DIRS: &[&str] = &[
     "sessions",
@@ -30,6 +31,429 @@ const SHARED_APPEND_LOGS: &[&str] = &["session_index.jsonl", "history.jsonl"];
 const SHARED_OPTIONAL_FILES: &[&str] = &["installation_id", "config.toml"];
 const OPTIONAL_FILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MERGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const INDEX: &str = "session_index.jsonl";
+const INDEX_LOCK: &str = "session_index.jsonl.lock";
+
+fn index_maintenance_required() -> io::Error {
+    err_invalid("session index lock layout requires controlled maintenance: exclude all old writers and waiters, then establish the canonical official lock and index aliases")
+}
+
+fn index_conflict() -> io::Error {
+    err_invalid(
+        "detached session index is ambiguous; preserve both copies for supervised reconciliation",
+    )
+}
+
+// Only an established compatible layout is consumed on an ordinary launch.
+// In particular, an absent local lock is NOT evidence that no old writer has
+// an open/unlinked inode or that all participating homes are known. The
+// separately authorized maintenance owner must establish the aliases first.
+fn index_file_meta(meta: &fs::Metadata) -> io::Result<()> {
+    if !meta.is_file()
+        || meta.uid() != fs_util::current_uid()?
+        || meta.nlink() != 1
+        || meta.mode() & 0o022 != 0
+    {
+        return Err(index_maintenance_required());
+    }
+    Ok(())
+}
+
+fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+fn verify_index_lock(profile: &Path, canonical: &Path, lock: &File) -> io::Result<()> {
+    let named = fs::symlink_metadata(canonical)?;
+    let held = lock.metadata()?;
+    index_file_meta(&named)?;
+    index_file_meta(&held)?;
+    let alias = fs::symlink_metadata(profile)?;
+    if !alias.file_type().is_symlink()
+        || alias.uid() != held.uid()
+        || fs::read_link(profile)? != canonical
+        || !same_inode(&named, &held)
+        || !same_inode(&fs::metadata(profile)?, &held)
+    {
+        return Err(index_maintenance_required());
+    }
+    Ok(())
+}
+
+fn acquire_index_lock(profile: &Path, canonical: &Path) -> io::Result<File> {
+    // Never create/replace either lock here, including on missing paths.
+    let meta = fs::symlink_metadata(canonical).map_err(|_| index_maintenance_required())?;
+    index_file_meta(&meta)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(fs_util::O_NOFOLLOW | 0o4000)
+        .open(canonical)?;
+    verify_index_lock(profile, canonical, &lock).map_err(|_| index_maintenance_required())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for official session index lock",
+                ))
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        }
+    }
+    verify_index_lock(profile, canonical, &lock)?;
+    Ok(lock)
+}
+
+// Order comparable instants rather than timestamp spellings. The official
+// producer emits RFC3339 ordinary civil seconds; leap-second input (which it
+// cannot emit) is not silently normalized. Arbitrary fractional precision is
+// retained, offsets normalized, invalid calendar/time fields refused.
+type IndexTimestamp = (i64, String);
+
+fn index_timestamp(raw: &str) -> Option<IndexTimestamp> {
+    let b = raw.as_bytes();
+    let number = |start: usize, end: usize| -> Option<i64> {
+        let digits = b.get(start..end)?;
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(digits).ok()?.parse().ok()
+    };
+    if b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || !matches!(b.get(10), Some(b'T' | b't'))
+        || b.get(13) != Some(&b':')
+        || b.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let lengths = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1..=12).contains(&month)
+        || !(1..=lengths[month as usize - 1]).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let y = year - 1;
+    let days = 365 * y + y.div_euclid(4) - y.div_euclid(100)
+        + y.div_euclid(400)
+        + lengths[..month as usize - 1].iter().sum::<i64>()
+        + day
+        - 1;
+    let mut at = 19;
+    let fraction = if b.get(at) == Some(&b'.') {
+        at += 1;
+        let start = at;
+        while b.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == start {
+            return None;
+        }
+        raw.get(start..at)?.trim_end_matches('0').to_owned()
+    } else {
+        String::new()
+    };
+    let offset = match b.get(at) {
+        Some(b'Z' | b'z') if b.len() == at + 1 => 0,
+        Some(sign @ (b'+' | b'-')) if b.len() == at + 6 && b.get(at + 3) == Some(&b':') => {
+            let (h, m) = (number(at + 1, at + 3)?, number(at + 4, at + 6)?);
+            if h > 23 || m > 59 {
+                return None;
+            }
+            (h * 3600 + m * 60) * if *sign == b'+' { 1 } else { -1 }
+        }
+        _ => return None,
+    };
+    Some((
+        days * 86400 + hour * 3600 + minute * 60 + second - offset,
+        fraction,
+    ))
+}
+
+fn index_record(line: &str) -> io::Result<(String, IndexTimestamp)> {
+    let JsonValue::Object(fields) = JsonParser::new(line.as_bytes()).parse_document()? else {
+        return Err(index_conflict());
+    };
+    let mut strings = BTreeMap::new();
+    let mut keys = HashSet::new();
+    for (key, value) in fields {
+        if !keys.insert(key.clone()) {
+            return Err(index_conflict());
+        }
+        if matches!(key.as_str(), "id" | "thread_name" | "updated_at") {
+            let JsonValue::String(value) = value else {
+                return Err(index_conflict());
+            };
+            strings.insert(key, value);
+        }
+    }
+    let id = strings.remove("id").ok_or_else(index_conflict)?;
+    if id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+        || !strings.contains_key("thread_name")
+    {
+        return Err(index_conflict());
+    }
+    let stamp = strings
+        .get("updated_at")
+        .and_then(|s| index_timestamp(s))
+        .ok_or_else(index_conflict)?;
+    Ok((id.to_ascii_lowercase(), stamp))
+}
+
+fn index_edge(edges: &mut [Vec<usize>], incoming: &mut [usize], from: usize, to: usize) {
+    if from != to {
+        edges[from].push(to);
+        incoming[to] += 1;
+    }
+}
+
+// Deduplicate exact rows, but preserve both inputs' physical subsequences.
+// For each ID add increasing distinct timestamp order as the explicit merge
+// policy. Conflicting constraints have no valid linearization; keep both.
+fn merge_session_index(shared: &str, detached: &str) -> io::Result<String> {
+    let mut rows = Vec::new();
+    let mut row_ids = HashMap::new();
+    let mut by_id: BTreeMap<String, Vec<(IndexTimestamp, usize)>> = BTreeMap::new();
+    let mut orders = Vec::new();
+    let mut id_sets = Vec::new();
+    let mut bytes = 0u64;
+    for input in [shared, detached] {
+        if !input.is_empty() && !input.ends_with('\n') {
+            return Err(index_conflict());
+        }
+        let mut order = Vec::new();
+        let mut ids = HashSet::new();
+        for line in input.split_terminator('\n') {
+            let (id, stamp) = index_record(line)?;
+            ids.insert(id.clone());
+            let row = if let Some(&row) = row_ids.get(line) {
+                row
+            } else {
+                bytes += line.len() as u64 + 1;
+                if bytes > MERGE_MAX_BYTES {
+                    return Err(index_conflict());
+                }
+                let row = rows.len();
+                rows.push(line);
+                row_ids.insert(line, row);
+                by_id.entry(id).or_default().push((stamp, row));
+                row
+            };
+            order.push(row);
+        }
+        orders.push(order);
+        id_sets.push(ids);
+    }
+    // No native deletion lineage is available for one-sided IDs. A new
+    // insertion and a deletion have indistinguishable detached snapshots.
+    if id_sets[0] != id_sets[1] {
+        return Err(index_conflict());
+    }
+    let mut edges = vec![Vec::new(); rows.len()];
+    let mut incoming = vec![0usize; rows.len()];
+    for order in &orders {
+        for pair in order.windows(2) {
+            index_edge(&mut edges, &mut incoming, pair[0], pair[1]);
+        }
+    }
+    for group in by_id.values_mut() {
+        group.sort_unstable();
+        for pair in group.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(index_conflict());
+            }
+            index_edge(&mut edges, &mut incoming, pair[0].1, pair[1].1);
+        }
+    }
+    let mut ready: BTreeSet<usize> = incoming
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &n)| (n == 0).then_some(i))
+        .collect();
+    let mut output = String::with_capacity(bytes as usize);
+    let mut emitted = 0;
+    while let Some(row) = ready.pop_first() {
+        output.push_str(rows[row]);
+        output.push('\n');
+        emitted += 1;
+        for &next in &edges[row] {
+            incoming[next] -= 1;
+            if incoming[next] == 0 {
+                ready.insert(next);
+            }
+        }
+    }
+    if emitted != rows.len() {
+        return Err(index_conflict());
+    }
+    Ok(output)
+}
+
+struct IndexSnapshot {
+    meta: fs::Metadata,
+    text: String,
+}
+
+fn same_index_snapshot(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    same_inode(a, b)
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+        && a.mode() == b.mode()
+        && a.uid() == b.uid()
+        && a.nlink() == b.nlink()
+}
+
+impl IndexSnapshot {
+    fn read(path: &Path) -> io::Result<Self> {
+        let named = fs::symlink_metadata(path)?;
+        index_file_meta(&named)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(fs_util::O_NOFOLLOW | 0o4000)
+            .open(path)?;
+        let meta = file.metadata()?;
+        index_file_meta(&meta)?;
+        if !same_index_snapshot(&named, &meta) || meta.len() > MERGE_MAX_BYTES {
+            return Err(index_conflict());
+        }
+        let mut bytes = Vec::new();
+        (&file).take(MERGE_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        let after = fs::symlink_metadata(path)?;
+        if bytes.len() as u64 > MERGE_MAX_BYTES
+            || !same_index_snapshot(&meta, &after)
+            || !same_index_snapshot(&meta, &file.metadata()?)
+        {
+            return Err(index_conflict());
+        }
+        let text = String::from_utf8(bytes).map_err(|_| index_conflict())?;
+        Ok(Self { meta, text })
+    }
+    fn verify(&self, path: &Path) -> io::Result<()> {
+        let actual = Self::read(path)?;
+        if !same_index_snapshot(&self.meta, &actual.meta) || self.text != actual.text {
+            return Err(index_conflict());
+        }
+        Ok(())
+    }
+}
+
+fn publish_index(
+    path: &Path,
+    output: &str,
+    before: &IndexSnapshot,
+    validate: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    // Exclusive creation; never remove an unrelated preexisting staging file.
+    let parent = path.parent().ok_or_else(index_conflict)?;
+    let tmp = parent.join(format!(
+        ".session-index.{}.{}.tmp",
+        std::process::id(),
+        fs_util::LOCAL_STAGING_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(fs_util::O_NOFOLLOW)
+        .open(&tmp)?;
+    let result = (|| {
+        file.write_all(output.as_bytes())?;
+        file.set_permissions(fs::Permissions::from_mode(before.meta.mode() & 0o777))?;
+        file.sync_all()?;
+        validate()?;
+        before.verify(path)?;
+        fs::rename(&tmp, path)?;
+        fs_util::sync_directory(parent)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn reconcile_session_index(profile: &Path, shared: &Path) -> io::Result<()> {
+    let canonical_lock = shared.join(INDEX_LOCK);
+    let profile_lock = profile.join(INDEX_LOCK);
+    let lock = acquire_index_lock(&profile_lock, &canonical_lock)?;
+    let canonical = shared.join(INDEX);
+    let detached = profile.join(INDEX);
+    let meta = fs::symlink_metadata(&detached).map_err(|_| index_maintenance_required())?;
+    if meta.file_type().is_symlink() {
+        if meta.uid() != fs_util::current_uid()? || fs::read_link(&detached)? != canonical {
+            return Err(index_maintenance_required());
+        }
+        // An empty fresh index may not yet have been created by native append.
+        // Never parse or rewrite a correctly linked ordinary index on launch.
+        return match fs::symlink_metadata(&canonical) {
+            Ok(meta) => index_file_meta(&meta),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        };
+    }
+    index_file_meta(&meta)?;
+    let before = IndexSnapshot::read(&canonical).map_err(|_| index_conflict())?;
+    let original = IndexSnapshot::read(&detached)?;
+    let output = merge_session_index(&before.text, &original.text)?;
+    if output != before.text {
+        publish_index(&canonical, &output, &before, || {
+            verify_index_lock(&profile_lock, &canonical_lock, &lock)?;
+            original.verify(&detached)
+        })?;
+    } else {
+        before.verify(&canonical)?;
+        // Also finish durability after a previous replace/dir-sync interruption.
+        File::open(&canonical)?.sync_all()?;
+        fs_util::sync_directory(shared)?;
+    }
+    verify_index_lock(&profile_lock, &canonical_lock, &lock)?;
+    if IndexSnapshot::read(&canonical)?.text != output {
+        return Err(index_conflict());
+    }
+    original.verify(&detached)?;
+    // The canonical image is durable and both inputs were revalidated under
+    // the official lock. A crash before relink leaves the detached copy intact.
+    ensure_symlink_target(&detached, &canonical)?;
+    if fs::read_link(&detached)? != canonical || IndexSnapshot::read(&canonical)?.text != output {
+        return Err(index_conflict());
+    }
+    verify_index_lock(&profile_lock, &canonical_lock, &lock)?;
+    Ok(())
+}
 
 fn extra_files(raw: &OsStr) -> io::Result<Vec<&str>> {
     let invalid_name =
@@ -224,7 +648,8 @@ fn read_capped_text(path: &Path) -> io::Result<String> {
         .map_err(|_| err_invalid(format!("shared log '{}' is not UTF-8", path.display())))
 }
 
-fn reconcile_append_log(codex_home: &Path, shared_home: &Path, name: &str) -> io::Result<()> {
+fn reconcile_history_log(codex_home: &Path, shared_home: &Path) -> io::Result<()> {
+    let name = "history.jsonl";
     let shared_file = shared_home.join(name);
     let expected_uid = fs_util::current_uid()?;
     match fs::symlink_metadata(&shared_file) {
@@ -455,16 +880,34 @@ pub(super) fn prepare_shared_home(
         return Ok(None);
     }
 
+    reconcile_session_index(codex_home, &shared_home)?;
     for dir in SHARED_DIRS {
         check_shared_dir_entry(codex_home, &shared_home, dir)?;
     }
-    for log_name in SHARED_APPEND_LOGS {
-        reconcile_append_log(codex_home, &shared_home, log_name)?;
-    }
+    reconcile_history_log(codex_home, &shared_home)?;
     for file_name in SHARED_OPTIONAL_FILES.iter().copied().chain(extra) {
         ensure_optional_shared_file(codex_home, &shared_home, file_name)?;
     }
     Ok(Some(shared_home))
+}
+
+// Test-only maintenance setup. These fresh fixture roots have no other
+// participants and are not published to any runtime before both aliases exist.
+#[cfg(test)]
+pub(super) fn fixture_index_layout(profile: &Path, shared: &Path) {
+    fs::create_dir_all(profile).unwrap();
+    fs::create_dir_all(shared).unwrap();
+    let canonical = shared.join(INDEX_LOCK);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&canonical)
+        .unwrap();
+    std::os::unix::fs::symlink(&canonical, profile.join(INDEX_LOCK)).unwrap();
+    std::os::unix::fs::symlink(shared.join(INDEX), profile.join(INDEX)).unwrap();
+    fs_util::sync_directory(shared).unwrap();
+    fs_util::sync_directory(profile).unwrap();
 }
 
 #[cfg(test)]
@@ -472,55 +915,65 @@ mod tests {
     use super::*;
     use crate::tests::{remove_temp_root, temp_root};
 
+    const ID: &str = "00000000-0000-4000-8000-000000000009";
+    const OTHER: &str = "00000000-0000-4000-8000-000000000010";
+    fn record(id: &str, name: &str, stamp: &str) -> String {
+        format!("{{\"id\":\"{id}\",\"thread_name\":\"{name}\",\"updated_at\":\"{stamp}\"}}\n")
+    }
+    fn old() -> String {
+        record(ID, "old", "2026-12-01T00:00:00Z")
+    }
+    fn new() -> String {
+        record(ID, "new", "2026-12-02T00:00:00Z")
+    }
+    fn fixture(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = temp_root(label);
+        let shared = root.join("shared");
+        let profile = root.join("profile");
+        fixture_index_layout(&profile, &shared);
+        (root, shared, profile)
+    }
+    fn detach(profile: &Path, text: &str) {
+        let path = profile.join(INDEX);
+        let tmp = profile.join("official-delete-fixture.tmp");
+        fs::write(&tmp, text).unwrap();
+        fs::rename(tmp, path).unwrap();
+    }
     #[test]
     fn shares_sessions_skills_config_and_merges_detached_session_index_while_isolating_auth() {
-        let root = temp_root("shared-home");
-        let shared = root.join("shared");
-        let profile = root.join("profile-a/home");
-        fs::create_dir_all(&shared).unwrap();
-        fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::create_dir_all(profile.parent().unwrap()).unwrap();
-        fs::set_permissions(profile.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
-
+        let (root, shared, profile) = fixture("shared-home");
         fs::write(shared.join("auth.json"), b"{\"token\":\"default\"}\n").unwrap();
-        fs::write(shared.join("config.toml"), b"model = \"gpt-6.2-sol\"\n").unwrap();
-        fs::write(
-            shared.join("session_index.jsonl"),
-            b"{\"id\":\"t1\",\"thread_name\":\"First\"}\n",
-        )
-        .unwrap();
-
-        fs::create_dir_all(&profile).unwrap();
-        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(profile.join("auth.json"), b"{\"token\":\"profile-a\"}\n").unwrap();
-        // Simulate upstream atomic rename breaking session_index.jsonl symlink with an extra thread.
-        fs::write(
-            profile.join("session_index.jsonl"),
-            b"{\"id\":\"t1\",\"thread_name\":\"First\"}\n{\"id\":\"t2\",\"thread_name\":\"FromA\"}\n",
-        )
-        .unwrap();
-
-        let sqlite_dir = prepare_shared_home(&profile, shared.as_os_str())
-            .unwrap()
-            .unwrap();
-        assert_eq!(sqlite_dir, fs::canonicalize(&shared).unwrap());
+        fs::write(shared.join("config.toml"), b"model = \"gpt-6.2-sol\"\n").unwrap();
+        fs::write(shared.join(INDEX), old()).unwrap();
+        detach(&profile, &new());
+        fs::write(shared.join("history.jsonl"), "A\n").unwrap();
+        fs::write(profile.join("history.jsonl"), "A\nB\n").unwrap();
         assert_eq!(
-            fs::read_link(profile.join("sessions")).unwrap(),
-            fs::canonicalize(&shared).unwrap().join("sessions")
+            prepare_shared_home(&profile, shared.as_os_str()).unwrap(),
+            Some(shared.clone())
+        );
+        for name in [
+            "sessions",
+            "skills",
+            "config.toml",
+            INDEX,
+            INDEX_LOCK,
+            "history.jsonl",
+        ] {
+            assert_eq!(
+                fs::read_link(profile.join(name)).unwrap(),
+                shared.join(name)
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(shared.join(INDEX)).unwrap(),
+            old() + &new()
         );
         assert_eq!(
-            fs::read_link(profile.join("config.toml")).unwrap(),
-            fs::canonicalize(&shared).unwrap().join("config.toml")
+            fs::read_to_string(shared.join("history.jsonl")).unwrap(),
+            "A\nB\n"
         );
-        assert_eq!(
-            fs::read_link(profile.join("session_index.jsonl")).unwrap(),
-            fs::canonicalize(&shared)
-                .unwrap()
-                .join("session_index.jsonl")
-        );
-        let merged = fs::read_to_string(shared.join("session_index.jsonl")).unwrap();
-        assert!(merged.contains("\"id\":\"t1\""));
-        assert!(merged.contains("\"id\":\"t2\""));
         assert_eq!(
             fs::read_to_string(profile.join("auth.json")).unwrap(),
             "{\"token\":\"profile-a\"}\n"
@@ -529,8 +982,428 @@ mod tests {
             fs::read_to_string(shared.join("auth.json")).unwrap(),
             "{\"token\":\"default\"}\n"
         );
-
+        assert!(!shared
+            .join(".session_index.jsonl.wrapper-merge.lock")
+            .exists());
         remove_temp_root(root);
+    }
+
+    // Exact H1 old/new row and physical-last-reader assertions. Only fixture
+    // setup adds the now-required stable official lock namespace.
+    #[test]
+    fn h1_detached_index_order_probe() {
+        let old = old();
+        let new = new();
+        let mut outcomes = Vec::new();
+        for (label, shared_line, detached_line) in [
+            ("newer_detached", &old, &new),
+            ("older_detached", &new, &old),
+        ] {
+            let (root, shared, profile) = fixture(label);
+            fs::write(shared.join(INDEX), shared_line).unwrap();
+            detach(&profile, detached_line);
+            let lock_before = fs::metadata(shared.join(INDEX_LOCK)).unwrap();
+            reconcile_session_index(&profile, &shared).unwrap();
+            let merged = fs::read_to_string(shared.join(INDEX)).unwrap();
+            let newest_physical = merged.lines().last().unwrap();
+            let ok = newest_physical.contains("\"thread_name\":\"new\"");
+            println!(
+                "{label}: merged={merged:?}, current_name_new={ok}, relinked={}",
+                fs::symlink_metadata(profile.join(INDEX))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(merged, format!("{old}{new}"));
+            assert_eq!(
+                fs::read_link(profile.join(INDEX)).unwrap(),
+                shared.join(INDEX)
+            );
+            assert!(same_inode(
+                &lock_before,
+                &fs::metadata(profile.join(INDEX_LOCK)).unwrap()
+            ));
+            outcomes.push(ok);
+            remove_temp_root(root);
+        }
+        assert_eq!(outcomes, vec![true, true]);
+    }
+
+    #[test]
+    fn index_ambiguous_deletion_order_equal_and_invalid_preserve_exact_copies() {
+        let old = old();
+        let new = new();
+        let other = record(OTHER, "other", "2026-12-01T00:00:00Z");
+        let equal = record(ID, "conflict", "2026-12-01T09:00:00+09:00");
+        let bad = record(ID, "invalid", "2026-02-30T00:00:00Z");
+        let reversed = format!("{new}{old}");
+        let shared_order = format!("{old}{other}");
+        let detached_order = format!("{other}{old}");
+        for (label, a, b) in [
+            ("absent-detached", shared_order.as_str(), old.as_str()),
+            ("absent-canonical", old.as_str(), shared_order.as_str()),
+            ("deleted-all", old.as_str(), ""),
+            ("conflicting-time", old.as_str(), equal.as_str()),
+            ("invalid-time", old.as_str(), bad.as_str()),
+            ("partial-row", old.as_str(), new.trim_end_matches('\n')),
+            ("invalid-row", old.as_str(), "{broken}\n"),
+            (
+                "missing-official-fields",
+                old.as_str(),
+                "{\"id\":\"t1\",\"thread_name\":\"old\"}\n",
+            ),
+            (
+                "duplicate-known-key",
+                old.as_str(),
+                "{\"id\":\"x\",\"id\":\"y\"}\n",
+            ),
+            ("backwards-same-id", reversed.as_str(), old.as_str()),
+            (
+                "cross-order-cycle",
+                shared_order.as_str(),
+                detached_order.as_str(),
+            ),
+        ] {
+            let (root, shared, profile) = fixture(label);
+            fs::write(shared.join(INDEX), a).unwrap();
+            detach(&profile, b);
+            let x = IndexSnapshot::read(&shared.join(INDEX)).unwrap();
+            let y = IndexSnapshot::read(&profile.join(INDEX)).unwrap();
+            assert!(
+                reconcile_session_index(&profile, &shared).is_err(),
+                "{label}"
+            );
+            x.verify(&shared.join(INDEX)).unwrap();
+            y.verify(&profile.join(INDEX)).unwrap();
+            assert!(!fs::symlink_metadata(profile.join(INDEX))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            remove_temp_root(root);
+        }
+    }
+
+    #[test]
+    fn index_timestamp_and_order_policy_controls() {
+        assert_eq!(
+            index_timestamp("2000-02-29T23:59:59.100Z"),
+            index_timestamp("2000-03-01t08:59:59.1+09:00")
+        );
+        assert!(
+            index_timestamp("2026-12-01T00:00:00.1Z")
+                < index_timestamp("2026-12-01T00:00:00.10001Z")
+        );
+        for bad in [
+            "1900-02-29T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:00+24:00",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00",
+            "unknown",
+        ] {
+            assert!(index_timestamp(bad).is_none(), "{bad}");
+        }
+        let old = old();
+        let new = new();
+        let other = record(OTHER, "other", "2026-11-30T00:00:00Z");
+        assert_eq!(
+            merge_session_index(&format!("{old}{other}"), &format!("{other}{new}{new}")).unwrap(),
+            format!("{old}{other}{new}")
+        );
+        assert_eq!(
+            merge_session_index(&format!("{old}{other}"), &format!("{old}{other}")).unwrap(),
+            format!("{old}{other}")
+        );
+    }
+
+    #[test]
+    fn official_alias_contends_both_directions_and_steady_state_does_not_rewrite() {
+        let (root, shared, profile) = fixture("index-lock");
+        // Positive fresh, privately provisioned fixture before any writer.
+        assert!(!shared.join(INDEX).exists());
+        prepare_shared_home(&profile, shared.as_os_str()).unwrap();
+        let canonical = shared.join(INDEX_LOCK);
+        let alias = profile.join(INDEX_LOCK);
+        let a = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&canonical)
+            .unwrap();
+        let b = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&alias)
+            .unwrap();
+        assert!(same_inode(&a.metadata().unwrap(), &b.metadata().unwrap()));
+        a.try_lock().unwrap();
+        assert!(matches!(
+            b.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        a.unlock().unwrap();
+        b.try_lock().unwrap();
+        assert!(matches!(
+            a.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        // Actual conforming native append through a profile alias.
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(profile.join(INDEX))
+            .unwrap()
+            .write_all(old().as_bytes())
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = profile.clone();
+        let s = shared.clone();
+        let worker = std::thread::spawn(move || {
+            tx.send(reconcile_session_index(&p, &s)).unwrap();
+        });
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err());
+        b.unlock().unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        let x = IndexSnapshot::read(&shared.join(INDEX)).unwrap();
+        prepare_shared_home(&profile, shared.as_os_str()).unwrap();
+        x.verify(&shared.join(INDEX)).unwrap();
+        assert!(same_inode(
+            &a.metadata().unwrap(),
+            &fs::metadata(&alias).unwrap()
+        ));
+        assert!(!shared
+            .join(".session_index.jsonl.wrapper-merge.lock")
+            .exists());
+        remove_temp_root(root);
+    }
+
+    #[test]
+    fn unknown_legacy_and_queued_old_waiter_refuse_without_mutation_then_isolated_migration() {
+        let root = temp_root("index-legacy");
+        let shared = root.join("shared");
+        let profile = root.join("profile");
+        fs::create_dir(&shared).unwrap();
+        fs::create_dir(&profile).unwrap();
+        fs::write(shared.join(INDEX), new()).unwrap();
+        fs::write(profile.join(INDEX), old()).unwrap();
+        let c = shared.join(INDEX_LOCK);
+        let p = profile.join(INDEX_LOCK);
+        let x = IndexSnapshot::read(&shared.join(INDEX)).unwrap();
+        let y = IndexSnapshot::read(&profile.join(INDEX)).unwrap();
+        assert!(prepare_shared_home(&profile, shared.as_os_str()).is_err());
+        assert!(!c.exists() && !p.exists());
+        let canonical = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&c)
+            .unwrap();
+        let holder = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&p)
+            .unwrap();
+        holder.try_lock().unwrap();
+        let old_meta = holder.metadata().unwrap();
+        let (ready, started) = std::sync::mpsc::channel();
+        let (acquired, done) = std::sync::mpsc::channel();
+        let waiter_path = p.clone();
+        let waiter = std::thread::spawn(move || {
+            let fd = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(waiter_path)
+                .unwrap();
+            ready.send(()).unwrap();
+            fd.lock().unwrap();
+            acquired.send(fd.metadata().unwrap()).unwrap();
+        });
+        started.recv().unwrap();
+        assert!(done
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err());
+        assert!(prepare_shared_home(&profile, shared.as_os_str()).is_err());
+        assert!(same_inode(&old_meta, &fs::metadata(&p).unwrap()));
+        x.verify(&shared.join(INDEX)).unwrap();
+        y.verify(&profile.join(INDEX)).unwrap();
+        holder.unlock().unwrap();
+        drop(holder);
+        assert!(same_inode(
+            &old_meta,
+            &done
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+        ));
+        waiter.join().unwrap();
+        // Even no current lock holder is not authority for automatic migration.
+        assert!(prepare_shared_home(&profile, shared.as_os_str()).is_err());
+        // Test-only controlled migration: inventory is precisely these two
+        // fixture homes, all threads/FDs joined, no future external writers.
+        // Acquire the existing inodes in path order and verify them, then
+        // replace only the old alias. This is NOT a product migration command.
+        let old_fd = OpenOptions::new().read(true).write(true).open(&p).unwrap();
+        assert!(p < c);
+        old_fd.try_lock().unwrap();
+        canonical.try_lock().unwrap();
+        assert!(same_inode(
+            &old_fd.metadata().unwrap(),
+            &fs::metadata(&p).unwrap()
+        ));
+        assert!(same_inode(
+            &canonical.metadata().unwrap(),
+            &fs::metadata(&c).unwrap()
+        ));
+        ensure_symlink_target(&p, &c).unwrap();
+        assert!(same_inode(
+            &canonical.metadata().unwrap(),
+            &fs::metadata(&p).unwrap()
+        ));
+        drop(old_fd);
+        drop(canonical);
+        prepare_shared_home(&profile, shared.as_os_str()).unwrap();
+        assert_eq!(
+            fs::read_to_string(shared.join(INDEX)).unwrap(),
+            old() + &new()
+        );
+        remove_temp_root(root);
+    }
+
+    #[test]
+    fn index_publish_readback_failure_and_crash_before_relink_recover_without_losing_detached() {
+        let (root, shared, profile) = fixture("index-crash");
+        let c = shared.join(INDEX);
+        let p = profile.join(INDEX);
+        fs::write(&c, new()).unwrap();
+        detach(&profile, &old());
+        let guard =
+            acquire_index_lock(&profile.join(INDEX_LOCK), &shared.join(INDEX_LOCK)).unwrap();
+        let before = IndexSnapshot::read(&c).unwrap();
+        let original = IndexSnapshot::read(&p).unwrap();
+        let merged = merge_session_index(&before.text, &original.text).unwrap();
+        // Inject readback mismatch at the pre-publication boundary.
+        fs::write(&p, format!("{}{}", old(), old())).unwrap();
+        assert!(publish_index(&c, &merged, &before, || original.verify(&p)).is_err());
+        before.verify(&c).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), old() + &old());
+        fs::write(&p, old()).unwrap();
+        let original = IndexSnapshot::read(&p).unwrap();
+        publish_index(&c, &merged, &before, || original.verify(&p)).unwrap();
+        // Stop precisely after real file+directory fsync and rename, before
+        // relinking. The detached input still retains its complete image.
+        original.verify(&p).unwrap();
+        assert_eq!(fs::read_to_string(&c).unwrap(), merged);
+        drop(guard);
+        let canonical = IndexSnapshot::read(&c).unwrap();
+        reconcile_session_index(&profile, &shared).unwrap();
+        canonical.verify(&c).unwrap();
+        assert_eq!(fs::read_link(&p).unwrap(), c);
+        assert_eq!(fs::read_to_string(&p).unwrap(), merged);
+        remove_temp_root(root);
+    }
+
+    #[test]
+    fn index_rejects_wrong_alias_lock_mode_and_detached_missing_canonical() {
+        let (root, shared, profile) = fixture("index-unsafe-layout");
+        let c = shared.join(INDEX_LOCK);
+        let p = profile.join(INDEX_LOCK);
+        fs::write(shared.join(INDEX), new()).unwrap();
+        detach(&profile, &old());
+        let x = IndexSnapshot::read(&shared.join(INDEX)).unwrap();
+        let y = IndexSnapshot::read(&profile.join(INDEX)).unwrap();
+        fs::set_permissions(&c, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(reconcile_session_index(&profile, &shared).is_err());
+        fs::set_permissions(&c, fs::Permissions::from_mode(0o600)).unwrap();
+        let saved = root.join("original-lock");
+        fs::rename(&c, &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, &c).unwrap();
+        assert!(reconcile_session_index(&profile, &shared).is_err());
+        fs::remove_file(&c).unwrap();
+        fs::rename(&saved, &c).unwrap();
+        fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&saved, &p).unwrap();
+        assert!(reconcile_session_index(&profile, &shared).is_err());
+        fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&c, &p).unwrap();
+        x.verify(&shared.join(INDEX)).unwrap();
+        y.verify(&profile.join(INDEX)).unwrap();
+        fs::remove_file(shared.join(INDEX)).unwrap();
+        assert!(reconcile_session_index(&profile, &shared).is_err());
+        assert!(!shared.join(INDEX).exists());
+        y.verify(&profile.join(INDEX)).unwrap();
+        remove_temp_root(root);
+    }
+
+    #[test]
+    fn actual_index_process_exit_before_publish_and_before_relink() {
+        const ENV: &str = "CODEX_TEST_R7_CRASH_STAGE";
+        const ROOT: &str = "CODEX_TEST_R7_CRASH_ROOT";
+        if let (Ok(stage), Some(root)) = (std::env::var(ENV), std::env::var_os(ROOT)) {
+            let root = PathBuf::from(root);
+            let shared = root.join("shared");
+            let profile = root.join("profile");
+            let c = shared.join(INDEX);
+            let p = profile.join(INDEX);
+            let cl = shared.join(INDEX_LOCK);
+            let pl = profile.join(INDEX_LOCK);
+            let lock = acquire_index_lock(&pl, &cl).unwrap();
+            let before = IndexSnapshot::read(&c).unwrap();
+            let original = IndexSnapshot::read(&p).unwrap();
+            let output = merge_session_index(&before.text, &original.text).unwrap();
+            publish_index(&c, &output, &before, || {
+                verify_index_lock(&pl, &cl, &lock)?;
+                original.verify(&p)?;
+                if stage == "prepublish" {
+                    std::process::exit(37);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(stage, "prerelink");
+            std::process::exit(37);
+        }
+        for stage in ["prepublish", "prerelink"] {
+            let (root, shared, profile) = fixture(stage);
+            let c = shared.join(INDEX);
+            let p = profile.join(INDEX);
+            fs::write(&c, new()).unwrap();
+            detach(&profile, &old());
+            let before = IndexSnapshot::read(&c).unwrap();
+            let original = IndexSnapshot::read(&p).unwrap();
+            let mut reader = File::open(&c).unwrap();
+            let child=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","shared_home::tests::actual_index_process_exit_before_publish_and_before_relink","--nocapture"])
+                .env(ENV,stage).env(ROOT,&root).output().unwrap();
+            assert_eq!(child.status.code(), Some(37), "{child:?}");
+            original.verify(&p).unwrap();
+            let expected = old() + &new();
+            if stage == "prepublish" {
+                before.verify(&c).unwrap();
+                assert!(fs::read_dir(&shared).unwrap().any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".session-index.")));
+            } else {
+                assert_eq!(fs::read_to_string(&c).unwrap(), expected);
+            }
+            reconcile_session_index(&profile, &shared).unwrap();
+            let mut observed = String::new();
+            reader.read_to_string(&mut observed).unwrap();
+            assert_eq!(observed, new());
+            assert_eq!(fs::read_to_string(&c).unwrap(), expected);
+            assert_eq!(fs::read_link(&p).unwrap(), c);
+            println!("{stage}: child exit37, detached retained, old reader complete, retry relinked exact merged image");
+            remove_temp_root(root);
+        }
     }
 
     #[test]
@@ -558,6 +1431,7 @@ mod tests {
             "CODEX_SHARED_EXTRA_FILES",
             Some(Path::new(":extra.toml::extra.toml:")),
         )]);
+        fixture_index_layout(&profile, &shared);
         prepare_shared_home(&profile, shared.as_os_str()).unwrap();
         assert_eq!(
             fs::read_link(profile.join("extra.toml")).unwrap(),
@@ -630,28 +1504,19 @@ mod tests {
 
     #[test]
     fn session_index_retains_same_id_renames_and_deduplicates_exact_lines() {
-        let root = temp_root("shared-home-rename");
-        let shared = root.join("shared");
-        let profile = root.join("profile");
-        fs::create_dir(&shared).unwrap();
-        fs::create_dir(&profile).unwrap();
-        let name = "session_index.jsonl";
-        let original = r#"{"id":"t1","thread_name":"initial"}"#;
-        let renamed = r#"{"id":"t1","thread_name":"renamed"}"#;
-        fs::write(shared.join(name), original).unwrap();
-        fs::write(
-            profile.join(name),
-            format!("{original}\n{renamed}\n{renamed}\n"),
-        )
-        .unwrap();
+        let (root, shared, profile) = fixture("index-rename");
+        let original = old();
+        let renamed = new();
+        fs::write(shared.join(INDEX), &original).unwrap();
+        detach(&profile, &format!("{original}{renamed}{renamed}"));
         prepare_shared_home(&profile, shared.as_os_str()).unwrap();
         assert_eq!(
-            fs::read_to_string(shared.join(name)).unwrap(),
-            format!("{original}\n{renamed}\n")
+            fs::read_to_string(shared.join(INDEX)).unwrap(),
+            format!("{original}{renamed}")
         );
         assert_eq!(
-            fs::read_link(profile.join(name)).unwrap(),
-            shared.join(name)
+            fs::read_link(profile.join(INDEX)).unwrap(),
+            shared.join(INDEX)
         );
         remove_temp_root(root);
     }
@@ -669,6 +1534,7 @@ mod tests {
         fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(profile.join("sessions"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(profile.join("sessions/local.jsonl"), b"keep-me").unwrap();
+        fixture_index_layout(&profile, &shared);
 
         assert!(prepare_shared_home(&profile, shared.as_os_str()).is_err());
         assert_eq!(

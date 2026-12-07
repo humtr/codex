@@ -37,9 +37,29 @@ configuration via `CODEX_SHARED_HOME` and `CODEX_SQLITE_HOME`:
 - Shared directories: `sessions`, `archived_sessions`, `thread-writer-locks`,
   `rollout-migrations`, `memories`, `memories_v2`,
   `tui-thread-reference-capabilities`, `skills`, `plugins`, `rules`.
-- Shared append-only logs: `session_index.jsonl`, `history.jsonl` (detached
-  profile copies are merged by exact line equality under `flock` before
-  relinking so renamed threads are never dropped).
+- Shared session index: `session_index.jsonl` uses the upstream
+  `session_index.jsonl.lock` stable inode, with an exact per-profile symlink
+  to the canonical lock. Ordinary launches require the established compatible
+  layout; they do not create, replace or migrate lock aliases. A correctly
+  linked index is not rewritten. Under the official lock, detached valid rows
+  with the same ID inventory are deduplicated by exact line equality and
+  merged preserving both physical orders, using distinct RFC3339 instants
+  for same-ID name changes. Invalid/contradictory order or timestamps,
+  equal-time conflicts, and one-sided IDs without nondeletion lineage keep
+  both copies and refuse relinking. The canonical image is atomically
+  replaced and synced, then verified before relinking the profile. This
+  ordering is a policy, not proof of causality or deletion propagation.
+- Initial and legacy shared-index layouts require separately authorized
+  maintenance: inventory all participating homes, exclude old/incompatible
+  writers, open old lock FDs and waiters, and future ingress; retain existing
+  canonical lock inode, verify owner/type/mode and acquire existing old and
+  canonical locks in deterministic order before provisioning compatible
+  index/lock aliases. Ordinary Wrapper does not perform that migration,
+  even if a path is missing or a lock probe would succeed. No actual
+  operational migration or all-writer exclusion is implied by a local
+  compatible-layout check.
+- `history.jsonl` retains its exact-line append merge under the existing
+  history merge lock.
 - Shared optional files: `installation_id`, `config.toml`, plus caller-supplied
   colon-separated basenames in `CODEX_SHARED_EXTRA_FILES` (max 16 unique
   entries, each <= 128 ASCII graphic chars without `/`; reserved sensitive or
