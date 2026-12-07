@@ -6320,34 +6320,7 @@ test("A5 native callback fixture for official Responses consumer", async () => {
               pair(answer("b",b,"finished_successfully"));
             }
           }
-        } else if (mode.startsWith("w2-active-")) {
-      const revisions={
-        "w2-active-append":["Initial","Initial again $6"],
-        "w2-active-incompatible":["Check `old`","Revised `new`"],
-        "w2-active-same-prefix":["Check `old`","Check `new`"],
-        "w2-active-held":["Initial","`new`"],
-      };
-      const [old,changed]=revisions[mode];
-      assert.deepEqual(events.map(e=>[e.item_id,e.text,e.order,e.committed]),[
-        ["commentary:a",old,"tail",false],["commentary:b","$5","tail",false],["commentary:c","`held`","tail",false],
-        ["commentary:a",changed,"tail",false],...(!exact?[["answer:f","Final","tail",true]]:[]),
-        ["commentary:a",changed,"keep",true],["commentary:b","$5","keep",true],["commentary:c","`held`","keep",true],
-      ]);
-      assert.deepEqual(Array.from(result.items,i=>[i.id,i.text]),[
-        ["commentary:b","$5"],["commentary:c","`held`"],["commentary:a",changed],["answer:f","Final"],
-      ]);
-    } else if (mode.startsWith("w2-overbound-")) {
-      const reappear=mode==="w2-overbound-reappear";
-      assert.deepEqual(env.streamUpdates.filter(e=>e.kind==="item_upsert"||e.kind==="item_remove").map(e=>[e.kind,e.item_id,e.text??null,e.order??null]),[
-        ...(!exact?[["item_upsert","answer:a","Check `old`","tail"]]:[]),
-        ["item_upsert","commentary:b","$5","tail"],
-        ...(!exact?[["item_remove","answer:a",null,null],...(reappear?[["item_upsert","answer:a","New","tail"]]:[]),["item_upsert","answer:f","Final","tail"]]:[]),
-      ]);
-      assert.deepEqual(Array.from(result.items,i=>[i.id,i.kind,i.text]),[
-        ["commentary:b","commentary","$5"],...(reappear?[["answer:a","partial_answer","New"]]:[]),["answer:f","answer","Final"],
-      ]);
-      if(!reappear){assert.equal(result.error,"native_content_bound");assert.equal(result.message_id,"f");assert.equal(result.remote_head,undefined);}
-    } else if (mode.startsWith("r2-phase-")) {
+        } else if (mode.startsWith("r2-phase-")) {
           const first=mode==="r2-phase-held"?"$5":"First";
           pair(deliveryMessage("phase-a",{status:"in_progress",channel:"final",end_turn:true,content:{content_type:"text",parts:[first]}}));
           independent(deliveryMessage("phase-b",{status:"in_progress",channel:"final",end_turn:true,content:{content_type:"text",parts:["$6"]}}));
@@ -6459,6 +6432,36 @@ test("A5 native callback fixture for official Responses consumer", async () => {
         ["thought:summary:1","reasoning_summary"],["mcp:tool-call","reasoning_summary"],["mcp:tool-result","reasoning_summary"],
         ["commentary:progress-a","commentary"],["commentary:progress-b","commentary"],["answer:draft","answer"],["commentary:trailing","commentary"],
       ]);
+    } else if (mode.startsWith("w2-active-")) {
+      const revisions={
+        "w2-active-append":["Initial","Initial again $6"],
+        "w2-active-incompatible":["Check `old`","Revised `new`"],
+        "w2-active-same-prefix":["Check `old`","Check `new`"],
+        "w2-active-held":["Initial","`new`"],
+      };
+      const [old,changed]=revisions[mode];
+      assert.deepEqual(events.map(e=>[e.item_id,e.item_kind,e.text,e.order,e.committed]),[
+        ["commentary:a","commentary",old,"tail",false],["commentary:b","commentary","$5","tail",false],["commentary:c","commentary","`held`","tail",false],
+        ["commentary:a","commentary",changed,"tail",false],...(!exact?[["answer:f","answer","Final","tail",true]]:[]),
+        ["commentary:a","commentary",changed,"keep",true],["commentary:b","commentary","$5","keep",true],["commentary:c","commentary","`held`","keep",true],
+      ],mode);
+      assert.equal(env.streamUpdates.filter(e=>e.kind==="item_remove").length,0,mode);
+      assert.deepEqual(Array.from(result.items,i=>[i.id,i.kind,i.text]),[
+        ["commentary:b","commentary","$5"],["commentary:c","commentary","`held`"],["commentary:a","commentary",changed],["answer:f","answer","Final"],
+      ],mode);
+    } else if (mode.startsWith("w2-overbound-")) {
+      const reappear=mode==="w2-overbound-reappear";
+      assert.deepEqual(env.streamUpdates.filter(e=>e.kind==="item_upsert"||e.kind==="item_remove").map(e=>[e.kind,e.item_id,e.item_kind??null,e.text??null,e.order??null,e.committed??null]),[
+        ...(!exact?[["item_upsert","answer:a","answer","Check `old`","tail",false]]:[]),
+        ["item_upsert","commentary:b","commentary","$5","tail",false],
+        ...(!exact?[["item_remove","answer:a",null,null,null,null],...(reappear?[["item_upsert","answer:a","answer","New","tail",false]]:[]),["item_upsert","answer:f","answer","Final","tail",true]]:[]),
+      ],mode);
+      assert.deepEqual(Array.from(result.items,i=>[i.id,i.kind,i.text]),[
+        ["commentary:b","commentary","$5"],...(reappear?[["answer:a","partial_answer","New"]]:[]),["answer:f","answer","Final"],
+      ],mode);
+      assert.equal(result.error,reappear?undefined:"native_content_bound",mode);
+      assert.equal(result.message_id,"f",mode);
+      assert.equal(result.remote_head,undefined,mode);
     } else if (mode.startsWith("r3-explicit-")) {
       const a=mode==="r3-explicit-visible"?"First":"$5";
       const b=["r3-explicit-visible","r3-explicit-hint","r3-explicit-hint-final"].includes(mode)?"$6":"$5";
