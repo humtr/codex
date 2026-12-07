@@ -11,6 +11,43 @@ lightweight refactoring and earlier signed deployments.
 
 ## Current Live Operating Snapshot
 
+### 2026-12-07 — Signed Provider 166 staged; activation pending
+
+A6.2 source `bf95db0fdac3a0f0984b5e26db1cb3f648becee6` (tree
+`8be767c22b226928625c965918ac544aa3e0881a`) received independent R4
+recheck ACCEPT, P0/P1/P2 = 0/0/0. The prior R4 test-only finding was
+closed: all eight previously unreachable assertion sites execute; the full
+Node 140, twelve independent producer cases, 15 affected integration tests,
+38 real official 0.174 CLI invocations, and 32 W2 plus 18 R3 wire/JSON
+cases passed with expected negative outcomes. Unchanged production and
+other test bytes reuse the prior full independent qualification.
+
+[Provider push CI](https://github.com/humtr/codex/actions/runs/47725339103),
+[Wrapper push CI](https://github.com/humtr/codex/actions/runs/47725339146), and
+[Provider publication CI](https://github.com/humtr/codex/actions/runs/47725764161)
+passed on the exact source. The signed Provider 166 public archive matched
+the CI asset, pinned Ed25519 manifest, exact Git tag, extracted checksums and
+Android 16 KiB ELF alignment. Both binding readers are level 2; new/old/new
+readers passed on disposable copies of all 46 existing binding rows.
+
+The verified installer staged Provider generation `0.1.0-bf95db0f` (binary
+SHA-256 `92f0e445279eab59862194ae5cab13f36a6070c648af629dbc630e72e7d3b412`).
+The actual guarded group activation returned `pending_activation` because
+port 4321 reported one active turn (zero pending rows). **The selected and
+running Provider remains generation `0.1.0-7359a6b0` (Provider 165)** on all
+three services, with all three health endpoints passing and previous
+`0.1.0-27e85f73` retained. No service restarted; all 18 observed service
+states and all 46 binding rows were preserved. The installed signed sequence
+floor is 166, distinct from the selected/running generation. Wrapper 166
+bytes and upstream activation state/current 0.174.0 remained unchanged.
+No authenticated inference or O1 implementation was performed. A6.2 is
+published and installed, not yet active; the existing guarded group
+activation remains required once active work has cleared.
+
+Independent acceptance and release evidence:
+`~/.local/state/codex/a62-redesign-20261207/R4-recheck/evidence/` and
+`~/.local/state/codex/a62-redesign-20261207/R4-recheck/publication/`.
+
 ### 2026-12-06 — Signed Wrapper 166 and Provider 165
 
 Both signed releases identify source `7359a6b02dd61eab7826821a26ac9c5571052230`
