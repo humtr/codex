@@ -597,7 +597,8 @@ fn daemon_settings_corruption_and_shared_home_scope_in_isolated_roots() {
         ])
         .env(CHILD_ENV, args);
         if let Some(dir) = shared {
-            cmd.env("CODEX_SHARED_HOME", dir);
+            cmd.env("CODEX_SHARED_HOME", dir)
+                .env("CODEX_HOME", root.join("fresh-external-home"));
         }
         cmd.output().unwrap()
     };
@@ -670,13 +671,20 @@ fn daemon_settings_corruption_and_shared_home_scope_in_isolated_roots() {
     let literal = run_child("--\x1fdoctor", None);
     assert!(literal.status.success(), "{literal:?}");
     assert!(String::from_utf8_lossy(&literal.stdout).contains("ARGS:-- doctor"));
-    // No old writers exist in these isolated fixture homes. Prepare the
-    // compatible official index layout before ordinary shared-home launch.
-    crate::shared_home::fixture_index_layout(&syn_home.join(".codex"), &shared_home);
+    // Actual absent external home bootstrap via ordinary Wrapper dispatch.
     let with_shared = run_child("exec\x1fhi", Some(&shared_home));
     assert!(with_shared.status.success(), "{with_shared:?}");
     assert!(String::from_utf8_lossy(&with_shared.stdout)
         .contains(&format!("SQLITE:{}", shared_home.display())));
+    let fresh = root.join("fresh-external-home");
+    assert_eq!(
+        fs::read_link(fresh.join("session_index.jsonl.lock")).unwrap(),
+        shared_home.join("session_index.jsonl.lock")
+    );
+    assert_eq!(
+        fs::read_link(fresh.join("session_index.jsonl")).unwrap(),
+        shared_home.join("session_index.jsonl")
+    );
 
     drop(_env);
     remove_temp_root(root);

@@ -355,18 +355,203 @@ pub fn list_profiles(paths: &ExtPaths, query_daemons: bool) -> Result<Vec<Profil
 }
 
 pub fn create_profile(paths: &ExtPaths, name: &str) -> Result<ProfileTarget, String> {
+    create_profile_with_publish(paths, name, crate::paths::rename_profile_noreplace)
+}
+
+fn create_profile_with_publish(
+    paths: &ExtPaths,
+    name: &str,
+    publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<ProfileTarget, String> {
+    use crate::paths::{real_directory_path, sync_profile_dir};
+    use std::fs::{DirBuilder, OpenOptions};
+    use std::io::{self, Write};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    const INDEX: &str = "session_index.jsonl";
+    const LOCK: &str = "session_index.jsonl.lock";
+    let invalid =
+        || io::Error::other("unsafe or incompatible canonical index/profile creation layout");
+    let same = |a: &fs::Metadata, b: &fs::Metadata| a.dev() == b.dev() && a.ino() == b.ino();
+    let regular = |meta: &fs::Metadata| -> io::Result<()> {
+        if meta.is_file()
+            && meta.uid() == current_uid()
+            && meta.nlink() == 1
+            && meta.mode() & 0o022 == 0
+        {
+            Ok(())
+        } else {
+            Err(invalid())
+        }
+    };
+    let owned_dir = |path: &Path| -> io::Result<fs::Metadata> {
+        real_directory_path(path)?;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.is_dir() && meta.uid() == current_uid() && meta.mode() & 0o022 == 0 {
+            Ok(meta)
+        } else {
+            Err(invalid())
+        }
+    };
+
     validate_profile_name(name)?;
-    ensure_private_dir(&paths.manager_dir)?;
-    ensure_private_dir(&paths.profiles_dir)?;
     let profile_dir = paths.profiles_dir.join(name);
-    if fs::symlink_metadata(&profile_dir).is_ok() {
-        return Err(format!("profile '{name}' already exists"));
-    }
     let profile_home = profile_dir.join("home");
-    ensure_private_dir(&profile_dir)?;
-    ensure_private_dir(&profile_home)?;
-    let meta_path = profile_dir.join("profile.meta");
-    atomic_write_private(&meta_path, b"codex-manager-profile\n", 0o600)?;
+    let create = || -> io::Result<()> {
+        // Do not adopt an existing name, even if its directory looks empty.
+        real_directory_path(&paths.profiles_dir)?;
+        real_directory_path(&paths.shared_home)?;
+        ensure_private_dir(&paths.manager_dir).map_err(io::Error::other)?;
+        ensure_private_dir(&paths.profiles_dir).map_err(io::Error::other)?;
+        match fs::symlink_metadata(&profile_dir) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "profile already exists",
+                ))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        match DirBuilder::new().mode(0o700).create(&paths.shared_home) {
+            Ok(()) => sync_profile_dir(paths.shared_home.parent().ok_or_else(invalid)?)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
+        }
+        let shared = &paths.shared_home;
+        let shared_before = owned_dir(shared)?;
+        let parent_before = owned_dir(&paths.profiles_dir)?;
+        let canonical = shared.join(LOCK);
+        let index = shared.join(INDEX);
+        let open = || {
+            regular(&fs::symlink_metadata(&canonical)?)?;
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&canonical)
+        };
+        let lock = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&canonical)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => open()?,
+            Err(e) => return Err(e),
+        };
+        let verify_shared = || -> io::Result<()> {
+            let named = fs::symlink_metadata(&canonical)?;
+            let held = lock.metadata()?;
+            regular(&named)?;
+            regular(&held)?;
+            if !same(&named, &held)
+                || !same(&shared_before, &owned_dir(shared)?)
+                || !same(&parent_before, &owned_dir(&paths.profiles_dir)?)
+            {
+                return Err(invalid());
+            }
+            match fs::symlink_metadata(&index) {
+                Ok(meta) => regular(&meta),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        };
+        verify_shared()?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for official session index lock",
+                    ))
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        verify_shared()?;
+        lock.sync_all()?;
+        sync_profile_dir(shared)?;
+
+        // Dot-prefixed names cannot be resolved as normal profiles. An
+        // interrupted creator may leave an unpublished stage; never adopt it
+        // or remove an unknown stage. Only rename publishes the new name.
+        let stage = paths.profiles_dir.join(format!(
+            ".profile-create.{}.{}.{}.tmp",
+            std::process::id(),
+            crate::paths::now_millis(),
+            STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        DirBuilder::new().mode(0o700).create(&stage)?;
+        let stage_meta = owned_dir(&stage)?;
+        let home = stage.join("home");
+        DirBuilder::new().mode(0o700).create(&home)?;
+        let home_meta = owned_dir(&home)?;
+        std::os::unix::fs::symlink(&canonical, home.join(LOCK))?;
+        std::os::unix::fs::symlink(&index, home.join(INDEX))?;
+        let mut meta = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(stage.join("profile.meta"))?;
+        meta.write_all(b"codex-manager-profile\n")?;
+        meta.sync_all()?;
+        let verify_profile = |dir: &Path| -> io::Result<()> {
+            verify_shared()?;
+            let home = dir.join("home");
+            let dir_meta = owned_dir(dir)?;
+            let current_home = owned_dir(&home)?;
+            if !same(&stage_meta, &dir_meta)
+                || !same(&home_meta, &current_home)
+                || (dir_meta.mode() | current_home.mode()) & 0o077 != 0
+            {
+                return Err(invalid());
+            }
+            for (name, target) in [(LOCK, &canonical), (INDEX, &index)] {
+                let alias = home.join(name);
+                if fs::symlink_metadata(&alias)?.uid() != current_uid()
+                    || fs::read_link(&alias)? != *target
+                {
+                    return Err(invalid());
+                }
+            }
+            if !same(&fs::metadata(home.join(LOCK))?, &lock.metadata()?) {
+                return Err(invalid());
+            }
+            let meta_path = dir.join("profile.meta");
+            let named = fs::symlink_metadata(&meta_path)?;
+            regular(&named)?;
+            if !same(&named, &meta.metadata()?)
+                || fs::read(&meta_path)? != b"codex-manager-profile\n"
+            {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+        verify_profile(&stage)?;
+        sync_profile_dir(&home)?;
+        sync_profile_dir(&stage)?;
+        publish(&stage, &profile_dir)?;
+        sync_profile_dir(&paths.profiles_dir)?;
+        verify_profile(&profile_dir)?;
+        // Keep the native lock through final readback. No account or daemon
+        // operation is involved in provisioning.
+        drop(lock);
+        Ok(())
+    };
+    create().map_err(|e| format!("cannot create profile '{name}': {e}"))?;
     Ok(ProfileTarget::Named {
         name: name.to_owned(),
         home: profile_home,
@@ -503,6 +688,194 @@ mod tests {
             notify_config_file: root.join(".config/codex/ext/notify.json"),
         };
         (root, paths)
+    }
+
+    fn assert_fresh_pair(paths: &ExtPaths, name: &str) {
+        let dir = paths.profiles_dir.join(name);
+        let home = dir.join("home");
+        let lock = paths.shared_home.join("session_index.jsonl.lock");
+        assert_eq!(
+            fs::read_link(home.join("session_index.jsonl.lock")).unwrap(),
+            lock
+        );
+        assert_eq!(
+            fs::read_link(home.join("session_index.jsonl")).unwrap(),
+            paths.shared_home.join("session_index.jsonl")
+        );
+        let canonical = fs::metadata(&lock).unwrap();
+        let alias = fs::metadata(home.join("session_index.jsonl.lock")).unwrap();
+        assert_eq!(
+            (canonical.dev(), canonical.ino()),
+            (alias.dev(), alias.ino())
+        );
+        assert_eq!(
+            fs::read(dir.join("profile.meta")).unwrap(),
+            b"codex-manager-profile\n"
+        );
+        assert!(resolve_profile(paths, name).is_ok());
+    }
+
+    #[test]
+    fn v7_actual_creator_concurrency_native_lock_and_existing_refusal() {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::{Arc, Barrier};
+        let (root, paths) = test_paths("cdx-v7-create");
+        let barrier = Arc::new(Barrier::new(4));
+        let b = barrier.clone();
+        let canonical = paths.shared_home.join("session_index.jsonl.lock");
+        let path = canonical.clone();
+        let native = std::thread::spawn(move || {
+            b.wait();
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+            file.lock().unwrap();
+            file.sync_all().unwrap();
+            file.metadata().unwrap()
+        });
+        let mut children = Vec::new();
+        for name in ["same", "same", "other"] {
+            let b = barrier.clone();
+            let p = paths.clone();
+            children.push(std::thread::spawn(move || {
+                b.wait();
+                create_profile(&p, name)
+            }));
+        }
+        let meta = native.join().unwrap();
+        let results: Vec<_> = children.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(results[..2].iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(results[2].is_ok());
+        assert_fresh_pair(&paths, "same");
+        assert_fresh_pair(&paths, "other");
+        let readback = fs::metadata(&canonical).unwrap();
+        assert_eq!((meta.dev(), meta.ino()), (readback.dev(), readback.ino()));
+        let old = paths.profiles_dir.join("legacy");
+        fs::create_dir(&old).unwrap();
+        assert!(create_profile(&paths, "legacy").is_err());
+        assert!(fs::read_dir(&old).unwrap().next().is_none());
+        // Force a competing empty publication at the exact commit point.
+        let result = create_profile_with_publish(&paths, "racer", |from, to| {
+            fs::create_dir(to)?;
+            crate::paths::rename_profile_noreplace(from, to)
+        });
+        assert!(result.is_err());
+        assert!(fs::read_dir(paths.profiles_dir.join("racer"))
+            .unwrap()
+            .next()
+            .is_none());
+        assert!(resolve_profile(&paths, "racer").is_err());
+        assert!(paths.profiles_dir.read_dir().unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".profile-create.")));
+        println!("named concurrent creators: same-name one complete publication, different names/native first lock stable, no empty-dir adoption");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn v7_actual_named_fresh_process_exit_at_commit() {
+        const ENV: &str = "CODEX_TEST_V7_NAMED_EXIT";
+        const ROOT: &str = "CODEX_TEST_V7_NAMED_ROOT";
+        if let (Ok(stage), Some(root)) = (std::env::var(ENV), std::env::var_os(ROOT)) {
+            let root = PathBuf::from(root);
+            let mut paths = ExtPaths::from_env().unwrap();
+            // Exact test-owned HOME was supplied by the spawning test.
+            paths.shared_home = root.join(".codex");
+            create_profile_with_publish(&paths, "fresh", |from, to| {
+                if stage == "before" {
+                    std::process::exit(37);
+                }
+                crate::paths::rename_profile_noreplace(from, to)?;
+                std::process::exit(37)
+            })
+            .unwrap();
+            unreachable!();
+        }
+        for stage in ["before", "after"] {
+            let (root, paths) = test_paths("cdx-v7-crash");
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "profiles::tests::v7_actual_named_fresh_process_exit_at_commit",
+                    "--nocapture",
+                ])
+                .env(ENV, stage)
+                .env(ROOT, &root)
+                .env("HOME", &root)
+                .output()
+                .unwrap();
+            assert_eq!(child.status.code(), Some(37), "{child:?}");
+            let canonical = paths.shared_home.join("session_index.jsonl.lock");
+            let meta = fs::metadata(&canonical).unwrap();
+            let stages: Vec<_> = fs::read_dir(&paths.profiles_dir)
+                .unwrap()
+                .filter_map(|p| {
+                    let p = p.unwrap().path();
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".profile-create.")
+                        .then_some(p)
+                })
+                .collect();
+            if stage == "before" {
+                assert!(!paths.profiles_dir.join("fresh").exists());
+                assert_eq!(stages.len(), 1);
+                assert!(resolve_profile(&paths, "fresh").is_err());
+                create_profile(&paths, "fresh").unwrap();
+            } else {
+                assert_fresh_pair(&paths, "fresh");
+                // A duplicate create must report existing, not overwrite or
+                // claim that the original interrupted create succeeded.
+                assert!(create_profile(&paths, "fresh").is_err());
+                crate::paths::sync_profile_dir(&paths.profiles_dir).unwrap();
+            }
+            assert_fresh_pair(&paths, "fresh");
+            for p in stages {
+                assert!(p.is_dir());
+            }
+            let actual = fs::metadata(canonical).unwrap();
+            assert_eq!((meta.dev(), meta.ino()), (actual.dev(), actual.ino()));
+            println!("named fresh {stage}: exit37, unpublished stage preserved or complete pair, retry safe");
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn v7_invalid_canonical_lock_or_index_refuses_before_publication() {
+        let (root, paths) = test_paths("cdx-v7-unsafe");
+        let canonical = paths.shared_home.join("session_index.jsonl.lock");
+        let wrong = root.join("wrong");
+        fs::write(&wrong, b"keep").unwrap();
+        std::os::unix::fs::symlink(&wrong, &canonical).unwrap();
+        assert!(create_profile(&paths, "fresh").is_err());
+        assert!(!paths.profiles_dir.join("fresh").exists());
+        assert_eq!(fs::read(&wrong).unwrap(), b"keep");
+        assert_eq!(fs::read_link(&canonical).unwrap(), wrong);
+        fs::remove_file(&canonical).unwrap();
+        fs::write(&canonical, b"untouched").unwrap();
+        fs::set_permissions(&canonical, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(create_profile(&paths, "fresh").is_err());
+        assert_eq!(fs::read(&canonical).unwrap(), b"untouched");
+        fs::set_permissions(&canonical, fs::Permissions::from_mode(0o600)).unwrap();
+        let index = paths.shared_home.join("session_index.jsonl");
+        std::os::unix::fs::symlink(&wrong, &index).unwrap();
+        assert!(create_profile(&paths, "fresh").is_err());
+        assert_eq!(fs::read_link(&index).unwrap(), wrong);
+        assert!(!paths.profiles_dir.join("fresh").exists());
+        fs::remove_file(&index).unwrap();
+        create_profile(&paths, "fresh").unwrap();
+        assert_fresh_pair(&paths, "fresh");
+        assert_eq!(fs::read(&canonical).unwrap(), b"untouched");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

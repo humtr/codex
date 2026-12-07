@@ -44,10 +44,8 @@ fn index_conflict() -> io::Error {
     )
 }
 
-// Only an established compatible layout is consumed on an ordinary launch.
-// In particular, an absent local lock is NOT evidence that no old writer has
-// an open/unlinked inode or that all participating homes are known. The
-// separately authorized maintenance owner must establish the aliases first.
+// Published homes must already have a compatible layout. Only the fresh
+// creator may provision aliases, before atomic publication of a new home.
 fn index_file_meta(meta: &fs::Metadata) -> io::Result<()> {
     if !meta.is_file()
         || meta.uid() != fs_util::current_uid()?
@@ -63,33 +61,57 @@ fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-fn verify_index_lock(profile: &Path, canonical: &Path, lock: &File) -> io::Result<()> {
+fn verify_canonical_lock(canonical: &Path, lock: &File) -> io::Result<()> {
     let named = fs::symlink_metadata(canonical)?;
     let held = lock.metadata()?;
     index_file_meta(&named)?;
     index_file_meta(&held)?;
+    if !same_inode(&named, &held) {
+        return Err(index_maintenance_required());
+    }
+    Ok(())
+}
+
+fn verify_index_lock(profile: &Path, canonical: &Path, lock: &File) -> io::Result<()> {
+    verify_canonical_lock(canonical, lock)?;
     let alias = fs::symlink_metadata(profile)?;
     if !alias.file_type().is_symlink()
-        || alias.uid() != held.uid()
+        || alias.uid() != lock.metadata()?.uid()
         || fs::read_link(profile)? != canonical
-        || !same_inode(&named, &held)
-        || !same_inode(&fs::metadata(profile)?, &held)
+        || !same_inode(&fs::metadata(profile)?, &lock.metadata()?)
     {
         return Err(index_maintenance_required());
     }
     Ok(())
 }
 
-fn acquire_index_lock(profile: &Path, canonical: &Path) -> io::Result<File> {
-    // Never create/replace either lock here, including on missing paths.
-    let meta = fs::symlink_metadata(canonical).map_err(|_| index_maintenance_required())?;
-    index_file_meta(&meta)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(fs_util::O_NOFOLLOW | 0o4000)
-        .open(canonical)?;
-    verify_index_lock(profile, canonical, &lock).map_err(|_| index_maintenance_required())?;
+fn open_canonical_index_lock(canonical: &Path, create: bool) -> io::Result<File> {
+    let open = || {
+        let named = fs::symlink_metadata(canonical)?;
+        index_file_meta(&named)?;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(fs_util::O_NOFOLLOW | 0o4000)
+            .open(canonical)
+    };
+    let lock = if create {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(fs_util::O_NOFOLLOW | 0o4000)
+            .open(canonical)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => open()?,
+            Err(e) => return Err(e),
+        }
+    } else {
+        open()?
+    };
+    verify_canonical_lock(canonical, &lock)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         match lock.try_lock() {
@@ -106,15 +128,32 @@ fn acquire_index_lock(profile: &Path, canonical: &Path) -> io::Result<File> {
             Err(std::fs::TryLockError::Error(err)) => return Err(err),
         }
     }
+    verify_canonical_lock(canonical, &lock)?;
+    Ok(lock)
+}
+
+fn acquire_index_lock(profile: &Path, canonical: &Path) -> io::Result<File> {
+    // A published incompatible home must not acquire or create another lock.
+    if fs::read_link(profile).ok().as_deref() != Some(canonical) {
+        return Err(index_maintenance_required());
+    }
+    let lock = open_canonical_index_lock(canonical, false)?;
     verify_index_lock(profile, canonical, &lock)?;
     Ok(lock)
 }
 
-// Order comparable instants rather than timestamp spellings. The official
-// producer emits RFC3339 ordinary civil seconds; leap-second input (which it
-// cannot emit) is not silently normalized. Arbitrary fractional precision is
-// retained, offsets normalized, invalid calendar/time fields refused.
-type IndexTimestamp = (i64, String);
+// Historical positive UTC leap transitions (NTP seconds, IANA tzdb
+// leap-seconds.list updated 2026-07-06; SHA256
+// db5a895f16853b03bfc865e8d68f9fc8710ef1740e3400c701cd46a5bbbc3433).
+// The initial 1972 offset is not an insertion. Unknown future :60 values
+// are unverified, not normalized to an ordinary civil second.
+const LEAP_TRANSITIONS: &[i64] = &[
+    2287785600, 2303683200, 2335219200, 2366755200, 2398291200, 2429913600, 2461449600, 2492985600,
+    2524521600, 2571782400, 2603318400, 2634854400, 2698012800, 2776982400, 2840140800, 2871676800,
+    2918937600, 2950473600, 2982009600, 3029443200, 3076704000, 3124137600, 3345062400, 3439756800,
+    3550089600, 3644697600, 3692217600,
+];
+type IndexTimestamp = (i64, u8, String);
 
 fn index_timestamp(raw: &str) -> Option<IndexTimestamp> {
     let b = raw.as_bytes();
@@ -154,7 +193,7 @@ fn index_timestamp(raw: &str) -> Option<IndexTimestamp> {
         || !(1..=lengths[month as usize - 1]).contains(&day)
         || hour > 23
         || minute > 59
-        || second > 59
+        || second > 60
     {
         return None;
     }
@@ -189,10 +228,17 @@ fn index_timestamp(raw: &str) -> Option<IndexTimestamp> {
         }
         _ => return None,
     };
-    Some((
-        days * 86400 + hour * 3600 + minute * 60 + second - offset,
-        fraction,
-    ))
+    // Four-digit year and validated offset bound all integer arithmetic.
+    let nominal = days * 86400 + hour * 3600 + minute * 60 + second.min(59) - offset;
+    let leap_phase = u8::from(second == 60);
+    if leap_phase == 1
+        && LEAP_TRANSITIONS
+            .binary_search(&(nominal - 59_926_608_000 + 1))
+            .is_err()
+    {
+        return None;
+    }
+    Some((nominal, leap_phase, fraction))
 }
 
 fn index_record(line: &str) -> io::Result<(String, IndexTimestamp)> {
@@ -502,14 +548,13 @@ fn err_invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-fn validate_owned_real_dir(path: &Path) -> io::Result<()> {
+fn validate_real_dir_path(path: &Path) -> io::Result<()> {
     if !fs_util::wrapper_safe_absolute_path(path) {
         return Err(err_invalid(format!(
             "CODEX_SHARED_HOME/CODEX_HOME path must be safe and absolute: {}",
             path.display()
         )));
     }
-    let expected_uid = fs_util::current_uid()?;
     for ancestor in path.ancestors() {
         match fs::symlink_metadata(ancestor) {
             Ok(meta) if fs_util::is_real_directory(&meta) => {}
@@ -523,6 +568,12 @@ fn validate_owned_real_dir(path: &Path) -> io::Result<()> {
             Err(err) => return Err(err),
         }
     }
+    Ok(())
+}
+
+fn validate_owned_real_dir(path: &Path) -> io::Result<()> {
+    validate_real_dir_path(path)?;
+    let expected_uid = fs_util::current_uid()?;
     match fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -862,6 +913,80 @@ fn ensure_optional_shared_file(
     }
 }
 
+// Only invoked for a genuinely new path in the supported creator domain.
+// A private sibling stage is never adopted or deleted on an ambiguous
+// failure. The canonical official lock is stable even if publication fails.
+fn provision_fresh_index_home(
+    profile: &Path,
+    shared: &Path,
+    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = profile.parent().ok_or_else(index_maintenance_required)?;
+    validate_owned_real_dir(parent)?;
+    validate_real_dir_path(profile)?;
+    match fs::symlink_metadata(profile) {
+        Ok(_) => return Err(index_maintenance_required()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let canonical = shared.join(INDEX_LOCK);
+    let index = shared.join(INDEX);
+    let shared_before = fs::symlink_metadata(shared)?;
+    let parent_before = fs::symlink_metadata(parent)?;
+    let lock = open_canonical_index_lock(&canonical, true)?;
+    let verify_shared = || {
+        verify_canonical_lock(&canonical, &lock)?;
+        validate_real_dir_path(shared)?;
+        validate_real_dir_path(parent)?;
+        let shared_now = fs::symlink_metadata(shared)?;
+        let parent_now = fs::symlink_metadata(parent)?;
+        if !same_inode(&shared_before, &shared_now)
+            || !same_inode(&parent_before, &parent_now)
+            || !fs_util::is_owned_directory(&shared_now, fs_util::current_uid()?)
+            || !fs_util::is_owned_directory(&parent_now, fs_util::current_uid()?)
+            || (shared_now.mode() | parent_now.mode()) & 0o022 != 0
+        {
+            return Err(index_maintenance_required());
+        }
+        match fs::symlink_metadata(&index) {
+            Ok(meta) => index_file_meta(&meta),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    };
+    verify_shared()?;
+    lock.sync_all()?;
+    fs_util::sync_directory(shared)?;
+    let stage = parent.join(format!(
+        ".shared-index-home.{}.{}.tmp",
+        std::process::id(),
+        fs_util::LOCAL_STAGING_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    DirBuilder::new().mode(0o700).create(&stage)?;
+    let stage_meta = fs::symlink_metadata(&stage)?;
+    std::os::unix::fs::symlink(&canonical, stage.join(INDEX_LOCK))?;
+    std::os::unix::fs::symlink(&index, stage.join(INDEX))?;
+    let verify_home = |home: &Path| {
+        verify_shared()?;
+        let now = fs::symlink_metadata(home)?;
+        if !same_inode(&stage_meta, &now)
+            || !fs_util::is_owned_directory(&now, fs_util::current_uid()?)
+            || now.mode() & 0o077 != 0
+            || fs::read_link(home.join(INDEX))? != index
+            || fs::symlink_metadata(home.join(INDEX))?.uid() != fs_util::current_uid()?
+        {
+            return Err(index_maintenance_required());
+        }
+        verify_index_lock(&home.join(INDEX_LOCK), &canonical, &lock)
+    };
+    verify_home(&stage)?;
+    fs_util::sync_directory(&stage)?;
+    // Commit point: no overwrite, even of an existing empty directory.
+    publish(&stage, profile)?;
+    fs_util::sync_directory(parent)?;
+    verify_home(profile)
+}
+
 /// Ensures `codex_home` shares conversations, SQLite DBs, and shared config with `shared_home`
 /// while leaving `auth.json` and daemon sockets isolated per `codex_home`.
 pub(super) fn prepare_shared_home(
@@ -871,15 +996,41 @@ pub(super) fn prepare_shared_home(
     let extra = std::env::var_os("CODEX_SHARED_EXTRA_FILES").unwrap_or_default();
     let extra = extra_files(&extra)?;
     let shared_home = Path::new(shared_home_raw);
-    validate_owned_real_dir(shared_home)?;
-    validate_owned_real_dir(codex_home)?;
-
-    // Validation has excluded symlinks in both paths. Normalize separators.
+    validate_real_dir_path(shared_home)?;
+    validate_real_dir_path(codex_home)?;
     let shared_home: PathBuf = shared_home.components().collect();
+    let codex_home: PathBuf = codex_home.components().collect();
     if shared_home == codex_home {
+        validate_owned_real_dir(&shared_home)?;
         return Ok(None);
     }
 
+    match fs::symlink_metadata(&codex_home) {
+        Ok(_) => {
+            validate_owned_real_dir(&codex_home)?;
+            // Do not even initialize a missing canonical namespace on behalf
+            // of an already published, incompatible external home.
+            if fs::read_link(codex_home.join(INDEX_LOCK)).ok().as_deref()
+                != Some(shared_home.join(INDEX_LOCK).as_path())
+                || !fs::symlink_metadata(&shared_home)?.is_dir()
+            {
+                return Err(index_maintenance_required());
+            }
+            validate_owned_real_dir(&shared_home)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Creating the canonical directory must not publish the final
+            // profile as an ancestor of that directory.
+            if shared_home.starts_with(&codex_home) {
+                return Err(index_maintenance_required());
+            }
+            validate_owned_real_dir(&shared_home)?;
+            provision_fresh_index_home(&codex_home, &shared_home, fs_util::rename_noreplace)?;
+        }
+        Err(e) => return Err(e),
+    }
+
+    let codex_home = codex_home.as_path();
     reconcile_session_index(codex_home, &shared_home)?;
     for dir in SHARED_DIRS {
         check_shared_dir_entry(codex_home, &shared_home, dir)?;
@@ -930,7 +1081,7 @@ mod tests {
         let root = temp_root(label);
         let shared = root.join("shared");
         let profile = root.join("profile");
-        fixture_index_layout(&profile, &shared);
+        prepare_shared_home(&profile, shared.as_os_str()).unwrap();
         (root, shared, profile)
     }
     fn detach(profile: &Path, text: &str) {
@@ -940,6 +1091,310 @@ mod tests {
         fs::rename(tmp, path).unwrap();
     }
     #[test]
+    fn v7_known_leap_instants_and_both_detached_directions() {
+        let stamps = [
+            "1990-12-31T23:59:59.999999999999Z",
+            "1990-12-31T23:59:60Z",
+            "1990-12-31T23:59:60.0000000000001Z",
+            "1990-12-31T23:59:60.999999999999Z",
+            "1991-01-01T00:00:00Z",
+        ];
+        let keys: Vec<_> = stamps.iter().map(|s| index_timestamp(s).unwrap()).collect();
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+        let leap = index_timestamp(stamps[1]).unwrap();
+        for equivalent in [
+            "1990-12-31T15:59:60-08:00",
+            "1991-01-01T05:29:60+05:30",
+            "1990-12-31t23:59:60.000-00:00",
+            "1990-12-31T23:59:60.0z",
+        ] {
+            assert_eq!(index_timestamp(equivalent), Some(leap.clone()));
+        }
+        let before = record(ID, "before", "1990-12-31T23:59:59Z");
+        let after = record(ID, "leap", stamps[1]);
+        for (label, a, b) in [("leap-old", &before, &after), ("leap-new", &after, &before)] {
+            let (root, shared, profile) = fixture(label);
+            fs::write(shared.join(INDEX), a).unwrap();
+            detach(&profile, b);
+            reconcile_session_index(&profile, &shared).unwrap();
+            assert_eq!(
+                fs::read_to_string(shared.join(INDEX)).unwrap(),
+                format!("{before}{after}")
+            );
+            assert_eq!(
+                fs::read_link(profile.join(INDEX)).unwrap(),
+                shared.join(INDEX)
+            );
+            println!("{label}: exact leap rows retained and relinked");
+            remove_temp_root(root);
+        }
+        let (root, shared, profile) = fixture("leap-conflict");
+        let equivalent = record(ID, "different", "1991-01-01T05:29:60.0+05:30");
+        fs::write(shared.join(INDEX), &after).unwrap();
+        detach(&profile, &equivalent);
+        let a = IndexSnapshot::read(&shared.join(INDEX)).unwrap();
+        let b = IndexSnapshot::read(&profile.join(INDEX)).unwrap();
+        assert!(reconcile_session_index(&profile, &shared).is_err());
+        a.verify(&shared.join(INDEX)).unwrap();
+        b.verify(&profile.join(INDEX)).unwrap();
+        detach(&profile, &after);
+        reconcile_session_index(&profile, &shared).unwrap();
+        assert_eq!(fs::read_to_string(shared.join(INDEX)).unwrap(), after);
+        remove_temp_root(root);
+    }
+
+    #[test]
+    fn v7_pinned_leap_table_and_bounds() {
+        // Every actual positive insertion from V7 sealed leap-dates.tsv.
+        let dates = [
+            "1972-06-30",
+            "1972-12-31",
+            "1973-12-31",
+            "1974-12-31",
+            "1975-12-31",
+            "1976-12-31",
+            "1977-12-31",
+            "1978-12-31",
+            "1979-12-31",
+            "1981-06-30",
+            "1982-06-30",
+            "1983-06-30",
+            "1985-06-30",
+            "1987-12-31",
+            "1989-12-31",
+            "1990-12-31",
+            "1992-06-30",
+            "1993-06-30",
+            "1994-06-30",
+            "1995-12-31",
+            "1997-06-30",
+            "1998-12-31",
+            "2005-12-31",
+            "2008-12-31",
+            "2012-06-30",
+            "2015-06-30",
+            "2016-12-31",
+        ];
+        assert_eq!(dates.len(), 27);
+        assert_eq!(LEAP_TRANSITIONS.len(), dates.len());
+        for (date, &transition) in dates.iter().zip(LEAP_TRANSITIONS) {
+            let stamp = format!("{date}T23:59:60Z");
+            let (nominal, phase, fraction) = index_timestamp(&stamp).unwrap();
+            assert_eq!(nominal - 59_926_608_000 + 1, transition);
+            assert_eq!(phase, 1);
+            assert!(fraction.is_empty());
+        }
+        for bad in [
+            "1971-12-31T23:59:60Z",
+            "1990-12-30T23:59:60Z",
+            "1990-12-31T23:59:60+01:00",
+            "1991-01-01T00:00:60Z",
+            "2016-12-31T23:59:61Z",
+            "2027-06-30T23:59:60Z",
+            "1990-12-31T23:59:60.Z",
+            "1990-12-31T23:59:60+24:00",
+            "1990-12-31T23:59:60+00:60",
+            "1900-02-29T23:59:60Z",
+            "10000-01-01T00:00:00Z",
+            "1990-12-31 23:59:60Z",
+        ] {
+            assert!(index_timestamp(bad).is_none(), "{bad}");
+        }
+        assert!(index_timestamp("0000-01-01T00:00:00+23:59").is_some());
+        assert!(index_timestamp("9999-12-31T23:59:59-23:59").is_some());
+        let (root, shared, profile) = fixture("future-leap");
+        let future = record(ID, "future", "2027-06-30T23:59:60Z");
+        fs::write(shared.join(INDEX), new()).unwrap();
+        detach(&profile, &future);
+        let a = IndexSnapshot::read(&shared.join(INDEX)).unwrap();
+        let b = IndexSnapshot::read(&profile.join(INDEX)).unwrap();
+        assert!(reconcile_session_index(&profile, &shared).is_err());
+        a.verify(&shared.join(INDEX)).unwrap();
+        b.verify(&profile.join(INDEX)).unwrap();
+        remove_temp_root(root);
+    }
+
+    #[test]
+    fn v7_fresh_creator_and_existing_unknown_paths() {
+        let root = temp_root("v7-fresh");
+        let shared = root.join("shared");
+        let profile = root.join("profile");
+        assert!(!shared.exists() && !profile.exists());
+        assert_eq!(
+            prepare_shared_home(&profile, shared.as_os_str()).unwrap(),
+            Some(shared.clone())
+        );
+        let canonical = shared.join(INDEX_LOCK);
+        let lock_meta = fs::metadata(&canonical).unwrap();
+        assert_eq!(fs::read_link(profile.join(INDEX_LOCK)).unwrap(), canonical);
+        assert_eq!(
+            fs::read_link(profile.join(INDEX)).unwrap(),
+            shared.join(INDEX)
+        );
+        assert!(same_inode(
+            &lock_meta,
+            &fs::metadata(profile.join(INDEX_LOCK)).unwrap()
+        ));
+        assert!(!shared.join(INDEX).exists());
+        let second = root.join("second");
+        prepare_shared_home(&second, shared.as_os_str()).unwrap();
+        assert!(same_inode(
+            &lock_meta,
+            &fs::metadata(second.join(INDEX_LOCK)).unwrap()
+        ));
+        let legacy = root.join("legacy");
+        fs::create_dir(&legacy).unwrap();
+        let missing = root.join("missing-canonical");
+        assert!(prepare_shared_home(&legacy, missing.as_os_str()).is_err());
+        assert!(!missing.exists());
+        assert!(fs::read_dir(&legacy).unwrap().next().is_none());
+        assert!(prepare_shared_home(&legacy, shared.as_os_str()).is_err());
+        assert!(fs::read_dir(&legacy).unwrap().next().is_none());
+        std::os::unix::fs::symlink(&canonical, legacy.join(INDEX_LOCK)).unwrap();
+        assert!(prepare_shared_home(&legacy, shared.as_os_str()).is_err());
+        assert_eq!(fs::read_dir(&legacy).unwrap().count(), 1);
+        let same = root.join("same");
+        assert_eq!(prepare_shared_home(&same, same.as_os_str()).unwrap(), None);
+        assert!(!same.join(INDEX_LOCK).exists());
+        remove_temp_root(root);
+    }
+
+    #[test]
+    fn v7_concurrent_native_lock_creation_and_no_replace() {
+        use std::sync::{Arc, Barrier};
+        let root = temp_root("v7-concurrent");
+        let shared = root.join("shared");
+        let profile = root.join("profile");
+        fs::create_dir(&shared).unwrap();
+        // A conforming native first creator racing two Wrapper creators.
+        let barrier = Arc::new(Barrier::new(4));
+        let native_shared = shared.clone();
+        let b = barrier.clone();
+        let native = std::thread::spawn(move || {
+            b.wait();
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .open(native_shared.join(INDEX_LOCK))
+                .unwrap();
+            file.lock().unwrap();
+            let meta = file.metadata().unwrap();
+            file.sync_all().unwrap();
+            meta
+        });
+        let mut workers = Vec::new();
+        for name in [&profile, &profile, &root.join("other")] {
+            let p = name.clone();
+            let s = shared.clone();
+            let b = barrier.clone();
+            workers.push(std::thread::spawn(move || {
+                b.wait();
+                provision_fresh_index_home(&p, &s, fs_util::rename_noreplace)
+            }));
+        }
+        let meta = native.join().unwrap();
+        let results: Vec<_> = workers.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(results[..2].iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(results[2].is_ok());
+        for p in [&profile, &root.join("other")] {
+            assert!(same_inode(
+                &meta,
+                &fs::metadata(p.join(INDEX_LOCK)).unwrap()
+            ));
+            assert_eq!(fs::read_link(p.join(INDEX)).unwrap(), shared.join(INDEX));
+            prepare_shared_home(p, shared.as_os_str()).unwrap();
+        }
+        let empty = root.join("empty");
+        let result = provision_fresh_index_home(&empty, &shared, |stage, target| {
+            fs::create_dir(target)?;
+            fs_util::rename_noreplace(stage, target)
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(fs::read_dir(&empty).unwrap().next().is_none());
+        assert!(prepare_shared_home(&empty, shared.as_os_str()).is_err());
+        println!("native first lock and two independent creator names share one inode; same-name and empty-destination no-replace proven");
+        remove_temp_root(root);
+    }
+
+    #[test]
+    fn v7_actual_fresh_process_exit_at_publication_boundary() {
+        const ENV: &str = "CODEX_TEST_R7_FRESH_EXIT";
+        const ROOT: &str = "CODEX_TEST_R7_FRESH_ROOT";
+        if let (Ok(stage), Some(root)) = (std::env::var(ENV), std::env::var_os(ROOT)) {
+            let root = PathBuf::from(root);
+            provision_fresh_index_home(&root.join("profile"), &root.join("shared"), |from, to| {
+                if stage == "before" {
+                    std::process::exit(37);
+                }
+                fs_util::rename_noreplace(from, to)?;
+                std::process::exit(37)
+            })
+            .unwrap();
+            unreachable!();
+        }
+        for stage in ["before", "after"] {
+            let root = temp_root(stage);
+            let shared = root.join("shared");
+            let profile = root.join("profile");
+            fs::create_dir(&shared).unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shared_home::tests::v7_actual_fresh_process_exit_at_publication_boundary",
+                    "--nocapture",
+                ])
+                .env(ENV, stage)
+                .env(ROOT, &root)
+                .output()
+                .unwrap();
+            assert_eq!(child.status.code(), Some(37), "{child:?}");
+            let meta = fs::metadata(shared.join(INDEX_LOCK)).unwrap();
+            let stale: Vec<_> = fs::read_dir(&root)
+                .unwrap()
+                .filter_map(|p| {
+                    let p = p.unwrap().path();
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".shared-index-home.")
+                        .then_some(p)
+                })
+                .collect();
+            if stage == "before" {
+                assert!(!profile.exists());
+                assert_eq!(stale.len(), 1);
+            } else {
+                assert_eq!(
+                    fs::read_link(profile.join(INDEX)).unwrap(),
+                    shared.join(INDEX)
+                );
+                assert!(same_inode(
+                    &meta,
+                    &fs::metadata(profile.join(INDEX_LOCK)).unwrap()
+                ));
+            }
+            prepare_shared_home(&profile, shared.as_os_str()).unwrap();
+            // Sync completed directory entry during explicit recovery of this
+            // owned fixture; no claim of physical power-loss qualification.
+            fs_util::sync_directory(&root).unwrap();
+            for path in stale {
+                assert!(path.is_dir());
+            }
+            assert!(same_inode(
+                &meta,
+                &fs::metadata(profile.join(INDEX_LOCK)).unwrap()
+            ));
+            println!(
+                "fresh {stage}: exit37; final absent or complete, stable lock and retry verified"
+            );
+            remove_temp_root(root);
+        }
+    }
+
+    #[test]
     fn shares_sessions_skills_config_and_merges_detached_session_index_while_isolating_auth() {
         let (root, shared, profile) = fixture("shared-home");
         fs::write(shared.join("auth.json"), b"{\"token\":\"default\"}\n").unwrap();
@@ -948,7 +1403,12 @@ mod tests {
         fs::write(shared.join(INDEX), old()).unwrap();
         detach(&profile, &new());
         fs::write(shared.join("history.jsonl"), "A\n").unwrap();
-        fs::write(profile.join("history.jsonl"), "A\nB\n").unwrap();
+        fs::write(profile.join("history-detached.tmp"), "A\nB\n").unwrap();
+        fs::rename(
+            profile.join("history-detached.tmp"),
+            profile.join("history.jsonl"),
+        )
+        .unwrap();
         assert_eq!(
             prepare_shared_home(&profile, shared.as_os_str()).unwrap(),
             Some(shared.clone())
@@ -1431,7 +1891,6 @@ mod tests {
             "CODEX_SHARED_EXTRA_FILES",
             Some(Path::new(":extra.toml::extra.toml:")),
         )]);
-        fixture_index_layout(&profile, &shared);
         prepare_shared_home(&profile, shared.as_os_str()).unwrap();
         assert_eq!(
             fs::read_link(profile.join("extra.toml")).unwrap(),

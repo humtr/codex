@@ -146,6 +146,56 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
+// Fresh profile publication uses the same no-replace primitive as the
+// independent Wrapper. Never fall back to an overwriting rename.
+pub(crate) fn rename_profile_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
+    };
+    let from = path(from)?;
+    let to = path(to)?;
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            1u32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+// Non-mutating path validation for the creator; existing profile resolution
+// retains its own established contract.
+pub(crate) fn real_directory_path(path: &Path) -> io::Result<()> {
+    validate_abs_path(path, "profile creation path").map_err(io::Error::other)?;
+    for part in path.ancestors() {
+        match fs::symlink_metadata(part) {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "profile creation path contains a symlink or non-directory",
+                ))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_profile_dir(path: &Path) -> io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
 pub fn require_owned_regular_file(path: &Path, label: &str) -> Result<(), String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("cannot stat {label} {}: {e}", path.display()))?;

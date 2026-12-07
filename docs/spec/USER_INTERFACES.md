@@ -38,26 +38,39 @@ configuration via `CODEX_SHARED_HOME` and `CODEX_SQLITE_HOME`:
   `rollout-migrations`, `memories`, `memories_v2`,
   `tui-thread-reference-capabilities`, `skills`, `plugins`, `rules`.
 - Shared session index: `session_index.jsonl` uses the upstream
-  `session_index.jsonl.lock` stable inode, with an exact per-profile symlink
-  to the canonical lock. Ordinary launches require the established compatible
-  layout; they do not create, replace or migrate lock aliases. A correctly
-  linked index is not rewritten. Under the official lock, detached valid rows
-  with the same ID inventory are deduplicated by exact line equality and
-  merged preserving both physical orders, using distinct RFC3339 instants
-  for same-ID name changes. Invalid/contradictory order or timestamps,
-  equal-time conflicts, and one-sided IDs without nondeletion lineage keep
-  both copies and refuse relinking. The canonical image is atomically
-  replaced and synced, then verified before relinking the profile. This
-  ordering is a policy, not proof of causality or deletion propagation.
-- Initial and legacy shared-index layouts require separately authorized
-  maintenance: inventory all participating homes, exclude old/incompatible
-  writers, open old lock FDs and waiters, and future ingress; retain existing
-  canonical lock inode, verify owner/type/mode and acquire existing old and
-  canonical locks in deterministic order before provisioning compatible
-  index/lock aliases. Ordinary Wrapper does not perform that migration,
-  even if a path is missing or a lock probe would succeed. No actual
-  operational migration or all-writer exclusion is implied by a local
-  compatible-layout check.
+  `session_index.jsonl.lock` stable inode, with exact per-profile symlinks
+  for both paths. `cdx profile create` and genuinely new absent external
+  homes provision the pair in a private unpublished sibling directory,
+  using a non-replacing canonical lock open/create and atomic no-replace
+  directory publication. The canonical index may remain absent until a
+  native append. File and directory sync and inode/alias readback precede
+  successful publication acknowledgment. An interrupted creator can leave
+  an unpublished stage or a completed pair; no unknown stage is adopted
+  or blindly deleted, and a competing creator never overwrites an existing
+  directory. No general old-writer exclusion follows from a missing path.
+- Published compatible homes use the same official lock without rewriting
+  an already linked index. Detached valid rows with the same ID inventory
+  are deduplicated by exact line equality, preserving both physical orders
+  and distinct same-ID RFC3339 instants. The timestamp key preserves exact
+  decimal precision and normalized offsets, with a separate leap phase
+  for the 27 known positive UTC insertions through 2016-12-31 (pinned IANA
+  leap-seconds.list updated 2026-07-06). Unknown future leap seconds,
+  invalid/contradictory order, equal-time conflicts, and one-sided IDs
+  without nondeletion lineage preserve both copies and refuse relinking.
+  The canonical image is atomically replaced and synced, then verified
+  before relinking. This policy is not proof of causality or deletion
+  propagation; it does not claim universal future leap-second semantics.
+- Already published missing/partial/legacy aliases, including precreated
+  empty external homes, are not automatically adopted. Previously used or
+  removed/reused paths with uncertain participants and incompatible old
+  writers need separately authorized maintenance: inventory all
+  participating homes, exclude old writers, open old lock FDs, waiters
+  and future ingress; retain the existing canonical lock inode, verify
+  owner/type/mode and acquire existing old/canonical locks in deterministic
+  order before provisioning compatible aliases. This is not an ordinary
+  launch migration command, self-attested flag, or proof of current
+  operational exclusion. Existing aliases and real compatible writer
+  transition must be established before deployment.
 - `history.jsonl` retains its exact-line append merge under the existing
   history merge lock.
 - Shared optional files: `installation_id`, `config.toml`, plus caller-supplied

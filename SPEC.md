@@ -149,12 +149,16 @@ second executor, conversation database, credential store, or update controller.
     `config.toml`, plus explicit opt-in `CODEX_SHARED_EXTRA_FILES` validated
     against sensitive/path-unsafe names). The shared session index uses the
     official stable `session_index.jsonl.lock` inode through verified profile
-    aliases. Compatible detached copies are reconciled with exact-row and
-    physical-order preservation; distinct same-ID timestamps define an
-    ordering policy, not causal proof. Ambiguous deletion/absence/order keeps
-    both copies and requires supervised reconciliation. Initial/legacy alias
-    migration requires a separately established all-writer/waiter exclusion
-    window, not ordinary launch. `history.jsonl` retains its exact-line merge.
+    aliases. Existing named-profile creation and a genuinely new absent
+    external home provision both aliases in a private unpublished sibling,
+    then atomically publish without replacing an existing home. Compatible
+    detached copies preserve exact rows and physical order; distinct same-ID
+    timestamps (including verified historical UTC leap seconds) define an
+    ordering policy, not causal proof. Ambiguous deletion/absence/order and
+    unverified future leap seconds preserve both copies. Legacy or previously
+    used homes with uncertain writers require separately established
+    all-writer/waiter exclusion and maintenance; no automatic adoption.
+    `history.jsonl` retains its exact-line merge.
 - **External services & Stage 2 standalone components:** Independently running
   services and Stage 2 companion tools (`codex-ext`/`cdx`, `providers/chatgpt`,
   `host/chatgpt-desktop`, `mcp/termux-shell`, `mcp/termux-codex`,

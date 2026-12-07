@@ -232,24 +232,90 @@ class Qualification:
         shared = self.root / "shared-home"
         shared.mkdir(mode=0o700)
         index = shared / "session_index.jsonl"
+        lock_path = shared / "session_index.jsonl.lock"
         extra = shared / "custom.config.toml"
+        config = shared / "config.toml"
         extra.write_text("# Shared qualification fixture\n")
+        config.write_text("# Shared configuration fixture\n")
         profiles = [self.root / name for name in ("profile-a", "profile-b")]
+        shared_env = {**self.env, "CODEX_SHARED_HOME": str(shared), "CODEX_SHARED_EXTRA_FILES": extra.name}
+        profile_envs = [{**shared_env, "CODEX_HOME": str(profile)} for profile in profiles]
         auth = {}
-        for profile in profiles:
-            profile.mkdir(mode=0o700)
-            auth[profile / "auth.json"] = json.dumps({"qualification_profile": profile.name}).encode() + b"\n"
-            (profile / "auth.json").write_bytes(auth[profile / "auth.json"])
+
+        # Actual creator-owned absent paths, not test-only alias setup or
+        # adoption of an existing unproven directory.
+        roots = (self.home, shared)
+        before = filesystem_snapshot(roots)
+        for profile, env in zip(profiles, profile_envs):
+            if os.path.lexists(profile):
+                raise RuntimeError(f"{profile.name}: fresh qualification path already exists")
+            output = self.cli(f"{profile.name}-fresh-version", "--version", env=env)
+            if output != f"codex-cli {version}\n".encode():
+                raise RuntimeError(f"{profile.name}: fast version output differs from qualified release")
+            self.cli(f"{profile.name}-fresh-help", "--help", env=env)
+            if os.path.lexists(profile):
+                raise RuntimeError(f"{profile.name}: fast path published an external home")
+        require_unchanged("fresh shared profile fast path", before, roots)
+
+        def verify_aliases(profile):
+            for target in (extra, config, index, lock_path):
+                link = profile / target.name
+                if not link.is_symlink() or link.readlink() != target:
+                    raise RuntimeError(f"{profile.name}: wrong shared target for {target.name}")
+            canonical = lock_path.lstat()
+            alias = (profile / lock_path.name).stat()
+            if (not stat.S_ISREG(canonical.st_mode) or canonical.st_nlink != 1
+                    or canonical.st_uid != os.getuid() or canonical.st_mode & 0o022
+                    or (canonical.st_dev, canonical.st_ino) != (alias.st_dev, alias.st_ino)):
+                raise RuntimeError(f"{profile.name}: not the verified native lock inode")
+            return canonical.st_dev, canonical.st_ino
+
+        inode = None
+        for profile, env in zip(profiles, profile_envs):
+            self.cli(f"{profile.name}-features-create", "features", "list", env=env)
+            actual = verify_aliases(profile)
+            if inode is not None and actual != inode:
+                raise RuntimeError("canonical lock was replaced during fresh creation")
+            inode = actual
 
         thread_id = str(uuid.uuid4())
         rows = [json.dumps({"id": thread_id, "thread_name": name, "updated_at": timestamp}).encode() + b"\n"
                 for name, timestamp in (("Initial", "2026-01-01T00:00:00Z"), ("Renamed", "2026-01-01T00:01:00Z"))]
-        index.write_bytes(rows[0])
-        # A detached log still contains the original row as well as the rename.
-        (profiles[0] / index.name).write_bytes(b"".join(rows))
 
-        shared_env = {**self.env, "CODEX_SHARED_HOME": str(shared), "CODEX_SHARED_EXTRA_FILES": extra.name}
-        profile_envs = [{**shared_env, "CODEX_HOME": str(profile)} for profile in profiles]
+        # Simulate the native index-only atomic rewrite under its actual stable
+        # lock; never synthesize a successful fresh profile alias in the test.
+        def detached_fixture(canonical_rows, profile_rows, *, seed_auth=False):
+            fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+            with os.fdopen(fd, "r+b") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                st = os.fstat(lock.fileno())
+                if (st.st_dev, st.st_ino) != inode:
+                    raise RuntimeError("qualification lost native lock identity")
+                if seed_auth:
+                    for profile in profiles:
+                        path = profile / "auth.json"
+                        auth[path] = json.dumps({"qualification_profile": profile.name}).encode() + b"\n"
+                        path.write_bytes(auth[path])
+                with index.open("wb") as target:
+                    target.write(b"".join(canonical_rows))
+                    target.flush()
+                    os.fsync(target.fileno())
+                stage = profiles[0] / ".index-detach-fixture"
+                with stage.open("xb") as target:
+                    target.write(b"".join(profile_rows))
+                    target.flush()
+                    os.fsync(target.fileno())
+                stage.replace(profiles[0] / index.name)
+                for directory in (shared, profiles[0]):
+                    dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(dirfd)
+                    finally:
+                        os.close(dirfd)
+
+        detached_fixture(rows[:1], rows, seed_auth=True)
+
+        # Retain the established-home fast-path snapshot assertions.
         roots = (self.home, *profiles, shared)
         before = filesystem_snapshot(roots)
         for profile, env in zip(profiles, profile_envs):
@@ -258,21 +324,36 @@ class Qualification:
                 raise RuntimeError(f"{profile.name}: fast version output differs from qualified release")
         require_unchanged("shared profile fast path", before, roots, upstream_arg0_homes=profiles)
 
-        for profile, env in zip(profiles, profile_envs):
-            self.cli(f"{profile.name}-features", "features", "list", env=env)
-            for target in (extra, index):
-                link = profile / target.name
-                if not link.is_symlink() or link.readlink() != target:
-                    raise RuntimeError(f"{profile.name}: wrong shared target for {target.name}")
-        if index.read_bytes() != b"".join(rows):
-            raise RuntimeError("shared session index lost or duplicated a same-thread rename row")
+        for direction in ("newer-detached", "older-detached"):
+            if direction == "older-detached":
+                detached_fixture(rows[1:], rows[:1])
+            for profile, env in zip(profiles, profile_envs):
+                self.cli(f"{profile.name}-features-{direction}", "features", "list", env=env)
+                if verify_aliases(profile) != inode:
+                    raise RuntimeError("canonical lock was replaced during reconciliation")
+            if index.read_bytes() != b"".join(rows):
+                raise RuntimeError("shared session index lost or duplicated a same-thread rename row")
         if os.path.lexists(shared / "auth.json"):
             raise RuntimeError("auth.json was written into the shared home")
         for path, expected in auth.items():
             if path.is_symlink() or not path.is_file() or path.read_bytes() != expected:
                 raise RuntimeError(f"{path.parent.name}: auth.json was shared or changed")
+
+        legacy = self.root / "profile-legacy"
+        legacy.mkdir(mode=0o700)
+        (legacy / index.name).write_bytes(rows[0])
+        (legacy / "auth.json").write_bytes(b'{"qualification_profile":"legacy"}\n')
+        before = filesystem_snapshot((legacy, shared))
+        self.cli("legacy-profile-refused", "features", "list", expected=(1,),
+                 env={**shared_env, "CODEX_HOME": str(legacy)})
+        require_unchanged("legacy missing-alias refusal", before, (legacy, shared))
+        if (lock_path.stat().st_dev, lock_path.stat().st_ino) != inode:
+            raise RuntimeError("legacy refusal changed the native lock")
         self.report["shared_home"] = {"profiles": len(profiles), "session_index_rows": len(rows),
-                                      "extra_file_symlinked": True, "auth_isolated": True}
+                                      "extra_file_symlinked": True, "auth_isolated": True,
+                                      "canonical_lock_inode_stable": True,
+                                      "fresh_creator_paths": True, "both_merge_directions": True,
+                                      "legacy_missing_alias_refused": True}
 
     def verify_wrapper_upgrade(self, wrapper, installer, active, previous, replacement):
         state = Path(active["state_root"]) / "activation-state"
