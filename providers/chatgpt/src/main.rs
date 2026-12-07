@@ -6718,4 +6718,146 @@ stream_max_retries = 0
             0
         );
     }
+    async fn l3d_control_send(body: Value) -> (StatusCode, Value, Option<Value>) {
+        let driver = MockDriver::new(json!({"state":"settled","assistant_text":"FIXTURE"}));
+        let response = oneshot(
+            control_fixture_router(driver.clone()),
+            Request::builder()
+                .method("POST")
+                .uri("/control/send")
+                .header("authorization", "Bearer tok-123")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        let status = response.status();
+        let value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        let sent = driver.last_send.lock().unwrap().take();
+        (status, value, sent)
+    }
+
+    #[tokio::test]
+    async fn l3d_control_valid_pin_and_lane_controls() {
+        let valid = json!({"chat_id":"fixture-chat","prompt":"  exact fixture\n","lane_id":"fixture-lane","expected_head":"fixture-head","model":"gpt-6-2-thinking","reasoning_effort":"max"});
+        let (status, _, sent) = l3d_control_send(valid.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let sent = sent.unwrap();
+        for key in [
+            "chat_id",
+            "prompt",
+            "lane_id",
+            "expected_head",
+            "model",
+            "reasoning_effort",
+        ] {
+            assert_eq!(sent[key], valid[key]);
+        }
+        for key in ["expected_head", "lane_id"] {
+            let mut invalid = valid.clone();
+            invalid[key] = json!("../invalid");
+            let (status, outcome, sent) = l3d_control_send(invalid).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(outcome["executed"], false);
+            assert!(sent.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn l3d_control_typed_head_must_not_disappear() {
+        let (status, outcome, sent) = l3d_control_send(json!({"chat_id":"fixture-chat","prompt":"FIXTURE","lane_id":"fixture-lane","expected_head":17})).await;
+        println!(
+            "head: status={status}, state={}, owner_reached={}, owner_has_pin={}",
+            outcome["state"],
+            sent.is_some(),
+            sent.as_ref()
+                .is_some_and(|s| s.get("expected_head").is_some())
+        );
+        assert!(
+            status == StatusCode::BAD_REQUEST && outcome["executed"] == false && sent.is_none(),
+            "malformed explicitly supplied head must fail before owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn l3d_control_typed_lane_must_not_be_replaced() {
+        let (status, outcome, sent) = l3d_control_send(json!({"chat_id":"fixture-chat","prompt":"FIXTURE","expected_head":"fixture-head","lane_id":17})).await;
+        println!(
+            "lane: status={status}, state={}, owner_reached={}, owner_generated_lane={}",
+            outcome["state"],
+            sent.is_some(),
+            sent.as_ref().is_some_and(|s| s["lane_id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("lane_")))
+        );
+        assert!(
+            status == StatusCode::BAD_REQUEST && outcome["executed"] == false && sent.is_none(),
+            "malformed explicitly supplied lane must fail before owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_optional_ids_preserve_absence_and_reject_every_malformed_type() {
+        let valid = json!({"chat_id":"chat","project_id":"g-p-project","lane_id":"exact-lane","expected_account_id":"acct","expected_head":"head","prompt":"  exact prompt\n","model":"gpt-6-2-thinking","reasoning_effort":"max"});
+        let (status, _, sent) = l3d_control_send(valid.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let sent = sent.unwrap();
+        for field in [
+            "chat_id",
+            "project_id",
+            "lane_id",
+            "expected_account_id",
+            "expected_head",
+            "prompt",
+            "model",
+            "reasoning_effort",
+        ] {
+            assert_eq!(sent[field], valid[field], "{field}");
+        }
+        for (field, code) in [
+            ("chat_id", "invalid_chat_id"),
+            ("project_id", "invalid_project_id"),
+            ("lane_id", "invalid_lane_id"),
+            ("expected_account_id", "invalid_expected_account_id"),
+            ("expected_head", "invalid_expected_head"),
+        ] {
+            for value in [
+                json!(17),
+                json!(false),
+                json!([]),
+                json!({}),
+                json!(""),
+                json!("../bad"),
+                json!(" a "),
+                json!("x".repeat(129)),
+            ] {
+                let mut body = valid.clone();
+                body[field] = value;
+                let (status, outcome, sent) = l3d_control_send(body).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+                assert_eq!(outcome["state"], "rejected");
+                assert_eq!(outcome["executed"], false);
+                assert_eq!(outcome["error"], code);
+                assert!(sent.is_none());
+            }
+            for omit in [true, false] {
+                let mut body = valid.clone();
+                if omit {
+                    body.as_object_mut().unwrap().remove(field);
+                } else {
+                    body[field] = Value::Null;
+                }
+                let (status, _, sent) = l3d_control_send(body).await;
+                assert_eq!(status, StatusCode::OK, "{field}");
+                let sent = sent.unwrap();
+                if field == "lane_id" {
+                    assert!(sent[field].as_str().is_some_and(|v| v.starts_with("lane_")));
+                } else {
+                    assert!(sent[field].is_null(), "{field}");
+                }
+                assert_eq!(sent["prompt"], valid["prompt"]);
+            }
+        }
+    }
 }

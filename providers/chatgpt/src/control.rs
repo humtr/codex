@@ -435,43 +435,27 @@ async fn send_message(
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
     require_bearer(&headers, &st.token)?;
-    for (field, code) in [
-        ("chat_id", "invalid_chat_id"),
-        ("project_id", "invalid_project_id"),
+    for (field, code, detail) in [
+        ("chat_id", "invalid_chat_id", "invalid identifier"),
+        ("project_id", "invalid_project_id", "invalid identifier"),
+        ("lane_id", "invalid_lane_id", "invalid lane_id"),
+        (
+            "expected_account_id",
+            "invalid_expected_account_id",
+            "expected_account_id must be a valid account id",
+        ),
+        (
+            "expected_head",
+            "invalid_expected_head",
+            "invalid expected_head",
+        ),
     ] {
         if body
             .get(field)
             .filter(|v| !v.is_null())
             .is_some_and(|v| !v.as_str().is_some_and(is_safe_control_id))
         {
-            return Ok(pre_dispatch_bad_request(code, "invalid identifier"));
-        }
-    }
-    if let Some(lid) = body.get("lane_id").and_then(Value::as_str) {
-        if !is_safe_control_id(lid) {
-            return Ok(pre_dispatch_bad_request(
-                "invalid_lane_id",
-                "invalid lane_id",
-            ));
-        }
-    }
-    if let Some(account) = body
-        .get("expected_account_id")
-        .filter(|value| !value.is_null())
-    {
-        if !account.as_str().is_some_and(is_safe_control_id) {
-            return Ok(pre_dispatch_bad_request(
-                "invalid_expected_account_id",
-                "expected_account_id must be a valid account id",
-            ));
-        }
-    }
-    if let Some(eh) = body.get("expected_head").and_then(Value::as_str) {
-        if !is_safe_control_id(eh) {
-            return Ok(pre_dispatch_bad_request(
-                "invalid_expected_head",
-                "invalid expected_head",
-            ));
+            return Ok(pre_dispatch_bad_request(code, detail));
         }
     }
     let (requested_model, requested_effort) =
