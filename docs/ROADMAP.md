@@ -59,39 +59,108 @@ destination-account continuation and external/physical boundaries are open.
 
 ### Current dependency order (qualification backlog)
 
-- **O2 — original missing output / result delivery:** reconcile original
-  W2 and G1 receipts without replay; use O1's scoped metadata-only
-  observation design and distinguish effect, receipt, result handoff,
-  Native decode/terminal, public projection, selected graph and UI.
-  A first positively proved failed owner, not a missing log line, is the
-  basis for correction. No raw traces, bodies, private thoughts, auth
-  material, production logging, polling, forced final, retries or second
-  ledger. At most one isolated harmless live fixture if existing scoped
-  observability and a healthy explicit profile permit; no real fault
-  injection. If no defect is proved or the incident is not reproduced,
-  preserve unknown upstream boundaries, make no product change and proceed.
-- **L2 — latency and network:** cold/warm fresh/resume latency and exact
-  Native REST counts, separate from loopback HTTP/SSE counts; minimal real
-  requests, isolated fault/429/burst/cooldown cases, no concurrent
-  multi-profile cold starts.
-- **L3 — remaining real consumers:** official CLI/TUI and direct
-  Control/MCP, mixed presentation/exact output, storage/continuation and
-  stop/recovery. Reuse live166 and G1/T1/V1 where applicable; minimum
-  justified sequential harmless live tests; no destructive injection into
-  real user jobs.
-- **H1 — destination-account handoff:** authorized disposable owned
-  continuation, actual UUID/history/binding/model/effort consistency.
-  The prior workspace diagnostic is not success. Preserve unrelated
-  state; no silent account switch or multi-profile cold start.
-- **S1 — operational reliability:** signed asset/readback, compatible
-  rollback/return and restart/recovery, isolated by default; no needless
-  live cutovers.
-- **A1 — independent integrated audit:** close scoped obligations against
-  actual evidence or state remaining unknowns.
-- **E1 — external/physical:** Android screen/clipboard, external Remote
-  Control pairing, actual 16 KiB kernel/power loss/other devices and
-  restricted promotion require operator or real external evidence.
+**Groupwise diagnosis before repair (2026-12-07).** Keep Provider/Wrapper166
+as the operating baseline. Diagnose each roadmap group independently and
+serially on one unchanged product subject before choosing corrections.
+O2's findings are not the assumed cause of the other groups. Prior local
+proof is reusable, but an inventory, healthy smoke, or cross-cutting
+spot-check is not an independently closed group diagnosis.
+
+- **O2 — original missing output / result delivery:** reconcile W2 and G1
+  receipts without replay; investigate effect, receipt, handoff, Native
+  decode/terminal, per-source public phase qualification, selected graph,
+  exact original recovery and consumer outcome. Historical incident cause
+  and independently reproduced current defects are distinct.
+- **L2 — latency and network:** independently investigate startup/deadline,
+  admission/selection, request ownership, shared budget/cooldown, 429,
+  cancellation and redundant remote requests. Keep cold/warm fresh/resume
+  latency and actual Native REST counts separate from loopback counts.
+- **L3 — remaining real consumers:** independently inspect official CLI/TUI,
+  direct Control/MCP, progress and answer streaming, mixed presentation,
+  exact input/output, storage, continuation, compaction, stop/recovery,
+  utility routing and the memory-authority boundary. Reuse live166 and
+  G1/T1/V1 where applicable.
+- **H1 — destination-account handoff:** independently inspect account and
+  session authority, explicit routing, UUID/history/binding/model/effort,
+  shared home and writer ownership. The prior workspace diagnostic is not
+  destination inference success. No silent account switch or auth copying.
+- **S1 — operational reliability:** independently inspect signed delivery,
+  install, selected/running activation, busy/idle guards, companion readiness,
+  leases, restart, crash recovery, compatible rollback/return and readback.
+  Use isolated owned state; no needless live cutovers.
+- **E1 — external/physical/platform boundaries:** independently inspect the
+  local integration and available evidence. Android screen/clipboard,
+  external Remote Control pairing, actual 16 KiB kernel/power loss/other
+  devices and restricted promotion retain operator/external prerequisites.
   Orch Slice7 authenticated E2E remains excluded, not implicitly qualified.
+- **A1 — cross-group synthesis and independent integrated design review:**
+  after all six diagnostic groups have scoped dispositions, compare their
+  complete finding sets and causal evidence. Assess overlaps across domains,
+  alternative hypotheses, likelihood/strength of evidence, first failed
+  owners, shared invariants and genuinely independent roots. Group by proven
+  causes, not stage names or superficially similar symptoms. Compare distinct
+  minimal repairs with a higher-level simplification; do not force one new
+  controller, ledger, scheduler or abstraction. Independently review the
+  proposed design and acceptance criteria before implementation authority.
+
+For each group, record examined and unexamined concrete paths, required
+invariants, first failed owner, reproducible counterexample and independent
+negative controls, user impact/severity, structural risks, historical causal
+uncertainty, qualification gaps and external/excluded boundaries. Reuse exact
+applicable evidence; do not rerun accepted checks for ceremony. Close or
+explicitly bound every material local question before moving to the next
+group. Missing external or empirical evidence is not a product defect and
+must not indefinitely block diagnosis of unrelated groups. Scoped diagnostic
+closure is not complete empirical qualification or proof of absence of all
+possible bugs. Actual cold/Native measurements, real destination-account
+continuation, confirmed stop, physical checks and rollback remain open where
+not proved; do not substitute mocks or waive applicable delivery gates.
+
+Preliminary O2R V1/V2 evidence on product baseline `7555f408` establishes
+P0/P1/P2 = 0/2/1: per-source final qualification (O2/L3, one shared finding),
+non-noop restart without the required busy guard (S1), and newly observed
+cooldown before initial dispatch (L2). The one-line graph predicate candidate
+`486c8f08` passes its original comparison but not the expanded phase cases;
+it is frozen, not merged, and not a sufficient integrated design. W2's
+historical missing-final cause remains unknown. These are preliminary inputs
+to the separate group diagnoses, not closure of L2/L3/S1 or a finalized root
+partition. Evidence: `~/.local/state/codex/roadmap-serial-20261207/O2R/`.
+
+All production, maintained-test and deployment changes stay frozen during
+this diagnosis cycle. No patch-by-patch worker admission on discovery.
+A genuine urgent safety issue may be escalated for a separate explicit
+operator decision. No raw traces, response bodies, private thoughts, auth
+material, production logging, forced final, unbounded polling, blind retries,
+old-effect replay or duplicate state owner. Prefer bounded local discriminators
+and minimum separately authorized harmless live work, one healthy explicit
+profile at a time; never concurrent multi-profile cold starts.
+
+### Pending report-delivery requirements (not established bugs)
+
+- **NC-01 — explicit active-conversation send policy (O2/L3):** retain safe
+  default rejection. Investigate whether an explicit authorized override can
+  admit a report/instruction without disturbing an active original turn. If
+  native in-flight admission is not safely supported, evaluate explicit
+  deferred acceptance and later exact dispatch using existing owners; never
+  equate deferred with remote admission, silently rebase a pinned head,
+  interrupt the original, replay a possible effect or bypass unknown/account/
+  identity fences. Preserve call identity, ordering, model/effort, cancellation,
+  expiry, multi-request and lost-response recovery. Test actual direct/consumer
+  delivery and negative cases. A busy Front rejection is observed behavior,
+  not by itself a defect or current override authority.
+- **NC-02 — explicit report visibility (L3):** investigate a supported
+  user-authorized report presentation option without losing genuine public
+  user-anchor recovery, exact receipt identity, auditability or role boundaries.
+  If necessary retain a concise visible marker with supported hidden detail;
+  do not fake hidden delivery with developer/system context. Test exact model
+  receipt, actual UI visibility, recovery, fresh/resume, NC-01 interaction,
+  cancellation/idempotency and no hidden-content leak or role escalation.
+  Until independently accepted and deployed, direct reports remain ordinary
+  visible compact messages with full detail in sealed evidence.
+
+Both requests are pending capability/design requirements, not automatically
+approved architecture or implementation. Include their relevant product
+boundaries in the group investigations and evaluate alongside all findings.
 
 Across these boundaries, G1's local Keep/Tail order algebra proves final
 ordered state within its premise, not intermediate wire equivalence,
@@ -103,8 +172,11 @@ or independent oracles, actual assertion execution, and stage-specific
 negative controls. Reuse unchanged proof and existing owners/contracts;
 no new persistent verification framework.
 
-A demonstrated product invariant failure warrants the smallest correction
-at its first failed owner and fresh independent review. After clean
+After A1 synthesis and independent design acceptance, implement the smallest
+coherent corrections at their demonstrated root owners on isolated branches.
+Use one integrated candidate or distinct dependency closures when evidence
+justifies separation, with independent before-fail/after-pass and regression
+review of each changed subject and the combined result. After clean
 acceptance, ordinary merge/CI, sign only the changed affected component,
 verify public key/artifact/hash and compatible readers, then separately
 authorized safe idle activation/reconnection, bounded real tests and
@@ -471,7 +543,8 @@ ABC-174 nor A6.2 activation waives the unqualified boundaries.
   smoke loops on real accounts. Reserve authenticated live checks for a
   single integrated candidate on one designated healthy profile, started
   sequentially with minimal turns.
-- Independently review each dependency closure against actual source and
+- After all group diagnoses and independent root-design acceptance, independently
+  review each implemented root closure against actual source and
   counterexamples, then the combined candidate. Preserve unchanged admitted
   evidence; no PASS based solely on test counters or mock acknowledgement.
   Include before/after production LOC, structural owner/branch complexity, and
@@ -507,9 +580,10 @@ and CURRENT only when exact evidence is acquired.
 
 ### 8. Subsequent work
 
-Follow the current dependency order above. Destination-account continuation,
-external client/physical checks and remaining upstream qualification retain
-the criteria below.
+Follow the groupwise diagnosis order above, then A1 root synthesis and
+independent design acceptance before implementation. Destination-account
+continuation, external client/physical checks and remaining upstream
+qualification retain the criteria below.
 
 ## 3. Phase 2.6 — Read-only Upstream Discovery and Qualification
 
@@ -560,7 +634,9 @@ Beyond the recorded live166 and maintained local cases, verify ordinary
 Codex tool selection across models, account unavailability, public
 reasoning summaries and bounded input-size handling where still required.
 O2 owns the unresolved missing-final incident diagnosis, not repeated
-smoke attempts. Preserve exact original outcomes during recovery.
+smoke attempts. L2/L3/H1/S1/E1 have their own independent diagnostic scopes;
+only A1 synthesizes cross-group roots. Preserve exact original outcomes
+during recovery.
 
 
 ## 10. ChatGPT Provider native tool return and structured context
