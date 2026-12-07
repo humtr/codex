@@ -1049,6 +1049,238 @@ fi
         )
         return payload
 
+    def _s13_release_fixture(self, tag="codex-ext"):
+        """Actual signed installer path; no real service, account or signer."""
+        import sys
+        rel=self.root/"release-s13"
+        priv=self.root/"s13-private.pem";pub=self.root/"s13-public.pem"
+        subprocess.run(["openssl","genpkey","-algorithm","ED25519","-out",str(priv)],check=True,capture_output=True)
+        subprocess.run(["openssl","pkey","-in",str(priv),"-pubout","-out",str(pub)],check=True,capture_output=True)
+        self._build_signed_release_dir(rel/"wrapper",priv,2,self.new.read_bytes())
+        archive=tag+"-aarch64-linux-android.tar.gz"
+        component_root=self.home/".local/lib/codex"/("ext" if tag=="codex-ext" else "transport/tunnel-client")
+        floor=self.home/".local/share/codex/components"/(tag+".sequence")
+        curl=self.shims/"curl"
+        curl.write_text("""#!/bin/sh
+out=; url=
+while [ $# -gt 0 ]; do
+ case $1 in
+ --output) out=$2; shift 2;;
+ --proto|--proto-redir|--connect-timeout|--max-time|--max-filesize) shift 2;;
+ -*) shift;;
+ *) url=$1; shift;;
+ esac
+done
+name=${url##*/}; dir=${url%/*}; tag=${dir##*/}
+src="""+repr(str(rel))+"""/"$tag/$name"
+[ -f "$src" ] || exit 22
+cp "$src" "$out"
+""")
+        curl.chmod(0o700)
+        pin=hashlib.sha256(pub.read_bytes()).hexdigest()
+        args=("--components",tag,"--no-services","--no-setup","--verify-key",str(pub),"--key-sha256",pin)
+        helper=INSTALL.parent/"scripts/runit_service.py"
+        driver=self.root/"python-fault.py"
+        driver.write_text(f"""import os,sys
+if len(sys.argv)<2 or not sys.argv[1].endswith('runit_service.py') or 'admit-install' not in sys.argv or not os.environ.get('S13_COMPONENT_FAULT'):
+ os.execv({sys.executable!r},[{sys.executable!r},*sys.argv[1:]])
+sys.path.insert(0,{str(INSTALL.parent)!r})
+from scripts import runit_service as m
+fault=os.environ.get('S13_COMPONENT_FAULT','')
+floor=m.Path({str(floor)!r})
+expected={tag!r}+'.sequence'
+write=m.atomic_write_private
+sync=m.fsync_dir
+publish=m.rename_noreplace
+def w(path,body,*a,**k):
+ if path==floor and fault=='floor-write':raise OSError('injected floor write failure')
+ return write(path,body,*a,**k)
+def fs(path):
+ if path==floor.parent and fault=='floor-sync' and floor.exists() and floor.read_text()=='12\\n':
+  raise OSError('injected floor directory sync failure')
+ return sync(path)
+def p(src,dst):
+ if dst.parent.name=='generations' and fault=='publish':raise OSError('injected public generation publication failure')
+ return publish(src,dst)
+m.atomic_write_private=w;m.fsync_dir=fs;m.rename_noreplace=p
+raise SystemExit(m.main(sys.argv[2:]))
+""")
+        py=self.shims/"python3"
+        py.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{driver}' \"$@\"\n");py.chmod(0o700)
+        def release(seq,commit):
+            extra=None
+            if tag=="tunnel-client":
+                extra={"build.json":b'{"upstream_version":"v1.0.0"}\n',
+                       "scripts/runit_service.py":helper.read_bytes()}
+            return self._build_signed_component_dir(rel/tag,tag,tag,archive,priv,seq,commit*40,extra)
+        def run(*,fault="",installer=INSTALL):
+            return subprocess.run(["sh",str(installer),"--prefix",str(self.prefix),
+                "--release","wrapper","--skip-upstream",*args],
+                env={**self.env,"S13_COMPONENT_FAULT":fault},
+                capture_output=True,text=True,timeout=45)
+        return release,run,component_root,floor
+
+    def test_s13_floor_write_uncertain_sync_and_exact_retry(self):
+        release,run,root,floor=self._s13_release_fixture()
+        old=release(10,"a");r=run();self.assertEqual(r.returncode,0,r.stderr)
+        entry=self.prefix/"bin/codex-ext";previous=root/"previous"
+        self.assertEqual(entry.read_bytes(),old)
+        self.assertEqual(floor.read_text(),"10\n")
+        before=(os.readlink(root/"current"),os.path.lexists(previous),entry.read_bytes())
+        candidate=release(12,"b")
+        saved={p.name:p.read_bytes() for p in (self.root/"release-s13/codex-ext").iterdir() if p.is_file()}
+        pending=floor.parent/".codex-ext.admission"
+        final=root/"generations/0.1.0-bbbbbbbb"
+        r=run(fault="floor-write");self.assertNotEqual(r.returncode,0);self.assertIn("injected floor write failure",r.stderr)
+        self.assertTrue((pending/"signed/codex-ext-aarch64-linux-android.tar.gz").is_file())
+        self.assertEqual(floor.read_text(),"10\n");self.assertFalse(final.exists())
+        self.assertEqual((os.readlink(root/"current"),os.path.lexists(previous),entry.read_bytes()),before)
+        r=run(fault="floor-sync");self.assertNotEqual(r.returncode,0);self.assertIn("injected floor directory sync failure",r.stderr)
+        self.assertEqual(floor.read_text(),"12\n");self.assertTrue(pending.is_dir());self.assertFalse(final.exists())
+        self.assertEqual((os.readlink(root/"current"),os.path.lexists(previous),entry.read_bytes()),before)
+        release(11,"c");r=run();self.assertNotEqual(r.returncode,0);self.assertIn("rollback rejected",r.stderr)
+        release(12,"d");r=run();self.assertNotEqual(r.returncode,0);self.assertIn("exact retry required",r.stderr)
+        for name,data in saved.items():(self.root/"release-s13/codex-ext"/name).write_bytes(data)
+        r=run(fault="publish");self.assertNotEqual(r.returncode,0);self.assertIn("injected public generation publication failure",r.stderr)
+        self.assertEqual(floor.read_text(),"12\n");self.assertFalse(final.exists());self.assertTrue(pending.is_dir())
+        self.assertEqual((os.readlink(root/"current"),os.path.lexists(previous),entry.read_bytes()),before)
+        r=run();self.assertEqual(r.returncode,0,r.stderr);self.assertFalse(pending.exists())
+        self.assertEqual(entry.read_bytes(),candidate)
+        self.assertEqual(os.readlink(root/"current"),"generations/0.1.0-bbbbbbbb")
+        self.assertEqual(os.readlink(previous),before[0])
+        self.assertEqual(floor.read_text(),"12\n")
+        self.assertTrue((final/"signed/codex-ext-aarch64-linux-android.tar.gz").is_file())
+        r=run();self.assertEqual(r.returncode,0,r.stderr)
+        release(13,"e");r=run();self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(floor.read_text(),"13\n")
+        release(12,"b");r=run();self.assertNotEqual(r.returncode,0);self.assertIn("rollback rejected",r.stderr)
+        self.assertFalse(self.has_lock())
+        print("actual signed floor10 -> write/sync/publish failures leave no public12, durable12 rejects11, equal conflict rejects, exact retry12 and higher13 pass",flush=True)
+
+    def test_s13_held_root_and_missing_equal_proof(self):
+        import fcntl
+        release,run,root,floor=self._s13_release_fixture()
+        release(10,"a");r=run();self.assertEqual(r.returncode,0,r.stderr)
+        entry=self.prefix/"bin/codex-ext"
+        before=(os.readlink(root/"current"),entry.read_bytes(),floor.read_bytes())
+        release(12,"b")
+        with (root/".activation.lock").open("r+b") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            r=run();self.assertNotEqual(r.returncode,0);self.assertIn("another activation",r.stderr)
+            self.assertEqual((os.readlink(root/"current"),entry.read_bytes(),floor.read_bytes()),before)
+        self.assertFalse((root/"generations/0.1.0-bbbbbbbb").exists())
+        # Missing authenticated identity at an already durable sequence.
+        floor.write_text("12\n")
+        r=run();self.assertNotEqual(r.returncode,0);self.assertIn("missing equal-sequence",r.stderr)
+        self.assertEqual((os.readlink(root/"current"),entry.read_bytes()),before[:2])
+        self.assertFalse((root/"generations/0.1.0-bbbbbbbb").exists())
+
+    def test_s13_legacy_lagging_floor_and_public_prefix_proof(self):
+        release,run,root,floor=self._s13_release_fixture()
+        old=release(10,"a");r=run();self.assertEqual(r.returncode,0,r.stderr)
+        new=release(12,"b");r=run();self.assertEqual(r.returncode,0,r.stderr)
+        entry=self.prefix/"bin/codex-ext"
+        final=root/"generations/0.1.0-bbbbbbbb"
+        # Original old writer could publish the prefix before updating
+        # selected/current or the numeric floor. Exact actual public bytes.
+        (root/"current").unlink();(root/"current").symlink_to("generations/0.1.0-aaaaaaaa")
+        (root/"previous").unlink()
+        floor.write_text("10\n")
+        self.assertEqual(entry.read_bytes(),new)
+        release(11,"c");r=run();self.assertNotEqual(r.returncode,0);self.assertIn("rollback rejected",r.stderr)
+        self.assertEqual(floor.read_text(),"12\n")
+        self.assertEqual(entry.read_bytes(),new)
+        self.assertFalse((root/"generations/0.1.0-cccccccc").exists())
+        # An ambiguous/tampered prefix is not authenticated provenance.
+        entry.write_bytes(b"ambiguous-public")
+        release(13,"d");r=run();self.assertNotEqual(r.returncode,0);self.assertIn("ambiguous codex-ext public entry",r.stderr)
+        self.assertEqual(floor.read_text(),"12\n")
+        self.assertFalse((root/"generations/0.1.0-dddddddd").exists())
+
+    def test_s13_legacy_archive_reattest_exact_not_local_sums(self):
+        release,run,root,floor=self._s13_release_fixture()
+        old=release(10,"a");r=run();self.assertEqual(r.returncode,0,r.stderr)
+        final=root/"generations/0.1.0-aaaaaaaa"
+        archive=final/"signed/codex-ext-aarch64-linux-android.tar.gz"
+        archive.unlink();floor.write_text("9\n")
+        r=run();self.assertEqual(r.returncode,0,r.stderr)
+        self.assertTrue(archive.is_file());self.assertEqual(floor.read_text(),"10\n")
+        self.assertEqual((self.prefix/"bin/codex-ext").read_bytes(),old)
+        archive.unlink()
+        (final/"bin/codex-ext").write_bytes(b"forged")
+        (final/"codex-ext").write_bytes(b"forged")
+        (final/"SHA256SUMS").write_text(hashlib.sha256(b"forged").hexdigest()+"  bin/codex-ext\n")
+        floor.write_text("9\n")
+        r=run();self.assertNotEqual(r.returncode,0)
+        self.assertEqual(floor.read_text(),"9\n")
+        self.assertFalse(archive.exists())
+
+    def test_s13_unknown_root_and_remote_no_helper_private_stage_only(self):
+        release,run,root,floor=self._s13_release_fixture()
+        release(10,"a")
+        # Actual non-checkout installer with no authenticated staged tunnel helper.
+        remote=self.root/"remote-install.sh";shutil.copyfile(INSTALL,remote)
+        r=run(installer=remote);self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn("private verified stage",r.stdout)
+        self.assertFalse(root.exists());self.assertFalse(floor.exists())
+        self.assertFalse((self.prefix/"bin/codex-ext").exists())
+        staged=list(floor.parent.glob(".codex-ext.unselected.*"));self.assertEqual(len(staged),1)
+        self.assertTrue((staged[0]/"signed/codex-ext-aarch64-linux-android.tar.gz").is_file())
+        # An actual pre-existing empty root is not a first creator proof.
+        root.mkdir(parents=True,mode=0o700)
+        r=run();self.assertEqual(r.returncode,0,r.stderr);self.assertIn("selection pending",r.stdout)
+        self.assertEqual(floor.read_text(),"10\n")
+        self.assertFalse(os.path.lexists(root/"current"))
+        self.assertFalse((self.prefix/"bin/codex-ext").exists())
+        self.assertTrue((root/"generations/0.1.0-aaaaaaaa").is_dir())
+
+    def test_s13_tunnel_remote_verified_helper_and_watched_no_services(self):
+        release,run,root,floor=self._s13_release_fixture("tunnel-client")
+        release(10,"a")
+        remote=self.root/"remote-install.sh";shutil.copyfile(INSTALL,remote)
+        r=run(installer=remote);self.assertEqual(r.returncode,0,r.stderr)
+        before=os.readlink(root/"current")
+        self.assertEqual(before,"generations/v1.0.0-aaaaaaaa")
+        helper=root/"current/scripts/runit_service.py"
+        # Actual signed worker admission and canonical UDS companion
+        # enrollment; no native watcher in this particular fixture.
+        import sys
+        rel=self.root/"release-s13/termux-mcp"
+        archive="termux-shell-mcp-aarch64-linux-android.tar.gz"
+        self._build_signed_component_dir(rel,"termux-mcp","termux-shell-mcp",archive,
+            self.root/"s13-private.pem",10,"c"*40)
+        worker_install=self._run_release_install("--components","termux-shell-mcp","--no-services","--no-setup")
+        self.assertEqual(worker_install.returncode,0,worker_install.stderr)
+        worker="termux-shell-mcp"
+        socket=self.home/".local/state/codex/services"/worker/"mcp.sock"
+        prefix_args=[sys.executable,str(helper),"--home",str(self.home),"--prefix",str(self.prefix)]
+        worker_enroll=subprocess.run([*prefix_args,"--component","mcp/termux-shell","--binary",worker,
+            "--service",worker,"enroll","--arg","--unix-socket","--arg",str(socket)],
+            capture_output=True,text=True,timeout=15)
+        self.assertEqual(worker_enroll.returncode,0,worker_enroll.stderr)
+        svc="termux-shell-tunnel"
+        config=self.home/".config/codex/tunnels/termux-shell.yaml"
+        config.parent.mkdir(parents=True,mode=0o700)
+        config.write_text('mcp:\n  server_urls:\n    - channel: main\n      unix_socket: "'+str(socket)+'"\n')
+        config.chmod(0o600)
+        proc=subprocess.run([*prefix_args,
+            "--component","transport/tunnel-client","--binary","tunnel-client","--service",svc,
+            "enroll","--arg","run","--arg","--config","--arg",str(config)],
+            capture_output=True,text=True,timeout=15)
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        service=self.prefix/"var/service"/svc
+        run_script=(service/"run").read_bytes()
+        (service/"down").write_bytes(b"operator-down\n")
+        mark=(service/"down").stat().st_ino
+        release(12,"b");r=run(installer=remote);self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn("selection pending",r.stdout)
+        self.assertEqual(os.readlink(root/"current"),before)
+        self.assertFalse(os.path.lexists(root/"previous"))
+        self.assertEqual((service/"run").read_bytes(),run_script)
+        self.assertEqual((service/"down").stat().st_ino,mark)
+        self.assertEqual(floor.read_text(),"12\n")
+        self.assertTrue((root/"generations/v1.0.0-bbbbbbbb").is_dir())
+
     def test_i18_full_component_signed_install_and_rollback_rejection(self):
         rel = self.root / "release-all"
         priv = self.root / "rel.priv.pem"

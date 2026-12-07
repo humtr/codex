@@ -1006,38 +1006,19 @@ ensure_component_verify_key() {
   fi
 }
 
-publish_generation_link() (
-  l_path=$1 l_target=$2
-  l_tmp="$(dirname -- "$l_path")/.$(basename -- "$l_path").tmp.$$"
-  rm -f "$l_tmp"
-  ln -s "$l_target" "$l_tmp"
-  # -T is supported by Termux coreutils; never unlink the active link first.
-  mv -Tf "$l_tmp" "$l_path" || { rm -f "$l_tmp"; fail "cannot publish $l_path"; }
-  install_sync "$(dirname -- "$l_path")"
-)
-
-update_generation_links() {
-  u_root=$1 u_gen=$2
-  mkdir -p "$u_root/generations"
-  chmod 0700 "$u_root" "$u_root/generations"
-  u_prev=$(readlink "$u_root/current" 2>/dev/null || :)
-  if [ -n "$u_prev" ] && [ "$u_prev" != "generations/$u_gen" ]; then
-    publish_generation_link "$u_root/previous" "$u_prev"
-  fi
-  publish_generation_link "$u_root/current" "generations/$u_gen"
-}
-
+# The compatible helper is either the reviewed checkout beside this
+# installer, or the exact verified tunnel bundle of this invocation.
+# Never bootstrap trust from a selected, locally editable extracted helper.
+component_helper=''
 find_runit_service_script() {
-  # An explicitly invoked checkout ships the matching supervisor source.
-  # Remote/stdin installers use the helper from the selected tunnel bundle.
   if [ -n "$script_dir" ] && [ -f "$script_dir/scripts/runit_service.py" ] &&
      [ ! -L "$script_dir/scripts/runit_service.py" ]; then
     printf '%s\n' "$script_dir/scripts/runit_service.py"
     return 0
   fi
-  r_installed="$HOME/.local/lib/codex/transport/tunnel-client/current/scripts/runit_service.py"
-  if [ -f "$r_installed" ] && [ ! -L "$r_installed" ]; then
-    printf '%s\n' "$r_installed"
+  if [ -n "$component_helper" ] && [ -f "$component_helper" ] &&
+     [ ! -L "$component_helper" ]; then
+    printf '%s\n' "$component_helper"
     return 0
   fi
   return 1
@@ -1053,18 +1034,6 @@ component_specs() {
     *) fail "unsupported component: $c_tag" ;;
   esac
   printf '%s:%s\n' "$c_path" "$c_version"
-}
-
-tunnel_client_updated=0
-
-install_atomic_prefix_binary() {
-  i_src=$1
-  i_name=$2
-  i_tmp="$dest_dir/.${i_name}.tmp.$$"
-  rm -f "$i_tmp"
-  cp "$i_src" "$i_tmp"
-  chmod 0755 "$i_tmp"
-  publish_install_file "$i_tmp" "$dest_dir/$i_name"
 }
 
 run_runit_service_action() {
@@ -1159,12 +1128,7 @@ component_matches() {
 
 enroll_direct_service() {
   ed_service=$1; shift
-  if [ ! -d "$prefix/var/service/$ed_service" ]; then
-    if [ ! -L "$ac_root/current" ]; then
-      update_generation_links "$ac_root" "$ac_gen"
-    fi
-    component_action "$ed_service" enroll "$@"
-  fi
+  component_action "$ed_service" enroll --selected-version "$ac_gen" "$@"
 }
 
 yaml_uses_mcp_unix_socket() {
@@ -1202,58 +1166,23 @@ PY
 
 activate_component_service() {
   ac_tag=$1 ac_comp=$2 ac_bin=$3 ac_root=$4 ac_gen=$5
-  if [ "$no_services" -eq 1 ] || [ ! -x /system/bin/linker64 ]; then
-    if [ ! -L "$ac_root/current" ] || [ "$ac_tag" = tunnel-client ]; then
-      update_generation_links "$ac_root" "$ac_gen"
-    else
-      note "staged $ac_tag ($ac_gen); preserved existing live link under $ac_root/current"
-    fi
+  # Admission already ran under the existing root owner. No service
+  # operation for no-services, absent tools, or an unselected stage.
+  if [ "$no_services" -eq 1 ] || [ ! -x /system/bin/linker64 ] ||
+     [ "${ic_selected:-no}" != yes ]; then
     return 0
   fi
   ac_py=$(find_tool python3 || :)
   ac_sv=$(find_tool sv || :)
   ac_script=$(find_runit_service_script || :)
   if [ -z "$ac_py" ] || [ -z "$ac_sv" ] || [ -z "$ac_script" ]; then
-    if [ ! -L "$ac_root/current" ] || [ "$ac_tag" = tunnel-client ]; then
-      update_generation_links "$ac_root" "$ac_gen"
-    fi
-    note "staged $ac_tag ($ac_gen); install python and termux-services to supervise runit service"
+    note "admitted $ac_tag ($ac_gen); no service enrollment (prerequisites missing)"
     return 0
   fi
-
-  if [ "$ac_tag" = tunnel-client ]; then
-    ac_t_primary=''
-    ac_t_need=0
-    set --
-    for ac_tsvc in termux-shell-tunnel termux-codex-tunnel termux-chatgpt-tunnel; do
-      if [ -f "$prefix/var/service/$ac_tsvc/run" ]; then
-        if [ -z "$ac_t_primary" ]; then
-          ac_t_primary=$ac_tsvc
-        else
-          set -- "$@" --companion-service "$ac_tsvc"
-        fi
-        if ! component_matches "$ac_tsvc"; then
-          ac_t_need=1
-        fi
-      fi
-    done
-    if [ -z "$ac_t_primary" ]; then
-      update_generation_links "$ac_root" "$ac_gen"
-    elif [ "$ac_t_need" -eq 1 ]; then
-      component_action "$ac_t_primary" "$@" activate "$ac_gen"
-    fi
-    return 0
-  fi
-
   case $ac_tag in
+    tunnel-client|codex-ext) return 0 ;;
     chatgpt-provider)
-      if ! component_matches chatgpt-provider; then
-        component_action chatgpt-provider activate "$ac_gen" --require-provider-reader-guard \
-          --readiness-cmd 'curl -fsS http://127.0.0.1:4319/healthz'
-      fi
-      if [ ! -d "$prefix/var/service/chatgpt-provider" ]; then
-        component_action chatgpt-provider enroll --arg serve
-      fi
+      enroll_direct_service chatgpt-provider --arg serve
       return 0 ;;
     termux-shell-mcp|termux-codex-mcp|termux-chatgpt-mcp) ;;
     *) fail "unsupported service component: $ac_tag" ;;
@@ -1262,40 +1191,24 @@ activate_component_service() {
   ac_yaml="$HOME/.config/codex/tunnels/$ac_short.yaml"
   ac_svc="$ac_short-tunnel"
   if [ ! -f "$ac_yaml" ]; then
-    update_generation_links "$ac_root" "$ac_gen"
-    note "staged $ac_tag ($ac_gen); tunnel config missing ($ac_yaml)"
+    note "admitted $ac_tag ($ac_gen); tunnel config missing"
     return 0
   fi
+  # Existing helper enrollment verifies actual complete selected roots and
+  # atomically publishes a new name, or reads back identical existing
+  # registration. It cannot adopt hidden or overwrite live scripts.
   if yaml_uses_mcp_unix_socket "$ac_yaml"; then
     ac_mcp_svc="$ac_short-mcp"
     ac_sock="$HOME/.local/state/codex/services/$ac_mcp_svc/mcp.sock"
     enroll_direct_service "$ac_mcp_svc" --arg --unix-socket --arg "$ac_sock"
-    if ! component_matches "$ac_mcp_svc"; then
-      component_action "$ac_mcp_svc" activate "$ac_gen"
-    fi
     if [ -L "$HOME/.local/lib/codex/transport/tunnel-client/current" ]; then
-      ac_tgen=$(basename -- "$(readlink "$HOME/.local/lib/codex/transport/tunnel-client/current")")
-      if [ ! -d "$prefix/var/service/$ac_svc" ]; then
-        run_runit_service_action "$ac_py" "$ac_script" --component transport/tunnel-client \
-          --binary tunnel-client --service "$ac_svc" enroll --arg run --arg --config --arg "$ac_yaml" >/dev/null
-      fi
-      if [ "$tunnel_client_updated" -eq 1 ] ||
-         ! service_matches_target "$ac_py" "$ac_script" transport/tunnel-client tunnel-client "$ac_svc" "$ac_tgen"; then
-        run_runit_service_action "$ac_py" "$ac_script" --component transport/tunnel-client \
-          --binary tunnel-client --service "$ac_svc" activate "$ac_tgen" >/dev/null
-      fi
+      run_runit_service_action "$ac_py" "$ac_script" --component transport/tunnel-client \
+        --binary tunnel-client --service "$ac_svc" enroll --selected-version "$(basename -- "$(readlink "$HOME/.local/lib/codex/transport/tunnel-client/current")")" \
+        --arg run --arg --config --arg "$ac_yaml" >/dev/null
     fi
-    return 0
-  fi
-  set -- --runner-component transport/tunnel-client --runner-binary tunnel-client
-  if [ ! -d "$prefix/var/service/$ac_svc" ]; then
-    update_generation_links "$ac_root" "$ac_gen"
-    component_action "$ac_svc" "$@" enroll --arg run --arg --config --arg "$ac_yaml" \
-      --arg --mcp.stdio-send-initialized-notification
-  fi
-  if [ "$tunnel_client_updated" -eq 1 ] ||
-     ! component_matches "$ac_svc" transport/tunnel-client tunnel-client; then
-    component_action "$ac_svc" "$@" activate "$ac_gen"
+  elif [ -L "$HOME/.local/lib/codex/transport/tunnel-client/current" ]; then
+    component_action "$ac_svc" --runner-component transport/tunnel-client --runner-binary tunnel-client \
+      enroll --selected-version "$ac_gen" --arg run --arg --config --arg "$ac_yaml" --arg --mcp.stdio-send-initialized-notification
   fi
 }
 
@@ -1389,95 +1302,74 @@ install_signed_component() {
     ic_gen="$ic_gen-$ic_seq"
   fi
   ic_root="$HOME/.local/lib/codex/$ic_comp"
-  ic_gen_dir="$ic_root/generations/$ic_gen"
-  mkdir -p "$ic_root/generations"
-  chmod 0700 "$ic_root" "$ic_root/generations"
-
-  ic_new_bin_sha=$(sha256_hex "$ic_work/extract/bin/$ic_bin")
-  ic_cur_bin_sha=$(digest_or_none "$ic_root/current/$ic_bin")
-  if [ "$ic_tag" = 'tunnel-client' ] && [ "$ic_new_bin_sha" != "$ic_cur_bin_sha" ]; then
-    tunnel_client_updated=1
+  ic_source="$ic_work/candidate"
+  mkdir -m 0700 "$ic_source" "$ic_source/signed"
+  cp -R "$ic_work/extract/." "$ic_source/"
+  cp "$ic_work/extract/bin/$ic_bin" "$ic_source/$ic_bin"
+  cp "$ic_sums" "$ic_sig" "$ic_source/signed/"
+  # Normalize the verifier filename independently of the caller's path.
+  cp "$component_verify_key_path" "$ic_source/signed/release-public-key.pem"
+  cp "$ic_tb" "$ic_source/signed/$ic_asset"
+  if [ -f "$ic_tb_sha" ]; then cp "$ic_tb_sha" "$ic_source/signed/"; fi
+  chmod 0700 "$ic_source" "$ic_source/bin" "$ic_source/signed" "$ic_source/bin/$ic_bin" "$ic_source/$ic_bin"
+  chmod 0600 "$ic_source/signed/"* "$ic_source/SHA256SUMS"
+  if [ -d "$ic_source/scripts" ]; then
+    chmod 0700 "$ic_source/scripts"
+    chmod 0755 "$ic_source/scripts/"*
   fi
-
-  if [ -e "$ic_gen_dir" ] || [ -L "$ic_gen_dir" ]; then
-    if ! { [ -d "$ic_gen_dir" ] && [ ! -L "$ic_gen_dir" ]; }; then
-      fail "generation path is not a real directory: $ic_gen_dir"
-    fi
-    if ! { [ -d "$ic_gen_dir/signed" ] && [ ! -L "$ic_gen_dir/signed" ] &&
-      matches_regular_file "$ic_gen_dir/bin/$ic_bin" "$ic_work/extract/bin/$ic_bin" &&
-      [ -x "$ic_gen_dir/$ic_bin" ] &&
-      matches_regular_file "$ic_gen_dir/$ic_bin" "$ic_work/extract/bin/$ic_bin" &&
-      matches_regular_file "$ic_gen_dir/SHA256SUMS" "$ic_work/extract/SHA256SUMS" &&
-      matches_regular_file "$ic_gen_dir/signed/SHA256SUMS" "$ic_sums" &&
-      matches_regular_file "$ic_gen_dir/signed/SHA256SUMS.sig" "$ic_sig"; }; then
-      fail "immutable generation identity conflict; refusing to replace $ic_gen_dir"
-    fi
-    verify_bundle_checksums "$ic_gen_dir" "$ic_work/extract/SHA256SUMS"
-    ic_key="$ic_gen_dir/signed/release-public-key.pem"
-    if [ -e "$ic_key" ] || [ -L "$ic_key" ]; then
-      require_regular_file "$ic_key" 'generation release public key'
-      cmp -s "$ic_key" "$component_verify_key_path" ||
-        fail "immutable generation public key conflict; refusing to reuse $ic_gen_dir"
-    else
-      ic_key_tmp="$ic_gen_dir/signed/.release-public-key.pem.tmp.$$"
-      if [ -e "$ic_key_tmp" ] || [ -L "$ic_key_tmp" ]; then
-        fail "generation public key staging collision: $ic_key_tmp"
+  if [ -d "$ic_source/host" ]; then
+    chmod 0700 "$ic_source/host"
+    chmod 0600 "$ic_source/host/"*
+    [ ! -f "$ic_source/host/manager.py" ] || chmod 0700 "$ic_source/host/manager.py"
+  fi
+  if [ "$ic_tag" = tunnel-client ]; then
+    component_helper="$ic_source/scripts/runit_service.py"
+    verify_sha256_file "$component_helper" "$ic_work/extract/SHA256SUMS" scripts/runit_service.py
+  fi
+  ic_py=$(find_tool python3 || :)
+  ic_helper=$(find_runit_service_script || :)
+  if [ -z "$ic_py" ] || [ -z "$ic_helper" ]; then
+    # Preserve the exact private verified bytes, but do not create a public
+    # root or mutate a floor/link/entry without the compatible owner.
+    ic_private="$HOME/.local/share/codex/components"
+    mkdir -p "$ic_private"
+    ic_hold="$ic_private/.$ic_tag.unselected.$ic_seq.$$"
+    mkdir -m 0700 "$ic_hold" || fail "private staging collision"
+    cp -R "$ic_source/." "$ic_hold/"
+    find "$ic_hold" -type f -exec sync {} + || fail "cannot sync private stage"
+    find "$ic_hold" -depth -type d -exec sync {} + || fail "cannot sync private stage directories"
+    install_sync "$ic_private"
+    note "private verified stage $ic_hold; not admitted or selected (compatible helper unavailable)"
+    return 0
+  fi
+  case $ic_tag in
+    tunnel-client) ic_service=termux-shell-tunnel ;;
+    *) ic_service=$ic_tag ;;
+  esac
+  # Direct synchronous child of the existing installer owner (not a
+  # subshell-held lock and not an authority boolean). The helper validates
+  # the existing committed installer receipt and takes all affected roots.
+  "$ic_py" "$ic_helper" --home "$HOME" --prefix "$prefix" --component "$ic_comp" \
+    --binary "$ic_bin" --service "$ic_service" admit-install "$ic_source" > "$ic_work/admission.json" ||
+    fail "signed $ic_tag admission failed; inspect retained evidence"
+  ic_selected=$("$ic_py" -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+if d.get("admitted") is not True or d.get("generation") != sys.argv[2] or d.get("sequence") != int(sys.argv[3]):
+    sys.exit(1)
+print("yes" if d.get("selected") is True else "no")
+' "$ic_work/admission.json" "$ic_gen" "$ic_seq") || fail "component admission readback mismatch"
+  if [ "$ic_selected" = yes ]; then
+    note "admitted and selected $ic_tag generation $ic_gen (sequence $ic_seq); not a running receipt"
+    if [ "$ic_tag" != codex-ext ]; then
+      activate_component_service "$ic_tag" "$ic_comp" "$ic_bin" "$ic_root" "$ic_gen"
+      if [ "$ic_tag" = chatgpt-provider ]; then
+        ensure_chatgpt_profile_config "$ic_root/generations/$ic_gen/bin/chatgpt-provider"
       fi
-      cp "$component_verify_key_path" "$ic_key_tmp"
-      chmod 0600 "$ic_key_tmp"
-      publish_install_file "$ic_key_tmp" "$ic_key"
     fi
   else
-    ic_stage="$ic_root/generations/.${ic_gen}.stage.$$"
-    if [ -e "$ic_stage" ] || [ -L "$ic_stage" ]; then
-      fail "generation staging collision: $ic_stage"
-    fi
-    mkdir -p "$ic_stage/signed"
-    cp -R "$ic_work/extract/." "$ic_stage/"
-    cp "$ic_work/extract/bin/$ic_bin" "$ic_stage/$ic_bin"
-    cp "$ic_sums" "$ic_sig" "$ic_stage/signed/"
-    cp "$component_verify_key_path" "$ic_stage/signed/release-public-key.pem"
-    if [ -f "$ic_tb_sha" ]; then
-      cp "$ic_tb_sha" "$ic_stage/signed/"
-    fi
-    chmod 0700 "$ic_stage" "$ic_stage/bin" "$ic_stage/signed" "$ic_stage/bin/$ic_bin" "$ic_stage/$ic_bin"
-    chmod 0600 "$ic_stage/signed/"*
-    chmod 0600 "$ic_stage/SHA256SUMS"
-    if [ -d "$ic_stage/scripts" ]; then
-      chmod 0700 "$ic_stage/scripts"
-      chmod 0755 "$ic_stage/scripts/"* 2>/dev/null || :
-    fi
-    if [ -d "$ic_stage/host" ]; then
-      chmod 0700 "$ic_stage/host"
-      chmod 0600 "$ic_stage/host/"* 2>/dev/null || :
-      if [ -f "$ic_stage/host/manager.py" ]; then
-        chmod 0700 "$ic_stage/host/manager.py"
-      fi
-    fi
-    install_sync "$ic_stage/$ic_bin"
-    install_sync "$ic_stage"
-    mv "$ic_stage" "$ic_gen_dir" || fail "cannot publish immutable generation $ic_gen_dir"
-    install_sync "$ic_root/generations"
+    note "admitted $ic_tag generation $ic_gen (sequence $ic_seq); selection pending"
   fi
-
-  if [ "$ic_tag" = 'codex-ext' ]; then
-    install_atomic_prefix_binary "$ic_gen_dir/bin/codex-ext" codex-ext
-    publish_generation_link "$dest_dir/cdx" codex-ext
-    update_generation_links "$ic_root" "$ic_gen"
-  else
-    activate_component_service "$ic_tag" "$ic_comp" "$ic_bin" "$ic_root" "$ic_gen"
-    if [ "$ic_tag" = 'chatgpt-provider' ]; then
-      ensure_chatgpt_profile_config "$ic_gen_dir/bin/chatgpt-provider"
-    fi
-  fi
-
-  mkdir -p "$ic_seq_dir"
-  chmod 0700 "$ic_seq_dir"
-  ic_seq_tmp="$ic_seq_dir/.${ic_tag}.sequence.tmp.$$"
-  printf '%s\n' "$ic_seq" > "$ic_seq_tmp"
-  chmod 0600 "$ic_seq_tmp"
-  publish_install_file "$ic_seq_tmp" "$ic_seq_file"
-  note "installed $ic_tag generation $ic_gen (sequence $ic_seq)"
 }
 
 tty_available() {
@@ -1694,10 +1586,7 @@ mcp:
 EOF
     chmod 0600 "$st_ytmp"
     publish_install_file "$st_ytmp" "$st_yaml"
-    if [ "$no_services" -eq 0 ] && [ -L "$HOME/.local/lib/codex/$st_comp/current" ]; then
-      st_cur_ver=$(basename -- "$(readlink "$HOME/.local/lib/codex/$st_comp/current")")
-      activate_component_service "$st_tag" "$st_comp" "$st_bin" "$HOME/.local/lib/codex/$st_comp" "$st_cur_ver" || :
-    fi
+    note "configured $st_n; explicit verified enrollment is separate from setup"
   done
   st_api_key=''
 }
@@ -1722,8 +1611,11 @@ maybe_run_components_and_setup() {
   fi
 
   if [ -n "$mr_list" ]; then
+    case " $mr_list " in
+      *" tunnel-client "*) install_signed_component tunnel-client ;;
+    esac
     for mr_tag in $mr_list; do
-      install_signed_component "$mr_tag"
+      [ "$mr_tag" = tunnel-client ] || install_signed_component "$mr_tag"
     done
   fi
 

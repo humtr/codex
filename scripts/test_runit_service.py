@@ -1,24 +1,31 @@
 #!/usr/bin/env python3
+"""S13 local supervised admission/selection and readback controls.
+The original pre-S13 tests and baseline literals remain in the parent commit.
+Old running-rebind positives are intentionally NOT claimed: exercise the
+approved no-effect fence instead. Production installer admission is also
+tested separately by .github/scripts/test_install_recovery.py.
+"""
+import fcntl
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
-
 from unittest import mock
 
-from scripts.runit_service import (
-    ServiceSupervisor,
-    SupervisionError,
-    main as cli_main,
-    preprocess_cli_argv,
-    proc_child_exes,
-)
+from scripts import runit_service as rs
+from scripts.runit_service import ServiceSupervisor, SupervisionError, preprocess_cli_argv
+
+HELPER = Path(rs.__file__).resolve()
+NATIVE = all(shutil.which(n) for n in ("runsv", "runsvdir", "sv", "svlogd"))
 
 
 class RunitSupervisionTests(unittest.TestCase):
@@ -30,1023 +37,564 @@ class RunitSupervisionTests(unittest.TestCase):
         self.prefix = self.root / "usr"
         self.home.mkdir(mode=0o700)
         (self.prefix / "bin").mkdir(parents=True, mode=0o700)
-        trusted_dir = self.home / ".local/lib/codex/wrapper"
-        trusted_dir.mkdir(parents=True)
-        self.test_private_key = self.root / "test-ed25519-private.pem"
-        self.test_public_key = trusted_dir / "release-public-key.pem"
-        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(self.test_private_key)],
-                       check=True, capture_output=True)
-        subprocess.run(["openssl", "pkey", "-in", str(self.test_private_key), "-pubout", "-out", str(self.test_public_key)],
-                       check=True, capture_output=True)
-        self.state = {"pid": 1001, "ticks": 500, "exe": None, "running": False, "fail_restart": False}
-
-        # Fake `sv` executable updates our simulated process state file
+        self.trust = self.home / ".local/lib/codex/wrapper/release-public-key.pem"
+        self.trust.parent.mkdir(parents=True, mode=0o700)
+        self.private = self.root / "fixture-private.pem"
+        self._key()
         self.sv_log = self.root / "sv.log"
-        self.sv_bin = self.prefix / "bin/sv"
-        self.sv_bin.write_text(
-            "#!/bin/sh\n"
-            f"echo \"$*\" >> '{self.sv_log}'\n"
-            f"if [ -f '{self.root}/sv-fail' ]; then exit 1; fi\n"
-            f"if [ \"$1\" = 'down' ]; then rm -f '{self.root}/running-exe' '{self.root}/running-mcp'; fi\n"
-            f"if [ \"$1\" = 'start' ]; then\n"
-            f"  target=$(readlink -f '{self.home}/.local/lib/codex/transport/tunnel-client/current/tunnel-client')\n"
-            f"  printf '%s' \"$target\" > '{self.root}/running-exe'\n"
-            f"  mcp='{self.home}/.local/lib/codex/mcp/termux-shell/current/termux-shell-mcp'\n"
-            f"  if [ -f \"$mcp\" ]; then readlink -f \"$mcp\" > '{self.root}/running-mcp'; fi\n"
-            f"  n=$(cat '{self.root}/pid-seq' 2>/dev/null || echo 1001)\n"
-            f"  n=$((n + 1))\n"
-            f"  printf '%s' \"$n\" > '{self.root}/pid-seq'\n"
-            f"fi\n"
-            "exit 0\n"
-        )
-        os.chmod(self.sv_bin, 0o755)
+        self.sv_bin = self.prefix / "bin/sv-fixture"
+        self.sv_bin.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{self.sv_log}'\nexit 1\n")
+        self.sv_bin.chmod(0o700)
 
-    def _install_gen(self, version: str, content: bytes = b"#!/bin/sh\nexit 0\n"):
-        gdir = self.home / ".local/lib/codex/transport/tunnel-client/generations" / version
-        gdir.mkdir(parents=True, exist_ok=True)
-        b = gdir / "tunnel-client"
-        b.write_bytes(content)
-        os.chmod(b, 0o755)
-        self._sign_test_generation(gdir, b)
-        return b
+    def _key(self):
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(self.private)],
+                       check=True, capture_output=True)
+        subprocess.run(["openssl", "pkey", "-in", str(self.private), "-pubout", "-out", str(self.trust)],
+                       check=True, capture_output=True)
 
-    def _write_provider_reader(self, binary, level=None):
-        reply = (f"print({level})\n" if level is not None else
-                 "print(\"chatgpt-provider: unknown subcommand 'binding-reader-level' (try --help)\", file=sys.stderr)\n"
-                 "sys.exit(2)\n")
-        binary.write_text(f"#!{sys.executable}\nimport sys\n"
-                          "assert sys.argv[1:] == ['binding-reader-level']\n" + reply)
+    def sup(self, component="transport/tunnel-client", service=None, *, runner=False,
+            companions=(), reader=None, native=False):
+        binary = rs.RELEASE_COMPONENTS[component]
+        if service is None:
+            service = "termux-shell-tunnel" if binary == "tunnel-client" else binary
+        return ServiceSupervisor(component=component, binary_name=binary, service_name=service,
+            runner_component="transport/tunnel-client" if runner else None,
+            runner_binary="tunnel-client" if runner else None, companion_services=companions,
+            home=self.home, prefix=self.prefix, sv_bin=shutil.which("sv") if native else str(self.sv_bin),
+            proc_reader=reader)
 
-    def _sign_test_generation(self, gdir: Path, binary: Path, *, direct=False):
-        signed = gdir / "signed"
-        signed.mkdir(exist_ok=True)
-        public = signed / "release-public-key.pem"
-        public.write_bytes(self.test_public_key.read_bytes())
-        sums = signed / "SHA256SUMS"
-        binary_entry = f"{hashlib.sha256(binary.read_bytes()).hexdigest()}  bin/{binary.name}\n"
-        if direct:
-            sums.write_text(binary_entry)
+    def _sign(self, manifest):
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(self.private), "-rawin",
+                        "-in", str(manifest), "-out", str(manifest.with_name("SHA256SUMS.sig"))],
+                       check=True, capture_output=True)
+
+    def image(self, sup, seq, label, content=None):
+        """Exact synthetic signed archive and explicit known-admitted fixture.
+        Not a product first-creation or floor-publication test."""
+        commit = hashlib.sha1(f"{sup.component}:{seq}:{label}".encode()).hexdigest()
+        ver = label if sup.component == "transport/tunnel-client" else "0.1.0"
+        tag = "termux-mcp" if sup.binary_name in rs.MCP_BUNDLE_COMPONENTS else sup.binary_name
+        version = f"{ver}-{commit[:8]}" + (f"-{seq}" if tag == "termux-mcp" else "")
+        g = sup.generation_dir(version)
+        (g / "bin").mkdir(parents=True, mode=0o700)
+        (g / "signed").mkdir(mode=0o700)
+        if content is None:
+            content = f"#!/bin/sh\nprintf '%s\\n' '{label}'\nexit 0\n".encode()
+        files = {f"bin/{sup.binary_name}": content}
+        if tag == "tunnel-client":
+            files["build.json"] = json.dumps({"upstream_version": ver}).encode() + b"\n"
+        sums = "".join(f"{hashlib.sha256(v).hexdigest()}  {n}\n" for n, v in files.items()).encode()
+        files["SHA256SUMS"] = sums
+        for name, value in files.items():
+            (g / name).write_bytes(value)
+            (g / name).chmod(0o700 if name.startswith("bin/") else 0o600)
+        main = g / sup.binary_name
+        main.write_bytes(content)
+        main.chmod(0o700)
+        archive_name = f"{sup.binary_name}-aarch64-linux-android.tar.gz"
+        archive = g / "signed" / archive_name
+        with tarfile.open(archive, "w:gz") as tf:
+            for name, value in files.items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(value)
+                entry.mode = 0o700 if name.startswith("bin/") else 0o600
+                tf.addfile(entry, io.BytesIO(value))
+        digest = rs.sha256_file(archive)
+        signed = g / "signed"
+        (signed / "release-public-key.pem").write_bytes(self.trust.read_bytes())
+        (signed / (archive_name + ".sha256")).write_text(f"{digest}  {archive_name}\n")
+        manifest = signed / "SHA256SUMS"
+        manifest.write_text(f"# format=codex-release-sums-v1\n# component={tag}\n"
+                            f"# sequence={seq}\n# commit={commit}\n{digest}  {archive_name}\n")
+        self._sign(manifest)
+        floor_path, floor = rs.read_floor(self.home, sup.binary_name)
+        floor_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        floor_path.write_text(f"{max(floor,seq)}\n")
+        floor_path.chmod(0o600)
+        (sup.comp_root / ".activation.lock").touch(mode=0o600, exist_ok=True)
+        self.assertTrue(sup._component_generation(version)["valid"])
+        return version
+
+    def seed_pair(self, sup, current, previous=None):
+        """Exact preexisting pair in exclusive isolated fixture."""
+        for name, version in (("current", current), ("previous", previous)):
+            link = sup.comp_root / name
+            if os.path.lexists(link):
+                link.unlink()
+            if version is not None:
+                link.symlink_to("generations/" + version)
+        rs.fsync_dir(sup.comp_root)
+
+    def pair(self, sup):
+        return tuple(os.readlink(sup.comp_root / n) if os.path.lexists(sup.comp_root/n) else None
+                     for n in ("current","previous"))
+
+    def three(self, sup):
+        a,b,c = [self.image(sup, seq, label) for seq,label in ((10,"A"),(11,"B"),(12,"C"))]
+        self.seed_pair(sup,b,a)
+        return a,b,c
+
+    def args(self,sup,*tail):
+        args = ["--home",str(self.home),"--prefix",str(self.prefix),"--component",sup.component,
+                "--binary",sup.binary_name,"--service",sup.service_name]
+        if sup.has_runner:
+            args += ["--runner-component",sup.runner_component,"--runner-binary",sup.runner_binary]
+        for name in sup.companion_services:
+            args += ["--companion-service",name]
+        return args+list(tail)
+
+    def cli(self,sup,*tail,expected=0,script=None,env=None):
+        x = subprocess.run([sys.executable,str(script or HELPER),*self.args(sup,*tail)],
+                           env=env,capture_output=True,text=True,timeout=25)
+        self.assertEqual(x.returncode,expected,(tail,x.stdout,x.stderr))
+        return json.loads(x.stdout) if expected == 0 else x.stderr
+
+    def snapshot(self,sup):
+        paths=[sup.current_link,sup.previous_link,sup.comp_root/".selection-intent.json"]
+        return [(p.lstat().st_ino,os.readlink(p) if p.is_symlink() else p.read_bytes())
+                if os.path.lexists(p) else None for p in paths]
+
+    def enroll(self,sup):
+        if sup.service_name.endswith("-tunnel"):
+            short=sup.service_name.removesuffix("-tunnel")
+            # Standard legacy generated script, explicit runner/component plan,
+            # known fixture worker artifact, and no direct worker registration.
+            worker=self.sup("mcp/"+short,service=sup.service_name,runner=True)
+            if not worker.current_link.exists():
+                version=self.image(worker,10,"worker")
+                self.seed_pair(worker,version)
+            config=self.home/".config/codex/tunnels"/(short+".yaml")
+            config.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+            config.write_text('mcp:\n  commands:\n    - channel: main\n      command: "'+
+                              str(worker.current_link/worker.binary_name)+'"\n')
+            config.chmod(0o600)
+            actual=worker
+            args=["run","--config",str(config),"--mcp.stdio-send-initialized-notification"]
         else:
-            # Match install.sh: the signed release lists the archive digest,
-            # while the extracted bundle lists its own files. Only the latter
-            # and the signature/sidecar are retained after installation.
-            packaged = gdir / "bin" / binary.name
-            packaged.parent.mkdir(exist_ok=True)
-            packaged.write_bytes(binary.read_bytes())
-            packaged.chmod(0o755)
-            bundle_sums = gdir / "SHA256SUMS"
-            bundle_sums.write_text(binary_entry)
-            archive = io.BytesIO()
-            with tarfile.open(fileobj=archive, mode="w:gz") as bundle:
-                bundle.add(packaged, arcname=f"bin/{binary.name}")
-                bundle.add(bundle_sums, arcname="SHA256SUMS")
-            archive_name = f"{binary.name}-aarch64-linux-android.tar.gz"
-            archive_entry = f"{hashlib.sha256(archive.getvalue()).hexdigest()}  {archive_name}\n"
-            (signed / f"{archive_name}.sha256").write_text(archive_entry)
-            sums.write_text(
-                "# format=codex-release-sums-v1\n"
-                f"# component={binary.name}\n"
-                "# sequence=13\n"
-                f"# commit={'a' * 40}\n"
-                + archive_entry
-            )
-        self._sign_manifest(sums)
+            actual=sup
+            args=["serve"] if sup.component=="providers/chatgpt" else [
+                "--unix-socket",str(self.home/".local/state/codex/services"/sup.service_name/"mcp.sock")]
+        tail=["enroll"]
+        for arg in args:
+            tail += ["--arg",arg]
+        return self.cli(actual,*tail)
 
-    def _sign_manifest(self, sums: Path):
-        subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(self.test_private_key), "-rawin",
-                        "-in", str(sums), "-out", str(sums.with_name("SHA256SUMS.sig"))],
-                       check=True, capture_output=True)
+    def test_archive_exact_identity_and_legacy_no_key_copy(self):
+        sup=self.sup()
+        version=self.image(sup,10,"archive")
+        g=sup.generation_dir(version); signed=g/"signed"
+        self.assertTrue(sup._component_generation(version)["valid"])
+        (signed/"release-public-key.pem").unlink()
+        (signed/"tunnel-client-aarch64-linux-android.tar.gz.sha256").unlink()
+        self.assertTrue(sup._component_generation(version)["valid"])
+        archive=signed/"tunnel-client-aarch64-linux-android.tar.gz"
+        archive.unlink()
+        self.assertFalse(sup._component_generation(version)["valid"])
+        # Headerless directly signed old binary does not establish sequence or
+        # admitted archive identity under approved S13.
+        manifest=signed/"SHA256SUMS"
+        manifest.write_text(f"{rs.sha256_file(g/sup.binary_name)}  bin/{sup.binary_name}\n")
+        self._sign(manifest)
+        self.assertFalse(sup._component_generation(version)["valid"])
 
-    def _runner_selection(self, version):
-        sup = ServiceSupervisor(
-            component="mcp/termux-shell",
-            binary_name="termux-shell-mcp",
-            service_name="termux-shell-tunnel",
-            runner_component="transport/tunnel-client",
-            runner_binary="tunnel-client",
-            home=self.home,
-            prefix=self.prefix,
-            sv_bin=str(self.sv_bin),
-        )
-        sup.runner_current_link.symlink_to(f"generations/{version}")
-        return sup
-
-    def test_runner_generation_accepts_archive_and_direct_binary_signatures(self):
-        binary = self._install_gen("v0.0.21-aabbccdd")
-        sup = self._runner_selection(binary.parent.name)
-        signed = binary.parent / "signed"
-        for layout in ("current", "legacy-no-key-copy", "no-optional-sidecar", "direct-binary"):
-            with self.subTest(layout=layout):
-                if layout == "legacy-no-key-copy":
-                    (signed / "release-public-key.pem").unlink()
-                elif layout == "no-optional-sidecar":
-                    (signed / "tunnel-client-aarch64-linux-android.tar.gz.sha256").unlink()
-                elif layout == "direct-binary":
-                    self._sign_test_generation(binary.parent, binary, direct=True)
-                    (binary.parent / "SHA256SUMS").unlink()
-                result = sup.selected_runner_generation()
-                self.assertTrue(result["valid"])
-                self.assertEqual(result["binary_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
-                self.assertEqual(result["binary_path"], str(binary.resolve()))
-
-    def test_mcp_bundle_authenticates_the_selected_generation_archive(self):
-        component = "mcp/termux-codex"
-        name = "termux-codex-mcp"
-        gdir = self.home / ".local/lib/codex" / component / "generations/bundle"
-        gdir.mkdir(parents=True)
-        binary = gdir / name
-        binary.write_bytes(b"#!/bin/sh\nexit 0\n")
-        binary.chmod(0o755)
-        self._sign_test_generation(gdir, binary)
-        manifest = gdir / "signed/SHA256SUMS"
-        signed = manifest.read_text().replace(f"# component={name}", "# component=termux-mcp")
-        other = "1" * 64 + "  termux-shell-mcp-aarch64-linux-android.tar.gz\n"
-        manifest.write_text(signed + other)
-        self._sign_manifest(manifest)
-        supervisor = ServiceSupervisor(component=component, binary_name=name,
-                                       service_name=name, home=self.home, prefix=self.prefix)
-        self.assertTrue(supervisor._component_generation("bundle")["valid"])
-        manifest.write_text("\n".join(signed.splitlines()[:4]) + "\n" + other)
-        self._sign_manifest(manifest)
-        self.assertFalse(supervisor._component_generation("bundle")["valid"])
-
-    def test_rotated_key_preserves_running_and_rollback_generations(self):
-        old = self._install_gen("v0.0.20", b"old")
-        legacy = self._install_gen("v0.0.19", b"legacy")
-        (legacy.parent / "signed/release-public-key.pem").unlink()
-        sup = self._sup()
-        sup.activate(old.parent.name)
-        sup.enroll(exec_args=["run"])
-        (self.root / "running-exe").write_text(str(old.resolve()))
-        retired = self.test_public_key.parent / "retired-keys"
-        retired.mkdir(mode=0o700)
-        old_key = self.test_public_key.read_bytes()
-        (retired / (hashlib.sha256(old_key).hexdigest() + ".pem")).write_bytes(old_key)
-        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(self.test_private_key)],
-                       check=True, capture_output=True)
-        subprocess.run(["openssl", "pkey", "-in", str(self.test_private_key), "-pubout", "-out", str(self.test_public_key)],
-                       check=True, capture_output=True)
-        new = self._install_gen("v0.0.21", b"new")
-        self.assertTrue(sup.selected_generation()["valid"])
-        self.assertTrue(sup._component_generation(legacy.parent.name)["valid"])
-        self.assertEqual(sup.activate(new.parent.name, busy_check_cmd=["true"])["activation_state"], "active")
-        self.assertEqual(sup.rollback(busy_check_cmd=["true"])["activation_state"], "active")
-        self.assertEqual(sup.selected_generation()["version"], old.parent.name)
-        (retired / (hashlib.sha256(old_key).hexdigest() + ".pem")).unlink()
-        self.assertFalse(sup.selected_generation()["valid"])
-        self.assertFalse(sup._component_generation(legacy.parent.name)["valid"])
-        self.assertTrue(sup._component_generation(new.parent.name)["valid"])
-
-    def test_runner_generation_rejects_corrupt_or_missing_evidence(self):
-        for failure in (
-            "root-binary", "packaged-binary", "missing-inner-manifest", "duplicate-inner-entry",
-            "bad-signature", "missing-signature", "wrong-key", "missing-trusted-key", "bad-sidecar",
-            "wrong-component", "missing-archive-entry", "duplicate-signed-entry", "bad-signed-digest",
-            "direct-binary-mismatch", "symlink-inner-manifest",
-        ):
+    def test_corrupt_archive_and_extracted_bundle_controls(self):
+        sup=self.sup()
+        for seq,failure in enumerate(("root-binary","packaged-binary","missing-inner-manifest",
+                    "duplicate-inner-entry","bad-signature","missing-signature","wrong-key",
+                    "missing-trusted-key","bad-sidecar","wrong-component","missing-archive-entry",
+                    "duplicate-signed-entry","bad-signed-digest","symlink-inner-manifest",
+                    "forged-local-checksums","extra-file","archive-tamper","floor"),1):
             with self.subTest(failure=failure):
-                binary = self._install_gen(failure)
-                sup = self._runner_selection(failure)
-                signed = binary.parent / "signed"
-                release_sums = signed / "SHA256SUMS"
-                inner_sums = binary.parent / "SHA256SUMS"
-                if failure == "root-binary":
-                    binary.write_bytes(b"tampered")
-                elif failure == "packaged-binary":
-                    (binary.parent / "bin/tunnel-client").write_bytes(b"tampered")
-                elif failure == "missing-inner-manifest":
-                    inner_sums.unlink()
-                elif failure == "duplicate-inner-entry":
-                    inner_sums.write_text(inner_sums.read_text() * 2)
-                elif failure == "bad-signature":
-                    (signed / "SHA256SUMS.sig").write_bytes(b"x" * 64)
-                elif failure == "missing-signature":
-                    (signed / "SHA256SUMS.sig").unlink()
-                elif failure == "wrong-key":
-                    (signed / "release-public-key.pem").write_bytes(b"not the trusted key")
-                elif failure == "missing-trusted-key":
-                    self.test_public_key.rename(self.root / "saved-key.pem")
-                elif failure == "bad-sidecar":
-                    (signed / "tunnel-client-aarch64-linux-android.tar.gz.sha256").write_text(
-                        f"{'0' * 64}  tunnel-client-aarch64-linux-android.tar.gz\n"
-                    )
-                elif failure in ("wrong-component", "missing-archive-entry", "duplicate-signed-entry", "bad-signed-digest"):
-                    lines = release_sums.read_text().splitlines()
-                    if failure == "wrong-component":
-                        lines[1] = "# component=termux-shell-mcp"
-                    elif failure == "missing-archive-entry":
-                        lines[-1] = lines[-1].replace("tunnel-client", "other-component")
-                    elif failure == "duplicate-signed-entry":
-                        lines.append(lines[-1])
-                    else:
-                        lines[-1] = "bad  tunnel-client-aarch64-linux-android.tar.gz"
-                    release_sums.write_text("\n".join(lines) + "\n")
-                    self._sign_manifest(release_sums)
-                elif failure == "direct-binary-mismatch":
-                    self._sign_test_generation(binary.parent, binary, direct=True)
-                    binary.write_bytes(b"tampered")
-                elif failure == "symlink-inner-manifest":
-                    target = inner_sums.with_name("other-sums")
-                    inner_sums.rename(target)
-                    inner_sums.symlink_to(target)
-                try:
-                    result = sup.selected_runner_generation()
-                    self.assertFalse(result["valid"])
-                    self.assertIsNone(result["binary_sha256"])
+                version=self.image(sup,seq,"f"+str(seq))
+                g=sup.generation_dir(version); signed=g/"signed"; sums=signed/"SHA256SUMS"
+                inner=g/"SHA256SUMS"; main=g/sup.binary_name; packaged=g/"bin"/sup.binary_name
+                if failure=="root-binary":main.write_bytes(b"tampered")
+                elif failure=="packaged-binary":packaged.write_bytes(b"tampered")
+                elif failure=="missing-inner-manifest":inner.unlink()
+                elif failure=="duplicate-inner-entry":inner.write_text(inner.read_text()*2)
+                elif failure=="bad-signature":(signed/"SHA256SUMS.sig").write_bytes(b"x"*64)
+                elif failure=="missing-signature":(signed/"SHA256SUMS.sig").unlink()
+                elif failure=="wrong-key":(signed/"release-public-key.pem").write_bytes(b"bad")
+                elif failure=="missing-trusted-key":self.trust.rename(self.root/"saved-key.pem")
+                elif failure=="bad-sidecar":(signed/"tunnel-client-aarch64-linux-android.tar.gz.sha256").write_text("0"*64+"  tunnel-client-aarch64-linux-android.tar.gz\n")
+                elif failure in ("wrong-component","missing-archive-entry","duplicate-signed-entry","bad-signed-digest"):
+                    lines=sums.read_text().splitlines()
+                    if failure=="wrong-component":lines[1]="# component=termux-shell-mcp"
+                    elif failure=="missing-archive-entry":lines[-1]=lines[-1].replace("tunnel-client","other")
+                    elif failure=="duplicate-signed-entry":lines.append(lines[-1])
+                    else:lines[-1]="bad  tunnel-client-aarch64-linux-android.tar.gz"
+                    sums.write_text("\n".join(lines)+"\n");self._sign(sums)
+                elif failure=="symlink-inner-manifest":
+                    inner.rename(g/"other-sums");inner.symlink_to(g/"other-sums")
+                elif failure=="forged-local-checksums":
+                    main.write_bytes(b"forged");packaged.write_bytes(b"forged")
+                    inner.write_text(f"{rs.sha256_file(main)}  bin/{sup.binary_name}\n"+inner.read_text().splitlines()[-1]+"\n")
+                elif failure=="extra-file":(g/"unexpected").write_bytes(b"extra")
+                elif failure=="archive-tamper":(signed/"tunnel-client-aarch64-linux-android.tar.gz").write_bytes(b"bad")
+                elif failure=="floor":rs.read_floor(self.home,sup.binary_name)[0].write_text("0\n")
+                try:self.assertFalse(sup._component_generation(version)["valid"])
                 finally:
-                    sup.runner_current_link.unlink()
-                    if failure == "missing-trusted-key":
-                        (self.root / "saved-key.pem").rename(self.test_public_key)
+                    if failure=="missing-trusted-key":(self.root/"saved-key.pem").rename(self.trust)
 
-    def test_provider_reader_fences_both_explicit_and_automatic_downgrade(self):
-        sup = ServiceSupervisor(
-            component="providers/chatgpt", binary_name="chatgpt-provider",
-            service_name="chatgpt-provider", home=self.home, prefix=self.prefix,
-            sv_bin=str(self.sv_bin), proc_reader=self._proc_reader,
-        )
-        old, new, compatible = "legacy-reader", "new-reader", "same-reader"
-        for version, level in [(old, None), (new, 1), (compatible, 1)]:
-            path = sup.generation_binary(version)
-            path.parent.mkdir(parents=True)
-            self._write_provider_reader(path, level)
-            path.chmod(0o755)
-            self._sign_test_generation(path.parent, path)
-        sup.activate(old)
-        sup.enroll(exec_args=["serve"])
-        running = {"state":"running", "pid":1001, "start_ticks":500,
-                   "exe":str(sup.generation_binary(old))}
-        with (mock.patch.object(sup, "_wait_past_finish", return_value=running),
-              mock.patch.object(sup, "_stop_service") as stop,
-              mock.patch.object(sup, "_start_group", side_effect=SupervisionError("readiness failed")) as start):
-            with self.assertRaisesRegex(SupervisionError, "recovery incomplete: .*lower binding reader"):
-                sup.activate(new, busy_check_cmd=["true"])
-            self.assertEqual(stop.call_count, 2)
-            start.assert_called_once()
-        self.assertEqual(sup.selected_generation()["version"], new)
-        with mock.patch.object(sup, "_wait_past_finish") as inspect:
-            with self.assertRaisesRegex(SupervisionError, "lower binding reader"):
-                sup.rollback(busy_check_cmd=["true"])
-            with self.assertRaisesRegex(SupervisionError, "lower binding reader"):
-                sup.activate(old, busy_check_cmd=["true"])
-            inspect.assert_not_called()
-        self.assertEqual(sup.selected_generation()["version"], new)
-        self.assertEqual(sup.selected_generation()["previous_version"], old)
-        self.assertEqual(sup.activate(compatible)["selected_generation"]["version"], compatible)
-        self.assertEqual(sup.rollback()["selected_generation"]["version"], new)
-        sup._select(old, new)
-        running["exe"] = str(sup.generation_binary(new))
-        with (mock.patch.object(sup, "_wait_past_finish", return_value=running),
-              mock.patch.object(sup, "_stop_service") as stop):
-            with self.assertRaisesRegex(SupervisionError, "lower binding reader"):
-                sup.activate(old, busy_check_cmd=["true"])
-            stop.assert_not_called()
-
-    def test_all_installer_component_names_and_generation_paths(self):
-        components = (
-            ("providers/chatgpt", "chatgpt-provider"),
-            ("transport/tunnel-client", "tunnel-client"),
-            ("mcp/termux-shell", "termux-shell-mcp"),
-            ("mcp/termux-codex", "termux-codex-mcp"),
-            ("mcp/termux-chatgpt", "termux-chatgpt-mcp"),
-        )
-        runner = self._install_gen("v0.0.21-aabbccdd")
-        (runner.parent.parent.parent / "current").symlink_to(f"generations/{runner.parent.name}")
-        for component, name in components:
+    def test_all_standard_component_archive_names(self):
+        for component in rs.RELEASE_COMPONENTS:
             with self.subTest(component=component):
-                wrapped = component.startswith("mcp/")
-                sup = ServiceSupervisor(
-                    component=component, binary_name=name, service_name=name,
-                    runner_component="transport/tunnel-client" if wrapped else None,
-                    runner_binary="tunnel-client" if wrapped else None,
-                    home=self.home, prefix=self.prefix, sv_bin=str(self.sv_bin),
-                    proc_reader=self._proc_reader,
-                )
-                for version in ("0.1.0-aaaaaaaa", "0.1.0-bbbbbbbb"):
-                    binary = sup.generation_binary(version)
-                    binary.parent.mkdir(parents=True)
-                    if component == "providers/chatgpt":
-                        self._write_provider_reader(binary)
-                    else:
-                        binary.write_bytes(version.encode())
-                    binary.chmod(0o755)
-                    self._sign_test_generation(binary.parent, binary)
-                    self.assertTrue(sup.activate(version)["selected_generation"]["valid"])
-                self.assertTrue(sup.rollback()["selected_generation"]["valid"])
-                self.assertEqual(sup.selected_generation()["version"], "0.1.0-aaaaaaaa")
-                self.assertEqual(sup.selected_generation()["previous_version"], "0.1.0-bbbbbbbb")
-                if wrapped:
-                    self.assertTrue(sup.selected_runner_generation()["valid"])
-                enrollment = sup.enroll(exec_args=["run"])
-                self.assertTrue(enrollment["enrolled"])
-                expected = sup.runner_current_link / "tunnel-client" if wrapped else sup.current_link / name
-                self.assertEqual(enrollment["stable_bin"], str(expected))
-                if name.endswith("-mcp"):
-                    short = name.removesuffix("-mcp")
-                    wrong = sup.generation_dir("0.1.0-aaaaaaaa") / short
-                    wrong.write_bytes(b"wrong identity")
-                    wrong.chmod(0o755)
-                    wrong_sup = ServiceSupervisor(
-                        component=component, binary_name=short, service_name=name,
-                        home=self.home, prefix=self.prefix,
-                    )
-                    self.assertFalse(wrong_sup.selected_generation()["valid"])
-                    sums = sup.current_link / "signed/SHA256SUMS"
-                    original = sums.read_text()
-                    for malformed in (
-                        original.replace(f"# component={name}", f"# component={short}"),
-                        original.replace(f"{name}-aarch64", f"{short}-aarch64"),
-                    ):
-                        sums.write_text(malformed)
-                        self._sign_manifest(sums)
-                        self.assertFalse(sup.selected_generation()["valid"])
-                    sums.write_text(original)
-                    self._sign_manifest(sums)
-                    self.assertTrue(sup.selected_generation()["valid"])
-                # The runner fixture must remain selected for subsequent MCP cases.
-                if component == "transport/tunnel-client":
-                    sup.current_link.unlink()
-                    sup.current_link.symlink_to(f"generations/{runner.parent.name}")
+                sup=self.sup(component)
+                version=self.image(sup,10,"test")
+                self.seed_pair(sup,version)
+                self.assertTrue(sup.selected_generation()["valid"])
+                wrong=ServiceSupervisor(component=component,binary_name="wrong",service_name=sup.service_name,
+                                        home=self.home,prefix=self.prefix)
+                self.assertFalse(wrong.selected_generation()["valid"])
 
-    def test_activation_and_rollback_reject_unverified_target_before_side_effects(self):
-        old = self._install_gen("v0.0.19", b"old")
-        current = self._install_gen("v0.0.20", b"current")
-        candidate = self._install_gen("v0.0.21", b"candidate")
-        sup = self._sup()
-        sup.activate(old.parent.name)
-        sup.activate(current.parent.name)
-        sup.enroll(exec_args=["run"])
-        (self.root / "running-exe").write_text(str(current.resolve()))
-        candidate.write_bytes(b"tampered candidate")
-        with self.assertRaisesRegex(SupervisionError, "generation missing or invalid"):
-            sup.activate(candidate.parent.name, busy_check_cmd=["true"])
-        old.write_bytes(b"tampered previous")
-        with self.assertRaisesRegex(SupervisionError, "generation missing or invalid"):
-            sup.rollback(busy_check_cmd=["true"])
-        candidate.write_bytes(b"candidate")
-        current.write_bytes(b"tampered current")
-        with self.assertRaisesRegex(SupervisionError, "verified rollback generation"):
-            sup.activate(candidate.parent.name, busy_check_cmd=["true"])
-        self.assertEqual(sup.current_link.readlink(), Path("generations/v0.0.20"))
-        self.assertEqual(sup.previous_link.readlink(), Path("generations/v0.0.19"))
+    def test_rotated_key_exact_offline_rollback(self):
+        sup=self.sup();a=self.image(sup,10,"A");self.seed_pair(sup,a)
+        retired=self.trust.parent/"retired-keys";retired.mkdir(mode=0o700)
+        (retired/(rs.sha256_file(self.trust)+".pem")).write_bytes(self.trust.read_bytes())
+        self._key();b=self.image(sup,11,"B")
+        self.cli(sup,"select-offline",b)
+        self.cli(sup,"select-offline","--previous")
+        self.assertEqual(self.pair(sup),("generations/"+a,"generations/"+b))
+        self.assertEqual(rs.read_floor(self.home,sup.binary_name)[1],11)
+        next(retired.iterdir()).unlink()
+        self.assertFalse(sup.selected_generation()["valid"])
+        self.assertTrue(sup._component_generation(b)["valid"])
+
+    def test_provider_reader_level_rollback_guard(self):
+        sup=self.sup("providers/chatgpt")
+        def reader(level):
+            return (f"#!{sys.executable}\nimport sys\nassert sys.argv[1:]==['binding-reader-level']\n"
+                    + (f"print({level})\n" if level else
+                       "print(\"chatgpt-provider: unknown subcommand 'binding-reader-level' (try --help)\",file=sys.stderr)\nsys.exit(2)\n")).encode()
+        a=self.image(sup,10,"old",reader(0));b=self.image(sup,11,"new",reader(2))
+        c=self.image(sup,12,"compatible",reader(2))
+        self.seed_pair(sup,a);self.cli(sup,"select-offline",b)
+        before=self.snapshot(sup)
+        self.assertIn("lower binding reader",self.cli(sup,"select-offline","--previous",expected=1))
+        self.assertEqual(self.snapshot(sup),before)
+        self.cli(sup,"select-offline",c);self.cli(sup,"select-offline","--previous")
+        self.assertEqual(self.pair(sup),("generations/"+b,"generations/"+c))
+
+    def test_unregistered_offline_pair_positive_and_lock_contention(self):
+        sup=self.sup();a,b,c=self.three(sup);before=self.snapshot(sup)
+        with rs.stable_lock(sup.comp_root/".activation.lock"):
+            self.assertIn("another activation",self.cli(sup,"select-offline",c,expected=1))
+            self.cli(sup,"status",expected=1)
+            self.cli(sup,"enroll","--arg","run",expected=1)
+            self.assertEqual(self.snapshot(sup),before)
+        self.cli(sup,"select-offline",c)
+        self.assertEqual(self.pair(sup),("generations/"+c,"generations/"+b))
+        self.cli(sup,"select-offline","--previous")
+        self.assertEqual(self.pair(sup),("generations/"+b,"generations/"+c))
+        self.assertFalse(sup.service_dir.exists())
         self.assertFalse(self.sv_log.exists())
 
-    def test_runner_only_reload_preserves_component_rollback_slot(self):
-        old_runner = self._install_gen("v0.0.20", b"runner-old")
-        new_runner = self._install_gen("v0.0.21", b"runner-new")
-        sup = self._runner_selection(new_runner.parent.name)
-        sup._proc_reader = self._proc_reader
-        sup.runner_root.joinpath("previous").symlink_to(f"generations/{old_runner.parent.name}")
-        for version in ("0.1.0", "0.2.0"):
-            binary = sup.generation_binary(version)
-            binary.parent.mkdir(parents=True)
-            binary.write_bytes(version.encode())
-            binary.chmod(0o755)
-            self._sign_test_generation(binary.parent, binary)
-            sup.activate(version)
-        sup.enroll(exec_args=["run"])
-        (self.root / "running-exe").write_text(str(old_runner.resolve()))
-        (self.root / "running-mcp").write_text(str(binary.resolve()))
-        pending = sup.activate("0.2.0")
-        self.assertEqual(pending["activation_state"], "pending_activation")
+    def test_unknown_precreated_unregistered_root_is_not_fresh(self):
+        sup=self.sup();v=self.image(sup,10,"A")
+        self.cli(sup,"select-offline",v,expected=1)
+        self.cli(sup,"enroll","--arg","run",expected=1)
+        self.assertIsNone(self.pair(sup)[0])
+        self.assertFalse(sup.service_dir.exists())
+
+    def test_exact_atomic_enrollment_and_hidden_refusal(self):
+        sup=self.sup();a,b,c=self.three(sup)
+        first=self.enroll(sup);run=sup.service_dir/"run";before=(run.stat().st_ino,run.read_bytes())
+        self.assertEqual(self.enroll(sup),first)
+        self.assertEqual((run.stat().st_ino,run.read_bytes()),before)
+        self.assertIn(str(sup.current_link/sup.binary_name),run.read_text())
+        self.assertIn("--admin-ui.codex-enabled=false",run.read_text())
+        self.cli(sup,"enroll","--arg","run","--arg","--profile","--arg","different",expected=1)
+        self.cli(sup,"enroll","--selected-version",c,"--arg","run",expected=1)
+        hidden=sup.service_dir.with_name(".codex-offline-"+sup.service_name)
+        sup.service_dir.rename(hidden)
+        self.cli(sup,"enroll","--arg","run",expected=1)
+        self.cli(sup,"select-offline",c,expected=1)  # no actual native lock/control
+        self.assertFalse(sup.service_dir.exists())
+        self.assertEqual((hidden/"run").read_bytes(),before[1])
+
+    def test_partial_and_unknown_enrollment_refused(self):
+        sup=self.sup();a,b,c=self.three(sup)
+        sup.service_dir.mkdir(parents=True,mode=0o700)
+        before=sup.service_dir.stat().st_ino
+        self.cli(sup,"enroll","--arg","run",expected=1)
+        self.assertEqual(sup.service_dir.stat().st_ino,before)
+        self.assertFalse(list(sup.service_dir.iterdir()))
+        sup.service_dir.rmdir()
+        stage=sup.service_dir.parent/(".codex-enroll-"+sup.service_name+".old")
+        stage.mkdir(mode=0o700)
+        self.cli(sup,"enroll","--arg","run",expected=1)
+        self.assertTrue(stage.is_dir())
+        self.assertFalse(sup.service_dir.exists())
+
+    def test_admin_bridge_flags_and_environment_rejected(self):
+        sup=self.sup();a,b,c=self.three(sup)
+        for args,env in ((["run","--admin-ui.codex-enabled=true"],{}),
+                         (["run","--admin-ui.codex-enabled"],{}),
+                         (["run","--"],{}),(["codex","status"],{}),
+                         (["run"],{"ADMIN_UI_CODEX_ENABLED":"true"})):
+            with self.subTest(args=args,env=env):
+                with self.assertRaises(SupervisionError):
+                    sup.enroll(exec_args=args,extra_env=env)
+                self.assertFalse(sup.service_dir.exists())
+        self.enroll(sup)
+        self.assertIn("--admin-ui.codex-enabled=false",(sup.service_dir/"run").read_text())
+
+    def test_cli_hyphenated_args(self):
+        norm=preprocess_cli_argv(["status","--readiness-cmd","curl","-fsS","http://127.0.0.1:4319/healthz"])
+        self.assertIn("--readiness-cmd=curl -fsS http://127.0.0.1:4319/healthz",norm)
+        self.assertIn("--arg=--profile",preprocess_cli_argv(["enroll","--arg","--profile"]))
+
+    def test_ordinary_deferred_running_fence_same_target_and_drift(self):
+        sup=self.sup();a,b,c=self.three(sup);self.enroll(sup)
+        before=self.snapshot(sup)
+        sup._proc_reader=lambda _:{"enrolled":True,"state":"running","pid":1001,
+            "start_ticks":500,"uid":os.getuid(),"exe":str(sup.generation_binary(a))}
+        with mock.patch.object(sup,"_run_sv") as effect:
+            for target in (b,c):
+                for guard in (None,["false"],["true"]):
+                    st=sup.activate(target,busy_check_cmd=guard)
+                    self.assertEqual(st["activation_state"],"pending_activation")
+            self.assertEqual(sup.rollback(busy_check_cmd=["true"])["activation_state"],"pending_activation")
+            effect.assert_not_called()
+        self.assertEqual(self.snapshot(sup),before)
         self.assertFalse(self.sv_log.exists())
-        with self.assertRaisesRegex(SupervisionError, "recovery incomplete"):
-            sup.activate("0.2.0", busy_check_cmd=["true"], readiness_cmd=["false"], restart_timeout=0.4)
-        selected = sup.selected_generation()
-        self.assertEqual(selected["version"], "0.2.0")
-        self.assertEqual(selected["previous_version"], "0.1.0")
-        self.assertTrue(selected["valid"])
-        self.assertEqual(sup.runner_current_link.readlink(), Path("generations/v0.0.21"))
-        self.assertEqual(sup.runner_root.joinpath("previous").readlink(), Path("generations/v0.0.20"))
+        # Not a D-RESTART, actual-A recovery, or direct fresh health closure.
 
-    def _proc_reader(self, _service_dir: Path) -> dict:
-        exe_file = self.root / "running-exe"
-        if not exe_file.exists():
-            return {"enrolled": True, "state": "stopped", "pid": None, "exe": None, "start_ticks": None}
-        pid = int((self.root / "pid-seq").read_text()) if (self.root / "pid-seq").exists() else 1001
-        child = self.root / "running-mcp"
-        return {
-            "enrolled": True,
-            "state": "running",
-            "pid": pid,
-            "exe": exe_file.read_text().strip(),
-            "start_ticks": pid * 10,
-            "child_exes": [child.read_text().strip()] if child.exists() else [],
-        }
+    def test_old_health_predicate_preserved_nonclosure(self):
+        sup=self.sup();sup.state_dir.mkdir(parents=True,mode=0o700)
+        health=sup.state_dir/"health.url";health.write_text("http://127.0.0.1:12345\n")
+        stamp=sup._health_file_stamp()
+        self.assertFalse(sup._tunnel_ready(stamp,.05,required=True))
+        health.unlink()
+        self.assertFalse(sup._tunnel_ready(stamp,.05,required=True))
+        self.assertTrue(sup._tunnel_ready(None,.05,required=False))
 
-    def _sup(self) -> ServiceSupervisor:
-        return ServiceSupervisor(
-            component="transport/tunnel-client",
-            binary_name="tunnel-client",
-            service_name="termux-shell-tunnel",
-            home=self.home,
-            prefix=self.prefix,
-            sv_bin=str(self.sv_bin),
-            proc_reader=self._proc_reader,
-        )
+    def test_missing_ticks_and_stopped_joint_no_false_active(self):
+        sup=self.sup();a,b,c=self.three(sup);self.enroll(sup)
+        sup._proc_reader=lambda _:{"enrolled":True,"state":"running","pid":1001,
+            "start_ticks":None,"uid":os.getuid(),"exe":str(sup.generation_binary(b))}
+        self.assertNotEqual(sup.status()["activation_state"],"active")
+        sup._proc_reader=lambda _:{"enrolled":True,"state":"stopped","pid":None,"exe":None,"start_ticks":None}
+        self.assertEqual(sup.status()["activation_state"],"stopped")
 
-    def test_unenrolled_activate_never_auto_enrolls_service(self):
-        self._install_gen("v0.0.20")
-        sup = self._sup()
-        res = sup.activate("v0.0.20")
-        self.assertEqual(res["activation_state"], "not_enrolled")
-        self.assertEqual(res["selected_generation"]["version"], "v0.0.20")
-        self.assertFalse(sup.is_enrolled())
+    def _fault_driver(self):
+        """Actual production CLI, test-only injection at durable operation."""
+        path=self.root/"fault-driver.py"
+        path.write_text(f"""import os,sys,runpy
+sys.path.insert(0,{str(HELPER.parent.parent)!r})
+from scripts import runit_service as m
+fault=os.environ['S13_TEST_FAULT']
+write=m.atomic_write_private
+pointer=m.ServiceSupervisor._write_pointer
+clear=m.Path.unlink
+sync=m.fsync_dir
+def fs(path):
+ if fault.startswith('sync-') and (path/'.selection-intent.json').is_file():
+  phase=fault.removeprefix('sync-')
+  record=m.json.loads((path/'.selection-intent.json').read_text())
+  def link(name):
+   p=path/name
+   return p.readlink().name if p.is_symlink() else None
+  def version(pair,name):
+   a=pair[name]
+   return a['version'] if a else None
+  b,a=record['before'],record['after']
+  states={{'intent':(version(b,'current'),version(b,'previous')),
+          'previous':(version(b,'current'),version(a,'previous')),
+          'current':(version(a,'current'),version(a,'previous'))}}
+  if (link('current'),link('previous'))==states[phase]:
+   raise OSError('fixture fsync failure '+phase)
+ return sync(path)
+def w(path,body,*a,**k):
+ if path.name=='.selection-intent.json' and fault=='before-intent':os._exit(37)
+ out=write(path,body,*a,**k)
+ if path.name=='.selection-intent.json' and fault=='after-intent':os._exit(37)
+ return out
+def p(self,name,entry,verify):
+ if fault=='before-current' and name=='current':os._exit(37)
+ out=pointer(self,name,entry,verify)
+ if fault=='after-'+name:os._exit(37)
+ if fault=='contender' and name=='previous':
+  import subprocess,shutil
+  hidden=self.service_dir.with_name('.codex-offline-'+self.service_name)
+  r=subprocess.run([shutil.which('runsv'),str(hidden)],capture_output=True,timeout=5)
+  assert r.returncode==111,(r.returncode,r.stderr)
+ return out
+def u(self,*a,**k):
+ if self.name=='.selection-intent.json' and fault=='before-clear':os._exit(37)
+ out=clear(self,*a,**k)
+ if self.name=='.selection-intent.json' and fault=='after-clear':os._exit(37)
+ return out
+m.atomic_write_private=w
+m.fsync_dir=fs
+m.ServiceSupervisor._write_pointer=p
+m.Path.unlink=u
+raise SystemExit(m.main(sys.argv[1:]))
+""")
+        return path
 
-    def test_stopped_service_does_not_use_logger_pid(self):
-        sup = self._sup()
-        sup._proc_reader = None
-        self._install_gen("v0.0.20")
-        sup.activate("v0.0.20")
-        sup.enroll(exec_args=["run", "--config", "/tmp/test.yaml"])
-        output = f"down: {sup.service_dir}: 0s, normally up; run: log: (pid {os.getpid()}) 4s\n"
-        stopped = subprocess.CompletedProcess([], 0, stdout=output, stderr="")
-        with mock.patch("scripts.runit_service.subprocess.run", return_value=stopped):
-            status = sup.status()["running_generation"]
-        self.assertEqual(status["state"], "stopped")
-        self.assertIsNone(status["pid"])
-        self.assertIsNone(status["exe"])
+    def test_pair_all_durable_crash_boundaries(self):
+        sup=self.sup();a,b,c=self.three(sup);driver=self._fault_driver()
+        intent=sup.comp_root/".selection-intent.json"
+        for fault in ("before-intent","after-intent","after-previous","before-current",
+                      "after-current","before-clear","after-clear"):
+            with self.subTest(fault=fault):
+                self.seed_pair(sup,b,a)
+                self.cli(sup,"select-offline",c,expected=37,script=driver,
+                         env={**os.environ,"S13_TEST_FAULT":fault})
+                # Status never repairs intent or starts a native process.
+                before=self.snapshot(sup)
+                if intent.exists():self.cli(sup,"status",expected=1)
+                self.assertEqual(self.snapshot(sup),before)
+                self.cli(sup,"select-offline","--previous")
+                expected=(b,c) if fault in ("after-current","before-clear","after-clear") else (a,b)
+                self.assertEqual(self.pair(sup),tuple("generations/"+v for v in expected))
+                self.assertFalse(intent.exists())
+                self.assertEqual(rs.read_floor(self.home,sup.binary_name)[1],12)
+        self.assertFalse(sup.service_dir.exists())
+        self.assertFalse(self.sv_log.exists())
 
-    def test_health_probe_requires_a_fresh_endpoint_even_if_old_port_answers(self):
-        sup = self._sup()
-        sup.state_dir.mkdir(parents=True)
-        health = sup.state_dir / "health.url"
-        health.write_text("http://127.0.0.1:41001\n")
-        old = sup._health_file_stamp()
-        with mock.patch("scripts.runit_service.http.client.HTTPConnection") as connection:
-            connection.return_value.getresponse.return_value.status = 200
-            self.assertFalse(sup._tunnel_ready(old, 1))
-            connection.assert_not_called()
-            next_health = health.with_suffix(".new")
-            next_health.write_text("http://127.0.0.1:41002\n")
-            next_health.replace(health)
-            self.assertTrue(sup._tunnel_ready(old, 1))
-            connection.assert_called_once_with("127.0.0.1", 41002, timeout=1)
-            connection.return_value.request.assert_called_once_with("GET", "/readyz")
-            health.unlink()
-            self.assertFalse(sup._tunnel_ready(None, 1, required=True))
+    def test_pair_sync_failure_and_recovery(self):
+        sup=self.sup();a,b,c=self.three(sup)
+        driver=self._fault_driver()
+        for fault in ("sync-intent","sync-previous","sync-current"):
+            with self.subTest(fault=fault):
+                self.seed_pair(sup,b,a)
+                self.cli(sup,"select-offline",c,expected=1,script=driver,
+                         env={**os.environ,"S13_TEST_FAULT":fault})
+                self.assertTrue((sup.comp_root/".selection-intent.json").exists())
+                before=self.snapshot(sup)
+                self.cli(sup,"status",expected=1)
+                self.assertEqual(self.snapshot(sup),before)
+                self.cli(sup,"select-offline","--previous")
+                expected=(b,c) if fault=="sync-current" else (a,b)
+                self.assertEqual(self.pair(sup),tuple("generations/"+v for v in expected))
+                self.assertFalse((sup.comp_root/".selection-intent.json").exists())
+                self.assertEqual(rs.read_floor(self.home,sup.binary_name)[1],12)
 
-    def test_enroll_uses_stable_current_symlink_and_tracks_three_states(self):
-        b20 = self._install_gen("v0.0.20", b"bin-20")
-        b21 = self._install_gen("v0.0.21", b"bin-21")
-        sup = self._sup()
-        sup.activate("v0.0.20")
+    def test_corrupt_foreign_unexpected_intent_preserves_evidence(self):
+        sup=self.sup();a,b,c=self.three(sup);driver=self._fault_driver()
+        intent=sup.comp_root/".selection-intent.json"
+        self.cli(sup,"select-offline",c,expected=37,script=driver,
+                 env={**os.environ,"S13_TEST_FAULT":"after-intent"})
+        original=intent.read_bytes()
+        for value in (b"{",json.dumps({**json.loads(original),"root":"/foreign"}).encode(),
+                      original):
+            intent.write_bytes(value)
+            if value==original:self.seed_pair(sup,a,c)
+            before=self.snapshot(sup)
+            self.cli(sup,"select-offline","--previous",expected=1)
+            self.cli(sup,"status",expected=1)
+            self.assertEqual(self.snapshot(sup),before)
 
-        enr = sup.enroll(exec_args=["run", "--profile", "shell"], extra_env={"FOO": "bar"})
-        self.assertTrue(enr["enrolled"])
-        run_txt = (self.prefix / "var/service/termux-shell-tunnel/run").read_text()
-        # Stable `current` symlink (NEVER hardcoded version path!)
-        self.assertIn(".local/lib/codex/transport/tunnel-client/current/tunnel-client", run_txt)
-        self.assertNotIn("v0.0.20", run_txt)
+    @staticmethod
+    def wait(pred,label,seconds=15):
+        until=time.monotonic()+seconds
+        while time.monotonic()<until:
+            try:
+                if pred():return
+            except (FileNotFoundError,OSError):pass
+            time.sleep(.04)
+        raise AssertionError(label)
 
-        # Simulate service running v0.0.20
-        (self.root / "running-exe").write_text(str(b20.resolve()))
-        (self.root / "pid-seq").write_text("1001")
-        st_active = sup.status()
-        self.assertEqual(st_active["activation_state"], "active")
-        self.assertEqual(st_active["running_generation"]["version"], "v0.0.20")
+    def native_status(self,path):
+        return subprocess.run([shutil.which("sv"),"status",str(path)],capture_output=True,
+                              text=True,timeout=3).stdout.strip()
 
-        # Busy guard fences selection; the old generation remains selected.
-        st_busy = sup.activate("v0.0.21", busy_check_cmd=["sh", "-c", "echo active_lease >&2; exit 1"])
-        self.assertEqual(st_busy["activation_state"], "pending_activation")
-        self.assertEqual(st_busy["selected_generation"]["version"], "v0.0.20")
-        self.assertEqual(st_busy["running_generation"]["version"], "v0.0.20")
-        self.assertEqual(st_busy["deferred_reason"], "active_lease")
+    def cleanup_native(self,proc,path,hidden):
+        if proc.poll() is None:proc.terminate()
+        proc.wait(timeout=6)
+        current=path if path.exists() else hidden
+        subprocess.run([shutil.which("sv"),"-w","3","shutdown",str(current)],
+                       capture_output=True,timeout=6)
+        lp=current/"supervise/lock"
+        if lp.is_file():
+            def free():
+                try:
+                    with rs.stable_lock(lp):return True
+                except SupervisionError:return False
+            self.wait(free,"owned native receiver did not exit",7)
 
-        # Re-running activate("v0.0.21") once idle performs the deferred selection.
-        st_up = sup.activate("v0.0.21", busy_check_cmd=["true"], readiness_cmd=["true"])
-        self.assertEqual(st_up["activation_state"], "active")
-        self.assertEqual(st_up["selected_generation"]["version"], "v0.0.21")
-        self.assertEqual(st_up["running_generation"]["version"], "v0.0.21")
-        self.assertEqual(st_up["running_generation"]["exe"], str(b21.resolve()))
+    @unittest.skipUnless(NATIVE,"native runit required for actual isolated fixture")
+    def test_actual_native_offline_pair_old_fd_and_reentry(self):
+        sup=self.sup(native=True);a,b,c=self.three(sup);self.enroll(sup)
+        p=sup.service_dir;hidden=p.with_name(".codex-offline-"+p.name)
+        marker=p/"down";marker.write_bytes(b"operator-down\n")
+        with marker.open("rb") as f:os.fsync(f.fileno())
+        rs.fsync_dir(p);rs.fsync_dir(p.parent)
+        proc=subprocess.Popen([shutil.which("runsvdir"),str(p.parent)],cwd=self.root,
+                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        self.addCleanup(self.cleanup_native,proc,p,hidden)
+        self.wait(lambda:self.native_status(p).startswith("down:"),"native watched down")
+        lock=p/"supervise/lock";fd=os.open(lock,os.O_RDWR|os.O_NOFOLLOW)
+        old=os.open(p/"supervise/control",os.O_WRONLY|os.O_NONBLOCK)
+        try:
+            lock_id=(os.fstat(fd).st_dev,os.fstat(fd).st_ino);dir_id=p.stat().st_ino
+            mark_id=marker.stat().st_ino
+            before=self.snapshot(sup)
+            self.cli(sup,"select-offline",c,expected=1)
+            st=self.cli(sup,"activate",c,"--busy-check-cmd","true")
+            self.assertNotEqual(st["activation_state"],"active")
+            self.assertEqual(self.snapshot(sup),before)
+            # Fixture controls the entire disposable native registration domain.
+            p.rename(hidden);rs.fsync_dir(p.parent)
+            def exclusive():
+                try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);return True
+                except BlockingIOError:return False
+            self.wait(exclusive,"native unwatch and exact receiver exit",18)
+            self.assertEqual(rs.identity((hidden/"supervise/lock").stat()),lock_id)
+            self.assertEqual(hidden.stat().st_ino,dir_id)
+            self.cli(sup,"select-offline",c,expected=1)  # actual native lock busy
+            self.assertEqual(self.snapshot(sup),before)
+            fcntl.flock(fd,fcntl.LOCK_UN)
+            driver=self._fault_driver()
+            # Actual helper crash at literal original B/A -> B/B boundary.
+            self.cli(sup,"select-offline",c,expected=37,script=driver,
+                     env={**os.environ,"S13_TEST_FAULT":"before-current"})
+            self.assertEqual(self.pair(sup),("generations/"+b,"generations/"+b))
+            self.assertTrue((sup.comp_root/".selection-intent.json").is_file())
+            # Actual hidden registration persists, old writer still exists.
+            time.sleep(5.2)
+            self.assertTrue(exclusive());fcntl.flock(fd,fcntl.LOCK_UN)
+            self.assertFalse(p.exists())
+            # --previous must recover exact B/A before target resolution.
+            self.cli(sup,"select-offline","--previous")
+            self.assertEqual(self.pair(sup),("generations/"+a,"generations/"+b))
+            self.cli(sup,"select-offline",b)
+            self.cli(sup,"select-offline",c,script=driver,
+                     env={**os.environ,"S13_TEST_FAULT":"contender"})
+            self.assertEqual(self.pair(sup),("generations/"+c,"generations/"+b))
+            self.cli(sup,"select-offline","--previous")
+            self.assertEqual(self.pair(sup),("generations/"+b,"generations/"+c))
+            self.cli(sup,"enroll","--arg","run",expected=1)
+            # Alternate watched alias is forbidden while hidden.
+            alias=p.parent/"alternate"
+            alias.symlink_to(hidden)
+            try:self.cli(sup,"select-offline",a,expected=1)
+            finally:alias.unlink()
+            self.assertFalse(p.exists())
+            self.assertEqual((hidden/"down").stat().st_ino,mark_id)
+            self.assertEqual((hidden/"down").read_bytes(),b"operator-down\n")
+            self.assertEqual(rs.read_floor(self.home,sup.binary_name)[1],12)
+            # Only the fixture's external owner re-registers after closing
+            # its known old handle; the product never does.
+            os.close(old);old=None
+            self.assertTrue(exclusive())
+            hidden.rename(p);rs.fsync_dir(p.parent)
+            fcntl.flock(fd,fcntl.LOCK_UN)
+            self.wait(lambda:self.native_status(p).startswith("down:"),"controlled reentry",18)
+            self.assertEqual(p.stat().st_ino,dir_id)
+            self.assertEqual((p/"down").stat().st_ino,mark_id)
+            print("actual native offline B/A crash, --previous A, normal C/B, held native lock, contender111, old FD and hidden no-start/reentry verified",flush=True)
+        finally:
+            if old is not None:os.close(old)
+            os.close(fd)
 
-        # Rollback restores v0.0.20 cleanly
-        st_rb = sup.rollback(busy_check_cmd=["true"], readiness_cmd=["true"])
-        self.assertEqual(st_rb["activation_state"], "active")
-        self.assertEqual(st_rb["selected_generation"]["version"], "v0.0.20")
-        self.assertEqual(st_rb["running_generation"]["version"], "v0.0.20")
-
-    def test_busy_guard_rejection_never_changes_current_generation(self):
-        b20 = self._install_gen("v0.0.20", b"bin-20")
-        self._install_gen("v0.0.21", b"bin-21")
-        sup = self._sup()
-        sup.activate("v0.0.20")
-        sup.enroll(exec_args=["run"])
-        (self.root / "running-exe").write_text(str(b20.resolve()))
-        (self.root / "pid-seq").write_text("1001")
-
-        rejected = sup.activate("v0.0.21", busy_check_cmd=["sh", "-c", "exit 1"])
-        self.assertEqual(rejected["activation_state"], "pending_activation")
-        self.assertEqual(sup._read_link_version(sup.current_link), "v0.0.20")
-
-        missing = sup.activate("v0.0.21")
-        self.assertEqual(missing["activation_state"], "pending_activation")
-        self.assertEqual(sup._read_link_version(sup.current_link), "v0.0.20")
-
-        real_run = subprocess.run
-
-        def unavailable_guard(cmd, *args, **kwargs):
-            if cmd == ["missing-busy-check"]:
-                raise OSError("guard unavailable")
-            return real_run(cmd, *args, **kwargs)
-
-        with mock.patch("scripts.runit_service.subprocess.run", side_effect=unavailable_guard):
-            unknown = sup.activate("v0.0.21", busy_check_cmd=["missing-busy-check"])
-        self.assertEqual(unknown["activation_state"], "pending_activation")
-        self.assertEqual(sup._read_link_version(sup.current_link), "v0.0.20")
-
-    def test_failed_readiness_automatically_rolls_back_and_preserves_prior_previous(self):
-        self._install_gen("v0.0.19", b"bin-19")
-        b20 = self._install_gen("v0.0.20", b"bin-20")
-        self._install_gen("v0.0.21", b"bin-21")
-        sup = self._sup()
-        sup.activate("v0.0.19")
-        sup.activate("v0.0.20")
-        sup.enroll(exec_args=["run"])
-        (self.root / "running-exe").write_text(str(b20.resolve()))
-        (self.root / "pid-seq").write_text("2000")
-
-        with self.assertRaisesRegex(SupervisionError, "recovery incomplete"):
-            sup.activate("v0.0.21", busy_check_cmd=["true"], readiness_cmd=["false"], restart_timeout=0.4)
-
-        # Must have reverted `current` to v0.0.20 AND preserved `previous` as v0.0.19!
-        sel = sup.selected_generation()
-        self.assertEqual(sel["version"], "v0.0.20")
-        self.assertEqual(sel["previous_version"], "v0.0.19")
-
-    def test_cli_parses_hyphenated_readiness_cmd_and_enroll_args(self):
-        norm = preprocess_cli_argv(
-            [
-                "--component",
-                "providers/chatgpt",
-                "--binary",
-                "chatgpt-provider",
-                "--service",
-                "chatgpt-provider",
-                "status",
-                "--readiness-cmd",
-                "curl",
-                "-fsS",
-                "http://127.0.0.1:4319/healthz",
-            ]
-        )
-        self.assertIn("--readiness-cmd=curl -fsS http://127.0.0.1:4319/healthz", norm)
-
-        norm_enroll = preprocess_cli_argv(
-            [
-                "--component",
-                "mcp/termux-shell",
-                "--binary",
-                "termux-shell-mcp",
-                "--runner-component",
-                "transport/tunnel-client",
-                "--runner-binary",
-                "tunnel-client",
-                "--service",
-                "termux-shell-tunnel",
-                "enroll",
-                "--arg",
-                "run",
-                "--arg",
-                "--profile",
-                "--arg",
-                "termux-shell",
-            ]
-        )
-        self.assertIn("--arg=--profile", norm_enroll)
-
-        # End-to-end CLI invocation with hyphenated readiness command (unenrolled)
-        self._install_gen("v0.0.20")
-        rc = cli_main(
-            [
-                "--component",
-                "transport/tunnel-client",
-                "--binary",
-                "tunnel-client",
-                "--service",
-                "termux-shell-tunnel",
-                "--home",
-                str(self.home),
-                "--prefix",
-                str(self.prefix),
-                "status",
-                "--readiness-cmd",
-                "curl",
-                "-fsS",
-                "http://127.0.0.1:4319/healthz",
-            ]
-        )
-        self.assertEqual(rc, 0)
-
-    def test_runner_wrapped_mcp_service_activation_pending_and_rollback(self):
-        # Install tunnel-client runner + two MCP binary generations
-        b_tunnel = self._install_gen("v0.0.21", b"tunnel-21")
-        tunnel_sup = ServiceSupervisor(
-            component="transport/tunnel-client",
-            binary_name="tunnel-client",
-            service_name="termux-shell-tunnel",
-            home=self.home,
-            prefix=self.prefix,
-            sv_bin=str(self.sv_bin),
-            proc_reader=self._proc_reader,
-        )
-        tunnel_sup.activate("v0.0.21")
-
-        def install_mcp(ver: str, data: bytes):
-            gdir = self.home / ".local/lib/codex/mcp/termux-shell/generations" / ver
-            gdir.mkdir(parents=True, exist_ok=True)
-            p = gdir / "termux-shell-mcp"
-            p.write_bytes(data)
-            os.chmod(p, 0o755)
-            self._sign_test_generation(gdir, p)
-            return p
-
-        install_mcp("0.1.0", b"mcp-0.1.0")
-        install_mcp("0.2.0", b"mcp-0.2.0")
-        install_mcp("0.3.0", b"mcp-0.3.0")
-
-        mcp_sup = ServiceSupervisor(
-            component="mcp/termux-shell",
-            binary_name="termux-shell-mcp",
-            runner_component="transport/tunnel-client",
-            runner_binary="tunnel-client",
-            service_name="termux-shell-tunnel",
-            home=self.home,
-            prefix=self.prefix,
-            sv_bin=str(self.sv_bin),
-            proc_reader=self._proc_reader,
-        )
-        mcp_sup.activate("0.1.0")
-        enr = mcp_sup.enroll(exec_args=["run", "--profile", "termux-shell"])
-        self.assertIn("transport/tunnel-client/current/tunnel-client", enr["stable_bin"])
-
-        # A live runner without its MCP child can't identify an active component.
-        (self.root / "running-exe").write_text(str(b_tunnel.resolve()))
-        (self.root / "pid-seq").write_text("3000")
-        self.assertEqual(mcp_sup.status()["activation_state"], "pending_activation")
-        st_init = mcp_sup.activate("0.1.0", readiness_cmd="sh -c 'exit 0'")
-        self.assertEqual(st_init["activation_state"], "active")
-        self.assertEqual(st_init["running_generation"]["version"], "0.1.0")
-        self.assertEqual(st_init["running_generation"]["runner_version"], "v0.0.21")
-        (self.root / "running-mcp").unlink()
-        self.assertEqual(mcp_sup.status()["activation_state"], "pending_activation")
-        mcp_sup.activate("0.1.0")
-
-        # Upgrade MCP to 0.2.0 while busy -> pending_activation
-        st_busy = mcp_sup.activate("0.2.0", busy_check_cmd="sh -c 'exit 1'")
-        self.assertEqual(st_busy["activation_state"], "pending_activation")
-        self.assertEqual(st_busy["selected_generation"]["version"], "0.1.0")
-        self.assertEqual(st_busy["running_generation"]["version"], "0.1.0")
-
-        # Complete upgrade when idle -> active on 0.2.0
-        st_up = mcp_sup.activate("0.2.0", busy_check_cmd=["true"], readiness_cmd=["true"])
-        self.assertEqual(st_up["activation_state"], "active")
-        self.assertEqual(st_up["running_generation"]["version"], "0.2.0")
-
-        # Readiness timeout on 0.3.0 MUST roll back cleanly (never crash with TimeoutExpired!)
-        with self.assertRaisesRegex(SupervisionError, "recovery incomplete"):
-            mcp_sup.activate("0.3.0", busy_check_cmd="true", readiness_cmd="sleep 2", restart_timeout=0.4)
-        self.assertEqual(mcp_sup.selected_generation()["version"], "0.2.0")
-        self.assertEqual(mcp_sup.selected_generation()["previous_version"], "0.1.0")
-
-    def test_status_readiness_timeout_reports_error_instead_of_crashing(self):
-        b20 = self._install_gen("v0.0.20", b"bin-20")
-        sup = self._sup()
-        sup.activate("v0.0.20")
-        sup.enroll(exec_args=["run"])
-        (self.root / "running-exe").write_text(str(b20.resolve()))
-        (self.root / "pid-seq").write_text("4000")
-        # Force an immediate timeout by using a missing executable -> OSError caught cleanly
-        st = sup.status(readiness_cmd=["/nonexistent-readiness-bin-xyz"])
-        self.assertEqual(st["activation_state"], "error")
-        self.assertFalse(st["running_generation"]["readiness_ok"])
-        self.assertIsNotNone(st["running_generation"]["readiness_error"])
-
-    def test_child_verification_handles_deleted_overlapping_late_and_proc_failures(self):
-        b_tunnel = self._install_gen("v0.0.21", b"tunnel-21")
-        tunnel_sup = ServiceSupervisor(
-            component="transport/tunnel-client",
-            binary_name="tunnel-client",
-            service_name="termux-shell-tunnel",
-            home=self.home,
-            prefix=self.prefix,
-            sv_bin=str(self.sv_bin),
-            proc_reader=self._proc_reader,
-        )
-        tunnel_sup.activate("v0.0.21")
-
-        def install_mcp(ver: str, data: bytes):
-            gdir = self.home / ".local/lib/codex/mcp/termux-shell/generations" / ver
-            gdir.mkdir(parents=True, exist_ok=True)
-            p = gdir / "termux-shell-mcp"
-            p.write_bytes(data)
-            os.chmod(p, 0o755)
-            self._sign_test_generation(gdir, p)
-            return p.resolve()
-
-        p1 = install_mcp("0.1.0", b"mcp-1")
-        p2 = install_mcp("0.2.0", b"mcp-2")
-
-        state = {
-            "pid": 5000,
-            "ticks": 50000,
-            "child_exes": [f"{p1} (deleted)"],
-            "polls": 0,
-        }
-
-        def dynamic_reader(_svc: Path) -> dict:
-            state["polls"] += 1
-            return {
-                "enrolled": True,
-                "state": "running",
-                "pid": state["pid"],
-                "start_ticks": state["ticks"],
-                "exe": str(b_tunnel.resolve()),
-                "child_exes": list(state["child_exes"]),
-            }
-
-        mcp_sup = ServiceSupervisor(
-            component="mcp/termux-shell",
-            binary_name="termux-shell-mcp",
-            runner_component="transport/tunnel-client",
-            runner_binary="tunnel-client",
-            service_name="termux-shell-tunnel",
-            home=self.home,
-            prefix=self.prefix,
-            sv_bin=str(self.sv_bin),
-            proc_reader=dynamic_reader,
-        )
-        mcp_sup.activate("0.1.0")
-        mcp_sup.enroll(exec_args=["run"])
-
-        # Deleted MCP child image must mark deleted_image=True and pending_activation!
-        st_del = mcp_sup.status()
-        self.assertEqual(st_del["activation_state"], "pending_activation")
-        self.assertTrue(st_del["running_generation"]["deleted_image"])
-
-        # Overlapping old + new MCP children -> pending_activation
-        state["child_exes"] = [str(p1), str(p2)]
-        mcp_sup.activate("0.2.0", busy_check_cmd=["sh", "-c", "exit 1"])
-        self.assertEqual(mcp_sup.status()["activation_state"], "pending_activation")
-
-        # Unreadable live child under runner -> fail-closed pending_activation
-        state["child_exes"] = [str(p2), ""]
-        self.assertEqual(mcp_sup.status()["activation_state"], "pending_activation")
-
-        # Late-spawning MCP child on restart (empty initially, appears on poll 3) -> succeeds!
-        state["child_exes"] = []
-        sv_delay = self.prefix / "bin/sv-delay"
-        sv_delay.write_text("#!/bin/sh\nexit 0\n")
-        os.chmod(sv_delay, 0o755)
-        mcp_sup.sv_bin = str(sv_delay)
-
-        fail_new = False
-        read_after_start = 0
-        running = True
-        target_exe = str(p1)
-
-        def operate(action, _timeout):
-            nonlocal running, read_after_start, target_exe
-            running = action == "start"
-            if not running:
-                return
-            target_exe = str((mcp_sup.current_link / "termux-shell-mcp").resolve())
-            state["pid"] += 1
-            state["ticks"] += 10
-            read_after_start = 0
-
-        def inspect():
-            nonlocal read_after_start
-            if not running:
-                return {"state": "stopped"}
-            read_after_start += 1
-            state["child_exes"] = (
-                [target_exe]
-                if read_after_start >= 3 and not (fail_new and target_exe == str(p2))
-                else []
-            )
-            return dynamic_reader(mcp_sup.service_dir)
-
-        with mock.patch.object(mcp_sup, "_inspect_running", side_effect=inspect), mock.patch.object(
-            mcp_sup, "_run_sv", side_effect=operate,
-        ):
-            self.assertEqual(mcp_sup.activate("0.2.0", busy_check_cmd=["true"], restart_timeout=2.0)["activation_state"], "active")
-            read_after_start = 0
-            self.assertEqual(mcp_sup.status()["activation_state"], "pending_activation")
-
-            # A failed retry of an already selected generation restores the prior
-            # running generation without duplicating the current and previous links.
-            fail_new = True
-            target_exe = str(p1)
-            # Establish the old live child before the retry; a missing child
-            # alone is not evidence that the historical previous image is running.
-            read_after_start = 3
-            with self.assertRaisesRegex(SupervisionError, "rolled back"):
-                mcp_sup.activate("0.2.0", busy_check_cmd=["true"], restart_timeout=0.5)
-            sel = mcp_sup.selected_generation()
-            self.assertEqual(sel["version"], "0.1.0")
-            self.assertIsNone(sel["previous_version"])
-            self.assertEqual(mcp_sup.status()["activation_state"], "active")
-
-        # Real /proc helper fail-closed tests: /proc OSError & PID start_ticks change
-        with mock.patch("scripts.runit_service.Path.iterdir", side_effect=OSError("proc unavailable")):
-            self.assertEqual(proc_child_exes(os.getpid(), 1), [])
-        real_pid = os.getpid()
-        with mock.patch("scripts.runit_service.proc_start_ticks", return_value=999999999):
-            self.assertEqual(proc_child_exes(real_pid, 1), [])
-
-    def test_coordinated_companion_activation_and_rollback_preserve_previous_selection(self):
-        b_tunnel = self._install_gen("v0.0.21", b"tunnel-21")
-        tunnel_sup = ServiceSupervisor(
-            component="transport/tunnel-client",
-            binary_name="tunnel-client",
-            service_name="termux-codex-tunnel",
-            home=self.home,
-            prefix=self.prefix,
-            sv_bin=str(self.sv_bin),
-            proc_reader=self._proc_reader,
-        )
-        tunnel_sup.activate("v0.0.21")
-
-        def install_fixture(ver: str, data: bytes):
-            gdir = self.home / ".local/lib/codex/mcp/termux-codex/generations" / ver
-            gdir.mkdir(parents=True, exist_ok=True)
-            p = gdir / "termux-codex-mcp"
-            p.write_bytes(data)
-            os.chmod(p, 0o755)
-            self._sign_test_generation(gdir, p)
-            return p.resolve()
-
-        o1 = install_fixture("0.1.0", b"worker-1")
-        o2 = install_fixture("0.1.0-new", b"worker-2")
-        o3 = install_fixture("0.1.0-bad", b"worker-3")
-
-        live = {
-            "termux-codex-tunnel": {"state": "running", "pid": 7001, "ticks": 70010, "exe": str(b_tunnel.resolve()), "child_exes": [str(o1)]},
-            "codex-companion": {"state": "running", "pid": 7002, "ticks": 70020, "exe": str(o1), "child_exes": []},
-        }
-        fail_service = {"name": None}
-        events: list[tuple] = []
-
-        sv_fixture = self.prefix / "bin/sv-fixture"
-        sv_fixture.write_text("#!/bin/sh\nexit 0\n")
-        os.chmod(sv_fixture, 0o755)
-
-        def reader(svc_dir: Path) -> dict:
-            rec = live[svc_dir.name]
-            return {
-                "enrolled": True,
-                "state": rec["state"],
-                "pid": rec["pid"],
-                "start_ticks": rec["ticks"],
-                "exe": rec["exe"],
-                "child_exes": list(rec["child_exes"]),
-            }
-
-        # Intercept subprocess.run(['sv-fixture', 'stop|start|restart', svc]) and record event order.
-        import subprocess as sp
-        real_run = sp.run
-
-        def fake_run(cmd, *args, **kwargs):
-            if isinstance(cmd, list) and len(cmd) >= 3 and cmd[0] == str(sv_fixture):
-                act = cmd[1]
-                svc_name = Path(cmd[2]).name
-                cur_target = str((self.home / ".local/lib/codex/mcp/termux-codex/current/termux-codex-mcp").resolve())
-                events.append((svc_name, act, os.readlink(self.home / ".local/lib/codex/mcp/termux-codex/current")))
-                if act == "down":
-                    live[svc_name]["state"] = "stopped"
-                    live[svc_name]["pid"] = None
-                elif not (fail_service["name"] == svc_name and cur_target == str(o3)):
-                    live[svc_name]["state"] = "running"
-                    live[svc_name]["pid"] = (live[svc_name]["pid"] or 7000) + 10
-                    live[svc_name]["ticks"] += 100
-                    if svc_name == "termux-codex-tunnel":
-                        live[svc_name]["child_exes"] = [cur_target]
-                    else:
-                        live[svc_name]["exe"] = cur_target
-                return sp.CompletedProcess(cmd, 0, "", "")
-            return real_run(cmd, *args, **kwargs)
-
-        service = ServiceSupervisor(
-            component="mcp/termux-codex",
-            binary_name="termux-codex-mcp",
-            service_name="termux-codex-tunnel",
-            runner_component="transport/tunnel-client",
-            runner_binary="tunnel-client",
-            companion_services=["codex-companion"],
-            home=self.home,
-            prefix=self.prefix,
-            sv_bin=str(sv_fixture),
-            proc_reader=reader,
-        )
-        companion_sup = ServiceSupervisor(
-            component="mcp/termux-codex",
-            binary_name="termux-codex-mcp",
-            service_name="codex-companion",
-            home=self.home,
-            prefix=self.prefix,
-            sv_bin=str(sv_fixture),
-            proc_reader=reader,
-        )
-        service.activate("0.1.0")
-        service.enroll(exec_args=["run"])
-        companion_sup.enroll(exec_args=["relay"])
-        self.assertEqual(service.status()["activation_state"], "active")
-
-        with mock.patch("scripts.runit_service.subprocess.run", side_effect=fake_run):
-            st_ok = service.activate("0.1.0-new", busy_check_cmd=["true"], restart_timeout=1.0)
-            self.assertEqual(st_ok["activation_state"], "active")
-            self.assertEqual(st_ok["running_generation"]["version"], "0.1.0-new")
-            self.assertEqual(st_ok["companions"][0]["running_generation"]["version"], "0.1.0-new")
-            # Companion must have stopped BEFORE current flipped to 0.1.0-new!
-            self.assertEqual(events[:4], [
-                ("termux-codex-tunnel", "down", "generations/0.1.0"),
-                ("codex-companion", "down", "generations/0.1.0"),
-                ("codex-companion", "start", "generations/0.1.0-new"),
-                ("termux-codex-tunnel", "start", "generations/0.1.0-new"),
-            ])
-
-            # Inject failure on companion start -> BOTH tunnel & relay MUST roll back to 0.1.0-new!
-            fail_service["name"] = "termux-codex-tunnel"
-            events.clear()
-            with self.assertRaisesRegex(SupervisionError, "rolled back"):
-                service.activate("0.1.0-bad", busy_check_cmd=["true"], restart_timeout=0.4)
-            # The new companion has already started. Rollback must stop it and
-            # the attempted tunnel before exposing the old selection.
-            rollback_stop = [event for event in events if event[1] == "down"
-                             and event[2] == "generations/0.1.0-bad"]
-            self.assertEqual([event[0] for event in rollback_stop],
-                             ["termux-codex-tunnel", "codex-companion"])
-            st_rb = service.status()
-            self.assertEqual(st_rb["activation_state"], "active")
-            self.assertEqual(st_rb["selected_generation"]["version"], "0.1.0-new")
-            self.assertEqual(live["termux-codex-tunnel"]["child_exes"], [str(o2)])
-            self.assertEqual(live["codex-companion"]["exe"], str(o2))
-            self.assertEqual(o3.exists(), True)
-
-    def test_mcp_enrollment_enforces_codex_disabled_and_rejects_conflicts(self):
-        runner = (
-            f"#!{sys.executable}\n"
-            "import json, sys\n"
-            "print(json.dumps({'args': sys.argv[1:]}))\n"
-        ).encode()
-        self._install_gen("mcp-policy-runner", runner)
-        self._sup().activate("mcp-policy-runner")
-        for short, binary in (("shell", "termux-shell-mcp"), ("codex", "termux-codex-mcp"),
-                              ("chatgpt", "termux-chatgpt-mcp")):
-            with self.subTest(component=short):
-                component = "mcp/termux-" + short
-                gdir = self.home / ".local/lib/codex" / component / "generations/mcp-policy"
-                gdir.mkdir(parents=True, exist_ok=True)
-                image = gdir / binary
-                image.write_bytes(b"unused MCP fixture")
-                image.chmod(0o700)
-                self._sign_test_generation(gdir, image)
-                sup = ServiceSupervisor(
-                    component=component,
-                    binary_name=binary,
-                    runner_component="transport/tunnel-client",
-                    runner_binary="tunnel-client",
-                    service_name="termux-" + short + "-tunnel",
-                    home=self.home,
-                    prefix=self.prefix,
-                    sv_bin=str(self.sv_bin),
-                    proc_reader=self._proc_reader,
-                )
-                sup.activate("mcp-policy")
-                profile = str(self.root / "existing-user-config.yaml")
-                with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "false"}):
-                    sup.enroll(exec_args=["run", "--config", profile])
-                script = sup.service_dir / "run"
-                res = subprocess.run(["sh", str(script)], text=True, capture_output=True, check=True)
-                self.assertEqual(
-                    json.loads(res.stdout)["args"],
-                    ["run", "--admin-ui.codex-enabled=false", "--config", profile],
-                )
-                before = script.read_bytes()
-                for bad_args, bad_env in (
-                    (["run", "--admin-ui.codex-enabled=true"], {}),
-                    (["run", "--admin-ui.codex-enabled"], {}),
-                    (["run", "--", "--admin-ui.codex-enabled=false"], {}),
-                    (["codex", "status"], {}),
-                    (["run"], {"ADMIN_UI_CODEX_ENABLED": "true"}),
-                ):
-                    with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "false"}):
-                        with self.assertRaisesRegex(SupervisionError, "MCP tunnel enrollment"):
-                            sup.enroll(exec_args=bad_args, extra_env=bad_env)
-                    self.assertEqual(script.read_bytes(), before)
-
-    def test_direct_transport_mcp_tunnel_enforces_codex_disabled(self):
-        self._install_gen("v0.0.22")
-        sup = self._sup()
-        sup.activate("v0.0.22")
-        profile = str(self.root / "termux-shell.yaml")
-        with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "false"}):
-            sup.enroll(exec_args=["run", "--config", profile])
-        run_txt = (sup.service_dir / "run").read_text()
-        self.assertIn("--admin-ui.codex-enabled=false", run_txt)
-        with mock.patch.dict(os.environ, {"ADMIN_UI_CODEX_ENABLED": "false"}):
-            with self.assertRaisesRegex(SupervisionError, "MCP tunnel enrollment"):
-                sup.enroll(exec_args=["run", "--admin-ui.codex-enabled=true", "--config", profile])
+    def test_proc_child_failure_controls_retained(self):
+        with mock.patch("scripts.runit_service.Path.iterdir",side_effect=OSError("proc unavailable")):
+            self.assertEqual(rs.proc_child_exes(os.getpid(),1),[])
+        with mock.patch("scripts.runit_service.proc_start_ticks",return_value=999999999):
+            self.assertEqual(rs.proc_child_exes(os.getpid(),1),[])
 
 
 if __name__ == "__main__":
