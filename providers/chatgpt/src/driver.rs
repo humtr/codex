@@ -29,6 +29,21 @@ pub fn parse_turn_outcome(value: &Value) -> Result<TurnOutcome> {
         .map_err(|detail| ProviderError::unavailable("completion_outcome_unknown", detail))
 }
 
+// This proof is produced only at a known pre-invocation or unacknowledged
+// validated gate. The caller (not the CDP transport) settles durable intent.
+fn rejection(lane: &str, identity: Option<&DispatchIdentity>, error: ProviderError) -> Value {
+    let mut proof = identity.map(|id| json!(id)).unwrap_or_else(|| json!({}));
+    proof["state"] = json!("rejected");
+    proof["executed"] = json!(false);
+    proof["lane_id"] = json!(lane);
+    proof["error"] = json!(error.code);
+    proof["detail"] = json!(error.detail);
+    if let Some(retry_after) = error.retry_after {
+        proof["retry_after"] = json!(retry_after);
+    }
+    proof
+}
+
 pub trait DriverBackend: Send + Sync {
     fn host_running(&self) -> BoxFuture<'_, bool>;
     fn status(&self) -> BoxFuture<'_, Result<Value>>;
@@ -230,12 +245,18 @@ impl CdpDriver {
         stop: Option<watch::Receiver<bool>>,
     ) -> Result<Value> {
         let lane = arg["lane_id"].as_str().unwrap_or_default().to_owned();
-        let rejected = || json!({"state":"rejected","executed":false,"lane_id":lane});
+        let cancelled = || {
+            rejection(
+                &lane,
+                None,
+                ProviderError::unavailable(
+                    "chatgpt_generation_stopped",
+                    "client closed before native invocation",
+                ),
+            )
+        };
         if method == "sendMessage" && stop.as_ref().is_some_and(|rx| *rx.borrow()) {
-            let mut value = rejected();
-            value["error"] = json!("chatgpt_generation_stopped");
-            value["detail"] = json!("client closed before native invocation");
-            return Ok(value);
+            return Ok(cancelled());
         }
         // Native startup, attachment, route registration and encoding do not
         // invoke the original mutation. Distinguish that boundary by control
@@ -345,17 +366,15 @@ impl CdpDriver {
             match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    if let Some(binding) = binding {
-                        binding.reject_pending(&lane, &rejected())?;
-                    }
-                    return Err(error);
+                    return if method == "sendMessage" {
+                        Ok(rejection(&lane, None, error))
+                    } else {
+                        Err(error)
+                    };
                 }
             };
         if method == "sendMessage" && stop.as_ref().is_some_and(|rx| *rx.borrow()) {
-            let mut value = rejected();
-            value["error"] = json!("chatgpt_generation_stopped");
-            value["detail"] = json!("client closed before native invocation");
-            return Ok(value);
+            return Ok(cancelled());
         }
         // Consume received native identity evidence before abandoning
         // the invocation on shutdown; do not race it outside the lane.
@@ -603,17 +622,9 @@ async fn evaluate_turn(
             "native generation stopped before admission",
         )
     };
-    let reject_before_effect =
-        |identity: Option<&DispatchIdentity>, error: ProviderError| -> Result<Value> {
-            if let Some(binding) = binding {
-                let mut proof = identity.map(|id| json!(id)).unwrap_or_else(|| json!({}));
-                proof["state"] = json!("rejected");
-                proof["executed"] = json!(false);
-                proof["lane_id"] = json!(lane);
-                binding.reject_pending(lane, &proof)?;
-            }
-            Err(error)
-        };
+    let reject_before_effect = |identity: Option<&DispatchIdentity>,
+                                error: ProviderError|
+     -> Result<Value> { Ok(rejection(lane, identity, error)) };
     if *shutdown.borrow() {
         return reject_before_effect(None, shutting_down());
     }
@@ -656,16 +667,16 @@ async fn evaluate_turn(
                     // A visited, validated gate without an ACK proves
                     // nonexecution. Never discard that proof on cancellation.
                     if *shutdown.borrow() {
-                        return reject_before_effect(None, shutting_down());
+                        return reject_before_effect(Some(&identity), shutting_down());
                     }
                     if end.as_ref().is_some_and(Result::is_err) {
                         // The drained gate still proves nonexecution even
                         // when the evaluation error won the select.
-                        return reject_before_effect(None, end.take().unwrap().unwrap_err());
+                        return reject_before_effect(Some(&identity), end.take().unwrap().unwrap_err());
                     }
                     if end.is_some() { continue; }
                     if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
-                        let result = reject_before_effect(None, stopped());
+                        let result = reject_before_effect(Some(&identity), stopped());
                         if let Some(f) = stopping.take() { let _ = f.await; }
                         else if !stop_requested {
                             let _ = client.evaluate_json(sid, &stop_expr, Duration::from_secs(15)).await;
@@ -673,7 +684,14 @@ async fn evaluate_turn(
                         return result;
                     }
                     if let Some(binding) = binding {
-                        binding.refine_identity(lane, &identity)?;
+                        if let Err(error) = binding.refine_identity(lane, &identity) {
+                            // No ACK was attempted. Preserve the storage/identity
+                            // failure as an error; do not clear an uncertain row.
+                            return Err(ProviderError {
+                                detail: format!("native dispatch not acknowledged; pending identity refinement failed: {}", error.detail),
+                                ..error
+                            });
+                        }
                     }
                     if *shutdown.borrow() {
                         return reject_before_effect(Some(&identity), shutting_down());
@@ -822,7 +840,7 @@ pub(crate) async fn fixture_page_driver_stream(
         .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).unwrap())
         .collect();
     let proof: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(proof["sends"], 1);
+    assert_eq!(proof["sends"], if mode == "ack-cooldown" { 0 } else { 1 });
     let lane = params["lane_id"].as_str().unwrap();
     let token = "fixture-gate-1";
     let (left, right) = tokio::io::duplex(65536);
@@ -839,6 +857,7 @@ pub(crate) async fn fixture_page_driver_stream(
         json!(lane),
         json!(token)
     );
+    let accepted_ack = mode != "ack-cooldown";
     let inline_gap = mode.starts_with("review-inline-");
     let r2_gap = mode.starts_with("r2-") || mode.starts_with("r3-") || mode.starts_with("w2-");
     let peer = tokio::spawn(async move {
@@ -865,7 +884,7 @@ pub(crate) async fn fixture_page_driver_stream(
         rw.write_all(
             format!(
                 "{}\0",
-                json!({"id":ack["id"],"result":{"result":{"value":true}}})
+                json!({"id":ack["id"],"result":{"result":{"value":accepted_ack}}})
             )
             .as_bytes(),
         )
@@ -1172,8 +1191,8 @@ mod outcome_tests {
                             json!({"lane_id":"lane","admission_token":"token"})
                         );
                         assert!(
-                            !path.exists(),
-                            "visited unacked gate must be cleared before stopping"
+                            path.exists(),
+                            "driver must leave pending ownership to the caller"
                         );
                         shutdown_tx.send_replace(true);
                         let reply = json!({"id":stop["id"],"result":{"result":{"value":{"state":"rejected","executed":false,"lane_id":"lane"}}}});
@@ -1288,12 +1307,16 @@ mod outcome_tests {
                 mode,
                 "shutdown_at_gate" | "cancel_at_gate" | "error_with_reserved_gate"
             ) {
-                let error = result.unwrap_err();
+                let value = result.unwrap();
+                assert_eq!(TurnOutcome::parse(&value), Ok(TurnOutcome::Rejected));
                 if mode == "error_with_reserved_gate" {
-                    assert!(error.detail.contains("native evaluation failed before ACK"));
+                    assert!(value["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("native evaluation failed before ACK"));
                 } else {
                     assert_eq!(
-                        error.code,
+                        value["error"],
                         if mode == "cancel_at_gate" {
                             "chatgpt_generation_stopped"
                         } else {
@@ -1301,6 +1324,8 @@ mod outcome_tests {
                         }
                     );
                 }
+                assert!(binding.entry().unwrap().sending.is_some());
+                binding.reject_pending("lane", &value).unwrap();
                 assert!(binding.entry().is_none());
                 drop(binding);
                 drop(store);
@@ -1394,14 +1419,17 @@ mod outcome_tests {
                     ..Default::default()
                 })
                 .unwrap();
-            let err = driver
+            let value = driver
                 .send_message(json!({"lane_id":lane}), None, Some(&binding), None)
                 .await
-                .unwrap_err();
+                .unwrap();
             // OwnedHost self-execs the current executable as supervisor.
             // A Rust test harness cannot implement that command; qualify
             // the missing-rootfs error separately with the real binary.
-            assert_eq!(err.code, "host_supervisor_exited");
+            assert_eq!(value["error"], "host_supervisor_exited");
+            assert_eq!(TurnOutcome::parse(&value), Ok(TurnOutcome::Rejected));
+            assert!(binding.entry().unwrap().sending.is_some());
+            binding.reject_pending(lane, &value).unwrap();
             assert!(binding.entry().is_none());
         }
         driver.begin_shutdown();
@@ -1411,11 +1439,14 @@ mod outcome_tests {
                 ..Default::default()
             })
             .unwrap();
-        let err = driver
+        let value = driver
             .send_message(json!({"lane_id":"shutdown"}), None, Some(&binding), None)
             .await
-            .unwrap_err();
-        assert_eq!(err.code, "provider_shutting_down");
+            .unwrap();
+        assert_eq!(value["error"], "provider_shutting_down");
+        assert_eq!(TurnOutcome::parse(&value), Ok(TurnOutcome::Rejected));
+        assert!(binding.entry().unwrap().sending.is_some());
+        binding.reject_pending("shutdown", &value).unwrap();
         assert!(binding.entry().is_none());
         drop(binding);
         drop(store);

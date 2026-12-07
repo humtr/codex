@@ -56,11 +56,11 @@
 
   let cachedAppServicesOwner = null;
 
-  async function findAppHttpService() {
+  async function findAppHttpService(cancelled) {
     let owner = cachedAppServicesOwner;
     if (!owner) {
-      const wpReq = await findWebpackRequire();
-      if (!wpReq?.m) return null;
+      const wpReq = await findWebpackRequire(cancelled);
+      if (cancelled?.() || !wpReq?.m) return null;
       const candidates = Object.entries(wpReq.m).filter(([, factory]) => {
         if (typeof factory !== "function") return false;
         const source = Function.prototype.toString.call(factory);
@@ -88,10 +88,12 @@
   const monotonicNow = () => globalThis.performance.now();
   const fetchTimeout = message => Object.assign(new Error(message), { deadline: true });
 
-  async function waitForAppHttpService(untilMs, operation) {
+  async function waitForAppHttpService(untilMs, operation, cancelled) {
     for (;;) {
       operation?.check();
-      const service = await findAppHttpService();
+      if (cancelled?.()) return null;
+      const service = await findAppHttpService(cancelled);
+      if (cancelled?.()) return null;
       if (service) return service;
       const remaining = untilMs - monotonicNow();
       if (remaining <= 0) return null;
@@ -120,7 +122,7 @@
       text:"AppHost project operation deadline expired", retry_after:evidence?.retry_after };
   }
 
-  async function appHostFetch(path, options, endAt, operation) {
+  async function appHostFetch(path, options, endAt, operation, cancelled) {
     let service, requestId, request, result, reader, timer, evidence;
     const withDeadline = (promise, message) => {
       if (operation) return Promise.race([
@@ -138,9 +140,10 @@
     };
     try {
       service = await withDeadline(
-        waitForAppHttpService(Math.min(endAt, monotonicNow() + 8000), operation),
+        waitForAppHttpService(Math.min(endAt, monotonicNow() + 8000), operation, cancelled),
         "app_host_fetch_timeout"
       );
+      if (cancelled?.()) return cancelledRead();
       if (!service) throw new Error("app_host_http_service_unavailable");
       const init = {
         url: path,
@@ -159,6 +162,7 @@
       const id = newUuid();
       if (operation) operation.dispatch();
       else if (monotonicNow() >= endAt) throw fetchTimeout("app_host_fetch_timeout");
+      if (cancelled?.()) return cancelledRead();
       requestId = id;
       request = service.fetch(requestId, init);
       result = await withDeadline(request, "app_host_fetch_timeout");
@@ -435,8 +439,12 @@
   const sharedReads = new Map();
   const accountCheckPath = "/accounts/check/v4-2023-04-27";
 
-  function apiFetch(path, options = {}, timeoutMs = 15000, operation) {
+  const cancelledRead = () => ({ok:false, status:0, json:null,
+    error:"chatgpt_generation_stopped", text:"stopped before read dispatch"});
+
+  function apiFetch(path, options = {}, timeoutMs = 15000, operation, cancelled) {
     operation?.check();
+    if (cancelled?.()) return Promise.resolve(cancelledRead());
     const method = (options.method || "GET").toUpperCase();
     const scope = options.headers?.["X-OpenAI-Expected-Account-Id"];
     const exempt = path === "/stop_conversation" || (path === "/me" && !scope);
@@ -453,13 +461,22 @@
     // Only identical in-flight graph/catalog reads share one request.
     // Project absence must be fresh after the name lock, never shared here.
     const key = JSON.stringify([scope || null, path]);
-    if (coalesce && sharedReads.has(key)) return sharedReads.get(key);
+    if (coalesce && sharedReads.has(key)) {
+      const shared = sharedReads.get(key);
+      shared.waiters.push(cancelled);
+      return shared.promise;
+    }
+    const waiters = [cancelled];
+    const allCancelled = () => waiters.every(waiter => waiter?.() === true);
     const readOnly = method === "GET" || path === "/aip/connectors/links/list_accessible" ||
       path === "/ecosystem/call_mcp";
     const run = async () => {
+      if (allCancelled()) return cancelledRead();
       if (!exempt) {
-        const limited = await (readOnly ? readBudget : sendBudget).acquire(operation?.cancelled, operation?.expired);
+        const limited = await (readOnly ? readBudget : sendBudget).acquire(
+          () => allCancelled() || operation?.cancelled?.(), operation?.expired);
         operation?.check();
+        if (allCancelled()) return cancelledRead();
         if (limited) return limited;
         if (Date.now() < retryAfterUntil) {
           return {
@@ -468,13 +485,13 @@
           };
         }
       }
-      return fetchBackend(path, options, operation?.deadline ?? monotonicNow() + timeoutMs, operation);
+      return fetchBackend(path, options, operation?.deadline ?? monotonicNow() + timeoutMs, operation, allCancelled);
     };
     const request = run();
     if (!coalesce) return request;
-    const shared = request.finally(() => sharedReads.delete(key));
+    const shared = {waiters, promise: request.finally(() => sharedReads.delete(key))};
     sharedReads.set(key, shared);
-    return shared;
+    return shared.promise;
   }
 
   function backendFailure(res, error = res.error || `backend_http_${res.status}`, detail = res.text) {
@@ -486,10 +503,10 @@
       ...(res.retry_after ? { retry_after: res.retry_after } : {}) };
   }
 
-  async function fetchBackend(path, options, deadline, operation) {
+  async function fetchBackend(path, options, deadline, operation, cancelled) {
     let result;
     if (isElectronAppOrigin()) {
-      result = await appHostFetch(path, options, deadline, operation);
+      result = await appHostFetch(path, options, deadline, operation, cancelled);
     } else {
       const apiBase =
         location && location.protocol === "https:"
@@ -500,6 +517,7 @@
       let evidence;
       try {
         operation?.dispatch();
+        if (cancelled?.()) return cancelledRead();
         const resp = await fetch(`${apiBase}${path}`, {
           credentials: "include",
           headers: {
@@ -592,13 +610,14 @@
 
   // Dynamically obtain Rspack's standard `__webpack_require__` export from the
   // page's own module entry `<script type="module" src="...">` (zero hardcoded hashes).
-  async function findWebpackRequire() {
+  async function findWebpackRequire(cancelled) {
     if (typeof globalThis.__termuxWebpackRequire === "function") {
       return globalThis.__termuxWebpackRequire;
     }
     if (!document) return null;
     const scripts = [...document.querySelectorAll('script[type="module"][src]')];
     for (const s of scripts) {
+      if (cancelled?.()) return null;
       try {
         const mod = await import(s.src);
         if (mod && typeof mod.__webpack_require__ === "function") {
@@ -623,7 +642,7 @@
   // Works independently of onboarding screens, modals, or DOM layout.
   // When `waitMs > 0` (used by `sendMessage` on lazy cold boot), polls until the
   // Electron renderer finishes mounting React/Rspack.
-  async function ensureCompletionClient(waitMs = 0) {
+  async function ensureCompletionClient(waitMs = 0, cancelled) {
     if (isCompletionClient(globalThis.__termuxMockCompletionClient)) {
       return globalThis.__termuxMockCompletionClient;
     }
@@ -632,10 +651,11 @@
     }
 
     const tryOnce = async () => {
+      if (cancelled?.()) return null;
       const scope = findAppScope();
       if (!scope) return null;
-      const wpReq = await findWebpackRequire();
-      if (!wpReq || !wpReq.m) return null;
+      const wpReq = await findWebpackRequire(cancelled);
+      if (cancelled?.() || !wpReq || !wpReq.m) return null;
 
       const searchLoadedModules = () => {
         for (const [modId, factory] of Object.entries(wpReq.m)) {
@@ -697,10 +717,12 @@
               return Number(bu) - Number(au);
             });
           for (const cid of orderedIds.slice(0, 20)) {
+            if (cancelled?.()) return null;
             if (![...loadedUrls].some((u) => u.includes(`/${cid}.`))) break;
             try {
               await wpReq.e(cid);
             } catch (_) {}
+            if (cancelled?.()) return null;
             found = searchLoadedModules();
             if (found) return found;
           }
@@ -710,10 +732,11 @@
     };
 
     const first = await tryOnce();
-    if (first || waitMs <= 0) return first;
+    if (cancelled?.() || first || waitMs <= 0) return first;
     const deadline = Date.now() + waitMs;
-    while (Date.now() < deadline) {
+    while (!cancelled?.() && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 400));
+      if (cancelled?.()) return null;
       const hit = await tryOnce();
       if (hit) return hit;
     }
@@ -896,7 +919,7 @@
 
   // Explicit native choices and observed continuation intent need no picker
   // lookup. Bare slugs may instead be Core's synthetic family identifiers.
-  async function selectModel(opts, prior, chatId, accountId, projectId) {
+  async function selectModel(opts, prior, chatId, accountId, projectId, cancelled) {
     if (opts.model != null && (typeof opts.model !== "string" || !opts.model.trim())) return {error:"invalid_model",detail:"explicit model must be a nonempty string"};
     if (opts.reasoning_effort != null && (typeof opts.reasoning_effort !== "string" || !opts.reasoning_effort.trim())) return {error:"invalid_reasoning_effort",detail:"explicit effort must be a nonempty string"};
     const explicit = typeof opts.model === "string" && opts.model.trim() || null;
@@ -922,7 +945,7 @@
       }
     }
     if (laneSwitch) model = priorFamily;
-    const result = await apiFetch(modelPath(Boolean(projectId)), accountScope(accountId));
+    const result = await apiFetch(modelPath(Boolean(projectId)), accountScope(accountId), undefined, undefined, cancelled);
     const failure = modelCatalogFailure(result);
     if (failure) return failure;
     const catalog = result.json;
@@ -1524,13 +1547,14 @@
   // The renderer's named authenticated identity atoms are native state,
   // not /me results, membership order, or a Provider-owned identity cache.
   // The AppHost still guards the actual authenticated request against this pin.
-  async function nativeAccountIdentity() {
+  async function nativeAccountIdentity(cancelled) {
     if (!isElectronAppOrigin()) return null;
     try {
       const scope = cachedCompletionClient?.scope || findAppScope();
       if (typeof scope?.get !== "function") return null;
       if (!nativeAuthOwner) {
-        const wpReq = await findWebpackRequire();
+        const wpReq = await findWebpackRequire(cancelled);
+        if (cancelled?.()) return null;
         const matches = Object.entries(wpReq?.m || {}).filter(([, factory]) => {
           if (typeof factory !== "function") return false;
           const source = Function.prototype.toString.call(factory);
@@ -1550,11 +1574,12 @@
     }
   }
 
-  async function resolveNativeAccount(expected = null, meResponse = null, memberships = null, operation) {
+  async function resolveNativeAccount(expected = null, meResponse = null, memberships = null, operation, cancelled) {
     if (expected != null && !validAccountId(expected)) {
       return {error:"invalid_expected_account_id", detail:"invalid account pin"};
     }
-    const native = meResponse ? null : await nativeAccountIdentity();
+    const native = meResponse ? null : await nativeAccountIdentity(cancelled);
+    if (cancelled?.()) return backendFailure(cancelledRead());
     // An explicit pin is immutable. On the AppHost path every scoped REST
     // request and native prepare/send verifies it at the effect boundary.
     // No standalone /me is needed to authorize that exact same pin.
@@ -1563,14 +1588,16 @@
         {error:"pinned_account_mismatch", detail:"native ChatGPT account changed"} : native;
     }
     if (expected && isElectronAppOrigin()) return {id:expected};
-    const me = meResponse ?? await apiFetch("/me", undefined, undefined, operation);
+    const me = meResponse ?? await apiFetch("/me", undefined, undefined, operation, cancelled);
+    if (cancelled?.()) return backendFailure(cancelledRead());
     if (!me.ok || !me.json) return backendFailure(me);
     const orgs = Array.isArray(me.json.orgs?.data) ? me.json.orgs.data : [];
     const userId = typeof me.json.id === "string" && me.json.id.trim() ? me.json.id : null;
     let id = me.json.account_id ?? (orgs.length === 1 ? orgs[0]?.id : null);
     const detail = "native ChatGPT account identity could not be verified";
     if (id == null && userId) {
-      const resolved = await verifiedNativeAccountForUser(userId, memberships, operation);
+      const resolved = await verifiedNativeAccountForUser(userId, memberships, operation, cancelled);
+      if (cancelled?.()) return backendFailure(cancelledRead());
       if (resolved.error) return resolved;
       id = resolved.id;
       // A valid display-only /me cannot supply a header for ambiguity.
@@ -2146,7 +2173,9 @@
 
     const shouldWaitForBoot =
       isElectronAppOrigin() || Boolean(location && location.protocol === "about:");
-    const client = await ensureCompletionClient(shouldWaitForBoot ? 30000 : 0);
+    const cancelled = () => turn.startup.signal.aborted || isTerminalTurn(turn);
+    const client = await ensureCompletionClient(shouldWaitForBoot ? 30000 : 0, cancelled);
+    if (cancelled()) return turnSnapshot(turn);
     if (!client) {
       return preErr({
         state: "error",
@@ -2156,7 +2185,8 @@
     }
 
     const expectedAccountId = opts.expected_account_id ?? null;
-    const resolved = await resolveNativeAccount(expectedAccountId);
+    const resolved = await resolveNativeAccount(expectedAccountId, null, null, undefined, cancelled);
+    if (cancelled()) return turnSnapshot(turn);
     if (!resolved.id) return preErr(resolved);
     const dispatchAccountId = resolved.id;
 
@@ -2175,7 +2205,8 @@
         typeof opts.expected_head === "string" && opts.expected_head.trim()
           ? opts.expected_head.trim()
           : null;
-      const convRes = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`, accountScope(dispatchAccountId));
+      const convRes = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`, accountScope(dispatchAccountId), undefined, undefined, cancelled);
+      if (cancelled()) return turnSnapshot(turn);
       if (!convRes.ok || !convRes.json) {
         return preErr(backendFailure(convRes));
       }
@@ -2249,7 +2280,8 @@
       }
     }
 
-    const selection = await selectModel(opts, priorSelection, chatId, dispatchAccountId, projectId);
+    const selection = await selectModel(opts, priorSelection, chatId, dispatchAccountId, projectId, cancelled);
+    if (cancelled()) return turnSnapshot(turn);
     if (selection.error) return preErr(selection);
     const {model: modelSlug, effort: rawEffort} = selection;
     const normalizedEffort = normalizeThinkingEffort(modelSlug, rawEffort);
@@ -2323,26 +2355,36 @@
         turn.finish("rejected", { code: "chatgpt_generation_stopped", detail: "stopped before native admission" });
         throw turn.startup.signal.reason;
       }
+      if (Date.now() < retryAfterUntil) {
+        turn.finish("rejected", {code:"backend_http_429", detail:"Retry-After cooldown",
+          retry_after:String(remainingRetryAfterSecs())});
+        throw new Error("Retry-After cooldown");
+      }
       return new Promise((resolve, reject) => {
         const cleanup = () => {
           clearTimeout(timer);
           turn.startup.signal.removeEventListener("abort", abort);
           turn.admissionAck = null;
         };
-        const refuse = (code, detail) => {
+        const refuse = (code, detail, retry_after) => {
           cleanup();
-          turn.finish("rejected", { code, detail });
+          turn.finish("rejected", { code, detail, retry_after });
           reject(new Error(detail));
+          return false;
         };
         const abort = () => refuse("chatgpt_generation_stopped", "stopped before native admission");
         const timer = setTimeout(() => refuse("dispatch_admission_timeout", "native admission timed out before ACK"), 15000);
         turn.startup.signal.addEventListener("abort", abort, { once: true });
         turn.admissionAck = () => {
+          if (Date.now() < retryAfterUntil) {
+            return refuse("backend_http_429", "Retry-After cooldown", String(remainingRetryAfterSecs()));
+          }
           cleanup();
           turn.admissionGranted = true;
           resolveAdmission();
           resolve();
           if (!chatId && turn.chatId) emitIdentity({ kind: "conversation_identity", chat_id: turn.chatId });
+          return true;
         };
         emitIdentity({ kind: "admission", identity: {
           account_id: dispatchAccountId, project_id: projectId, chat_id: chatId,
@@ -2757,8 +2799,8 @@
     });
   }
 
-  async function accountMemberships(operation) {
-    const check = await apiFetch(accountCheckPath, undefined, undefined, operation);
+  async function accountMemberships(operation, cancelled) {
+    const check = await apiFetch(accountCheckPath, undefined, undefined, operation, cancelled);
     const invalid = () => ({accounts: [], ordering: [], error: backendFailure(check,
       "account_membership_invalid", "native membership inventory is incomplete or inconsistent")});
     if (!check.ok) return {accounts: [], ordering: [], error: backendFailure(check)};
@@ -2801,14 +2843,16 @@
     return {accountId: resolved.id || null, accounts, ordering, error: resolved.id ? null : resolved};
   }
 
-  async function verifiedNativeAccountForUser(userId, memberships, operation) {
+  async function verifiedNativeAccountForUser(userId, memberships, operation, cancelled) {
     // Membership/order proves neither active account nor a negative identity.
-    const { accounts, error } = memberships || await accountMemberships(operation);
+    const { accounts, error } = memberships || await accountMemberships(operation, cancelled);
+    if (cancelled?.()) return backendFailure(cancelledRead());
     if (error) return error;
     const candidates = accounts.filter(account => !account.is_deactivated && account.can_access_with_session !== false);
     let verifiedId = null;
     for (const {id} of candidates) {
-      const scoped = await apiFetch("/me", accountScope(id), undefined, operation);
+      const scoped = await apiFetch("/me", accountScope(id), undefined, operation, cancelled);
+      if (cancelled?.()) return backendFailure(cancelledRead());
       // Only the AppHost's typed pre-request guard proves a nonmatching pin.
       if (!scoped.ok && scoped.status === 409 && scoped.native_error_code === "account_changed" && !scoped.retry_after) continue;
       if (!scoped.ok) return backendFailure(scoped);
@@ -3270,8 +3314,7 @@
     const turn = activeTurns.get(lane);
     if (!turn || turn.admissionToken !== token || turn.state !== "in_progress" ||
         turn.startup.signal.aborted || typeof turn.admissionAck !== "function") return false;
-    turn.admissionAck();
-    return true;
+    return turn.admissionAck();
   }
 
   globalThis.__termuxChatGptDriver = {

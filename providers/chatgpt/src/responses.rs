@@ -613,7 +613,10 @@ fn settle_and_commit(
     let outcome = parse_turn_outcome(driver_res)?;
     if outcome == TurnOutcome::Rejected {
         if let Some(lease) = lease {
-            lease.reject_pending(lane_id, driver_res)?;
+            lease.reject_pending(lane_id, driver_res).map_err(|error| ProviderError {
+                detail: format!("original lane {lane_id} proved nonexecution; pending settlement failed: {}", error.detail),
+                ..error
+            })?;
         }
     }
     let owner_error = || {
@@ -2489,6 +2492,126 @@ mod tests {
             let err = exact.reconcile_settled(&settled).unwrap_err();
             assert_eq!(err.code, "chatgpt_output_unavailable");
         }
+    }
+
+    #[tokio::test]
+    async fn exact_cooldown_refusal_from_page_driver_clears_only_in_caller() {
+        let store = Arc::new(ResponseThreadMap::default());
+        let lease = store.lease("session:cooldown").unwrap();
+        let params = json!({"lane_id":"cooldown","native_candidate":{
+            "parent_message_id":"parent","messages":[{"id":"user","role":"user","parts":["fixture"]}]
+        },"model":"auto","preserve_text":true});
+        lease
+            .mark_sending(PendingSend {
+                lane_id: "cooldown".into(),
+                user_message_id: Some("user".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let result = crate::driver::fixture_page_driver_stream(
+            &params,
+            "ack-cooldown",
+            None,
+            Some(&lease),
+            None,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["state"], "rejected");
+        assert_eq!(result["retry_after"], "60");
+        assert!(lease.entry().unwrap().sending.unwrap().admitted);
+        let err = settle_and_commit(
+            &result,
+            &mut TurnAssembly::new(true),
+            &mut ResponsesEncoder::new("cooldown".into(), "model".into()),
+            None,
+            Some(&lease),
+            "cooldown",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "rate_limit_exceeded");
+        assert_eq!(err.retry_after.as_deref(), Some("60"));
+        assert!(lease.entry().is_none());
+    }
+
+    #[test]
+    fn preeffect_rejection_preserves_original_binding_and_storage_failure() {
+        for scope in ["fresh", "bound", "handoff", "write-failure"] {
+            let root =
+                std::env::temp_dir().join(format!("cgp-rejection-{}", random_hex(8).unwrap()));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+            let store = Arc::new(ResponseThreadMap::open(&root).unwrap());
+            let key = "session:original";
+            if matches!(scope, "bound" | "handoff") {
+                let mut entry = ThreadEntry::default();
+                entry.chat_id = "old-chat".into();
+                entry.account_id = Some("account".into());
+                entry.core_thread_id = Some("core".into());
+                store.record([(key.into(), entry)]).unwrap();
+            }
+            let lease = store.lease(key).unwrap();
+            let before = lease.entry();
+            lease
+                .mark_sending(PendingSend {
+                    lane_id: "lane".into(),
+                    user_message_id: Some("user".into()),
+                    chat_id: (scope == "bound").then(|| "old-chat".into()),
+                    core_thread_id: before.as_ref().and_then(|r| r.core_thread_id.clone()),
+                    handoff_window: (scope == "handoff").then_some(1),
+                    ..Default::default()
+                })
+                .unwrap();
+            let pending = lease.entry();
+            let bindings = root.join("bindings");
+            let held = root.join("held-bindings");
+            if scope == "write-failure" {
+                std::fs::rename(&bindings, &held).unwrap();
+            }
+            let proof = json!({"state":"rejected","executed":false,"lane_id":"lane","error":"host_rootfs_not_found"});
+            let err = settle_and_commit(
+                &proof,
+                &mut TurnAssembly::new(true),
+                &mut ResponsesEncoder::new("lane".into(), "model".into()),
+                None,
+                Some(&lease),
+                "lane",
+            )
+            .unwrap_err();
+            let expected = if scope == "write-failure" {
+                assert_eq!(err.code, "response_thread_map_write");
+                assert!(err.detail.contains("proved nonexecution"));
+                assert_eq!(lease.entry(), pending);
+                std::fs::rename(&held, &bindings).unwrap();
+                pending
+            } else {
+                assert!(err.detail.contains("host_rootfs_not_found"));
+                assert_eq!(lease.entry(), before);
+                // A second clear is not idempotently successful.
+                assert!(lease.reject_pending("lane", &proof).is_err());
+                before
+            };
+            drop(lease);
+            drop(store);
+            let reopened = ResponseThreadMap::open(&root).unwrap();
+            assert_eq!(reopened.get(key), expected, "{scope}");
+            drop(reopened);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        let proof = json!({"state":"rejected","executed":false,"lane_id":"utility","error":"host_rootfs_not_found"});
+        assert!(settle_and_commit(
+            &proof,
+            &mut TurnAssembly::new(true),
+            &mut ResponsesEncoder::new("utility".into(), "model".into()),
+            None,
+            None,
+            "utility"
+        )
+        .unwrap_err()
+        .detail
+        .contains("host_rootfs_not_found"));
     }
 
     #[test]

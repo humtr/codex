@@ -6257,6 +6257,22 @@ test("A5 native callback fixture for official Responses consumer", async () => {
         [head]:{id:head,parent:user,message:deliveryMessage(head,{status:undefined,end_turn:undefined,content:{content_type:"text",parts:[""]}})},
       }}};
     }
+    if (mode === "ack-cooldown") {
+      apiMap["GET /backend-api/conversation/a5-cooldown"]={status:429,headers:{"Retry-After":"60"},body:{error:"fixture"}};
+      const env=createMockEnv({apiMap,admissionBehavior(event,ack){
+        void (async()=>{
+          assert.equal((await env.driver.readChat({chat_id:"a5-cooldown"})).error,"backend_http_429");
+          assert.equal(ack(),false);
+        })();
+      }});
+      const result=await env.driver.sendMessage(input.params);
+      assert.equal(result.state,"rejected");
+      assert.equal(result.executed,false);
+      assert.equal(result.retry_after,"60");
+      assert.equal(env.startCalls.length,0);
+      console.log("A5_STREAM_RESULT="+Buffer.from(JSON.stringify({result,identity:env.identityUpdates,events:env.streamUpdates,sends:0})).toString("hex"));
+      continue;
+    }
     const env=createMockEnv({apiMap,
       afterBackendCall:url=>reads.push(url),completionBehavior(a){
         const pair=message=>{const update={type:"message",conversationId:chat,message};a.onDecodedEvent({update});a.onUpdate(update);};
@@ -6980,4 +6996,143 @@ test("O2RV3_PHASE exact UTF8 limit excludes provisional source",async()=>{
 test("O2RV3_PHASE true UTF8 oversized terminal remains unavailable",async()=>{
   const h=await deliveryProjection([o2v3Final("한".repeat(349526))],{preserveText:true});
   assertDeliveryOutput(h,"","o2v3-final");
+});
+
+// A newly observed account-local 429 while Native prepares a first dispatch.
+// Existing Native mock counts actual effects after the awaited admission gate,
+// not merely invocation of startCompletionStream.
+test("O2RV2_L2 cooldown before first dispatch gate",async()=>{
+  let env, failures=0;
+  const chat="o2v2-cooldown-read";
+  env=createMockEnv({
+    apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"fixture"}},
+      [`GET /backend-api/conversation/${chat}`]:{status:429,headers:{"Retry-After":"60"},body:{error:"rate_limited"}}},
+    async startupBehavior(){
+      const blocked=await env.driver.readChat({chat_id:chat});
+      assert.equal(blocked.error,"backend_http_429");
+      failures++;
+    }});
+  const r=await env.driver.sendMessage({lane_id:"o2v2-gate",prompt:"fixture",wait_ms:1000});
+  assert.equal(failures,1);
+  console.log("O2RV2_L2 pre-gate",JSON.stringify({state:r.state,error:r.error,starts:env.startCalls.length,admissions:env.identityUpdates.filter(x=>x.kind==="admission").length}));
+  assert.deepEqual({state:r.state,error:r.error,starts:env.startCalls.length},{state:"rejected",error:"backend_http_429",starts:0});
+});
+test("O2RV2_L2 positive no cooldown startup",async()=>{
+  const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"fixture"}}}});
+  const r=await env.driver.sendMessage({lane_id:"o2v2-gate-control",prompt:"fixture",wait_ms:1000});
+  assert.equal(r.state,"settled");assert.equal(env.startCalls.length,1);
+});
+test("O2RV2_L2 negative previously observed cooldown",async()=>{
+  const chat="o2v2-cooldown-read";
+  const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"fixture"}},
+    [`GET /backend-api/conversation/${chat}`]:{status:429,headers:{"Retry-After":"60"},body:{error:"rate_limited"}}}});
+  const blocked=await env.driver.readChat({chat_id:chat});
+  assert.equal(blocked.error,"backend_http_429");
+  const r=await env.driver.sendMessage({lane_id:"o2v2-gate-control",prompt:"fixture",wait_ms:1000});
+  assert.equal(r.state,"rejected");assert.equal(r.error,"backend_http_429");assert.equal(env.startCalls.length,0);
+});
+
+// O2RV3: actual Page Driver at the existing one-shot admission event/ACK.
+// The fake Native client only counts first effects after beforeFirstDispatch.
+function o2v3CooldownEnv(extra={}) {
+  return createMockEnv({
+    apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"fixture"}},
+      "GET /backend-api/conversation/o2v3-rate":{status:429,headers:{"Retry-After":"60"},body:{error:"rate_limited"}}},
+    ...extra});
+}
+test("O2RV3_ACK cooldown while exact admission ACK waits",async()=>{
+  let enter;const gate=new Promise(r=>enter=r);
+  const env=o2v3CooldownEnv({admissionBehavior(event,ack){enter({event,ack});}});
+  const pending=env.driver.sendMessage({lane_id:"o2v3-gate",prompt:"fixture",wait_ms:1000});
+  const {event,ack}=await gate;
+  assert.equal(env.startCalls.length,0);
+  assert.equal(env.driver.acknowledgeAdmission("other-lane",event.token),false);
+  assert.equal(env.driver.acknowledgeAdmission(event.lane_id,"wrong-token"),false);
+  const rate=await env.driver.readChat({chat_id:"o2v3-rate"});
+  assert.equal(rate.error,"backend_http_429");assert.equal(rate.retry_after,"60");
+  const acked=ack(),again=ack(),result=await pending;
+  const observed=await env.driver.observeChat({lane_id:event.lane_id,local_only:true});
+  const actual={acked,again,state:result.state,error:result.error,executed:result.executed,starts:env.startCalls.length,admissions:env.identityUpdates.filter(x=>x.kind==="admission").length,
+    exactLane:result.lane_id===event.lane_id,exactUser:result.user_message_id===event.identity.user_message_id,exactParent:result.parent_message_id===event.identity.parent_message_id,
+    exactAccount:result.account_id===event.identity.account_id,observed:observed.state};
+  console.log("O2RV3_ACK waiting",JSON.stringify(actual));
+  assert.deepEqual(actual,{acked:false,again:false,state:"rejected",error:"backend_http_429",executed:false,starts:0,admissions:1,exactLane:true,exactUser:true,exactParent:true,exactAccount:true,observed:"rejected"});
+  assert.equal(result.retry_after,"60");
+});
+test("O2RV3_ACK exact no-cooldown ACK admits once",async()=>{
+  let enter;const gate=new Promise(r=>enter=r);
+  const env=o2v3CooldownEnv({admissionBehavior(event,ack){enter({event,ack});}});
+  const pending=env.driver.sendMessage({lane_id:"o2v3-ok",prompt:"fixture",wait_ms:1000});
+  const {event,ack}=await gate;
+  assert.equal(env.startCalls.length,0);assert.equal(ack(),true);assert.equal(ack(),false);
+  const r=await pending;assert.equal(r.state,"settled");assert.equal(env.startCalls.length,1);
+  assert.equal(r.user_message_id,event.identity.user_message_id);
+  assert.equal((await env.driver.sendMessage({lane_id:event.lane_id,prompt:"fixture"})).error,"original_lane_exists");
+  assert.equal(env.startCalls.length,1);
+});
+test("O2RV3_ACK after actual first start cooldown does not undo original",async()=>{
+  let cb,started,env;
+  const gate=new Promise(r=>started=r);
+  env=o2v3CooldownEnv({completionBehavior(args){cb=args;started();return {streamRequestId:"owned-stream"};}});
+  const pending=env.driver.sendMessage({lane_id:"o2v3-started",prompt:"fixture",wait_ms:1000});
+  await gate;assert.equal(env.startCalls.length,1);
+  assert.equal((await env.driver.readChat({chat_id:"o2v3-rate"})).error,"backend_http_429");
+  cb.onUpdate({type:"message",conversationId:"o2v3-owned",message:deliveryMessage("o2v3-final",{end_turn:true,content:{content_type:"text",parts:["FINAL"]}})});
+  cb.onComplete({reason:"done"});
+  const r=await pending;assert.equal(r.state,"settled");assert.equal(r.assistant_text,"FINAL");
+  const same=await env.driver.observeChat({lane_id:"o2v3-started",local_only:true});assert.equal(same.assistant_text,"FINAL");
+  const next=await env.driver.sendMessage({lane_id:"o2v3-next",prompt:"fixture"});
+  assert.equal(next.error,"backend_http_429");assert.equal(next.executed,false);
+  assert.equal(env.startCalls.length,1);assert.equal(env.stopCalls.length,0);
+});
+async function run(cancel, model) {
+  let release, entered;
+  const waiting = new Promise(r=>{release=r});
+  const started = new Promise(r=>{entered=r});
+  const paths=[];
+  const env=createMockEnv({electron:true,preserveOmission:true,now:()=>100000,
+    nativeIdentity:()=>({id:"account-a",userId:"display-a"}),nativeGuard:()=>"account-a",
+    afterBackendCall:(url)=>{paths.push(url);if(url.includes("/conversation/"))entered()},
+    apiMap:{"GET /backend-api/conversation/stage2-chat":{status:200,body:b3Graph(),wait:waiting},
+      ["GET "+b3ModelsProject]:{status:200,body:stage2Catalog}}});
+  const send=env.driver.sendMessage({chat_id:"stage2-chat",lane_id:"cancel-preflight",expected_account_id:"account-a",model,prompt:"fixture",wait_ms:1000});
+  await started;
+  let stop=null;
+  if(cancel) stop=await env.driver.stopGeneration({lane_id:"cancel-preflight"});
+  const atStop=paths.slice(); release();
+  const result=await send;
+  const actual={state:result.state,executed:result.executed,stop:stop?.state??null,stopExecuted:stop?.executed??null,atStop,paths,starts:env.startCalls.length};
+  console.log(JSON.stringify(actual));return actual;
+}
+test("cancelled original may not initiate a new picker REST read after proved preeffect stop",async()=>{
+ const r=await run(true,"z-older");assert.equal(r.stop,"rejected");assert.equal(r.stopExecuted,false);assert.equal(r.state,"rejected");assert.equal(r.starts,0);assert.deepEqual(r.paths,r.atStop);
+});
+test("uncancelled different family picker control",async()=>{
+ const r=await run(false,"z-older");assert.equal(r.state,"settled");assert.equal(r.starts,1);assert.deepEqual(r.paths,["/backend-api/conversation/stage2-chat",b3ModelsProject]);
+});
+test("cancelled exact native model control",async()=>{
+ const r=await run(true,"fixture-thinking");assert.equal(r.stop,"rejected");assert.equal(r.state,"rejected");assert.equal(r.starts,0);assert.deepEqual(r.paths,r.atStop);
+});
+
+// Two consumers share the same in-flight graph read. Stopping the send must
+// not cancel a genuine independent reader or start a picker for the stopped lane.
+test("R2 shared graph reader survives stopped lane",async()=>{
+  let release,entered;
+  const waiting=new Promise(r=>release=r),started=new Promise(r=>entered=r);
+  const paths=[];
+  const env=createMockEnv({electron:true,preserveOmission:true,now:()=>100000,
+    nativeIdentity:()=>({id:"account-a",userId:"display-a"}),nativeGuard:()=>"account-a",
+    afterBackendCall:url=>{paths.push(url);if(url.includes("/conversation/"))entered();},
+    apiMap:{"GET /backend-api/conversation/stage2-chat":{status:200,body:b3Graph(),wait:waiting},
+      ["GET "+b3ModelsProject]:{status:200,body:stage2Catalog}}});
+  const send=env.driver.sendMessage({chat_id:"stage2-chat",lane_id:"cancel-shared",expected_account_id:"account-a",model:"z-older",prompt:"fixture",wait_ms:1000});
+  await started;
+  const other=env.driver.readChat({chat_id:"stage2-chat",expected_account_id:"account-a"});
+  await new Promise(r=>setImmediate(r));
+  assert.equal((await env.driver.stopGeneration({lane_id:"cancel-shared"})).state,"rejected");
+  release();
+  assert.equal((await send).state,"rejected");
+  assert.equal((await other).state,"ok");
+  assert.deepEqual(paths,["/backend-api/conversation/stage2-chat"]);
+  assert.equal(env.startCalls.length,0);
 });
