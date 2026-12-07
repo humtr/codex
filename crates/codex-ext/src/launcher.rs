@@ -115,11 +115,7 @@ impl TermiosGuard {
 
 impl Drop for TermiosGuard {
     fn drop(&mut self) {
-        if let Some(ref t) = self.saved {
-            unsafe {
-                let _ = libc::tcsetattr(0, libc::TCSAFLUSH, t);
-            }
-        }
+        self.restore_terminal();
     }
 }
 

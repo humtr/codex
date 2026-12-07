@@ -176,6 +176,11 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
     leaves the existing TUI in place. Deferred provider switches require a
     launcher that advertises support in its session record. Sessions opened by
     older launchers keep running and decline deferred provider requests.
+  - On launcher exit (including an abruptly exiting child) and before a
+    handoff, the same terminal guard restores saved termios and emits the
+    seven existing screen/cursor/paste/mouse reset sequences only to a TTY.
+    Non-TTY output, inherited descriptors, and the child exit status are
+    preserved; this does not guarantee restoration after launcher SIGKILL.
   - Once idle, parent `cdx` terminates the child TUI (`SIGTERM`, 3s grace) and
     restores the terminal. For an account switch it re-checks idle status,
     stops the idle source daemon via official `codex app-server daemon stop`,
