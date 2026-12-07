@@ -5170,7 +5170,8 @@ async function deliveryProjection(updates, {preserveText=false, reason="done", g
     if(callback.request.messages.some(input=>input.id===message.id)){graph.mapping[message.id].message=message;continue;}
     graph.mapping[message.id]={id:message.id,parent:graph.current_node,message};graph.current_node=message.id;
   }
-  const coldEnv=createMockEnv({apiMap,afterBackendCall(){coldReads++;}});
+  const makeColdEnv=afterBackendCall=>createMockEnv({apiMap,afterBackendCall});
+  const coldEnv=makeColdEnv(()=>{coldReads++;});
   const origin={lane_id:lane,chat_id:chat,account_id:"d3-account",project_id:null,user_message_id:user,parent_message_id:root};
   const cold=await coldEnv.driver.observeChat(origin);
   assert.equal(env.startCalls.length,1);assert.equal(reads,1);assert.equal(coldEnv.startCalls.length,0);assert.equal(coldReads,3);
@@ -5182,7 +5183,7 @@ async function deliveryProjection(updates, {preserveText=false, reason="done", g
   }
   const history=await coldEnv.driver.readChat({chat_id:chat});
   assert.equal(coldReads,4);assert.equal(graphReads,2); // explicit history call only
-  return {live,cold,history,events:env.streamUpdates,perUpdate,callback,graph,env,origin,preserveText,
+  return {live,cold,history,events:env.streamUpdates,perUpdate,callback,graph,env,origin,preserveText,makeColdEnv,
     setAccount: id => { accountId = id; },
     counts:()=>({reads,coldReads,statusReads,graphReads,starts:env.startCalls.length,stops:env.stopCalls.length})};
 }
@@ -6711,4 +6712,102 @@ test("A6.2 producer order, immediate readiness, exact suppression and local over
     assert.ok(!first.events.some(e=>e.item_id==="answer:order-a"));
     assert.equal(first.live.error,"native_content_bound");
   }
+});
+
+// Exact original-lane evidence after local terminal or transport handoff.
+const deliveryProgress=deliveryMessage("o1-progress",{channel:"commentary",end_turn:false,content:{content_type:"text",parts:["PROGRESS"]}});
+const lateDeliveryFinal=deliveryMessage("o1-final",{end_turn:true,content:{content_type:"text",parts:["FINAL"]}});
+const observeDeliveryGraph=async h=>{
+  const env=h.makeColdEnv();
+  const outcome=await env.driver.observeChat(h.origin);
+  assert.equal(env.startCalls.length,0);
+  if(outcome.state==="settled"){
+    assert.equal(outcome.user_message_id,h.origin.user_message_id);
+    assert.equal(outcome.parent_message_id,h.origin.parent_message_id);
+    assert.equal(outcome.remote_head,h.graph.current_node);
+  } else {
+    assert.equal(outcome.user_message_id,undefined);
+    assert.equal(outcome.parent_message_id,undefined);
+  }
+  return {outcome,history:await env.driver.readChat({chat_id:h.origin.chat_id})};
+};
+const addDeliveryGraphMessage=(h,msg,parent=h.graph.current_node,selected=true)=>{
+  h.graph.mapping[msg.id]={id:msg.id,parent,message:msg};
+  if(selected)h.graph.current_node=msg.id;
+};
+test("settled outputless live lane is immutable while a fresh exact graph can prove late output",async()=>{
+  const h=await deliveryProjection([deliveryProgress]);
+  assertLiveOutput(h,"",null);assert.equal(h.cold.state,"unknown");
+  const before=h.counts(), eventCount=h.events.length;
+  // A final arrives after the caller has received the first settled snapshot.
+  h.callback.onDecodedEvent({update:{type:"message",conversationId:h.origin.chat_id,message:lateDeliveryFinal}});
+  h.callback.onUpdate({type:"message",conversationId:h.origin.chat_id,message:lateDeliveryFinal});
+  h.callback.onComplete({reason:"done"});
+  addDeliveryGraphMessage(h,lateDeliveryFinal);
+  assert.deepEqual(JSON.parse(JSON.stringify(await h.env.driver.observeChat(h.origin))),JSON.parse(JSON.stringify(h.live)));
+  assert.equal(h.events.length,eventCount);assert.deepEqual(h.counts(),before);
+  const after=await observeDeliveryGraph(h);
+  assert.equal(after.outcome.state,"settled");assert.equal(after.outcome.message_id,lateDeliveryFinal.id);
+  assert.equal(after.outcome.assistant_text,"FINAL");assert.equal(after.history.messages.at(-1).text,"FINAL");
+  assert.ok(!after.outcome.output_unavailable);
+  console.log("NATIVE_EVIDENCE late-final",JSON.stringify({initial:h.live.state,initialAnswer:h.live.assistant_text,liveReadsDelta:h.counts().reads-before.reads,lateEvents:h.events.length-eventCount,cold:after.outcome.state,coldAnswer:after.outcome.assistant_text,starts:h.counts().starts}));
+});
+test("hidden and unselected sibling finals cannot prove selected original output",async()=>{
+  const hidden={...lateDeliveryFinal,metadata:{is_visually_hidden_from_conversation:true}};
+  const h=await deliveryProjection([deliveryProgress,hidden]);
+  assertLiveOutput(h,"",null);assert.equal(h.cold.state,"unknown");
+  assert.ok(!h.history.messages.some(m=>m.id===hidden.id));
+  const sibling={...lateDeliveryFinal,id:"o1-sibling"};
+  addDeliveryGraphMessage(h,sibling,h.origin.user_message_id,false);
+  const excluded=await observeDeliveryGraph(h);
+  assert.equal(excluded.outcome.state,"unknown");assert.ok(!excluded.history.messages.some(m=>m.id===sibling.id));
+  h.graph.current_node=sibling.id;
+  const selected=await observeDeliveryGraph(h);
+  assert.equal(selected.outcome.state,"settled");assert.equal(selected.outcome.assistant_text,"FINAL");
+  console.log("NATIVE_EVIDENCE graph exclusion",JSON.stringify({hidden:true,siblingInitiallySelected:false,initial:"unknown",selected:selected.outcome.state}));
+});
+test("later foreign user and stale sibling graph cannot settle the original lane",async()=>{
+  const h=await deliveryProjection([deliveryProgress]);
+  const later=deliveryMessage("o1-later-user",{author:{role:"user"},channel:undefined,end_turn:undefined,content:{content_type:"text",parts:["LATER USER"]}});
+  addDeliveryGraphMessage(h,later);addDeliveryGraphMessage(h,lateDeliveryFinal);
+  const after=await observeDeliveryGraph(h);
+  assert.equal(after.outcome.state,"unknown");assert.equal(after.outcome.assistant_text,undefined);
+  assert.equal(after.history.messages.at(-1).text,"FINAL");
+  // Selected stale sibling excludes the admitted user; history is not proof.
+  const siblingUser={...later,id:"o1-sibling-user"};
+  addDeliveryGraphMessage(h,siblingUser,h.origin.parent_message_id);addDeliveryGraphMessage(h,{...lateDeliveryFinal,id:"o1-sibling-final"});
+  assert.equal((await observeDeliveryGraph(h)).outcome.state,"unknown");
+  console.log("NATIVE_EVIDENCE foreign and stale head",JSON.stringify({laterUser:"unknown",sibling:"unknown",starts:h.counts().starts}));
+});
+test("terminal output evidence distinguishes genuine empty, partial, absent final and EOF",async()=>{
+  const empty=await deliveryProjection([deliveryEmpty]);
+  assertDeliveryOutput(empty,"",deliveryEmpty.id);
+  const partial=deliveryMessage("o1-partial",{end_turn:false,content:{content_type:"text",parts:["PARTIAL"]}});
+  const p=await deliveryProjection([partial]);
+  assertLiveOutput(p,"",null);assert.ok(p.live.items.some(i=>i.kind==="partial_answer"&&i.text==="PARTIAL"));
+  assert.equal(p.cold.state,"unknown");
+  const missing=await deliveryProjection([deliveryProgress]);
+  assertLiveOutput(missing,"",null);assert.equal((await observeDeliveryGraph(missing)).outcome.state,"unknown");
+  const eof=await deliveryProjection([deliveryProgress],{reason:"eof"});
+  assert.equal(eof.live.state,"unknown");assert.equal(eof.cold.state,"unknown");
+  console.log("NATIVE_EVIDENCE absence matrix",JSON.stringify({empty:[empty.live.state,empty.cold.state],partial:[p.live.state,p.cold.state],missing:[missing.live.state,missing.cold.state],eof:[eof.live.state,eof.cold.state]}));
+});
+test("tool result and transport handoff do not settle execution before original terminal",async()=>{
+  let cb;
+  const chat="o1-result-handoff";
+  const env=createMockEnv({apiMap:{"GET /backend-api/me":{status:200,body:{account_id:"o1-account"}}},completionBehavior(args){
+    cb=args;args.onEarlyStreamHandoff(chat);
+    // A synthetic public connector result (not proof of upstream model consumption).
+    args.onUpdate({type:"message",conversationId:chat,message:{id:"tool-result",author:{role:"tool",name:"TermuxFixture.example"},status:"finished_successfully",end_turn:false,content:{content_type:"code",parts:["FIXTURE"]},metadata:{tool_response_metadata:{mcp_tool_result:{}}}}});
+    args.onTransportClose();args.onPrematureTermination();
+    args.onError({message:"synthetic transport lost"});
+    return {streamRequestId:"o1-stream"};
+  }});
+  const first=await env.driver.sendMessage({lane_id:"o1-handoff-lane",prompt:"synthetic",push_events:true});
+  assert.equal(first.state,"unknown");
+  assert.ok(env.streamUpdates.some(e=>e.kind==="item_upsert"&&e.text==="Completed TermuxFixture.example"));
+  cb.onUpdate({type:"message",conversationId:chat,message:lateDeliveryFinal});cb.onComplete({reason:"done"});
+  const last=await env.driver.observeChat({lane_id:"o1-handoff-lane",chat_id:chat,local_only:true});
+  assert.equal(last.state,"settled");assert.equal(last.assistant_text,"FINAL");assert.equal(env.startCalls.length,1);
+  console.log("NATIVE_EVIDENCE result handoff",JSON.stringify({toolResultObserved:true,transportLost:first.state,recovered:last.state,starts:env.startCalls.length}));
 });

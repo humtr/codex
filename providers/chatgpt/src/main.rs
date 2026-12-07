@@ -2071,6 +2071,7 @@ mod tests {
             ("r3-explicit-hint-final", "", "Final"),
             ("r3-explicit-revision", "", "$6"),
         ];
+        let mut outcomes = std::collections::BTreeMap::new();
         for (mode, old, changed) in cases {
             for (stream, gap, exact) in [
                 (true, 180, false),
@@ -2087,9 +2088,6 @@ mod tests {
                 }
                 // R3 normal wire schedules are preserved in the independent test.
                 if mode.starts_with("r3-") && !exact {
-                    continue;
-                }
-                if mode.starts_with("w2-active-") && exact {
                     continue;
                 }
                 let failure = mode == "w2-overbound-terminal";
@@ -2128,6 +2126,7 @@ mod tests {
                             .collect::<Vec<_>>();
                         let mut active = None;
                         let mut part = None;
+                        let mut phase = Value::Null;
                         let mut emitted = String::new();
                         for (seq, f) in frames.iter().enumerate() {
                             assert_eq!(f["sequence_number"], seq);
@@ -2137,6 +2136,13 @@ mod tests {
                                     assert!(part.is_none());
                                     assert_eq!(f["output_index"], done.len());
                                     active = Some(f["item"]["id"].clone());
+                                    phase = f["item"]["phase"].clone();
+                                    if exact {
+                                        assert!(matches!(
+                                            phase.as_str(),
+                                            Some("commentary" | "final_answer")
+                                        ));
+                                    }
                                 }
                                 "response.content_part.added" => {
                                     assert_eq!(active.as_ref().unwrap(), &f["item_id"]);
@@ -2168,14 +2174,33 @@ mod tests {
                                     assert!(part.is_none());
                                     assert_eq!(f["output_index"], done.len());
                                     assert_eq!(f["item"]["content"][0]["text"], emitted);
+                                    if phase.is_null() {
+                                        assert!(matches!(
+                                            f["item"]["phase"].as_str(),
+                                            Some("partial_answer" | "final_answer")
+                                        ));
+                                    } else {
+                                        assert_eq!(f["item"]["phase"], phase);
+                                    }
                                     done.push(f["item"].clone());
                                 }
                                 _ => {}
                             }
                         }
+                        assert_eq!(
+                            frames
+                                .iter()
+                                .filter(|f| matches!(
+                                    f["type"].as_str(),
+                                    Some("response.completed" | "response.failed")
+                                ))
+                                .count(),
+                            1
+                        );
                         let end = frames.last().unwrap();
                         if failure {
                             assert_eq!(end["type"], "response.failed");
+                            assert_eq!(end["response"]["output"], json!([]));
                             assert_eq!(end["response"]["error"]["code"], "chatgpt_driver_failed");
                             assert!(end["response"]["error"]["message"]
                                 .as_str()
@@ -2224,13 +2249,24 @@ mod tests {
                     assert!(binding.remote_head.is_none());
                     assert!(binding.user_message_id.is_some());
                     assert!(binding.parent_message_id.is_some());
+                    assert!(outcomes.insert((mode, stream, gap, exact), false).is_none());
                     eprintln!("W2 bound failure {mode} stream={stream} gap={gap} exact={exact}: remote settled, pending clear, no canonical output");
                     continue;
                 }
                 let expected = if mode.starts_with("w2-active-") {
                     let mut items = vec![];
+                    // Independent raw-mode oracle: exact preserves public commentary
+                    // verbatim, including otherwise held backticks/currency. The
+                    // distinct b/c observations close a before its revision.
                     if stream {
-                        items.push(("commentary", old));
+                        let original = if exact
+                            && matches!(mode, "w2-active-incompatible" | "w2-active-same-prefix")
+                        {
+                            "Check `old`"
+                        } else {
+                            old
+                        };
+                        items.push(("commentary", original));
                     }
                     items.extend([
                         ("commentary", "$5"),
@@ -2282,10 +2318,26 @@ mod tests {
                 assert_eq!(row.input_len, input.len() + expected_canon.len());
                 let expected_digest = crate::session::prefix_extend(input_digest, &expected_canon);
                 assert_eq!(row.prefix_sha256, expected_digest);
-                assert!(!row.native.unwrap().output_unavailable);
+                let binding = row.native.unwrap();
+                assert!(!binding.output_unavailable);
+                assert!(binding.user_message_id.is_some());
+                assert!(binding.parent_message_id.is_some());
+                assert!(binding.remote_head.is_none());
+                assert!(outcomes.insert((mode, stream, gap, exact), true).is_none());
                 eprintln!("W2 actual {mode} stream={stream} gap={gap} exact={exact}: {actual:?} digest={expected_digest:02x?}");
             }
         }
+        assert_eq!(outcomes.len(), 44);
+        assert_eq!(outcomes.values().filter(|&&ok| ok).count(), 38);
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|((mode, _, _, exact), ok)| mode.starts_with("w2-active-")
+                    && *exact
+                    && **ok)
+                .count(),
+            12
+        );
     }
 
     #[tokio::test]

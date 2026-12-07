@@ -2130,6 +2130,230 @@ mod tests {
         }
     }
 
+    // A real revision crosses an earlier held/represented source. Error
+    // terminals do not erase already emitted history or expose stale suffixes.
+    #[test]
+    fn intermediate_wire_revision_withdrawal_and_terminal() {
+        use StreamItemKind::{Answer, Commentary};
+        let deltas = |frames: &[Value]| -> Vec<String> {
+            frames
+                .iter()
+                .filter(|f| f["type"] == "response.output_text.delta")
+                .map(|f| f["delta"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let mut count = 0;
+        for exact in [false, true] {
+            for terminal in ["final", "withdraw-outputless", "overflow"] {
+                let final_available = terminal == "final";
+                let mut asm = TurnAssembly::new(exact);
+                let mut enc = ResponsesEncoder::new("revision_trace".into(), "model".into());
+                let mut frames = enc.start();
+                let mut expected = vec![
+                    ("commentary", if exact { "Old `held`" } else { "Old " }),
+                    ("commentary", "$5"),
+                    (
+                        "commentary",
+                        if final_available || exact {
+                            "New `suffix`"
+                        } else {
+                            "New "
+                        },
+                    ),
+                ];
+                if final_available {
+                    expected.push(("final_answer", "  Final `raw`  "));
+                }
+
+                let mut steps = Vec::new();
+                let mut closed_count = 0;
+                let mut observe =
+                    |event: StreamEvent, expected_delta: &[&str], expected_closed: usize| {
+                        let change = asm.apply_event(event);
+                        let batch = enc.flush_update(&mut asm, change);
+                        let actual_delta = deltas(&batch);
+                        assert_eq!(
+                            actual_delta,
+                            expected_delta,
+                            "{exact} {terminal} step {}",
+                            steps.len()
+                        );
+                        if exact {
+                            assert!(
+                                batch
+                                    .iter()
+                                    .all(|f| f["type"] != "response.output_item.added"
+                                        || f["item"]["phase"] == "commentary"),
+                                "exact live answer"
+                            );
+                        }
+                        for f in batch
+                            .iter()
+                            .filter(|f| f["type"] == "response.output_item.done")
+                        {
+                            let (phase, text) = expected[closed_count];
+                            assert_eq!(f["output_index"], closed_count);
+                            assert_eq!(
+                                f["item"]["id"],
+                                format!("msg_revision_trace_{closed_count}")
+                            );
+                            assert_eq!(f["item"]["phase"], phase);
+                            assert_eq!(f["item"]["content"][0]["text"], text);
+                            closed_count += 1;
+                        }
+                        assert_eq!(
+                            closed_count,
+                            expected_closed,
+                            "{exact} {terminal} step {}",
+                            steps.len()
+                        );
+                        steps.push(actual_delta);
+                        frames.extend(batch);
+                    };
+                let up = |id: &str, kind, text: &str, committed, order| StreamEvent::ItemUpsert {
+                    item_id: id.into(),
+                    item_kind: kind,
+                    text: text.into(),
+                    committed,
+                    streamable: true,
+                    order,
+                };
+                observe(
+                    up("a", Commentary, "Old `held`", false, ItemOrder::Tail),
+                    if exact { &["Old `held`"] } else { &["Old "] },
+                    0,
+                );
+                observe(
+                    up("b", Commentary, "$5", false, ItemOrder::Tail),
+                    if exact { &["$5"] } else { &[] },
+                    usize::from(exact),
+                );
+                observe(
+                    up("a", Commentary, "New `suffix`", false, ItemOrder::Tail),
+                    if exact {
+                        &["New `suffix`"]
+                    } else {
+                        &["$5", "New "]
+                    },
+                    2,
+                );
+                // Already represented B: a same-text commit cannot replay.
+                observe(up("b", Commentary, "$5", true, ItemOrder::Keep), &[], 2);
+                if final_available {
+                    observe(
+                        up("a", Commentary, "New `suffix`", true, ItemOrder::Keep),
+                        if exact { &[] } else { &["`suffix`"] },
+                        3,
+                    );
+                    observe(
+                        up("f", Answer, "  Final `raw`  ", true, ItemOrder::Tail),
+                        if exact { &[] } else { &["  Final `raw`  "] },
+                        if exact { 3 } else { 4 },
+                    );
+                } else {
+                    observe(
+                        StreamEvent::ItemRemove {
+                            item_id: "a".into(),
+                        },
+                        &[],
+                        3,
+                    );
+                }
+                if terminal == "overflow" {
+                    observe(StreamEvent::Overflow, &[], 3);
+                }
+                let settled = if final_available {
+                    json!({"state":"settled","items":[{"id":"b","kind":"commentary","text":"$5"},{"id":"a","kind":"commentary","text":"New `suffix`"},{"id":"f","kind":"answer","text":"  Final `raw`  "}]})
+                } else {
+                    json!({"state":"settled","output_unavailable":true,"items":[{"id":"b","kind":"commentary","text":"$5"}]})
+                };
+                let error = match (exact, terminal) {
+                    (_, "overflow") => Some("cdp_lane_overflow"),
+                    (true, "withdraw-outputless") => Some("chatgpt_output_unavailable"),
+                    _ => None,
+                };
+                let result = asm.reconcile_settled(&settled);
+                let (tail, response) = if let Some(code) = error {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code, code);
+                    let failed = enc.failed(err);
+                    assert_eq!(failed["response"]["error"]["code"], code);
+                    let response = failed["response"].clone();
+                    (vec![failed], response)
+                } else {
+                    result.unwrap();
+                    enc.finish(&mut asm, &settled)
+                };
+                assert_eq!(
+                    deltas(&tail),
+                    if exact && final_available {
+                        vec!["  Final `raw`  "]
+                    } else {
+                        vec![]
+                    }
+                );
+                frames.extend(tail);
+
+                // Independently literal-checked wire history (not a copy of the
+                // earlier frame vector). Failure may have closed wire items
+                // but MUST NOT advertise them as canonical terminal output.
+                let closed = frames
+                    .iter()
+                    .filter(|f| f["type"] == "response.output_item.done")
+                    .map(|f| f["item"].clone())
+                    .collect::<Vec<_>>();
+                let actual = closed
+                    .iter()
+                    .map(|i| {
+                        (
+                            i["phase"].as_str().unwrap(),
+                            i["content"][0]["text"].as_str().unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+                assert_sequential_messages(&frames, &json!({"output":closed}));
+                let end = frames.last().unwrap();
+                assert_eq!(end["response"], response);
+                if error.is_some() {
+                    assert_eq!(end["type"], "response.failed");
+                    assert_eq!(response["status"], "failed");
+                    assert_eq!(response["output"], json!([]));
+                } else {
+                    assert_eq!(end["type"], "response.completed");
+                    assert_eq!(response["status"], "completed");
+                    assert_eq!(response["end_turn"], true);
+                    assert_eq!(response["output"], json!(closed));
+                }
+                let canonical = response["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| crate::turn::canonical_item(i).unwrap().unwrap())
+                    .collect::<Vec<_>>();
+                let expected_canonical = if error.is_some() {
+                    vec![]
+                } else {
+                    expected.iter().map(|(phase,text)| json!({"type":"message","role":"assistant","phase":phase,"parts":[text]})).collect::<Vec<_>>()
+                };
+                assert_eq!(canonical, expected_canonical);
+                assert_eq!(
+                    frames
+                        .iter()
+                        .filter(|f| matches!(
+                            f["type"].as_str(),
+                            Some("response.completed" | "response.failed")
+                        ))
+                        .count(),
+                    1
+                );
+                eprintln!("ENCODER_TRACE exact={exact} terminal={terminal} steps={steps:?} closed={actual:?} final={}", end["type"]);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 6);
+    }
+
     #[test]
     fn w2_terminal_raw_joined_bounds_and_defensive_reconciliation() {
         let limit = crate::stream::MAX_FINAL_ANSWER_BYTES;

@@ -167,6 +167,30 @@ fn start_mock_provider(
                 eprintln!("fixture observe: {body_json}");
             }
             let resp_val = match (method.as_str(), path.as_str()) {
+                ("POST", "/control/observe")
+                    if lost_send_observation
+                        .as_ref()
+                        .is_some_and(|mode| [7, 8].contains(&mode.load(Ordering::SeqCst))) =>
+                {
+                    let m = lost_send_observation
+                        .as_ref()
+                        .unwrap()
+                        .load(Ordering::SeqCst);
+                    let exact_origin = body_json["chat_id"] == "o1-chat"
+                        && body_json["account_id"] == "o1-account"
+                        && body_json["project_id"].is_null()
+                        && body_json["user_message_id"] == "o1-user"
+                        && body_json["parent_message_id"] == "o1-parent";
+                    if (m == 7 && body_json["local_only"] != true) || (m == 8 && !exact_origin) {
+                        json!({"state":"not_found","lane_id":body_json["lane_id"]})
+                    } else {
+                        json!({"state":"settled","lane_id":body_json["lane_id"],
+                            "chat_id":"o1-chat","account_id":"o1-account","project_id":null,
+                            "user_message_id":"o1-user","parent_message_id":"o1-parent",
+                            "generating":false,"message_id":if m==7 {Value::Null}else{json!("o1-final")},
+                            "output_unavailable":m==7,"assistant_text":if m==7 {""}else{"LATE_OWNER_FINAL"}})
+                    }
+                }
                 // A remote graph can prove the supplied foreign anchor, but it
                 // cannot supply the first admission identity for this receipt.
                 ("POST", "/control/observe")
@@ -855,4 +879,83 @@ fn explicit_profile_and_pagination_pin_keep_the_original_receipt_route() {
     stop_mock_provider(&a, a_server);
     stop_mock_provider(&b, b_server);
     fs::remove_dir_all(home).unwrap();
+}
+
+// Simulated remote owner upgrades its output evidence after its terminal
+// execution receipt has been durably settled. No live service or account.
+#[test]
+fn settled_outputless_receipt_survives_lost_reply_and_later_owner_output() {
+    let root = temp_dir("o1-mcp-output");
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let tok = write_private_token(&root, token);
+    let rcpt = root.join("receipts");
+    let sends = Arc::new(AtomicUsize::new(0));
+    let mode = Arc::new(AtomicUsize::new(7));
+    let (url, h) = start_mock_provider(
+        token.to_owned(),
+        Arc::clone(&sends),
+        Some(Arc::clone(&mode)),
+    );
+    let request = |arguments: Value| {
+        let replies = run_mcp_session(
+            &url,
+            &tok,
+            &rcpt,
+            &[json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"chatgpt_send","arguments":arguments}
+            })],
+        );
+        tool_payload(&replies[0])
+    };
+    let send = json!({"action":"send","call_id":"o1-receipt-late-output","prompt":"synthetic"});
+    let observe = json!({"action":"observe","call_id":"o1-receipt-late-output"});
+    let (first, err) = request(send.clone());
+    assert!(err);
+    assert_eq!(first["state"], "delivery_unknown");
+    let path = rcpt.join(format!(
+        "{}.json",
+        mcp_kit::sha256_hex(b"o1-receipt-late-output")
+    ));
+    let started = serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(started["state"], "started");
+    let lane = first["lane_id"].as_str().unwrap();
+    let (empty, err) = request(observe.clone());
+    assert!(!err);
+    assert_eq!(empty["state"], "settled");
+    assert_eq!(empty["output_unavailable"], true);
+    assert_eq!(empty["assistant_text"], "");
+    assert_eq!(empty["message_id"], Value::Null);
+    assert_eq!(empty["lane_id"], lane);
+    let bytes = fs::read(&path).unwrap();
+    let receipt = serde_json::from_slice::<Value>(&bytes).unwrap();
+    assert_eq!(receipt["state"], "settled");
+    assert_eq!(receipt["outcome"]["lane_id"], lane);
+    assert_eq!(receipt["outcome"]["assistant_text"], "");
+    assert_eq!(receipt["outcome"]["output_unavailable"], true);
+    assert_eq!(receipt["outcome"]["user_message_id"], "o1-user");
+    assert_eq!(receipt["outcome"]["parent_message_id"], "o1-parent");
+    mode.store(8, Ordering::SeqCst);
+    let (fresh, err) = request(json!({"action":"observe","lane_id":lane,
+        "chat_id":"o1-chat","account_id":"o1-account","project_id":null,
+        "user_message_id":"o1-user","parent_message_id":"o1-parent"}));
+    assert!(!err);
+    assert_eq!(fresh["state"], "settled");
+    assert_eq!(fresh["assistant_text"], "LATE_OWNER_FINAL");
+    assert_eq!(fresh["message_id"], "o1-final");
+    assert_eq!(fresh["lane_id"], lane);
+    for args in [observe, send] {
+        let (saved, err) = request(args);
+        assert!(!err);
+        assert_eq!(saved["state"], "settled");
+        assert_eq!(saved["assistant_text"], "");
+        assert_eq!(saved["output_unavailable"], true);
+        assert_eq!(saved["lane_id"], lane);
+        assert_eq!(saved["message_id"], Value::Null);
+    }
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    println!("RECEIPT_EVIDENCE original_send_count=1 initial=delivery_unknown empty=settled explicit_owner=LATE_OWNER_FINAL receipt_readback=settled_empty receipt_bytes_unchanged=true");
+    stop_mock_provider(&url, h);
+    let _ = fs::remove_dir_all(&root);
 }
