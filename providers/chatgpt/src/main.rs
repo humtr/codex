@@ -6732,6 +6732,125 @@ stream_max_retries = 0
             0
         );
     }
+    #[tokio::test]
+    async fn utility_namespace_declarations_reject_before_project_and_preserve_ordinary() {
+        let driver = MockDriver::new(
+            json!({"state":"settled","chat_id":"declaration-fixture","assistant_text":"FIXTURE"}),
+        );
+        let threads = Arc::new(crate::responses::ResponseThreadMap::default());
+        let history = config::HistoryConfig {
+            utility_project_name: Some("Requested".into()),
+            project_id: Some("g-p-ordinary".into()),
+            ..Default::default()
+        };
+        let metadata = json!({"request_kind":"turn","thread_source":"thread_title"});
+        let nested = json!({"type":"namespace","name":"fixture-namespace","description":"","tools":[{"type":"function_call_output","call_id":"fixture-call","output":"fixture-result"}]});
+        let malformed =
+            json!({"type":"namespace","name":"fixture-namespace","description":"","tools":17});
+        let valid = json!({"type":"namespace","name":"functions","description":"","tools":[
+            {"type":"function","name":"lookup","description":"fixture","strict":false,"parameters":{"type":"object","properties":{"type":{"enum":["function_call_output"]}}}},
+            {"type":"custom","name":"patch","description":"fixture","format":{"type":"grammar","syntax":"lark","definition":"start: fixture"}}
+        ]});
+        let request = |inventory: &Value, in_band: bool| {
+            let user = json!({"role":"user","content":"fixture"});
+            let mut b =
+                json!({"stream":false,"model":"gpt-6-2-thinking","reasoning":{"effort":"max"}});
+            if in_band {
+                b["input"] = json!([{"type":"additional_tools","role":"developer","tools":[inventory]},user]);
+            } else {
+                b["input"] = json!([user]);
+                b["tools"] = json!([inventory]);
+            }
+            b
+        };
+        for in_band in [false, true] {
+            for bad in [&nested, &malformed] {
+                let result = crate::responses::handle_responses_with_metadata(
+                    driver.clone(),
+                    &Default::default(),
+                    &history,
+                    &Default::default(),
+                    threads.clone(),
+                    Some("declaration-fixture".into()),
+                    Some(metadata.clone()),
+                    Duration::from_secs(5),
+                    request(bad, in_band),
+                )
+                .await;
+                assert_eq!(result.err().unwrap().code, "native_content_unsupported");
+                assert!(driver.last_send.lock().unwrap().is_none());
+                assert!(threads.get("session:declaration-fixture").is_none());
+            }
+        }
+        assert_eq!(
+            driver
+                .project_list_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            driver
+                .project_create_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        for in_band in [false, true] {
+            let response = crate::responses::handle_responses_with_metadata(
+                driver.clone(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                threads.clone(),
+                Some("declaration-fixture".into()),
+                Some(metadata.clone()),
+                Duration::from_secs(5),
+                request(&valid, in_band),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let _ = to_bytes(response.into_body(), 65536).await.unwrap();
+            let sent = driver.last_send.lock().unwrap().take().unwrap();
+            assert_eq!(sent["utility"], true);
+            assert_eq!(sent["temporary"], true);
+            assert!(sent["reasoning_effort"].is_null());
+            assert_eq!(
+                sent["native_candidate"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                sent["native_candidate"]["messages"][0]["parts"],
+                json!(["fixture"])
+            );
+            assert!(threads.get("session:declaration-fixture").is_none());
+        }
+        // This validator is utility-only; ordinary existing declaration
+        // treatment and binding still apply to the same input.
+        let response = crate::responses::handle_responses_with_metadata(
+            driver.clone(),
+            &Default::default(),
+            &history,
+            &Default::default(),
+            threads.clone(),
+            Some("ordinary-declaration".into()),
+            Some(json!({"request_kind":"turn","thread_source":"user"})),
+            Duration::from_secs(5),
+            request(&valid, false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = to_bytes(response.into_body(), 65536).await.unwrap();
+        let sent = driver.last_send.lock().unwrap().take().unwrap();
+        assert_ne!(sent["utility"], true);
+        assert_eq!(sent["project_id"], "g-p-ordinary");
+        assert_eq!(sent["reasoning_effort"], "max");
+        assert!(threads.get("session:ordinary-declaration").is_some());
+    }
+
     async fn l3d_control_send(body: Value) -> (StatusCode, Value, Option<Value>) {
         let driver = MockDriver::new(json!({"state":"settled","assistant_text":"FIXTURE"}));
         let response = oneshot(

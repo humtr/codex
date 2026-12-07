@@ -305,29 +305,135 @@ fn validate_wire_batch(messages: &[Value]) -> Result<()> {
     Ok(())
 }
 
+// Official 0.174 ResponsesApiNamespaceTool is Function | Custom: exactly
+// one namespace level, not arbitrary recursive tool trees. Parameters are
+// inert JSON Schema data, not another declaration list or execution evidence.
+fn declaration_fields(value: &Value, allowed: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|obj| obj.keys().all(|key| allowed.contains(&key.as_str())))
+}
+
+fn valid_tool_declaration(tool: &Value, member: bool) -> bool {
+    let nonempty = |key: &str| tool[key].as_str().is_some_and(|s| !s.trim().is_empty());
+    let optional = |key: &str, check: fn(&Value) -> bool| tool.get(key).is_none_or(check);
+    match tool["type"].as_str() {
+        Some("function") => {
+            // Retain the existing compact flat function inventory form.
+            // An official namespace member has the full producer shape.
+            declaration_fields(
+                tool,
+                &[
+                    "type",
+                    "name",
+                    "description",
+                    "strict",
+                    "defer_loading",
+                    "parameters",
+                ],
+            ) && nonempty("name")
+                && optional("description", Value::is_string)
+                && optional("strict", Value::is_boolean)
+                && optional("defer_loading", Value::is_boolean)
+                && optional("parameters", Value::is_object)
+                && (!member
+                    || (tool["description"].is_string()
+                        && tool["strict"].is_boolean()
+                        && tool["parameters"].is_object()))
+        }
+        Some("custom") => {
+            let format = &tool["format"];
+            declaration_fields(
+                tool,
+                &["type", "name", "description", "defer_loading", "format"],
+            ) && nonempty("name")
+                && tool["description"].is_string()
+                && optional("defer_loading", Value::is_boolean)
+                && declaration_fields(format, &["type", "syntax", "definition"])
+                && ["type", "syntax", "definition"]
+                    .iter()
+                    .all(|key| format[*key].is_string())
+                && !format["type"].as_str().unwrap_or_default().is_empty()
+                && !format["syntax"].as_str().unwrap_or_default().is_empty()
+        }
+        Some("namespace") if !member => {
+            declaration_fields(tool, &["type", "name", "description", "tools"])
+                && nonempty("name")
+                && tool["description"].is_string()
+                && tool["tools"].as_array().is_some_and(|children| {
+                    children
+                        .iter()
+                        .all(|child| valid_tool_declaration(child, true))
+                })
+        }
+        Some("tool_search") if !member => {
+            declaration_fields(tool, &["type", "execution", "description", "parameters"])
+                && nonempty("execution")
+                && tool["description"].is_string()
+                && tool["parameters"].is_object()
+        }
+        Some("web_search") if !member => {
+            let strings = |v: &Value| v.as_array().is_some_and(|a| a.iter().all(Value::is_string));
+            declaration_fields(
+                tool,
+                &[
+                    "type",
+                    "external_web_access",
+                    "indexed_web_access",
+                    "filters",
+                    "user_location",
+                    "search_context_size",
+                    "search_content_types",
+                ],
+            ) && optional("external_web_access", Value::is_boolean)
+                && optional("indexed_web_access", Value::is_boolean)
+                && optional("search_content_types", strings)
+                && optional("search_context_size", |v| {
+                    matches!(v.as_str(), Some("low" | "medium" | "high"))
+                })
+                && optional("filters", |v| {
+                    declaration_fields(v, &["allowed_domains"])
+                        && v.get("allowed_domains").is_none_or(|d| {
+                            d.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+                        })
+                })
+                && optional("user_location", |v| {
+                    declaration_fields(v, &["type", "country", "region", "city", "timezone"])
+                        && v["type"] == "approximate"
+                        && ["country", "region", "city", "timezone"]
+                            .iter()
+                            .all(|k| v.get(*k).is_none_or(Value::is_string))
+                })
+        }
+        _ => false,
+    }
+}
+
 fn valid_tool_declarations(value: &Value) -> bool {
-    value.as_array().is_some_and(|tools| {
-        tools.iter().all(|tool| {
-            let Some(kind) = tool["type"].as_str() else {
+    // The HTTP body already bounds aggregate inventory bytes; retain that
+    // ceiling at this local boundary too. Count is bounded by the shortest
+    // valid declaration's encoded length, not the 64 emitted-message limit.
+    const MAX_BYTES: usize = crate::server::MAX_RESPONSES_BODY_BYTES;
+    const MAX_ITEMS: usize = MAX_BYTES / b"{\"type\":\"web_search\"}".len();
+    let Some(tools) = value.as_array() else {
+        return false;
+    };
+    if tools.len() > MAX_ITEMS || serde_json::to_vec(value).map_or(true, |b| b.len() > MAX_BYTES) {
+        return false;
+    }
+    let mut count = tools.len();
+    for tool in tools {
+        if tool["type"] == "namespace" {
+            let Some(children) = tool["tools"].as_array() else {
                 return false;
             };
-            let named = || tool["name"].as_str().is_some_and(|s| !s.is_empty());
-            // These are declared callable/builtin inventories, never calls or results.
-            match kind {
-                "function" | "custom" | "namespace" => named(),
-                "web_search"
-                | "web_search_preview"
-                | "image_generation"
-                | "local_shell"
-                | "computer"
-                | "computer_use_preview"
-                | "code_interpreter"
-                | "mcp"
-                | "file_search" => tool.is_object(),
-                _ => false,
-            }
-        })
-    })
+            count = count.saturating_add(children.len());
+        }
+        if count > MAX_ITEMS || !valid_tool_declaration(tool, false) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Utilities consume full supplied text context, never an ordinary binding.
@@ -1035,6 +1141,94 @@ mod utility_contract_tests {
         assert!(m[4].get("hidden").is_none());
         assert_eq!(m[5]["one_turn"], true);
         assert_eq!(m[5]["parts"], json!(["  exact instructions  "]));
+    }
+
+    #[test]
+    fn utility_declarations_exact_official_shapes_and_nested_rejections() {
+        let function = json!({"type":"function","name":"lookup_order","description":"Look up an order",
+            "strict":false,"defer_loading":true,"parameters":{"type":"object","properties":{
+                "tools":{"type":"array","items":{"type":"object","properties":{"type":{"enum":["function_call_output"]}}}},
+                "encrypted":{"type":"boolean"},"result":{"$ref":"#/$defs/item"}},
+                "$defs":{"item":{"type":"string"}}}});
+        let custom = json!({"type":"custom","name":"apply_patch","description":"Apply a patch",
+            "defer_loading":false,"format":{"type":"grammar","syntax":"lark","definition":"start: fixture"}});
+        let namespace = |tools: Value| json!({"type":"namespace","name":"functions","description":"","tools":tools});
+        let web = json!({"type":"web_search","external_web_access":true,"indexed_web_access":false,
+            "filters":{"allowed_domains":["example.invalid"]},"user_location":{"type":"approximate","country":"US"},
+            "search_context_size":"high","search_content_types":["text","image"]});
+        let search = json!({"type":"tool_search","execution":"sync","description":"Search app tools","parameters":{"type":"object","properties":{"query":{"type":"string"}}}});
+        let input = |tools: &Value, in_band: bool| {
+            let user = json!({"role":"user","content":"  exact user 끝  "});
+            if in_band {
+                json!({"input":[{"type":"additional_tools","id":"at-fixture","role":"developer","tools":tools},user]})
+            } else {
+                json!({"input":[user],"tools":tools})
+            }
+        };
+        let inventory = json!([namespace(json!([function,custom])), function, custom, web, search,
+            {"type":"function","name":"compact-legacy"}, {"type":"web_search"}]);
+        for in_band in [false, true] {
+            let m = build_utility_wire_messages(&input(&inventory, in_band)).unwrap();
+            assert_eq!(m.len(), 1);
+            assert_eq!(m[0]["role"], "user");
+            assert_eq!(m[0]["parts"], json!(["  exact user 끝  "]));
+            let mut nested = namespace(json!([function]));
+            for _ in 0..32 {
+                nested = namespace(json!([nested]));
+            }
+            for bad in [
+                json!({"type":"namespace","name":"fixture-namespace","tools":[{"type":"function_call_output","call_id":"fixture-call","output":"fixture-result"}]}),
+                json!({"type":"namespace","name":"fixture-namespace","tools":17}),
+                namespace(
+                    json!([{"type":"function_call_output","call_id":"fixture-call","output":"fixture-result"}]),
+                ),
+                namespace(json!(17)),
+                namespace(json!(null)),
+                json!({"type":"namespace","name":"functions","description":""}),
+                json!({"type":"namespace","name":"","description":"","tools":[]}),
+                json!({"type":"namespace","name":17,"description":"","tools":[]}),
+                json!({"type":"namespace","name":"functions","description":false,"tools":[]}),
+                namespace(json!([null])),
+                namespace(json!([{"type":"function","name":"missing-required"}])),
+                namespace(
+                    json!([{"type":"function","name":"f","description":"","strict":false,"parameters":17}]),
+                ),
+                namespace(
+                    json!([{"type":"custom","name":"f","description":"","format":{"type":"grammar","syntax":"lark"}}]),
+                ),
+                namespace(json!([{"type":"custom_tool_call_output","output":"fixture"}])),
+                namespace(
+                    json!([{"type":"function","name":"f","description":"","strict":false,"parameters":{},"output":"fixture"}]),
+                ),
+                namespace(json!([web])),
+                namespace(json!([search])),
+                nested,
+                json!({"type":"function","name":"f","strict":"false"}),
+                json!({"type":"function","name":"f","encrypted_content":"opaque"}),
+                json!({"type":"web_search","filters":{"allowed_domains":17}}),
+                json!({"type":"tool_search","execution":"sync","description":"fixture","parameters":null}),
+                json!({"type":"unknown","name":"f"}),
+            ] {
+                let err = build_utility_wire_messages(&input(&json!([bad]), in_band)).unwrap_err();
+                assert_eq!(err.code, "native_content_unsupported", "{bad}");
+            }
+            for bad in [json!(17), json!({}), json!([false])] {
+                assert_eq!(
+                    build_utility_wire_messages(&input(&bad, in_band))
+                        .unwrap_err()
+                        .code,
+                    "native_content_unsupported"
+                );
+            }
+        }
+        // Inventory size is a body bound, not the emitted message limit.
+        // No recursive interpretation of legitimate schema contents.
+        let big = json!([{"type":"function","name":"f","description":"x".repeat(crate::server::MAX_RESPONSES_BODY_BYTES)}]);
+        assert!(!valid_tool_declarations(&big));
+        assert!(valid_tool_declarations(&json!(vec![
+            json!({"type":"web_search"});
+            65
+        ])));
     }
 
     #[test]
