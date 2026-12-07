@@ -9,6 +9,15 @@ described below until separately qualified and activated. Prior full evidence is
 [e99f1fe8:CURRENT.md](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/CURRENT.md), including the 2026-12-01
 lightweight refactoring and earlier signed deployments.
 
+## Unreleased S13 candidate boundary (local engineering)
+
+The owned S13 branch is not the operating snapshot below. The coordinated
+signed admission/offline selection checkpoint `54c04ccd64baa111f8eb6b6b9edfe4eeba18f5a0`
+precedes the separate read-only service readback work. Prior nine local and
+targeted-reviewed IDs remain subject to integrated independent review.
+No production migration, signed publication or activation has occurred for
+this candidate. See ROADMAP for deferred and independent gates.
+
 ## Current Live Operating Snapshot
 
 ### 2026-12-07 — Signed Provider 166 active

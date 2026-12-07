@@ -433,6 +433,30 @@ def proc_exe_path(pid: int) -> str | None:
         return None
 
 
+def proc_identity(pid: int) -> dict:
+    """Contemporaneous positive process identity, never infer from pid alone."""
+    try:
+        if not isinstance(pid, int) or pid <= 0:
+            return {}
+        start = proc_start_ticks(pid)
+        if not start or start <= 0:
+            return {}
+        root = Path(f"/proc/{pid}")
+        uid = root.stat().st_uid
+        status = (root / "status").read_text()
+        uids = re.search(r"^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$", status, re.M)
+        exe = os.readlink(root / "exe")
+        image = identity((root / "exe").stat())
+        if (not uids or any(int(value) != uid for value in uids.groups())
+                or uid != os.getuid() or proc_start_ticks(pid) != start
+                or os.readlink(root / "exe") != exe
+                or identity((root / "exe").stat()) != image):
+            return {}
+        return {"pid": pid, "start_ticks": start, "uid": uid, "exe": exe, "image": image}
+    except (OSError, ValueError):
+        return {}
+
+
 def proc_children(pid: int, start_ticks: int) -> list[tuple[int, int, str]] | None:
     children: list[tuple[int, int, str]] = []
     try:
@@ -1490,16 +1514,18 @@ class ServiceSupervisor:
             res = subprocess.run(
                 [self.sv_bin, "status", str(self.service_dir)], capture_output=True, text=True, timeout=10,
             )
-        except subprocess.TimeoutExpired:
-            return dict(info, state="error", raw="sv status timed out")
+        except (OSError, subprocess.TimeoutExpired):
+            return dict(info, state="error", raw="sv status unavailable")
         line = (res.stdout or res.stderr).strip()
+        if res.returncode != 0:
+            return dict(info, state="error", raw=line)
         # The logger has its own PID even when the service has stopped.
         match = re.match(r"^(run|finish):\s+.*?\(pid\s+(\d+)\)", line.split("; ", 1)[0])
         if not match:
             return dict(info, state="stopped" if line.startswith("down:") else "error", raw=line)
         state, pid = match[1], int(match[2])
-        return dict(info, state="running" if state == "run" else state, pid=pid,
-                    exe=proc_exe_path(pid), start_ticks=proc_start_ticks(pid), raw=line)
+        return dict(info, state="running" if state == "run" else state,
+                    raw=line) | {"pid": pid, **proc_identity(pid)}
 
     def _version_from_exe(
         self,
@@ -1563,106 +1589,162 @@ class ServiceSupervisor:
         ), version
 
     def status(self, *, readiness_cmd: list[str] | str | None = None) -> dict:
-        norm_readiness = normalize_command(readiness_cmd)
-        with self._activation_lock():
-            self._intent_free()
-            self._pair()
-            self._check_related_pairs()
-            self._check_group(self._registry())
-            out = self._status(self.selected_generation(), norm_readiness)
-            if out["activation_state"] == "active":
-                out.update(activation_state="pending_activation",
-                           deferred_reason="complete readback verification pending")
-            return out
+        with self._activation_lock() as verify:
+            return self._status(normalize_command(readiness_cmd), verify)
 
-    def _status(self, selected: dict, norm_readiness: list[str] | None) -> dict:
-        runner_selected = self.selected_runner_generation()
-        running = self._inspect_running()
-        running_deleted = bool(running.get("exe") and str(running["exe"]).endswith(" (deleted)"))
+    def _readback_selections(self):
+        base = self.home / ".local/lib/codex"
+        result = {}
+        for root in self._component_roots():
+            if not exists(root):
+                continue
+            component = str(root.relative_to(base))
+            sup = ServiceSupervisor(component=component, binary_name=RELEASE_COMPONENTS[component],
+                                    service_name=self.service_name, home=self.home, prefix=self.prefix)
+            sup._intent_free()
+            pair = sup._pair()
+            record = {"pair": pair, "images": {}}
+            for label in ("current", "previous"):
+                entry = pair[label]
+                if entry:
+                    image = sup.generation_binary(entry["version"])
+                    record["images"][label] = identity(owned(image, stat.S_ISREG, single=True))
+            result[component] = record
+        return result
 
-        if self.has_runner:
-            assert self.runner_generations_dir is not None
-            assert self.runner_binary is not None
-            running_runner_ver = self._version_from_exe(
-                running.get("exe"),
-                self.runner_generations_dir,
-                self.runner_binary,
-            )
-            child_exes = self._child_exes_for(running)
-            if any(
-                exe.endswith(" (deleted)") and self._version_from_exe(exe) is not None
-                for exe in child_exes
-            ):
-                running_deleted = True
-            runner_comp_matches, running_ver = self._runner_matches_selected_component(
-                running=running,
-                selected=selected,
-                child_exes=child_exes,
-            )
+    def _readback_image(self, selections, component):
+        record = selections.get(component)
+        pair = record and record["pair"]
+        entry = pair and pair["current"]
+        previous = pair and pair["previous"]
+        version = entry and entry["version"]
+        path = (self.home / ".local/lib/codex" / component / "generations" /
+                version / RELEASE_COMPONENTS[component]) if version else None
+        return {"version": version, "previous_version": previous and previous["version"],
+                "binary_path": str(path) if path else None,
+                "binary_sha256": entry and entry["artifact"]["binary"],
+                "valid": bool(entry), "image": record["images"]["current"] if entry else None}
+
+    @staticmethod
+    def _positive_process(process, expected):
+        pid, ticks = process.get("pid"), process.get("start_ticks")
+        return (isinstance(pid, int) and pid > 0 and isinstance(ticks, int) and ticks > 0
+                and process.get("uid") == os.getuid() and expected["valid"]
+                and process.get("exe") == expected["binary_path"]
+                and process.get("image") == expected["image"])
+
+    def _readback_member(self, name, registration, selections):
+        mode = registration[5]
+        short = name.removesuffix("-tunnel").removesuffix("-mcp")
+        component = ("providers/chatgpt" if mode == "provider" else
+                     "mcp/" + short if mode == "worker" else "transport/tunnel-client")
+        sup = ServiceSupervisor(component=component, binary_name=RELEASE_COMPONENTS[component],
+                                service_name=name, home=self.home, prefix=self.prefix,
+                                sv_bin=self.sv_bin, proc_reader=self._proc_reader)
+        expected = self._readback_image(selections, component)
+        child_expected = self._readback_image(selections, "mcp/" + short) if mode == "legacy" else None
+        # A hidden registration is deliberately not queried by native status.
+        if registration[0] != sup.service_dir:
+            running = {"state": "offline", "enrolled": True}
         else:
-            running_runner_ver = None
-            running_ver = self._version_from_exe(running.get("exe"))
-            runner_comp_matches = True
+            running = sup._inspect_running()
+        process = {k: running.get(k) for k in ("pid", "start_ticks", "uid", "exe", "image")}
+        children = []
+        child_ok = child_expected is None
+        if child_expected is not None and running.get("state") == "running":
+            if isinstance(process["pid"], int) and isinstance(process["start_ticks"], int):
+                if self._proc_reader is not None:
+                    records = running.get("children")
+                else:
+                    observed = proc_children(process["pid"], process["start_ticks"])
+                    records = None if observed is None else [
+                        proc_identity(pid) for pid, _, _ in observed]
+                    if records is not None and any(
+                            (r.get("pid"), r.get("start_ticks"), r.get("exe")) != item
+                            for r, item in zip(records, observed)):
+                        records = None
+                if records is not None:
+                    children = sorted(records, key=lambda r: r.get("pid") or 0)
+                    # The generated legacy plan has one exact MCP child.
+                    # Other/unknown children are an ambiguous domain, not a match.
+                    child_ok = len(children) == 1 and self._positive_process(children[0], child_expected)
+        deleted = any(str(p.get("exe") or "").endswith(" (deleted)")
+                      for p in [process, *children])
+        state = running.get("state")
+        matched = (state == "running" and running.get("enrolled") is True
+                   and not deleted and self._positive_process(process, expected) and child_ok)
+        return {"service": name, "component": component, "mode": mode,
+                "selected": expected, "child_selected": child_expected,
+                "process": process, "children": children, "state": state,
+                "deleted_image": deleted, "matched": matched}
 
+    def _status(self, norm_readiness: list[str] | None, verify) -> dict:
+        def snapshot():
+            verify()
+            registry = self._registry()
+            self._check_group(registry)
+            if any(name not in registry for name in self.companion_services):
+                raise SupervisionError("required companion registration absent")
+            selections = self._readback_selections()
+            members = {name: self._readback_member(name, reg, selections)
+                       for name, reg in sorted(registry.items())}
+            verify()
+            return registry, selections, members
+
+        before = snapshot()
+        registry, selections, members = before
+        primary = members.get(self.service_name)
+        selected = self._readback_image(selections, self.component)
+        runner_selected = self._readback_image(selections, self.runner_component) if self.has_runner else None
+        primary_role = bool(primary and (
+            (primary["mode"] == "legacy" and primary["child_selected"] is not None
+             and self.has_runner and primary["child_selected"] == selected)
+            or (not self.has_runner and primary["component"] == self.component)))
+        complete = bool(primary_role and selected["valid"] and all(m["matched"] for m in members.values()))
         readiness_error = None
-        if norm_readiness and running.get("state") == "running":
+        readiness_checked = bool(complete and norm_readiness)
+        if readiness_checked:
             readiness_error = command_failure(norm_readiness, "readiness command")
-        readiness_ok = readiness_error is None
-        if readiness_error is not None:
-            readiness_error = readiness_error[:200]
-
-        expected_exe = (
-            runner_selected["binary_path"]
-            if self.has_runner and runner_selected is not None
-            else selected["binary_path"]
-        )
-        all_selected_valid = selected["valid"] and (
-            not self.has_runner or (runner_selected is not None and runner_selected["valid"])
-        )
-
-        if not running.get("enrolled"):
-            activation_state = "not_enrolled"
-        elif not all_selected_valid:
-            activation_state = "error"
-        elif running.get("state") != "running":
-            activation_state = "stopped" if running.get("state") == "stopped" else "error"
-        elif not readiness_ok:
-            activation_state = "error"
-        elif running_deleted or running.get("exe") != expected_exe or not runner_comp_matches:
-            activation_state = "pending_activation"
-        else:
+        after = snapshot()
+        identical = before == after
+        # No positive receipt based on an earlier process/group/readiness.
+        if not primary:
+            activation_state = "pending_activation" if registry else "not_enrolled"
+        elif not identical or readiness_error:
+            activation_state = "pending_activation" if not identical else "error"
+        elif primary["state"] == "stopped" and all(m["state"] == "stopped" for m in members.values()):
+            activation_state = "stopped"
+        elif complete:
             activation_state = "active"
-
-        out = {
-            "component": self.component,
-            "service": self.service_name,
-            "selected_generation": selected,
-            "running_generation": {
-                "version": running_ver,
-                "state": running.get("state"),
-                "pid": running.get("pid"),
-                "start_ticks": running.get("start_ticks"),
-                "exe": running.get("exe"),
-                "deleted_image": running_deleted,
-                "readiness_ok": readiness_ok,
-                "readiness_error": readiness_error,
-            },
-            "activation_state": activation_state,
-        }
+        else:
+            activation_state = "pending_activation"
+        running = (after[2].get(self.service_name) or {}) if not identical else (primary or {})
+        process = running.get("process", {})
+        exe = process.get("exe")
+        run_version = self._version_from_exe(exe)
+        if self.has_runner:
+            children = running.get("children", [])
+            run_version = self._version_from_exe(children[0].get("exe")) if len(children) == 1 else None
+        out = {"component": self.component, "service": self.service_name,
+               "selected_generation": selected,
+               "running_generation": {"version": run_version, "state": running.get("state", "not_enrolled"),
+                                      **process, "deleted_image": running.get("deleted_image", False),
+                                      "readiness_checked": readiness_checked,
+                                      "readiness_ok": (not bool(readiness_error) and identical and complete),
+                                      "readiness_error": readiness_error},
+               "activation_state": activation_state,
+               "group": list(after[2].values())}
         if self.has_runner:
             out["runner_component"] = self.runner_component
             out["selected_runner_generation"] = runner_selected
-            out["running_generation"]["runner_version"] = running_runner_ver
+            out["running_generation"]["runner_version"] = self._version_from_exe(
+                exe, self.runner_generations_dir, self.runner_binary)
         if self.companion_services:
-            # All companions share this component selection, not its process state.
-            comp_statuses = [c._status(selected.copy(), None) for c in self._companions()]
-            out["companions"] = comp_statuses
-            if activation_state == "active":
-                out["activation_state"] = next(
-                    (c["activation_state"] for c in comp_statuses
-                     if c["activation_state"] in ("pending_activation", "stopped", "error")),
-                    activation_state,
-                )
+            out["companions"] = [after[2][name] for name in self.companion_services]
+        if not identical:
+            out["deferred_reason"] = "process, admitted pair or managed group changed during readback"
+        elif activation_state == "pending_activation":
+            out["deferred_reason"] = "complete contemporaneous group identity not verified"
         return out
 
     def _is_mcp_tunnel_service(self) -> bool:
@@ -1807,9 +1889,9 @@ class ServiceSupervisor:
         readiness_cmd: list[str] | str | None = None,
         restart_timeout: float = 15.0,
     ) -> dict:
-        with self._activation_lock():
+        with self._activation_lock() as verify:
             return self._activate(version, normalize_command(busy_check_cmd),
-                                  normalize_command(readiness_cmd), restart_timeout)
+                                  normalize_command(readiness_cmd), restart_timeout, verify)
 
     def _check_provider_transition(self, current: str | None, target: dict) -> None:
         if self.component != "providers/chatgpt" or current is None or current == target["version"]:
@@ -1836,7 +1918,7 @@ class ServiceSupervisor:
             raise SupervisionError("Provider transition to a lower binding reader level refused")
 
     def _activate(self, version: str, busy: list[str] | None,
-                  readiness: list[str] | None, timeout: float) -> dict:
+                  readiness: list[str] | None, timeout: float, verify) -> dict:
         self._intent_free()
         pair = self._pair()
         self._check_related_pairs()
@@ -1846,9 +1928,9 @@ class ServiceSupervisor:
             raise SupervisionError("target is not admitted")
         current = pair["current"] and pair["current"]["version"]
         self._check_provider_transition(current, self._component_generation(version))
-        status = self._status(self.selected_generation(), readiness)
-        # The joint checkpoint deliberately does not claim an active readback
-        # until the separately admitted readback correction.
+        status = self._status(readiness, verify)
+        if current == version and status["activation_state"] == "active":
+            return status
         status.update(activation_state="pending_activation",
                       deferred_reason="ordinary rebind requires offline selection or future guarded activation")
         return status
@@ -1860,14 +1942,14 @@ class ServiceSupervisor:
         readiness_cmd: list[str] | str | None = None,
         restart_timeout: float = 15.0,
     ) -> dict:
-        with self._activation_lock():
+        with self._activation_lock() as verify:
             self._intent_free()
             self._pair()
             previous = self._strict_link(self.previous_link)
             if not previous:
                 raise SupervisionError(f"no previous generation recorded at {self.previous_link}")
             return self._activate(previous, normalize_command(busy_check_cmd),
-                                  normalize_command(readiness_cmd), restart_timeout)
+                                  normalize_command(readiness_cmd), restart_timeout, verify)
 
     def _wait_past_finish(self, timeout: float) -> dict:
         deadline = time.monotonic() + timeout

@@ -21,7 +21,10 @@ services (`termux-shell-tunnel`, `termux-codex-tunnel`, `chatgpt-provider`,
   `$HOME/.local/state/codex/services/<service>/log`).
 - **Opt-in invariant:** Installing or updating a component binary **never**
   auto-enrolls a new `runit` service under `$PREFIX/var/service/`. Enrollment
-  happens only through an explicit `enroll` action.
+  happens only through an explicit `enroll` action, including the explicitly
+  opted-in initial installer path. Complete scripts are privately staged,
+  synchronized and published without replacement; identical existing enrollment
+  reads back without rewriting. Hidden, partial or unknown registrations refuse.
 - **Stable `current` execution:** Generated `$PREFIX/var/service/<service>/run`
   scripts execute `$HOME/.local/lib/codex/<component>/current/<binary>` rather than
   hardcoded versioned paths, ensuring reboots and `runsvdir` restarts always
@@ -33,8 +36,9 @@ services (`termux-shell-tunnel`, `termux-codex-tunnel`, `chatgpt-provider`,
     and its companion tunnel (`termux-{shell,codex,chatgpt}-tunnel`) runs
     `transport/tunnel-client` directly over upstream `http-streamable` (`mcp.server_urls`
     with `unix_socket`, `oauth_discovery: disabled`, `startup_wait_timeout: 30s`).
-    Updating `tunnel-client` or an MCP worker refreshes its own service cleanly
-    without patching upstream `tunnel-client`'s transport or dispatcher code.
+    Updating either artifact stages it while enrolled. The exact supported
+    generated UDS or legacy runner/child group must be established before
+    selection or readback; custom or ambiguous plans refuse.
   - **Legacy tunnel-wrapped stdio (`--runner-component` / `--runner-binary`):**
     For services where a transport runner hosts a stdio MCP child process,
     `run` executes `<runner>/current/<runner-binary>`. Both `status` and
@@ -42,8 +46,9 @@ services (`termux-shell-tunnel`, `termux-codex-tunnel`, `chatgpt-provider`,
     child's executable (including deleted MCP child images in `deleted_image`),
     failing closed on `/proc` errors or overlapping children. A running runner
     with no observed MCP child remains pending.
-  - The activation receipt is stored under
-    `$HOME/.local/state/codex/services/<service>/active-generation.json`.
+  - Historical activation receipts may remain under
+    `$HOME/.local/state/codex/services/<service>/active-generation.json`;
+    status neither trusts them as current proof nor rewrites them.
   - Enrollment of known MCP tunnel services (both direct `termux-*-tunnel` under
     `transport/tunnel-client` and legacy `mcp/*` with `tunnel-client`)
     explicitly disables the admin UI's embedded Codex bridge via
@@ -53,8 +58,8 @@ services (`termux-shell-tunnel`, `termux-codex-tunnel`, `chatgpt-provider`,
 - **Hyphenated readiness / busy-check commands & timeout safety:**
   `--readiness-cmd` and `--busy-check-cmd` accept hyphenated subcommand flags
   (such as `curl -fsS http://127.0.0.1:4319/healthz`) cleanly; command timeouts
-  are treated fail-closed (`readiness_ok=false` in `status`, deferred busy
-  guard or automatic rollback in `activate`) rather than crashing the CLI.
+  are treated fail-closed (`readiness_ok=false` in `status`). A point busy
+  result does not authorize destructive action or automatic rollback.
   For a tunnel with a dynamically assigned port, the readiness command
   reads the service's current `health.url` on each invocation before probing
   `/readyz`.
@@ -72,8 +77,11 @@ It reports three independent fields:
    `/proc/<pid>/exe` (explicitly flagging `(deleted)` images), derived running
    version, and readiness check result.
 3. **`activation_state`**:
-   - `active`: running PID's `/proc/<pid>/exe` matches `selected_generation`
-     and readiness passes.
+   - `active`: the exact admitted selection and entire required group have
+     positive PID/start-ticks/UID and nondeleted executable inode identity;
+     the same process, runner, child, companion, registration and selection
+     identities are observed before and after any declared readiness check.
+     No unresolved intent or lock conflict is allowed.
    - `pending_activation`: `selected_generation` differs from the running
      process image (e.g. deferred due to active work or awaiting restart).
    - `stopped` / `not_enrolled` / `error`.
@@ -83,40 +91,46 @@ in `stopped` with no running service PID.
 
 ---
 
-## 3. Safe Rebinding and Automatic Rollback
+## 3. Offline Selection and Read-Only Ordinary Actions
 
-- Before restarting an enrolled running service, `activate` runs any declared
-  busy-check guard. If active work/leases exist, it does **not** force-kill the
-  service; it leaves the old process operational and reports
-  `pending_activation`.
-  With companions, a busy guard also leaves the shared selection in place.
-- Activation and rollback hold the component's activation lock. When idle,
-  activation stops the primary and all running companions and waits for their
-  observed MCP children to exit before changing `previous` and `current`.
-  It uses atomic symlink replacement and starts the companions before the
-  primary. Each start requires a new `(pid, start_ticks)`, the matching
-  executable, and readiness within the bounded timeout.
-- After a failed start or readiness check, activation stops the attempted
-  services before restoring the prior selection. If an attempted service
-  ignores the stop within the grace period, runit sends `SIGKILL` to that
-  service. Activation still waits for observed MCP children to exit and
-  reports incomplete recovery if any remain. The same readiness check
-  applies to the restored primary service.
-- When a runner publishes the service's `health.url`, activation checks
-  that the file is refreshed and that the resulting loopback `/readyz`
-  responds before confirming the new process identity.
-- A shared-ledger rollback also requires the prior generation to understand
-  the bytes and execution state the candidate may have written before
-  readiness. Validate schema-changing upgrades and rollback separately
-  against disposable ledgers.
-- For the ChatGPT Provider, the supervisor checks the verified binaries'
-  `binding-reader-level` under the existing activation lock. The legacy
-  unknown-command response identifies level 0. Explicit rollback,
-  named activation and automatic recovery refuse a lower level before
-  changing selection, including when the service is stopped. If readiness
-  fails after a reader-level upgrade, the attempted services stop and the
-  supervisor reports incomplete recovery while the upgraded reader remains
-  selected. A reader level promises support for the lower levels' state.
-  The installer requires the guarded activation option so an older
-  supervisor cannot perform this transition on the updated install path.
-  Install the guard-capable supervisor before selecting a level-1 Provider.
+- Compatible writers and readback use the same ordered relevant component
+  and runner activation locks. Ordinary `activate` and `rollback` are
+  read-only: an exact healthy same-target noop remains active; otherwise
+  report pending or refuse, with no stop, start, link change or recovery.
+  A successful busy-check does not prove sustained admission or ingress
+  exclusion. Running restart, actual-old-image recovery, and fresh-start
+  publisher readiness remain deferred. A declared present readiness check
+  is not a fresh-start publisher stamp.
+- `select-offline VERSION` and `select-offline --previous` are selection-only
+  on the existing helper. For an enrolled domain, a separately authorized
+  external non-target owner must first establish actual sustained ingress,
+  idle, old-writer, registration and prior process/runner/child/logger exit
+  proof. The original native registration directory must be physically
+  hidden at `.codex-offline-<service>` in the same watched parent, normal
+  entry absent including dangling aliases, with its existing durable
+  operator down marker, actual run/log/native control layout and no
+  alternate watched aliases. The helper takes the actual existing native
+  lock FDs after the component locks and rechecks identity and durability
+  through mutation and readback. It does not create native locks, stop,
+  hide, signal, change marker permissions or re-register.
+- This local exclusion prevents a compatible native receiver during the
+  transaction; the durable hidden name prevents ordinary automatic
+  reentry after selector failure. It does not prove historical directory
+  provenance or closure of all old handles and queued control bytes.
+  Separate external verified closure/exclusion is mandatory before any
+  authorized re-registration or start. An unregistered domain needs
+  genuine no-consumer proof and completed authenticated selection; empty
+  reused roots are not fresh bootstrap evidence.
+- A two-link change records one transient `.selection-intent.json` with
+  exact before/after signed identities including absences. Synchronize
+  the intent, write previous first and current as commit pointer, then
+  verify the pair before clearing and synchronizing. Explicit offline
+  selection recovers legal old/intermediate state to the exact old pair
+  or verifies a completed new pair before resolving `--previous`.
+  Ambiguous, corrupt or unverifiable state remains pending/error.
+  Ordinary status and installer admission never repair a pending pair.
+  No automatic reentry or running rollback follows recovery.
+- Provider selection/rollback retains the verified binding-reader-level
+  fence; lower incompatible reader levels refuse before mutation. Local
+  artifact provenance and readback do not waive separate ledger,
+  old-writer compatibility and actual operational activation gates.

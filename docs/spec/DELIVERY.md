@@ -391,8 +391,9 @@ install.sh --prefix <DIR> --recover
   is supplied, `install.sh` also verifies and installs the selected signed Stage 2
   component bundles (`codex-ext`, `tunnel-client` including `runit_service.py`,
   `termux-shell-mcp`, `termux-codex-mcp`, `chatgpt-provider`,
-  `termux-chatgpt-mcp`), activates configured `runit` services
-  (unless `--no-services`), and launches guided account/device-code setup
+  `termux-chatgpt-mcp`), admits verified generations, and permits explicitly
+  opted-in initial service enrollment (unless `--no-services`). Existing service
+  rebinds are deferred. It launches guided account/device-code setup
   (`codex login --device-auth`) when a TTY is available (or directly via
   `--setup-only` / `--login-method`).
 - On an executable host, staged `update --help` must advertise `--verify`
@@ -441,15 +442,41 @@ install.sh --prefix <DIR> --recover
   backup and recovery lock intact.
   Activation-journal recovery remains owned by Wrapper.
 
-For existing supervised components, a staged install without service activation
-(`--no-services`, or unavailable supervisor prerequisites) preserves an existing
-`current` symlink; a first installation can select its initial generation.
-The independent `tunnel-client` package selection is the explicit exception on
-staged installs; when service activation is enabled, installing/updating
-`tunnel-client` also refreshes any enrolled `termux-*-tunnel` services via
-`runit_service.py`, and derives its generation version from the verified signed
-bundle's `build.json` (`upstream_version`) rather than a hardcoded version.
-Installation is not a readiness or running-image receipt.
+For Stage 2 components, the existing installer transaction owner remains
+held while the trusted compatible supervisor helper acquires ordered relevant
+component/runner activation locks. The helper may be the reviewed checkout or
+the verified staged tunnel bundle from this installation; a selected helper is
+not its own trust root. If the compatible helper or prerequisites are absent,
+retain private verified staging without selection/publication. No raw link or
+prefix-executable fallback is permitted.
+
+Signed admission retains the authenticated manifest, signature, archive,
+trusted-key identity and verified extracted bundle. The private durable stage
+is outside the selectable generation directory. Reserve and synchronize the
+existing component sequence floor before publishing a selectable immutable
+generation, prefix executable, current/previous link or enrollment. A failed or
+uncertain floor write preserves the exact stage and does not publish it. Equal
+sequence requires exact authenticated stage/final identity; missing/conflicting
+proof refuses, lower ordinary installs refuse, and compatible explicit
+selection rollback never lowers the floor. Legacy lagging floors require
+authenticated actual referenced/public bytes and archive/extraction proof,
+not an arbitrary directory maximum or local checksums. Stage 1 journaling is
+unchanged.
+
+All existing watched, hidden or unknown supervised registrations are
+stage-only/refusal paths, including `tunnel-client` with `--no-services`. There is
+no automatic service rebind or recovery. Initial selection requires genuine
+exclusive creation by the selecting owner or an authenticated completed
+unregistered domain with actual no-consumer authority; ambiguous precreated
+roots are not adopted. Explicit initial enrollment publishes complete run/log
+scripts atomically, never adopts partial or hidden registrations, and never
+runs for `--no-services`. Setup-only generates configuration, not implicit
+selection or registration. See [SUPERVISION](SUPERVISION.md) for offline
+selection and contemporaneous readback. The installer may recognize an exact
+healthy target through that read-only owner; staging/selection is not a live
+activation receipt. Actual incompatible old-writer exclusion, sustained
+ingress, safe offline preparation and separately authorized reentry remain
+operational prerequisites.
 
 ### Stage 1 standalone update lifecycle (`codex update`)
 

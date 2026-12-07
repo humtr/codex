@@ -9,6 +9,29 @@ matrices, and retired Native-return work order are preserved at
 duplicate controllers, or migrate historical experimental state solely to pass
 superseded tests.
 
+## S13 scoped engineering and delivery gate
+
+The narrowed S13 plan covers thirteen of the original twenty-two IDs
+(0/7/6); nine earlier IDs were locally and separately targeted-reviewed,
+and the remaining four address signed component admission, offline pair
+selection, common selection locking and contemporaneous readback.
+The joint R10/R11 checkpoint precedes READBACK. Final local evidence,
+same-V review, fresh integrated independent verification of all thirteen
+and traceability of all twenty-two remain separate from actual delivery.
+
+Nine original IDs (0/6/3) remain deferred: R5 attach home/route/pending,
+R6 handoff source/stop/rollback, and R9 guarded running restart,
+actual-old-image recovery and fresh direct publisher readiness. The
+ordinary rebind refusal fence is a compatibility boundary, not closure
+of those R9 defects. R5/R6 behavior and risk remain unchanged.
+Global design residual 0/3/0. A compatible signed transition requires
+actual non-target owner, sustained ingress/idle/old-writer and registration
+exclusion, resolved signed floor/pair, native offline proof and all-old
+handle closure before separately authorized reentry. No inference from
+local locks, a busy-check, down marker or local fixture tests. No
+deployment authority, full CI, live Native/CLI or physical-device
+qualification is implied by this candidate.
+
 ## 1. Current development priority
 
 Updated 2026-12-07 after signed A6.2 activation, bounded live166 CLI/TUI

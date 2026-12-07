@@ -1007,6 +1007,7 @@ fi
     def _build_signed_component_dir(
         self, tag_dir: Path, component: str, bin_name: str, tarball_name: str,
         priv: Path, sequence: int, commit_hex: str, extra_files: dict[str, bytes] | None = None,
+        *, payload: bytes | None = None,
     ) -> bytes:
         import importlib.util, tarfile
         spec = importlib.util.spec_from_file_location(
@@ -1018,7 +1019,8 @@ fi
         tag_dir.mkdir(parents=True, exist_ok=True)
         bundle = tag_dir / "_bundle"
         (bundle / "bin").mkdir(parents=True, exist_ok=True)
-        payload = f"#!/bin/sh\necho '{component} {sequence}'\n".encode()
+        if payload is None:
+            payload = f"#!/bin/sh\necho '{component} {sequence}'\n".encode()
         bin_path = bundle / "bin" / bin_name
         bin_path.write_bytes(payload)
         bin_path.chmod(0o755)
@@ -1280,6 +1282,92 @@ raise SystemExit(m.main(sys.argv[2:]))
         self.assertEqual((service/"down").stat().st_ino,mark)
         self.assertEqual(floor.read_text(),"12\n")
         self.assertTrue((root/"generations/v1.0.0-bbbbbbbb").is_dir())
+
+    @unittest.skipUnless(all(shutil.which(n) for n in ("clang","runsv","sv","svlogd")),
+                         "actual local compiler and native runit required")
+    def test_s13_installer_readback_real_group_skip_and_stopped(self):
+        import sys
+        release,run,root,floor=self._s13_release_fixture("tunnel-client")
+        release(10,"a")
+        rel=self.root/"release-s13"
+        source=self.root/"inert.c";elf=self.root/"inert"
+        source.write_text("#include <unistd.h>\nint main(void){for(;;)pause();}\n")
+        subprocess.run([shutil.which("clang"),str(source),"-o",str(elf)],
+                       check=True,capture_output=True,timeout=20)
+        payload=elf.read_bytes()
+        key=self.root/"s13-private.pem"
+        helper=INSTALL.parent/"scripts/runit_service.py"
+        self._build_signed_component_dir(rel/"tunnel-client","tunnel-client","tunnel-client",
+            "tunnel-client-aarch64-linux-android.tar.gz",key,10,"a"*40,
+            {"build.json":b'{"upstream_version":"v1.0.0"}\n',"scripts/runit_service.py":helper.read_bytes()},
+            payload=payload)
+        first=run();self.assertEqual(first.returncode,0,first.stderr)
+        worker="termux-shell-mcp";tunnel="termux-shell-tunnel"
+        self._build_signed_component_dir(rel/"termux-mcp","termux-mcp",worker,
+            worker+"-aarch64-linux-android.tar.gz",key,10,"b"*40,payload=payload)
+        installed=self._run_release_install("--components",worker,"--no-services","--no-setup")
+        self.assertEqual(installed.returncode,0,installed.stderr)
+        prefix_args=[sys.executable,str(helper),"--home",str(self.home),"--prefix",str(self.prefix)]
+        sock=self.home/".local/state/codex/services"/worker/"mcp.sock"
+        w=subprocess.run([*prefix_args,"--component","mcp/termux-shell","--binary",worker,
+             "--service",worker,"enroll","--arg","--unix-socket","--arg",str(sock)],
+             capture_output=True,text=True,timeout=15)
+        self.assertEqual(w.returncode,0,w.stderr)
+        config=self.home/".config/codex/tunnels/termux-shell.yaml"
+        config.parent.mkdir(parents=True,mode=0o700)
+        config.write_text('mcp:\n  server_urls:\n    - channel: main\n      unix_socket: "'+str(sock)+'"\n')
+        config.chmod(0o600)
+        t=subprocess.run([*prefix_args,"--component","transport/tunnel-client","--binary","tunnel-client",
+             "--service",tunnel,"enroll","--arg","run","--arg","--config","--arg",str(config)],
+             capture_output=True,text=True,timeout=15)
+        self.assertEqual(t.returncode,0,t.stderr)
+        paths=[self.prefix/"var/service"/name for name in (worker,tunnel)]
+        processes=[subprocess.Popen([shutil.which("runsv"),str(path)],cwd=self.root,
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) for path in paths]
+        def cleanup():
+            for proc,path in zip(processes,paths):
+                if proc.poll() is None:
+                    subprocess.run([shutil.which("sv"),"-w","5","shutdown",str(path)],
+                                   capture_output=True,timeout=8)
+                proc.wait(timeout=8)
+        self.addCleanup(cleanup)
+        status=lambda path: subprocess.run([shutil.which("sv"),"status",str(path)],
+                                    capture_output=True,text=True,timeout=3).stdout
+        deadline=time.monotonic()+15
+        while not all(status(path).startswith("run:") for path in paths):
+            self.assertLess(time.monotonic(),deadline,"isolated group startup")
+            time.sleep(.04)
+        # Actual ordinary installer re-run, not a test-only status caller.
+        previous=os.readlink(root/"current")
+        script_ids=[(p.joinpath("run").stat().st_ino,p.joinpath("run").read_bytes()) for p in paths]
+        pids=[p.joinpath("supervise/pid").read_text() for p in paths]
+        observe=[*prefix_args,"--component","transport/tunnel-client","--binary","tunnel-client",
+                 "--service",tunnel,"status"]
+        direct=subprocess.run(observe,env=self.env,capture_output=True,text=True,timeout=15)
+        self.assertEqual(direct.returncode,0,direct.stderr)
+        import json
+        self.assertEqual(json.loads(direct.stdout)["activation_state"],"active",direct.stdout)
+        actual=self._run_release_install("--components","tunnel-client","--no-setup")
+        self.assertEqual(actual.returncode,0,actual.stderr)
+        if "already active (verified read-only noop)" not in actual.stdout:
+            check=subprocess.run(observe,env=self.env,capture_output=True,text=True,timeout=15)
+            print("direct before:",direct.stdout,"after:",check.stdout,check.stderr,
+                  "installer stderr:",actual.stderr,flush=True)
+        self.assertIn("already active (verified read-only noop)",actual.stdout)
+        self.assertEqual([p.joinpath("supervise/pid").read_text() for p in paths],pids)
+        # Actual stopped required companion cannot be skipped/started.
+        stopped=subprocess.run([shutil.which("sv"),"-w","5","down",str(paths[0])],
+                               capture_output=True,text=True,timeout=8)
+        self.assertEqual(stopped.returncode,0,stopped.stderr)
+        actual=self._run_release_install("--components","tunnel-client","--no-setup")
+        self.assertEqual(actual.returncode,0,actual.stderr)
+        self.assertIn("selection pending",actual.stdout)
+        self.assertNotIn("already active",actual.stdout)
+        self.assertTrue(status(paths[0]).startswith("down:"))
+        self.assertEqual(os.readlink(root/"current"),previous)
+        self.assertEqual([p.joinpath("run").stat().st_ino for p in paths],[x[0] for x in script_ids])
+        self.assertEqual([p.joinpath("run").read_bytes() for p in paths],[x[1] for x in script_ids])
+        print("actual signed installer healthy UDS group skip; required stopped companion remains pending, no rebind",flush=True)
 
     def test_i18_full_component_signed_install_and_rollback_rejection(self):
         rel = self.root / "release-all"

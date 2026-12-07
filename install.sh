@@ -1089,6 +1089,11 @@ ok = (
     and (d.get("running_generation") or {}).get("version") == target
     and (d.get("selected_generation") or {}).get("version") == target
     and not (d.get("running_generation") or {}).get("deleted_image")
+    and (d.get("running_generation") or {}).get("readiness_ok") is True
+    and (d.get("running_generation") or {}).get("pid", 0) > 0
+    and (d.get("running_generation") or {}).get("start_ticks", 0) > 0
+    and bool(d.get("group"))
+    and all(m.get("matched") is True for m in d["group"])
 )
 raise SystemExit(0 if ok else 1)
 ' "$m_gen" >/dev/null 2>&1
@@ -1123,7 +1128,30 @@ component_action() {
 }
 
 component_matches() {
-  service_matches_target "$ac_py" "$ac_script" "$ac_comp" "$ac_bin" "$1" "$ac_gen" "${2:-}" "${3:-}"
+  case $ic_tag in
+    chatgpt-provider)
+      service_matches_target "$ic_py" "$ic_helper" "$ic_comp" "$ic_bin" chatgpt-provider "$ic_gen"
+      ;;
+    tunnel-client)
+      for cm_svc in termux-shell-tunnel termux-codex-tunnel termux-chatgpt-tunnel; do
+        if [ -d "$prefix/var/service/$cm_svc" ]; then
+          # The helper checks the complete affected group, not only this name.
+          service_matches_target "$ic_py" "$ic_helper" "$ic_comp" "$ic_bin" "$cm_svc" "$ic_gen"
+          return $?
+        fi
+      done
+      return 1
+      ;;
+    termux-shell-mcp|termux-codex-mcp|termux-chatgpt-mcp)
+      if [ -d "$prefix/var/service/$ic_tag" ]; then
+        service_matches_target "$ic_py" "$ic_helper" "$ic_comp" "$ic_bin" "$ic_tag" "$ic_gen"
+      else
+        cm_short=$(printf '%s' "$ic_tag" | sed 's/-mcp$//')
+        service_matches_target "$ic_py" "$ic_helper" "$ic_comp" "$ic_bin" "$cm_short-tunnel" "$ic_gen" transport/tunnel-client tunnel-client
+      fi
+      ;;
+    *) return 1 ;;
+  esac
 }
 
 enroll_direct_service() {
@@ -1165,7 +1193,7 @@ PY
 }
 
 activate_component_service() {
-  ac_tag=$1 ac_comp=$2 ac_bin=$3 ac_root=$4 ac_gen=$5
+  ac_tag=$1 ac_comp=$2 ac_bin=$3 ac_gen=$4
   # Admission already ran under the existing root owner. No service
   # operation for no-services, absent tools, or an unselected stage.
   if [ "$no_services" -eq 1 ] || [ ! -x /system/bin/linker64 ] ||
@@ -1362,13 +1390,17 @@ print("yes" if d.get("selected") is True else "no")
   if [ "$ic_selected" = yes ]; then
     note "admitted and selected $ic_tag generation $ic_gen (sequence $ic_seq); not a running receipt"
     if [ "$ic_tag" != codex-ext ]; then
-      activate_component_service "$ic_tag" "$ic_comp" "$ic_bin" "$ic_root" "$ic_gen"
+      activate_component_service "$ic_tag" "$ic_comp" "$ic_bin" "$ic_gen"
       if [ "$ic_tag" = chatgpt-provider ]; then
         ensure_chatgpt_profile_config "$ic_root/generations/$ic_gen/bin/chatgpt-provider"
       fi
     fi
   else
-    note "admitted $ic_tag generation $ic_gen (sequence $ic_seq); selection pending"
+    if [ "$no_services" -eq 0 ] && component_matches; then
+      note "admitted $ic_tag generation $ic_gen (sequence $ic_seq); already active (verified read-only noop)"
+    else
+      note "admitted $ic_tag generation $ic_gen (sequence $ic_seq); selection pending"
+    fi
   fi
 }
 
@@ -1550,9 +1582,6 @@ setup_tunnels() {
   chmod 0700 "$st_dir"
   for st_tag in termux-shell-mcp termux-codex-mcp termux-chatgpt-mcp; do
     st_n=${st_tag%-mcp}
-    st_spec=$(component_specs "$st_tag")
-    st_comp=${st_spec%%:*}
-    st_bin=$st_tag
     st_svc="$st_n-tunnel"
     [ ! -f "$st_dir/${st_n}.yaml" ] || continue
     st_tid=$(tty_prompt "Tunnel ID for $st_n (e.g. tunnel_..., blank skips): " '')

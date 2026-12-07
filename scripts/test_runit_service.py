@@ -377,6 +377,149 @@ class RunitSupervisionTests(unittest.TestCase):
         sup._proc_reader=lambda _:{"enrolled":True,"state":"stopped","pid":None,"exe":None,"start_ticks":None}
         self.assertEqual(sup.status()["activation_state"],"stopped")
 
+    @unittest.skipUnless(NATIVE and shutil.which("clang"),"native runit and local compiler required")
+    def test_readback_real_native_group_and_readiness_exit(self):
+        # Real signed ELF fixtures, no real service/config/socket/network.
+        # Legacy runner spawns exactly one inert MCP child; both are under
+        # the disposable native runsv's supervision.
+        sup=self.sup(native=True)
+        worker=self.sup("mcp/termux-shell",service=sup.service_name,runner=True,native=True)
+        cc=shutil.which("clang")
+        source=self.root/"worker.c"
+        elf=self.root/"worker-elf"
+        source.write_text("#include <unistd.h>\nint main(void){for(;;)pause();}\n")
+        subprocess.run([cc,str(source),"-o",str(elf)],check=True,capture_output=True,timeout=20)
+        v=self.image(worker,10,"worker",elf.read_bytes())
+        self.seed_pair(worker,v)
+        child=str(worker.generation_binary(v))
+        source=self.root/"runner.c";elf=self.root/"runner-elf"
+        source.write_text("#include <unistd.h>\n#include <signal.h>\n#include <sys/wait.h>\n"
+            "static volatile sig_atomic_t done=0;static void stop(int sig){(void)sig;done=1;}\n"
+            "int main(void){signal(SIGTERM,stop);pid_t p=fork();"
+            "if(p==0){execl("+json.dumps(child)+",\"worker\",(char*)0);_exit(111);}"
+            "if(p<0)return 111;while(!done)pause();kill(p,SIGTERM);waitpid(p,0,0);return 0;}\n")
+        subprocess.run([cc,str(source),"-o",str(elf)],check=True,capture_output=True,timeout=20)
+        selected=self.image(sup,10,"runner",elf.read_bytes())
+        self.seed_pair(sup,selected)
+        self.enroll(sup)
+        p=sup.service_dir
+        proc=subprocess.Popen([shutil.which("runsv"),str(p)],cwd=self.root,
+                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        def cleanup():
+            if proc.poll() is None:
+                subprocess.run([shutil.which("sv"),"-w","5","shutdown",str(p)],
+                               capture_output=True,timeout=8)
+            proc.wait(timeout=8)
+        self.addCleanup(cleanup)
+        self.wait(lambda:self.native_status(p).startswith("run:"),"actual native running")
+        self.wait(lambda:sup.status(readiness_cmd=["true"])["activation_state"]=="active",
+                  "actual signed runner and child active",seconds=12)
+        initial=self.snapshot(sup);worker_initial=self.snapshot(worker)
+        result=sup.status(readiness_cmd=["true"])
+        self.assertEqual(result["activation_state"],"active")
+        self.assertTrue(result["running_generation"]["readiness_checked"])
+        self.assertTrue(result["running_generation"]["readiness_ok"])
+        self.assertEqual(len(result["group"]),1)
+        member=result["group"][0]
+        self.assertEqual(member["mode"],"legacy")
+        self.assertTrue(member["matched"])
+        self.assertEqual(member["children"][0]["exe"],child)
+        self.assertEqual(member["process"]["uid"],os.getuid())
+        self.assertGreater(member["process"]["start_ticks"],0)
+        self.assertEqual(worker.status(readiness_cmd=["true"])["running_generation"]["version"],v)
+        noop=sup.activate(selected,busy_check_cmd=["false"],readiness_cmd=["true"])
+        self.assertEqual(noop["activation_state"],"active")
+        self.assertEqual(noop["running_generation"]["pid"],result["running_generation"]["pid"])
+        self.assertEqual(self.snapshot(sup),initial)
+        self.assertEqual(self.snapshot(worker),worker_initial)
+        self.assertFalse(sup.active_marker_path.exists())
+        # Actual declared readiness succeeds as a command but the exact
+        # prior process/child are stopped before readback. Not active.
+        stopped=sup.status(readiness_cmd=[shutil.which("sv"),"-w","5","down",str(p)])
+        self.assertNotEqual(stopped["activation_state"],"active")
+        self.assertFalse(stopped["running_generation"]["readiness_ok"])
+        self.wait(lambda:self.native_status(p).startswith("down:"),"stopped service")
+        final=sup.status()
+        self.assertEqual(final["activation_state"],"stopped")
+        self.assertIsNone(final["running_generation"]["pid"])
+        self.assertEqual(self.snapshot(sup),initial)
+        self.assertEqual(self.snapshot(worker),worker_initial)
+        print("actual signed ELF native runner/child healthy noop, successful readiness exits prior process, stopped/logger verified",flush=True)
+
+    def test_readback_group_identity_negative_controls(self):
+        # Exact synthetic identity records test loss/replacement, without
+        # claiming real running state. The separate native ELF fixture
+        # exercises real proc identity and readiness.
+        sup=self.sup();a,b,c=self.three(sup);self.enroll(sup)
+        worker=self.sup("mcp/termux-shell",service=sup.service_name,runner=True)
+        w=worker.selected_generation()["version"]
+        def observation(pid,path):
+            return {"pid":pid,"start_ticks":1000+pid,"uid":os.getuid(),
+                    "exe":str(path),"image":rs.identity(path.stat())}
+        runner=observation(101,sup.generation_binary(b))
+        child=observation(102,worker.generation_binary(w))
+        def state(**overrides):
+            return {"enrolled":True,"state":"running",**runner,"children":[child],**overrides}
+        for name,kwargs in (("missing-ticks",{"start_ticks":None}),
+                            ("wrong-uid",{"uid":os.getuid()+1}),
+                            ("missing-image",{"image":None}),
+                            ("deleted",{"exe":runner["exe"]+" (deleted)"}),
+                            ("drift",{"exe":str(sup.generation_binary(a))}),
+                            ("missing-child",{"children":[]}),
+                            ("extra-child",{"children":[child,dict(child,pid=103)]}),
+                            ("wrong-child-uid",{"children":[dict(child,uid=os.getuid()+1)]})):
+            with self.subTest(name=name):
+                sup._proc_reader=lambda _,k=kwargs:state(**k)
+                self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
+        sup._proc_reader=lambda _:state()
+        self.assertEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
+        self.assertEqual(sup.status(readiness_cmd=["false"])["activation_state"],"error")
+        reads=iter([state(),state(pid=201,start_ticks=1201)])
+        sup._proc_reader=lambda _:next(reads)
+        self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
+        with rs.stable_lock(sup.comp_root/".activation.lock"):
+            with self.assertRaises(SupervisionError):
+                sup.status()
+        sup._proc_reader=lambda _:state()
+        worker.comp_root.joinpath(".selection-intent.json").write_text("pending")
+        with self.assertRaises(SupervisionError):
+            sup.status()
+        self.assertTrue(worker.comp_root.joinpath(".selection-intent.json").exists())
+        self.assertFalse(sup.active_marker_path.exists())
+        self.assertFalse(self.sv_log.exists())
+
+    def test_readback_required_companion_absence_and_drift(self):
+        sup=self.sup();a,b,c=self.three(sup)
+        worker=self.sup("mcp/termux-shell",service="termux-shell-mcp")
+        v=self.image(worker,10,"worker");self.seed_pair(worker,v)
+        self.enroll(worker)
+        config=self.home/".config/codex/tunnels/termux-shell.yaml"
+        config.parent.mkdir(parents=True,mode=0o700)
+        sock=self.home/".local/state/codex/services/termux-shell-mcp/mcp.sock"
+        config.write_text('mcp:\n  server_urls:\n    - channel: main\n      unix_socket: "'+str(sock)+'"\n')
+        self.cli(sup,"enroll","--arg","run","--arg","--config","--arg",str(config))
+        def obs(pid,path):
+            return {"enrolled":True,"state":"running","pid":pid,"start_ticks":pid+1000,
+                    "uid":os.getuid(),"exe":str(path),"image":rs.identity(path.stat())}
+        def reader(path):
+            return obs(101,sup.generation_binary(b)) if path==sup.service_dir else obs(102,worker.generation_binary(v))
+        sup._proc_reader=reader
+        good=sup.status(readiness_cmd=["true"])
+        self.assertEqual(good["activation_state"],"active")
+        self.assertEqual(len(good["group"]),2)
+        def drift(path):
+            info=reader(path)
+            if path==worker.service_dir:info["start_ticks"]=None
+            return info
+        sup._proc_reader=drift
+        self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
+        worker.service_dir.rename(worker.service_dir.with_name(".codex-offline-"+worker.service_name))
+        self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
+        worker.service_dir.with_name(".codex-offline-"+worker.service_name).rename(self.root/"removed-worker")
+        with self.assertRaises(SupervisionError):
+            sup.status(readiness_cmd=["true"])
+        self.assertFalse(sup.active_marker_path.exists())
+
     def _fault_driver(self):
         """Actual production CLI, test-only injection at durable operation."""
         path=self.root/"fault-driver.py"
