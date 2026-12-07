@@ -491,11 +491,19 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
   - Use the lifecycle and recovery contract for all entrypoints. Local Core
     history changes reach a fresh chat only through explicit manual handoff.
   - **Background utility isolation:** Codex background utility sub-sessions
-    (canonical `client_metadata["x-codex-turn-metadata"]`, its supported HTTP
-    metadata, or verified utility prompt signatures; `title_gen` including
-    4-item `"concise, single-line task title"` requests, `memories`,
-    `auto_review`/`guardian`) bypass the session lease, strip heavy
-    Codex developer/AGENTS.md boilerplate, omit MCP bridge guidance, route to
+    (canonical `client_metadata["x-codex-turn-metadata"]` or its supported HTTP
+    projection when canonical metadata is absent; finite typed title, memory
+    and Guardian producers) bypass the session lease. Conflicting or malformed
+    producer metadata is rejected; untagged prompt signatures remain ordinary.
+    Utilities consume full supplied text context, preserving original user and
+    developer parts and order. Historical assistant text is quoted as inert
+    hidden user data, not native assistant authorship or authorization. A
+    genuine current user request is required. Non-null utility
+    `previous_response_id`, unsupported execution evidence and media are
+    rejected; ordinary continuation is unchanged. Local tool declarations
+    do not enable tool execution. Full Guardian/phase2 memory execution is
+    not implied by this representable-text contract.
+    Utilities omit MCP bridge guidance, route to
     `-instant` with no reasoning effort, and default to ChatGPT temporary chats
     (`history_and_training_disabled: true`, `is_do_not_remember: true`) so zero
     permanent sidebar chats or per-session `bindings/` rows are created.

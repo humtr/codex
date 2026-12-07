@@ -25,8 +25,8 @@ use crate::stream::{
     RESPONSES_WAIT_MS, SSE_KEEPALIVE_INTERVAL, SSE_LIMIT,
 };
 use crate::turn::{
-    build_utility_wire_messages, derive_auto_project_name, extract_workspace_cwd,
-    is_background_utility_request, is_compaction_request, TurnPlan,
+    build_utility_wire_messages, derive_auto_project_name, extract_workspace_cwd, request_route,
+    RequestRoute, TurnPlan,
 };
 use axum::{
     http::{header, StatusCode},
@@ -121,7 +121,8 @@ pub async fn handle_responses_with_metadata(
         .as_deref()
         .unwrap_or(&model_cfg.default)
         .to_owned();
-    if is_compaction_request(turn_metadata.as_ref()) {
+    let route = request_route(turn_metadata.as_ref())?;
+    if route == RequestRoute::Compaction {
         let metadata = turn_metadata.as_ref().expect("validated Core metadata");
         if metadata["request_kind"] != "compaction"
             || metadata["compaction"]["trigger"] != "manual"
@@ -166,7 +167,7 @@ pub async fn handle_responses_with_metadata(
         }
         return Ok(Json(response).into_response());
     }
-    let utility = is_background_utility_request(turn_metadata.as_ref(), &body);
+    let utility = route == RequestRoute::Utility;
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(true);
     let resp_id = format!("resp_{}", random_hex(8)?);
     let lane_id = resp_id.clone();
@@ -921,48 +922,28 @@ mod tests {
 
     #[test]
     fn utility_detection_excludes_compaction_and_normal_turns() {
-        let compact = json!({
-            "instructions": "Produce a summary of its thinking process and compact the conversation.",
-            "input": [{"role": "user", "content": "hello"}]
-        });
-        assert!(!is_background_utility_request(None, &compact));
-
-        let title = json!({
-            "instructions": "Generate a concise, single-line task title.",
-            "input": [{"role": "user", "content": "fix bug"}]
-        });
-        assert!(is_background_utility_request(None, &title));
-        assert!(is_background_utility_request(
-            Some(&json!({"request_kind":"turn", "thread_source":"thread_title"})),
-            &json!({"input":"Structured title fixture"})
-        ));
-        assert!(!is_background_utility_request(
-            Some(&json!({"request_kind":"compaction"})),
-            &title
-        ));
-
-        // Codex CLI may attach session tools and generic request_kind=turn on title_gen.
-        let title_with_tools = json!({
-            "tools": [{"type": "function", "name": "exec_command"}],
-            "input": [
-                {"role": "developer", "content": "<permissions instructions>...</permissions instructions>"},
-                {"role": "user", "content": "Generate a concise, single-line task title of at most 36 characters."}
-            ]
-        });
-        assert!(is_background_utility_request(
-            Some(&json!({"request_kind": "turn"})),
-            &title_with_tools
-        ));
-
-        // Multi-turn conversations (prior assistant message) must never be diverted.
-        let multi_turn = json!({
-            "input": [
-                {"role": "user", "content": "hello"},
-                {"role": "assistant", "content": "hi"},
-                {"role": "user", "content": "Please generate a concise title for this conversation"}
-            ]
-        });
-        assert!(!is_background_utility_request(None, &multi_turn));
+        for (metadata, expected) in [
+            (None, RequestRoute::Ordinary),
+            (
+                Some(json!({"request_kind":"turn","thread_source":"thread_title"})),
+                RequestRoute::Utility,
+            ),
+            (
+                Some(json!({"request_kind":"compaction"})),
+                RequestRoute::Compaction,
+            ),
+            (Some(json!({"request_kind":"turn"})), RequestRoute::Ordinary),
+            (
+                Some(json!({"request_kind":"turn","thread_source":"user"})),
+                RequestRoute::Ordinary,
+            ),
+        ] {
+            assert_eq!(request_route(metadata.as_ref()).unwrap(), expected);
+        }
+        assert!(request_route(Some(
+            &json!({"request_kind":"memory","thread_source":"user"})
+        ))
+        .is_err());
     }
 
     #[test]

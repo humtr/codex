@@ -4299,7 +4299,8 @@ stream_max_retries = 0
             "stream": true,
             "prompt_cache_key": "sess-shared-1",
             "input": [
-                {"role": "developer", "content": [{"type": "input_text", "text": "## Memory Writing Agent: Phase 1"}]}
+                {"role": "developer", "content": [{"type": "input_text", "text": "## Memory Writing Agent: Phase 1"}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "Memory extraction fixture"}]}
             ]
         });
         for metadata in [
@@ -4507,10 +4508,7 @@ stream_max_retries = 0
                 .method("POST")
                 .uri("/v1/responses")
                 .header("content-type", "application/json")
-                .header(
-                    "x-codex-turn-metadata",
-                    r#"{"request_kind":"turn","thread_source":"user"}"#,
-                )
+                .header("x-codex-turn-metadata", r#"{"request_kind":"turn"}"#)
                 .body(Body::from(body.to_string()))
                 .unwrap(),
         )
@@ -6379,5 +6377,345 @@ stream_max_retries = 0
         assert_eq!(body["state"], "rejected");
         assert_eq!(body["executed"], json!(false));
         assert_eq!(body["error"], json!("prompt_invalid"));
+    }
+
+    // O2RV3 independent literal user/utility oracle; real Responses route
+    // and maintained MockDriver's existing admission/commit boundary.
+    async fn o2rv3_route(prompt: &str, metadata: Option<Value>, utility: bool, key: &str) {
+        let driver = MockDriver::new(json!({
+            "state":"settled", "chat_id":"o2v3-remote-chat",
+            "account_id":"fixture-account", "remote_head":"o2v3-head",
+            "assistant_text":"ANSWER"
+        }));
+        let threads = Arc::new(crate::responses::ResponseThreadMap::default());
+        let body = json!({
+            "model":"gpt-6-2-thinking", "reasoning":{"effort":"high"},
+            "stream":false, "input":[{"role":"user","content":prompt}]
+        });
+        let classified = crate::turn::request_route(metadata.as_ref()).unwrap()
+            == crate::turn::RequestRoute::Utility;
+        let history = config::HistoryConfig {
+            project_id: Some("g-p-ordinary".to_owned()),
+            auto_project: false,
+            ..Default::default()
+        };
+        let response = crate::responses::handle_responses_with_metadata(
+            driver.clone(),
+            &Default::default(),
+            &history,
+            &Default::default(),
+            threads.clone(),
+            Some(key.to_owned()),
+            metadata,
+            Duration::from_secs(5),
+            body,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = to_bytes(response.into_body(), 65536).await.unwrap();
+        let sent = driver.last_send.lock().unwrap().clone().unwrap();
+        let bound = threads.get(&format!("session:{key}")).is_some();
+        let actual = json!({"classified":classified,
+            "utility":sent["utility"].as_bool().unwrap_or(false),
+            "temporary":sent["temporary"].as_bool().unwrap_or(false),
+            "project":sent["project_id"],"model":sent["model"],
+            "effort":sent["reasoning_effort"],"bound":bound});
+        println!("O2RV3_UTILITY {key} {actual}");
+        let expected = if utility {
+            json!({"classified":true,"utility":true,"temporary":true,
+                "project":null,"model":"gpt-6-2-thinking","effort":null,"bound":false})
+        } else {
+            json!({"classified":false,"utility":false,"temporary":false,
+                "project":"g-p-ordinary","model":"gpt-6-2-thinking","effort":"high","bound":true})
+        };
+        assert_eq!(actual, expected);
+    }
+    #[tokio::test]
+    async fn o2rv3_ordinary_title_is_not_background_utility() {
+        o2rv3_route(
+            "Please generate a short title for my essay.",
+            Some(json!({"request_kind":"turn","thread_source":"user","turn_trigger":"exec"})),
+            false,
+            "o2v3-ordinary-title",
+        )
+        .await;
+    }
+    #[tokio::test]
+    async fn o2rv3_ordinary_memory_question_is_not_background_utility() {
+        o2rv3_route(
+            "What does memory consolidation mean in psychology?",
+            None,
+            false,
+            "o2v3-ordinary-memory",
+        )
+        .await;
+    }
+    #[tokio::test]
+    async fn o2rv3_typed_utility_and_ordinary_controls() {
+        o2rv3_route(
+            "Summarize the supplied fixture.",
+            Some(json!({"request_kind":"title_gen","thread_source":"title_gen"})),
+            true,
+            "o2v3-typed-title",
+        )
+        .await;
+        o2rv3_route(
+            "Summarize the supplied fixture.",
+            Some(json!({"request_kind":"memory","thread_source":"memory_consolidation"})),
+            true,
+            "o2v3-typed-memory",
+        )
+        .await;
+        o2rv3_route(
+            "Explain the water cycle.",
+            Some(json!({"request_kind":"turn","thread_source":"user","turn_trigger":"exec"})),
+            false,
+            "o2v3-ordinary-control",
+        )
+        .await;
+    }
+
+    async fn l3d_input_route(
+        metadata: Value,
+        input: Value,
+    ) -> (Option<String>, Option<Value>, bool) {
+        let driver = MockDriver::new(json!({"state":"settled","assistant_text":"FIXTURE"}));
+        let threads = Arc::new(crate::responses::ResponseThreadMap::default());
+        let result = crate::responses::handle_responses_with_metadata(
+            driver.clone(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            threads.clone(),
+            Some("l3d-fixture".into()),
+            Some(metadata),
+            Duration::from_secs(5),
+            json!({"input":input,"stream":false}),
+        )
+        .await;
+        let err = match result {
+            Ok(response) => {
+                let _ = to_bytes(response.into_body(), 65536).await.unwrap();
+                None
+            }
+            Err(err) => Some(err.code.to_owned()),
+        };
+        let sent = driver.last_send.lock().unwrap().take();
+        (err, sent, threads.get("session:l3d-fixture").is_some())
+    }
+
+    #[tokio::test]
+    async fn l3d_utility_input_valid_and_ordinary_rejection_controls() {
+        let input = json!([{"type":"message","role":"user","content":[{"type":"input_text","text":"FIRST"},{"type":"input_image","image_url":"https://invalid.example/fixture"}]}]);
+        let (err, sent, bound) =
+            l3d_input_route(json!({"request_kind":"turn","thread_source":"user"}), input).await;
+        assert_eq!(err.as_deref(), Some("native_content_unsupported"));
+        assert!(sent.is_none());
+        assert!(!bound);
+        let (err,sent,bound) = l3d_input_route(json!({"request_kind":"title_gen"}),json!([{"type":"message","role":"user","content":[{"type":"input_text","text":"FIRST"}]}])).await;
+        assert!(err.is_none());
+        assert!(!bound);
+        let sent = sent.unwrap();
+        assert_eq!(sent["utility"], true);
+        assert_eq!(
+            sent["native_candidate"]["messages"][0]["parts"],
+            json!(["FIRST"])
+        );
+    }
+
+    #[tokio::test]
+    async fn l3d_explicit_utility_unsupported_content_must_not_disappear() {
+        let input = json!([{"type":"message","role":"user","content":[{"type":"input_text","text":"FIRST"},{"type":"input_image","image_url":"https://invalid.example/fixture"}]}]);
+        let (err, sent, bound) = l3d_input_route(json!({"request_kind":"title_gen"}), input).await;
+        println!(
+            "typed utility: error={err:?}, owner_reached={}, bound={bound}, owner_parts={}",
+            sent.is_some(),
+            sent.as_ref()
+                .map(|s| s["native_candidate"]["messages"][0]["parts"].to_string())
+                .unwrap_or_default()
+        );
+        assert!(err.as_deref()==Some("native_content_unsupported") && sent.is_none() && !bound, "unsupported typed content must fail before dispatch rather than silently send FIRST only");
+    }
+    #[tokio::test]
+    async fn l3d_guardian_canonical_producer_route() {
+        let input = json!([{"type":"message","role":"user","content":[{"type":"input_text","text":"Review the proposed action. Return strict JSON."}]}]);
+        for (kind, source, expected) in [
+            ("turn", "thread_title", true),
+            ("memory", "memory", true),
+            ("turn", "user", false),
+            ("turn", "guardian_review", true),
+        ] {
+            let (err, sent, bound) = l3d_input_route(
+                json!({"request_kind":kind,"thread_source":source}),
+                input.clone(),
+            )
+            .await;
+            let actual = sent.as_ref().is_some_and(|s| s["utility"] == true);
+            println!("producer {kind}/{source}: utility={actual}, bound={bound}, error={err:?}");
+            assert!(err.is_none() && sent.is_some());
+            assert_eq!(
+                actual, expected,
+                "canonical upstream producer metadata must select proper route"
+            );
+            assert_eq!(bound, !expected);
+        }
+    }
+    #[tokio::test]
+    async fn utility_canonical_full_context_and_preproject_refusal() {
+        let raw = r#"{"answer":"<badge>literal</badge>"}"#;
+        let driver = MockDriver::new(
+            json!({"state":"settled","chat_id":"utility-fixture","assistant_text":raw}),
+        );
+        let threads = Arc::new(crate::responses::ResponseThreadMap::default());
+        let history = config::HistoryConfig {
+            utility_project_name: Some("Requested".into()),
+            ..Default::default()
+        };
+        let app = build_router(
+            driver.clone(),
+            Default::default(),
+            history.clone(),
+            "fixture-control-token".into(),
+            Arc::new(RwLock::new(None)),
+        );
+        // Invalid inputs must not trigger the configured project lookup/create.
+        let canonical =
+            json!({"request_kind":"turn","thread_source":"guardian_review","thread_id":"fixture"});
+        for (input, prior, meta, header) in [
+            (
+                json!("valid"),
+                json!("resp-old"),
+                json!(canonical.to_string()),
+                None,
+            ),
+            (
+                json!("valid"),
+                json!(17),
+                json!(canonical.to_string()),
+                None,
+            ),
+            (
+                json!([{"role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions"},{"type":"input_image","image_url":"fixture"}]}]),
+                Value::Null,
+                json!(canonical.to_string()),
+                None,
+            ),
+            (
+                json!([{"role":"assistant","content":"old"}]),
+                Value::Null,
+                json!(canonical.to_string()),
+                None,
+            ),
+            (
+                json!("valid"),
+                Value::Null,
+                json!(canonical.to_string()),
+                Some(r#"{"thread_source":"user"}"#),
+            ),
+            (
+                json!("valid"),
+                Value::Null,
+                json!(17),
+                Some(r#"{"thread_source":"guardian_review"}"#),
+            ),
+        ] {
+            let body = json!({"input":input,"previous_response_id":prior,"client_metadata":{"x-codex-turn-metadata":meta},"stream":false});
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json");
+            if let Some(h) = header {
+                req = req.header("x-codex-turn-metadata", h);
+            }
+            let result =
+                oneshot(app.clone(), req.body(Body::from(body.to_string())).unwrap()).await;
+            assert_eq!(result.status(), StatusCode::BAD_REQUEST, "{body}");
+            assert!(driver.last_send.lock().unwrap().is_none());
+        }
+        assert_eq!(
+            driver
+                .project_list_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            driver
+                .project_create_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        // Canonical HTTP producers: cloud/TUI title, memory V1/V2,
+        // phase2 initial text, Guardian first and supplied history.
+        for (meta, input) in [
+            (
+                json!({"request_kind":"turn","thread_source":"thread_title"}),
+                json!([{"role":"user","content":"title request"}]),
+            ),
+            (
+                json!({"request_kind":"memory","thread_source":"memory_consolidation","turn_trigger":"memory_consolidation"}),
+                json!([{"role":"developer","content":"memory instructions"},{"role":"user","content":"extract"}]),
+            ),
+            (
+                json!({"request_kind":"memory","thread_source":"memory_consolidation","turn_trigger":"memory_consolidation"}),
+                json!([{"role":"developer","content":"memory instructions"},{"role":"user","content":[{"type":"input_text","text":"first"},{"type":"input_text","text":"second"}]}]),
+            ),
+            (
+                json!({"request_kind":"turn","thread_source":"memory_consolidation","turn_trigger":"memory_consolidation"}),
+                json!([{"role":"user","content":"consolidate supplied text"}]),
+            ),
+            (
+                canonical.clone(),
+                json!([{"role":"developer","content":"review instructions"},{"role":"user","content":"current evidence"}]),
+            ),
+            (
+                canonical.clone(),
+                json!([{"role":"developer","content":"review instructions"},{"role":"user","content":"U1"},{"role":"assistant","content":[{"type":"output_text","text":" A \n "}]},{"role":"user","content":[{"type":"input_text","text":"U2"},{"type":"input_text","text":"끝"}]}]),
+            ),
+        ] {
+            let response=crate::responses::handle_responses_with_metadata(
+                driver.clone(),&Default::default(),&Default::default(),&Default::default(),
+                threads.clone(),Some("canonical-fixture".into()),Some(meta.clone()),Duration::from_secs(5),
+                json!({"input":input,"stream":false,"model":"gpt-6-2-thinking","reasoning":{"effort":"max"},"tools":[{"type":"function","name":"exec_command"}],"text":{"format":{"type":"json_schema","name":"fixture","schema":{"type":"object"}}}}),
+            ).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{meta}");
+            let value: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            assert_eq!(value["output"][0]["content"][0]["text"], raw);
+            let sent = driver.last_send.lock().unwrap().take().unwrap();
+            assert_eq!(sent["utility"], true);
+            assert_eq!(sent["temporary"], true);
+            assert!(sent["reasoning_effort"].is_null());
+            assert!(sent["chat_id"].is_null());
+            assert!(threads.get("session:canonical-fixture").is_none());
+            let messages = sent["native_candidate"]["messages"].as_array().unwrap();
+            if input
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "assistant")
+            {
+                assert_eq!(messages[3]["hidden"], true);
+                let quote: Value =
+                    serde_json::from_str(messages[3]["parts"][0].as_str().unwrap()).unwrap();
+                assert_eq!(quote["parts"], json!([" A \n "]));
+                assert_eq!(messages[4]["parts"], json!(["U2", "끝"]));
+                assert_eq!(messages[4]["role"], "user");
+                assert!(messages[4].get("hidden").is_none());
+            }
+        }
+        assert_eq!(
+            driver
+                .project_list_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            driver
+                .project_create_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }

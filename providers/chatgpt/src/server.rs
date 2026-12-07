@@ -140,20 +140,18 @@ async fn v1_responses(
         .or_else(|| header_str("session-id"));
     // Upstream carries the authoritative metadata in the request body; the
     // bounded HTTP header is a compatibility projection (and can be absent).
-    let parse_metadata = |s: &str| {
-        serde_json::from_str::<Value>(s)
-            .ok()
-            .filter(Value::is_object)
-    };
-    let turn_metadata = body["client_metadata"]["x-codex-turn-metadata"]
-        .as_str()
-        .and_then(parse_metadata)
-        .or_else(|| {
-            headers
-                .get("x-codex-turn-metadata")
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_metadata)
-        });
+    let projected = headers
+        .get("x-codex-turn-metadata")
+        .map(|v| {
+            v.to_str().map_err(|_| {
+                crate::error::ProviderError::bad_request(
+                    "invalid_turn_metadata",
+                    "invalid metadata header encoding",
+                )
+            })
+        })
+        .transpose()?;
+    let turn_metadata = crate::turn::resolve_turn_metadata(&body, projected)?;
     handle_responses_with_metadata(
         Arc::clone(&st.driver),
         &st.model_cfg,

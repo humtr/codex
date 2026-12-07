@@ -7136,3 +7136,22 @@ test("R2 shared graph reader survives stopped lane",async()=>{
   assert.deepEqual(paths,["/backend-api/conversation/stage2-chat"]);
   assert.equal(env.startCalls.length,0);
 });
+
+test("R3 utility quoted history preserves native roles, parts, anchor and one start", async () => {
+  const env=createB3Env({apiMap:{["GET "+b3ModelsPersonal]:{status:200,body:stage2Catalog}}});
+  const history=JSON.stringify({kind:"utility_history",original_role:"assistant",ordinal:2,parts:["  A 끝 \n ", "second"]});
+  const plan=[{id:"note",role:"developer",parts:["quoted context only"]},{id:"d",role:"developer",parts:["D"]},{id:"u1",role:"user",parts:["U1"]},{id:"history",role:"user",hidden:true,parts:[history]},{id:"u2",role:"user",parts:[" U2 ","끝"]}];
+  const result=await env.driver.sendMessage({model:"fixture",utility:true,temporary:true,lane_id:"utility-history",native_candidate:{parent_message_id:"parent",messages:plan},wait_ms:1000});
+  assert.equal(result.state,"settled");
+  assert.equal(env.startCalls.length,1);
+  assertB3Requests(env,["GET "+b3ModelsPersonal]);
+  const request=env.startCalls[0].request;
+  assert.equal(request.model,"fixture-instant");
+  assert.equal(request.thinking_effort,undefined);
+  assert.equal(request.is_do_not_remember,true);
+  assert.equal(request.history_and_training_disabled,true);
+  assert.deepEqual(Array.from(request.messages,m=>m.author.role),["developer","developer","user","user","user"]);
+  assert.deepEqual(Array.from(request.messages,m=>Array.from(m.content.parts)),plan.map(m=>m.parts));
+  assert.equal(request.messages[3].metadata.is_visually_hidden_from_conversation,true);
+  assert.equal(result.user_message_id,"u2");
+});
