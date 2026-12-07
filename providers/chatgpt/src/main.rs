@@ -1186,36 +1186,50 @@ mod tests {
         assert_eq!(bad_effort.status(), StatusCode::BAD_REQUEST);
         assert!(driver.last_send.lock().unwrap().is_none());
 
-        // Background Transcript Title Generation MUST use temporary chat and omit project_id!
+        // B1: the very same title-like prompt is ordinary unless explicitly
+        // typed as a background producer. Preserve both positive controls.
         let title_body = json!({
             "model": "gpt-6-sol-wm",
             "stream": false,
             "instructions": "Transcript Title Generation: generate a concise title for this conversation.",
             "input": [{"role": "user", "content": [{"type": "input_text", "text": "Hello"}]}]
         });
-        let resp_title = oneshot(
-            build_router(
-                driver.clone(),
-                config::ModelConfig::default(),
-                config::HistoryConfig {
-                    project_id: Some("g-p-test-proj".to_owned()),
-                    ..config::HistoryConfig::default()
-                },
-                "tok-0123456789abcdef0123456789abcdef".to_owned(),
-                Arc::new(RwLock::new(None)),
-            ),
-            Request::builder()
+        for typed in [false, true] {
+            let mut request = Request::builder()
                 .method("POST")
                 .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .body(Body::from(title_body.to_string()))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp_title.status(), StatusCode::OK);
-        let sent_title = driver.last_send.lock().unwrap().clone().unwrap();
-        assert!(sent_title["project_id"].is_null());
-        assert_eq!(sent_title["temporary"], true);
+                .header("content-type", "application/json");
+            if typed {
+                request = request.header(
+                    "x-codex-turn-metadata",
+                    r#"{"request_kind":"turn","thread_source":"thread_title"}"#,
+                );
+            }
+            let resp_title = oneshot(
+                build_router(
+                    driver.clone(),
+                    config::ModelConfig::default(),
+                    config::HistoryConfig {
+                        project_id: Some("g-p-test-proj".to_owned()),
+                        ..config::HistoryConfig::default()
+                    },
+                    "tok-0123456789abcdef0123456789abcdef".to_owned(),
+                    Arc::new(RwLock::new(None)),
+                ),
+                request.body(Body::from(title_body.to_string())).unwrap(),
+            )
+            .await;
+            assert_eq!(resp_title.status(), StatusCode::OK);
+            let sent_title = driver.last_send.lock().unwrap().clone().unwrap();
+            if typed {
+                assert!(sent_title["project_id"].is_null());
+                assert_eq!(sent_title["temporary"], true);
+            } else {
+                assert_eq!(sent_title["project_id"], "g-p-test-proj");
+                assert_ne!(sent_title["utility"], true);
+                assert_ne!(sent_title["temporary"], true);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
