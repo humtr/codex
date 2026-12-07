@@ -1066,6 +1066,11 @@
     return text?.trim() ? text : null;
   }
 
+  // Execution closure and public answer qualification are separate facts.
+  function committedAnswerText(msg) {
+    return incompleteMessage(msg) ? null : publicAnswerText(msg);
+  }
+
   function extractTextFromMessage(msg) {
     if (!msg || typeof msg !== "object") return null;
     const role = msg.author && msg.author.role ? msg.author.role : "unknown";
@@ -1212,7 +1217,7 @@
     const { state, index } = proof;
     const terminal = nodes[index];
     const text = state === "settled" ? boundedAnswerText(nodes.slice(0, index + 1)
-      .map(n => publicAnswerText(n.message)).filter(text => text !== null)) : "";
+      .map(n => committedAnswerText(n.message)).filter(text => text !== null)) : "";
     return { state, terminal, text: text ?? "" };
   }
 
@@ -2453,7 +2458,8 @@
               const partial = msg.end_turn === false || msg.status === "finished_partial_completion";
               // Unfinished answer kinds are provisional hints, not wire phases.
               // Qualified closure fixes the public phase, not the request outcome.
-              put("answer", partial ? "partial_answer" : "answer", text, committed, true);
+              put("answer", partial ? "partial_answer" : "answer", text,
+                partial ? committed : committedAnswerText(msg) !== null, true);
             }
           }
         }
@@ -2586,7 +2592,7 @@
       // Only the last unfinished answer candidate can become a final item
       // from done alone. Earlier unfinished text is already partial output.
       const answers = [...turn.items.values()].filter(item => item.kind === "answer");
-      const final = answers.at(-1);
+      const final = terminalId ? null : answers.at(-1);
       for (const item of answers) {
         if (!item.committed && item !== final) item.kind = "partial_answer";
       }

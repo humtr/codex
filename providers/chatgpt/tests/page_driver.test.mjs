@@ -6811,3 +6811,173 @@ test("tool result and transport handoff do not settle execution before original 
   assert.equal(last.state,"settled");assert.equal(last.assistant_text,"FINAL");assert.equal(env.startCalls.length,1);
   console.log("NATIVE_EVIDENCE result handoff",JSON.stringify({toolResultObserved:true,transportLost:first.state,recovered:last.state,starts:env.startCalls.length}));
 });
+
+// O2RV1: exercise the real page driver via its maintained mock Native/graph owner harness.
+// Explicit end_turn:false is partial, even when the retained graph status is in_progress.
+// A later qualified terminal proves execution, not that preceding partial is final text.
+const o2rPart=(text,status="in_progress")=>deliveryMessage("o2r-partial",{
+  status,end_turn:false,content:{content_type:"text",parts:[text]}});
+const o2rFinal=text=>deliveryMessage("o2r-final",{
+  end_turn:true,content:{content_type:"text",parts:[text]}});
+const o2rCheck=async(label,records,want)=>{
+  const h=await deliveryProjection(records);
+  const view=r=>({state:r.state,id:r.message_id,bytes:Buffer.byteLength(r.assistant_text??""),
+    unavailable:!!r.output_unavailable,exact:r.assistant_text===want});
+  const expected={state:"settled",id:"o2r-final",bytes:Buffer.byteLength(want),unavailable:!want,exact:true};
+  console.log("O2RV1",label,JSON.stringify({live:view(h.live),cold:view(h.cold)}));
+  assert.deepEqual(view(h.live),expected,label+" live");
+  assert.deepEqual(view(h.cold),expected,label+" cold");
+};
+test("O2RV1 controls partial vs final",async()=>{
+  await o2rCheck("final-only",[o2rFinal("FINAL")],"FINAL");
+  await o2rCheck("committed-partial",[o2rPart("DRAFT","finished_successfully"),o2rFinal("FINAL")],"FINAL");
+  await o2rCheck("explicit-partial-closure",[o2rPart("DRAFT","finished_partial_completion"),o2rFinal("")],"");
+});
+test("O2RV1 explicit unfinished partial must not contaminate recovered final",async()=>{
+  await o2rCheck("short-partial",[o2rPart("DRAFT"),o2rFinal("FINAL")],"FINAL");
+});
+test("O2RV1 explicit unfinished partial cannot create final from empty terminal",async()=>{
+  await o2rCheck("empty-terminal",[o2rPart("DRAFT"),o2rFinal("")],"");
+});
+test("O2RV1 explicit unfinished partial cannot exhaust recovered final bound",async()=>{
+  await o2rCheck("bounded-final",[o2rPart("p".repeat(1024*1024)),o2rFinal("FINAL")],"FINAL");
+});
+
+test("O2RV1 follow-up exact tracked recovery excludes explicit partial",async()=>{
+  const h=await deliveryProjection([o2rPart("p".repeat(1024*1024)),o2rFinal("FINAL")],{reason:"eof"});
+  assert.equal(h.live.state,"unknown");
+  const before=h.counts();
+  const recovered=await h.env.driver.observeChat(h.origin);
+  const after=h.counts();
+  assert.equal(after.starts,before.starts);
+  assert.equal(after.stops,before.stops);
+  assert.equal(after.statusReads,before.statusReads+1);
+  assert.equal(after.graphReads,before.graphReads+1);
+  assert.equal(recovered.state,"settled");
+  assert.equal(recovered.message_id,"o2r-final");
+  const local=await h.env.driver.observeChat({...h.origin,local_only:true});
+  assert.deepEqual(local,recovered);
+  console.log("O2RV1 tracked",JSON.stringify({before:h.live.state,after:recovered.state,bytes:Buffer.byteLength(recovered.assistant_text??""),unavailable:!!recovered.output_unavailable,starts:after.starts,stops:after.stops}));
+  assert.deepEqual({exact:recovered.assistant_text==="FINAL",unavailable:!!recovered.output_unavailable},{exact:true,unavailable:false});
+});
+test("O2RV1 follow-up genuinely oversized final remains unavailable",async()=>{
+  await o2rCheck("true-overbound-final",[o2rFinal("f".repeat(1024*1024+1))],"");
+});
+test("O2RV1 follow-up independent completed final sources remain intact",async()=>{
+  const first=deliveryMessage("o2r-first-final",{end_turn:undefined,content:{content_type:"text",parts:["FIRST"]}});
+  await o2rCheck("multiple-qualified-final-sources",[first,o2rFinal("FINAL")],"FIRST\n\nFINAL");
+});
+
+// O2RV2: different earlier unfinished source and later positively qualified terminal.
+// Native done demotes earlier unfinished answer candidates, while cold recovery
+// must not infer final phase for an earlier source merely from later terminal proof.
+const o2v2Earlier=(status,end_turn,text="UNQUALIFIED")=>deliveryMessage("o2v2-earlier",{
+  status,end_turn,content:{content_type:"text",parts:[text]}});
+const o2v2Terminal=text=>deliveryMessage("o2v2-terminal",{
+  status:"finished_successfully",end_turn:true,content:{content_type:"text",parts:[text]}});
+async function o2v2Compare(label,earlier,want) {
+  const h=await deliveryProjection([earlier,o2v2Terminal("FINAL")]);
+  const v=r=>({state:r.state,id:r.message_id,exact:r.assistant_text===want,
+    bytes:Buffer.byteLength(r.assistant_text??""),unavailable:!!r.output_unavailable});
+  const expected={state:"settled",id:"o2v2-terminal",exact:true,bytes:Buffer.byteLength(want),unavailable:!want};
+  console.log("O2RV2_PHASE",label,JSON.stringify({live:v(h.live),cold:v(h.cold)}));
+  assert.deepEqual(v(h.live),expected,label+" live");
+  assert.deepEqual(v(h.cold),expected,label+" cold");
+}
+test("O2RV2_PHASE earlier in_progress explicit final hint is not qualified",async()=>{
+  await o2v2Compare("explicit-hint",o2v2Earlier("in_progress",true),"FINAL");
+});
+test("O2RV2_PHASE earlier in_progress absent end_turn is not qualified",async()=>{
+  await o2v2Compare("absent-hint",o2v2Earlier("in_progress",undefined),"FINAL");
+});
+test("O2RV2_PHASE earlier unknown status is not qualified",async()=>{
+  await o2v2Compare("unknown-status",o2v2Earlier("future_status",undefined),"FINAL");
+});
+test("O2RV2_PHASE earlier unfinished candidate cannot exhaust final bound",async()=>{
+  await o2v2Compare("overbound-join",o2v2Earlier("in_progress",true,"x".repeat(1024*1024)),"FINAL");
+});
+test("O2RV2_PHASE completed prior final sources remain independent",async()=>{
+  await o2v2Compare("qualified-multipart",o2v2Earlier("finished_successfully",undefined,"FIRST"),"FIRST\n\nFINAL");
+});
+test("O2RV2_PHASE committed partial remains excluded",async()=>{
+  await o2v2Compare("committed-partial",o2v2Earlier("finished_successfully",false),"FINAL");
+});
+test("O2RV2_PHASE completed latest revision supersedes draft",async()=>{
+  const draft=o2v2Earlier("in_progress",true,"DRAFT");
+  const finished={...draft,status:"finished_successfully",end_turn:undefined,content:{content_type:"text",parts:["FIRST"]}};
+  const h=await deliveryProjection([draft,finished,o2v2Terminal("FINAL")]);
+  assert.equal(h.live.assistant_text,"FIRST\n\nFINAL");
+  assert.equal(h.cold.assistant_text,"FIRST\n\nFINAL");
+});
+
+// Distinguish scoped Native done-only qualification from a later explicit
+// empty/nontext terminal that cannot qualify a different unfinished source.
+test("O2RV2_EMPTY earlier draft and explicit empty terminal",async()=>{
+  const earlier=o2v2Earlier("in_progress",true,"DRAFT");
+  const terminal=o2v2Terminal("");
+  const h=await deliveryProjection([earlier,terminal]);
+  console.log("O2RV2_EMPTY explicit",JSON.stringify({live:h.live.assistant_text,cold:h.cold.assistant_text,liveId:h.live.message_id,coldId:h.cold.message_id}));
+  assert.deepEqual([h.live.state,h.live.message_id,h.live.assistant_text,!!h.live.output_unavailable],["settled",terminal.id,"",true]);
+  assertColdOutput(h,"",terminal.id);
+});
+test("O2RV2_EMPTY done-only candidate remains supported",async()=>{
+  const earlier=o2v2Earlier("in_progress",true,"DRAFT");
+  const h=await deliveryProjection([earlier]);
+  assertLiveOutput(h,"DRAFT",earlier.id);
+  assert.equal(h.cold.state,"unknown");
+});
+test("O2RV2_EMPTY explicit empty with prior committed multipart",async()=>{
+  const earlier=o2v2Earlier("finished_successfully",undefined,"FIRST");
+  const terminal=o2v2Terminal("");
+  const h=await deliveryProjection([earlier,terminal]);
+  assertDeliveryOutput(h,"FIRST",terminal.id);
+});
+
+// New discriminators only; V1/V2 established other partial, multipart and done-only cases.
+const o2v3Draft=(text="DRAFT",id="o2v3-draft")=>deliveryMessage(id,{status:"in_progress",end_turn:true,content:{content_type:"text",parts:[text]}});
+const o2v3Final=(text="FINAL",id="o2v3-final")=>deliveryMessage(id,{end_turn:true,content:{content_type:"text",parts:[text]}});
+const o2v3View=r=>({state:r.state,id:r.message_id,bytes:Buffer.byteLength(r.assistant_text??""),unavailable:!!r.output_unavailable});
+test("O2RV3_PHASE nontext explicit terminal cannot qualify other draft",async()=>{
+  for(const content of [{content_type:"code",parts:["NONANSWER"]},{content_type:"multimodal_text",parts:[{content_type:"image_asset_pointer"}]}]){
+    const terminal={...o2v3Final(),content};
+    const h=await deliveryProjection([o2v3Draft(),terminal],{preserveText:true});
+    console.log("O2RV3_PHASE nontext",content.content_type,JSON.stringify({live:o2v3View(h.live),cold:o2v3View(h.cold)}));
+    const want={state:"settled",id:terminal.id,bytes:0,unavailable:true};
+    assert.deepEqual([o2v3View(h.live),o2v3View(h.cold)],[want,want]);
+  }
+});
+test("O2RV3_PHASE interrupted prior source not qualified by graph terminal",async()=>{
+  const interrupted={...o2v3Final("INTERRUPTED","o2v3-interrupted"),end_turn:undefined,metadata:{finish_details:{type:"interrupted",reason:"unknown"}}};
+  const h=await deliveryProjection([interrupted,o2v3Final()]);
+  console.log("O2RV3_PHASE interrupted",JSON.stringify({live:o2v3View(h.live),cold:o2v3View(h.cold)}));
+  // Native has an ambiguous stop and must not invent a terminal. Cold has
+  // separately qualified later graph terminal; never include interrupted text.
+  assert.equal(h.live.state,"unknown");
+  assertColdOutput(h,"FINAL","o2v3-final");
+});
+test("O2RV3_PHASE hidden/error source controls",async()=>{
+  for(const metadata of [{is_visually_hidden_from_conversation:true},{is_error:true}]){
+    const bad={...o2v3Final("EXCLUDED","o2v3-excluded"),end_turn:undefined,metadata};
+    const h=await deliveryProjection([bad,o2v3Final()]);
+    assertDeliveryOutput(h,"FINAL","o2v3-final");
+  }
+});
+test("O2RV3_PHASE same ID revision to nontext/empty and committed multipart",async()=>{
+  for(const content of [{content_type:"text",parts:[""]},{content_type:"code",parts:["NONANSWER"]}]){
+    const d=o2v3Draft("STALE","o2v3-final");
+    const terminal={...o2v3Final(),content};
+    const h=await deliveryProjection([deliveryMessage("prior",{content:{content_type:"text",parts:["FIRST"]}}),d,terminal]);
+    assertDeliveryOutput(h,"FIRST",terminal.id);
+  }
+});
+test("O2RV3_PHASE exact UTF8 limit excludes provisional source",async()=>{
+  const exact="한".repeat(349525)+"x"; // 1048576 UTF-8 bytes
+  assert.equal(Buffer.byteLength(exact),1048576);
+  const h=await deliveryProjection([o2v3Draft("PRE"),o2v3Final(exact)],{preserveText:true});
+  console.log("O2RV3_PHASE utf8",JSON.stringify({live:o2v3View(h.live),cold:o2v3View(h.cold)}));
+  assertDeliveryOutput(h,exact,"o2v3-final");
+});
+test("O2RV3_PHASE true UTF8 oversized terminal remains unavailable",async()=>{
+  const h=await deliveryProjection([o2v3Final("한".repeat(349526))],{preserveText:true});
+  assertDeliveryOutput(h,"","o2v3-final");
+});
