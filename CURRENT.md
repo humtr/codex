@@ -57,6 +57,63 @@ Independent acceptance, publication and activation evidence:
 `~/.local/state/codex/a62-redesign-20261207/R4-recheck/publication/`, and
 `~/.local/state/codex/a62-redesign-20261207/activation-20261207/`.
 
+### 2026-12-07 — Bounded live166 and maintained verification coverage
+
+After the cutover, one isolated warm `janmori101` official Codex 0.174.0
+fresh CLI turn used Native `gpt-6-2-thinking/max` and one harmless
+8-second Shell effect (receipt exit 0, 8060 ms). The exact `-o`, Core
+final and Native final agreed. Actual SSE delivered public commentary and
+Running/Completed tool progress before terminal output (not proof of CLI
+agent-message labels). The primary response completed in 20798 ms.
+The same Core UUID resumed in TUI: 24/24 exact recall lines, 11 final
+deltas and actual visible prefix before natural exit. The selected remote
+graph agreed with both original user/final pairs, final head and selection;
+all 46 old binding hashes were preserved, one owned fixture binding added,
+and unrelated services unchanged. This is bounded operating evidence on
+Provider 166, not cold-start, exact Native REST counts, direct Control-send
+inference, cross-account continuation or physical Android screen/clipboard
+qualification. The historical report and metadata summary are sealed at
+`~/.local/state/codex/verification/live166-20261207/`.
+
+Independent G1 historically returned FRAME_GAPS (no new product finding,
+three focused maintained-test obligations). T1 integrated all three;
+independent V1 accepted P0/P1/P2 = 0/0/0 and fast-forward merged/pushed
+`83455a06da979aee5d17e970487f2eaed161b11b` (tree
+`95628df27663c4b3f78c37904b0c47d65e965b93`, parent
+`a65d499b48f42c982ecd84c50d954f3bd6f33681`). V1 exercised 44 actual
+JS/CDP/Responses wire/JSON matrix cases (38 expected successful outputs,
+6 intentional bound failures; 12 newly enabled active-exact cases),
+6 staged encoder histories (3 completed, 3 failed), 5 Native mock
+callback/graph cases and 1 compiled MCP E2E with mock Provider. Ordinary
+suites: Node 145; under each umask 0022/0077, Provider Rust 194 and
+MCP Rust 12; 24 positive gates and one intentional negative
+assertion failure. The unaffected R4 official CLI 38 invocations were
+reused by byte-equivalence, not newly executed. This covers the scoped
+obligations, not all reachable states or operational combinations.
+[Provider & AppHost CI](https://github.com/humtr/codex/actions/runs/47742497603),
+[Wrapper CI](https://github.com/humtr/codex/actions/runs/47742497625) and
+[Termux MCP Bundle CI](https://github.com/humtr/codex/actions/runs/47742497516)
+all completed successfully on exact `83455a06`.
+
+At the 13:15 KST Front readback, main local/tracking/actual remote matched
+that clean commit; the running signed Provider source remained `bf95db0f`
+(Wrapper166/Provider166, Provider generation `0.1.0-bf95db0f`,
+PIDs 10977/10957/10943, health/readiness OK, active/pending all zero,
+bindings 0/12/35; only janmori101 AppHost warm). The difference from
+signed Provider source is CURRENT.md and four test files; no production
+or build inputs changed. No additional release, redeployment or new live
+qualification occurred in G1/T1/V1.
+
+G1's previously uncertain long Shell receipt was reconciled as the
+original successful execution, without repeating its effect. This is
+distinct from W2's real missing public final; no common cause is proved.
+O1 remains PARTIALLY_LOCALIZED (local terminal and immutable receipt
+mechanisms established; upstream causation unproved, no implementation).
+Live166 did not reproduce W2. See sealed reports under
+`~/.local/state/codex/global-verification-audit-20261207/{G1,T1,V1}/evidence/`,
+`V1/merge/` in that root, and
+`~/.local/state/codex/a62-redesign-20261207/O1/evidence/`.
+
 ### 2026-12-06 — Signed Wrapper 166 and Provider 165
 
 Both signed releases identify source `7359a6b02dd61eab7826821a26ac9c5571052230`
@@ -707,7 +764,7 @@ schemas matched the live catalogs of 1 Shell, 5 Codex and 6 ChatGPT tools.
 The ChatGPT catalog exposed `profile` and `expected_account_id` on the
 applicable tools. This check covered schema delivery through the connector.
 
-### Selected companion executable SHA-256 (read-only observation)
+### Historical companion executable SHA-256 (Provider sequence 159 snapshot)
 
 | Component | SHA-256 |
 | --- | --- |
@@ -727,16 +784,17 @@ applicable tools. This check covered schema delivery through the connector.
 ### Unverified / Remaining Boundaries
 
 See [ROADMAP](docs/ROADMAP.md). Previous authenticated, physical, synthetic,
-CI and activation evidence retains its original subject. Sequence-96 signed
-Provider passed offline unit/adversarial/exact-graph/redacted-presentation gates
-and a live 2-turn sequential SSE smoke (fresh + same-thread continuation) on
-`szob` (`4320`), while `4319` and `janmori101` (`4321`) stayed idle/untouched.
-Live official Codex TUI interactive session/transcript checks on sequence 96,
-`janmori101` live inference, broader live progress/presentation qualification,
-physical pixels, clipboard, compatible rollback execution on disposable state,
-other entrypoints/model-effort paths, and loaded multi-role orchestration remain
-separate. Lower-reader rollback remains forbidden; no live downgrade was
-attempted. No legacy behavior is restored merely to satisfy an old gate.
+CI and activation evidence retains its original subject. The historical
+sequence-96 two-turn SSE smoke on `szob` and subsequent live166 official
+CLI/TUI on `janmori101` qualify only their tested boundaries. Remaining
+work includes O2 continuation of O1 missing-output diagnosis, cold/warm latency and
+Native REST counts, broader real entrypoint/model-effort/presentation and
+recovery checks, actual destination-account continuation, compatible
+rollback/return for the relevant signed generation, physical pixels,
+clipboard and external pairing. Orch Slice7 authenticated E2E remains
+excluded; loaded orchestration is not qualified by these tests.
+Lower-reader rollback remains forbidden. No legacy behavior is restored
+merely to satisfy an old gate.
 
 ## Recent Verified Evidence (Newest-First)
 

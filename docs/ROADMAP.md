@@ -11,7 +11,8 @@ superseded tests.
 
 ## 1. Current development priority
 
-Updated 2026-12-06 after ABC-174 integration, signed activation and bounded authenticated smoke.
+Updated 2026-12-07 after signed A6.2 activation, bounded live166 CLI/TUI
+and accepted G1/T1/V1 maintained-test integration.
 Priority is **continuity and effect correctness, minimal remote network traffic,
 and a slim single-owner adapter that preserves live Codex TUI streaming**.
 The user's re-established UX requirement is **both real-time public progress
@@ -42,14 +43,78 @@ regression coverage without an additional Shell release. Ordinary local
 regression and CI qualification, signed publication and device activation
 are recorded in [CURRENT](../CURRENT.md): official Codex 0.174.0, Wrapper
 162, codex-ext 84, TermuxCodex MCP 76 and Provider 163. The authenticated
-Provider/MCP fresh-and-continuation smoke also passed; it does not qualify
-the official CLI/TUI boundary. Do not reopen the accepted implementation
-without a new reproduced defect.
+Provider/MCP fresh-and-continuation smoke also passed at its own boundary.
+A6.2 independently accepted (R4 recheck 0/0/0), signed Provider 166
+`bf95db0f` is active with Wrapper166. Bounded live166 subsequently
+qualified one warm-profile official CLI tool turn and same-UUID TUI
+continuation with visible answer prefix, exact output and natural exit.
+G1's three focused FRAME_GAPS obligations were integrated by T1 and
+independently accepted/merged by V1 on `83455a06`; ordinary CI passed.
+No new product or build inputs changed and no release was needed.
+The native progress and thread-list filter changes remain signed and active.
+See [CURRENT](../CURRENT.md) for exact subjects and evidence. Do not reopen
+accepted paths without a demonstrated defect; the original O1 incident,
+cold/warm request metrics, remaining entrypoint cases, authenticated
+destination-account continuation and external/physical boundaries are open.
 
-The native progress and thread-list filter changes are signed and active.
-Authenticated continuation after account handoff, external client acceptance,
-and physical device checks remain open.
-See [CURRENT](../CURRENT.md) for the live verification and directed cleanup.
+### Current dependency order (qualification backlog)
+
+- **O2 — original missing output / result delivery:** reconcile original
+  W2 and G1 receipts without replay; use O1's scoped metadata-only
+  observation design and distinguish effect, receipt, result handoff,
+  Native decode/terminal, public projection, selected graph and UI.
+  A first positively proved failed owner, not a missing log line, is the
+  basis for correction. No raw traces, bodies, private thoughts, auth
+  material, production logging, polling, forced final, retries or second
+  ledger. At most one isolated harmless live fixture if existing scoped
+  observability and a healthy explicit profile permit; no real fault
+  injection. If no defect is proved or the incident is not reproduced,
+  preserve unknown upstream boundaries, make no product change and proceed.
+- **L2 — latency and network:** cold/warm fresh/resume latency and exact
+  Native REST counts, separate from loopback HTTP/SSE counts; minimal real
+  requests, isolated fault/429/burst/cooldown cases, no concurrent
+  multi-profile cold starts.
+- **L3 — remaining real consumers:** official CLI/TUI and direct
+  Control/MCP, mixed presentation/exact output, storage/continuation and
+  stop/recovery. Reuse live166 and G1/T1/V1 where applicable; minimum
+  justified sequential harmless live tests; no destructive injection into
+  real user jobs.
+- **H1 — destination-account handoff:** authorized disposable owned
+  continuation, actual UUID/history/binding/model/effort consistency.
+  The prior workspace diagnostic is not success. Preserve unrelated
+  state; no silent account switch or multi-profile cold start.
+- **S1 — operational reliability:** signed asset/readback, compatible
+  rollback/return and restart/recovery, isolated by default; no needless
+  live cutovers.
+- **A1 — independent integrated audit:** close scoped obligations against
+  actual evidence or state remaining unknowns.
+- **E1 — external/physical:** Android screen/clipboard, external Remote
+  Control pairing, actual 16 KiB kernel/power loss/other devices and
+  restricted promotion require operator or real external evidence.
+  Orch Slice7 authenticated E2E remains excluded, not implicitly qualified.
+
+Across these boundaries, G1's local Keep/Tail order algebra proves final
+ordered state within its premise, not intermediate wire equivalence,
+emitted-prefix identity, digest or execution outcome. The 165888-case
+fixture couples parity seed with the tested sequences; do not claim
+all seeds/schedules or blanket exhaustive product/operations coverage.
+Choose reachable classes and targeted meaningful interactions, literal
+or independent oracles, actual assertion execution, and stage-specific
+negative controls. Reuse unchanged proof and existing owners/contracts;
+no new persistent verification framework.
+
+A demonstrated product invariant failure warrants the smallest correction
+at its first failed owner and fresh independent review. After clean
+acceptance, ordinary merge/CI, sign only the changed affected component,
+verify public key/artifact/hash and compatible readers, then separately
+authorized safe idle activation/reconnection, bounded real tests and
+independent final confirmation. A session dependent on the service being
+replaced cannot own its cutover: use a supported durable non-target owner
+or retain staged state and report the blocker. Test/doc-only closures
+merge/CI without release or restaging identical product. Distinguish
+verification, publication, installation, running activation and live
+evidence; this roadmap is neither activation authority nor a session
+dispatch ledger.
 
 ### 0. Contract and baseline (complete; no runtime changes)
 
@@ -85,7 +150,7 @@ production metrics service, ledger or enforcement framework is required.
 
 ### 1. Remote turn lifecycle and original-effect recovery (highest; design fixed)
 
-**Status (2026-12-06): Core Stage 1 and subsequent slimming shipped; ABC-174 Provider changes are active in sequence 163 (`ba31cee9`).**
+**Status (2026-12-07): Core Stage 1 and subsequent slimming shipped; ABC-174 changes and independently accepted A6.2 are active in Provider 166 (`bf95db0f`).**
 Core Stage 1 lifecycle, `beforeFirstDispatch` admission gate, single
 `commit_pending` boundary, compaction handoff integration, `Delivery`
 cancellation lifetime, and shared `chatgpt_control.rs` consumer contracts
@@ -335,20 +400,21 @@ complete pinned project-name pagination retain their required reads.
 The [Provider contract](spec/CHATGPT_PROVIDER.md) defines request budgets and
 the project creation observation boundary.
 
-Remaining qualification covers project deadlines during cold AppHost startup,
-burst admission and shared cooldown, and fresh versus resumed request counts
-and latency. The sequence-90 trial recorded 10 paced reads and 42.403 s for
-one fresh start. Compare equivalent workloads.
+Remaining L2 qualification covers project deadlines during cold AppHost startup,
+burst admission and shared cooldown, and measured fresh versus resumed
+Native REST counts and latency (not the loopback HTTP/SSE request count).
+The sequence-90 trial recorded 10 paced reads and 42.403 s for one fresh start. Compare equivalent workloads.
 
 ### 3. Live streaming consolidation and Provider slimming
 
 Sequences 96 and 159 shipped single-owner stream normalization, removed the
 retired tool-call route, and restored live answer prefixes alongside public
-progress. Follow-up qualification covers single-item answer phase resolution, source-ID
-progress, late-progress interruption without terminal replay, real revisions,
-exact-output bypass and Core continuation
-under the [Provider contract](spec/CHATGPT_PROVIDER.md). See §6 and §8 for
-integrated cases.
+progress. A6.2 and accepted G1/T1/V1 cover the scoped single-item phase,
+source-ID order, active-exact revisions/withdrawal and intermediate wire
+histories in maintained tests. Live166 covers bounded warm-profile public
+progress and ordinary exact marker/continuation. Broader actual mixed
+presentation/exact-output and recovery cases remain L3 work under the
+[Provider contract](spec/CHATGPT_PROVIDER.md). See §6 and §8.
 
 ### 4. Native-first presentation
 
@@ -391,9 +457,11 @@ continuation passed, including exact `-o` agreement, visible streaming and
 natural exit. The earlier read-only sandbox attempt remains a recorded
 unsupported-mode result. The native progress candidate passed start/end
 projection and final output in authenticated official CLI. Physical screen
-and clipboard verification is open. The general gates
-below remain requirements for future candidates; the operator-authorized
-ABC-174 activation is not a waiver of the unqualified boundaries.
+and clipboard verification is open. Signed A6.2 activation, live166 and
+independent G1/T1/V1 add the bounded evidence described in [CURRENT](../CURRENT.md);
+the general gates below remain requirements for future candidates,
+not a requirement to rerun already qualified unchanged paths. Neither
+ABC-174 nor A6.2 activation waives the unqualified boundaries.
 
 - **Local-first, minimal live-account verification discipline:** Qualify
   source/lint, bounded synthetic fault tests, exact per-turn REST request
@@ -409,9 +477,11 @@ ABC-174 activation is not a waiver of the unqualified boundaries.
   Include before/after production LOC, structural owner/branch complexity, and
   exact REST request counts. Remove obsolete code/tests/docs together.
 - On the final integrated candidate (single designated healthy profile), verify
-  real authenticated official CLI/TUI: fresh and resumed sessions, live
-  progress and live answer streaming, mixed presentation output, exact `-o`
-  transcript agreement, and untouched unrelated bindings/processes.
+  remaining real authenticated official CLI/TUI and direct Control/MCP
+  boundaries: fresh/resume, live progress and answer streaming, mixed
+  presentation, exact `-o` agreement, storage/recovery and untouched
+  unrelated bindings/processes. Reuse applicable live166 and other proof;
+  distinguish actual external UI and account handoff.
 
 ### 7. Release and operations (separate final gate)
 
@@ -420,8 +490,11 @@ health checks pass. The operator closed the seven pre-cutover local entries
 by deletion. Their remote outcomes remain unknown. Actual upstream Wrapper
 0.174.0/0.172.0 rollback/return passed in disposable roots. Signed Provider
 163/162 rollback/return passed in disposable roots and on all three live
-services with 43 unchanged binding rows. Other components and physical
-device boundaries retain their own qualification criteria.
+services with 43 unchanged binding rows. A6.2 Provider 166 signed
+publication and guarded activation are verified, including disposable
+new/old/new reader compatibility for 46 rows; this is not a live
+166/165 rollback/return. Other components and physical device boundaries
+retain their own qualification criteria.
 
 Exact-subject source/CI/Bionic, authenticated acceptance, signed public asset
 readback, authorized idle activation, operating smoke tests and actual
@@ -434,8 +507,9 @@ and CURRENT only when exact evidence is acquired.
 
 ### 8. Subsequent work
 
-Concurrent upstream session handoff, external client and physical device
-checks, and remaining upstream qualification retain the criteria below.
+Follow the current dependency order above. Destination-account continuation,
+external client/physical checks and remaining upstream qualification retain
+the criteria below.
 
 ## 3. Phase 2.6 — Read-only Upstream Discovery and Qualification
 
@@ -482,9 +556,11 @@ upstream and retain the official picker and UUID entry points.
 
 ### Long-term authenticated Provider checks
 
-Verify ordinary Codex tool selection across models, account unavailability,
-public reasoning summaries, missing final output, and bounded input-size
-handling. Preserve exact original outcomes during recovery.
+Beyond the recorded live166 and maintained local cases, verify ordinary
+Codex tool selection across models, account unavailability, public
+reasoning summaries and bounded input-size handling where still required.
+O2 owns the unresolved missing-final incident diagnosis, not repeated
+smoke attempts. Preserve exact original outcomes during recovery.
 
 
 ## 10. ChatGPT Provider native tool return and structured context
