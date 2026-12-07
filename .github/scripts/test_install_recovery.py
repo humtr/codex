@@ -1199,6 +1199,49 @@ raise SystemExit(m.main(sys.argv[2:]))
         self.assertEqual(floor.read_text(),"12\n")
         self.assertFalse((root/"generations/0.1.0-dddddddd").exists())
 
+    def test_v11_unselected_public_legacy_floor(self):
+        # Exact old public generation before prefix/pair/floor interruption,
+        # reconstructed from actual locally signed installs as in V11.
+        release,run,root,floor=self._s13_release_fixture()
+        old=release(10,"a");r=run();self.assertEqual(r.returncode,0,r.stderr)
+        high=release(12,"b");r=run();self.assertEqual(r.returncode,0,r.stderr)
+        entry=self.prefix/"bin/codex-ext"
+        final=root/"generations/0.1.0-bbbbbbbb"
+        archive=final/"signed/codex-ext-aarch64-linux-android.tar.gz"
+        saved_archive=archive.read_bytes()
+        high_release={p.name:p.read_bytes() for p in (self.root/"release-s13/codex-ext").iterdir() if p.is_file()}
+        (root/"current").unlink();(root/"current").symlink_to("generations/0.1.0-aaaaaaaa")
+        (root/"previous").unlink();entry.write_bytes(old)
+        initial=(os.readlink(root/"current"),entry.read_bytes())
+        release(11,"c")
+        manifest=final/"signed/SHA256SUMS"
+        signed_manifest=manifest.read_bytes()
+        for kind in ("absent-archive","forged-sequence","tampered-extraction","authenticated"):
+            with self.subTest(kind=kind):
+                floor.write_text("10\n")
+                if kind=="absent-archive":archive.unlink()
+                elif kind=="forged-sequence":manifest.write_bytes(signed_manifest.replace(b"# sequence=12",b"# sequence=9"))
+                elif kind=="tampered-extraction":(final/"codex-ext").write_bytes(b"forged")
+                r=run()
+                self.assertNotEqual(r.returncode,0,r.stderr)
+                self.assertFalse((root/"generations/0.1.0-cccccccc").exists())
+                self.assertEqual((os.readlink(root/"current"),entry.read_bytes()),initial)
+                self.assertFalse(os.path.lexists(root/"previous"))
+                self.assertTrue(final.is_dir())
+                self.assertEqual(floor.read_text(),"12\n" if kind=="authenticated" else "10\n")
+                print("V11 unselected legacy public12:",kind,"exit",r.returncode,"floor",floor.read_text().strip(),"no public11",flush=True)
+                if kind=="absent-archive":archive.write_bytes(saved_archive)
+                elif kind=="forged-sequence":manifest.write_bytes(signed_manifest)
+                elif kind=="tampered-extraction":(final/"codex-ext").write_bytes(high)
+        # Actual exact same authenticated12 then higher13 remains useful.
+        for name,data in high_release.items():(self.root/"release-s13/codex-ext"/name).write_bytes(data)
+        r=run();self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(entry.read_bytes(),high)
+        self.assertEqual(floor.read_text(),"12\n")
+        release(13,"d");r=run();self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(floor.read_text(),"13\n")
+        self.assertFalse(self.has_lock())
+
     def test_s13_legacy_archive_reattest_exact_not_local_sums(self):
         release,run,root,floor=self._s13_release_fixture()
         old=release(10,"a");r=run();self.assertEqual(r.returncode,0,r.stderr)

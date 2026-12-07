@@ -1159,39 +1159,6 @@ enroll_direct_service() {
   component_action "$ed_service" enroll --selected-version "$ac_gen" "$@"
 }
 
-yaml_uses_mcp_unix_socket() {
-  "$ac_py" - "$1" <<'PY'
-import re, sys
-section = None
-in_server_urls = False
-has_mcp_uds = False
-has_mcp_commands = False
-with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
-    for raw in f:
-        line = raw.split("#", 1)[0].rstrip()
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        stripped = line.strip()
-        if indent == 0:
-            section = stripped[:-1].strip() if stripped.endswith(":") else None
-            in_server_urls = False
-            continue
-        if section != "mcp":
-            continue
-        if indent <= 2 and stripped.startswith("commands:"):
-            has_mcp_commands = True
-            in_server_urls = False
-        elif indent <= 2 and stripped.startswith("server_urls:"):
-            in_server_urls = True
-        elif indent <= 2 and stripped.endswith(":"):
-            in_server_urls = False
-        elif in_server_urls and re.match(r"^(?:-\s*)?unix_socket\s*:\s*\S", stripped):
-            has_mcp_uds = True
-raise SystemExit(0 if (has_mcp_uds and not has_mcp_commands) else 1)
-PY
-}
-
 activate_component_service() {
   ac_tag=$1 ac_comp=$2 ac_bin=$3 ac_gen=$4
   # Admission already ran under the existing root owner. No service
@@ -1225,7 +1192,7 @@ activate_component_service() {
   # Existing helper enrollment verifies actual complete selected roots and
   # atomically publishes a new name, or reads back identical existing
   # registration. It cannot adopt hidden or overwrite live scripts.
-  if yaml_uses_mcp_unix_socket "$ac_yaml"; then
+  if [ "$ic_enrollment_mode" = uds ]; then
     ac_mcp_svc="$ac_short-mcp"
     ac_sock="$HOME/.local/state/codex/services/$ac_mcp_svc/mcp.sock"
     enroll_direct_service "$ac_mcp_svc" --arg --unix-socket --arg "$ac_sock"
@@ -1234,7 +1201,7 @@ activate_component_service() {
         --binary tunnel-client --service "$ac_svc" enroll --selected-version "$(basename -- "$(readlink "$HOME/.local/lib/codex/transport/tunnel-client/current")")" \
         --arg run --arg --config --arg "$ac_yaml" >/dev/null
     fi
-  elif [ -L "$HOME/.local/lib/codex/transport/tunnel-client/current" ]; then
+  elif [ "$ic_enrollment_mode" = legacy ] && [ -L "$HOME/.local/lib/codex/transport/tunnel-client/current" ]; then
     component_action "$ac_svc" --runner-component transport/tunnel-client --runner-binary tunnel-client \
       enroll --selected-version "$ac_gen" --arg run --arg --config --arg "$ac_yaml" --arg --mcp.stdio-send-initialized-notification
   fi
@@ -1380,13 +1347,20 @@ install_signed_component() {
   "$ic_py" "$ic_helper" --home "$HOME" --prefix "$prefix" --component "$ic_comp" \
     --binary "$ic_bin" --service "$ic_service" admit-install "$ic_source" > "$ic_work/admission.json" ||
     fail "signed $ic_tag admission failed; inspect retained evidence"
-  ic_selected=$("$ic_py" -c '
+  ic_result=$("$ic_py" -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
 if d.get("admitted") is not True or d.get("generation") != sys.argv[2] or d.get("sequence") != int(sys.argv[3]):
     sys.exit(1)
-print("yes" if d.get("selected") is True else "no")
+mode = d.get("enrollment_mode")
+if mode not in ("uds", "legacy", "none"):
+    sys.exit(1)
+print("yes" if d.get("selected") is True else "no", mode)
 ' "$ic_work/admission.json" "$ic_gen" "$ic_seq") || fail "component admission readback mismatch"
+  # Exact enum output from the verified existing owner; not authority.
+  read -r ic_selected ic_enrollment_mode <<EOF
+$ic_result
+EOF
   if [ "$ic_selected" = yes ]; then
     note "admitted and selected $ic_tag generation $ic_gen (sequence $ic_seq); not a running receipt"
     if [ "$ic_tag" != codex-ext ]; then

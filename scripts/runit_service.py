@@ -752,30 +752,22 @@ class ServiceSupervisor:
         short = self.component.split("/")[-1]
         return [short + "-mcp", short + "-tunnel"]
 
-    def _registration_plan(self, name, args, environment):
-        # The supported generated domain is finite. Do not infer arbitrary
-        # shell, alternative executable, arbitrary YAML or an extra runner
-        # from a canonical-looking service name.
-        if name == "chatgpt-provider":
-            if args != ["serve"]:
-                raise SupervisionError("unknown Provider service arguments")
-            return "provider", None
-        if name.endswith("-mcp"):
-            socket = self.home / ".local/state/codex/services" / name / "mcp.sock"
-            if args != ["--unix-socket", str(socket)]:
-                raise SupervisionError("unknown direct MCP worker arguments")
-            return "worker", None
-        short = name.removesuffix("-tunnel")
+    @staticmethod
+    def _service_component(name):
+        return ("providers/chatgpt" if name == "chatgpt-provider" else
+                "transport/tunnel-client" if name.endswith("-tunnel") else
+                "mcp/" + name.removesuffix("-mcp"))
+
+    def _configured_tunnel(self, short):
         config = self.home / ".config/codex/tunnels" / (short + ".yaml")
-        flag = "--admin-ui.codex-enabled=false"
-        legacy = "--mcp.stdio-send-initialized-notification"
-        expected = ["run", flag, "--config", str(config)]
-        if args not in (expected, [*expected, legacy]):
-            raise SupervisionError("unknown tunnel service arguments or config")
-        if environment.get("ADMIN_UI_CODEX_ENABLED", "") not in ("","false","False","FALSE","f","F","0"):
-            raise SupervisionError("enabled Codex bridge in registration")
-        owned(config, stat.S_ISREG, single=True)
-        if config.stat().st_size > 65536:
+        if not exists(config):
+            for ancestor in config.parents:
+                if exists(ancestor) and not stat.S_ISDIR(ancestor.lstat().st_mode):
+                    raise SupervisionError("non-real tunnel config ancestor")
+            return None
+        real_dirs(config.parent)
+        meta = owned(config, stat.S_ISREG, single=True)
+        if meta.st_size > 65536:
             raise SupervisionError("unsupported tunnel config size")
         # Recognize only the existing generated scalar/list layout of the MCP
         # section. This is deliberately not a general YAML interpreter. The
@@ -786,7 +778,13 @@ class ServiceSupervisor:
         commands = []
         seen = set()
         fields = set()
-        for raw in config.read_text().splitlines():
+        data = config.read_bytes()
+        after = owned(config, stat.S_ISREG, single=True)
+        if (len(data) != meta.st_size or len(data) > 65536
+                or (identity(meta), meta.st_mode, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+                != (identity(after), after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            raise SupervisionError("tunnel config changed")
+        for raw in data.decode("utf-8").splitlines():
             if not raw.strip() or raw.lstrip().startswith("#"):
                 continue
             if "\t" in raw:
@@ -794,11 +792,13 @@ class ServiceSupervisor:
             indent = len(raw) - len(raw.lstrip(" "))
             line = raw.strip()
             if indent == 0:
-                section = line[:-1] if line.endswith(":") else None
-                if section == "mcp":
-                    if "mcp" in seen:
-                        raise SupervisionError("duplicate MCP config section")
-                    seen.add("mcp")
+                top = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_-]*):(?: (.*))?", line)
+                if not top or top[1] in seen:
+                    raise SupervisionError("unknown or duplicate top-level tunnel config")
+                seen.add(top[1])
+                if top[1] == "mcp" and top[2]:
+                    raise SupervisionError("noncanonical MCP config section")
+                section = top[1] if not top[2] else None
                 continue
             if section != "mcp":
                 continue
@@ -837,30 +837,111 @@ class ServiceSupervisor:
         worker = short + "-mcp"
         worker_path = self.home / ".local/lib/codex/mcp" / short / "current" / worker
         socket = self.home / ".local/state/codex/services" / worker / "mcp.sock"
-        if args == expected and mode == "server_urls" and sockets == [str(socket)] and not commands:
-            return "uds", sha256_file(config)
-        if args == [*expected,legacy] and mode == "commands" and commands == [str(worker_path)] and not sockets:
-            return "legacy", sha256_file(config)
+        digest = hashlib.sha256(data).hexdigest()
+        if mode == "server_urls" and sockets == [str(socket)] and not commands:
+            return "uds", digest
+        if mode == "commands" and commands == [str(worker_path)] and not sockets:
+            return "legacy", digest
         raise SupervisionError("unrecognized or contradictory tunnel MCP domain")
 
-    def _check_group(self, registry, *, allow_missing_worker=False):
-        for name, registration in registry.items():
-            mode = registration[5]
-            if mode == "uds":
-                worker = name.removesuffix("-tunnel") + "-mcp"
-                if worker not in registry or registry[worker][5] != "worker":
-                    if not allow_missing_worker:
-                        raise SupervisionError("required direct MCP companion absent")
-            elif mode == "legacy":
-                worker = name.removesuffix("-tunnel") + "-mcp"
-                if worker in registry:
-                    raise SupervisionError("mixed legacy and direct MCP consumers")
+    def _registration_plan(self, name, args, environment):
+        if name == "chatgpt-provider":
+            if args != ["serve"]:
+                raise SupervisionError("unknown Provider service arguments")
+            return "provider", None
+        if name.endswith("-mcp"):
+            socket = self.home / ".local/state/codex/services" / name / "mcp.sock"
+            if args != ["--unix-socket", str(socket)]:
+                raise SupervisionError("unknown direct MCP worker arguments")
+            return "worker", None
+        short = name.removesuffix("-tunnel")
+        config = self.home / ".config/codex/tunnels" / (short + ".yaml")
+        expected = ["run", "--admin-ui.codex-enabled=false", "--config", str(config)]
+        plan = self._configured_tunnel(short)
+        if not plan or args != (expected if plan[0] == "uds" else
+                               [*expected, "--mcp.stdio-send-initialized-notification"]):
+            raise SupervisionError("unknown tunnel service arguments or config")
+        if environment.get("ADMIN_UI_CODEX_ENABLED", "") not in ("","false","False","FALSE","f","F","0"):
+            raise SupervisionError("enabled Codex bridge in registration")
+        return plan
+
+    def _check_group(self, registry):
+        """One finite actual/prospective plan, including configured absent members.
+        A valid worker-first UDS enrollment may be incomplete as registration,
+        never as selected-artifact proof or active readback.
+        """
+        configs = {name.removesuffix("-tunnel"): self._configured_tunnel(name.removesuffix("-tunnel"))
+                   for name in self._service_names() if name.endswith("-tunnel")}
+        required = {name: registration[5] for name, registration in registry.items()}
+        for short, configured in configs.items():
+            worker, tunnel = short + "-mcp", short + "-tunnel"
+            direct, transport = registry.get(worker), registry.get(tunnel)
+            if transport and (not configured or transport[5:] != configured):
+                raise SupervisionError("tunnel registration differs from configured plan")
+            if direct and (direct[5] != "worker" or (configured and configured[0] == "legacy")):
+                raise SupervisionError("mixed legacy and direct MCP consumers")
+            if configured and configured[0] == "uds" and (direct or transport):
+                required.update({worker: "worker", tunnel: "uds"})
+                if not direct:
+                    raise SupervisionError("required direct MCP companion absent")
         if self.has_runner:
             entry = registry.get(self.service_name)
             if entry is not None and entry[5] != "legacy":
                 raise SupervisionError("runner declaration differs from actual registration")
         if self.component.startswith("mcp/") and self.service_name.endswith("-tunnel") and not self.has_runner:
             raise SupervisionError("missing legacy runner declaration")
+        return {"configs": configs, "required": required}
+
+    def _required_components(self, plan):
+        result = {self._service_component(name) for name in plan["required"]}
+        result.update("mcp/" + name.removesuffix("-tunnel")
+                      for name, mode in plan["required"].items() if mode == "legacy")
+        return result
+
+    def _group_selected(self, plan, selections):
+        return all(selections.get(component, {}).get("pair", {}).get("current") is not None
+                   for component in self._required_components(plan))
+
+    def _registration_descriptor(self, path, name, parent_meta, *, published_path=None):
+        meta = owned(path, stat.S_ISDIR)
+        run = path / "run"
+        log = path / "log"
+        owned(run, stat.S_ISREG, single=True)
+        owned(log, stat.S_ISDIR)
+        owned(log / "run", stat.S_ISREG, single=True)
+        # Only the generated shell format is recognized. Validate complete
+        # syntax without executing the script or interpreting arbitrary shell.
+        lines = run.read_text().splitlines()
+        if lines[:3] != ["#!/bin/sh", "set -eu", "exec 2>&1"] or len(lines) < 4:
+            raise SupervisionError(f"unknown generated run script: {run}")
+        environment = {}
+        for line in lines[3:-1]:
+            parts = shlex.split(line)
+            if len(parts) != 2 or parts[0] != "export" or not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*=.*", parts[1]):
+                raise SupervisionError("unknown generated environment")
+            if line != f"export {shlex.quote(parts[1].split('=',1)[0])}={shlex.quote(parts[1].split('=',1)[1])}":
+                raise SupervisionError("noncanonical generated environment")
+            k, v = parts[1].split("=",1)
+            if k in environment:
+                raise SupervisionError("duplicate generated environment")
+            environment[k] = v
+        argv = shlex.split(lines[-1])
+        if len(argv) < 2 or argv[0] != "exec" or lines[-1] != "exec " + shlex.join(argv[1:]):
+            raise SupervisionError("unknown generated exec")
+        base = self.home / ".local/lib/codex"
+        comp = self._service_component(name)
+        expected = base / comp / "current" / RELEASE_COMPONENTS[comp]
+        if argv[1] != str(expected):
+            raise SupervisionError("unexpected service executable domain")
+        mode, config_digest = self._registration_plan(name, argv[2:], environment)
+        log_out = self.home / ".local/state/codex/services" / name / "log"
+        if (log / "run").read_text() != f"#!/bin/sh\nexec svlogd -tt {shlex.quote(str(log_out))}\n":
+            raise SupervisionError("unknown generated logger")
+        if not os.access(run, os.X_OK) or not os.access(log / "run", os.X_OK):
+            raise SupervisionError("non-executable registration")
+        return (published_path or path, identity(meta), sha256_file(run),
+                        sha256_file(log / "run"), identity(parent_meta), mode, config_digest)
 
     def _registry(self):
         """Snapshot exact standard visible/hidden registrations, including invalid aliases.
@@ -889,47 +970,7 @@ class ServiceSupervisor:
             if not paths:
                 continue
             path = paths[0]
-            meta = owned(path, stat.S_ISDIR)
-            run = path / "run"
-            log = path / "log"
-            owned(run, stat.S_ISREG, single=True)
-            owned(log, stat.S_ISDIR)
-            owned(log / "run", stat.S_ISREG, single=True)
-            # Only the generated shell format is recognized. Validate complete
-            # syntax without executing the script or interpreting arbitrary shell.
-            lines = run.read_text().splitlines()
-            if lines[:3] != ["#!/bin/sh", "set -eu", "exec 2>&1"] or len(lines) < 4:
-                raise SupervisionError(f"unknown generated run script: {run}")
-            environment = {}
-            for line in lines[3:-1]:
-                parts = shlex.split(line)
-                if len(parts) != 2 or parts[0] != "export" or not re.fullmatch(
-                        r"[A-Za-z_][A-Za-z0-9_]*=.*", parts[1]):
-                    raise SupervisionError("unknown generated environment")
-                if line != f"export {shlex.quote(parts[1].split('=',1)[0])}={shlex.quote(parts[1].split('=',1)[1])}":
-                    raise SupervisionError("noncanonical generated environment")
-                k, v = parts[1].split("=",1)
-                if k in environment:
-                    raise SupervisionError("duplicate generated environment")
-                environment[k] = v
-            argv = shlex.split(lines[-1])
-            if len(argv) < 2 or argv[0] != "exec" or lines[-1] != "exec " + shlex.join(argv[1:]):
-                raise SupervisionError("unknown generated exec")
-            base = self.home / ".local/lib/codex"
-            comp = ("providers/chatgpt" if name == "chatgpt-provider" else
-                    "transport/tunnel-client" if name.endswith("-tunnel") else
-                    "mcp/" + name.removesuffix("-mcp"))
-            expected = base / comp / "current" / RELEASE_COMPONENTS[comp]
-            if argv[1] != str(expected):
-                raise SupervisionError("unexpected service executable domain")
-            mode, config_digest = self._registration_plan(name, argv[2:], environment)
-            log_out = self.home / ".local/state/codex/services" / name / "log"
-            if (log / "run").read_text() != f"#!/bin/sh\nexec svlogd -tt {shlex.quote(str(log_out))}\n":
-                raise SupervisionError("unknown generated logger")
-            if not os.access(run, os.X_OK) or not os.access(log / "run", os.X_OK):
-                raise SupervisionError("non-executable registration")
-            result[name] = (path, identity(meta), sha256_file(run),
-                            sha256_file(log / "run"), identity(parent_meta), mode, config_digest)
+            result[name] = self._registration_descriptor(path, name, parent_meta)
         # An alternate visible alias to a known hidden/visible inode is not a
         # distinct valid native registration. Refuse rather than follow it.
         identities = {v[1] for v in result.values()}
@@ -948,9 +989,22 @@ class ServiceSupervisor:
             # inferred absent; external inventory remains required.
             if stat.S_ISDIR(meta.st_mode):
                 run = path / "run"
-                if regular_file(run) and any(
-                        str(root / "current") in run.read_text()
-                        for root in self._component_roots()):
+                if not regular_file(run):
+                    continue
+                script = run.read_text()
+                # An exact standard sibling tunnel uses the shared runner,
+                # not this MCP's selected image. Validate its actual generated
+                # registration/config with the same finite parser. The shared
+                # runner lock serializes compatible sibling writers; selecting
+                # this MCP does not change the sibling or the runner.
+                siblings = {c.removeprefix("mcp/") + "-tunnel" for c in RELEASE_COMPONENTS
+                            if c.startswith("mcp/")}
+                if self.component.startswith("mcp/") and path.name in siblings:
+                    self._registration_descriptor(path, path.name, parent_meta)
+                    if str(self.comp_root / "current") in script:
+                        raise SupervisionError("custom managed consumer")
+                    continue
+                if any(str(root / "current") in script for root in self._component_roots()):
                     raise SupervisionError("custom managed consumer")
         return result
 
@@ -981,88 +1035,101 @@ class ServiceSupervisor:
             yield verify
             verify()
 
+    def _selection_domain(self, registry):
+        # Captured only while the existing canonical root/native locks are
+        # held. Persist exactly this transient transaction's originating
+        # domain, not a reusable maintenance assertion.
+        def item(path, kind, *, single=False, content=False):
+            meta = owned(path, kind, single=single)
+            return [str(path), *identity(meta), meta.st_uid, meta.st_mode,
+                    sha256_file(path) if content else None]
+
+        roots = {}
+        for root in self._component_roots():
+            roots[str(root)] = ([item(root, stat.S_ISDIR),
+                                 item(root / ".activation.lock", stat.S_ISREG, single=True)]
+                                if exists(root) else None)
+        parent = self.prefix / "var/service"
+        services = {}
+        for name, registration in sorted(registry.items()):
+            path = registration[0]
+            native, logger = path / "supervise", path / "log/supervise"
+            if path.name != ".codex-offline-" + name:
+                raise SupervisionError("watched registration is not offline")
+            services[name] = {
+                "registration": registration,
+                "run": item(path / "run", stat.S_ISREG, single=True, content=True),
+                "log": item(path / "log", stat.S_ISDIR),
+                "log_run": item(path / "log/run", stat.S_ISREG, single=True, content=True),
+                "native": item(native, stat.S_ISDIR),
+                "native_lock": item(native / "lock", stat.S_ISREG, single=True),
+                "control": item(native / "control", stat.S_ISFIFO),
+                "logger": item(logger, stat.S_ISDIR),
+                "logger_control": item(logger / "control", stat.S_ISFIFO),
+                "logger_lock": (item(logger / "lock", stat.S_ISREG, single=True)
+                                if exists(logger / "lock") else None),
+                "down": item(path / "down", stat.S_ISREG, single=True, content=True),
+            }
+        plan = self._check_group(registry)
+        configs = {short: (item(self.home / ".config/codex/tunnels" / (short + ".yaml"),
+                                stat.S_ISREG, single=True, content=True)
+                           if configured else None)
+                   for short, configured in plan["configs"].items()}
+        if any(configured and configs[short][-1] != configured[1]
+               for short, configured in plan["configs"].items()):
+            raise SupervisionError("selection config changed")
+        # JSON canonical form is identical in memory and after process exit.
+        return json.loads(json.dumps({
+            "mode": "offline" if registry else "unregistered",
+            "roots": roots, "names": sorted(self._service_names()),
+            "service_parent": item(parent, stat.S_ISDIR) if exists(parent) else [str(parent), None],
+            "plan": plan, "configs": configs, "services": services,
+        }, default=str, sort_keys=True))
+
     @contextmanager
     def _offline_domain(self, verify_roots):
         original = self._registry()
-        self._check_group(original)
+        plan = self._check_group(original)
         if original and self.service_name not in original:
             raise SupervisionError("required primary registration absent")
-        if self.companion_services and any(n not in original for n in self.companion_services):
+        if set(plan["required"]) != set(original) or any(n not in original for n in self.companion_services):
             raise SupervisionError("required companion absent")
         if any(path.name != ".codex-offline-" + name
                for name, (path, *_) in original.items()):
             raise SupervisionError("watched registration is not offline")
-        # An unregistered domain is only a supported positive with an
-        # already authenticated completed selection (and separate actual
-        # external no-consumer/old-writer admission).
         if not original and not exists(self.current_link):
             raise SupervisionError("unknown unregistered namespace")
+        domain = self._selection_domain(original)
         with ExitStack() as stack:
             checks = []
             for name, (path, *_rest) in sorted(original.items()):
-                native = path / "supervise"
+                native, logger = path / "supervise", path / "log/supervise"
                 real_dirs(native)
-                owned(native, stat.S_ISDIR)
-                control = native / "control"
-                ctl = identity(owned(control, stat.S_ISFIFO))
+                real_dirs(logger)
+                checks.append(stack.enter_context(stable_lock(native / "lock")))
+                if exists(logger / "lock"):
+                    checks.append(stack.enter_context(stable_lock(logger / "lock")))
                 marker = path / "down"
-                marker_meta = owned(marker, stat.S_ISREG, single=True)
-                mark = identity(marker_meta)
-                marker_bytes = sha256_file(marker)
-                marker_mode = marker_meta.st_mode
-                native_id = identity(native.lstat())
-                lock_check = stack.enter_context(stable_lock(native / "lock"))
-                logger_native = path / "log/supervise"
-                logger_id = None
-                logger_check = None
-                if not exists(logger_native):
-                    raise SupervisionError("missing native logger layout")
-                if exists(logger_native):
-                    real_dirs(logger_native)
-                    logger_id = identity(owned(logger_native, stat.S_ISDIR))
-                    logger_ctl = identity(owned(logger_native / "control", stat.S_ISFIFO))
-                    logger_lock = logger_native / "lock"
-                    # runsv owns the logger within its main receiver; some
-                    # versions have a separate logger lock, some do not.
-                    if exists(logger_lock):
-                        logger_check = stack.enter_context(stable_lock(logger_lock))
-                    fsync_dir(logger_native)
+                mark = owned(marker, stat.S_ISREG, single=True)
                 fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 stack.callback(os.close, fd)
-                if identity(os.fstat(fd)) != mark:
+                if identity(os.fstat(fd)) != identity(mark):
                     raise SupervisionError("down marker identity changed")
                 os.fsync(fd)
-                fsync_dir(native)
-                fsync_dir(path)
-                fsync_dir(path.parent)
-                def check(path=path, native=native, control=control, ctl=ctl,
-                          marker=marker, mark=mark, fd=fd, lock_check=lock_check,
-                          marker_bytes=marker_bytes, marker_mode=marker_mode,
-                          native_id=native_id, logger_native=logger_native,
-                          logger_id=logger_id, logger_ctl=logger_ctl, logger_check=logger_check):
-                    lock_check()
-                    if logger_id is not None:
-                        if (identity(owned(logger_native, stat.S_ISDIR)) != logger_id
-                                or identity(owned(logger_native / "control", stat.S_ISFIFO)) != logger_ctl):
-                            raise SupervisionError("logger native identity changed")
-                        if logger_check:
-                            logger_check()
-                    if (identity(owned(native, stat.S_ISDIR)) != native_id
-                            or identity(owned(control, stat.S_ISFIFO)) != ctl
-                            or identity(owned(marker, stat.S_ISREG, single=True)) != mark
-                            or marker.lstat().st_mode != marker_mode
-                            or sha256_file(marker) != marker_bytes
-                            or identity(os.fstat(fd)) != mark):
-                        raise SupervisionError("offline native domain changed")
-                checks.append(check)
+                for directory in (logger, native, path, path.parent):
+                    fsync_dir(directory)
+                def check_marker(marker=marker, fd=fd):
+                    if identity(owned(marker, stat.S_ISREG, single=True)) != identity(os.fstat(fd)):
+                        raise SupervisionError("down marker identity changed")
+                checks.append(check_marker)
             def verify():
                 verify_roots()
-                if self._registry() != original:
-                    raise SupervisionError("registration scope changed")
                 for check in checks:
                     check()
+                if self._selection_domain(self._registry()) != domain:
+                    raise SupervisionError("offline native or registration domain changed")
             verify()
-            yield verify
+            yield verify, domain
             verify()
 
     def _verify_record_pair(self, pair):
@@ -1095,7 +1162,7 @@ class ServiceSupervisor:
             raise SupervisionError("selection pointer readback failed")
         verify()
 
-    def _recover_selection(self, verify):
+    def _recover_selection(self, verify, domain):
         intent = self.comp_root / ".selection-intent.json"
         verify()
         if not exists(intent):
@@ -1113,10 +1180,12 @@ class ServiceSupervisor:
                 result[key] = val
             return result
         record = json.loads(intent.read_text(), object_pairs_hook=unique)
-        if (not isinstance(record, dict) or set(record) != {"root","operation","before","after"}
+        if (not isinstance(record, dict) or set(record) != {"root","operation","before","after","domain"}
                 or record["root"] != str(self.comp_root)
                 or record["operation"] not in ("select", "rollback")):
             raise SupervisionError("foreign or invalid selection intent")
+        if record["domain"] != domain:
+            raise SupervisionError("originating selection domain differs; intent remains pending")
         before = self._verify_record_pair(record["before"])
         after = self._verify_record_pair(record["after"])
         if (before["current"] == after["current"] or before["previous"] == after["previous"]
@@ -1140,7 +1209,7 @@ class ServiceSupervisor:
         fsync_dir(self.comp_root)
         verify()
 
-    def _select(self, current: str, previous: str | None, *, verify, operation="select"):
+    def _select(self, current: str, previous: str | None, *, verify, domain, operation="select"):
         self._intent_free()
         before = self._pair()
         def entry(version):
@@ -1155,8 +1224,11 @@ class ServiceSupervisor:
             if before["current"] == after["current"] or after["previous"] != before["current"]:
                 raise SupervisionError("unsupported two-link transition")
             record = {"root": str(self.comp_root), "operation": operation,
-                      "before": before, "after": after}
-            atomic_write_private(intent, json.dumps(record, sort_keys=True) + "\n")
+                      "before": before, "after": after, "domain": domain}
+            body = json.dumps(record, sort_keys=True) + "\n"
+            if len(body.encode()) > 32768:
+                raise SupervisionError("selection intent exceeds recovery bound")
+            atomic_write_private(intent, body)
             verify()
         for name in changes:
             self._write_pointer(name, after[name], verify)
@@ -1174,9 +1246,9 @@ class ServiceSupervisor:
         if self.component == "ext":
             raise SupervisionError("codex-ext public entry is installer-owned")
         with self._activation_lock() as roots:
-            with self._offline_domain(roots) as verify:
+            with self._offline_domain(roots) as (verify, domain):
                 self._check_related_pairs()
-                self._recover_selection(verify)
+                self._recover_selection(verify, domain)
                 pair = self._pair()
                 current = pair["current"] and pair["current"]["version"]
                 target = (pair["previous"] and pair["previous"]["version"]) if previous else version
@@ -1188,7 +1260,7 @@ class ServiceSupervisor:
                 self._check_provider_transition(current, self._component_generation(target))
                 self._select(target, current if target != current else (
                     pair["previous"] and pair["previous"]["version"]),
-                    verify=verify, operation="rollback" if previous else "select")
+                    verify=verify, domain=domain, operation="rollback" if previous else "select")
                 return {"activation_state": "stopped" if self._registry() else "not_enrolled",
                         "service": self.service_name, "selected_generation": self.selected_generation(),
                         "offline": bool(self._registry())}
@@ -1232,12 +1304,13 @@ class ServiceSupervisor:
         with self._activation_lock(installer=True) as roots:
             self._verify_install_owner()
             registry = self._registry()
-            self._check_group(registry)
+            plan = self._check_group(registry)
             def verify():
                 roots()
                 self._verify_install_owner()
-                if self._registry() != registry:
-                    raise SupervisionError("admission registration scope changed")
+                actual = self._registry()
+                if actual != registry or self._check_group(actual) != plan:
+                    raise SupervisionError("admission registration/config scope changed")
             verify()
             stage = self._admission_stage()
             floor_path, floor = read_floor(self.home, self.binary_name)
@@ -1245,76 +1318,74 @@ class ServiceSupervisor:
                 raise SupervisionError(f"sequence rollback rejected (got {seq}, installed {floor})")
             if exists(stage) and artifact_identity(self.home, stage, self.component, self.binary_name) != exact:
                 raise SupervisionError("unsettled private admission; exact retry required")
-            # Reconcile actual referenced/public legacy bytes before any
-            # candidate publication or floor reservation. Never trust a
-            # generation name or arbitrary directory maximum.
+            # The legacy writer published immutable generation directories
+            # before the floor/prefix/pair. An unreferenced directory can
+            # therefore be actual prior public evidence. Authenticate the
+            # entire finite public inventory, not claimed sequence headers.
             real_dirs(self.generations_dir, create=True)
             final = self.generation_dir(version)
+            public = sorted(p.name for p in self.generations_dir.iterdir()
+                            if not p.name.startswith("."))
             proven = {}
-            def authenticate_existing(selected):
-                if selected in proven:
-                    return proven[selected]
-                selected_dir = self.generation_dir(selected)
+            by_sequence = {}
+            reattest = []
+            for name in public:
+                directory = self.generation_dir(name)
+                owned(directory, stat.S_ISDIR)
                 try:
-                    old = self._artifact(selected)
+                    old = self._artifact(name)
                 except (SupervisionError, FileNotFoundError):
-                    old = self._artifact(selected, archive_source=source / "signed" /
+                    old = self._artifact(name, archive_source=source / "signed" /
                                          f"{self.binary_name}-aarch64-linux-android.tar.gz")
                     if old != exact:
                         raise SupervisionError("ambiguous legacy artifact provenance")
-                    self._retain_archive(selected_dir, source, old)
-                    if self._artifact(selected) != old:
-                        raise SupervisionError("legacy artifact readback mismatch")
-                proven[selected] = old
-                return old
-            for name in ("current", "previous"):
-                selected = self._strict_link(self.comp_root / name)
-                if selected is not None:
-                    authenticate_existing(selected)
+                    reattest.append(name)
+                number = old["sequence"]
+                if number in by_sequence and by_sequence[number] != old:
+                    raise SupervisionError("conflicting public sequence identities")
+                by_sequence[number] = old
+                proven[name] = old
+            referenced = {self._strict_link(self.comp_root / name) for name in ("current", "previous")}
+            referenced.discard(None)
+            if not referenced <= proven.keys():
+                raise SupervisionError("selected public artifact absent")
             ext_observation = None
             if self.component == "ext":
                 ext_observation = self._ext_entry_observation()
                 public_digest = ext_observation[0] and ext_observation[0][1]
-                if public_digest and not any(v["binary"] == public_digest for v in proven.values()):
-                    # A legacy prefix write may have completed before current
-                    # was selected. Match actual bytes, then require exact
-                    # authenticated archive/extraction provenance.
-                    matching = []
-                    for directory in self.generations_dir.iterdir():
-                        if directory.name.startswith("."):
-                            continue
-                        owned(directory, stat.S_ISDIR)
-                        binary = directory / self.binary_name
-                        if regular_file(binary) and sha256_file(binary) == public_digest:
-                            matching.append(directory.name)
+                if public_digest and not any(proven[n]["binary"] == public_digest for n in referenced):
+                    matching = [n for n, old in proven.items() if old["binary"] == public_digest]
                     if len(matching) != 1:
                         raise SupervisionError("ambiguous codex-ext public entry provenance")
-                    authenticate_existing(matching[0])
-            for old in proven.values():
-                if old["sequence"] > floor:
-                    verify()
-                    atomic_write_private(floor_path, str(old["sequence"]) + "\n")
-                    floor = read_floor(self.home, self.binary_name)[1]
-                    if floor != old["sequence"]:
-                        raise SupervisionError("legacy floor readback mismatch")
+            if seq in by_sequence and by_sequence[seq] != exact:
+                raise SupervisionError("conflicting equal-sequence public identity")
+            if version in proven and proven[version] != exact:
+                raise SupervisionError("immutable generation identity conflict")
+            def verify_inventory():
+                verify()
+                if sorted(p.name for p in self.generations_dir.iterdir()
+                          if not p.name.startswith(".")) != public:
+                    raise SupervisionError("public generation inventory changed")
+            verify_inventory()
+            # Exact incoming archive can reauthenticate a legacy image;
+            # only after the entire inventory and prefix proof are checked.
+            for name in reattest:
+                self._retain_archive(self.generation_dir(name), source, proven[name])
+                if self._artifact(name) != proven[name]:
+                    raise SupervisionError("legacy artifact readback mismatch")
+            highest = max(by_sequence, default=floor)
+            if highest > floor:
+                for name, old in proven.items():
+                    if old["sequence"] > floor:
+                        sync_tree(self.generation_dir(name))
+                fsync_dir(self.generations_dir)
+                verify_inventory()
+                atomic_write_private(floor_path, str(highest) + "\n")
+                floor = read_floor(self.home, self.binary_name)[1]
+                if floor != highest:
+                    raise SupervisionError("legacy floor readback mismatch")
             if seq < floor:
                 raise SupervisionError(f"sequence rollback rejected (got {seq}, installed {floor})")
-            if exists(final) and not self._matching_final(exact, source):
-                raise SupervisionError("immutable generation identity conflict")
-            # Same-sequence conflicting public artifacts are never accepted.
-            for directory in self.generations_dir.iterdir():
-                if directory.name.startswith(".") or directory == final:
-                    continue
-                owned(directory, stat.S_ISDIR)
-                manifest = directory / "signed/SHA256SUMS"
-                if not regular_file(manifest):
-                    raise SupervisionError("ambiguous public generation provenance")
-                headers = manifest.read_text().splitlines()[:4]
-                if len(headers) < 3 or not headers[2].startswith("# sequence="):
-                    raise SupervisionError("ambiguous public generation sequence")
-                claimed = headers[2].removeprefix("# sequence=")
-                if claimed == str(seq):
-                    raise SupervisionError("conflicting equal-sequence public identity")
             if exists(stage):
                 if artifact_identity(self.home, stage, self.component, self.binary_name) != exact:
                     raise SupervisionError("unsettled private admission; exact retry required")
@@ -1337,13 +1408,13 @@ class ServiceSupervisor:
                     raise SupervisionError("private admission readback mismatch")
                 rename_noreplace(temp, stage)
                 fsync_dir(stage.parent)
-            verify()
+            verify_inventory()
             # The stage is already durable and outside generations. Any
             # uncertain floor write leaves stage intact and cannot publish.
             atomic_write_private(floor_path, str(seq) + "\n")
             if read_floor(self.home, self.binary_name)[1] != seq:
                 raise SupervisionError("component floor readback mismatch")
-            verify()
+            verify_inventory()
             if not exists(final):
                 rename_noreplace(stage, final)
                 fsync_dir(self.generations_dir)
@@ -1383,8 +1454,14 @@ class ServiceSupervisor:
                     self._check_provider_transition(current, self._component_generation(version))
                     if self.component == "ext" and self._ext_entry_observation() != ext_observation:
                         raise SupervisionError("codex-ext public entry changed before selection")
+                    domain = self._selection_domain(registry)
+                    def verify_selection():
+                        verify()
+                        if self._selection_domain(self._registry()) != domain:
+                            raise SupervisionError("unregistered selection domain changed")
                     self._select(version, current if current != version else (
-                        pair["previous"] and pair["previous"]["version"]), verify=verify)
+                        pair["previous"] and pair["previous"]["version"]),
+                        verify=verify_selection, domain=domain)
                     if self.component == "ext":
                         self._publish_ext_entry(final, verify, ext_observation)
                     selected = True
@@ -1392,7 +1469,9 @@ class ServiceSupervisor:
             return {"admitted": True, "selected": selected,
                     "activation_state": "not_enrolled" if selected else "pending_activation",
                     "service": self.service_name, "generation": version,
-                    "sequence": seq}
+                    "sequence": seq,
+                    "enrollment_mode": (plan["configs"].get(self.service_name.removesuffix("-mcp"))
+                                        or ("none", None))[0]}
 
     def _retain_archive(self, final, source, exact):
         name = f"{self.binary_name}-aarch64-linux-android.tar.gz"
@@ -1410,16 +1489,6 @@ class ServiceSupervisor:
             os.fsync(out.fileno())
         rename_noreplace(tmp, archive)
         fsync_dir(archive.parent)
-
-    def _matching_final(self, exact, source):
-        final = self.generation_dir(exact["generation"])
-        if not exists(final):
-            return False
-        try:
-            return self._artifact(exact["generation"], archive_source=source / "signed" /
-                                  f"{self.binary_name}-aarch64-linux-android.tar.gz") == exact
-        except (OSError, ValueError, SupervisionError, tarfile.TarError):
-            return False
 
     def _ext_entry_observation(self):
         public = self.prefix / "bin/codex-ext"
@@ -1477,30 +1546,6 @@ class ServiceSupervisor:
         assert self.runner_root is not None and self.runner_binary is not None and self.runner_component is not None
         return self._selected_from_links(self.runner_root, self.runner_binary, self.runner_component)
 
-    def _write_active_marker(
-        self,
-        *,
-        running: dict,
-        selected: dict,
-        runner_selected: dict | None,
-    ) -> None:
-        payload = {
-            "component": self.component,
-            "component_version": selected.get("version"),
-            "component_sha256": selected.get("binary_sha256"),
-            "runner_component": self.runner_component,
-            "runner_version": runner_selected.get("version") if runner_selected else None,
-            "runner_exe": runner_selected.get("binary_path") if runner_selected else None,
-            "pid": running.get("pid"),
-            "start_ticks": running.get("start_ticks"),
-            "recorded_at_ns": time.time_ns(),
-        }
-        atomic_write_private(
-            self.active_marker_path,
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            mode=0o600,
-        )
-
     def is_enrolled(self) -> bool:
         return regular_file(self.service_dir / "run")
 
@@ -1545,48 +1590,6 @@ class ServiceSupervisor:
         except ValueError:
             pass
         return None
-
-    def _companions(self) -> list["ServiceSupervisor"]:
-        return [
-            ServiceSupervisor(
-                component=self.component,
-                binary_name=self.binary_name,
-                service_name=cname,
-                home=self.home,
-                prefix=self.prefix,
-                sv_bin=self.sv_bin,
-                proc_reader=self._proc_reader,
-            )
-            for cname in self.companion_services
-        ]
-
-    def _child_exes_for(self, running: dict) -> list[str]:
-        pid = running.get("pid")
-        ticks = running.get("start_ticks")
-        if not isinstance(pid, int) or not isinstance(ticks, int):
-            return []
-        if self._proc_reader is not None:
-            return list(running.get("child_exes", []))
-        return proc_child_exes(pid, ticks)
-
-    def _runner_matches_selected_component(
-        self,
-        *,
-        running: dict,
-        selected: dict,
-        child_exes: list[str] | None = None,
-    ) -> tuple[bool, str | None]:
-        """Confirm that the runner's live MCP child uses the selected image."""
-        exes = child_exes if child_exes is not None else self._child_exes_for(running)
-        if "" in exes:
-            return False, None
-        components = [(exe, ver) for exe in exes if (ver := self._version_from_exe(exe)) is not None]
-        versions = {ver for _, ver in components}
-        version = next(iter(versions)) if len(versions) == 1 else None
-        return (
-            bool(selected.get("valid")) and len(components) == 1
-            and components[0][0] == selected.get("binary_path")
-        ), version
 
     def status(self, *, readiness_cmd: list[str] | str | None = None) -> dict:
         with self._activation_lock() as verify:
@@ -1636,8 +1639,7 @@ class ServiceSupervisor:
     def _readback_member(self, name, registration, selections):
         mode = registration[5]
         short = name.removesuffix("-tunnel").removesuffix("-mcp")
-        component = ("providers/chatgpt" if mode == "provider" else
-                     "mcp/" + short if mode == "worker" else "transport/tunnel-client")
+        component = self._service_component(name)
         sup = ServiceSupervisor(component=component, binary_name=RELEASE_COMPONENTS[component],
                                 service_name=name, home=self.home, prefix=self.prefix,
                                 sv_bin=self.sv_bin, proc_reader=self._proc_reader)
@@ -1793,9 +1795,7 @@ class ServiceSupervisor:
                                 selected_version=selected_version, verify=verify)
 
     def _enroll(self, *, exec_args, extra_env, selected_version, verify):
-        self._intent_free()
-        self._pair()
-        self._check_related_pairs()
+        selections = self._readback_selections()
         registry = self._registry()
         self._check_group(registry)
         if any(path.name.startswith(".codex-offline-") for path, *_ in registry.values()):
@@ -1816,7 +1816,7 @@ class ServiceSupervisor:
                 raise SupervisionError("legacy enrollment requires explicit runner/component plan")
             if mode == "uds" and self.service_name.removesuffix("-tunnel") + "-mcp" not in registry:
                 raise SupervisionError("required direct MCP companion absent")
-        selected = self.selected_generation()
+        selected = self._readback_image(selections, self.component)
         if selected_version is not None and selected["version"] != selected_version:
             raise SupervisionError("selected generation changed before enrollment")
         if not selected["valid"]:
@@ -1824,7 +1824,7 @@ class ServiceSupervisor:
                 f"cannot enroll '{self.service_name}': no valid selected generation under {self.current_link}"
             )
         if self.has_runner:
-            runner_selected = self.selected_runner_generation()
+            runner_selected = self._readback_image(selections, self.runner_component)
             if runner_selected is None or not runner_selected["valid"]:
                 raise SupervisionError(
                     f"cannot enroll '{self.service_name}': no valid runner generation under {self.runner_current_link}"
@@ -1835,6 +1835,10 @@ class ServiceSupervisor:
         else:
             stable_bin = self.current_link / self.binary_name
 
+        component = self._service_component(self.service_name)
+        expected_bin = self.home / ".local/lib/codex" / component / "current" / RELEASE_COMPONENTS[component]
+        if stable_bin != expected_bin:
+            raise SupervisionError("enrollment executable role differs from managed plan")
         log_out = self.state_dir / "log"
 
         env_lines = []
@@ -1847,11 +1851,28 @@ class ServiceSupervisor:
         log_script = f"#!/bin/sh\nexec svlogd -tt {shlex.quote(str(log_out))}\n"
 
         result = {"enrolled": True, "service_dir": str(self.service_dir), "stable_bin": str(stable_bin)}
+        # Prospective descriptor includes the exact intended mode/config.
+        # Validate all required selections, even a configured UDS peer that
+        # has not yet been registered during the supported worker-first path.
+        expected = (self.service_dir, None, hashlib.sha256(run_script.encode()).hexdigest(),
+                    hashlib.sha256(log_script.encode()).hexdigest(), None, mode, config_digest)
+        prospective = {**registry, self.service_name: expected}
+        plan = self._check_group(prospective)
+        if not self._group_selected(plan, selections):
+            raise SupervisionError("required group selected artifact absent or invalid")
+        def preflight():
+            verify()
+            if self._registry() != registry or self._readback_selections() != selections:
+                raise SupervisionError("registration or selected artifacts changed during enrollment")
+            if (self._registration_plan(self.service_name, exec_args, extra_env or {}) != (mode, config_digest)
+                    or self._check_group(prospective) != plan):
+                raise SupervisionError("enrollment config/group plan changed")
+        preflight()
         if self.service_name in registry:
             if ((self.service_dir / "run").read_text() != run_script
                     or (self.service_dir / "log/run").read_text() != log_script):
                 raise SupervisionError("existing enrollment differs; refusing rewrite")
-            verify()
+            preflight()
             return result
         parent = self.service_dir.parent
         real_dirs(parent, create=True)
@@ -1864,19 +1885,21 @@ class ServiceSupervisor:
         atomic_write_private(stage / "run", run_script, mode=0o700)
         atomic_write_private(stage / "log/run", log_script, mode=0o700)
         sync_tree(stage)
-        verify()
-        if self._registry() != registry:
-            raise SupervisionError("registration changed during enrollment")
-        if self._registration_plan(self.service_name, exec_args, extra_env or {}) != (mode, config_digest):
-            raise SupervisionError("enrollment config changed")
+        descriptor = self._registration_descriptor(stage, self.service_name,
+                                                   owned(parent, stat.S_ISDIR),
+                                                   published_path=self.service_dir)
+        if descriptor[2:4] != expected[2:4] or descriptor[5:] != expected[5:]:
+            raise SupervisionError("private enrollment descriptor differs from intended plan")
+        prospective[self.service_name] = descriptor
+        preflight()
+        if self._registration_descriptor(stage, self.service_name, owned(parent, stat.S_ISDIR),
+                                         published_path=self.service_dir) != descriptor:
+            raise SupervisionError("private enrollment descriptor changed")
         rename_noreplace(stage, self.service_dir)
         fsync_dir(parent)
-        if ((self.service_dir / "run").read_text() != run_script
-                or (self.service_dir / "log/run").read_text() != log_script):
-            raise SupervisionError("enrollment readback mismatch")
         published = self._registry()
-        self._check_group(published)
-        if published[self.service_name][5:] != (mode, config_digest):
+        if (published != prospective or self._check_group(published) != plan
+                or self._readback_selections() != selections):
             raise SupervisionError("enrollment domain readback mismatch")
         verify()
         return result
@@ -1951,41 +1974,8 @@ class ServiceSupervisor:
             return self._activate(previous, normalize_command(busy_check_cmd),
                                   normalize_command(readiness_cmd), restart_timeout, verify)
 
-    def _wait_past_finish(self, timeout: float) -> dict:
-        deadline = time.monotonic() + timeout
-        while True:
-            observation = self._inspect_running()
-            if observation.get("state") != "finish" or time.monotonic() >= deadline:
-                return observation
-            time.sleep(0.05)
-
-    def _stop_service(self, *, timeout: float, force: bool = False) -> None:
-        before = self._inspect_running()
-        children = []
-        if self.has_runner and self._proc_reader is None and before.get("state") == "running":
-            children = proc_children(before["pid"], before["start_ticks"])
-            if children is None:
-                raise SupervisionError(f"cannot inspect children of '{self.service_name}'")
-        def wait_stopped() -> bool:
-            deadline = time.monotonic() + timeout
-            while True:
-                if self._inspect_running().get("state") == "stopped" and not any(
-                    proc_start_ticks(pid) == ticks for pid, ticks, _ in children
-                ):
-                    return True
-                if time.monotonic() >= deadline:
-                    return False
-                time.sleep(0.05)
-
-        self._run_sv("down", timeout)
-        if wait_stopped():
-            return
-        if force and self._inspect_running().get("state") == "running":
-            self._run_sv("kill", timeout)
-            if wait_stopped():
-                return
-        raise SupervisionError(f"cannot confirm '{self.service_name}' and its children stopped")
-
+    # Historical deferred fresh-publisher predicate retained only for
+    # explicit nonclosure regression; no production activation calls it.
     def _health_file_stamp(self) -> tuple[int, int] | None:
         try:
             observed = (self.state_dir / "health.url").stat()
@@ -2012,67 +2002,6 @@ class ServiceSupervisor:
                 conn.close()
         except (OSError, http.client.HTTPException, ValueError):
             return False
-
-    def _run_sv(self, action: str, timeout: float) -> None:
-        try:
-            result = subprocess.run(
-                [self.sv_bin, action, str(self.service_dir)],
-                capture_output=True, text=True, timeout=timeout,
-            )
-        except (subprocess.TimeoutExpired, OSError) as err:
-            raise SupervisionError(f"sv {action} failed for '{self.service_name}': {err}") from err
-        if result.returncode != 0:
-            reason = (result.stderr or result.stdout).strip()[:200]
-            raise SupervisionError(f"sv {action} failed ({result.returncode}): {reason}")
-
-    def _restart_and_verify(
-        self,
-        *,
-        expected_bin: str,
-        old_pid: int | None,
-        old_ticks: int | None,
-        readiness_cmd: list[str] | None,
-        timeout: float,
-        sv_action: str = "restart",
-        require_health_url: bool = False,
-    ) -> dict:
-        old_health = self._health_file_stamp() if self.has_runner else None
-        self._run_sv(sv_action, timeout)
-        deadline = time.monotonic() + timeout
-        selected_component = self.selected_generation() if self.has_runner else None
-        while time.monotonic() < deadline:
-            cur = self._inspect_running()
-            changed = (
-                cur.get("pid") is not None
-                and (cur.get("pid") != old_pid or cur.get("start_ticks") != old_ticks)
-            )
-            if cur.get("state") == "running" and changed and cur.get("start_ticks") and cur.get("exe") == expected_bin:
-                if selected_component is not None and not self._runner_matches_selected_component(
-                    running=cur, selected=selected_component
-                )[0]:
-                    time.sleep(0.1)
-                    continue
-                remaining = deadline - time.monotonic()
-                if self.has_runner and not self._tunnel_ready(
-                    old_health, max(0.05, min(1.0, remaining)), required=require_health_url
-                ):
-                    time.sleep(0.1)
-                    continue
-                remaining = max(0.2, min(5.0, deadline - time.monotonic()))
-                if readiness_cmd is None or command_failure(readiness_cmd, "readiness command", timeout=remaining) is None:
-                    try:
-                        current = self._inspect_running()
-                        if (all(cur[key] == current[key] for key in ("state", "pid", "start_ticks", "exe"))
-                                and (selected_component is None or self._runner_matches_selected_component(
-                                    running=current, selected=selected_component,
-                                )[0])):
-                            return cur
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
-            time.sleep(0.1)
-        raise SupervisionError(
-            f"timed out waiting for '{self.service_name}' to run verified image {expected_bin}"
-        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2111,7 +2040,7 @@ def main(argv: list[str] | None = None) -> int:
     p_enroll.add_argument("--arg", action="append", default=[])
     p_enroll.add_argument("--env", action="append", default=[], help="KEY=VALUE")
 
-    p_act = sub.add_parser("activate", help="select generation and safely rebind enrolled service")
+    p_act = sub.add_parser("activate", help="read-only exact-target noop or pending; no rebind")
     p_act.add_argument("version")
     p_act.add_argument("--require-provider-reader-guard", action="store_true",
                        help="require the Provider binding-transition contract")

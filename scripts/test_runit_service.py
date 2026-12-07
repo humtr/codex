@@ -312,6 +312,70 @@ class RunitSupervisionTests(unittest.TestCase):
         self.assertFalse(sup.service_dir.exists())
         self.assertEqual((hidden/"run").read_bytes(),before[1])
 
+    def test_v11_prospective_mixed_and_missing_selected_refuse(self):
+        # Exact V11 public CLI: legacy first, direct worker would previously
+        # become visible before the mixed-group error.
+        runner=self.sup()
+        a=self.image(runner,10,"runner");self.seed_pair(runner,a)
+        self.enroll(runner)
+        worker=self.sup("mcp/termux-shell",service="termux-shell-mcp")
+        sock=self.home/".local/state/codex/services"/worker.service_name/"mcp.sock"
+        args=("enroll","--arg","--unix-socket","--arg",str(sock))
+        before=(runner.service_dir/"run").stat().st_ino,(runner.service_dir/"run").read_bytes()
+        err=self.cli(worker,*args,expected=1)
+        self.assertIn("mixed legacy and direct MCP consumers",err)
+        self.assertFalse(os.path.lexists(worker.service_dir))
+        self.assertEqual(((runner.service_dir/"run").stat().st_ino,(runner.service_dir/"run").read_bytes()),before)
+        print("V11 legacy->direct: refused before visible worker; original unchanged",flush=True)
+
+        # Exact opposite direction and missing selected required worker.
+        # Dispose only the isolated legacy registration; keep signed roots.
+        runner.service_dir.rename(self.root/"legacy-registration")
+        config=self.home/".config/codex/tunnels/termux-shell.yaml"
+        config.unlink()
+        self.cli(worker,*args)
+        worker_before=(worker.service_dir/"run").stat().st_ino,(worker.service_dir/"run").read_bytes()
+        config.write_text('mcp:\n  commands:\n    - channel: main\n      command: "'+
+                          str(worker.current_link/worker.binary_name)+'"\n')
+        legacy=self.sup("mcp/termux-shell",service=runner.service_name,runner=True)
+        self.cli(legacy,"enroll","--arg","run","--arg","--config","--arg",str(config),
+                 "--arg","--mcp.stdio-send-initialized-notification",expected=1)
+        self.assertFalse(os.path.lexists(runner.service_dir))
+        self.assertEqual(((worker.service_dir/"run").stat().st_ino,(worker.service_dir/"run").read_bytes()),worker_before)
+        config.write_text('mcp:\n  server_urls:\n    - channel: main\n      unix_socket: "'+str(sock)+'"\n')
+        worker_version=worker.selected_generation()["version"]
+        worker.current_link.unlink()
+        err=self.cli(runner,"enroll","--arg","run","--arg","--config","--arg",str(config),expected=1)
+        self.assertIn("required group selected artifact",err)
+        self.assertFalse(os.path.lexists(runner.service_dir))
+        self.assertFalse(os.path.lexists(worker.current_link))
+        self.assertEqual(((worker.service_dir/"run").stat().st_ino,(worker.service_dir/"run").read_bytes()),worker_before)
+        print("V11 required worker current absent: refused before visible tunnel; original unchanged",flush=True)
+        self.seed_pair(worker,worker_version)
+        self.cli(runner,"enroll","--arg","run","--arg","--config","--arg",str(config))
+        self.assertTrue((runner.service_dir/"run").is_file())
+        # A different caller role cannot publish a canonical name using a
+        # different stable executable. Existing exact group stays unchanged.
+        wrong=self.sup(service=worker.service_name)
+        self.cli(wrong,*args,expected=1)
+        self.assertEqual(((worker.service_dir/"run").stat().st_ino,(worker.service_dir/"run").read_bytes()),worker_before)
+
+    def test_v11_worker_first_requires_selected_runner(self):
+        worker=self.sup("mcp/termux-shell",service="termux-shell-mcp")
+        w=self.image(worker,10,"worker");self.seed_pair(worker,w)
+        config=self.home/".config/codex/tunnels/termux-shell.yaml"
+        config.parent.mkdir(parents=True,mode=0o700)
+        sock=self.home/".local/state/codex/services"/worker.service_name/"mcp.sock"
+        config.write_text('mcp:\n  server_urls:\n    - channel: main\n      unix_socket: "'+str(sock)+'"\n')
+        self.cli(worker,"enroll","--arg","--unix-socket","--arg",str(sock),expected=1)
+        self.assertFalse(os.path.lexists(worker.service_dir))
+        runner=self.sup();v=self.image(runner,10,"runner");self.seed_pair(runner,v)
+        self.enroll(worker)
+        self.assertTrue((worker.service_dir/"run").is_file())
+        self.assertFalse(os.path.lexists(runner.service_dir))
+        self.cli(runner,"enroll","--arg","run","--arg","--config","--arg",str(config))
+        self.assertTrue((runner.service_dir/"run").is_file())
+
     def test_partial_and_unknown_enrollment_refused(self):
         sup=self.sup();a,b,c=self.three(sup)
         sup.service_dir.mkdir(parents=True,mode=0o700)
@@ -349,13 +413,14 @@ class RunitSupervisionTests(unittest.TestCase):
         before=self.snapshot(sup)
         sup._proc_reader=lambda _:{"enrolled":True,"state":"running","pid":1001,
             "start_ticks":500,"uid":os.getuid(),"exe":str(sup.generation_binary(a))}
-        with mock.patch.object(sup,"_run_sv") as effect:
+        with mock.patch("scripts.runit_service.subprocess.run",wraps=subprocess.run) as calls:
             for target in (b,c):
                 for guard in (None,["false"],["true"]):
                     st=sup.activate(target,busy_check_cmd=guard)
                     self.assertEqual(st["activation_state"],"pending_activation")
             self.assertEqual(sup.rollback(busy_check_cmd=["true"])["activation_state"],"pending_activation")
-            effect.assert_not_called()
+            self.assertFalse(any(call.args and call.args[0][0]==sup.sv_bin
+                                 for call in calls.call_args_list))
         self.assertEqual(self.snapshot(sup),before)
         self.assertFalse(self.sv_log.exists())
         # Not a D-RESTART, actual-A recovery, or direct fresh health closure.
@@ -630,6 +695,46 @@ raise SystemExit(m.main(sys.argv[1:]))
             self.cli(sup,"status",expected=1)
             self.assertEqual(self.snapshot(sup),before)
 
+    def test_v11_unregistered_origin_registration_and_root_change(self):
+        sup=self.sup();a,b,c=self.three(sup)
+        # Produce a genuine registration under the CLI first, then exclude
+        # it in a fixture-owned unregistered domain; no native watcher.
+        self.enroll(sup)
+        p=sup.service_dir;parked=self.root/"parked-registration"
+        p.rename(parked);rs.fsync_dir(p.parent)
+        driver=self._fault_driver()
+        self.cli(sup,"select-offline",c,expected=37,script=driver,
+                 env={**os.environ,"S13_TEST_FAULT":"before-current"})
+        intent=sup.comp_root/".selection-intent.json"
+        original=intent.read_bytes()
+        record=json.loads(original)
+        self.assertEqual(record["domain"]["mode"],"unregistered")
+        before=self.snapshot(sup)
+        parked.rename(p);rs.fsync_dir(p.parent)
+        try:
+            self.cli(sup,"select-offline","--previous",expected=1)
+            self.assertEqual(self.snapshot(sup),before)
+        finally:p.rename(parked);rs.fsync_dir(p.parent)
+        # Replace a related root lock by a new inode, with original exact
+        # lock retained; even valid current group may not downgrade origin.
+        worker=self.sup("mcp/termux-shell",service="termux-shell-mcp")
+        lock=worker.comp_root/".activation.lock"
+        old=lock.with_name(".old-lock-fixture")
+        lock.rename(old);lock.touch(mode=0o600)
+        try:
+            self.cli(sup,"select-offline","--previous",expected=1)
+            self.assertEqual(self.snapshot(sup),before)
+        finally:lock.unlink();old.rename(lock)
+        legacy=dict(record);del legacy["domain"]
+        intent.write_text(json.dumps(legacy))
+        prior=self.snapshot(sup)
+        self.cli(sup,"select-offline","--previous",expected=1)
+        self.assertEqual(self.snapshot(sup),prior)
+        intent.write_bytes(original)
+        self.cli(sup,"select-offline","--previous")
+        self.assertEqual(self.pair(sup),("generations/"+a,"generations/"+b))
+        self.assertFalse(intent.exists())
+
     @staticmethod
     def wait(pred,label,seconds=15):
         until=time.monotonic()+seconds
@@ -658,6 +763,23 @@ raise SystemExit(m.main(sys.argv[1:]))
                 except SupervisionError:return False
             self.wait(free,"owned native receiver did not exit",7)
 
+    def initialize_stopped_native(self,path):
+        # Actual disposable receiver establishes native layout and exits;
+        # never a simulated native lock or visible watched registration.
+        native=subprocess.Popen([shutil.which("runsv"),str(path)],cwd=self.root,
+                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            self.wait(lambda:self.native_status(path).startswith("down:"),"isolated native down")
+            x=subprocess.run([shutil.which("sv"),"-w","5","shutdown",str(path)],
+                             capture_output=True,timeout=8)
+            self.assertEqual(x.returncode,0,x.stderr)
+            native.wait(timeout=8)
+        finally:
+            if native.poll() is None:
+                subprocess.run([shutil.which("sv"),"-w","5","shutdown",str(path)],
+                               capture_output=True,timeout=8)
+                native.wait(timeout=8)
+
     @unittest.skipUnless(NATIVE,"native runit required for actual isolated fixture")
     def test_actual_native_offline_pair_old_fd_and_reentry(self):
         sup=self.sup(native=True);a,b,c=self.three(sup);self.enroll(sup)
@@ -665,6 +787,14 @@ raise SystemExit(m.main(sys.argv[1:]))
         marker=p/"down";marker.write_bytes(b"operator-down\n")
         with marker.open("rb") as f:os.fsync(f.fileno())
         rs.fsync_dir(p);rs.fsync_dir(p.parent)
+        other=self.sup("mcp/termux-codex",service="termux-codex-mcp")
+        other_version=self.image(other,10,"other-worker");self.seed_pair(other,other_version)
+        self.enroll(other)
+        (other.service_dir/"down").write_bytes(b"operator-down-other\n")
+        parked_other=self.root/"parked-other-registration"
+        other.service_dir.rename(parked_other)
+        self.initialize_stopped_native(parked_other)
+        rs.fsync_dir(p.parent)
         proc=subprocess.Popen([shutil.which("runsvdir"),str(p.parent)],cwd=self.root,
                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         self.addCleanup(self.cleanup_native,proc,p,hidden)
@@ -695,8 +825,48 @@ raise SystemExit(m.main(sys.argv[1:]))
             self.cli(sup,"select-offline",c,expected=37,script=driver,
                      env={**os.environ,"S13_TEST_FAULT":"before-current"})
             self.assertEqual(self.pair(sup),("generations/"+b,"generations/"+b))
-            self.assertTrue((sup.comp_root/".selection-intent.json").is_file())
-            # Actual hidden registration persists, old writer still exists.
+            intent=sup.comp_root/".selection-intent.json"
+            self.assertTrue(intent.is_file())
+            record=json.loads(intent.read_text())
+            self.assertEqual(record["domain"]["mode"],"offline")
+            self.assertIn(sup.service_name,record["domain"]["services"])
+            before=self.snapshot(sup)
+            # V11 exact counterexample: actual original hidden directory
+            # disappears while the old FIFO FD and native lock inode survive.
+            moved=self.root/"unavailable-original-registration"
+            hidden.rename(moved);rs.fsync_dir(hidden.parent)
+            try:
+                self.cli(sup,"status",expected=1)
+                self.cli(sup,"select-offline","--previous",expected=1)
+                self.assertEqual(self.snapshot(sup),before)
+                self.assertEqual(rs.identity((moved/"supervise/lock").stat()),lock_id)
+                self.assertEqual(moved.stat().st_ino,dir_id)
+                self.assertFalse(p.exists())
+                print("V11 missing original hidden registration: B/B and intent preserved; old FD still open",flush=True)
+                # Replacement with actual fresh native layout, identical
+                # generated bytes and a down marker, not original inode.
+                replacement=self.root/"replacement-registration"
+                shutil.copytree(moved,replacement,ignore=shutil.ignore_patterns("supervise"))
+                self.initialize_stopped_native(replacement)
+                replacement.rename(hidden);rs.fsync_dir(hidden.parent)
+                try:
+                    self.cli(sup,"select-offline","--previous",expected=1)
+                    self.assertEqual(self.snapshot(sup),before)
+                    self.assertNotEqual(hidden.stat().st_ino,dir_id)
+                finally:hidden.rename(replacement);rs.fsync_dir(hidden.parent)
+            finally:
+                moved.rename(hidden);rs.fsync_dir(hidden.parent)
+            # Change the actual finite group while preserving the exact
+            # original directory/lock. It may not be inferred as the origin.
+            extra=other.service_dir.with_name(".codex-offline-"+other.service_name)
+            parked_other.rename(extra);rs.fsync_dir(extra.parent)
+            try:
+                self.assertIn("originating selection domain differs",
+                              self.cli(sup,"select-offline","--previous",expected=1))
+                self.assertEqual(self.snapshot(sup),before)
+                print("V11 changed complete hidden native group refused; original intent retained",flush=True)
+            finally:extra.rename(parked_other);rs.fsync_dir(extra.parent)
+            # Same exact original hidden domain persists, old writer still exists.
             time.sleep(5.2)
             self.assertTrue(exclusive());fcntl.flock(fd,fcntl.LOCK_UN)
             self.assertFalse(p.exists())
