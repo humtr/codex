@@ -1041,8 +1041,9 @@ find_runit_service_script() {
 
 # Both paths use the existing global installer lock, not a second journal.
 acquire_install_owner() {
-  [ ! -e "$recovery_gate" ] && [ ! -L "$recovery_gate" ] ||
+  if [ -e "$recovery_gate" ] || [ -L "$recovery_gate" ]; then
     fail "unsettled installer recovery: $recovery_gate"
+  fi
   if ! mkdir "$install_lock" 2>/dev/null; then
     fail "installation already in progress or unowned lock: $install_lock (run --recover after inspection)"
   fi
@@ -1054,8 +1055,9 @@ acquire_install_owner() {
 if [ "$recover_ext_only" -eq 1 ]; then
   rc_py=$(find_tool python3 || :)
   rc_helper=$(find_runit_service_script || :)
-  [ -n "$rc_py" ] && [ -n "$rc_helper" ] ||
+  if [ -z "$rc_py" ] || [ -z "$rc_helper" ]; then
     fail 'Ext recovery requires the compatible reviewed checkout helper'
+  fi
   acquire_install_owner
   # Direct synchronous child of this owner. No Wrapper transaction, download,
   # install/update, setup, service operation or caller-selected generation.
