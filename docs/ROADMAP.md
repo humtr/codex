@@ -27,11 +27,9 @@ closure. B (B-DELIVERY-LEGACY-WRITER) and grouped MCP-only delivery remain
 NO_GO. Installed Shell still has maximum 600000 ms; the qualified source
 has optional default 180000 / maximum 3600000 ms, not a cloud-hour guarantee.
 
-The next delivery gate is actual existing-owner exclusion and compatible
-transition under the [reduced support scope](spec/DELIVERY.md#component-support-boundary-and-transition).
-No exhaustive legacy archive hunt, cross-retired-format rollback requirement
-or speculative migration implementation. Preserve current verification and
-recovery; only concrete actual authority permits further transition work.
+The next delivery gate is actual existing-owner exclusion under the
+[DELIVERY support boundary](spec/DELIVERY.md#component-support-boundary-and-transition).
+No speculative migration implementation or exhaustive historical archive hunt.
 
 ## 1. Current development priority
 
@@ -596,13 +594,14 @@ new/old/new reader compatibility for 46 rows; this is not a live
 166/165 rollback/return. Other components and physical device boundaries
 retain their own qualification criteria.
 
-Exact-subject source/CI/Bionic, authenticated acceptance, signed public asset
-readback, authorized idle activation, operating smoke tests and actual
-compatible rollback/return are separate boundaries. The first compatible
-component epoch has no compatible previous; cross-retired-format rollback
-is not a future requirement. Preserve actual upstream rollback and original
-transaction recovery. Do not publish or activate from this plan alone, or
-deploy every intermediate checkpoint.
+Exact-subject source/CI/Bionic, authenticated acceptance, pre-switch
+verification (see [remaining checks](#8-remaining-operational-and-physical-verification))
+and operating smoke tests are separate boundaries. Actual authorized
+maintenance, transition/reentry, original receipt settlement and transaction
+recovery remain required under the [DELIVERY boundary](spec/DELIVERY.md#component-support-boundary-and-transition),
+independent of rollback availability; official upstream rollback is preserved.
+Do not publish or activate from this plan alone, or deploy every intermediate
+checkpoint.
 Use one integrated qualified candidate and only affected components;
 preserve Wrapper bytes, upstream selections, protected accounts/sessions
 and unrelated services. Update ARCHITECTURE/README when behavior changes
@@ -611,9 +610,8 @@ and CURRENT only when exact evidence is acquired.
 ### 8. Subsequent work
 
 Do not reopen accepted S13/A/SHELL180 or speculate on V6 incident fixes
-without new evidence. Establish actual non-target maintenance/exclusion
-before conditional delivery work; deferred destination-account, external
-client/physical and upstream checks retain their own criteria.
+without new evidence. Deferred destination-account, external client/physical
+and upstream checks retain their own criteria.
 
 ## 3. Phase 2.6 — Read-only Upstream Discovery and Qualification
 
@@ -654,9 +652,11 @@ upstream and retain the official picker and UUID entry points.
   current device all nine tracked lifecycle cases passed after the fixture
   pinned `auto_project=false` only for `term-sse`. The original failure
   remains in the evidence.
-- Exact signed readback, idle activation and compatible rollback/return proof
-  in disposable state when a compatible previous exists, before an authorized
-  live switch. Previous links alone are not rollback proof.
+- Before any authorized live switch, require exact signed readback and
+  independent idle activation qualification in disposable state. Additionally,
+  require compatible rollback/return proof in disposable state when a
+  compatible previous exists; the first compatible epoch has none.
+  Previous links alone are not rollback proof.
 
 ### Long-term authenticated Provider checks
 

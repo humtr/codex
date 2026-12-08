@@ -110,11 +110,14 @@ Useful installer options (`./install.sh --help`):
 - `--skip-upstream`: install `$PREFIX/bin/codex` without running `codex update --upstream` immediately.
 
 The [Termux MCP release](https://github.com/humtr/codex/releases/tag/termux-mcp)
-signs three separate archives with a shared manifest. Use
-`--components termux-codex-mcp --skip-upstream --no-setup` to update only that
-MCP. Its archive hash, installed sequence and service selection are tracked
-independently. Source qualification does not authorize a new public release
-or service switch; see [CURRENT](CURRENT.md) and the
+signs three separate archives with a shared manifest. In a normal install,
+`--components` limits requested companion archives, not Wrapper installation;
+`--skip-upstream` skips only upstream bootstrap. Each MCP retains its own
+archive digest, floor and service selection. The maintained installer/helper
+may stage or refuse companion admission; selection or running activation is
+not guaranteed. The public legacy installer is not qualified by the maintained
+owner safeguards. B and grouped MCP-only successor delivery remain NO_GO:
+see [CURRENT](CURRENT.md) and the
 [component support boundary](docs/spec/DELIVERY.md#component-support-boundary-and-transition).
 
 ## Installer interruption and recovery
