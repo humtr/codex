@@ -1092,7 +1092,8 @@ ok = (
     and (d.get("running_generation") or {}).get("readiness_ok") is True
     and (d.get("running_generation") or {}).get("pid", 0) > 0
     and (d.get("running_generation") or {}).get("start_ticks", 0) > 0
-    and bool(d.get("group"))
+    and bool(d.get("required_services"))
+    and sorted(d["required_services"]) == sorted(m.get("service") for m in d.get("group", []))
     and all(m.get("matched") is True for m in d["group"])
 )
 raise SystemExit(0 if ok else 1)
@@ -1143,11 +1144,14 @@ component_matches() {
       return 1
       ;;
     termux-shell-mcp|termux-codex-mcp|termux-chatgpt-mcp)
-      if [ -d "$prefix/var/service/$ic_tag" ]; then
-        service_matches_target "$ic_py" "$ic_helper" "$ic_comp" "$ic_bin" "$ic_tag" "$ic_gen"
-      else
+      # Use the existing authenticated helper's finite plan, not absence
+      # of a visible member, to route the read-only status call. Status
+      # independently rechecks the same actual plan at both observations.
+      if [ "$ic_enrollment_mode" = legacy ]; then
         cm_short=$(printf '%s' "$ic_tag" | sed 's/-mcp$//')
         service_matches_target "$ic_py" "$ic_helper" "$ic_comp" "$ic_bin" "$cm_short-tunnel" "$ic_gen" transport/tunnel-client tunnel-client
+      else
+        service_matches_target "$ic_py" "$ic_helper" "$ic_comp" "$ic_bin" "$ic_tag" "$ic_gen"
       fi
       ;;
     *) return 1 ;;

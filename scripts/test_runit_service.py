@@ -574,6 +574,20 @@ class RunitSupervisionTests(unittest.TestCase):
         good=sup.status(readiness_cmd=["true"])
         self.assertEqual(good["activation_state"],"active")
         self.assertEqual(len(good["group"]),2)
+        self.assertEqual(good["required_services"],sorted([worker.service_name,sup.service_name]))
+        original=config.read_text()
+        changed=original+"  max_concurrent_requests: 10\n"
+        command=[sys.executable,"-c","from pathlib import Path;Path("+repr(str(config))+").write_text("+repr(changed)+")"]
+        result=sup.status(readiness_cmd=command)
+        self.assertNotEqual(result["activation_state"],"active")
+        self.assertFalse(result["running_generation"]["readiness_ok"])
+        config.write_text(original)
+        for ambiguous in (original+"mcp: {}\n",original.replace("mcp:","mcp: &anchor",1),
+                          original.replace("server_urls:","commands:",1)):
+            config.write_text(ambiguous)
+            with self.assertRaises(SupervisionError):
+                sup.status(readiness_cmd=["true"])
+        config.write_text(original)
         def drift(path):
             info=reader(path)
             if path==worker.service_dir:info["start_ticks"]=None

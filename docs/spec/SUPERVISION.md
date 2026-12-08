@@ -80,8 +80,12 @@ It reports three independent fields:
    - `active`: the exact admitted selection and entire required group have
      positive PID/start-ticks/UID and nondeleted executable inode identity;
      the same process, runner, child, companion, registration and selection
-     identities are observed before and after any declared readiness check.
-     No unresolved intent or lock conflict is allowed.
+     identities and the same finite configured plan are observed before and
+     after any declared readiness check. A configured UDS group requires its
+     worker and matching tunnel with admitted selected artifacts; the
+     `required_services` field names that set even when a registration is
+     missing. A genuinely independent unconfigured worker is not forced into
+     a tunnel group. No unresolved intent or lock conflict is allowed.
    - `pending_activation`: `selected_generation` differs from the running
      process image (e.g. deferred due to active work or awaiting restart).
    - `stopped` / `not_enrolled` / `error`.
@@ -122,11 +126,18 @@ in `stopped` with no running service PID.
   genuine no-consumer proof and completed authenticated selection; empty
   reused roots are not fresh bootstrap evidence.
 - A two-link change records one transient `.selection-intent.json` with
-  exact before/after signed identities including absences. Synchronize
-  the intent, write previous first and current as commit pointer, then
+  exact before/after signed identities including absences and the originating
+  unregistered or physically offline domain. That binding includes the
+  canonical affected roots/locks, service parent and names, actual registration,
+  configuration, native lock/control/logger and operator down identities.
+  Synchronize the intent, write previous first and current as commit pointer, then
   verify the pair before clearing and synchronizing. Explicit offline
   selection recovers legal old/intermediate state to the exact old pair
-  or verifies a completed new pair before resolving `--previous`.
+  or verifies a completed new pair before resolving `--previous`, only under
+  the exact original domain with the original relevant locks reacquired.
+  Missing, replaced, moved, now-visible or changed registrations, roots or
+  plan (including an offline origin with currently empty registry) and old
+  intents lacking sufficient origin identity refuse and preserve pending.
   Ambiguous, corrupt or unverifiable state remains pending/error.
   Ordinary status and installer admission never repair a pending pair.
   No automatic reentry or running rollback follows recovery.

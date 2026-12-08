@@ -1683,17 +1683,17 @@ class ServiceSupervisor:
         def snapshot():
             verify()
             registry = self._registry()
-            self._check_group(registry)
+            plan = self._check_group(registry)
             if any(name not in registry for name in self.companion_services):
                 raise SupervisionError("required companion registration absent")
             selections = self._readback_selections()
             members = {name: self._readback_member(name, reg, selections)
                        for name, reg in sorted(registry.items())}
             verify()
-            return registry, selections, members
+            return registry, selections, members, plan
 
         before = snapshot()
-        registry, selections, members = before
+        registry, selections, members, plan = before
         primary = members.get(self.service_name)
         selected = self._readback_image(selections, self.component)
         runner_selected = self._readback_image(selections, self.runner_component) if self.has_runner else None
@@ -1701,7 +1701,10 @@ class ServiceSupervisor:
             (primary["mode"] == "legacy" and primary["child_selected"] is not None
              and self.has_runner and primary["child_selected"] == selected)
             or (not self.has_runner and primary["component"] == self.component)))
-        complete = bool(primary_role and selected["valid"] and all(m["matched"] for m in members.values()))
+        complete = bool(primary_role and selected["valid"]
+                        and set(registry) == set(plan["required"])
+                        and self._group_selected(plan, selections)
+                        and all(m["matched"] for m in members.values()))
         readiness_error = None
         readiness_checked = bool(complete and norm_readiness)
         if readiness_checked:
@@ -1713,7 +1716,8 @@ class ServiceSupervisor:
             activation_state = "pending_activation" if registry else "not_enrolled"
         elif not identical or readiness_error:
             activation_state = "pending_activation" if not identical else "error"
-        elif primary["state"] == "stopped" and all(m["state"] == "stopped" for m in members.values()):
+        elif (set(registry) == set(plan["required"]) and self._group_selected(plan, selections)
+              and primary["state"] == "stopped" and all(m["state"] == "stopped" for m in members.values())):
             activation_state = "stopped"
         elif complete:
             activation_state = "active"
@@ -1734,7 +1738,8 @@ class ServiceSupervisor:
                                       "readiness_ok": (not bool(readiness_error) and identical and complete),
                                       "readiness_error": readiness_error},
                "activation_state": activation_state,
-               "group": list(after[2].values())}
+               "group": list(after[2].values()),
+               "required_services": sorted(after[3]["required"])}
         if self.has_runner:
             out["runner_component"] = self.runner_component
             out["selected_runner_generation"] = runner_selected
@@ -1745,7 +1750,9 @@ class ServiceSupervisor:
         if not identical:
             out["deferred_reason"] = "process, admitted pair or managed group changed during readback"
         elif activation_state == "pending_activation":
-            out["deferred_reason"] = "complete contemporaneous group identity not verified"
+            missing = sorted(set(plan["required"]) - set(registry))
+            out["deferred_reason"] = ("required configured companion absent: " + ", ".join(missing)
+                                      if missing else "complete contemporaneous group identity not verified")
         return out
 
     def _is_mcp_tunnel_service(self) -> bool:

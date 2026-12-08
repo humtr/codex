@@ -13,8 +13,13 @@ lightweight refactoring and earlier signed deployments.
 
 The owned S13 branch is not the operating snapshot below. The coordinated
 signed admission/offline selection checkpoint `54c04ccd64baa111f8eb6b6b9edfe4eeba18f5a0`
-precedes the separate read-only service readback work. Prior nine local and
-targeted-reviewed IDs remain subject to integrated independent review.
+precedes the separate read-only service readback work. The V11 targeted review rejected four implementation contracts on the
+first S13 candidate. The joint correction checkpoint
+`1c4a1a34f9c5475c73233e3dc8d360c5e6fece2b` binds originating selection domain,
+prospective managed enrollment and authenticated public inventory before the
+separate required-plan readback correction. Same-V exact review is still
+required. Prior nine local and targeted-reviewed IDs remain subject to
+integrated independent review.
 No production migration, signed publication or activation has occurred for
 this candidate. See ROADMAP for deferred and independent gates.
 

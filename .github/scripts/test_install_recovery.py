@@ -1356,17 +1356,12 @@ raise SystemExit(m.main(sys.argv[2:]))
              "--service",worker,"enroll","--arg","--unix-socket","--arg",str(sock)],
              capture_output=True,text=True,timeout=15)
         self.assertEqual(w.returncode,0,w.stderr)
-        config=self.home/".config/codex/tunnels/termux-shell.yaml"
-        config.parent.mkdir(parents=True,mode=0o700)
-        config.write_text('mcp:\n  server_urls:\n    - channel: main\n      unix_socket: "'+str(sock)+'"\n')
-        config.chmod(0o600)
-        t=subprocess.run([*prefix_args,"--component","transport/tunnel-client","--binary","tunnel-client",
-             "--service",tunnel,"enroll","--arg","run","--arg","--config","--arg",str(config)],
-             capture_output=True,text=True,timeout=15)
-        self.assertEqual(t.returncode,0,t.stderr)
+        # Real independent worker-only positive: no configured tunnel.
         paths=[self.prefix/"var/service"/name for name in (worker,tunnel)]
-        processes=[subprocess.Popen([shutil.which("runsv"),str(path)],cwd=self.root,
-                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) for path in paths]
+        processes=[]
+        def start(path):
+            processes.append(subprocess.Popen([shutil.which("runsv"),str(path)],cwd=self.root,
+                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL))
         def cleanup():
             for proc,path in zip(processes,paths):
                 if proc.poll() is None:
@@ -1376,10 +1371,57 @@ raise SystemExit(m.main(sys.argv[2:]))
         self.addCleanup(cleanup)
         status=lambda path: subprocess.run([shutil.which("sv"),"status",str(path)],
                                     capture_output=True,text=True,timeout=3).stdout
+        start(paths[0])
+        deadline=time.monotonic()+15
+        while not status(paths[0]).startswith("run:"):
+            self.assertLess(time.monotonic(),deadline,"isolated worker startup")
+            time.sleep(.04)
+        import json
+        worker_status=[*prefix_args,"--component","mcp/termux-shell","--binary",worker,
+                       "--service",worker,"status"]
+        def observe_worker():
+            x=subprocess.run(worker_status,env=self.env,capture_output=True,text=True,timeout=15)
+            self.assertEqual(x.returncode,0,x.stderr)
+            return json.loads(x.stdout)
+        initial=observe_worker()
+        self.assertEqual(initial["activation_state"],"active")
+        self.assertEqual(initial["required_services"],[worker])
+        pid=paths[0].joinpath("supervise/pid").read_text()
+        actual=self._run_release_install("--components",worker,"--no-setup")
+        self.assertEqual(actual.returncode,0,actual.stderr)
+        self.assertIn("already active (verified read-only noop)",actual.stdout)
+        self.assertEqual(paths[0].joinpath("supervise/pid").read_text(),pid)
+        self.assertFalse(paths[1].exists())
+        # Exact V11 configured UDS plan with selected runner but missing tunnel.
+        config=self.home/".config/codex/tunnels/termux-shell.yaml"
+        config.parent.mkdir(parents=True,mode=0o700)
+        config.write_text('mcp:\n  server_urls:\n    - channel: main\n      url: "http://localhost/mcp"\n      unix_socket: "'+str(sock)+'"\n  oauth_discovery: disabled\n  startup_wait_timeout: 30s\n  max_concurrent_requests: 10\n')
+        config.chmod(0o600)
+        incomplete=observe_worker()
+        self.assertEqual(incomplete["activation_state"],"pending_activation")
+        self.assertEqual(incomplete["required_services"],sorted([worker,tunnel]))
+        self.assertEqual([m["service"] for m in incomplete["group"]],[worker])
+        self.assertTrue(incomplete["group"][0]["matched"])
+        self.assertFalse(incomplete["running_generation"]["readiness_ok"])
+        actual=self._run_release_install("--components",worker,"--no-setup")
+        self.assertEqual(actual.returncode,0,actual.stderr)
+        self.assertIn("selection pending",actual.stdout)
+        self.assertNotIn("already active",actual.stdout)
+        self.assertFalse(paths[1].exists())
+        self.assertEqual(paths[0].joinpath("supervise/pid").read_text(),pid)
+        print("V11 actual worker-only independent active/skip, then configured missing tunnel pending/no skip; same PID, no enrollment",flush=True)
+        t=subprocess.run([*prefix_args,"--component","transport/tunnel-client","--binary","tunnel-client",
+             "--service",tunnel,"enroll","--arg","run","--arg","--config","--arg",str(config)],
+             capture_output=True,text=True,timeout=15)
+        self.assertEqual(t.returncode,0,t.stderr)
+        start(paths[1])
         deadline=time.monotonic()+15
         while not all(status(path).startswith("run:") for path in paths):
             self.assertLess(time.monotonic(),deadline,"isolated group startup")
             time.sleep(.04)
+        full=observe_worker()
+        self.assertEqual(full["activation_state"],"active")
+        self.assertEqual(full["required_services"],sorted([worker,tunnel]))
         # Actual ordinary installer re-run, not a test-only status caller.
         previous=os.readlink(root/"current")
         script_ids=[(p.joinpath("run").stat().st_ino,p.joinpath("run").read_bytes()) for p in paths]

@@ -460,20 +460,27 @@ sequence requires exact authenticated stage/final identity; missing/conflicting
 proof refuses, lower ordinary installs refuse, and compatible explicit
 selection rollback never lowers the floor. Legacy lagging floors require
 authenticated actual referenced/public bytes and archive/extraction proof,
-not an arbitrary directory maximum or local checksums. Stage 1 journaling is
-unchanged.
+not an arbitrary directory maximum or local checksums. Authenticate the
+actual selectable public inventory, including unreferenced legacy images
+published before the old prefix/pair/floor writes. Reconcile only authenticated
+higher sequence evidence; missing/conflicting proof refuses before lower
+ordinary admission. Stage 1 journaling is unchanged.
 
 All existing watched, hidden or unknown supervised registrations are
 stage-only/refusal paths, including `tunnel-client` with `--no-services`. There is
 no automatic service rebind or recovery. Initial selection requires genuine
 exclusive creation by the selecting owner or an authenticated completed
 unregistered domain with actual no-consumer authority; ambiguous precreated
-roots are not adopted. Explicit initial enrollment publishes complete run/log
-scripts atomically, never adopts partial or hidden registrations, and never
+roots are not adopted. Explicit initial enrollment validates the prospective
+complete managed plan and every required signed selected artifact before
+no-replace publication of complete run/log scripts. It rechecks actual
+registration, selected identities and configuration, never adopts partial or
+hidden registrations, and never
 runs for `--no-services`. Setup-only generates configuration, not implicit
 selection or registration. See [SUPERVISION](SUPERVISION.md) for offline
-selection and contemporaneous readback. The installer may recognize an exact
-healthy target through that read-only owner; staging/selection is not a live
+selection and contemporaneous readback. The installer uses that same
+finite configured plan for enrollment routing and readback, and may recognize
+an exact healthy target only when the complete required group is verified; staging/selection is not a live
 activation receipt. Actual incompatible old-writer exclusion, sustained
 ingress, safe offline preparation and separately authorized reentry remain
 operational prerequisites.

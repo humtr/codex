@@ -15,9 +15,14 @@ The narrowed S13 plan covers thirteen of the original twenty-two IDs
 (0/7/6); nine earlier IDs were locally and separately targeted-reviewed,
 and the remaining four address signed component admission, offline pair
 selection, common selection locking and contemporaneous readback.
-The joint R10/R11 checkpoint precedes READBACK. Final local evidence,
-same-V review, fresh integrated independent verification of all thirteen
-and traceability of all twenty-two remain separate from actual delivery.
+The joint R10/R11 checkpoint precedes READBACK. V11 found four implementation
+P1 violations across six reproduced manifestations within those four IDs:
+origin-domain recovery, prospective group enrollment, unreferenced public
+legacy floor, and configured required-group readback. The bounded repair
+retains the S13 scope and original severities; same-V exact re-review is
+required. Final local evidence, fresh integrated independent verification of
+all thirteen and traceability of all twenty-two remain separate from actual
+delivery.
 
 Nine original IDs (0/6/3) remain deferred: R5 attach home/route/pending,
 R6 handoff source/stop/rollback, and R9 guarded running restart,
