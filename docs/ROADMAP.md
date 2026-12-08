@@ -11,37 +11,27 @@ superseded tests.
 
 ## S13 scoped engineering and delivery gate
 
-The narrowed S13 plan covers thirteen of the original twenty-two IDs
-(0/7/6); nine earlier IDs were locally and separately targeted-reviewed,
-and the remaining four address signed component admission, offline pair
-selection, common selection locking and contemporaneous readback.
-The joint R10/R11 checkpoint precedes READBACK. V11 found four implementation
-P1 violations across six reproduced manifestations within those four IDs:
-origin-domain recovery, prospective group enrollment, unreferenced public
-legacy floor, and configured required-group readback. The bounded repair
-retains the S13 scope and original severities. V12 accepted the four V11
-mechanisms (six manifestations), with one residual P2 in original D-S1-PAIR:
-the Ext installer had no supported caller for its own legal retained
-selection intent. The narrow correction is explicit installer-owned
-recovery, existing intent retained through signed prefix/alias readback,
-not ordinary Ext selection/rollback or new authority. Twelve original
-IDs are targeted accepted before this residual correction; the same-V
-exact residual review is required. Final local evidence, fresh integrated independent verification of
-all thirteen and traceability of all twenty-two remain separate from actual
-delivery.
+S13's thirteen original IDs are locally independently accepted (7 P1, 6 P2):
+D-PHASE, D-COOLDOWN, D-CANCEL-READ, D-COLD-PROOF, D-UTILITY,
+D-UTILITY-INPUT, D-CONTROL-PIN, D-INDEX-ORDER, D-E1-TERMINAL-RESET,
+D-S1-READBACK, D-S1-PAIR, D-S1-SELECTION-LOCK, D-S1-COMPONENT-FLOOR.
+A (D-DELIVERY-TAR-ROOT) and SHELL180 are also source/local/CI qualified;
+see [CURRENT](../CURRENT.md) for exact evidence, not deployment claims.
+[Earlier S13 review narrative](https://github.com/humtr/codex/blob/78510c513edd203ea8c600f870d7a2cfe672c436/docs/ROADMAP.md#s13-scoped-engineering-and-delivery-gate).
 
-Nine original IDs (0/6/3) remain deferred: R5 attach home/route/pending,
-R6 handoff source/stop/rollback, and R9 guarded running restart,
-actual-old-image recovery and fresh direct publisher readiness. The
-ordinary rebind refusal fence is a compatibility boundary, not closure
-of those R9 defects. R5/R6 behavior and risk remain unchanged.
-Global design residual 0/3/0. A compatible signed transition requires
-actual non-target owner, sustained ingress/idle/old-writer and registration
-exclusion, resolved signed floor/pair, native offline proof and all-old
-handle closure before separately authorized reentry. No inference from
-local locks, a busy-check, down marker or local fixture tests. No
-deployment authority, full CI, live Native/CLI or physical-device
-qualification is implied by this candidate.
+Nine original IDs remain NOT_CLOSED (6 P1, 3 P2): D-ATTACH-HOME,
+D-ATTACH-ROUTE, D-ATTACH-PENDING (R5); D-HANDOFF-SOURCE, D-HANDOFF-STOP,
+D-HANDOFF-ROLLBACK (R6); D-RESTART, D-S1-RECOVERY-IMAGE,
+D-S1-DIRECT-READY (R9). Ordinary read-only/stage-only fences are not their
+closure. B (B-DELIVERY-LEGACY-WRITER) and grouped MCP-only delivery remain
+NO_GO. Installed Shell still has maximum 600000 ms; the qualified source
+has optional default 180000 / maximum 3600000 ms, not a cloud-hour guarantee.
+
+The next delivery gate is actual existing-owner exclusion and compatible
+transition under the [reduced support scope](spec/DELIVERY.md#component-support-boundary-and-transition).
+No exhaustive legacy archive hunt, cross-retired-format rollback requirement
+or speculative migration implementation. Preserve current verification and
+recovery; only concrete actual authority permits further transition work.
 
 ## 1. Current development priority
 
@@ -93,8 +83,10 @@ destination-account continuation and external/physical boundaries are open.
 
 ### Current dependency order (qualification backlog)
 
-**Groupwise diagnosis before repair (2026-12-07).** Keep Provider/Wrapper166
-as the operating baseline. Diagnose each roadmap group independently and
+**Historical groupwise diagnosis order (2026-12-07).** The cycle's scoped
+results are summarized above; the criteria below apply to genuinely remaining
+or newly evidenced work, not a restart of accepted diagnoses. Keep
+Provider/Wrapper166 as the operating baseline. Diagnose groups independently and
 serially on one unchanged product subject before choosing corrections.
 O2's findings are not the assumed cause of the other groups. Prior local
 proof is reusable, but an inventory, healthy smoke, or cross-cutting
@@ -160,8 +152,9 @@ historical missing-final cause remains unknown. These are preliminary inputs
 to the separate group diagnoses, not closure of L2/L3/S1 or a finalized root
 partition. Evidence: `~/.local/state/codex/roadmap-serial-20261207/O2R/`.
 
-All production, maintained-test and deployment changes stay frozen during
-this diagnosis cycle. No patch-by-patch worker admission on discovery.
+During that diagnostic cycle production, maintained tests and deployment
+were frozen. Future diagnosis retains the same scope discipline, without
+patch-by-patch worker admission on discovery.
 A genuine urgent safety issue may be escalated for a separate explicit
 operator decision. No raw traces, response bodies, private thoughts, auth
 material, production logging, forced final, unbounded polling, blind retries,
@@ -605,8 +598,11 @@ retain their own qualification criteria.
 
 Exact-subject source/CI/Bionic, authenticated acceptance, signed public asset
 readback, authorized idle activation, operating smoke tests and actual
-compatible rollback/return are separate boundaries. Do not publish or
-activate from this plan alone, or deploy every intermediate checkpoint.
+compatible rollback/return are separate boundaries. The first compatible
+component epoch has no compatible previous; cross-retired-format rollback
+is not a future requirement. Preserve actual upstream rollback and original
+transaction recovery. Do not publish or activate from this plan alone, or
+deploy every intermediate checkpoint.
 Use one integrated qualified candidate and only affected components;
 preserve Wrapper bytes, upstream selections, protected accounts/sessions
 and unrelated services. Update ARCHITECTURE/README when behavior changes
@@ -614,10 +610,10 @@ and CURRENT only when exact evidence is acquired.
 
 ### 8. Subsequent work
 
-Follow the groupwise diagnosis order above, then A1 root synthesis and
-independent design acceptance before implementation. Destination-account
-continuation, external client/physical checks and remaining upstream
-qualification retain the criteria below.
+Do not reopen accepted S13/A/SHELL180 or speculate on V6 incident fixes
+without new evidence. Establish actual non-target maintenance/exclusion
+before conditional delivery work; deferred destination-account, external
+client/physical and upstream checks retain their own criteria.
 
 ## 3. Phase 2.6 — Read-only Upstream Discovery and Qualification
 
@@ -658,9 +654,9 @@ upstream and retain the official picker and UUID entry points.
   current device all nine tracked lifecycle cases passed after the fixture
   pinned `auto_project=false` only for `term-sse`. The original failure
   remains in the evidence.
-- Exact signed asset readback, idle activation and compatible rollback on
-  disposable state before any authorized live switch. Previous-generation
-  links alone are not rollback proof.
+- Exact signed readback, idle activation and compatible rollback/return proof
+  in disposable state when a compatible previous exists, before an authorized
+  live switch. Previous links alone are not rollback proof.
 
 ### Long-term authenticated Provider checks
 

@@ -29,6 +29,41 @@ review.
 No production migration, signed publication or activation has occurred for
 this candidate. See ROADMAP for deferred and independent gates.
 
+## 2026-12-08 — Maintained source and prospective support scope
+
+The preceding S13 text is historical. Independent verification accepted
+13 original local closures; [ROADMAP](docs/ROADMAP.md#s13-scoped-engineering-and-delivery-gate)
+retains all 22 IDs, including nine deferred NOT_CLOSED (6 P1/3 P2).
+D4 accepted A (D-DELIVERY-TAR-ROOT) on ed5261723b0af4af90e02dbad2ab662be138e68f
+with actual CI and official 0.174.0 same-version recovery, not cross-version
+or physical-device proof. D5 accepted SHELL180 on 78510c513edd203ea8c600f870d7a2cfe672c436
+(tree 7fd59c56e8c628ad4274630dafe9c07e4845e91c); local default measured
+180020 ms; [Wrapper](https://github.com/humtr/codex/actions/runs/48055258744),
+[Provider](https://github.com/humtr/codex/actions/runs/48055258353),
+[MCP CI](https://github.com/humtr/codex/actions/runs/48055258513) passed.
+Publishers skipped; Codex/ChatGPT MCP bytes matched public80; Provider
+comment-only build differed in .strtab (behavioral equivalence unproved).
+Installed floors Wrapper/Provider166, Ext86, Tunnel77, MCP80 unchanged.
+Installed Shell max600000 ms; qualified source default180000/max3600000 ms
+optional; no installed switch, connector refresh or cloud-hour proof.
+
+V6: no new proved defect; first failed transport owner unproved. Original IV1R
+unknown, W2R settled but direct report proof missing, 12 historical settled
+Shell effects (9 retained/3 absent receipts), IV4 commentary consumer trace
+missing. No speculative repair. V7: 23 authentic signed metadata identities
+(6 current/6 previous/11 history); 17 noncurrent retirement candidates below
+floors, including 7 singleton metadata-only identities. Installed original
+archives absent; six current extracted trees match available exact signed
+originals, seven minimum originals including Wrapper. No other old tree
+execution proof or actual exclusion/retirement. No exhaustive archive
+hunt merely to retire support. Three Provider profiles share current;
+the finite registry refuses a custom consumer. Actual all-three maintenance,
+non-target authority, old admission/ingress/handle/publisher exclusion and
+reentry are unproved; B and grouped MCP delivery NO_GO. The [support reduction](docs/spec/DELIVERY.md#component-support-boundary-and-transition)
+is prospective only; no format/migration implementation or release approval.
+Evidence: local roadmap-serial-20261207/F4/{IV3R,D4,IV5,D5,V6,V7}/evidence;
+D4/D5/V6/V7 sealed dispositions.
+
 ## Current Live Operating Snapshot
 
 ### 2026-12-07 — Signed Provider 166 active

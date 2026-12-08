@@ -113,16 +113,20 @@ The [Termux MCP release](https://github.com/humtr/codex/releases/tag/termux-mcp)
 signs three separate archives with a shared manifest. Use
 `--components termux-codex-mcp --skip-upstream --no-setup` to update only that
 MCP. Its archive hash, installed sequence and service selection are tracked
-independently.
+independently. Source qualification does not authorize a new public release
+or service switch; see [CURRENT](CURRENT.md) and the
+[component support boundary](docs/spec/DELIVERY.md#component-support-boundary-and-transition).
 
 ## Installer interruption and recovery
 
 `install.sh` creates an exclusive `$PREFIX/bin/.codex-install.lock` containing a
 synced owner identity (PID, process start ticks, boot ID) and a durable
-`codex-install-v1` receipt with the previous/new executable SHA-256, the
-pre-install activation-state digest and the commit phase. The exact previous
-executable is separately SHA-256-verified and synchronized **before** the
-atomic executable rename. The upstream activation journal remains independent.
+`codex-install-v2` receipt with the previous/new executable SHA-256, the
+pre-install activation-state digest, commit phase and signed sequence/key
+transition evidence when applicable. Verified original v1 journal recovery
+remains supported, distinct from release-format compatibility. The exact
+previous executable is SHA-256-verified and synchronized **before** the atomic
+rename. The upstream activation journal remains independent.
 
 A caught failure before generation activation restores the exact prior executable
 (or removes an unsuccessful first install). A failed updater that has already

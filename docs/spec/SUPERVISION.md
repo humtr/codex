@@ -106,7 +106,10 @@ in `stopped` with no running service PID.
   publisher readiness remain deferred. A declared present readiness check
   is not a fresh-start publisher stamp.
 - `select-offline VERSION` and `select-offline --previous` are selection-only
-  on the existing helper. For an enrolled domain, a separately authorized
+  on the existing helper, requiring exact signed compatible artifacts. The
+  [future support boundary](DELIVERY.md#component-support-boundary-and-transition)
+  does not remove current previous selections or recovery gates. For an
+  enrolled domain, a separately authorized
   external non-target owner must first establish actual sustained ingress,
   idle, old-writer, registration and prior process/runner/child/logger exit
   proof. The original native registration directory must be physically

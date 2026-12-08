@@ -42,7 +42,8 @@ Operator / shell / existing ChatGPT or terminal client
 - **Installer** owns the `$PREFIX/bin/codex` executable swap and its
   interrupted-install receipt. It may invoke the Wrapper's upstream updater,
   but does not own the updater's activation pointer or journal. One operation
-  is **not** an atomic two-component transaction.
+  is **not** an atomic two-component transaction. New install receipts use
+  codex-install-v2; the existing recovery path also reads genuine v1 journals.
 - **Wrapper** owns public-route classification, upstream release discovery,
   archive verification, local ELF compatibility transforms, generation
   activation/rollback and Termux process setup. It `exec`s the **actual
@@ -61,6 +62,10 @@ Operator / shell / existing ChatGPT or terminal client
   and opt-in services with zero Wrapper compilation or launch coupling. They use
   official upstream `app-server daemon` JSON-RPC and `CODEX_SHARED_HOME` rather
   than creating another authoritative conversation index or Wrapper routing hook.
+  Component admission authenticates the full public inventory and exact
+  original archives; ordinary activation/rollback is read-only and enrolled
+  updates remain stage-only. The [support reduction](spec/DELIVERY.md#component-support-boundary-and-transition)
+  is prospective, not an implemented retirement.
 
 ## 2. Implemented feature matrix
 

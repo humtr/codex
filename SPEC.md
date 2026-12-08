@@ -180,6 +180,12 @@ second executor, conversation database, credential store, or update controller.
   failure or authority to replay. Normal execution must not depend on unrelated
   management-plane work. Prefer existing native capabilities and remove
   superseded runtime paths rather than retain parallel compatibility layers.
+  Component delivery uses one existing HOME/PREFIX domain. Future support
+  retains exact signed active/selectable/recovery artifacts, not exhaustive
+  history or downgrade across a genuinely retired incompatible format.
+  Preserve current safety and original recovery gates, supported profiles,
+  and independent official upstream rollback. See the
+  [delivery support boundary](docs/spec/DELIVERY.md#component-support-boundary-and-transition).
   The primary ChatGPT model path is official Codex CLI/Core → Provider →
   native ChatGPT AppHost. Establish and qualify this path independently of
   every optional consumer. Provider owns its narrow

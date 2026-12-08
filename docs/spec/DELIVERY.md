@@ -401,8 +401,9 @@ install.sh --prefix <DIR> --recover-ext-selection
   before the candidate can replace `$PREFIX/bin/codex`. This applies to all
   executable sources and to `--skip-upstream`.
 - A single exclusive installer writer stores a synced owner identity plus
-  a phased SHA-256 receipt for the prior/new executable and the original
-  `activation-state`, and a verified same-directory previous executable before
+  a phased codex-install-v2 SHA-256 receipt for the prior/new executable,
+  original activation-state and signed sequence/key transition evidence, and
+  a verified same-directory previous executable before
   renaming the candidate into place. The standalone executable commit and the
   updater's activation-state commit are distinct, not one atomic rename.
   Installer owns the binary and install receipt; the Wrapper updater owns the
@@ -441,6 +442,8 @@ install.sh --prefix <DIR> --recover-ext-selection
   first and uses the same `update --verify --wrapper-sha256` contract as normal
   installation. An unsupported or failed verifier leaves the candidate,
   backup and recovery lock intact.
+  Genuine codex-install-v1 journal recovery remains supported under its
+  original evidence checks; it is not legacy release-format rollback.
   Activation-journal recovery remains owned by Wrapper.
 
 For Stage 2 components, the existing installer transaction owner remains
@@ -462,10 +465,12 @@ proof refuses, lower ordinary installs refuse, and compatible explicit
 selection rollback never lowers the floor. Legacy lagging floors require
 authenticated actual referenced/public bytes and archive/extraction proof,
 not an arbitrary directory maximum or local checksums. Authenticate the
-actual selectable public inventory, including unreferenced legacy images
-published before the old prefix/pair/floor writes. Reconcile only authenticated
-higher sequence evidence; missing/conflicting proof refuses before lower
-ordinary admission. Stage 1 journaling is unchanged.
+entire actual public generation inventory (all non-dot entries), including
+unreferenced legacy images published before the old prefix/pair/floor writes.
+Reconcile only authenticated higher sequence evidence; missing/conflicting
+proof refuses before lower ordinary admission. Exact archive reauthentication
+is allowed only with the matching incoming signed identity, not metadata-only
+execution or a reconstructed archive. Stage 1 journaling is unchanged.
 
 An interrupted Ext selection/public-entry transaction has one explicit
 recovery-only invocation: run `install.sh --prefix <DIR> --recover-ext-selection`
@@ -682,8 +687,9 @@ local ELF adaptation with zero `openssl-tool` or signing-key requirement):
 - **Uniform signed GitHub Release format:** each component release publishes
   its archive(s), `SHA256SUMS`, and `SHA256SUMS.sig` (a raw Ed25519 signature
   over the exact `SHA256SUMS` bytes). `SHA256SUMS` carries bounded metadata
-  comment lines at the top (`# component=<name>`, `# sequence=<N>`,
-  `# commit=<40-hex>`) followed by standard `<64-hex>  <filename>` entries.
+  comment lines at the top (current format `# format=codex-release-sums-v1`,
+  `# component=<name>`, `# sequence=<N>`, `# commit=<40-hex>`)
+  followed by standard `<64-hex>  <filename>` entries.
 - **Three-step verification before execution or swap:**
   1. Verify `SHA256SUMS.sig` against the pinned Ed25519 verifier key
      (`release-public-key.pem`, bound by pinned public-key SHA-256) using
@@ -712,11 +718,35 @@ local ELF adaptation with zero `openssl-tool` or signing-key requirement):
   per invocation and fetches only the selected archives. Each worker retains
   its own sequence floor, installation path, service and rollback selection.
   The bundle sequence advances only the floors for the components installed.
-  The supervisor accepts previously installed single-component manifests for
-  rollback and verifies the requested archive in bundled manifests.
+  The current supervisor requires the grouped component header and exact
+  requested archive and extracted inventory. Historical singleton MCP
+  metadata is not ordinary artifact admission or rollback proof.
 - **Component isolation:** Other bundles retain their own release tags.
   Stage 2 signature and update failures stay outside bare `codex`,
   `codex doctor`, and `codex update --upstream` / `--rollback`.
+
+### Component support boundary and transition
+
+Exhaustive historical archive acquisition and cross-retired-format component
+rollback are no longer future release prerequisites. In one existing HOME/PREFIX
+domain, preserve historical bytes and records; ineligibility requires actual
+exclusion from selection and execution, not deletion. The current full
+public inventory check cannot narrow until then; full signed verification
+still applies to every selectable generation. Keep exact original archives
+for active, selectable and actual recovery identities; unknown/conflicting
+evidence or unproved higher reservations refuse.
+
+A one-time incompatible transition needs an authorized existing non-target
+maintenance owner, actual incompatible reader/writer, cached/in-flight
+admission, publisher, ingress and native registration/runner/handle exclusion,
+sustained idle, exact original receipt/transaction settlement, complete signed
+publication/readback and proved interruption recovery and authorized reentry.
+Version or format alone cannot revoke admitted old bytes or handles. First
+compatible epoch: no compatible previous. Later exact signed compatible
+rollback/return retains floor, reader and native-owner gates. No separate
+installation account, parallel domain, new owner or weakened journal/selection
+recovery. A successor format and migration are conditional design only; see
+[CURRENT](../../CURRENT.md) for evidence and unresolved authority.
 
 ### Bounded installed-artifact retention
 
