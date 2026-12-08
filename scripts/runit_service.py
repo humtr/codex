@@ -1096,7 +1096,8 @@ class ServiceSupervisor:
         if any(path.name != ".codex-offline-" + name
                for name, (path, *_) in original.items()):
             raise SupervisionError("watched registration is not offline")
-        if not original and not exists(self.current_link):
+        if not original and not exists(self.current_link) and not (
+                self.component == "ext" and exists(self.comp_root / ".selection-intent.json")):
             raise SupervisionError("unknown unregistered namespace")
         domain = self._selection_domain(original)
         with ExitStack() as stack:
@@ -1161,13 +1162,7 @@ class ServiceSupervisor:
             raise SupervisionError("selection pointer readback failed")
         verify()
 
-    def _recover_selection(self, verify, domain):
-        intent = self.comp_root / ".selection-intent.json"
-        verify()
-        if not exists(intent):
-            fsync_dir(self.comp_root)
-            self._pair()
-            return
+    def _read_selection_intent(self, intent):
         owned(intent, stat.S_ISREG, single=True)
         if intent.stat().st_size > 32768:
             raise SupervisionError("oversized selection intent")
@@ -1183,30 +1178,67 @@ class ServiceSupervisor:
                 or record["root"] != str(self.comp_root)
                 or record["operation"] not in ("select", "rollback")):
             raise SupervisionError("foreign or invalid selection intent")
+        return record
+
+    def _recover_selection(self, verify, domain):
+        intent = self.comp_root / ".selection-intent.json"
+        verify()
+        if not exists(intent):
+            fsync_dir(self.comp_root)
+            self._pair()
+            return
+        record = self._read_selection_intent(intent)
         if record["domain"] != domain:
             raise SupervisionError("originating selection domain differs; intent remains pending")
         before = self._verify_record_pair(record["before"])
         after = self._verify_record_pair(record["after"])
-        if (before["current"] == after["current"] or before["previous"] == after["previous"]
-                or after["previous"] != before["current"] or after["current"] is None):
+        if (before["current"] == after["current"]
+                or after["previous"] != before["current"] or after["current"] is None
+                or (self.component != "ext" and before["previous"] == after["previous"])):
             raise SupervisionError("invalid selection transition")
         actual = self._pair()
         intermediate = {**before, "previous": after["previous"]}
-        if actual == after:
-            expected = after
-        elif actual == before or actual == intermediate:
-            expected = before
-            if actual != before:
-                self._write_pointer("previous", before["previous"], verify)
-        else:
+        committed = actual == after
+        if not committed and actual not in (before, intermediate):
             raise SupervisionError("unexpected interrupted selection pair")
+        expected = after if committed else before
+        ext = self.component == "ext"
+        pointer_verify = verify
+        after_clear = verify
+        if ext:
+            if record["operation"] != "select" or domain["mode"] != "unregistered":
+                raise SupervisionError("invalid Ext installer selection origin")
+            observation = self._ext_transition(before, after, committed)
+            verify = self._ext_floor_check(after, verify, recovering=True)
+            after_clear = verify
+            verify = self._bound_intent(intent, record, verify)
+            pointer_verify = self._bound_ext_entry(observation, verify)
+        # Validate the public entry before even restoring the previous link.
+        if ext and not committed and before["current"] is None:
+            # The retained exact initial creator intent, unlike an empty
+            # reused root, proves the already admitted initial publication.
+            # Finish only that image; there is no prior usable entry to restore.
+            self._write_pointer("current", after["current"], pointer_verify)
+            expected, committed = after, True
+        elif not committed and actual != before:
+            self._write_pointer("previous", before["previous"], pointer_verify)
         if self._pair() != expected:
             raise SupervisionError("selection recovery readback failed")
+        if ext:
+            if committed:
+                self._publish_ext_entry(after["current"], verify, observation)
+            else:
+                pointer_verify()
+            self._verify_ext_pair(expected, verify)
+        self._clear_selection_intent(intent, verify, after_clear=after_clear)
+
+    def _clear_selection_intent(self, intent, verify, *, after_clear=None):
         verify()
         fsync_dir(self.comp_root)
+        verify()
         intent.unlink()
         fsync_dir(self.comp_root)
-        verify()
+        (after_clear or verify)()
 
     def _select(self, current: str, previous: str | None, *, verify, domain, operation="select"):
         self._intent_free()
@@ -1215,29 +1247,45 @@ class ServiceSupervisor:
             return None if version is None else {"version": version, "artifact": self._artifact(version)}
         after = self._verify_record_pair({"current": entry(current), "previous": entry(previous)})
         changes = [name for name in ("previous", "current") if before[name] != after[name]]
+        ext = self.component == "ext"
         if not changes:
+            if ext:
+                self._verify_ext_pair(after, verify)
             return
         verify()
         intent = self.comp_root / ".selection-intent.json"
-        if len(changes) == 2:
+        journal = ext or len(changes) == 2
+        after_clear = verify
+        if journal:
             if before["current"] == after["current"] or after["previous"] != before["current"]:
-                raise SupervisionError("unsupported two-link transition")
+                raise SupervisionError("unsupported selection transition")
+            if ext:
+                if operation != "select" or domain["mode"] != "unregistered":
+                    raise SupervisionError("invalid Ext installer selection origin")
+                observation = self._ext_transition(before, after, False)
+                verify = self._ext_floor_check(after, verify)
+                after_clear = verify
+                verify()
             record = {"root": str(self.comp_root), "operation": operation,
                       "before": before, "after": after, "domain": domain}
             body = json.dumps(record, sort_keys=True) + "\n"
             if len(body.encode()) > 32768:
                 raise SupervisionError("selection intent exceeds recovery bound")
             atomic_write_private(intent, body)
+            if ext:
+                verify = self._bound_intent(intent, record, verify)
             verify()
+        pointer_verify = self._bound_ext_entry(observation, verify) if ext else verify
         for name in changes:
-            self._write_pointer(name, after[name], verify)
+            self._write_pointer(name, after[name], pointer_verify)
         if self._pair() != after:
             raise SupervisionError("selection commit readback failed")
-        verify()
-        if len(changes) == 2:
-            intent.unlink()
-            fsync_dir(self.comp_root)
-        verify()
+        if ext:
+            self._publish_ext_entry(after["current"], verify, observation)
+            self._verify_ext_pair(after, verify)
+        if journal:
+            self._clear_selection_intent(intent, verify, after_clear=after_clear)
+        after_clear()
 
     def select_offline(self, version: str | None = None, *, previous=False):
         if (version is None) != previous:
@@ -1267,22 +1315,62 @@ class ServiceSupervisor:
     def _admission_stage(self):
         return self.home / ".local/share/codex/components" / ("." + self.binary_name + ".admission")
 
-    def _verify_install_owner(self):
-        # The current installer holds its existing Stage1 global transaction
-        # directory through component admission. No extra lock namespace.
+    def _verify_install_owner(self, *, recovery=False):
+        # The same installer directory excludes both ordinary admission and
+        # explicit component recovery. Recovery does not forge a Stage1
+        # committed transaction or reclaim an unresolved installer lock.
         lock = self.prefix / "bin/.codex-install.lock"
-        owned(lock, stat.S_ISDIR)
+        real_dirs(lock)
+        lock_meta = owned(lock, stat.S_ISDIR)
         owner = lock / "owner"
-        owned(owner, stat.S_ISREG, single=True)
+        owner_meta = owned(owner, stat.S_ISREG, single=True)
         fields = dict(line.split("=", 1) for line in owner.read_text().splitlines())
         pid = int(fields["pid"])
         if (pid != os.getppid() or proc_start_ticks(pid) != int(fields["start"])
                 or fields.get("boot") != Path("/proc/sys/kernel/random/boot_id").read_text().strip()):
-            raise SupervisionError("component admission requires existing live installer owner")
-        receipt = lock / "transaction"
-        owned(receipt, stat.S_ISREG, single=True)
-        if "phase=committed" not in receipt.read_text().splitlines():
-            raise SupervisionError("installer transaction not committed")
+            raise SupervisionError("component operation requires existing live installer owner")
+        if exists(self.prefix / "bin/.codex-install.recovering"):
+            raise SupervisionError("unsettled installer recovery gate")
+        if recovery:
+            if {p.name for p in lock.iterdir()} != {"owner"}:
+                raise SupervisionError("component recovery requires separate idle installer ownership")
+        else:
+            receipt = lock / "transaction"
+            owned(receipt, stat.S_ISREG, single=True)
+            if "phase=committed" not in receipt.read_text().splitlines():
+                raise SupervisionError("installer transaction not committed")
+        return identity(owned(lock.parent, stat.S_ISDIR)), identity(lock_meta), identity(owner_meta)
+
+    def recover_ext_selection(self):
+        if (self.component, self.binary_name, self.service_name) != ("ext", "codex-ext", "codex-ext"):
+            raise SupervisionError("recovery-only operation is limited to Ext")
+        if self.has_runner or self.companion_services:
+            raise SupervisionError("unsupported Ext recovery domain")
+        owner = self._verify_install_owner(recovery=True)
+        with self._activation_lock() as roots:
+            def verify_owner():
+                roots()
+                if self._verify_install_owner(recovery=True) != owner:
+                    raise SupervisionError("installer recovery owner changed")
+            with self._offline_domain(verify_owner) as (verify, domain):
+                if domain["mode"] != "unregistered":
+                    raise SupervisionError("Ext recovery requires originating unregistered domain")
+                pending = exists(self.comp_root / ".selection-intent.json")
+                if pending:
+                    self._recover_selection(verify, domain)
+                else:
+                    # A settled retry is read-only; never repair an unrelated
+                    # unjournaled public-entry mismatch or choose a version.
+                    pair = self._pair()
+                    if pair["current"] is None:
+                        raise SupervisionError("no Ext selection or pending intent")
+                    settled_verify = self._ext_floor_check(pair, verify, recovering=True)
+                    self._verify_ext_pair(pair, settled_verify)
+                    fsync_dir(self.comp_root)
+                    settled_verify()
+                verify()
+                return {"recovered": pending, "selection": self._pair(),
+                        "sequence_floor": read_floor(self.home, self.binary_name)[1]}
 
     def admit_install(self, source: Path):
         self._verify_install_owner()
@@ -1291,28 +1379,44 @@ class ServiceSupervisor:
         sync_tree(source)
         fsync_dir(source.parent)
         floor_path, _ = read_floor(self.home, self.binary_name)
-        real_dirs(floor_path.parent, create=True)
-        real_dirs(self.comp_root.parent, create=True)
+        intent = self.comp_root / ".selection-intent.json"
+        pending_ext = self.component == "ext" and exists(intent)
         creator = False
-        try:
-            self.comp_root.mkdir(mode=0o700)
-            fsync_dir(self.comp_root.parent)
-            creator = True
-        except FileExistsError:
-            pass
-        with self._activation_lock(installer=True) as roots:
-            self._verify_install_owner()
+        # Ordinary exact retry may observe a pending Ext transaction, but
+        # must not recreate a missing lock or directory in its origin.
+        if not pending_ext:
+            real_dirs(floor_path.parent, create=True)
+            real_dirs(self.comp_root.parent, create=True)
+            try:
+                self.comp_root.mkdir(mode=0o700)
+                fsync_dir(self.comp_root.parent)
+                creator = True
+            except FileExistsError:
+                pass
+        with self._activation_lock(installer=not pending_ext) as roots:
+            owner = self._verify_install_owner()
             registry = self._registry()
             plan = self._check_group(registry)
             def verify():
                 roots()
-                self._verify_install_owner()
+                if self._verify_install_owner() != owner:
+                    raise SupervisionError("installer admission owner changed")
                 actual = self._registry()
                 if actual != registry or self._check_group(actual) != plan:
                     raise SupervisionError("admission registration/config scope changed")
             verify()
             stage = self._admission_stage()
             floor_path, floor = read_floor(self.home, self.binary_name)
+            if self.component == "ext" and exists(intent):
+                record = self._read_selection_intent(intent)
+                if (record["operation"] != "select" or seq > floor
+                        or record["after"]["current"] != {"version": version, "artifact": exact}
+                        or self._artifact(version) != exact):
+                    raise SupervisionError("Ext selection pending; explicit recovery required")
+                verify()
+                return {"admitted": True, "selected": False, "activation_state": "pending_activation",
+                        "service": self.service_name, "generation": version, "sequence": seq,
+                        "enrollment_mode": "none"}
             if seq < floor:
                 raise SupervisionError(f"sequence rollback rejected (got {seq}, installed {floor})")
             if exists(stage) and artifact_identity(self.home, stage, self.component, self.binary_name) != exact:
@@ -1323,27 +1427,7 @@ class ServiceSupervisor:
             # entire finite public inventory, not claimed sequence headers.
             real_dirs(self.generations_dir, create=True)
             final = self.generation_dir(version)
-            public = sorted(p.name for p in self.generations_dir.iterdir()
-                            if not p.name.startswith("."))
-            proven = {}
-            by_sequence = {}
-            reattest = []
-            for name in public:
-                directory = self.generation_dir(name)
-                owned(directory, stat.S_ISDIR)
-                try:
-                    old = self._artifact(name)
-                except (SupervisionError, FileNotFoundError):
-                    old = self._artifact(name, archive_source=source / "signed" /
-                                         f"{self.binary_name}-aarch64-linux-android.tar.gz")
-                    if old != exact:
-                        raise SupervisionError("ambiguous legacy artifact provenance")
-                    reattest.append(name)
-                number = old["sequence"]
-                if number in by_sequence and by_sequence[number] != old:
-                    raise SupervisionError("conflicting public sequence identities")
-                by_sequence[number] = old
-                proven[name] = old
+            public, proven, by_sequence, reattest = self._public_inventory(source=source, exact=exact)
             referenced = {self._strict_link(self.comp_root / name) for name in ("current", "previous")}
             referenced.discard(None)
             if not referenced <= proven.keys():
@@ -1461,8 +1545,6 @@ class ServiceSupervisor:
                     self._select(version, current if current != version else (
                         pair["previous"] and pair["previous"]["version"]),
                         verify=verify_selection, domain=domain)
-                    if self.component == "ext":
-                        self._publish_ext_entry(final, verify, ext_observation)
                     selected = True
             verify()
             return {"admitted": True, "selected": selected,
@@ -1471,6 +1553,33 @@ class ServiceSupervisor:
                     "sequence": seq,
                     "enrollment_mode": (plan["configs"].get(self.service_name.removesuffix("-mcp"))
                                         or ("none", None))[0]}
+
+    def _public_inventory(self, *, source=None, exact=None):
+        real_dirs(self.generations_dir)
+        public = sorted(p.name for p in self.generations_dir.iterdir()
+                        if not p.name.startswith("."))
+        proven = {}
+        by_sequence = {}
+        reattest = []
+        for name in public:
+            directory = self.generation_dir(name)
+            owned(directory, stat.S_ISDIR)
+            try:
+                old = self._artifact(name)
+            except (SupervisionError, FileNotFoundError):
+                if source is None:
+                    raise
+                old = self._artifact(name, archive_source=source / "signed" /
+                                     f"{self.binary_name}-aarch64-linux-android.tar.gz")
+                if old != exact:
+                    raise SupervisionError("ambiguous legacy artifact provenance")
+                reattest.append(name)
+            number = old["sequence"]
+            if number in by_sequence and by_sequence[number] != old:
+                raise SupervisionError("conflicting public sequence identities")
+            by_sequence[number] = old
+            proven[name] = old
+        return public, proven, by_sequence, reattest
 
     def _retain_archive(self, final, source, exact):
         name = f"{self.binary_name}-aarch64-linux-android.tar.gz"
@@ -1489,13 +1598,41 @@ class ServiceSupervisor:
         rename_noreplace(tmp, archive)
         fsync_dir(archive.parent)
 
+    def _bound_intent(self, intent, record, verify):
+        inode = identity(owned(intent, stat.S_ISREG, single=True))
+        def check():
+            verify()
+            if (identity(owned(intent, stat.S_ISREG, single=True)) != inode
+                    or self._read_selection_intent(intent) != record):
+                raise SupervisionError("Ext selection intent changed")
+        check()
+        return check
+
+    def _bound_ext_entry(self, observation, verify):
+        def check():
+            verify()
+            if self._ext_entry_observation() != observation:
+                raise SupervisionError("Ext public entry changed before selection effect")
+        check()
+        return check
+
     def _ext_entry_observation(self):
         public = self.prefix / "bin/codex-ext"
         alias = self.prefix / "bin/cdx"
+        real_dirs(public.parent)
+        owned(public.parent, stat.S_ISDIR)
         entry = None
         if exists(public):
             meta = owned(public, stat.S_ISREG, single=True)
-            entry = (identity(meta), sha256_file(public))
+            if not meta.st_mode & stat.S_IXUSR or meta.st_mode & (stat.S_ISUID | stat.S_ISGID):
+                raise SupervisionError("invalid Ext public executable mode")
+            digest = sha256_file(public)
+            after = owned(public, stat.S_ISREG, single=True)
+            def stamp(m):
+                return identity(m), m.st_mode, m.st_size, m.st_mtime_ns, m.st_ctime_ns
+            if stamp(meta) != stamp(after):
+                raise SupervisionError("Ext public executable changed during observation")
+            entry = (identity(meta), digest, meta.st_mode)
         alias_id = None
         if exists(alias):
             meta = alias.lstat()
@@ -1505,27 +1642,113 @@ class ServiceSupervisor:
             alias_id = identity(meta)
         return entry, alias_id
 
-    def _publish_ext_entry(self, final, verify, observation):
+    @staticmethod
+    def _ext_digest(pair):
+        return pair["current"] and pair["current"]["artifact"]["binary"]
+
+    def _ext_floor_check(self, after, verify, *, recovering=False):
+        target = after["current"]["artifact"]["sequence"]
+        path, floor = read_floor(self.home, self.binary_name)
+        if floor < target or (not recovering and floor != target):
+            raise SupervisionError("Ext selection intent differs from durable floor")
+        floor_id = identity(owned(path, stat.S_ISREG, single=True))
+        if recovering:
+            # A higher public generation must never be ignored just because
+            # the retained intent's target equals the recorded floor. Older
+            # writers may have staged higher exact signed evidence; no floor
+            # is repaired or lowered by this recovery-only operation.
+            public, _, evidence, _ = self._public_inventory()
+            stage = self._admission_stage()
+            staged = artifact_identity(self.home, stage, self.component, self.binary_name) if exists(stage) else None
+            if any(seq > floor for seq in evidence):
+                raise SupervisionError("public Ext artifact exceeds durable floor")
+            if staged is not None:
+                if staged["sequence"] != floor or (floor in evidence and evidence[floor] != staged):
+                    raise SupervisionError("ambiguous private Ext floor reservation")
+            if floor not in evidence and staged is None:
+                raise SupervisionError("unproved Ext floor")
+        def check():
+            verify()
+            if (read_floor(self.home, self.binary_name)[1] != floor
+                    or identity(owned(path, stat.S_ISREG, single=True)) != floor_id):
+                raise SupervisionError("Ext durable floor changed during recovery")
+            if recovering and (sorted(p.name for p in self.generations_dir.iterdir()
+                                      if not p.name.startswith(".")) != public
+                               or exists(stage) != (staged is not None)):
+                raise SupervisionError("Ext floor evidence scope changed during recovery")
+        check()
+        return check
+
+    def _ext_transition(self, before, after, committed):
+        observation = self._ext_entry_observation()
+        entry, alias = observation
+        digest = entry and entry[1]
+        old, new = self._ext_digest(before), self._ext_digest(after)
+        sequence = after["current"]["artifact"]["sequence"]
+        if any(e["artifact"]["sequence"] >= sequence for e in before.values() if e is not None):
+            raise SupervisionError("invalid non-increasing Ext installer selection")
+        # Existing installations must retain their original valid cdx alias.
+        # Only a genuine first publication can have a missing alias; its
+        # actual legal sequence is absent/absent -> new/absent -> new/alias.
+        if old is None:
+            legal = ((digest is None and alias is None)
+                     or (committed and digest == new))
+        else:
+            legal = alias is not None and (digest == old or (committed and digest == new))
+        if not legal:
+            raise SupervisionError("ambiguous Ext public entry for selection intent")
+        return observation
+
+    def _verify_ext_pair(self, pair, verify):
         verify()
+        observation = self._ext_entry_observation()
+        entry, alias = observation
+        if (entry and entry[1]) != self._ext_digest(pair) or (entry is None) != (alias is None):
+            raise SupervisionError("Ext selected pair and public entry differ")
         public = self.prefix / "bin/codex-ext"
-        temp = public.with_name(f".codex-ext.tmp.{os.getpid()}.{time.time_ns()}")
-        with temp.open("xb") as out, (final / self.binary_name).open("rb") as src:
-            shutil.copyfileobj(src, out)
-            os.fchmod(out.fileno(), 0o755)
-            out.flush()
-            os.fsync(out.fileno())
+        if entry:
+            with public.open("rb") as f:
+                if identity(os.fstat(f.fileno())) != entry[0]:
+                    raise SupervisionError("Ext public executable identity changed")
+                os.fsync(f.fileno())
+        fsync_dir(public.parent)
+        if self._ext_entry_observation() != observation or self._pair() != pair:
+            raise SupervisionError("Ext public entry or selection readback changed")
         verify()
+
+    def _publish_ext_entry(self, target, verify, observation):
+        verify()
+        if self._artifact(target["version"]) != target["artifact"]:
+            raise SupervisionError("Ext intended signed artifact changed")
+        public = self.prefix / "bin/codex-ext"
+        alias = public.with_name("cdx")
+        digest = target["artifact"]["binary"]
         if self._ext_entry_observation() != observation:
             raise SupervisionError("codex-ext public entry changed before publication")
-        os.replace(temp, public)
-        fsync_dir(public.parent)
-        if sha256_file(public) != sha256_file(final / self.binary_name):
-            raise SupervisionError("codex-ext public entry readback mismatch")
-        alias = public.with_name("cdx")
-        if not exists(alias):
+        entry, alias_id = observation
+        if entry is None or entry[1] != digest:
+            temp = public.with_name(f".codex-ext.tmp.{os.getpid()}.{time.time_ns()}")
+            with temp.open("xb") as out, self.generation_binary(target["version"]).open("rb") as src:
+                shutil.copyfileobj(src, out)
+                os.fchmod(out.fileno(), 0o755)
+                out.flush()
+                os.fsync(out.fileno())
+            verify()
+            if sha256_file(temp) != digest or self._ext_entry_observation() != observation:
+                raise SupervisionError("codex-ext staged bytes or public entry changed")
+            os.replace(temp, public)
+            fsync_dir(public.parent)
+            entry, actual_alias = self._ext_entry_observation()
+            if entry is None or entry[1] != digest or actual_alias != alias_id:
+                raise SupervisionError("codex-ext public entry readback mismatch")
+        verify()
+        if self._ext_entry_observation() != (entry, alias_id):
+            raise SupervisionError("codex-ext entry changed before alias publication")
+        if alias_id is None:
             os.symlink("codex-ext", alias)
             fsync_dir(alias.parent)
-        if not alias.is_symlink() or os.readlink(alias) != "codex-ext":
+            alias_id = identity(alias.lstat())
+        if self._ext_entry_observation() != (entry, alias_id):
             raise SupervisionError("cdx entry readback mismatch")
         verify()
 
@@ -2056,6 +2279,7 @@ def main(argv: list[str] | None = None) -> int:
     p_offline.add_argument("--previous", action="store_true")
     p_admit = sub.add_parser("admit-install", help="finalize authenticated installer component admission")
     p_admit.add_argument("source", type=Path)
+    sub.add_parser("recover-ext-selection", help="installer-owned explicit Ext intent recovery only")
     for command in (p_act, p_rb):
         command.add_argument("--busy-check-cmd", default=None)
         command.add_argument("--readiness-cmd", default=None)
@@ -2081,6 +2305,8 @@ def main(argv: list[str] | None = None) -> int:
             res = sup.select_offline(args.version, previous=args.previous)
         elif args.cmd == "admit-install":
             res = sup.admit_install(args.source)
+        elif args.cmd == "recover-ext-selection":
+            res = sup.recover_ext_selection()
         elif args.cmd == "enroll":
             env_map = {}
             for item in args.env:

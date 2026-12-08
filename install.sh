@@ -54,7 +54,10 @@ Options:
   --no-setup         Skip interactive setup prompts after installation
   --login-method <device|browser|api-key|skip>
                      Select Codex login method during setup (device = --device-auth)
-  --recover          Reconcile a verified interrupted install (no updater replay)
+  --recover          Reconcile a verified interrupted Wrapper install (no updater replay)
+  --recover-ext-selection
+                     Recover only the retained Ext selection/public-entry intent
+                     from a reviewed checkout (only --prefix may accompany it)
   -h, --help         Show this help text
 
 Source resolution when --binary, --build, and --release are omitted:
@@ -678,6 +681,7 @@ verified_active_pubkey=''
 upstream_version=''
 skip_upstream=0
 recover_only=0
+recover_ext_only=0
 all_components=0
 wrapper_only=0
 selected_components=''
@@ -761,6 +765,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --recover)
       recover_only=1
+      shift
+      ;;
+    --recover-ext-selection)
+      recover_ext_only=1
       shift
       ;;
     --skip-upstream)
@@ -948,22 +956,29 @@ dest_dir="$prefix/bin"
 dest_bin="$dest_dir/codex"
 install_lock="$dest_dir/.codex-install.lock"
 recovery_gate="$dest_dir/.codex-install.recovering"
-if [ "$recover_only" -eq 1 ]; then
+if [ "$recover_only" -eq 1 ] || [ "$recover_ext_only" -eq 1 ]; then
+  if [ "$recover_only" -eq 1 ] && [ "$recover_ext_only" -eq 1 ]; then
+    fail 'Wrapper and Ext recovery operations are separate'
+  fi
   if [ -n "$source_mode" ] || [ -n "$upstream_version" ] || [ "$skip_upstream" -ne 0 ] ||
      [ -n "$verify_key" ] || [ -n "$key_sha256" ] || [ "$require_signed" -ne 0 ] ||
      [ "$all_components" -ne 0 ] || [ "$wrapper_only" -ne 0 ] || [ -n "$selected_components" ] ||
      [ "$no_services" -ne 0 ] || [ "$setup_mode" != 'auto' ] || [ "$setup_only" -ne 0 ] ||
      [ -n "$login_method" ]; then
-    fail '--recover may only be combined with --prefix'
+    if [ "$recover_only" -eq 1 ]; then fail '--recover may only be combined with --prefix'; fi
+    fail '--recover-ext-selection may only be combined with --prefix'
   fi
   [ -d "$dest_dir" ] || fail "install directory does not exist: $dest_dir"
-  if [ -e "$install_lock" ] || [ -L "$install_lock" ]; then
-    recover_install_lock
-  else
-    [ ! -e "$recovery_gate" ] || fail 'unsettled recovery gate; manual review required'
-    note 'no unfinished installer transaction'
+  if [ "$recover_only" -eq 1 ]; then
+    if [ -e "$install_lock" ] || [ -L "$install_lock" ]; then
+      recover_install_lock
+    else
+      [ ! -e "$recovery_gate" ] || fail 'unsettled recovery gate; manual review required'
+      note 'no unfinished installer transaction'
+    fi
+    exit 0
   fi
-  exit 0
+  [ "$repo" = "$DEFAULT_REPO" ] || fail 'recovery may only be combined with --prefix'
 fi
 
 if [ "$require_signed" -eq 1 ] && [ "$source_mode" != release ]; then
@@ -1023,6 +1038,33 @@ find_runit_service_script() {
   fi
   return 1
 }
+
+# Both paths use the existing global installer lock, not a second journal.
+acquire_install_owner() {
+  [ ! -e "$recovery_gate" ] && [ ! -L "$recovery_gate" ] ||
+    fail "unsettled installer recovery: $recovery_gate"
+  if ! mkdir "$install_lock" 2>/dev/null; then
+    fail "installation already in progress or unowned lock: $install_lock (run --recover after inspection)"
+  fi
+  lock_owned=1
+  owner_pid=$$
+  install_record_owner
+}
+
+if [ "$recover_ext_only" -eq 1 ]; then
+  rc_py=$(find_tool python3 || :)
+  rc_helper=$(find_runit_service_script || :)
+  [ -n "$rc_py" ] && [ -n "$rc_helper" ] ||
+    fail 'Ext recovery requires the compatible reviewed checkout helper'
+  acquire_install_owner
+  # Direct synchronous child of this owner. No Wrapper transaction, download,
+  # install/update, setup, service operation or caller-selected generation.
+  "$rc_py" "$rc_helper" --home "$HOME" --prefix "$prefix" --component ext \
+    --binary codex-ext --service codex-ext recover-ext-selection ||
+    fail 'Ext selection recovery refused; inspect retained evidence'
+  note 'Ext selection recovery checked; no service or live activation receipt'
+  exit 0
+fi
 
 component_specs() {
   c_tag=$1 c_version=0.1.0
@@ -1794,15 +1836,7 @@ if [ "$skip_upstream" -eq 0 ]; then
 fi
 
 mkdir -p "$dest_dir"
-if [ -e "$recovery_gate" ] || [ -L "$recovery_gate" ]; then
-  fail "unsettled installer recovery: $recovery_gate"
-fi
-if ! mkdir "$install_lock" 2>/dev/null; then
-  fail "installation already in progress or unowned lock: $install_lock (run --recover after inspection)"
-fi
-lock_owned=1
-owner_pid=$$
-install_record_owner
+acquire_install_owner
 install_format=codex-install-v2
 signed_sequence=${verified_release_sequence:-none}
 signed_key_sha=none

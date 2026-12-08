@@ -1122,6 +1122,501 @@ raise SystemExit(m.main(sys.argv[2:]))
                 capture_output=True,text=True,timeout=45)
         return release,run,component_root,floor
 
+    def _ext_pair_fixture(self):
+        import sys
+        release,run,root,floor=self._s13_release_fixture()
+        driver=self.root/"python-fault.py"
+        body=driver.read_text()
+        body=body.replace("'admit-install' not in sys.argv",
+                          "not any(op in sys.argv for op in ('admit-install','recover-ext-selection'))")
+        anchor="raise SystemExit(m.main(sys.argv[2:]))"
+        assert body.count(anchor)==1
+        driver.write_text(body.replace(anchor,f"""# Actual CLI/installer with fault injection at the selected filesystem operation.
+root=m.Path({str(root)!r})
+intent=root/'.selection-intent.json'
+public=m.Path({str(self.prefix/"bin/codex-ext")!r})
+alias=public.with_name('cdx')
+pointer=m.ServiceSupervisor._write_pointer
+entry=m.ServiceSupervisor._publish_ext_entry
+atomic=m.atomic_write_private
+fsync=m.fsync_dir
+file_sync=m.os.fsync
+replace=m.os.replace
+symlink=m.os.symlink
+unlink=m.Path.unlink
+phase=''
+def hit(name):
+ if fault==name:
+  print('fixture Ext fault '+name,file=sys.stderr,flush=True)
+  os._exit(37)
+def ext_write(path,body,*a,**k):
+ global phase
+ if path==intent:
+  hit('before-intent')
+  phase='intent'
+ out=atomic(path,body,*a,**k)
+ if path==intent:
+  hit('after-intent')
+  phase=''
+ return out
+def ptr(self,name,value,verify):
+ global phase
+ hit('before-'+name)
+ phase=name
+ out=pointer(self,name,value,verify)
+ hit('after-'+name)
+ phase=''
+ return out
+def publish_entry(self,target,verify,observation):
+ hit('before-prefix')
+ return entry(self,target,verify,observation)
+def rep(src,dst,*a,**k):
+ global phase
+ if m.Path(dst)==public:
+  hit('before-public')
+  out=replace(src,dst,*a,**k)
+  phase='public'
+  hit('after-public')
+  return out
+ return replace(src,dst,*a,**k)
+def sl(src,dst,*a,**k):
+ global phase
+ if m.Path(dst)==alias:
+  hit('before-alias')
+  out=symlink(src,dst,*a,**k)
+  phase='alias'
+  hit('after-alias')
+  return out
+ return symlink(src,dst,*a,**k)
+def remove(path,*a,**k):
+ global phase
+ if path==intent:
+  hit('before-clear')
+  out=unlink(path,*a,**k)
+  phase='clear'
+  hit('after-clear')
+  return out
+ return unlink(path,*a,**k)
+def sync_file(fd):
+ try:path=m.Path(os.readlink('/proc/self/fd/'+str(fd)))
+ except OSError:path=None
+ is_public_temp=path is not None and path.parent==public.parent and path.name.startswith('.codex-ext.tmp.')
+ if is_public_temp:
+  hit('before-public-file-sync')
+  if fault=='sync-public-file':raise OSError('fixture Ext fault sync-public-file')
+ out=file_sync(fd)
+ if is_public_temp:hit('after-public-file-sync')
+ return out
+def sync_dir(path):
+ global phase
+ active=(phase in ('intent','previous','current','clear') and path==root
+         or phase in ('public','alias') and path==public.parent)
+ if active and fault=='sync-'+phase:
+  raise OSError('fixture Ext fault sync-'+phase)
+ out=fsync(path)
+ if active:
+  hit('after-'+phase+'-sync')
+  if phase in ('public','alias','clear'):phase=''
+ return out
+m.atomic_write_private=ext_write
+m.ServiceSupervisor._write_pointer=ptr
+m.ServiceSupervisor._publish_ext_entry=publish_entry
+m.os.replace=rep
+m.os.symlink=sl
+m.Path.unlink=remove
+m.fsync_dir=sync_dir
+m.os.fsync=sync_file
+if fault=='hold-owner':
+ import time
+ marker=m.Path({str(self.root/"ext-owner-held")!r})
+ marker.touch()
+ deadline=time.monotonic()+15
+ while not marker.with_name('ext-owner-release').exists():
+  if time.monotonic()>deadline:raise RuntimeError('fixture owner wait expired')
+  time.sleep(.05)
+ os._exit(37)
+"""+anchor))
+        def recover(*,fault="",extra=(),installer=INSTALL):
+            return subprocess.run(["sh",str(installer),"--prefix",str(self.prefix),
+                "--recover-ext-selection",*extra],env={**self.env,"S13_COMPONENT_FAULT":fault},
+                capture_output=True,text=True,timeout=45)
+        def helper(*args):
+            return subprocess.run([sys.executable,str(INSTALL.parent/"scripts/runit_service.py"),
+                "--home",str(self.home),"--prefix",str(self.prefix),"--component","ext",
+                "--binary","codex-ext","--service","codex-ext",*args],
+                env=self.env,capture_output=True,text=True,timeout=15)
+        return release,run,recover,helper,root,floor
+
+    @staticmethod
+    def _ext_pair(root):
+        return tuple(os.readlink(root/n) if (root/n).is_symlink() else None
+                     for n in ("current","previous"))
+
+    def _ext_snapshot(self,root,floor):
+        paths=[root/"current",root/"previous",root/".selection-intent.json",
+               self.prefix/"bin/codex-ext",self.prefix/"bin/cdx",floor]
+        return [(p.lstat().st_ino,p.lstat().st_mode,os.readlink(p) if p.is_symlink() else p.read_bytes())
+                if os.path.lexists(p) else None for p in paths]
+
+    def _ext_upgrade_setup(self):
+        release,run,recover,helper,root,floor=self._ext_pair_fixture()
+        release(10,"a");r=run();self.assertEqual(r.returncode,0,r.stderr)
+        old=release(11,"b");r=run();self.assertEqual(r.returncode,0,r.stderr)
+        new=release(12,"c")
+        return release,run,recover,helper,root,floor,old,new
+
+    def _ext_assert_complete(self,root,floor,pair,digest_bytes,sequence):
+        self.assertEqual(self._ext_pair(root),pair)
+        self.assertEqual((self.prefix/"bin/codex-ext").read_bytes(),digest_bytes)
+        self.assertEqual(os.readlink(self.prefix/"bin/cdx"),"codex-ext")
+        self.assertEqual(floor.read_text(),str(sequence)+"\n")
+        self.assertFalse((root/".selection-intent.json").exists())
+        self.assertFalse(self.has_lock())
+
+    def _ext_pair_upgrade_boundaries(self,faults):
+        release,run,recover,helper,root,floor,old,new=self._ext_upgrade_setup()
+        before=self._ext_pair(root);after=("generations/0.1.0-cccccccc",before[0])
+        entry=self.prefix/"bin/codex-ext";alias=self.prefix/"bin/cdx"
+        alias_id=alias.lstat().st_ino
+        intent=root/".selection-intent.json"
+        # Reconstruct the same verified old pair between independent trials in
+        # this disposable unregistered fixture only. Never a product rollback.
+        pre=("after-intent","sync-intent","after-intent-sync","before-previous",
+             "after-previous","sync-previous","after-previous-sync","before-current")
+        cleared=("after-clear","sync-clear","after-clear-sync")
+        for fault in faults:
+            with self.subTest(fault=fault):
+                self.assertFalse(intent.exists())
+                for name,target in zip(("current","previous"),before):
+                    p=root/name;p.unlink();p.symlink_to(target)
+                entry.write_bytes(old);entry.chmod(0o755)
+                old_id=entry.stat().st_ino
+                r=run(fault=fault)
+                self.assertNotEqual(r.returncode,0,r.stderr)
+                self.assertIn("fixture Ext fault "+fault,r.stderr)
+                self.assertEqual(floor.read_text(),"12\n")
+                self.assertEqual(alias.lstat().st_ino,alias_id)
+                if fault in pre:
+                    self.assertTrue(intent.exists())
+                    self.assertEqual(entry.read_bytes(),old)
+                if fault not in ("before-intent",*cleared):
+                    self.assertTrue(intent.is_file())
+                    snapshot=self._ext_snapshot(root,floor)
+                    self.assertNotEqual(helper("status").returncode,0)
+                    self.assertEqual(self._ext_snapshot(root,floor),snapshot)
+                x=recover();self.assertEqual(x.returncode,0,x.stderr)
+                want=before if fault in ("before-intent",*pre) else after
+                self._ext_assert_complete(root,floor,want,old if want==before else new,12)
+                if want==before:self.assertEqual(entry.stat().st_ino,old_id)
+                self.assertEqual(alias.lstat().st_ino,alias_id)
+                complete=self._ext_snapshot(root,floor)
+                x=recover();self.assertEqual(x.returncode,0,x.stderr)
+                self.assertIn('"recovered": false',x.stdout)
+                self.assertEqual(self._ext_snapshot(root,floor),complete)
+                print("Ext upgrade fault",fault,"->",want,"durable floor12, exact alias, settled noop",flush=True)
+        r=run();self.assertEqual(r.returncode,0,r.stderr)
+        self._ext_assert_complete(root,floor,after,new,12)
+
+    def test_v12_ext_upgrade_intent_boundaries(self):
+        self._ext_pair_upgrade_boundaries(("before-intent","sync-intent",
+             "after-intent-sync","after-intent"))
+
+    def test_v12_ext_upgrade_previous_boundaries(self):
+        self._ext_pair_upgrade_boundaries(("before-previous","sync-previous",
+             "after-previous-sync","after-previous","before-current"))
+
+    def test_v12_ext_upgrade_current_boundaries(self):
+        self._ext_pair_upgrade_boundaries(("sync-current","after-current-sync",
+             "after-current","before-prefix"))
+
+    def test_v12_ext_upgrade_public_file_boundaries(self):
+        self._ext_pair_upgrade_boundaries(("before-public-file-sync","sync-public-file",
+             "after-public-file-sync","before-public"))
+
+    def test_v12_ext_upgrade_public_dir_boundaries(self):
+        self._ext_pair_upgrade_boundaries(("after-public","sync-public","after-public-sync"))
+
+    def test_v12_ext_upgrade_clear_boundaries(self):
+        self._ext_pair_upgrade_boundaries(("before-clear","after-clear","sync-clear","after-clear-sync"))
+
+    def _ext_first_publication_boundaries(self,faults):
+        release,run,recover,helper,root,floor=self._ext_pair_fixture()
+        new=release(10,"a")
+        entry=self.prefix/"bin/codex-ext";alias=self.prefix/"bin/cdx"
+        after=("generations/0.1.0-aaaaaaaa",None)
+        for index,fault in enumerate(faults):
+            with self.subTest(fault=fault):
+                # Fresh genuinely creator-owned namespace for each trial.
+                self.assertFalse(root.exists())
+                self.assertFalse(os.path.lexists(entry));self.assertFalse(os.path.lexists(alias))
+                r=run(fault=fault);self.assertNotEqual(r.returncode,0,r.stderr)
+                self.assertIn("fixture Ext fault "+fault,r.stderr)
+                intent=root/".selection-intent.json"
+                if fault not in ("after-clear","sync-clear","after-clear-sync"):
+                    self.assertTrue(intent.exists())
+                self.assertEqual(floor.read_text(),"10\n")
+                x=recover();self.assertEqual(x.returncode,0,x.stderr)
+                self._ext_assert_complete(root,floor,after,new,10)
+                complete=self._ext_snapshot(root,floor)
+                x=recover();self.assertEqual(x.returncode,0,x.stderr)
+                self.assertIn('"recovered": false',x.stdout)
+                self.assertEqual(self._ext_snapshot(root,floor),complete)
+                print("Ext initial fault",fault,"-> exact first publication, durable floor10, settled noop",flush=True)
+                # Preserve old fixture evidence outside the product namespace.
+                archive=self.root/("initial-ext-trial-"+str(index));archive.mkdir()
+                root.rename(archive/"ext");floor.rename(archive/"floor")
+                entry.rename(archive/"codex-ext");alias.rename(archive/"cdx")
+
+    def test_v12_ext_initial_intent_boundaries(self):
+        self._ext_first_publication_boundaries(("sync-intent","after-intent-sync",
+             "after-intent","before-current"))
+
+    def test_v12_ext_initial_current_boundaries(self):
+        self._ext_first_publication_boundaries(("sync-current","after-current-sync",
+             "after-current","before-prefix"))
+
+    def test_v12_ext_initial_public_file_boundaries(self):
+        self._ext_first_publication_boundaries(("before-public-file-sync","sync-public-file",
+             "after-public-file-sync","before-public"))
+
+    def test_v12_ext_initial_public_dir_boundaries(self):
+        self._ext_first_publication_boundaries(("after-public","sync-public","after-public-sync"))
+
+    def test_v12_ext_initial_alias_boundaries(self):
+        self._ext_first_publication_boundaries(("before-alias","after-alias",
+             "sync-alias","after-alias-sync"))
+
+    def test_v12_ext_initial_clear_boundaries(self):
+        self._ext_first_publication_boundaries(("before-clear","after-clear","sync-clear","after-clear-sync"))
+
+    def test_v12_ext_initial_without_intent_refuses(self):
+        release,run,recover,helper,root,floor=self._ext_pair_fixture()
+        release(10,"a")
+        r=run(fault="before-intent")
+        self.assertNotEqual(r.returncode,0,r.stderr)
+        self.assertIn("fixture Ext fault before-intent",r.stderr)
+        self.assertFalse((root/".selection-intent.json").exists())
+        self.assertEqual(self._ext_pair(root),(None,None))
+        self.assertEqual(floor.read_text(),"10\n")
+        snap=self._ext_snapshot(root,floor)
+        r=recover();self.assertNotEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self._ext_snapshot(root,floor),snap)
+        r=run();self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn("selection pending",r.stdout)
+        self.assertEqual(self._ext_pair(root),(None,None))
+        self.assertFalse((self.prefix/"bin/codex-ext").exists())
+        self.assertFalse(os.path.lexists(self.prefix/"bin/cdx"))
+        print("Ext no creator intent: empty reused root remains staged; no adoption",flush=True)
+
+    def test_v12_ext_initial_origin_and_entry_refuses(self):
+        release,run,recover,helper,root,floor=self._ext_pair_fixture()
+        new=release(10,"a")
+        r=run(fault="after-intent");self.assertNotEqual(r.returncode,0,r.stderr)
+        self.assertIn("fixture Ext fault after-intent",r.stderr)
+        intent=root/".selection-intent.json"
+        self.assertTrue(intent.is_file())
+        self.assertEqual(self._ext_pair(root),(None,None))
+        entry=self.prefix/"bin/codex-ext";alias=self.prefix/"bin/cdx"
+        self.assertFalse(os.path.lexists(entry));self.assertFalse(os.path.lexists(alias))
+        def refuse(label):
+            before=self._ext_snapshot(root,floor)
+            x=recover();self.assertNotEqual(x.returncode,0,x.stderr)
+            self.assertEqual(self._ext_snapshot(root,floor),before)
+            print("Ext initial refusal",label,x.stderr.strip(),flush=True)
+        alias.symlink_to("codex-ext")
+        try:refuse("alias exists before current and prefix")
+        finally:alias.unlink()
+        entry.write_bytes(new);entry.chmod(0o755)
+        try:refuse("even intended signed prefix before initial current commit")
+        finally:entry.unlink()
+        canonical=root/".activation.lock";old=root/".fixture-original-lock"
+        canonical.rename(old);canonical.touch(mode=0o600)
+        try:refuse("different creator root lock")
+        finally:canonical.unlink();old.rename(canonical)
+        x=recover();self.assertEqual(x.returncode,0,x.stderr)
+        self._ext_assert_complete(root,floor,("generations/0.1.0-aaaaaaaa",None),new,10)
+
+    def _ext_pending_setup(self):
+        import fcntl,json
+        release,run,recover,helper,root,floor,old,new=self._ext_upgrade_setup()
+        before=self._ext_pair(root);after=("generations/0.1.0-cccccccc",before[0])
+        entry=self.prefix/"bin/codex-ext";alias=self.prefix/"bin/cdx"
+        intent=root/".selection-intent.json"
+        failed=run(fault="before-current");self.assertNotEqual(failed.returncode,0)
+        self.assertIn("fixture Ext fault before-current",failed.stderr)
+        raw=intent.read_bytes();record=json.loads(raw)
+        signed_release=self.root/"release-s13/codex-ext"
+        exact_release={p.name:p.read_bytes() for p in signed_release.iterdir() if p.is_file()}
+        # All negative trials preserve the exact currently observed evidence.
+        def refuse(label,fn=recover):
+            snap=self._ext_snapshot(root,floor)
+            r=fn();self.assertNotEqual(r.returncode,0,(label,r.stdout,r.stderr))
+            self.assertEqual(self._ext_snapshot(root,floor),snap,label)
+            print("Ext recovery refusal",label," | ".join(r.stderr.strip().splitlines()),flush=True)
+        return release,run,recover,helper,root,floor,old,new,before,after,entry,alias,intent,raw,record,signed_release,exact_release,refuse
+
+    def test_v12_ext_recovery_negative_owner_origin(self):
+        import fcntl,json
+        (release,run,recover,helper,root,floor,old,new,before,after,entry,alias,
+         intent,raw,record,signed_release,exact_release,refuse)=self._ext_pending_setup()
+        refuse("direct helper without installer owner",lambda:helper("recover-ext-selection"))
+        refuse("arbitrary offline rollback",lambda:helper("select-offline","--previous"))
+        refuse("arbitrary offline target",lambda:helper("select-offline","0.1.0-cccccccc"))
+        refuse("recovery with caller target",lambda:recover(extra=("--version","0.1.0")))
+        refuse("Stage1 recovery combined",lambda:recover(extra=("--recover",)))
+        remote=self.root/"ext-recovery-without-helper.sh";shutil.copyfile(INSTALL,remote)
+        refuse("missing reviewed helper",lambda:recover(installer=remote))
+        lock=self.prefix/"bin/.codex-install.lock"
+        lock.mkdir(mode=0o700)
+        try:refuse("held or unowned installer lock")
+        finally:lock.rmdir()
+        snap=self._ext_snapshot(root,floor)
+        owner=subprocess.Popen(["sh",str(INSTALL),"--prefix",str(self.prefix),
+            "--recover-ext-selection"],env={**self.env,"S13_COMPONENT_FAULT":"hold-owner"},
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            deadline=time.monotonic()+10
+            while not (self.root/"ext-owner-held").exists():
+                self.assertIsNone(owner.poll())
+                self.assertLess(time.monotonic(),deadline)
+                time.sleep(.05)
+            self.assertTrue((lock/"owner").is_file())
+            refuse("actual live recovery installer owner")
+        finally:
+            (self.root/"ext-owner-release").touch()
+            output=owner.communicate(timeout=20)
+        self.assertNotEqual(owner.returncode,0,output)
+        self.assertFalse(self.has_lock())
+        self.assertEqual(self._ext_snapshot(root,floor),snap)
+        with (root/".activation.lock").open("r+b") as fd:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            refuse("held canonical root lock")
+        for invalid in (b"{",raw.replace(b'"operation": "select"',b'"operation": "rollback"'),
+                        json.dumps({**record,"root":"/foreign"}).encode(),
+                        json.dumps({k:v for k,v in record.items() if k!="domain"}).encode(),
+                        json.dumps({**record,"domain":{**record["domain"],"mode":"offline"}}).encode()):
+            intent.write_bytes(invalid);refuse("corrupt foreign legacy or invalid origin")
+        intent.write_bytes(raw)
+        # Changed actual parent and canonical root lock identities.
+        parent=self.prefix/"var/service"
+        self.assertFalse(parent.exists())
+        parent.mkdir(parents=True,mode=0o700)
+        try:refuse("changed registration parent")
+        finally:parent.rmdir()
+        canonical=root/".activation.lock";parked=root/".old-fixture-lock"
+        canonical.rename(parked)
+        try:
+            refuse("missing canonical root lock")
+            refuse("ordinary pending retry cannot recreate lock",run)
+            self.assertFalse(canonical.exists())
+            canonical.touch(mode=0o600)
+            refuse("replaced canonical root lock")
+        finally:
+            if canonical.exists():canonical.unlink()
+            parked.rename(canonical)
+
+    def test_v12_ext_recovery_negative_entry_floor(self):
+        (release,run,recover,helper,root,floor,old,new,before,after,entry,alias,
+         intent,raw,record,signed_release,exact_release,refuse)=self._ext_pending_setup()
+        for value in ("11\n","13\n","invalid\n"):
+            floor.write_text(value);refuse("wrong or unproved floor")
+        floor.write_text("12\n")
+        floor.rename(floor.with_suffix(".saved"))
+        try:refuse("missing durable floor")
+        finally:floor.with_suffix(".saved").rename(floor)
+        entry.write_bytes(new)
+        refuse("new prefix before current commit")
+        entry.write_bytes(b"not a signed prefix");refuse("tampered public entry")
+        entry.write_bytes(old);entry.chmod(0o755)
+        entry.rename(entry.with_name(".saved-ext-entry"))
+        try:refuse("missing existing prefix")
+        finally:entry.with_name(".saved-ext-entry").rename(entry)
+        alias.rename(alias.with_name(".saved-cdx"))
+        try:
+            refuse("missing required alias")
+            alias.symlink_to("wrong-target")
+            try:refuse("foreign alias")
+            finally:alias.unlink()
+        finally:alias.with_name(".saved-cdx").rename(alias)
+        # Unexpected pair, and actual signed artifact proof missing.
+        current=root/"current";current.unlink();current.symlink_to(before[1])
+        try:refuse("unexpected pair")
+        finally:current.unlink();current.symlink_to(before[0])
+        archive=root/after[0]/"signed/codex-ext-aarch64-linux-android.tar.gz"
+        archive.rename(archive.with_suffix(".saved"))
+        try:refuse("missing intended signed archive")
+        finally:archive.with_suffix(".saved").rename(archive)
+
+    def test_v12_ext_recovery_reentry(self):
+        (release,run,recover,helper,root,floor,old,new,before,after,entry,alias,
+         intent,raw,record,signed_release,exact_release,refuse)=self._ext_pending_setup()
+        # Ordinary different release may not advance a pending floor.
+        release(13,"d");refuse("ordinary different release pending",run)
+        for name,data in exact_release.items():(signed_release/name).write_bytes(data)
+        snapshot=self._ext_snapshot(root,floor)
+        r=run();self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn("selection pending",r.stdout)
+        self.assertEqual(self._ext_snapshot(root,floor),snapshot)
+        # Actual recovery interruption after restoring previous is repeatable.
+        x=recover(fault="after-previous");self.assertNotEqual(x.returncode,0)
+        self.assertIn("fixture Ext fault after-previous",x.stderr)
+        self.assertEqual(self._ext_pair(root),before);self.assertEqual(intent.read_bytes(),raw)
+        self.assertEqual(entry.read_bytes(),old)
+        x=recover();self.assertEqual(x.returncode,0,x.stderr)
+        self._ext_assert_complete(root,floor,before,old,12)
+        # Actual committed pair before public entry; recovery itself may
+        # interrupt on public replacement or clear, then retry deterministically.
+        r=run(fault="after-current");self.assertNotEqual(r.returncode,0)
+        self.assertIn("fixture Ext fault after-current",r.stderr)
+        self.assertEqual(self._ext_pair(root),after)
+        self.assertEqual(entry.read_bytes(),old);self.assertTrue(intent.exists())
+        x=recover(fault="after-public");self.assertNotEqual(x.returncode,0,x.stderr)
+        self.assertIn("fixture Ext fault after-public",x.stderr)
+        self.assertEqual(self._ext_pair(root),after);self.assertEqual(entry.read_bytes(),new)
+        self.assertTrue(intent.exists())
+        x=recover(fault="before-clear");self.assertNotEqual(x.returncode,0)
+        self.assertIn("fixture Ext fault before-clear",x.stderr)
+        self.assertTrue(intent.exists())
+        x=recover();self.assertEqual(x.returncode,0,x.stderr)
+        self._ext_assert_complete(root,floor,after,new,12)
+        # No intent is not a repair authority for a mismatched prefix.
+        entry.write_bytes(old);refuse("unjournaled public mismatch")
+        entry.write_bytes(new)
+        x=recover();self.assertEqual(x.returncode,0,x.stderr)
+        self._ext_assert_complete(root,floor,after,new,12)
+
+    def test_v12_ext_recovery_legacy_higher_floor(self):
+        (release,run,recover,helper,root,floor,old,new,before,after,entry,alias,
+         intent,raw,record,signed_release,exact_release,refuse)=self._ext_pending_setup()
+        x=recover();self.assertEqual(x.returncode,0,x.stderr)
+        r=run();self.assertEqual(r.returncode,0,r.stderr)
+        self._ext_assert_complete(root,floor,after,new,12)
+        # Reconstruct an older compatible writer's reachable pending-floor
+        # reservation using actual authenticated public13 from real install.
+        # No new product lower reservation or arbitrary rollback is invoked.
+        latest=release(13,"d");r=run();self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(floor.read_text(),"13\n")
+        for name,target in zip(("current","previous"),(before[0],before[0])):
+            p=root/name;p.unlink();p.symlink_to(target)
+        entry.write_bytes(old);intent.write_bytes(raw)
+        floor.write_text("12\n")
+        refuse("authenticated public13 above regressed floor12")
+        floor.write_text("13\n")
+        x=recover();self.assertEqual(x.returncode,0,x.stderr)
+        self._ext_assert_complete(root,floor,before,old,13)
+        print("Ext legacy higher actual authenticated floor13 preserved on precommit12 recovery",flush=True)
+        floor.write_text("12\n")
+        refuse("settled no-intent with regressed floor")
+        floor.write_text("13\n")
+        # Committed pair from the same retained intent with old public entry.
+        for name,target in zip(("current","previous"),after):
+            p=root/name;p.unlink();p.symlink_to(target)
+        intent.write_bytes(raw)
+        x=recover();self.assertEqual(x.returncode,0,x.stderr)
+        self._ext_assert_complete(root,floor,after,new,13)
+        r=run();self.assertEqual(r.returncode,0,r.stderr)
+        self._ext_assert_complete(root,floor,("generations/0.1.0-dddddddd",after[0]),latest,13)
+
     def test_s13_floor_write_uncertain_sync_and_exact_retry(self):
         release,run,root,floor=self._s13_release_fixture()
         old=release(10,"a");r=run();self.assertEqual(r.returncode,0,r.stderr)

@@ -377,6 +377,7 @@ install.sh [--prefix <DIR>] [--binary <PATH>] [--build] [--release <TAG>] \
   [--no-services] [--setup | --setup-only | --no-setup] \
   [--login-method <device|browser|api-key|skip>] [--help]
 install.sh --prefix <DIR> --recover
+install.sh --prefix <DIR> --recover-ext-selection
 ```
 
 - When `--binary`, `--build`, and `--release` are omitted and the installer runs
@@ -465,6 +466,25 @@ actual selectable public inventory, including unreferenced legacy images
 published before the old prefix/pair/floor writes. Reconcile only authenticated
 higher sequence evidence; missing/conflicting proof refuses before lower
 ordinary admission. Stage 1 journaling is unchanged.
+
+An interrupted Ext selection/public-entry transaction has one explicit
+recovery-only invocation: run `install.sh --prefix <DIR> --recover-ext-selection`
+from the compatible reviewed checkout, with no other install/setup/version
+options. It uses the same global installer owner and existing component lock;
+it neither downloads nor installs Wrapper, starts services or reclaims an
+unsettled installer lock. The existing selection intent remains until the
+exact pair, signed `$PREFIX/bin/codex-ext` and canonical `cdx -> codex-ext`
+entry are durably coherent. Pending ordinary installation does not recover,
+change the pair or reserve another Ext sequence. Only an exact already
+admitted retry can report pending. An exact settled recovery permits the
+ordinary signed retry. A missing/conflicting archive, regressed or unproved
+floor, unexpected prefix, changed originating domain or unjournaled mismatch
+refuses; no arbitrary Ext rollback or live replacement authority follows.
+The recovery-only owner preserves the recorded floor, authenticating the
+actual public inventory (including any higher legacy reservation) before
+effects. It never repairs or lowers that floor. An unsettled outer installer
+owner remains an independent refusal, not automatic stale-lock recovery.
+See [SUPERVISION](SUPERVISION.md) for precise selection recovery semantics.
 
 All existing watched, hidden or unknown supervised registrations are
 stage-only/refusal paths, including `tunnel-client` with `--no-services`. There is

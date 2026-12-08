@@ -141,6 +141,26 @@ in `stopped` with no running service PID.
   Ambiguous, corrupt or unverifiable state remains pending/error.
   Ordinary status and installer admission never repair a pending pair.
   No automatic reentry or running rollback follows recovery.
+- Ext is excluded from ordinary offline selection/rollback because its
+  executable and alias are installer-owned. The explicit existing installer
+  recovery-only path described in [DELIVERY](DELIVERY.md) reacquires the exact
+  originating unregistered domain and canonical root lock, verifies the
+  retained signed before/after identities and actual monotonic floor evidence,
+  and accepts only legal public entry states. Before current commits, a
+  retained upgrade restores the old pair with its exact old prefix and alias
+  unchanged. After current commits, reconcile only the exact intended signed
+  public binary and canonical alias, preserving any already-correct entry.
+  The same transient intent covers the public entry through durable readback,
+  including a first publication that changes current alone. A genuine
+  retained first-creator intent with absent old pair and absent prefix/alias
+  may finish only its original admitted image; an empty reused root without
+  that intent is not adoptable. Initial publication's new binary without
+  alias is legal only after current commits; the existing installer writer
+  finishes the alias before intent clear. A settled retry verifies exact
+  pair, entry and signed floor without republishing. Changed, missing,
+  conflicting or unprovable evidence refuses before recovery effects.
+  No public-entry repair is inferred from a missing intent or arbitrary
+  historical mismatch. This is not real live Ext rebind or rollback proof.
 - Provider selection/rollback retains the verified binding-reader-level
   fence; lower incompatible reader levels refuse before mutation. Local
   artifact provenance and readback do not waive separate ledger,

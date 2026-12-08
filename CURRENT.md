@@ -17,9 +17,15 @@ precedes the separate read-only service readback work. The V11 targeted review r
 first S13 candidate. The joint correction checkpoint
 `1c4a1a34f9c5475c73233e3dc8d360c5e6fece2b` binds originating selection domain,
 prospective managed enrollment and authenticated public inventory before the
-separate required-plan readback correction. Same-V exact review is still
-required. Prior nine local and targeted-reviewed IDs remain subject to
-integrated independent review.
+separate required-plan readback correction. V12 accepted the V11 corrections
+on `d907326a6ddfa04bb68e48e9dd181cdd95288ebc` but found one residual P2
+in the original pair contract: the signed Ext owner could leave a legal
+retained intent without a supported recovery caller. The narrow subsequent
+correction retains the same intent through public-entry verification and
+adds only explicit existing installer-owned Ext recovery. Same-V exact
+review is required on the final correction; twelve previously targeted
+accepted IDs and the residual pair remain subject to integrated independent
+review.
 No production migration, signed publication or activation has occurred for
 this candidate. See ROADMAP for deferred and independent gates.
 

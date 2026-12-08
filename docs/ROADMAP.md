@@ -19,8 +19,14 @@ The joint R10/R11 checkpoint precedes READBACK. V11 found four implementation
 P1 violations across six reproduced manifestations within those four IDs:
 origin-domain recovery, prospective group enrollment, unreferenced public
 legacy floor, and configured required-group readback. The bounded repair
-retains the S13 scope and original severities; same-V exact re-review is
-required. Final local evidence, fresh integrated independent verification of
+retains the S13 scope and original severities. V12 accepted the four V11
+mechanisms (six manifestations), with one residual P2 in original D-S1-PAIR:
+the Ext installer had no supported caller for its own legal retained
+selection intent. The narrow correction is explicit installer-owned
+recovery, existing intent retained through signed prefix/alias readback,
+not ordinary Ext selection/rollback or new authority. Twelve original
+IDs are targeted accepted before this residual correction; the same-V
+exact residual review is required. Final local evidence, fresh integrated independent verification of
 all thirteen and traceability of all twenty-two remain separate from actual
 delivery.
 
