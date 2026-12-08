@@ -1007,7 +1007,7 @@ fi
     def _build_signed_component_dir(
         self, tag_dir: Path, component: str, bin_name: str, tarball_name: str,
         priv: Path, sequence: int, commit_hex: str, extra_files: dict[str, bytes] | None = None,
-        *, payload: bytes | None = None,
+        *, payload: bytes | None = None, producer_root: bool = False,
     ) -> bytes:
         import importlib.util, tarfile
         spec = importlib.util.spec_from_file_location(
@@ -1035,10 +1035,18 @@ fi
             added.append((rel_path, full))
         (bundle / "SHA256SUMS").write_text("".join(sums_lines))
         tarball = tag_dir / tarball_name
-        with tarfile.open(tarball, "w:gz") as tf:
-            for arc, path in added:
-                tf.add(path, arcname=arc)
-            tf.add(bundle / "SHA256SUMS", arcname="SHA256SUMS")
+        if producer_root:
+            raw = subprocess.run(["tar", "--sort=name", "--mtime=UTC 2026-01-01",
+                                  "--owner=0", "--group=0", "--numeric-owner",
+                                  "-cf", "-", "-C", str(bundle), "."],
+                                 check=True, capture_output=True).stdout
+            with tarball.open("wb") as out:
+                subprocess.run(["gzip", "-n", "-9"], input=raw, stdout=out, check=True)
+        else:
+            with tarfile.open(tarball, "w:gz") as tf:
+                for arc, path in added:
+                    tf.add(path, arcname=arc)
+                tf.add(bundle / "SHA256SUMS", arcname="SHA256SUMS")
         tar_sha = hashlib.sha256(tarball.read_bytes()).hexdigest()
         (tag_dir / f"{tarball_name}.sha256").write_text(f"{tar_sha}  {tarball_name}\n")
         rs.sign_release(
@@ -1051,7 +1059,7 @@ fi
         )
         return payload
 
-    def _s13_release_fixture(self, tag="codex-ext"):
+    def _s13_release_fixture(self, tag="codex-ext", *, producer_root=False):
         """Actual signed installer path; no real service, account or signer."""
         import sys
         rel=self.root/"release-s13"
@@ -1114,7 +1122,8 @@ raise SystemExit(m.main(sys.argv[2:]))
             if tag=="tunnel-client":
                 extra={"build.json":b'{"upstream_version":"v1.0.0"}\n',
                        "scripts/runit_service.py":helper.read_bytes()}
-            return self._build_signed_component_dir(rel/tag,tag,tag,archive,priv,seq,commit*40,extra)
+            return self._build_signed_component_dir(rel/tag,tag,tag,archive,priv,seq,commit*40,extra,
+                                                    producer_root=producer_root)
         def run(*,fault="",installer=INSTALL):
             return subprocess.run(["sh",str(installer),"--prefix",str(self.prefix),
                 "--release","wrapper","--skip-upstream",*args],
@@ -1618,7 +1627,13 @@ if fault=='hold-owner':
         self._ext_assert_complete(root,floor,("generations/0.1.0-dddddddd",after[0]),latest,13)
 
     def test_s13_floor_write_uncertain_sync_and_exact_retry(self):
-        release,run,root,floor=self._s13_release_fixture()
+        self._assert_floor_write_uncertain_sync_and_exact_retry(producer_root=False)
+
+    def test_gnu_tar_floor_write_uncertain_sync_and_exact_retry(self):
+        self._assert_floor_write_uncertain_sync_and_exact_retry(producer_root=True)
+
+    def _assert_floor_write_uncertain_sync_and_exact_retry(self, *, producer_root):
+        release,run,root,floor=self._s13_release_fixture(producer_root=producer_root)
         old=release(10,"a");r=run();self.assertEqual(r.returncode,0,r.stderr)
         entry=self.prefix/"bin/codex-ext";previous=root/"previous"
         self.assertEqual(entry.read_bytes(),old)
@@ -1948,6 +1963,239 @@ if fault=='hold-owner':
         self.assertEqual([p.joinpath("run").stat().st_ino for p in paths],[x[0] for x in script_ids])
         self.assertEqual([p.joinpath("run").read_bytes() for p in paths],[x[1] for x in script_ids])
         print("actual signed installer healthy UDS group skip; required stopped companion remains pending, no rebind",flush=True)
+
+    def _gnu_signed_fixture(self):
+        """Use the real standalone installer and the helper in its signed tunnel."""
+        import json
+        import runpy
+        import sys
+        rel = self.root / "gnu-release"
+        priv, pub, pin = self._gen_key("gnu")
+        remote = self.root / "standalone-install.sh"
+        shutil.copyfile(INSTALL, remote)
+        remote.chmod(0o700)
+        self._build_signed_release_dir(rel / "wrapper", priv, 2, self.new.read_bytes(), installer=remote)
+        components = {
+            "tunnel-client": ("transport/tunnel-client", 5, {
+                "build.json": b'{"upstream_version":"v0.0.22"}\n',
+                "LICENSE": b"fixture\n",
+                "scripts/runit_service.py": (INSTALL.parent / "scripts/runit_service.py").read_bytes(),
+            }),
+            "codex-ext": ("ext", 11, {}),
+            "chatgpt-provider": ("providers/chatgpt", 12, {
+                "host/manager.py": b"#!/usr/bin/env python3\n",
+                "host/openai-apt-keyring.gpg": b"fixture\n",
+            }),
+            **{f"termux-{n}-mcp": (f"mcp/termux-{n}", 8, {})
+               for n in ("shell", "codex", "chatgpt")},
+        }
+        commit = "b" * 40
+        sign_release = runpy.run_path(str(Path(__file__).with_name("release_sign.py")))["sign_release"]
+        grouped = rel / "termux-mcp"
+        grouped.mkdir()
+        mcp_files = []
+        for binary, (_, seq, extras) in components.items():
+            name = binary + "-aarch64-linux-android.tar.gz"
+            self._build_signed_component_dir(rel / binary, binary, binary, name, priv,
+                                             seq, commit, extras, producer_root=True)
+            if binary.endswith("-mcp"):
+                for asset in (name, name + ".sha256"):
+                    shutil.move(rel / binary / asset, grouped / asset)
+                mcp_files.append(name)
+        sign_release(component="termux-mcp", sequence=8, commit=commit, dist=grouped,
+                     files=mcp_files, private_key=priv)
+        # Strict local fixture routing; never run curl against a real endpoint.
+        curl = self.shims / "curl"
+        curl.write_text(f"""#!{sys.executable}
+import pathlib, shutil, sys
+args = iter(sys.argv[1:])
+out = url = None
+for arg in args:
+    if arg == '--output':
+        out = next(args)
+    elif arg in ('--proto','--proto-redir','--connect-timeout','--max-time','--max-filesize'):
+        next(args)
+    elif arg.startswith('-'):
+        continue
+    elif url is None:
+        url = arg
+    else:
+        sys.exit(99)
+prefix = 'https://github.com/humtr/codex/releases/download/'
+if not out or not url or not url.startswith(prefix):
+    sys.exit(99)
+parts = url[len(prefix):].split('/')
+if len(parts) != 2 or parts[0] not in {set(components) | {'wrapper', 'termux-mcp'}!r}:
+    sys.exit(99)
+tag, name = parts
+if name in ('', '.', '..') or not all(c.isascii() and (c.isalnum() or c in '._-') for c in name):
+    sys.exit(99)
+source = pathlib.Path({str(rel)!r}) / tag / name
+if not source.is_file() or source.is_symlink():
+    sys.exit(22)
+shutil.copyfile(source, out)
+""")
+        curl.chmod(0o700)
+        service_log = self.root / "service-called"
+        for tool in ("sv", "runsv", "runsvdir", "sv-enable", "sv-disable"):
+            script = self.shims / tool
+            script.write_text(f"#!/bin/sh\nprintf '%s\\n' service >> '{service_log}'\nexit 98\n")
+            script.chmod(0o700)
+        self.env = {k: self.env[k] for k in ("HOME", "PREFIX", "TMPDIR", "CODEX_HOME",
+                                            "PATH", "TEST_REAL_TOOLS", "TEST_HOOK")}
+        self.env.update(LANG="C", PYTHONDONTWRITEBYTECODE="1", CODEX_DISABLE_UPDATE_PROMPT="1")
+        def run(*args):
+            return subprocess.run(
+                ["/bin/sh", str(remote), "--prefix", str(self.prefix), "--release", "wrapper",
+                 "--skip-upstream", "--no-services", "--no-setup", "--require-signed",
+                 "--verify-key", str(pub), "--key-sha256", pin, *args],
+                env=self.env, cwd=self.root, capture_output=True, text=True, timeout=120)
+
+        def assert_no_services():
+            self.assertFalse(service_log.exists())
+            self.assertFalse((self.prefix / "var/service").exists())
+
+        def assert_installed(binary):
+            component, seq, _ = components[binary]
+            version = ("v0.0.22" if binary == "tunnel-client" else "0.1.0") + "-bbbbbbbb"
+            if binary.endswith("-mcp"):
+                version += "-8"
+            root = self.home / ".local/lib/codex" / component
+            self.assertEqual(os.readlink(root / "current"), "generations/" + version)
+            self.assertFalse(os.path.lexists(root / "previous"))
+            floor = self.home / ".local/share/codex/components" / (binary + ".sequence")
+            self.assertEqual(floor.read_text(), str(seq) + "\n")
+            selected = root / "current"
+            archive = binary + "-aarch64-linux-android.tar.gz"
+            source = rel / ("termux-mcp" if binary.endswith("-mcp") else binary) / archive
+            self.assertEqual(hashlib.sha256((selected / "signed" / archive).read_bytes()).hexdigest(),
+                             hashlib.sha256(source.read_bytes()).hexdigest())
+            helper = self.home / ".local/lib/codex/transport/tunnel-client/current/scripts/runit_service.py"
+            self.assertEqual(helper.read_bytes(), (INSTALL.parent / "scripts/runit_service.py").read_bytes())
+            service = "termux-shell-tunnel" if binary == "tunnel-client" else binary
+            status = subprocess.run([sys.executable, str(helper), "--home", str(self.home),
+                                     "--prefix", str(self.prefix), "--component", component,
+                                     "--binary", binary, "--service", service, "status"],
+                                    env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            record = json.loads(status.stdout)
+            self.assertEqual(record["activation_state"], "not_enrolled")
+            self.assertEqual(record["selected_generation"]["version"], version)
+            self.assertTrue(record["selected_generation"]["valid"])
+            self.assertIsNone(record["running_generation"]["version"])
+            if binary == "codex-ext":
+                self.assertEqual((self.prefix / "bin/codex-ext").read_bytes(), (selected / binary).read_bytes())
+                self.assertEqual(os.readlink(self.prefix / "bin/cdx"), "codex-ext")
+
+        return rel, priv, components, mcp_files, sign_release, run, assert_installed, assert_no_services
+
+    def _gnu_component_snapshot(self, components):
+        """Exact public component state; the distinct Wrapper may commit on refusal."""
+        import stat
+        roots = [self.home / ".local/lib/codex" / v[0] for v in components.values()]
+        roots += [self.home / ".local/share/codex/components",
+                  self.prefix / "bin/codex-ext", self.prefix / "bin/cdx"]
+        records = {}
+        def visit(path):
+            if not os.path.lexists(path):
+                records[str(path)] = None
+                return
+            meta = path.lstat()
+            if stat.S_ISLNK(meta.st_mode):
+                value = os.readlink(path)
+            elif stat.S_ISREG(meta.st_mode):
+                value = hashlib.sha256(path.read_bytes()).hexdigest()
+            else:
+                self.assertTrue(stat.S_ISDIR(meta.st_mode))
+                value = None
+            records[str(path)] = (meta.st_ino, meta.st_mode, value)
+            if stat.S_ISDIR(meta.st_mode):
+                for child in sorted(path.iterdir()):
+                    visit(child)
+        for root in roots:
+            visit(root)
+        return records
+
+    def test_gnu_tar_signed_all_components_and_refusals(self):
+        import fcntl
+        rel, priv, components, mcp_files, sign, run, check, no_services = self._gnu_signed_fixture()
+        result = run("--all")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for binary in components:
+            self.assertIn("admitted and selected " + binary, result.stdout)
+            check(binary)
+        no_services()
+        before = self._gnu_component_snapshot(components)
+        lock_path = self.home / ".local/lib/codex/transport/tunnel-client/.activation.lock"
+        with lock_path.open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rejected = run("--components", "tunnel-client")
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("another activation", rejected.stderr)
+            self.assertEqual(self._gnu_component_snapshot(components), before)
+        # Substitution of one member under a different group's signed filename.
+        group = rel / "termux-mcp"
+        name = "termux-codex-mcp-aarch64-linux-android.tar.gz"
+        sibling = "termux-shell-mcp-aarch64-linux-android.tar.gz"
+        shutil.copyfile(group / sibling, group / name)
+        rejected = run("--components", "termux-codex-mcp")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertEqual(self._gnu_component_snapshot(components), before)
+        digest = hashlib.sha256((group / name).read_bytes()).hexdigest()
+        (group / (name + ".sha256")).write_text(f"{digest}  {name}\n")
+        sign(component="termux-mcp", sequence=9, commit="c" * 40, dist=group,
+             files=mcp_files, private_key=priv)
+        rejected = run("--components", "termux-codex-mcp")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("termux-codex-mcp", rejected.stderr)
+        self.assertEqual(self._gnu_component_snapshot(components), before)
+        no_services()
+
+    def test_gnu_tar_root_refusals_before_component_effect(self):
+        import io
+        import tarfile
+        rel, priv, components, _, sign, run, _, no_services = self._gnu_signed_fixture()
+        tag = "tunnel-client"
+        name = tag + "-aarch64-linux-android.tar.gz"
+        archive = rel / tag / name
+        original = archive.read_bytes()
+        before = self._gnu_component_snapshot(components)
+        for label, root_name in (("duplicate", "."), ("alias", "././")):
+            with self.subTest(label=label):
+                with tarfile.open(fileobj=io.BytesIO(original), mode="r:gz") as src, \
+                        tarfile.open(archive, "w:gz") as dst:
+                    for m in src:
+                        dst.addfile(m, src.extractfile(m) if m.isfile() else None)
+                    root = tarfile.TarInfo(root_name)
+                    root.type = tarfile.DIRTYPE
+                    root.mode = 0o755
+                    dst.addfile(root)
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                archive.with_name(name + ".sha256").write_text(f"{digest}  {name}\n")
+                sign(component=tag, sequence=5, commit="b" * 40, dist=rel / tag,
+                     files=[name], private_key=priv)
+                result = run("--components", tag)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("unsafe or duplicate archive member", result.stderr)
+                self.assertEqual(self._gnu_component_snapshot(components), before)
+                self.assertEqual((self.home / ".local/share/codex/wrapper/release-sequence").read_text(), "2\n")
+                no_services()
+
+    def test_gnu_tar_existing_unselected_root_stays_pending(self):
+        _, _, components, _, _, run, check, no_services = self._gnu_signed_fixture()
+        root = self.home / ".local/lib/codex/ext"
+        root.mkdir(parents=True, mode=0o700)
+        result = run("--components", "tunnel-client,codex-ext")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        check("tunnel-client")
+        self.assertIn("codex-ext generation 0.1.0-bbbbbbbb (sequence 11); selection pending", result.stdout)
+        self.assertFalse(os.path.lexists(root / "current"))
+        self.assertFalse(os.path.lexists(root / "previous"))
+        self.assertFalse((self.prefix / "bin/codex-ext").exists())
+        self.assertFalse(os.path.lexists(self.prefix / "bin/cdx"))
+        self.assertTrue((root / "generations/0.1.0-bbbbbbbb/signed/SHA256SUMS.sig").is_file())
+        self.assertEqual((self.home / ".local/share/codex/components/codex-ext.sequence").read_text(), "11\n")
+        no_services()
 
     def test_i18_full_component_signed_install_and_rollback_rejection(self):
         rel = self.root / "release-all"

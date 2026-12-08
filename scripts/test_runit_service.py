@@ -236,6 +236,175 @@ class RunitSupervisionTests(unittest.TestCase):
                 finally:
                     if failure=="missing-trusted-key":(self.root/"saved-key.pem").rename(self.trust)
 
+    def _archive_fixture(self):
+        sup = self.sup()
+        version = self.image(sup, 10, "root-controls")
+        root = sup.generation_dir(version)
+        signed = root / "signed"
+        archive = signed / f"{sup.binary_name}-aarch64-linux-android.tar.gz"
+        with tarfile.open(archive, "r:gz") as tf:
+            members = [(m, tf.extractfile(m).read()) for m in tf]
+        return sup, root, archive, members
+
+    def _rewrite_fixture_archive(self, archive, members):
+        # Mutate only disposable signed input. Never extract synthetic negatives.
+        with tarfile.open(archive, "w:gz") as tf:
+            for member, body in members:
+                tf.addfile(member, io.BytesIO(body) if body is not None else None)
+        self._resign_fixture_archive(archive)
+
+    def _resign_fixture_archive(self, archive):
+        digest = rs.sha256_file(archive)
+        manifest = archive.parent / "SHA256SUMS"
+        manifest.write_text("\n".join(manifest.read_text().splitlines()[:4] +
+                            [f"{digest}  {archive.name}"]) + "\n")
+        archive.with_name(archive.name + ".sha256").write_text(f"{digest}  {archive.name}\n")
+        self._sign(manifest)
+
+    @staticmethod
+    def _member(name, kind=tarfile.DIRTYPE, size=0, link=""):
+        member = tarfile.TarInfo(name)
+        member.type = kind
+        member.size = size
+        member.linkname = link
+        return member, None
+
+    def test_archive_conventional_root_and_rootless(self):
+        sup, root, archive, members = self._archive_fixture()
+        directory = self._member("./bin")
+        for label, case in (
+                ("rootless", members),
+                ("root-first", [self._member("."), directory, *members]),
+                ("root-last", [directory, *members, self._member("./")]),
+                ("root-middle", [members[0], self._member("."), *members[1:]])):
+            with self.subTest(label=label):
+                self._rewrite_fixture_archive(archive, case)
+                result = rs.artifact_identity(self.home, root, sup.component, sup.binary_name)
+                self.assertEqual(result["archive"], rs.sha256_file(archive))
+        # Ordinary AREGTYPE and exactly one leading ./ are valid too.
+        import copy
+        altered = copy.copy(members[0][0])
+        altered.name = "./" + altered.name
+        altered.type = tarfile.AREGTYPE
+        self._rewrite_fixture_archive(archive, [(altered, members[0][1]), *members[1:]])
+        self.assertEqual(rs.artifact_identity(self.home, root, sup.component, sup.binary_name)["sequence"], 10)
+
+    def test_archive_rejects_noncanonical_members_and_types(self):
+        sup, root, archive, members = self._archive_fixture()
+        first = members[0][0].name
+        cases = [
+            ("empty", [self._member("")]),
+            ("absolute-root", [self._member("/")]),
+            ("absolute-root-repeat", [self._member("//")]),
+            ("absolute", [self._member("/bin")]),
+            ("dot-alias", [self._member("././")]),
+            ("dot-alias2", [self._member("./.")]),
+            ("traversal", [self._member("../bin")]),
+            ("inside-traversal", [self._member("bin/../bin")]),
+            ("repeated-prefix", [self._member("././bin")]),
+            ("inside-dot", [self._member("bin/./other")]),
+            ("inside-empty", [self._member("bin//other")]),
+            ("control", [self._member("bin/other\nname")]),
+            ("regular-trailing-slash", [self._member("other/", tarfile.REGTYPE)]),
+            ("duplicate-root", [self._member("."), self._member("./")]),
+            ("root-file", [self._member(".", tarfile.REGTYPE)]),
+            ("root-payload", [self._member(".", size=1)]),
+            ("dir-payload", [self._member("bin", size=1)]),
+            ("dir-link", [self._member("bin", link="other")]),
+            ("duplicate-normalized", [self._member("bin"), self._member("./bin")]),
+            ("file-dir-collision", [self._member(first)]),
+            ("reserved", [self._member("signed")]),
+            ("reserved-child", [self._member("signed/other")]),
+            ("reserved-public", [self._member(sup.binary_name, tarfile.REGTYPE)]),
+            ("link", [self._member("link", tarfile.SYMTYPE, link="bin")]),
+            ("hardlink-header", [self._member("link", tarfile.LNKTYPE, link=first)]),
+            ("fifo", [self._member("fifo", tarfile.FIFOTYPE)]),
+            ("character-device", [self._member("device", tarfile.CHRTYPE)]),
+            ("block-device", [self._member("device", tarfile.BLKTYPE)]),
+            ("contiguous", [self._member("contiguous", tarfile.CONTTYPE)]),
+            ("regular-link-field", [self._member("other", tarfile.REGTYPE, link="bin")]),
+        ]
+        for label, extra in cases:
+            with self.subTest(label=label):
+                # Put a colliding directory after the regular file so refusal
+                # cannot depend merely on an extracted-file type mismatch.
+                case = [*members, *extra] if label == "file-dir-collision" else [*extra, *members]
+                self._rewrite_fixture_archive(archive, case)
+                with self.assertRaisesRegex(SupervisionError, "unsafe or duplicate|nonregular"):
+                    rs.artifact_identity(self.home, root, sup.component, sup.binary_name)
+
+    def test_archive_logical_member_and_byte_bounds(self):
+        sup, root, archive, members = self._archive_fixture()
+        dirs = []
+        for n in range(4096 - len(members) - 1):
+            name = f"d{n:04d}"
+            (root / name).mkdir(mode=0o700)
+            dirs.append(self._member(name))
+        exact = [self._member("."), *members, *dirs]
+        self.assertEqual(len(exact), 4096)
+        self._rewrite_fixture_archive(archive, exact)
+        self.assertEqual(rs.artifact_identity(self.home, root, sup.component, sup.binary_name)["sequence"], 10)
+        (root / "extra-dir").mkdir(mode=0o700)
+        self._rewrite_fixture_archive(archive, [*exact, self._member("extra-dir")])
+        with self.assertRaisesRegex(SupervisionError, "archive extraction bound exceeded"):
+            rs.artifact_identity(self.home, root, sup.component, sup.binary_name)
+        # Header only: no allocation or extraction of hundreds of MiB.
+        import gzip
+        for size, error in ((268435456, "archive extraction size mismatch"),
+                            (268435457, "archive extraction bound exceeded")):
+            member, _ = self._member(members[0][0].name, tarfile.REGTYPE, size)
+            with gzip.open(archive, "wb") as stream:
+                stream.write(member.tobuf())
+                stream.write(b"\0" * 1024)
+            self._resign_fixture_archive(archive)
+            # At the exact limit the ordinary extracted-size check is reached.
+            # Above it refusal precedes any attempt to read the declared body.
+            with self.subTest(size=size), self.assertRaisesRegex(SupervisionError, error):
+                rs.artifact_identity(self.home, root, sup.component, sup.binary_name)
+
+    def test_archive_exposed_sparse_negative_and_extracted_metadata(self):
+        sup, root, archive, members = self._archive_fixture()
+        # Inject only tarfile-exposed metadata into the actual consumer, while
+        # the signed input remains exact. No malformed payload is extracted.
+        for label, attr, value in (("sparse", "sparse", []), ("negative", "size", -1)):
+            with self.subTest(label=label):
+                import copy
+                member = copy.copy(members[0][0])
+                setattr(member, attr, value)
+                with mock.patch.object(rs.tarfile, "open") as opened:
+                    opened.return_value.__enter__.return_value.__iter__.return_value = iter([member])
+                    with self.assertRaisesRegex(SupervisionError, "nonregular"):
+                        rs.artifact_identity(self.home, root, sup.component, sup.binary_name)
+        packaged = root / members[0][0].name
+        original = packaged.read_bytes()
+        packaged.chmod(0o722)
+        with self.assertRaisesRegex(SupervisionError, "unsafe owner/type/mode"):
+            rs.artifact_identity(self.home, root, sup.component, sup.binary_name)
+        packaged.chmod(0o700)
+        packaged.write_bytes(original + b"x")
+        with self.assertRaisesRegex(SupervisionError, "size mismatch"):
+            rs.artifact_identity(self.home, root, sup.component, sup.binary_name)
+        packaged.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        with self.assertRaisesRegex(SupervisionError, "extraction mismatch"):
+            rs.artifact_identity(self.home, root, sup.component, sup.binary_name)
+        packaged.write_bytes(original)
+        real_lstat = Path.lstat
+        for field, value in ((3, 2), (4, os.getuid() + 1)):
+            def fake_lstat(path):
+                result = real_lstat(path)
+                if path == packaged:
+                    values = list(result)
+                    values[field] = value
+                    return os.stat_result(values)
+                return result
+            with self.subTest(field=field), mock.patch.object(Path, "lstat", fake_lstat):
+                with self.assertRaisesRegex(SupervisionError, "unsafe owner/type/mode"):
+                    rs.artifact_identity(self.home, root, sup.component, sup.binary_name)
+        packaged.unlink()
+        packaged.mkdir(mode=0o700)
+        with self.assertRaisesRegex(SupervisionError, "unsafe owner/type/mode"):
+            rs.artifact_identity(self.home, root, sup.component, sup.binary_name)
+
     def test_all_standard_component_archive_names(self):
         for component in rs.RELEASE_COMPONENTS:
             with self.subTest(component=component):

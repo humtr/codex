@@ -331,22 +331,39 @@ def artifact_identity(home: Path, root: Path, component: str, binary: str,
     with tarfile.open(archive, "r:gz") as tf:
         seen = set()
         for member in tf:
-            name = member.name.removeprefix("./").rstrip("/")
-            if not name and member.isdir():
-                continue
-            rel = Path(name)
-            if (rel.is_absolute() or not name or ".." in rel.parts or str(rel) != name
-                    or rel.parts[0] == "signed" or name == binary or name in seen):
+            name = member.name
+            if (not name or name.startswith("/")
+                    or any(ord(c) < 32 or 127 <= ord(c) <= 159
+                           or 0xD800 <= ord(c) <= 0xDFFF for c in name)):
+                raise SupervisionError("unsafe or duplicate archive member")
+            if (member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE)
+                    or member.linkname or member.sparse is not None or member.size < 0
+                    or (member.type == tarfile.DIRTYPE and member.size != 0)):
+                raise SupervisionError("nonregular archive member")
+            # GNU tar -C bundle . emits a single conventional directory root.
+            # Only that exposed spelling is special; empty and aliases are not.
+            if name in (".", "./"):
+                if member.type != tarfile.DIRTYPE:
+                    raise SupervisionError("unsafe or duplicate archive member")
+                name = "."
+                path = root
+            else:
+                name = name.removeprefix("./")
+                rel = Path(name)
+                if (not rel.parts or rel.is_absolute() or ".." in rel.parts or str(rel) != name
+                        or rel.parts[0] == "signed" or name == binary):
+                    raise SupervisionError("unsafe or duplicate archive member")
+                path = root / rel
+            if name in seen:
                 raise SupervisionError("unsafe or duplicate archive member")
             seen.add(name)
-            path = root / rel
-            if member.isdir():
+            if len(seen) > 4096:
+                raise SupervisionError("archive extraction bound exceeded")
+            if member.type == tarfile.DIRTYPE:
                 owned(path, stat.S_ISDIR)
                 continue
-            if not member.isfile():
-                raise SupervisionError("nonregular archive member")
             total += member.size
-            if total > 268435456 or len(seen) > 4096:
+            if total > 268435456:
                 raise SupervisionError("archive extraction bound exceeded")
             for parent in path.parents:
                 if parent == root:

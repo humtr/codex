@@ -11,6 +11,8 @@ on:
       - '.github/workflows/codex-ext.yml'
       - '.github/scripts/qualify_wrapper.py'
       - '.github/scripts/release_sign.py'
+      - '.github/scripts/check_component_archive.py'
+      - 'scripts/runit_service.py'
       - '.github/scripts/publish_stage2_release.py'
   pull_request:
     branches:
@@ -22,6 +24,8 @@ on:
       - '.github/workflows/codex-ext.yml'
       - '.github/scripts/qualify_wrapper.py'
       - '.github/scripts/release_sign.py'
+      - '.github/scripts/check_component_archive.py'
+      - 'scripts/runit_service.py'
       - '.github/scripts/publish_stage2_release.py'
   workflow_dispatch:
     inputs:
@@ -140,6 +144,7 @@ jobs:
             sha256sum "$tarball" > "$tarball.sha256"
             sha256sum -c "$tarball.sha256"
           )
+          python3 .github/scripts/check_component_archive.py "$dist/$tarball" --component "ext" --commit "$GITHUB_SHA"
 
       - name: Upload codex-ext artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
