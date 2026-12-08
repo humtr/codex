@@ -29,7 +29,15 @@ independent recovery and automation plane even if every other component is down.
   - `call_id` (required, string `1..=160` bytes, no NUL)
   - `command` (required, non-blank string `1..=32768` bytes, no NUL)
   - `cwd` (optional, absolute path without NUL; defaults to `$HOME`)
-  - `timeout_ms` (optional, integer `1000..=600000`, default `60000`)
+  - `timeout_ms` (optional, integer `1000..=3600000`, default `180000`).
+    The caller may select any supported value per invocation. The elapsed
+    command limit starts after spawn and capture setup. Polling, process-group
+    cleanup and output drain can add overhead; this is neither an end-to-end
+    response deadline nor an inactivity timer. Normal command completion
+    returns without waiting for the limit. The transport response deadline is
+    independent of this execution limit. A lost or early response does not
+    establish process exit; reconcile the exact original receipt before
+    repeating an effect.
 - **Private receipt store:** `$PREFIX/var/tmp/termux-mcp-shell-receipts`
   (`0700` owned directory, `O_NOFOLLOW`, `0600` receipt files, at most
   `512 KiB + 8 KiB` including the receipt envelope,
@@ -38,9 +46,16 @@ independent recovery and automation plane even if every other component is down.
     intent (`O_CREAT | O_EXCL | O_NOFOLLOW`, `fsync(file)`, `fsync(dir)`).
   - Resending the same `call_id` with exact matching arguments returns the
     original settled outcome (`replayed_from_receipt: true`) without executing
-    a second process, even after the original working directory disappears.
-    An unsettled or corrupt receipt returns
+    a second process, even after the original working directory disappears,
+    while the exact receipt is retained. An unsettled or corrupt receipt returns
     `state: "delivery_unknown"` and never re-executes.
+  - Best-effort retention targets the latest 512 eligible settled records by
+    modification time (matching schema, settled state and object outcome);
+    started and unreadable/unparseable records are not eligible. There is no
+    time-based expiry that authorizes re-execution of an unresolved effect.
+    An absent receipt after possible dispatch or eviction is not proof of
+    nonexecution; do not retry a possibly executed effect when retention or
+    original arguments cannot be established.
   - Reusing a `call_id` with different arguments returns
     `termux_call_id_payload_conflict` (`executed: false`).
 - **Process group & output bounds:**
@@ -50,7 +65,8 @@ independent recovery and automation plane even if every other component is down.
     preserving already-captured stdout/stderr and actual exit/signal metadata.
     The worker observes the shell leader with `waitid(WNOWAIT)` before group termination, preserving its PID until the single reap; it terminates remaining members of its
     group and gives both capture readers a shared 100 ms window to drain to
-    EOF. A detached process that keeps a pipe open past the deadline causes
+    EOF. Processes detached outside the owned group are not guaranteed to be
+    terminated. A detached process that keeps a pipe open past the deadline causes
     that stream to be marked truncated. If JSON escaping makes the receipt too
     large, the worker shortens the UTF-8 previews, sets the corresponding
     `*_text_truncated` flags and preserves the captured bytes in `*_base64`.

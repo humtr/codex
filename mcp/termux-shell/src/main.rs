@@ -22,8 +22,9 @@ use std::time::{Duration, Instant};
 const RECEIPT_SCHEMA: &str = "termux-mcp-shell-receipt";
 const MAX_COMMAND_BYTES: usize = 32 * 1024;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
-const DEFAULT_TIMEOUT_MS: u64 = 60_000;
-const MAX_TIMEOUT_MS: u64 = 600_000;
+const MIN_TIMEOUT_MS: u64 = 1_000;
+const DEFAULT_TIMEOUT_MS: u64 = 180_000;
+const MAX_TIMEOUT_MS: u64 = 3_600_000;
 
 fn tool_def() -> ToolDef {
     ToolDef::new(
@@ -37,7 +38,7 @@ fn tool_def() -> ToolDef {
                 "call_id": { "type": "string", "minLength": 1, "maxLength": 160 },
                 "command": { "type": "string", "minLength": 1, "maxLength": 32768 },
                 "cwd": { "type": "string", "description": "Absolute working directory; defaults to Termux HOME" },
-                "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 600000 }
+                "timeout_ms": { "type": "integer", "minimum": MIN_TIMEOUT_MS, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS }
             },
             "required": ["call_id", "command"],
             "additionalProperties": false
@@ -401,7 +402,7 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
     let timeout_ms = match args.get("timeout_ms") {
         None => DEFAULT_TIMEOUT_MS,
         Some(v) => match v.as_u64() {
-            Some(ms) if (1000..=MAX_TIMEOUT_MS).contains(&ms) => ms,
+            Some(ms) if (MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&ms) => ms,
             _ => return fail("termux_timeout_invalid"),
         },
     };
@@ -639,6 +640,62 @@ mod tests {
             "termux_call_id_payload_conflict"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn timeout_default_bounds_and_exact_retry_contract() {
+        let root = fixture();
+        let command = "printf x >> effect; printf ok";
+        for (i, timeout) in [
+            None,
+            Some(1_000),
+            Some(600_000),
+            Some(600_001),
+            Some(3_600_000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut args =
+                json!({"call_id": format!("valid-{i}"), "command": command, "cwd": root});
+            if let Some(ms) = timeout {
+                args["timeout_ms"] = json!(ms);
+            }
+            let first = execute_with(&root, &sh(), &args);
+            assert_eq!(first["exit_code"], 0);
+            assert_eq!(first["stdout"], "ok");
+            assert_eq!(
+                execute_with(&root, &sh(), &args)["replayed_from_receipt"],
+                true
+            );
+            args["timeout_ms"] = json!(180_000);
+            assert_eq!(
+                execute_with(&root, &sh(), &args)["error"],
+                "termux_call_id_payload_conflict"
+            );
+        }
+        for (i, timeout) in [
+            json!(999),
+            json!(3_600_001),
+            json!(-1),
+            json!(null),
+            json!("180000"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("invalid-{i}");
+            let args =
+                json!({"call_id": id, "command": command, "cwd": root, "timeout_ms": timeout});
+            let rejected = execute_with(&root, &sh(), &args);
+            assert_eq!(rejected["error"], "termux_timeout_invalid");
+            assert_eq!(rejected["executed"], false);
+            assert!(!root
+                .join(format!("{}.json", sha256_hex(id.as_bytes())))
+                .exists());
+        }
+        assert_eq!(fs::read(root.join("effect")).unwrap(), b"xxxxx");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

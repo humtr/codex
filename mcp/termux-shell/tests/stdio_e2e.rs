@@ -58,6 +58,10 @@ fn compiled_binary_describe_tools_stdio_replay_and_cwd_validation() {
     let desc_json: Value = serde_json::from_slice(&desc.stdout).unwrap();
     assert_eq!(desc_json["tools"].as_array().unwrap().len(), 1);
     assert_eq!(desc_json["tools"][0]["name"], "termux_shell");
+    let timeout = &desc_json["tools"][0]["inputSchema"]["properties"]["timeout_ms"];
+    assert_eq!(timeout["minimum"], 1_000);
+    assert_eq!(timeout["default"], 180_000);
+    assert_eq!(timeout["maximum"], 3_600_000);
     assert_eq!(desc_json["tools"][0]["annotations"]["readOnlyHint"], true);
     assert_eq!(
         desc_json["tools"][0]["annotations"]["destructiveHint"],

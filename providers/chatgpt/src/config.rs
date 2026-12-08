@@ -73,7 +73,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub min_request_interval_ms: u64,
     /// Upstream SSE inactivity timeout in seconds before aborting an unresponsive stream
-    /// (default: 660s / 11 minutes, exceeding `termux_shell` max timeout of 600s; valid range: 30..=7200).
+    /// (default: 660s / 11 minutes; valid range: 30..=7200; independent of host tool execution limits).
     #[serde(default = "default_sse_idle_secs")]
     pub sse_idle_secs: u64,
 }
