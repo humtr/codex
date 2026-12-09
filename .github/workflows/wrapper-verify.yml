@@ -510,6 +510,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Native runit fixtures must execute, not silently skip. Extract the
+          # runner-native package without installing or starting its services.
+          fixture_root="$(mktemp -d "$RUNNER_TEMP/runit-fixture.XXXXXX")"
+          arch="$(dpkg --print-architecture)"
+          (
+            cd "$fixture_root"
+            sudo apt-get update -o APT::Update::Error-Mode=any -o Acquire::AllowInsecureRepositories=false
+            apt-get -o APT::Get::AllowUnauthenticated=false download "runit:$arch"
+            test "$(dpkg-deb -f ./runit_*.deb Architecture)" = "$arch"
+            dpkg-deb -x ./runit_*.deb "$fixture_root"
+          )
+          export PATH="$fixture_root/usr/bin:$PATH"
+          for tool in runsv runsvdir sv svlogd; do
+            case "$(command -v "$tool" || true)" in
+              "$fixture_root/usr/bin/$tool") ;;
+              *) echo "Missing extracted native runit prerequisite: $tool" >&2; exit 1 ;;
+            esac
+          done
+          if ! command -v clang >/dev/null; then
+            echo "Missing native compiler prerequisite: clang" >&2
+            exit 1
+          fi
           PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/test_install_recovery.py
 
       - name: Discover immutable official inputs without deployment
