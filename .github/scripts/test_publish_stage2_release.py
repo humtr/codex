@@ -204,6 +204,102 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "readback identity mismatch"):
             p.publish()
 
+    def test_exact_first_epoch_all_four_publication_subjects(self):
+        import hashlib
+        for component in ("chatgpt-provider", "codex-ext", "tunnel-client", "termux-mcp"):
+            archives = sorted(pub_mod.MCP_ARCHIVES if component == "termux-mcp" else
+                              {component + "-aarch64-linux-android.tar.gz"})
+            dist = self.root / ("new-" + component)
+            prior = self.root / ("old-" + component)
+            for directory in (dist, prior):
+                directory.mkdir()
+                for name in archives:
+                    path = directory / name
+                    path.write_bytes((directory.name + name).encode())
+                    (directory / (name + ".sha256")).write_text(f"{rs_mod.sha256_file(path)}  {name}\n")
+            rs_mod.sign_release(component=component, sequence=7, commit=self.sha_old,
+                                dist=prior, files=archives, private_key=self.priv)
+            sums = prior / "SHA256SUMS"
+            sums.write_bytes(sums.read_bytes().replace(b"codex-release-sums-v2", b"codex-release-sums-v1"))
+            rs_mod.sign_ed25519_file("openssl", self.priv, sums, prior / "SHA256SUMS.sig")
+            predecessor = {p.name: p.read_bytes() for p in prior.iterdir()}
+            digest = hashlib.sha256(predecessor["SHA256SUMS"]).hexdigest()
+            for fault in ("absent", "bad-digest", "wrong-ref", "missing", "stale",
+                          "asset-drift", "ref-drift", "ignored-patch", "partial-upload",
+                          "readback-drift", None):
+                with self.subTest(component=component, fault=fault):
+                    assets = dict(predecessor)
+                    if fault == "missing":
+                        del assets[archives[-1]]
+                    ref = self.sha_new if fault == "wrong-ref" else self.sha_old
+                    calls, reads, mutations = [], 0, []
+                    def fake(argv):
+                        nonlocal ref, reads
+                        calls.append(argv)
+                        if argv[1:3] == ["api", "-X"]:
+                            mutations.append("patch")
+                            if fault != "ignored-patch":
+                                ref = self.sha_new
+                            return FakeProc(0, "{}")
+                        if argv[1] == "api":
+                            if "git/ref/tags/" in argv[2]:
+                                if fault == "ref-drift" and reads:
+                                    ref = "c"*40
+                                return FakeProc(0, json.dumps({"object": {"type": "commit", "sha": ref}}))
+                            if "releases/tags/" in argv[2]:
+                                reads += 1
+                                ident = (1 if fault == "asset-drift" and reads == 2 else 0)
+                                return FakeProc(0, json.dumps({"id": 123, "tag_name": component,
+                                    "assets": [{"name": n, "id": i+100+ident, "size": len(b),
+                                    "digest": "sha256:"+hashlib.sha256(b).hexdigest()}
+                                    for i,(n,b) in enumerate(sorted(assets.items()))]}))
+                            raise AssertionError(argv)
+                        if argv[1:3] == ["release", "download"]:
+                            name = argv[argv.index("--pattern")+1]
+                            dest = Path(argv[argv.index("--dir")+1])
+                            value = assets[name]
+                            if fault == "readback-drift" and dest.name.startswith("stage2-readback-") and name == archives[0]:
+                                value += b"wrong"
+                            (dest / name).write_bytes(value)
+                            return FakeProc()
+                        if argv[1:3] == ["release", "upload"]:
+                            mutations.append("upload")
+                            for path in argv[4:]:
+                                if path.startswith("--"):
+                                    break
+                                f = Path(path)
+                                assets[f.name] = f.read_bytes()
+                                if fault == "partial-upload":
+                                    return FakeProc(1, stderr="partial upload")
+                            return FakeProc()
+                        if argv[1:3] == ["release", "edit"]:
+                            mutations.append("edit")
+                            return FakeProc()
+                        raise AssertionError(argv)
+                    publisher = pub_mod.Stage2Publisher(repo="humtr/codex", tag=component,
+                        component=component, source_sha=self.sha_new, dist=dist, tarballs=archives,
+                        title="fixture", notes="fixture", sequence=7 if fault=="stale" else 8,
+                        signing_key=self.priv, public_key=self.pub, runner=fake,
+                        legacy_predecessor_sha256=None if fault=="absent" else "0"*64 if fault=="bad-digest" else digest)
+                    if fault is None:
+                        publisher.publish()
+                        self.assertEqual(ref, self.sha_new)
+                        self.assertEqual(rs_mod.parse_sums(assets["SHA256SUMS"])["sequence"],8)
+                        self.assertEqual(mutations, ["patch","upload","edit"])
+                        # The explicit v1 bridge is no longer applicable.
+                        before = dict(assets)
+                        with self.assertRaises((pub_mod.Stage2PublicationError, pub_mod.release_sign.SigningError)):
+                            publisher.publish()
+                        self.assertEqual(assets, before)
+                        self.assertEqual(mutations, ["patch","upload","edit"])
+                    else:
+                        with self.assertRaises((pub_mod.Stage2PublicationError, pub_mod.release_sign.SigningError)):
+                            publisher.publish()
+                        if fault not in ("ignored-patch","partial-upload","readback-drift"):
+                            self.assertEqual(mutations, [])
+                        elif fault == "ignored-patch":
+                            self.assertEqual(mutations, ["patch"])
+
 
 if __name__ == "__main__":
     unittest.main()

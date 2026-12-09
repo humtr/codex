@@ -16,7 +16,8 @@ import subprocess
 import sys
 import tempfile
 
-FORMAT_ID = "codex-release-sums-v1"
+FORMAT_ID = "codex-release-sums-v2"
+_LEGACY_FORMAT_ID = "codex-release-sums-v1"
 COMPONENT_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -129,6 +130,67 @@ def verify_manifest(openssl: str, public_key: Path, dist: Path) -> dict:
     return parse_sums(raw)
 
 
+
+def _verify_legacy_predecessor(openssl, public_key, dist, *, manifest_sha256,
+                               component, commit, files, successor_sequence):
+    """Only the exact existing first-epoch predecessor; never a candidate verifier."""
+    if not HEX64_RE.fullmatch(manifest_sha256) or not COMMIT_RE.fullmatch(commit):
+        raise SigningError("invalid legacy predecessor identity")
+    sums = dist / "SHA256SUMS"
+    raw = require_regular(sums, "legacy SHA256SUMS", MAX_SUMS_BYTES)
+    sig = require_regular(dist / "SHA256SUMS.sig", "legacy signature", ED25519_SIG_BYTES)
+    verify_ed25519_file(openssl, public_key, sums, dist / "SHA256SUMS.sig")
+    if (require_regular(sums, "legacy SHA256SUMS", MAX_SUMS_BYTES) != raw
+            or require_regular(dist / "SHA256SUMS.sig", "legacy signature", ED25519_SIG_BYTES) != sig):
+        raise SigningError("legacy signature input changed")
+    if hashlib.sha256(raw).hexdigest() != manifest_sha256:
+        raise SigningError("legacy predecessor manifest digest differs")
+    previous = _parse_sums(raw, _LEGACY_FORMAT_ID)
+    if (previous["component"] != component or previous["commit"] != commit
+            or set(previous["files"]) != set(files)):
+        raise SigningError("legacy predecessor component/ref/entry set differs")
+    if successor_sequence <= previous["sequence"]:
+        raise SigningError("successor sequence must exceed legacy predecessor")
+    for name, digest in previous["files"].items():
+        if sha256_file(dist / name) != digest:
+            raise SigningError(f"legacy predecessor asset differs: {name}")
+        if name.endswith(".tar.gz"):
+            side = require_regular(dist / (name + ".sha256"), "legacy sidecar", 4096)
+            if side != f"{digest}  {name}\n".encode("ascii"):
+                raise SigningError(f"legacy predecessor sidecar differs: {name}")
+    return previous
+
+
+def _release_asset_identity(release, expected_names, tag):
+    """Exact GitHub release/asset identity snapshot for the bounded first epoch."""
+    if (not isinstance(release, dict) or release.get("tag_name") != tag
+            or type(release.get("id")) is not int or release["id"] <= 0
+            or not isinstance(release.get("assets"), list)):
+        raise SigningError("unverified release identity")
+    assets = {}
+    ids = set()
+    for asset in release["assets"]:
+        name, aid, size = asset.get("name"), asset.get("id"), asset.get("size")
+        digest = asset.get("digest")
+        if (name in assets or type(aid) is not int or aid <= 0 or aid in ids
+                or type(size) is not int or size <= 0
+                or (digest is not None and (not isinstance(digest, str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)))):
+            raise SigningError("invalid or duplicate release asset identity")
+        assets[name] = (aid, size, digest)
+        ids.add(aid)
+    if set(assets) != set(expected_names):
+        raise SigningError("release asset set differs")
+    return release["id"], assets
+
+
+def _check_release_asset_bytes(dist, snapshot):
+    for name, (_, size, digest) in snapshot[1].items():
+        path = dist / name
+        if (path.stat().st_size != size
+                or (digest is not None and digest != "sha256:" + sha256_file(path))):
+            raise SigningError(f"release asset metadata differs from bytes: {name}")
+
 def sign_ed25519_file(openssl: str, privkey: Path, data_path: Path, sig_out: Path) -> None:
     require_regular(privkey, "private key", MAX_PUBKEY_BYTES)
     check_output(sig_out)
@@ -151,7 +213,7 @@ def sign_ed25519_file(openssl: str, privkey: Path, data_path: Path, sig_out: Pat
 
 
 def validate_filename(name: str) -> str:
-    if not FILENAME_RE.fullmatch(name) or name in (".", ".."):
+    if not FILENAME_RE.fullmatch(name) or name in (".", "..", "SHA256SUMS", "SHA256SUMS.sig"):
         raise SigningError(f"invalid release asset filename: {name!r}")
     return name
 
@@ -159,7 +221,7 @@ def validate_filename(name: str) -> str:
 def render_sums(component: str, sequence: int, commit: str, entries: dict[str, str]) -> bytes:
     if not COMPONENT_RE.fullmatch(component):
         raise SigningError(f"invalid component name: {component!r}")
-    if not isinstance(sequence, int) or sequence < 1:
+    if type(sequence) is not int or not 1 <= sequence <= 2147483647:
         raise SigningError(f"sequence must be a positive integer, got {sequence!r}")
     if not COMMIT_RE.fullmatch(commit):
         raise SigningError(f"commit must be 40 lowercase hex chars, got {commit!r}")
@@ -184,6 +246,10 @@ def render_sums(component: str, sequence: int, commit: str, entries: dict[str, s
 
 
 def parse_sums(raw: bytes) -> dict:
+    return _parse_sums(raw, FORMAT_ID)
+
+
+def _parse_sums(raw: bytes, expected_format: str) -> dict:
     if len(raw) == 0 or len(raw) > MAX_SUMS_BYTES:
         raise SigningError("SHA256SUMS is empty or exceeds size bound")
     try:
@@ -192,7 +258,7 @@ def parse_sums(raw: bytes) -> dict:
         raise SigningError("SHA256SUMS must be ASCII") from exc
     if not text.endswith("\n") or "\r" in text:
         raise SigningError("SHA256SUMS must use LF line endings")
-    lines = text.splitlines()
+    lines = text[:-1].split("\n")
     if len(lines) < 5:
         raise SigningError("SHA256SUMS missing required headers or entries")
 
@@ -204,11 +270,11 @@ def parse_sums(raw: bytes) -> dict:
             raise SigningError(f"SHA256SUMS line {idx + 1} must start with {prefix!r}")
         headers[key] = lines[idx][len(prefix):]
 
-    if headers["format"] != FORMAT_ID:
+    if headers["format"] != expected_format:
         raise SigningError(f"unsupported SHA256SUMS format: {headers['format']!r}")
     if not COMPONENT_RE.fullmatch(headers["component"]):
         raise SigningError(f"invalid component header: {headers['component']!r}")
-    if not SEQ_RE.fullmatch(headers["sequence"]):
+    if not SEQ_RE.fullmatch(headers["sequence"]) or int(headers["sequence"]) > 2147483647:
         raise SigningError(f"invalid sequence header: {headers['sequence']!r}")
     if not COMMIT_RE.fullmatch(headers["commit"]):
         raise SigningError(f"invalid commit header: {headers['commit']!r}")

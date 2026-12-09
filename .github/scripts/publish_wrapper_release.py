@@ -49,7 +49,7 @@ class Publication:
     def __init__(self, repo, tag, source, dist, dispatch=False, prerelease=False,
                  signing_key=None, sequence=None, rotation_key=None, rotation_sig=None,
                  openssl="openssl", runner=subprocess.run, public_key=None,
-                 allow_unsigned_migration=False):
+                 allow_unsigned_migration=False, legacy_predecessor_sha256=None):
         if not REPO.fullmatch(repo) or not TAG.fullmatch(tag) or not HEX.fullmatch(source):
             raise PublicationError("invalid repository, tag, or exact 40-digit source SHA")
         self.repo, self.tag, self.source = repo, tag, source
@@ -63,6 +63,12 @@ class Publication:
         self.allow_unsigned_migration = allow_unsigned_migration
         self.signed = signing_key is not None
         self.sequence = sequence
+        self.legacy_predecessor_sha256 = legacy_predecessor_sha256
+        if legacy_predecessor_sha256 is not None and (
+                repo != "humtr/codex" or tag != "wrapper" or not self.signed or not dispatch
+                or rotation_key is not None or rotation_sig is not None
+                or allow_unsigned_migration or not HASH.fullmatch(legacy_predecessor_sha256)):
+            raise PublicationError("invalid first-epoch predecessor scope")
         self.has_rotation = rotation_key is not None
         self.public_key_pem = None
         self.public_key_sha256 = None
@@ -200,7 +206,7 @@ class Publication:
         if not isinstance(raw, dict) or raw.get("sha") != self.source:
             raise PublicationError("publication source is not the verified Git commit")
 
-    def notes_and_asset_readback(self):
+    def notes_and_asset_readback(self, expected_release_id=None):
         release = self.api(f"releases/tags/{self.tag}")
         if release.get("tag_name") != self.tag:
             raise PublicationError("release tag_name changed during publication")
@@ -213,6 +219,11 @@ class Publication:
             )
         assets = release.get("assets", [])
         names = [asset.get("name") for asset in assets]
+        snapshot = None
+        if self.legacy_predecessor_sha256 is not None:
+            snapshot = release_sign._release_asset_identity(release, self.assets, self.tag)
+            if snapshot[0] != expected_release_id:
+                raise PublicationError("release identity changed")
         for name in self.assets:
             if names.count(name) != 1:
                 raise PublicationError(f"release asset missing or duplicated: {name}")
@@ -239,6 +250,8 @@ class Publication:
                     raise PublicationError(f"release API asset digest mismatch: {name}")
                 if asset.get("size") != path.stat().st_size:
                     raise PublicationError(f"release API asset size mismatch: {name}")
+            if snapshot is not None:
+                release_sign._check_release_asset_bytes(Path(tmp), snapshot)
             if self.signed:
                 try:
                     parsed = release_sign.verify_release(
@@ -252,6 +265,9 @@ class Publication:
                             raise PublicationError(f"signed readback digest mismatch: {fname}")
                 except release_sign.SigningError as exc:
                     raise PublicationError(f"signed readback verification failed: {exc}") from exc
+        if snapshot is not None and release_sign._release_asset_identity(
+                self.api(f"releases/tags/{self.tag}"), self.assets, self.tag) != snapshot:
+            raise PublicationError("release assets changed during readback")
         # target_commitish is metadata, not the authoritative peeled tag commit.
         target = release.get("target_commitish")
         if target != self.source:
@@ -259,7 +275,26 @@ class Publication:
                   "have separate authoritative SHA verification.", file=sys.stderr)
         return target, names
 
-    def enforce_monotonic_sequence(self, existing_release):
+    def enforce_monotonic_sequence(self, existing_release, current=None):
+        if self.legacy_predecessor_sha256 is not None:
+            if existing_release is None or current is None:
+                raise PublicationError("explicit legacy predecessor missing")
+            names = {*ASSETS, *SIGNED_EXTRA_ASSETS}
+            snapshot = release_sign._release_asset_identity(existing_release, names, self.tag)
+            with tempfile.TemporaryDirectory(prefix="wrapper-legacy-predecessor-") as tmp:
+                for name in sorted(names):
+                    self.command("release", "download", self.tag, "--repo", self.repo,
+                                 "--pattern", name, "--dir", tmp)
+                release_sign._verify_legacy_predecessor(
+                    self.openssl, self.trusted_key, Path(tmp),
+                    manifest_sha256=self.legacy_predecessor_sha256,
+                    component="wrapper", commit=current[0], files=(ARCHIVE, "install.sh"),
+                    successor_sequence=self.sequence)
+                release_sign._check_release_asset_bytes(Path(tmp), snapshot)
+            if (self.commit_for_ref() != current or release_sign._release_asset_identity(
+                    self.api(f"releases/tags/{self.tag}"), names, self.tag) != snapshot):
+                raise PublicationError("legacy predecessor changed before effect")
+            return
         if existing_release is None:
             return
         names = [asset.get("name") for asset in existing_release.get("assets", [])]
@@ -313,10 +348,14 @@ class Publication:
                 )
 
     def publish(self):
+        if not self.signed:
+            raise PublicationError("unsigned production publication refused (signed release downgrade)")
+        if not self.dispatch:
+            raise PublicationError("tag/source mismatch: tag-event publication is forbidden")
         self.validate_source()
         release = self.api(f"releases/tags/{self.tag}", allow_404=True)
         current = self.commit_for_ref(allow_404=True)
-        self.enforce_monotonic_sequence(release)
+        self.enforce_monotonic_sequence(release, current)
 
         if release is not None:
             if current is None:
@@ -353,7 +392,8 @@ class Publication:
                          *(str(self.dist / name) for name in self.assets), *flags)
 
         self.verify_tag()
-        target, names = self.notes_and_asset_readback()
+        target, names = self.notes_and_asset_readback(
+            release["id"] if self.legacy_predecessor_sha256 is not None else None)
         self.verify_tag()
         retired = [name for name in RETIRED_ASSETS if name in names]
         if retired and not self.signed:
@@ -387,6 +427,7 @@ def main():
     parser.add_argument("--sequence", type=int, default=None)
     parser.add_argument("--public-key", type=Path, default=None)
     parser.add_argument("--allow-unsigned-migration", action="store_true")
+    parser.add_argument("--legacy-predecessor-sha256")
     parser.add_argument("--rotation-key", default=None)
     parser.add_argument("--rotation-sig", default=None)
     parser.add_argument("--openssl", default="openssl")
@@ -406,6 +447,7 @@ def main():
             openssl=args.openssl,
             public_key=args.public_key,
             allow_unsigned_migration=args.allow_unsigned_migration,
+            legacy_predecessor_sha256=args.legacy_predecessor_sha256,
         ).publish()
     except (PublicationError, release_sign.SigningError, OSError, UnicodeError) as err:
         parser.exit(1, f"wrapper release: {err}\n")

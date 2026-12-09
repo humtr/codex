@@ -122,7 +122,7 @@ in `stopped` with no running service PID.
   is not a fresh-start publisher stamp.
 - `select-offline VERSION` and `select-offline --previous` are selection-only
   on the existing helper, requiring exact signed compatible artifacts. The
-  [future support boundary](DELIVERY.md#component-support-boundary-and-transition)
+  [component support boundary](DELIVERY.md#component-support-boundary-and-transition)
   does not remove current previous selections or recovery gates. For an
   enrolled domain, a separately authorized
   external non-target owner must first establish actual sustained ingress,
@@ -159,6 +159,24 @@ in `stopped` with no running service PID.
   Ambiguous, corrupt or unverifiable state remains pending/error.
   Ordinary status and installer admission never repair a pending pair.
   No automatic reentry or running rollback follows recovery.
+- The explicitly authorized first signed epoch is a narrow existing installer
+  owner operation, not a new selection authority. The complete immutable
+  packet binds all original/target identities and the finite original offline
+  domains. Only the exact originally selected v1 current has full archive
+  authentication in this scope; metadata-only histories never enter the
+  executable pair. Remove old previous, retain the original current archive,
+  and move unreferenced old directories outside selectable roots before any
+  new admission. Existing stage/floor publication admits only the exact v2
+  target. The existing journal's before pair is (old current, absent previous),
+  after pair (new current, old current). Before current commits, recover the
+  exact before pair; after commit, finish the exact after pair including Ext
+  entry/alias. Then retire temporary old previous using the same pointer owner
+  and preserve the original directory and archive. No new journal field,
+  ledger, lock, or running rollback. Reacquire the same affected roots/native
+  locks and verify the original intent/domain on retry; no cross-retired
+  rollback or activation from a mixed group. Normal artifact and pair
+  verification is strict v2; external actual maintenance and reentry remain
+  separately authorized (see [delivery](DELIVERY.md#component-support-boundary-and-transition)).
 - Ext is excluded from ordinary offline selection/rollback because its
   executable and alias are installer-owned. The explicit existing installer
   recovery-only path described in [DELIVERY](DELIVERY.md) reacquires the exact

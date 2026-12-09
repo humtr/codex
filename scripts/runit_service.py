@@ -263,18 +263,9 @@ def stable_lock(path: Path, *, create=False):
         os.close(fd)
 
 
-def artifact_identity(home: Path, root: Path, component: str, binary: str,
-                      *, archive_source: Path | None = None) -> dict:
-    """Authenticate actual archive bytes and every extracted file, not local sums alone.
-    archive_source is only an exact reauthentication of legacy bytes supplied by
-    the current signed installer; it does not imply prior admission.
-    """
-    release = RELEASE_COMPONENTS.get(component)
-    if release != binary:
-        raise SupervisionError("unsupported component artifact")
-    real_dirs(root)
-    owned(root, stat.S_ISDIR)
-    signed = root / "signed"
+def _verified_release_manifest(home: Path, signed: Path, tag: str, *,
+                               predecessor=False, singleton=None):
+    real_dirs(signed)
     owned(signed, stat.S_ISDIR)
     sums, sig = signed / "SHA256SUMS", signed / "SHA256SUMS.sig"
     key = signed / "release-public-key.pem"
@@ -282,11 +273,12 @@ def artifact_identity(home: Path, root: Path, component: str, binary: str,
         owned(path, stat.S_ISREG, single=True)
     if sig.stat().st_size != 64 or sums.stat().st_size > 65536:
         raise SupervisionError("invalid signature/manifest size")
+    raw, signature = sums.read_bytes(), sig.read_bytes()
     trust = home / ".local/lib/codex/wrapper/release-public-key.pem"
     owned(trust, stat.S_ISREG, single=True)
     keys = [trust]
     retired = trust.parent / "retired-keys"
-    if exists(retired):
+    if not predecessor and exists(retired):
         owned(retired, stat.S_ISDIR)
         keys += [k for k in sorted(retired.glob("*.pem"))
                  if re.fullmatch(r"[0-9a-f]{64}", k.stem)
@@ -295,32 +287,68 @@ def artifact_identity(home: Path, root: Path, component: str, binary: str,
         owned(key, stat.S_ISREG, single=True)
         keys = [k for k in keys if k.read_bytes() == key.read_bytes()]
     for k in keys:
+        verified_key = sha256_file(k)
         if subprocess.run(
                 ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(k),
                  "-rawin", "-in", str(sums), "-sigfile", str(sig)],
                 capture_output=True, timeout=10).returncode == 0:
-            verified_key = sha256_file(k)
+            if (sha256_file(k) != verified_key or sums.read_bytes() != raw
+                    or sig.read_bytes() != signature):
+                raise SupervisionError("authenticated release bytes changed")
             break
     else:
         raise SupervisionError("untrusted artifact signature")
-    headers = sums.read_text(encoding="ascii").splitlines()[:4]
-    tag = "termux-mcp" if release in MCP_BUNDLE_COMPONENTS else release
-    if (len(headers) != 4 or headers[:2] != [
-            "# format=codex-release-sums-v1", f"# component={tag}"]
-            or not re.fullmatch(r"# sequence=[1-9][0-9]{0,9}", headers[2])
-            or not re.fullmatch(r"# commit=[0-9a-f]{40}", headers[3])):
+    text = raw.decode("ascii")
+    if not text.endswith("\n") or "\r" in text:
+        raise SupervisionError("invalid authenticated manifest line endings")
+    lines = text[:-1].split("\n")
+    fmt = "codex-release-sums-v1" if predecessor else "codex-release-sums-v2"
+    tags = {f"# component={tag}"}
+    if predecessor and singleton is not None:
+        tags.add(f"# component={singleton}")
+    if (len(lines) < 5 or lines[0] != f"# format={fmt}" or lines[1] not in tags
+            or not re.fullmatch(r"# sequence=[1-9][0-9]{0,9}", lines[2])
+            or not re.fullmatch(r"# commit=[0-9a-f]{40}", lines[3])):
         raise SupervisionError("invalid authenticated manifest headers")
-    seq = int(headers[2].removeprefix("# sequence="))
-    commit = headers[3].removeprefix("# commit=")
+    seq = int(lines[2].removeprefix("# sequence="))
     if seq > 2147483647:
         raise SupervisionError("invalid release sequence")
+    entries = {}
+    for line in lines[4:]:
+        m = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9._-]{1,128})", line)
+        if not m or m[2] in entries or m[2] in (".", "..", "SHA256SUMS", "SHA256SUMS.sig"):
+            raise SupervisionError("invalid authenticated manifest entry")
+        entries[m[2]] = m[1]
+    return {"sequence": seq, "commit": lines[3].removeprefix("# commit="),
+            "manifest": hashlib.sha256(raw).hexdigest(),
+            "signature": hashlib.sha256(signature).hexdigest(), "key": verified_key,
+            "tag": lines[1].removeprefix("# component="), "files": entries}
+
+
+def artifact_identity(home: Path, root: Path, component: str, binary: str,
+                      *, archive_source: Path | None = None) -> dict:
+    """Ordinary full signed v2 identity; exact archive bytes and every extracted file."""
+    return _artifact_identity(home, root, component, binary, archive_source=archive_source)
+
+
+def _artifact_identity(home: Path, root: Path, component: str, binary: str,
+                       *, archive_source: Path | None = None, predecessor=False) -> dict:
+    release = RELEASE_COMPONENTS.get(component)
+    if release != binary:
+        raise SupervisionError("unsupported component artifact")
+    real_dirs(root)
+    owned(root, stat.S_ISDIR)
+    signed = root / "signed"
+    tag = "termux-mcp" if release in MCP_BUNDLE_COMPONENTS else release
+    manifest = _verified_release_manifest(home, signed, tag, predecessor=predecessor)
+    seq, commit = manifest["sequence"], manifest["commit"]
     archive_name = f"{release}-aarch64-linux-android.tar.gz"
     archive = signed / archive_name
     if not exists(archive) and archive_source is not None:
         archive = archive_source
     owned(archive, stat.S_ISREG, single=True)
     digest = sha256_file(archive)
-    if archive.stat().st_size > 67108864 or read_checksums(sums).get(archive_name) != digest:
+    if archive.stat().st_size > 67108864 or manifest["files"].get(archive_name) != digest:
         raise SupervisionError("signed archive mismatch")
     sidecar = signed / (archive_name + ".sha256")
     if exists(sidecar) and read_checksums(sidecar).get(archive_name) != digest:
@@ -411,9 +439,273 @@ def artifact_identity(home: Path, root: Path, component: str, binary: str,
     generation = f"{version}-{commit[:8]}" + (f"-{seq}" if tag == "termux-mcp" else "")
     validate_token(generation, VER_RE, "generation")
     return {"sequence": seq, "generation": generation, "commit": commit,
-            "manifest": sha256_file(sums), "signature": sha256_file(sig),
-            "key": verified_key, "archive": digest, "binary": extracted[entry]}
+            "manifest": manifest["manifest"], "signature": manifest["signature"],
+            "key": manifest["key"], "archive": digest, "binary": extracted[entry]}
 
+
+
+def _retirement_json(path):
+    def unique(items):
+        result = {}
+        for name, value in items:
+            if name in result:
+                raise SupervisionError("duplicate retirement packet field")
+            result[name] = value
+        return result
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+
+
+def _retirement_stamp(path):
+    meta = owned(path, stat.S_ISREG, single=True)
+    if meta.st_mode & 0o077 or not 0 < meta.st_size <= 67108864:
+        raise SupervisionError(f"retirement packet file is not private/bounded: {path}")
+    return (identity(meta), meta.st_mode, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+
+
+def _retirement_fields(value, names):
+    if not isinstance(value, dict) or set(value) != set(names.split()):
+        raise SupervisionError("unexpected retirement input fields")
+    return value
+
+
+def _retirement_hex(value, width=64):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{%d}" % width, value):
+        raise SupervisionError("invalid retirement digest")
+    return value
+
+
+def _retirement_sequence(value):
+    if type(value) is not int or not 0 < value <= 2147483647:
+        raise SupervisionError("invalid retirement sequence")
+    return value
+
+
+def _retirement_wrapper_binary(archive):
+    # Compare the original signed archive, not an extracted legacy executable
+    # claimed by local checksums. No archive extraction here.
+    inventory, sums = {}, None
+    seen = set()
+    total = 0
+    with tarfile.open(archive, "r:gz") as tf:
+        for member in tf:
+            name = member.name.removeprefix("./")
+            if name in ("", ".") and member.isdir():
+                name = "."
+            elif (not name or name.startswith("/") or str(Path(name)) != name
+                  or ".." in Path(name).parts or any(ord(c) < 32 for c in name)):
+                raise SupervisionError("unsafe Wrapper archive member")
+            if (name in seen or member.linkname or member.sparse is not None
+                    or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE)
+                    or member.size < 0 or (member.isdir() and member.size != 0)):
+                raise SupervisionError("invalid Wrapper archive member")
+            seen.add(name)
+            total += member.size
+            if len(seen) > 4096 or total > 268435456:
+                raise SupervisionError("Wrapper archive bound exceeded")
+            if member.isdir():
+                continue
+            with tf.extractfile(member) as stream:
+                if name == "SHA256SUMS":
+                    if member.size > 65536:
+                        raise SupervisionError("oversized Wrapper bundle checksums")
+                    sums = stream.read().decode("ascii")
+                else:
+                    inventory[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    entries = {}
+    for line in (sums or "").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9._/-]+)", line)
+        if not match or match[2] in entries:
+            raise SupervisionError("invalid Wrapper bundle checksums")
+        entries[match[2]] = match[1]
+    if entries != inventory or "bin/codex" not in inventory:
+        raise SupervisionError("Wrapper bundle inventory mismatch")
+    return inventory["bin/codex"]
+
+
+def _retirement_inputs(home, prefix, packet, work, installer):
+    """Immutable input evidence. Only the live existing installer authorizes effects."""
+    directories = {}
+    def check_directory(directory):
+        real_dirs(directory)
+        meta = owned(directory, stat.S_ISDIR)
+        if not directory.is_absolute() or directory.resolve() != directory:
+            raise SupervisionError("noncanonical retirement directory")
+        stamp = (identity(meta), meta.st_mode, meta.st_uid)
+        if directory in directories and directories[directory] != stamp:
+            raise SupervisionError("retirement directory identity changed")
+        directories[directory] = stamp
+    for directory in (home, prefix, packet, work):
+        check_directory(directory)
+    if packet.stat().st_mode & 0o077:
+        raise SupervisionError("retirement packet directory must be private")
+    document = packet / "packet.json"
+    digest = _retirement_hex(packet.name)
+    if document.stat().st_size > 262144:
+        raise SupervisionError("oversized retirement packet")
+    files = {}
+    def checked(path, expected=None, *, private=True):
+        check_directory(path.parent)
+        if private:
+            stamp = _retirement_stamp(path)
+        else:
+            meta = owned(path, stat.S_ISREG, single=True)
+            if not 0 < meta.st_size <= 67108864:
+                raise SupervisionError("retirement input size outside bound")
+            stamp = (identity(meta), meta.st_mode, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+        actual = sha256_file(path)
+        after = path.lstat()
+        if (stamp != (identity(after), after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                or (expected is not None and actual != _retirement_hex(expected))):
+            raise SupervisionError(f"retirement input differs: {path}")
+        files[path] = stamp
+        return actual
+    def verify_inputs():
+        for directory in directories:
+            check_directory(directory)
+        for path, stamp in files.items():
+            real_dirs(path.parent)
+            meta = owned(path, stat.S_ISREG, single=True)
+            if stamp != (identity(meta), meta.st_mode, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns):
+                raise SupervisionError("retirement input identity changed")
+    checked(document, digest)
+    data = _retirement_fields(_retirement_json(document),
+                              "repo home prefix key commit public wrapper components")
+    if (data["repo"] != "humtr/codex" or data["home"] != str(home)
+            or data["prefix"] != str(prefix)):
+        raise SupervisionError("retirement repo/HOME/PREFIX differs")
+    key = checked(home / ".local/lib/codex/wrapper/release-public-key.pem", data["key"], private=False)
+    commit = _retirement_hex(data["commit"], 40)
+    archives = {tag: {f"{tag}-aarch64-linux-android.tar.gz"}
+                for tag in ("codex-ext", "chatgpt-provider", "tunnel-client")}
+    archives["termux-mcp"] = {f"{name}-aarch64-linux-android.tar.gz" for name in MCP_BUNDLE_COMPONENTS}
+    archives["wrapper"] = {"codex-aarch64-linux-android.tar.gz", "install.sh"}
+    public = _retirement_fields(data["public"], "old new")
+    for epoch in ("old", "new"):
+        _retirement_fields(public[epoch], " ".join(archives))
+        for tag, signed_files in archives.items():
+            release = _retirement_fields(public[epoch][tag], "id ref sequence assets")
+            if type(release["id"]) is not int or release["id"] <= 0:
+                raise SupervisionError("invalid approved release ID")
+            ref = _retirement_hex(release["ref"], 40)
+            seq = _retirement_sequence(release["sequence"])
+            names = signed_files | {"SHA256SUMS", "SHA256SUMS.sig"} | {
+                n + ".sha256" for n in signed_files if n.endswith(".tar.gz")}
+            assets = _retirement_fields(release["assets"], " ".join(names))
+            asset_ids = set()
+            directory = packet / epoch / tag
+            real_dirs(directory)
+            if set(p.name for p in directory.iterdir()) != names:
+                raise SupervisionError("approved public asset set differs")
+            for name, info in assets.items():
+                _retirement_fields(info, "id sha256")
+                if type(info["id"]) is not int or info["id"] <= 0 or info["id"] in asset_ids:
+                    raise SupervisionError("invalid approved asset ID")
+                asset_ids.add(info["id"])
+                checked(directory / name, info["sha256"])
+                if epoch == "new":
+                    if tag == "wrapper":
+                        fetched = work / name
+                    elif name in ("SHA256SUMS", "SHA256SUMS.sig"):
+                        fetched = work / ("manifest-" + tag) / name
+                    else:
+                        binary = name.split("-aarch64-linux-android.tar.gz")[0]
+                        fetched = work / ("comp-" + binary) / name
+                    checked(fetched, info["sha256"])
+            signed = _verified_release_manifest(home, directory, tag, predecessor=epoch == "old")
+            if (signed["key"] != key or signed["commit"] != ref or signed["sequence"] != seq
+                    or signed["files"] != {name: assets[name]["sha256"] for name in signed_files}):
+                raise SupervisionError("approved signed public identity differs")
+            for name in signed_files:
+                if name.endswith(".tar.gz") and (directory / (name + ".sha256")).read_bytes() != (
+                        f'{assets[name]["sha256"]}  {name}\n'.encode("ascii")):
+                    raise SupervisionError("approved archive sidecar differs")
+            if epoch == "new" and (ref != commit or seq <= public["old"][tag]["sequence"]
+                                   or release["id"] != public["old"][tag]["id"]):
+                raise SupervisionError("first-epoch source or public sequence differs")
+    checked(installer, public["new"]["wrapper"]["assets"]["install.sh"]["sha256"], private=False)
+    wrapper = _retirement_fields(data["wrapper"], "old_floor old_binary new_binary upstream original")
+    old_floor = _retirement_sequence(wrapper["old_floor"])
+    new_sequence = public["new"]["wrapper"]["sequence"]
+    if new_sequence <= old_floor:
+        raise SupervisionError("first-epoch Wrapper sequence must exceed installed floor")
+    # An installed original can differ from the previous public tag. Its
+    # actual archived signed evidence must be separately provided, not rebuilt.
+    original_spec = _retirement_fields(wrapper["original"], "path assets")
+    original = Path(original_spec["path"])
+    if original.is_absolute() or ".." in original.parts or str(original) != original_spec["path"]:
+        raise SupervisionError("noncanonical original Wrapper directory")
+    original = packet / original
+    original_names = archives["wrapper"] | {"SHA256SUMS", "SHA256SUMS.sig", "codex-aarch64-linux-android.tar.gz.sha256"}
+    if set(p.name for p in original.iterdir()) != original_names:
+        raise SupervisionError("original Wrapper asset set differs")
+    _retirement_fields(original_spec["assets"], " ".join(original_names))
+    for name in original_names:
+        checked(original / name, original_spec["assets"][name])
+    signed = _verified_release_manifest(home, original, "wrapper", predecessor=True)
+    if (signed["sequence"] != old_floor or signed["key"] != key
+            or signed["files"] != {name: sha256_file(original / name) for name in archives["wrapper"]}):
+        raise SupervisionError("original Wrapper signed identity differs")
+    archive = "codex-aarch64-linux-android.tar.gz"
+    if (original / (archive + ".sha256")).read_bytes() != f'{signed["files"][archive]}  {archive}\n'.encode():
+        raise SupervisionError("original Wrapper sidecar differs")
+    if (_retirement_wrapper_binary(original / archive) != _retirement_hex(wrapper["old_binary"])
+            or _retirement_wrapper_binary(packet / "new/wrapper" / archive) != _retirement_hex(wrapper["new_binary"])
+            or checked(work / "extract/bin/codex", wrapper["new_binary"], private=False) != wrapper["new_binary"]):
+        raise SupervisionError("Wrapper original/successor executable differs")
+    if wrapper["upstream"] != "none":
+        _retirement_hex(wrapper["upstream"])
+    scopes = _retirement_fields(data["components"], " ".join(RELEASE_COMPONENTS))
+    for component, binary in RELEASE_COMPONENTS.items():
+        scope = _retirement_fields(scopes[component], "old_floor current previous entries original domain ext_alias")
+        old_floor = _retirement_sequence(scope["old_floor"])
+        current = validate_token(scope["current"], VER_RE, "legacy current")
+        previous = scope["previous"]
+        if previous is not None:
+            validate_token(previous, VER_RE, "legacy previous")
+        if (not isinstance(scope["entries"], dict) or not 0 < len(scope["entries"]) <= 512
+                or current not in scope["entries"] or previous == current
+                or (previous is not None and previous not in scope["entries"])):
+            raise SupervisionError("invalid approved legacy inventory")
+        sequences = set()
+        for name, entry in scope["entries"].items():
+            validate_token(name, VER_RE, "legacy generation")
+            _retirement_fields(entry, "inode sequence commit manifest signature key archive tag")
+            if (not isinstance(entry["inode"], list) or len(entry["inode"]) != 2
+                    or any(type(n) is not int or n <= 0 for n in entry["inode"])):
+                raise SupervisionError("invalid approved legacy inode")
+            seq = _retirement_sequence(entry["sequence"])
+            if seq > old_floor or seq in sequences:
+                raise SupervisionError("conflicting/above-floor legacy inventory")
+            sequences.add(seq)
+            _retirement_hex(entry["commit"], 40)
+            for field in ("manifest", "signature", "key", "archive"):
+                _retirement_hex(entry[field])
+            if entry["key"] != key:
+                raise SupervisionError("legacy metadata key differs")
+        original = Path(scope["original"])
+        if original.is_absolute() or ".." in original.parts or str(original) != scope["original"]:
+            raise SupervisionError("noncanonical original component archive")
+        scope["archive_source"] = packet / original
+        checked(scope["archive_source"], scope["entries"][current]["archive"])
+        tag = "termux-mcp" if binary in MCP_BUNDLE_COMPONENTS else binary
+        scope["source"] = work / ("comp-" + binary) / "candidate"
+        target = artifact_identity(home, scope["source"], component, binary)
+        new = public["new"][tag]
+        name = f"{binary}-aarch64-linux-android.tar.gz"
+        if (target["key"] != key or target["commit"] != commit or target["sequence"] != new["sequence"]
+                or target["sequence"] <= old_floor or target["generation"] in scope["entries"]
+                or target["archive"] != new["assets"][name]["sha256"]
+                or target["manifest"] != new["assets"]["SHA256SUMS"]["sha256"]
+                or target["signature"] != new["assets"]["SHA256SUMS.sig"]["sha256"]):
+            raise SupervisionError("prepared successor identity differs")
+        scope.update(target=target, all=scopes, verify_inputs=verify_inputs)
+    helper = scopes["transport/tunnel-client"]["source"] / "scripts/runit_service.py"
+    helper_hash = checked(helper, private=False)
+    if (checked(installer.parent / "scripts/runit_service.py", helper_hash, private=False) != helper_hash
+            or Path(__file__).resolve() != helper):
+        raise SupervisionError("not the exact verified successor tunnel helper")
+    verify_inputs()
+    return data, verify_inputs
 
 def read_floor(home: Path, binary: str) -> tuple[Path, int]:
     path = home / ".local/share/codex/components" / (binary + ".sequence")
@@ -619,6 +911,7 @@ class ServiceSupervisor:
         self.prefix = prefix or Path(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"))
         self.sv_bin = sv_bin
         self._proc_reader = proc_reader
+        self._retirement_scope = None  # Direct-child, packet-bound predecessor only.
 
         self.comp_root = self.home / ".local/lib/codex" / self.component
         self.generations_dir = self.comp_root / "generations"
@@ -680,7 +973,9 @@ class ServiceSupervisor:
             return info
         try:
             real_dirs(directory)
-            exact = artifact_identity(self.home, directory, component, binary_name)
+            exact = (self._artifact(version) if self._retirement_scope is not None
+                     and component == self.component and generations_dir == self.generations_dir
+                     else artifact_identity(self.home, directory, component, binary_name))
             if exact["generation"] != version or exact["sequence"] > read_floor(self.home, binary_name)[1]:
                 return info
         except (SupervisionError, OSError, ValueError, subprocess.TimeoutExpired, tarfile.TarError):
@@ -700,9 +995,11 @@ class ServiceSupervisor:
         return validate_token(target.removeprefix("generations/"), VER_RE, "generation")
 
     def _artifact(self, version: str, *, archive_source=None) -> dict:
-        info = artifact_identity(self.home, self.generation_dir(version),
-                                 self.component, self.binary_name,
-                                 archive_source=archive_source)
+        if self._retirement_scope is not None and version == self._retirement_scope["current"]:
+            info = self._retirement_predecessor(self.generation_dir(version))
+        else:
+            info = artifact_identity(self.home, self.generation_dir(version),
+                                     self.component, self.binary_name, archive_source=archive_source)
         if info["generation"] != version:
             raise SupervisionError("artifact generation name differs from signed identity")
         return info
@@ -738,6 +1035,9 @@ class ServiceSupervisor:
             component = str(root.relative_to(self.home / ".local/lib/codex"))
             other = ServiceSupervisor(component=component, binary_name=RELEASE_COMPONENTS[component],
                                       service_name=self.service_name, home=self.home, prefix=self.prefix)
+            if self._retirement_scope is not None:
+                other._retirement_scope = self._retirement_scope["all"][component]
+                other._retirement_state(require_prepared=True)
             other._intent_free()
             other._pair()
 
@@ -1476,154 +1776,562 @@ class ServiceSupervisor:
                 if actual != registry or self._check_group(actual) != plan:
                     raise SupervisionError("admission registration/config scope changed")
             verify()
-            stage = self._admission_stage()
-            floor_path, floor = read_floor(self.home, self.binary_name)
-            if self.component == "ext" and exists(intent):
-                record = self._read_selection_intent(intent)
-                if (record["operation"] != "select" or seq > floor
-                        or record["after"]["current"] != {"version": version, "artifact": exact}
-                        or self._artifact(version) != exact):
-                    raise SupervisionError("Ext selection pending; explicit recovery required")
-                verify()
-                return {"admitted": True, "selected": False, "activation_state": "pending_activation",
-                        "service": self.service_name, "generation": version, "sequence": seq,
-                        "enrollment_mode": "none"}
-            if seq < floor:
-                raise SupervisionError(f"sequence rollback rejected (got {seq}, installed {floor})")
-            if exists(stage) and artifact_identity(self.home, stage, self.component, self.binary_name) != exact:
+            return self._admit_install_locked(source, exact, creator, registry, plan, verify)
+
+    def _admit_install_locked(self, source, exact, creator, registry, plan, verify,
+                              *, select_unregistered=True):
+        # The caller holds the existing activation lock and verified installer
+        # owner. First-epoch retirement also holds the originating offline domain.
+        seq, version = exact["sequence"], exact["generation"]
+        intent = self.comp_root / ".selection-intent.json"
+        stage = self._admission_stage()
+        floor_path, floor = read_floor(self.home, self.binary_name)
+        if self.component == "ext" and exists(intent):
+            record = self._read_selection_intent(intent)
+            if (record["operation"] != "select" or seq > floor
+                    or record["after"]["current"] != {"version": version, "artifact": exact}
+                    or self._artifact(version) != exact):
+                raise SupervisionError("Ext selection pending; explicit recovery required")
+            verify()
+            return {"admitted": True, "selected": False, "activation_state": "pending_activation",
+                    "service": self.service_name, "generation": version, "sequence": seq,
+                    "enrollment_mode": "none"}
+        if seq < floor:
+            raise SupervisionError(f"sequence rollback rejected (got {seq}, installed {floor})")
+        if exists(stage) and artifact_identity(self.home, stage, self.component, self.binary_name) != exact:
+            raise SupervisionError("unsettled private admission; exact retry required")
+        # The legacy writer published immutable generation directories
+        # before the floor/prefix/pair. An unreferenced directory can
+        # therefore be actual prior public evidence. Authenticate the
+        # entire finite public inventory, not claimed sequence headers.
+        real_dirs(self.generations_dir, create=True)
+        final = self.generation_dir(version)
+        public, proven, by_sequence, reattest = self._public_inventory(source=source, exact=exact)
+        referenced = {self._strict_link(self.comp_root / name) for name in ("current", "previous")}
+        referenced.discard(None)
+        if not referenced <= proven.keys():
+            raise SupervisionError("selected public artifact absent")
+        ext_observation = None
+        if self.component == "ext":
+            ext_observation = self._ext_entry_observation()
+            public_digest = ext_observation[0] and ext_observation[0][1]
+            if public_digest and not any(proven[n]["binary"] == public_digest for n in referenced):
+                matching = [n for n, old in proven.items() if old["binary"] == public_digest]
+                if len(matching) != 1:
+                    raise SupervisionError("ambiguous codex-ext public entry provenance")
+        if seq in by_sequence and by_sequence[seq] != exact:
+            raise SupervisionError("conflicting equal-sequence public identity")
+        if version in proven and proven[version] != exact:
+            raise SupervisionError("immutable generation identity conflict")
+        def verify_inventory():
+            verify()
+            if sorted(p.name for p in self.generations_dir.iterdir()
+                      if not p.name.startswith(".")) != public:
+                raise SupervisionError("public generation inventory changed")
+        verify_inventory()
+        # Exact incoming archive can reauthenticate a legacy image;
+        # only after the entire inventory and prefix proof are checked.
+        for name in reattest:
+            self._retain_archive(self.generation_dir(name), source, proven[name])
+            if self._artifact(name) != proven[name]:
+                raise SupervisionError("legacy artifact readback mismatch")
+        highest = max(by_sequence, default=floor)
+        if highest > floor:
+            for name, old in proven.items():
+                if old["sequence"] > floor:
+                    sync_tree(self.generation_dir(name))
+            fsync_dir(self.generations_dir)
+            verify_inventory()
+            atomic_write_private(floor_path, str(highest) + "\n")
+            floor = read_floor(self.home, self.binary_name)[1]
+            if floor != highest:
+                raise SupervisionError("legacy floor readback mismatch")
+        if seq < floor:
+            raise SupervisionError(f"sequence rollback rejected (got {seq}, installed {floor})")
+        if exists(stage):
+            if artifact_identity(self.home, stage, self.component, self.binary_name) != exact:
                 raise SupervisionError("unsettled private admission; exact retry required")
-            # The legacy writer published immutable generation directories
-            # before the floor/prefix/pair. An unreferenced directory can
-            # therefore be actual prior public evidence. Authenticate the
-            # entire finite public inventory, not claimed sequence headers.
-            real_dirs(self.generations_dir, create=True)
-            final = self.generation_dir(version)
-            public, proven, by_sequence, reattest = self._public_inventory(source=source, exact=exact)
-            referenced = {self._strict_link(self.comp_root / name) for name in ("current", "previous")}
-            referenced.discard(None)
-            if not referenced <= proven.keys():
-                raise SupervisionError("selected public artifact absent")
-            ext_observation = None
-            if self.component == "ext":
-                ext_observation = self._ext_entry_observation()
-                public_digest = ext_observation[0] and ext_observation[0][1]
-                if public_digest and not any(proven[n]["binary"] == public_digest for n in referenced):
-                    matching = [n for n, old in proven.items() if old["binary"] == public_digest]
-                    if len(matching) != 1:
-                        raise SupervisionError("ambiguous codex-ext public entry provenance")
-            if seq in by_sequence and by_sequence[seq] != exact:
-                raise SupervisionError("conflicting equal-sequence public identity")
-            if version in proven and proven[version] != exact:
-                raise SupervisionError("immutable generation identity conflict")
-            def verify_inventory():
-                verify()
-                if sorted(p.name for p in self.generations_dir.iterdir()
-                          if not p.name.startswith(".")) != public:
-                    raise SupervisionError("public generation inventory changed")
-            verify_inventory()
-            # Exact incoming archive can reauthenticate a legacy image;
-            # only after the entire inventory and prefix proof are checked.
-            for name in reattest:
-                self._retain_archive(self.generation_dir(name), source, proven[name])
-                if self._artifact(name) != proven[name]:
-                    raise SupervisionError("legacy artifact readback mismatch")
-            highest = max(by_sequence, default=floor)
-            if highest > floor:
-                for name, old in proven.items():
-                    if old["sequence"] > floor:
-                        sync_tree(self.generation_dir(name))
-                fsync_dir(self.generations_dir)
-                verify_inventory()
-                atomic_write_private(floor_path, str(highest) + "\n")
-                floor = read_floor(self.home, self.binary_name)[1]
-                if floor != highest:
-                    raise SupervisionError("legacy floor readback mismatch")
-            if seq < floor:
-                raise SupervisionError(f"sequence rollback rejected (got {seq}, installed {floor})")
-            if exists(stage):
-                if artifact_identity(self.home, stage, self.component, self.binary_name) != exact:
-                    raise SupervisionError("unsettled private admission; exact retry required")
-            elif exists(final):
-                # Existing final has exact authenticated bytes, potentially
-                # from a legacy layout. Retain the archive before relying on
-                # it. No new selection or public executable yet.
-                self._retain_archive(final, source, exact)
-                if self._artifact(version) != exact:
-                    raise SupervisionError("existing final identity mismatch")
-                sync_tree(final)
-                fsync_dir(self.generations_dir)
-            else:
-                if seq == floor:
-                    raise SupervisionError("missing equal-sequence admission evidence")
-                temp = stage.with_name(f"{stage.name}.tmp.{os.getpid()}.{time.time_ns()}")
-                shutil.copytree(source, temp, symlinks=False)
-                sync_tree(temp)
-                if artifact_identity(self.home, temp, self.component, self.binary_name) != exact:
-                    raise SupervisionError("private admission readback mismatch")
-                rename_noreplace(temp, stage)
-                fsync_dir(stage.parent)
-            verify_inventory()
-            # The stage is already durable and outside generations. Any
-            # uncertain floor write leaves stage intact and cannot publish.
-            atomic_write_private(floor_path, str(seq) + "\n")
-            if read_floor(self.home, self.binary_name)[1] != seq:
-                raise SupervisionError("component floor readback mismatch")
-            verify_inventory()
-            if not exists(final):
-                rename_noreplace(stage, final)
-                fsync_dir(self.generations_dir)
-                fsync_dir(stage.parent)
-            if exists(stage):
-                self._retain_archive(final, stage, exact)
+        elif exists(final):
+            # Existing final has exact authenticated bytes, potentially
+            # from a legacy layout. Retain the archive before relying on
+            # it. No new selection or public executable yet.
+            self._retain_archive(final, source, exact)
             if self._artifact(version) != exact:
-                raise SupervisionError("published artifact readback mismatch")
+                raise SupervisionError("existing final identity mismatch")
             sync_tree(final)
             fsync_dir(self.generations_dir)
+        else:
+            if seq == floor:
+                raise SupervisionError("missing equal-sequence admission evidence")
+            temp = stage.with_name(f"{stage.name}.tmp.{os.getpid()}.{time.time_ns()}")
+            shutil.copytree(source, temp, symlinks=False)
+            sync_tree(temp)
+            if artifact_identity(self.home, temp, self.component, self.binary_name) != exact:
+                raise SupervisionError("private admission readback mismatch")
+            rename_noreplace(temp, stage)
             fsync_dir(stage.parent)
+        verify_inventory()
+        # The stage is already durable and outside generations. Any
+        # uncertain floor write leaves stage intact and cannot publish.
+        atomic_write_private(floor_path, str(seq) + "\n")
+        if read_floor(self.home, self.binary_name)[1] != seq:
+            raise SupervisionError("component floor readback mismatch")
+        verify_inventory()
+        if not exists(final):
+            rename_noreplace(stage, final)
+            fsync_dir(self.generations_dir)
+            fsync_dir(stage.parent)
+        if exists(stage):
+            self._retain_archive(final, stage, exact)
+        if self._artifact(version) != exact:
+            raise SupervisionError("published artifact readback mismatch")
+        sync_tree(final)
+        fsync_dir(self.generations_dir)
+        fsync_dir(stage.parent)
+        verify()
+        # An exact surviving duplicate stage is removed only after the
+        # durable floor and authenticated immutable final are read back.
+        if exists(stage):
+            if artifact_identity(self.home, stage, self.component, self.binary_name) != exact:
+                raise SupervisionError("private stage identity changed")
+            # Remove the exact duplicate from the pending name atomically.
+            # A crash during cleanup cannot leave a partial pending artifact.
+            completed = stage.with_name(f"{stage.name}.complete.{os.getpid()}.{time.time_ns()}")
+            rename_noreplace(stage, completed)
+            fsync_dir(stage.parent)
+            shutil.rmtree(completed)
+            fsync_dir(stage.parent)
+        selected = False
+        if select_unregistered and not exists(self.comp_root / ".selection-intent.json"):
+            pair = self._pair()
+            current = pair["current"] and pair["current"]["version"]
+            # First root exclusive creation remains in this synchronous
+            # owner. An already authenticated unregistered namespace
+            # retains its explicit supported no-consumer path.
+            can_select = not registry and (
+                (creator and current is None and pair["previous"] is None)
+                or current is not None)
+            if can_select:
+                self._check_related_pairs()
+                self._check_provider_transition(current, self._component_generation(version))
+                if self.component == "ext" and self._ext_entry_observation() != ext_observation:
+                    raise SupervisionError("codex-ext public entry changed before selection")
+                domain = self._selection_domain(registry)
+                def verify_selection():
+                    verify()
+                    if self._selection_domain(self._registry()) != domain:
+                        raise SupervisionError("unregistered selection domain changed")
+                self._select(version, current if current != version else (
+                    pair["previous"] and pair["previous"]["version"]),
+                    verify=verify_selection, domain=domain)
+                selected = True
+        verify()
+        return {"admitted": True, "selected": selected,
+                "activation_state": "not_enrolled" if selected else "pending_activation",
+                "service": self.service_name, "generation": version,
+                "sequence": seq,
+                "enrollment_mode": (plan["configs"].get(self.service_name.removesuffix("-mcp"))
+                                    or ("none", None))[0]}
+
+    def _retirement_metadata(self, directory, version):
+        scope = self._retirement_scope
+        expected = scope["entries"][version]
+        real_dirs(directory)
+        if list(identity(owned(directory, stat.S_ISDIR))) != expected["inode"]:
+            raise SupervisionError("legacy directory identity differs")
+        tag = "termux-mcp" if self.binary_name in MCP_BUNDLE_COMPONENTS else self.binary_name
+        singleton = self.binary_name if tag == "termux-mcp" and version != scope["current"] else None
+        signed = directory / "signed"
+        proof = _verified_release_manifest(self.home, signed, tag,
+                                           predecessor=True, singleton=singleton)
+        name = f"{self.binary_name}-aarch64-linux-android.tar.gz"
+        names = ({f"{b}-aarch64-linux-android.tar.gz" for b in MCP_BUNDLE_COMPONENTS}
+                 if proof["tag"] == "termux-mcp" else {name})
+        if (set(proof["files"]) != names or proof["files"][name] != expected["archive"]
+                or any(proof[field] != expected[field]
+                       for field in ("sequence", "commit", "manifest", "signature", "key", "tag"))):
+            raise SupervisionError("legacy signed metadata differs")
+        suffix = "-" + proof["commit"][:8]
+        if proof["tag"] == "termux-mcp":
+            suffix += "-" + str(proof["sequence"])
+        if (not version.endswith(suffix)
+                or (self.component != "transport/tunnel-client" and version != "0.1.0" + suffix)):
+            raise SupervisionError("legacy generation name differs")
+        if set(p.name for p in signed.iterdir()) - {
+                "SHA256SUMS", "SHA256SUMS.sig", "release-public-key.pem", name, name + ".sha256"}:
+            raise SupervisionError("unknown legacy signed evidence")
+        archive = signed / name
+        if exists(archive):
+            owned(archive, stat.S_ISREG, single=True)
+            if sha256_file(archive) != expected["archive"]:
+                raise SupervisionError("legacy retained archive differs")
+        sidecar = signed / (name + ".sha256")
+        if exists(sidecar):
+            owned(sidecar, stat.S_ISREG, single=True)
+            if sidecar.read_bytes() != f'{expected["archive"]}  {name}\n'.encode("ascii"):
+                raise SupervisionError("legacy archive sidecar differs")
+        return proof
+
+    def _retirement_predecessor(self, directory):
+        scope = self._retirement_scope
+        version = scope["current"]
+        self._retirement_metadata(directory, version)
+        exact = _artifact_identity(self.home, directory, self.component, self.binary_name,
+                                   archive_source=scope["archive_source"], predecessor=True)
+        expected = scope["entries"][version]
+        if (exact["generation"] != version or any(exact[field] != expected[field]
+                for field in ("sequence", "commit", "manifest", "signature", "key", "archive"))):
+            raise SupervisionError("original selected archive identity differs")
+        return exact
+
+    def _retirement_custody(self):
+        return self.home / ".local/state/codex/retired-signed-v1" / self.component
+
+    def _retirement_state(self, *, require_prepared=False, domain=None):
+        scope = self._retirement_scope
+        target = scope["target"]
+        old_name, new_name = scope["current"], target["generation"]
+        root, generations, custody = self.comp_root, self.generations_dir, self._retirement_custody()
+        real_dirs(generations)
+        owned(generations, stat.S_ISDIR)
+        if set(p.name for p in root.iterdir()) - {
+                "generations", "current", "previous", ".activation.lock", ".selection-intent.json"}:
+            raise SupervisionError("unknown component root evidence")
+        public = set(p.name for p in generations.iterdir())
+        retired = set()
+        if exists(custody):
+            real_dirs(custody)
+            owned(custody, stat.S_ISDIR)
+            retired = set(p.name for p in custody.iterdir())
+        legacy = set(scope["entries"])
+        if ((public - {new_name}) | retired != legacy
+                or public & retired or retired - legacy):
+            raise SupervisionError("unknown, missing or duplicate legacy custody")
+        for version in legacy:
+            self._retirement_metadata((custody if version in retired else generations) / version, version)
+        original = (custody if old_name in retired else generations) / old_name
+        old = self._retirement_predecessor(original)
+        archive = original / "signed" / f"{self.binary_name}-aarch64-linux-android.tar.gz"
+        retained = exists(archive)
+        if old_name in retired and not retained:
+            raise SupervisionError("original archive not retained in custody")
+        stage = self._admission_stage()
+        floor_path, floor = read_floor(self.home, self.binary_name)
+        for path in floor_path.parent.iterdir():
+            if (path.name.startswith("." + self.binary_name + ".")
+                    or path.name.startswith("." + floor_path.name + ".")) and path != stage:
+                raise SupervisionError("unknown private admission or floor evidence")
+        staged, final = exists(stage), new_name in public
+        for path in ([stage] if staged else []) + ([generations / new_name] if final else []):
+            if artifact_identity(self.home, path, self.component, self.binary_name) != target:
+                raise SupervisionError("first-epoch candidate identity differs")
+        if (floor not in (scope["old_floor"], target["sequence"])
+                or (floor == target["sequence"] and not (staged or final))
+                or (final and floor != target["sequence"])):
+            raise SupervisionError("unproved first-epoch floor")
+        current = self._strict_link(self.current_link)
+        previous = self._strict_link(self.previous_link)
+        intent_path = root / ".selection-intent.json"
+        intent = exists(intent_path)
+        before = {"current": {"version": old_name, "artifact": old}, "previous": None}
+        after = {"current": {"version": new_name, "artifact": target}, "previous": before["current"]}
+        histories_prepared = legacy - {old_name} <= retired
+        prepared = histories_prepared and retained and previous in (None, old_name)
+        if intent:
+            if (not prepared or not final or staged or old_name in retired
+                    or (current, previous) not in ((old_name, None), (old_name, old_name), (new_name, old_name))):
+                raise SupervisionError("unexpected first-epoch interrupted selection state")
+            if domain is None:
+                raise SupervisionError("related selection intent requires its originating owner first")
+            expected = {"root": str(root), "operation": "select",
+                        "before": before, "after": after, "domain": domain}
+            if self._read_selection_intent(intent_path) != expected:
+                raise SupervisionError("foreign first-epoch selection intent")
+        elif current == old_name:
+            if (old_name in retired or previous not in (None, scope["previous"])
+                    or (previous is not None and (retired or staged or final))
+                    or ((staged or final) and not prepared)):
+                raise SupervisionError("unexpected original selected pair")
+        elif current == new_name:
+            if (not prepared or not final or staged or previous not in (None, old_name)
+                    or (old_name in retired and previous is not None)):
+                raise SupervisionError("unexpected successor selected pair")
+        else:
+            raise SupervisionError("unknown first-epoch current")
+        if require_prepared and not prepared:
+            raise SupervisionError("related legacy root is not prepared")
+        if self.component == "ext":
+            entry, alias = self._ext_entry_observation()
+            legal = {old["binary"]} if current == old_name else {target["binary"]}
+            if intent and current == new_name:
+                legal.add(old["binary"])
+            if (entry is None or entry[1] not in legal or alias is None
+                    or list(alias) != scope["ext_alias"]):
+                raise SupervisionError("first-epoch Ext public entry differs")
+        elif scope["ext_alias"] is not None:
+            raise SupervisionError("unexpected component public alias evidence")
+        return {"old": old, "current": current, "previous": previous, "intent": intent,
+                "staged": staged, "final": final, "retired": retired, "prepared": prepared,
+                "initial": current == old_name and previous == scope["previous"] and not retired
+                           and not (intent or staged or final) and floor == scope["old_floor"],
+                "complete": current == new_name and previous is None and retired == legacy and not intent}
+
+    def _retirement_move(self, version, verify):
+        custody = self._retirement_custody()
+        source, destination = self.generation_dir(version), custody / version
+        verify()
+        if version in (self._strict_link(self.current_link), self._strict_link(self.previous_link)):
+            raise SupervisionError("cannot retire a referenced generation")
+        real_dirs(custody, create=True)
+        owned(custody, stat.S_ISDIR)
+        if exists(source) == exists(destination):
+            raise SupervisionError("legacy custody source/destination collision or loss")
+        if exists(source):
+            self._retirement_metadata(source, version)
+            if source.stat().st_dev != custody.stat().st_dev:
+                raise SupervisionError("legacy custody must use the same device")
             verify()
-            # An exact surviving duplicate stage is removed only after the
-            # durable floor and authenticated immutable final are read back.
-            if exists(stage):
-                if artifact_identity(self.home, stage, self.component, self.binary_name) != exact:
-                    raise SupervisionError("private stage identity changed")
-                # Remove the exact duplicate from the pending name atomically.
-                # A crash during cleanup cannot leave a partial pending artifact.
-                completed = stage.with_name(f"{stage.name}.complete.{os.getpid()}.{time.time_ns()}")
-                rename_noreplace(stage, completed)
-                fsync_dir(stage.parent)
-                shutil.rmtree(completed)
-                fsync_dir(stage.parent)
-            selected = False
-            if not exists(self.comp_root / ".selection-intent.json"):
-                pair = self._pair()
-                current = pair["current"] and pair["current"]["version"]
-                # First root exclusive creation remains in this synchronous
-                # owner. An already authenticated unregistered namespace
-                # retains its explicit supported no-consumer path.
-                can_select = not registry and (
-                    (creator and current is None and pair["previous"] is None)
-                    or current is not None)
-                if can_select:
-                    self._check_related_pairs()
-                    self._check_provider_transition(current, self._component_generation(version))
-                    if self.component == "ext" and self._ext_entry_observation() != ext_observation:
-                        raise SupervisionError("codex-ext public entry changed before selection")
-                    domain = self._selection_domain(registry)
-                    def verify_selection():
+            rename_noreplace(source, destination)
+        self._retirement_metadata(destination, version)
+        if exists(source):
+            raise SupervisionError("legacy custody readback differs")
+        fsync_dir(source.parent)
+        fsync_dir(destination.parent)
+        verify()
+
+    @contextmanager
+    def _retirement_locked(self, verify_owner, *, preflight=False):
+        scope = self._retirement_scope
+        expected = scope["domain"]
+        root = str(self.comp_root)
+        if (not isinstance(expected, dict) or set(expected.get("roots", {})) !=
+                {str(p) for p in self._component_roots()}):
+            raise SupervisionError("approved originating root scope differs")
+        # Only the unregistered original Ext root may have lacked its existing
+        # activation lock. Validate its original inode and inventory first.
+        missing_ext_lock = (self.component == "ext" and expected["roots"][root][1] is None)
+        initialize = missing_ext_lock and not exists(self.comp_root / ".activation.lock")
+        if initialize:
+            if not preflight or exists(self.comp_root / ".selection-intent.json"):
+                raise SupervisionError("cannot create an interrupted selection lock")
+            meta = owned(self.comp_root, stat.S_ISDIR)
+            if expected["roots"][root][0] != [root, *identity(meta), meta.st_uid, meta.st_mode, None]:
+                raise SupervisionError("original Ext root identity differs")
+            if self._registry() or not self._retirement_state()["initial"]:
+                raise SupervisionError("original Ext is not eligible for lock initialization")
+            verify_owner()
+        with self._activation_lock(installer=initialize) as roots:
+            def verify_roots():
+                roots()
+                verify_owner()
+            with self._offline_domain(verify_roots) as (verify, domain):
+                if missing_ext_lock:
+                    # The existing owner created the one previously absent
+                    # lock. Any actual pending intent still binds its inode.
+                    expected = json.loads(json.dumps(expected))
+                    expected["roots"][root][1] = domain["roots"][root][1]
+                if domain != expected:
+                    raise SupervisionError("first-epoch originating native/root domain differs")
+                services = set(domain["services"])
+                if self.component == "providers/chatgpt":
+                    required = {"chatgpt-provider", *self.companion_services}
+                    if len(required) != 3 or services != required:
+                        raise SupervisionError("incomplete approved Provider group")
+                elif services != set(self._service_names()):
+                    raise SupervisionError("incomplete approved component group")
+                if self.component != "ext" and domain["mode"] != "offline":
+                    raise SupervisionError("first-epoch service domain must be offline")
+                yield verify, domain
+                verify()
+
+    def _retirement_prepare(self, verify, domain):
+        state = self._retirement_state(domain=domain)
+        if state["prepared"] or state["complete"]:
+            if state["retired"]:
+                fsync_dir(self.generations_dir)
+                fsync_dir(self._retirement_custody())
+            verify()
+            return
+        scope = self._retirement_scope
+        original = self.generation_dir(scope["current"])
+        verify()
+        self._retain_archive(original, scope["source"], state["old"],
+                             archive_source=scope["archive_source"])
+        if self._retirement_predecessor(original) != state["old"]:
+            raise SupervisionError("retained original archive differs")
+        self._retirement_state(domain=domain)
+        self._write_pointer("previous", None, verify)
+        if self._pair() != {"current": {"version": scope["current"], "artifact": state["old"]},
+                            "previous": None}:
+            raise SupervisionError("original pair readback differs")
+        for version in sorted(set(scope["entries"]) - {scope["current"]}):
+            self._retirement_move(version, verify)
+        self._retirement_state(require_prepared=True, domain=domain)
+
+    def _retirement_commit(self, verify, domain):
+        scope = self._retirement_scope
+        state = self._retirement_state(require_prepared=True, domain=domain)
+        if state["intent"]:
+            self._recover_selection(verify, domain)
+            state = self._retirement_state(require_prepared=True, domain=domain)
+        if state["complete"]:
+            return
+        old, target = scope["current"], scope["target"]
+        version = target["generation"]
+        if state["current"] == old:
+            source = scope["source"]
+            if artifact_identity(self.home, source, self.component, self.binary_name) != target:
+                raise SupervisionError("prepared candidate changed")
+            sync_tree(source)
+            fsync_dir(source.parent)
+            registry = self._registry()
+            self._admit_install_locked(source, target, False, registry, self._check_group(registry),
+                                       verify, select_unregistered=False)
+            self._check_related_pairs()
+            self._check_provider_transition(old, self._component_generation(version))
+            self._select(version, old, verify=verify, domain=domain)
+        state = self._retirement_state(require_prepared=True, domain=domain)
+        if state["current"] != version or state["intent"] or state["staged"]:
+            raise SupervisionError("first-epoch selection has not settled")
+        if self.component == "ext":
+            self._verify_ext_pair(self._pair(), verify)
+        self._write_pointer("previous", None, verify)
+        self._retirement_move(old, verify)
+        if not self._retirement_state(require_prepared=True, domain=domain)["complete"]:
+            raise SupervisionError("first-epoch retirement readback differs")
+
+    def retire_install(self, phase, packet, work, installer):
+        # A single direct installer child; no service stop/start or independent
+        # maintenance authority. The immutable packet never stores progress.
+        if ((self.component, self.binary_name, self.service_name) != ("ext", "codex-ext", "codex-ext")
+                or self.has_runner or self.companion_services):
+            raise SupervisionError("invalid first-epoch installer owner")
+        preflight = phase == "preflight"
+        owner = self._verify_install_owner(recovery=preflight)
+        data, verify_inputs = _retirement_inputs(self.home, self.prefix, packet, work, installer)
+        wrapper = data["wrapper"]
+        seq = data["public"]["new"]["wrapper"]["sequence"]
+        state_root = self.home / ".local/share/codex/wrapper"
+        def wrapper_state():
+            if any(exists(state_root / n) for n in ("activation-journal", "activation-journal.tmp", "activation-state.tmp")):
+                raise SupervisionError("unsettled upstream activation")
+            def digest(path):
+                if not exists(path):
+                    return "none"
+                owned(path, stat.S_ISREG, single=True)
+                return sha256_file(path)
+            if digest(state_root / "activation-state") != wrapper["upstream"]:
+                raise SupervisionError("upstream activation changed")
+            floor = state_root / "release-sequence"
+            owned(floor, stat.S_ISREG, single=True)
+            raw = floor.read_text()
+            if not re.fullmatch(r"[1-9][0-9]{0,9}\n?", raw):
+                raise SupervisionError("invalid Wrapper floor")
+            actual = (digest(self.prefix / "bin/codex"), int(raw))
+            if actual == (wrapper["new_binary"], seq):
+                return "new"
+            if preflight and actual == (wrapper["old_binary"], wrapper["old_floor"]):
+                return "old"
+            raise SupervisionError("Wrapper differs from original or exact successor")
+        wrapper_before = wrapper_state()
+        receipt_identity = None
+        if not preflight:
+            receipt = self.prefix / "bin/.codex-install.lock/transaction"
+            def receipt_state():
+                meta = owned(receipt, stat.S_ISREG, single=True)
+                raw = receipt.read_bytes()
+                if not 0 < len(raw) <= 8192:
+                    raise SupervisionError("invalid committed Wrapper transaction size")
+                return identity(meta), meta.st_mode, meta.st_mtime_ns, meta.st_ctime_ns, raw
+            receipt_identity = receipt_state()
+            lines = receipt_identity[-1].decode("ascii").splitlines()
+            fields = dict(line.split("=", 1) for line in lines)
+            if len(fields) != len(lines):
+                raise SupervisionError("duplicate committed Wrapper transaction field")
+            expected = {"format": "codex-install-v2", "phase": "committed",
+                        "new_sha": wrapper["new_binary"], "signed_sequence": str(seq),
+                        "signed_key_sha": data["key"], "signed_previous_key_sha": data["key"],
+                        "state_before": wrapper["upstream"], "skip_upstream": "1", "requested_version": "none"}
+            if (any(fields.get(k) != v for k, v in expected.items())
+                    or (fields.get("old_sha"), fields.get("signed_previous_sequence")) not in (
+                        (wrapper["old_binary"], str(wrapper["old_floor"])), (wrapper["new_binary"], str(seq)))):
+                raise SupervisionError("committed Wrapper transaction differs from approved transition")
+        def verify_owner():
+            if self._verify_install_owner(recovery=preflight) != owner:
+                raise SupervisionError("first-epoch installer owner changed")
+            if receipt_identity is not None and receipt_state() != receipt_identity:
+                raise SupervisionError("committed Wrapper transaction changed")
+            verify_inputs()
+            if wrapper_state() != wrapper_before:
+                raise SupervisionError("Wrapper changed during first-epoch component effect")
+        supervisors = []
+        order = ("ext", "providers/chatgpt", "transport/tunnel-client",
+                 "mcp/termux-shell", "mcp/termux-codex", "mcp/termux-chatgpt")
+        for component in order:
+            scope = data["components"][component]
+            binary = RELEASE_COMPONENTS[component]
+            service = "termux-shell-tunnel" if binary == "tunnel-client" else binary
+            companions = sorted(set(scope["domain"]["services"]) - {service}) if component == "providers/chatgpt" else []
+            sup = ServiceSupervisor(component=component, binary_name=binary, service_name=service,
+                                    companion_services=companions, home=self.home, prefix=self.prefix)
+            sup._retirement_scope = scope
+            supervisors.append(sup)
+        states = {}
+        # Validate the other groups before the possible existing Ext lock
+        # initialization. No legacy removal or admission during preflight.
+        for sup in supervisors[1:] + supervisors[:1]:
+            with sup._retirement_locked(verify_owner, preflight=preflight) as (verify, domain):
+                states[sup.component] = sup._retirement_state(domain=domain)
+                verify()
+        pending = [s for s in supervisors if any(states[s.component][k] for k in ("intent", "staged"))
+                   or (states[s.component]["final"] and states[s.component]["current"] == s._retirement_scope["current"])]
+        if len(pending) > 1 or (pending and not all(s["prepared"] for s in states.values())):
+            raise SupervisionError("multiple or unprepared first-epoch operations")
+        if wrapper_before == "old" and not all(s["initial"] for s in states.values()):
+            raise SupervisionError("component retirement predates Wrapper commit")
+        complete = wrapper_before == "new" and all(s["complete"] for s in states.values())
+        if preflight:
+            if complete:
+                for sup in supervisors:
+                    with sup._retirement_locked(verify_owner, preflight=True) as (verify, domain):
+                        if not sup._retirement_state(require_prepared=True, domain=domain)["complete"]:
+                            raise SupervisionError("completed first-epoch state changed")
+                        fsync_dir(sup.generations_dir)
+                        fsync_dir(sup._retirement_custody())
+                        fsync_dir(sup.comp_root)
+                        scope = sup._retirement_scope
+                        sup._retirement_scope = None
+                        try:
+                            target = scope["target"]
+                            public, proven, _, _ = sup._public_inventory()
+                            if (public != [target["generation"]] or proven[target["generation"]] != target
+                                    or sup._pair() != {"current": {"version": target["generation"], "artifact": target},
+                                                       "previous": None}):
+                                raise SupervisionError("completed strict successor readback differs")
+                        finally:
+                            sup._retirement_scope = scope
                         verify()
-                        if self._selection_domain(self._registry()) != domain:
-                            raise SupervisionError("unregistered selection domain changed")
-                    self._select(version, current if current != version else (
-                        pair["previous"] and pair["previous"]["version"]),
-                        verify=verify_selection, domain=domain)
-                    selected = True
-            verify()
-            return {"admitted": True, "selected": selected,
-                    "activation_state": "not_enrolled" if selected else "pending_activation",
-                    "service": self.service_name, "generation": version,
-                    "sequence": seq,
-                    "enrollment_mode": (plan["configs"].get(self.service_name.removesuffix("-mcp"))
-                                        or ("none", None))[0]}
+            return {"complete": complete, "phase": phase}
+        for sup in supervisors:
+            with sup._retirement_locked(verify_owner) as (verify, domain):
+                sup._retirement_prepare(verify, domain)
+        for sup in pending + [s for s in supervisors if s not in pending]:
+            with sup._retirement_locked(verify_owner) as (verify, domain):
+                sup._retirement_commit(verify, domain)
+        for sup in supervisors:
+            with sup._retirement_locked(verify_owner) as (verify, domain):
+                if not sup._retirement_state(require_prepared=True, domain=domain)["complete"]:
+                    raise SupervisionError("incomplete first-epoch group")
+                target = sup._retirement_scope["target"]
+                sup._retirement_scope = None
+                public, proven, _, _ = sup._public_inventory()
+                if (public != [target["generation"]] or proven[target["generation"]] != target
+                        or sup._pair() != {"current": {"version": target["generation"], "artifact": target},
+                                           "previous": None}):
+                    raise SupervisionError("strict successor group readback differs")
+                verify()
+        verify_owner()
+        return {"complete": True, "phase": phase}
 
     def _public_inventory(self, *, source=None, exact=None):
         real_dirs(self.generations_dir)
@@ -1652,14 +2360,16 @@ class ServiceSupervisor:
             proven[name] = old
         return public, proven, by_sequence, reattest
 
-    def _retain_archive(self, final, source, exact):
+    def _retain_archive(self, final, source, exact, *, archive_source=None):
         name = f"{self.binary_name}-aarch64-linux-android.tar.gz"
         archive = final / "signed" / name
         if exists(archive):
             return
-        supplied = source / "signed" / name
-        if artifact_identity(self.home, final, self.component, self.binary_name,
-                             archive_source=supplied) != exact:
+        supplied = archive_source if archive_source is not None else source / "signed" / name
+        if (self._retirement_predecessor(final) if self._retirement_scope is not None
+                and final.name == self._retirement_scope["current"] else
+                artifact_identity(self.home, final, self.component, self.binary_name,
+                                  archive_source=supplied)) != exact:
             raise SupervisionError("legacy reauthentication mismatch")
         tmp = archive.with_name(f".{name}.tmp.{os.getpid()}.{time.time_ns()}")
         with tmp.open("xb") as out, supplied.open("rb") as src:
@@ -2350,6 +3060,10 @@ def main(argv: list[str] | None = None) -> int:
     p_offline.add_argument("--previous", action="store_true")
     p_admit = sub.add_parser("admit-install", help="finalize authenticated installer component admission")
     p_admit.add_argument("source", type=Path)
+    p_retire = sub.add_parser("retire-install", help="packet-bound first-epoch installer child only")
+    p_retire.add_argument("phase", choices=("preflight", "commit"))
+    for name in ("packet", "work", "installer"):
+        p_retire.add_argument(name, type=Path)
     sub.add_parser("recover-ext-selection", help="installer-owned explicit Ext intent recovery only")
     for command in (p_act, p_rb):
         command.add_argument("--busy-check-cmd", default=None)
@@ -2376,6 +3090,8 @@ def main(argv: list[str] | None = None) -> int:
             res = sup.select_offline(args.version, previous=args.previous)
         elif args.cmd == "admit-install":
             res = sup.admit_install(args.source)
+        elif args.cmd == "retire-install":
+            res = sup.retire_install(args.phase, args.packet, args.work, args.installer)
         elif args.cmd == "recover-ext-selection":
             res = sup.recover_ext_selection()
         elif args.cmd == "enroll":

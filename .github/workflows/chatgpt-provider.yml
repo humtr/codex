@@ -47,6 +47,11 @@ on:
         description: Monotonic signed release sequence (used when CODEX_SIGNING_KEY secret is set)
         type: string
         default: ''
+      legacy_predecessor_sha256:
+        description: Exact authenticated signed v1 predecessor manifest SHA-256 for first epoch only
+        type: string
+        default: ''
+
 
 permissions:
   contents: read
@@ -190,6 +195,7 @@ jobs:
           TAG: ${{ inputs.release_tag }}
           PRERELEASE: ${{ inputs.prerelease }}
           INPUT_SEQUENCE: ${{ inputs.release_sequence }}
+          LEGACY_PREDECESSOR: ${{ inputs.legacy_predecessor_sha256 }}
           CODEX_SIGNING_KEY: ${{ secrets.CODEX_SIGNING_KEY }}
         run: |
           set -euo pipefail
@@ -208,5 +214,9 @@ jobs:
             --title "Termux ChatGPT Provider ($TAG)" --notes "$notes"
             --sequence "$seq" --signing-key "$key_file" --public-key release/release-public-key.pem
           )
+          if [ -n "$LEGACY_PREDECESSOR" ]; then
+            [[ "$INPUT_SEQUENCE" =~ ^[1-9][0-9]*$ ]]
+            args+=(--legacy-predecessor-sha256 "$LEGACY_PREDECESSOR")
+          fi
           if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
           PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/publish_stage2_release.py "${args[@]}"

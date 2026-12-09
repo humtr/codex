@@ -49,6 +49,11 @@ on:
         description: Monotonic signed release sequence (used when CODEX_SIGNING_KEY secret is set)
         type: string
         default: ''
+      legacy_predecessor_sha256:
+        description: Exact authenticated signed v1 predecessor manifest SHA-256 for first epoch only
+        type: string
+        default: ''
+
 
 permissions:
   contents: read
@@ -76,7 +81,7 @@ jobs:
   release:
     name: Publish wrapper GitHub Release
     needs: verify
-    if: github.ref == 'refs/tags/wrapper' || startsWith(github.ref, 'refs/tags/wrapper-') || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -115,29 +120,22 @@ jobs:
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_SEQUENCE: ${{ inputs.release_sequence }}
+          LEGACY_PREDECESSOR: ${{ inputs.legacy_predecessor_sha256 }}
           CODEX_SIGNING_KEY: ${{ secrets.CODEX_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          key_file=""
+          [ "$EVENT_NAME" = workflow_dispatch ] || exit 1
+          [ -n "${CODEX_SIGNING_KEY:-}" ] || { echo "CODEX_SIGNING_KEY secret is required" >&2; exit 1; }
+          [[ "$INPUT_SEQUENCE" =~ ^[1-9][0-9]*$ ]]
+          key_file="$RUNNER_TEMP/release-signing-key.pem"
           trap 'rm -f "$key_file"' EXIT
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            tag="$INPUT_TAG"
-          else
-            tag="$REF_NAME"
-          fi
-          flags=(--repo "$GITHUB_REPOSITORY" --tag "$tag"
-                 --source-sha "$GITHUB_SHA" --dist "$RUNNER_TEMP/dist")
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            flags+=(--dispatch)
-            if [ "$INPUT_PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
-          elif [[ "$tag" == *-* ]]; then
-            flags+=(--prerelease)
-          fi
-          if [ -n "${CODEX_SIGNING_KEY:-}" ]; then
-            key_file="$RUNNER_TEMP/release-signing-key.pem"
-            umask 077
-            printf '%s\n' "$CODEX_SIGNING_KEY" > "$key_file"
-            seq="${INPUT_SEQUENCE:-$GITHUB_RUN_NUMBER}"
-            flags+=(--signing-key "$key_file" --sequence "$seq")
+          umask 077
+          printf '%s\n' "$CODEX_SIGNING_KEY" > "$key_file"
+          flags=(--repo "$GITHUB_REPOSITORY" --tag "$INPUT_TAG" --dispatch
+                 --source-sha "$GITHUB_SHA" --dist "$RUNNER_TEMP/dist"
+                 --signing-key "$key_file" --sequence "$INPUT_SEQUENCE")
+          if [ "$INPUT_PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+          if [ -n "$LEGACY_PREDECESSOR" ]; then
+            flags+=(--legacy-predecessor-sha256 "$LEGACY_PREDECESSOR")
           fi
           PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/publish_wrapper_release.py "${flags[@]}"

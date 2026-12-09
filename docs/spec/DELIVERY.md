@@ -687,7 +687,7 @@ local ELF adaptation with zero `openssl-tool` or signing-key requirement):
 - **Uniform signed GitHub Release format:** each component release publishes
   its archive(s), `SHA256SUMS`, and `SHA256SUMS.sig` (a raw Ed25519 signature
   over the exact `SHA256SUMS` bytes). `SHA256SUMS` carries bounded metadata
-  comment lines at the top (current format `# format=codex-release-sums-v1`,
+  comment lines at the top (maintained format `# format=codex-release-sums-v2`,
   `# component=<name>`, `# sequence=<N>`, `# commit=<40-hex>`)
   followed by standard `<64-hex>  <filename>` entries.
 - **Three-step verification before execution or swap:**
@@ -745,8 +745,54 @@ Version or format alone cannot revoke admitted old bytes or handles. First
 compatible epoch: no compatible previous. Later exact signed compatible
 rollback/return retains floor, reader and native-owner gates. No separate
 installation account, parallel domain, new owner or weakened journal/selection
-recovery. A successor format and migration are conditional design only; see
-[CURRENT](../../CURRENT.md) for evidence and unresolved authority.
+recovery. The maintained successor implementation is strict signed v2;
+publication, installation and reentry remain separately qualified and authorized.
+See [CURRENT](../../CURRENT.md) for evidence and unresolved authority.
+
+For the incompatible first signed epoch, the existing five publishers
+(`wrapper`, `chatgpt-provider`, `codex-ext`, `tunnel-client`, `termux-mcp`)
+take an explicit `legacy_predecessor_sha256` only for the exact authenticated
+v1 predecessor on its existing default tag. All use the same qualified commit
+and unchanged verifier key; each sequence must exceed the authenticated public
+predecessor and installed floor/reservation. The four Stage 2 subjects precede
+Wrapper. The existing serialized publishers verify exact predecessor
+asset/ref identity before effect and signed asset/ref readback afterwards.
+GitHub ref move and asset replacement are not an atomic group transaction;
+partial/uncertain publication requires original-owner reconciliation, not blind
+retry or a new sequence. No local transition is authorized on a mixed group.
+
+Only an independently authorized non-target operator may invoke the reviewed
+checkout's signed installer using `--release wrapper --require-signed --all
+--no-services --skip-upstream --no-setup --retire-legacy <absolute-approved-packet>`.
+The immutable private packet directory is named by SHA-256 of its `packet.json`.
+It contains exact old/new public identities and assets, retained original
+archives, current/previous/history identities and floors, root/native domain
+facts, original Wrapper and upstream state. It is input evidence, not a new
+ledger or authorization. The installer fetches and verifies all five manifests,
+seven archives, sidecars and signed installer bytes before changing Wrapper or
+components. The authenticated tunnel helper must equal the reviewed checkout.
+Only the existing live global installer owner and its direct synchronous child
+may perform preflight/commit; the existing Wrapper transaction/recovery stays
+unchanged. A preflight may initialize the formerly absent Ext lock through the
+existing installer owner. No service stop, hiding, startup, or reentry is
+performed by this path.
+
+All six original roots and the finite nine offline registrations must match
+the approved domain. Retain the exact original current archives. Authenticated
+metadata-only previous/history is removed from selection and preserved via
+same-device no-replace moves under `~/.local/state/codex/retired-signed-v1/`;
+it never proves an executable. Stage, floor, selection and recovery reuse the
+existing owner and journal (see [supervision](SUPERVISION.md)). Exact interrupted
+continuation uses the same immutable packet and original offline domain;
+unknown or changed inputs refuse. Reconcile an interrupted Wrapper transaction
+first through its existing recovery owner. On complete readback each root has
+one strict-v2 current, no previous/intent/stage, exact new floor, and all
+original custody retained. A completed exact packet is a no-change retry.
+Later compatible releases use ordinary signed v2 admission and selection.
+Old v1 cached/in-flight/local/direct writers are not revoked by the format
+change; real exclusion through final reentry remains mandatory. Remove the
+temporary bridge only in a separately reviewed compatible release after
+actual settlement.
 
 ### Bounded installed-artifact retention
 

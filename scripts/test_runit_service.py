@@ -105,7 +105,7 @@ class RunitSupervisionTests(unittest.TestCase):
         (signed / "release-public-key.pem").write_bytes(self.trust.read_bytes())
         (signed / (archive_name + ".sha256")).write_text(f"{digest}  {archive_name}\n")
         manifest = signed / "SHA256SUMS"
-        manifest.write_text(f"# format=codex-release-sums-v1\n# component={tag}\n"
+        manifest.write_text(f"# format=codex-release-sums-v2\n# component={tag}\n"
                             f"# sequence={seq}\n# commit={commit}\n{digest}  {archive_name}\n")
         self._sign(manifest)
         floor_path, floor = rs.read_floor(self.home, sup.binary_name)

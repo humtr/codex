@@ -31,7 +31,7 @@ class FakeGh:
         self.annotated = annotated
         self.fault = fault
         self.release = (
-            {"tag_name": TAG, "target_commitish": OTHER, "body": "prior release",
+            {"id": 123, "tag_name": TAG, "target_commitish": OTHER, "body": "prior release",
              "prerelease": prerelease}
             if existing else None
         )
@@ -50,9 +50,9 @@ class FakeGh:
             return {
                 **self.release,
                 "assets": [
-                    {"name": name, "size": len(data),
+                    {"name": name, "id": i + 100, "size": len(data),
                      "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
-                    for name, data in self.assets.items()
+                    for i, (name, data) in enumerate(sorted(self.assets.items()))
                 ],
             }
         if path.endswith("/git/ref/tags/" + TAG):
@@ -116,7 +116,7 @@ class FakeGh:
         if argv[1:3] == ["release", "create"]:
             self.ref = self.source if self.ref is None else self.ref
             self.release = {
-                "tag_name": TAG,
+                "id": 123, "tag_name": TAG,
                 "target_commitish": argv[argv.index("--target") + 1],
                 "body": argv[argv.index("--notes") + 1],
                 "prerelease": "--prerelease" in argv,
@@ -162,8 +162,21 @@ class PublicationTests(unittest.TestCase):
             (self.dist / name).write_bytes(data)
 
     def make(self, fake, *, source=SOURCE, dispatch=True, prerelease=False):
-        return publish.Publication(REPO, TAG, source, self.dist,
-                                   dispatch=dispatch, prerelease=prerelease, runner=fake)
+        # Existing publication cases exercise the now mandatory signed v2 path.
+        import subprocess
+        key = self.dist / "ordinary-fixture.priv"
+        pub = self.dist / "ordinary-fixture.pub"
+        if not key.exists():
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key)],
+                           check=True, capture_output=True)
+            pub.write_bytes(publish.release_sign.derive_public_key_pem("openssl", key))
+        if fake.release is not None and not fake.assets:
+            prior = publish.Publication(REPO, TAG, fake.ref, self.dist, dispatch=True,
+                                        signing_key=key, public_key=pub, sequence=1, runner=fake)
+            fake.assets = {name: (self.dist / name).read_bytes() for name in prior.assets}
+        return publish.Publication(REPO, TAG, source, self.dist, dispatch=dispatch,
+                                   prerelease=prerelease, signing_key=key,
+                                   public_key=pub, sequence=2, runner=fake)
 
     def test_existing_release_readback_succeeds_even_if_target_commitish_is_stale(self):
         fake = FakeGh(fault="stale-target")
@@ -173,7 +186,7 @@ class PublicationTests(unittest.TestCase):
         self.assertIn("WARNING: target_commitish=", warnings.getvalue())
         self.assertEqual(fake.release["target_commitish"], OTHER)
         self.assertTrue(any("download" in argv for argv in fake.calls))
-        self.assertEqual(len(fake.assets), 4)
+        self.assertEqual(len(fake.assets), 5)
 
     def test_existing_prerelease_is_updated_to_stable(self):
         fake = FakeGh(prerelease=True)
@@ -183,7 +196,7 @@ class PublicationTests(unittest.TestCase):
         edit = next(argv for argv in fake.calls if argv[1:3] == ["release", "edit"])
         self.assertIn("--prerelease=false", edit)
         self.assertIs(fake.release["prerelease"], False)
-        self.assertRegex(output.getvalue(), r"^RELEASE_VERIFIED .* prerelease=False\n$")
+        self.assertRegex(output.getvalue(), r"^RELEASE_VERIFIED .* prerelease=False signed=True sequence=2 key_sha256=[0-9a-f]{64}\n$")
 
     def test_existing_stable_release_is_updated_to_prerelease(self):
         fake = FakeGh(prerelease=False)
@@ -193,7 +206,7 @@ class PublicationTests(unittest.TestCase):
         edit = next(argv for argv in fake.calls if argv[1:3] == ["release", "edit"])
         self.assertIn("--prerelease", edit)
         self.assertIs(fake.release["prerelease"], True)
-        self.assertRegex(output.getvalue(), r"^RELEASE_VERIFIED .* prerelease=True\n$")
+        self.assertRegex(output.getvalue(), r"^RELEASE_VERIFIED .* prerelease=True signed=True sequence=2 key_sha256=[0-9a-f]{64}\n$")
 
     def test_release_prerelease_readback_mismatch_fails_closed(self):
         for expected in (True, False):
@@ -201,7 +214,8 @@ class PublicationTests(unittest.TestCase):
                 fake = FakeGh(prerelease=not expected, fault="prerelease-edit-ignored")
                 with self.assertRaisesRegex(publish.PublicationError, "release prerelease mismatch"):
                     self.make(fake, prerelease=expected).publish()
-                self.assertFalse(any(argv[1:3] == ["release", "download"] for argv in fake.calls))
+                self.assertFalse(any(argv[1:3] == ["release", "download"] and
+                                     "wrapper-release-readback-" in str(argv) for argv in fake.calls))
 
     def test_annotated_tag_peels_to_commit(self):
         fake = FakeGh(annotated=True)
@@ -213,7 +227,7 @@ class PublicationTests(unittest.TestCase):
         fake = FakeGh(existing=False)
         self.make(fake).publish()
         self.assertEqual(fake.ref, SOURCE)
-        self.assertEqual(len(fake.assets), 4)
+        self.assertEqual(len(fake.assets), 5)
 
     def test_tag_lookup_http_failure_is_not_absence(self):
         fake = FakeGh(fault="tag-lookup-error")
@@ -247,9 +261,13 @@ class PublicationTests(unittest.TestCase):
 
     def test_partial_upload_reports_failure(self):
         fake = FakeGh(fault="partial-upload")
+        candidate = self.make(fake)
+        old = dict(fake.assets)
         with self.assertRaisesRegex(publish.PublicationError, "partial upload"):
-            self.make(fake).publish()
-        self.assertEqual(len(fake.assets), 1)
+            candidate.publish()
+        self.assertEqual(set(fake.assets), set(old))
+        self.assertEqual({k:v for k,v in fake.assets.items() if k != publish.ARCHIVE},
+                         {k:v for k,v in old.items() if k != publish.ARCHIVE})
 
     def test_uploaded_archive_byte_mismatch_rejected(self):
         with self.assertRaisesRegex(publish.PublicationError, "asset bytes differ"):
@@ -400,11 +418,11 @@ class PublicationTests(unittest.TestCase):
         fake = FakeGh(existing=False)
         def candidate(seq=1, **kwargs):
             return publish.Publication(REPO, TAG, SOURCE, self.dist, signing_key=kwargs.pop("signing_key", old),
-                                       public_key=trusted, sequence=seq, runner=fake, **kwargs)
+                                       public_key=trusted, sequence=seq, dispatch=True, runner=fake, **kwargs)
         candidate().publish()
         original = dict(fake.assets)
         with self.assertRaisesRegex(publish.PublicationError, "downgrade"):
-            self.make(fake).publish()
+            publish.Publication(REPO, TAG, SOURCE, self.dist, dispatch=True, runner=fake).publish()
         for fault in ("missing", "tampered", "foreign"):
             fake.assets = dict(original)
             if fault == "missing":
@@ -430,6 +448,47 @@ class PublicationTests(unittest.TestCase):
         publish.release_sign.sign_key_rotation(old_private_key=old, new_public_key=replacement, output_sig=rot)
         candidate(2, signing_key=new, rotation_key=replacement, rotation_sig=rot).publish()
         candidate(3, signing_key=new, rotation_key=replacement, rotation_sig=rot).publish()
+
+    def test_first_epoch_exact_signed_v1_predecessor(self):
+        import subprocess
+        rs = publish.release_sign
+        priv = self.dist / "first-epoch.priv"
+        pub = self.dist / "first-epoch.pub"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv)],
+                       check=True, capture_output=True)
+        pub.write_bytes(rs.derive_public_key_pem("openssl", priv))
+        first = publish.Publication(REPO, TAG, OTHER, self.dist, dispatch=True,
+                                    signing_key=priv, public_key=pub, sequence=7, runner=FakeGh())
+        sums, sig = self.dist / "SHA256SUMS", self.dist / "SHA256SUMS.sig"
+        sums.write_bytes(sums.read_bytes().replace(b"codex-release-sums-v2", b"codex-release-sums-v1"))
+        rs.sign_ed25519_file("openssl", priv, sums, sig)
+        predecessor = {name: (self.dist / name).read_bytes() for name in first.assets}
+        digest = hashlib.sha256(predecessor["SHA256SUMS"]).hexdigest()
+        for fault in ("absent", "wrong-digest", "wrong-ref", "missing-asset", "stale-sequence", "v2", "partial-upload", None):
+            with self.subTest(fault=fault):
+                fake = FakeGh(source=SOURCE if fault == "wrong-ref" else OTHER,
+                              fault=fault if fault == "partial-upload" else None)
+                fake.assets = dict(predecessor)
+                if fault == "missing-asset":
+                    del fake.assets[publish.ARCHIVE + ".sha256"]
+                if fault == "v2":
+                    publish.Publication(REPO, TAG, OTHER, self.dist, dispatch=True,
+                                        signing_key=priv, public_key=pub, sequence=7, runner=fake)
+                    for name in ("SHA256SUMS", "SHA256SUMS.sig"):
+                        fake.assets[name] = (self.dist / name).read_bytes()
+                flag = None if fault == "absent" else "0" * 64 if fault == "wrong-digest" else digest
+                candidate = publish.Publication(REPO, TAG, SOURCE, self.dist, dispatch=True,
+                    signing_key=priv, public_key=pub, sequence=7 if fault == "stale-sequence" else 8,
+                    runner=fake, legacy_predecessor_sha256=flag)
+                if fault is not None:
+                    with self.assertRaises((publish.PublicationError, rs.SigningError)):
+                        candidate.publish()
+                    if fault != "partial-upload":
+                        self.assertFalse(any("PATCH" in call or "upload" in call for call in fake.calls))
+                else:
+                    candidate.publish()
+                    self.assertEqual(fake.ref, SOURCE)
+                    self.assertEqual(rs.parse_sums(fake.assets["SHA256SUMS"])["sequence"], 8)
 
 
 if __name__ == "__main__":

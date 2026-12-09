@@ -48,6 +48,7 @@ Options:
   --all              Install all signed companion components & runit services too
   --wrapper-only     Install only the core Wrapper (+ upstream Codex unless --skip-upstream)
   --components <CSV> Install selected signed components (comma-separated list)
+  --retire-legacy <DIR> One-time approved signed v1-to-v2 packet (full offline group only)
   --no-services      Stage companion binaries/generations without enrolling runit services
   --setup            Run interactive account, profile, ChatGPT & tunnel setup wizard
   --setup-only       Skip binary installation and run only the setup wizard
@@ -201,7 +202,7 @@ verify_component_sums_headers() {
   h_cmp=$(sed -n '2p' "$sums_file")
   h_seq=$(sed -n '3p' "$sums_file")
   h_cmt=$(sed -n '4p' "$sums_file")
-  [ "$h_fmt" = '# format=codex-release-sums-v1' ] ||
+  [ "$h_fmt" = '# format=codex-release-sums-v2' ] ||
     fail "unexpected SHA256SUMS format header: $h_fmt"
   [ "$h_cmp" = "# component=$expected_component" ] ||
     fail "unexpected SHA256SUMS component header: $h_cmp (expected $expected_component)"
@@ -220,6 +221,19 @@ verify_component_sums_headers() {
       ;;
     *) fail "missing SHA256SUMS commit header" ;;
   esac
+  # wc counts LF bytes; awk also counts an unterminated final record.
+  # Keep the signed reader's canonical line grammar equal to the signer/helper.
+  manifest_lines=$(wc -l < "$sums_file") || fail 'cannot count signed SHA256SUMS lines'
+  awk -v line_count="$manifest_lines" '
+    NR > 4 {
+      hash = substr($0,1,64); name = substr($0,67)
+      if (length(hash) != 64 || hash ~ /[^0-9a-f]/ || substr($0,65,2) != "  " ||
+          name !~ /^[A-Za-z0-9._-]+$/ || length(name) > 128 ||
+          name == "." || name == ".." || name == "SHA256SUMS" || name == "SHA256SUMS.sig" ||
+          seen[name]++) exit 1
+    }
+    END { if (NR < 5 || NR != line_count) exit 1 }
+  ' "$sums_file" || fail 'invalid signed SHA256SUMS entries'
   printf '%s\n' "$seq_val"
 }
 
@@ -685,6 +699,8 @@ recover_ext_only=0
 all_components=0
 wrapper_only=0
 selected_components=''
+selected_component_raw=''
+retire_packet=''
 no_services=0
 setup_mode='auto'
 setup_only=0
@@ -716,7 +732,7 @@ validate_component_list() {
 
 while [ "$#" -gt 0 ]; do
   case $1 in
-    --prefix|--binary|--release|--repo|--verify-key|--key-sha256|--version|--components|--login-method)
+    --prefix|--binary|--release|--repo|--verify-key|--key-sha256|--version|--components|--login-method|--retire-legacy)
       require_value "$1" "${2:-}" ;;
   esac
   case $1 in
@@ -784,7 +800,13 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --components)
+      selected_component_raw="${selected_component_raw:+$selected_component_raw,}$2"
       selected_components=$(validate_component_list "$2")
+      shift 2
+      ;;
+    --retire-legacy)
+      [ -z "$retire_packet" ] || fail "duplicate retirement packet"
+      retire_packet=$2
       shift 2
       ;;
     --no-services)
@@ -850,6 +872,36 @@ if [ -f "$0" ]; then
     CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null &&
       pwd -P
   ) || fail 'cannot resolve script directory'
+fi
+
+if [ -n "$retire_packet" ]; then
+  [ "$source_mode" = release ] && [ "$release_tag" = wrapper ] &&
+    [ "$repo" = "$DEFAULT_REPO" ] && [ "$require_signed" -eq 1 ] &&
+    [ "$skip_upstream" -eq 1 ] && [ "$no_services" -eq 1 ] &&
+    [ "$setup_mode" = never ] && [ "$wrapper_only" -eq 0 ] &&
+    [ "$setup_only" -eq 0 ] && [ "$recover_only" -eq 0 ] &&
+    [ "$recover_ext_only" -eq 0 ] && [ -z "$verify_key" ] &&
+    [ -z "$upstream_version" ] && [ -z "$login_method" ] ||
+    fail 'retirement requires explicit signed full offline release install'
+  if [ "$all_components" -eq 1 ]; then
+    [ -z "$selected_component_raw" ] || fail 'retirement requires one complete component set'
+  else
+    # Compare the raw list too: the ordinary selector deduplicates.
+    canon=$(printf '%s\n' "$selected_component_raw" | tr ',' '\n' | LC_ALL=C sort)
+    expected=$(printf '%s\n' "$ALL_COMPONENTS" | tr ' ' '\n' | LC_ALL=C sort)
+    [ "$canon" = "$expected" ] || fail 'retirement requires every component exactly once'
+  fi
+  case "$retire_packet" in /*) ;; *) fail 'retirement packet must be absolute' ;; esac
+  [ -d "$retire_packet" ] && [ ! -L "$retire_packet" ] &&
+    [ "$(CDPATH='' cd -- "$retire_packet" && pwd -P)" = "$retire_packet" ] ||
+    fail 'retirement packet path must be canonical'
+  [ -n "$script_dir" ] && [ ! -L "$0" ] && [ -f "$script_dir/scripts/runit_service.py" ] ||
+    fail 'retirement requires the exact reviewed checkout'
+  require_regular_file "$0" 'executing retirement installer'
+  [ "$(sha256_hex "$0")" = "$(sha256_hex "$script_dir/install.sh")" ] ||
+    fail 'executing installer differs from reviewed installer'
+  require_regular_file "$HOME/.local/lib/codex/wrapper/release-public-key.pem" 'existing retirement trust'
+  key_sha256=${key_sha256:-$PINNED_RELEASE_PUBKEY_SHA256}
 fi
 
 work_parent=${TMPDIR:-"$prefix/tmp"}
@@ -1261,6 +1313,30 @@ unpack_release_archive() (
   if printf '%s\n' "$listing" | grep -E '(^/|(^|/)\.\.(/|$))' >/dev/null 2>&1; then
     fail 'release tarball contains unsafe path entries'
   fi
+  if [ -n "$retire_packet" ]; then
+    archive_py=$(find_tool python3) || fail 'first-epoch archive preflight requires python3'
+    "$archive_py" - "$archive" <<'PY_ARCHIVE' || fail 'unsafe first-epoch archive'
+import pathlib, sys, tarfile
+seen, total = set(), 0
+with tarfile.open(sys.argv[1], "r:gz") as tf:
+    for m in tf:
+        name = m.name.removeprefix("./")
+        if m.name in (".", "./") and m.isdir():
+            name = "."
+        elif (not name or name.startswith("/") or str(pathlib.PurePosixPath(name)) != name
+              or ".." in pathlib.PurePosixPath(name).parts or name == "."
+              or any(ord(c) < 32 or 127 <= ord(c) <= 159 or 0xd800 <= ord(c) <= 0xdfff for c in name)):
+            raise ValueError("unsafe path")
+        if (name in seen or m.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE)
+                or m.linkname or m.sparse is not None or m.size < 0
+                or (m.isdir() and m.size != 0)):
+            raise ValueError("unsafe archive member")
+        seen.add(name)
+        total += m.size
+        if len(seen) > 4096 or total > 268435456:
+            raise ValueError("archive bound exceeded")
+PY_ARCHIVE
+  fi
   mkdir -p "$target"
   "$tar_cmd" -xzf "$archive" -C "$target"
 )
@@ -1269,7 +1345,7 @@ matches_regular_file() {
   [ -f "$1" ] && [ ! -L "$1" ] && cmp -s "$1" "$2"
 }
 
-install_signed_component() {
+prepare_signed_component() {
   ic_tag=$1
   ic_spec=$(component_specs "$ic_tag")
   ic_comp=${ic_spec%%:*}
@@ -1313,7 +1389,10 @@ install_signed_component() {
 
   fetch_https "$ic_url/$ic_asset" "$ic_tb" "$MAX_COMPONENT_TARBALL_BYTES"
   verify_sha256_file "$ic_tb" "$ic_sums" "$ic_asset"
-  if fetch_optional_https "$ic_url/$ic_asset.sha256" "$ic_tb_sha" "$MAX_SHA256_BYTES"; then
+  if [ -n "$retire_packet" ]; then
+    fetch_https "$ic_url/$ic_asset.sha256" "$ic_tb_sha" "$MAX_SHA256_BYTES"
+    verify_sha256_file "$ic_tb" "$ic_tb_sha" "$ic_asset"
+  elif fetch_optional_https "$ic_url/$ic_asset.sha256" "$ic_tb_sha" "$MAX_SHA256_BYTES"; then
     verify_sha256_file "$ic_tb" "$ic_tb_sha" "$ic_asset"
   fi
 
@@ -1369,6 +1448,10 @@ install_signed_component() {
     component_helper="$ic_source/scripts/runit_service.py"
     verify_sha256_file "$component_helper" "$ic_work/extract/SHA256SUMS" scripts/runit_service.py
   fi
+}
+
+install_signed_component() {
+  prepare_signed_component "$1"
   ic_py=$(find_tool python3 || :)
   ic_helper=$(find_runit_service_script || :)
   if [ -z "$ic_py" ] || [ -z "$ic_helper" ]; then
@@ -1649,7 +1732,7 @@ run_setup_wizard() {
   note "setup complete (run 'codex', 'cdx', 'cdx -p chatgpt', or 'codex login --device-auth' anytime)"
 }
 
-maybe_run_components_and_setup() {
+resolve_component_list() {
   mr_list=''
   if [ "$all_components" -eq 1 ]; then
     mr_list=$ALL_COMPONENTS
@@ -1660,7 +1743,10 @@ maybe_run_components_and_setup() {
        [ -x /system/bin/linker64 ]; then
     mr_list=$ALL_COMPONENTS
   fi
+}
 
+maybe_run_components_and_setup() {
+  resolve_component_list
   if [ -n "$mr_list" ]; then
     case " $mr_list " in
       *" tunnel-client "*) install_signed_component tunnel-client ;;
@@ -1698,6 +1784,7 @@ fi
 # An existing lock may be safely reconciled only if its durable receipt
 # proves it never launched an updater, or proves activation finished.
 if [ -d "$install_lock" ] && [ ! -L "$install_lock" ]; then
+  [ -z "$retire_packet" ] || fail "settle original Wrapper transaction with its existing recovery owner first"
   wanted_skip=$skip_upstream
   wanted_version=$upstream_version
   recover_install_lock
@@ -1785,6 +1872,7 @@ case $source_mode in
       rot_sig="$work/release-public-key.pem.sig"
       rot_key="$work/release-public-key.pem"
       if fetch_optional_https "$base_url/release-public-key.pem.sig" "$rot_sig" "$ED25519_SIG_BYTES"; then
+        [ -z "$retire_packet" ] || fail "first-epoch key rotation is unsupported"
         fetch_https "$base_url/release-public-key.pem" "$rot_key" "$MAX_PUBKEY_BYTES"
         require_regular_file "$rot_key" 'rotated public key'
         grep -F 'BEGIN PUBLIC KEY' "$rot_key" >/dev/null 2>&1 ||
@@ -1811,6 +1899,14 @@ case $source_mode in
     if [ -n "$verified_release_sequence" ]; then
       verify_sha256_file "$tarball" "$sums_file" "$ASSET_NAME"
       note 'verified release archive SHA-256 against signed SHA256SUMS'
+      if [ -n "$retire_packet" ]; then
+        fetch_https "$base_url/$ASSET_NAME.sha256" "$tarball_sha" "$MAX_SHA256_BYTES"
+        verify_sha256_file "$tarball" "$tarball_sha" "$ASSET_NAME"
+        fetch_https "$base_url/install.sh" "$work/install.sh" 1048576
+        verify_sha256_file "$work/install.sh" "$sums_file" install.sh
+        matches_regular_file "$script_dir/install.sh" "$work/install.sh" ||
+          fail 'reviewed installer differs from signed first-epoch asset'
+      fi
     else
       fetch_https "$base_url/$ASSET_NAME.sha256" "$tarball_sha" "$MAX_SHA256_BYTES"
       verify_sha256_file "$tarball" "$tarball_sha"
@@ -1837,8 +1933,37 @@ if [ "$skip_upstream" -eq 0 ]; then
   done
 fi
 
+if [ -n "$retire_packet" ]; then
+  resolve_component_list
+  prepare_signed_component tunnel-client
+  for mr_tag in $mr_list; do
+    [ "$mr_tag" = tunnel-client ] || prepare_signed_component "$mr_tag"
+  done
+  retire_py=$(find_tool python3) || fail 'first-epoch transition requires python3'
+  matches_regular_file "$component_helper" "$script_dir/scripts/runit_service.py" ||
+    fail 'verified tunnel helper differs from reviewed checkout'
+fi
+
 mkdir -p "$dest_dir"
 acquire_install_owner
+if [ -n "$retire_packet" ]; then
+  # Direct child of the existing installer owner, not a command substitution.
+  "$retire_py" "$component_helper" --home "$HOME" --prefix "$prefix" \
+    --component ext --binary codex-ext --service codex-ext retire-install preflight \
+    "$retire_packet" "$work" "$script_dir/install.sh" > "$work/retire-preflight.json" ||
+    fail 'first-epoch full group preflight refused'
+  retire_complete=$("$retire_py" -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+if d.get("phase") != "preflight" or type(d.get("complete")) is not bool:
+    sys.exit(1)
+print("yes" if d["complete"] else "no")
+' "$work/retire-preflight.json") || fail 'first-epoch preflight readback differs'
+  if [ "$retire_complete" = yes ]; then
+    note 'exact first-epoch group already complete (read-only)'
+    exit 0
+  fi
+fi
 install_format=codex-install-v2
 signed_sequence=${verified_release_sequence:-none}
 signed_key_sha=none
@@ -1994,4 +2119,17 @@ else
 fi
 persist_signed_release_state
 commit_wrapper_transaction
-maybe_run_components_and_setup
+if [ -n "$retire_packet" ]; then
+  "$retire_py" "$component_helper" --home "$HOME" --prefix "$prefix" \
+    --component ext --binary codex-ext --service codex-ext retire-install commit \
+    "$retire_packet" "$work" "$script_dir/install.sh" > "$work/retire-commit.json" ||
+    fail 'first-epoch retirement not settled; preserve original packet and exact state'
+  "$retire_py" -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if d == {"complete": True, "phase": "commit"} else 1)
+' "$work/retire-commit.json" || fail 'first-epoch group readback differs'
+  note 'exact signed first-epoch group selected; all nine registrations remain offline'
+else
+  maybe_run_components_and_setup
+fi
