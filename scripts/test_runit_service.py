@@ -742,6 +742,44 @@ class RunitSupervisionTests(unittest.TestCase):
         self.assertTrue(all((parent / (".codex-offline-" + n) / "down").exists() for n in names))
         self.assertFalse(any((parent / n).exists() for n in names))
 
+    def test_first_epoch_exact_lock_guard_no_wildcard(self):
+        import copy
+        sup = self.sup("ext")
+        sup.comp_root.mkdir(parents=True)
+        (sup.comp_root / "generations/0.1.0-aaaaaaaa").mkdir(parents=True)
+        sup.current_link.symlink_to("generations/0.1.0-aaaaaaaa")
+        (self.prefix / "var/service").mkdir(parents=True)
+        lock = sup.comp_root / ".activation.lock"
+        lock.touch(mode=0o600)
+        with sup._activation_lock() as check:
+            with sup._offline_domain(check) as (verify, bound):
+                verify()
+        expected = copy.deepcopy(bound)
+        expected["roots"][str(sup.comp_root)][1] = None
+        sup._retirement_scope = {"domain": expected}
+        original = self.root / "original-lock"
+        lock.rename(original)
+        lock.touch(mode=0o600)
+        for phase in ("preflight", "commit"):
+            with self.subTest(phase=phase), self.assertRaisesRegex(SupervisionError, "root/lock scope differs"):
+                with sup._retirement_locked(lambda: None) as (verify, domain):
+                    verify()
+            lock.rename(self.root / (phase + "-lock"))
+            lock.touch(mode=0o600)
+        sup._retirement_scope = {"domain": bound}
+        with self.assertRaisesRegex(SupervisionError, "originating native/root domain differs"):
+            with sup._retirement_locked(lambda: None) as (verify, domain):
+                verify()
+        # Exclusive preparation cannot adopt an arbitrary extant lock.
+        with self.assertRaises(FileExistsError):
+            with sup._activation_lock(exclusive_create=True):
+                pass
+        lock.unlink()
+        original.rename(lock)
+        with sup._retirement_locked(lambda: None) as (verify, domain):
+            self.assertEqual(domain, bound)
+            verify()
+
     def test_unregistered_offline_pair_positive_and_lock_contention(self):
         sup=self.sup();a,b,c=self.three(sup);before=self.snapshot(sup)
         root_mode=stat.S_IMODE(sup.comp_root.stat().st_mode)

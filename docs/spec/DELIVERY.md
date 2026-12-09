@@ -755,8 +755,9 @@ take an explicit `legacy_predecessor_sha256` only for the exact authenticated
 v1 predecessor on its existing default tag. All use the same qualified commit
 and unchanged verifier key; each sequence must exceed the authenticated public
 predecessor and installed floor/reservation. The four Stage 2 subjects precede
-Wrapper. The existing serialized publishers verify exact predecessor
-asset/ref identity before effect and signed asset/ref readback afterwards.
+Wrapper. The existing serialized publishers verify complete signed predecessor
+asset set, authenticated bytes and stable ref/release identity before effect
+for ordinary v2 successors too, and signed asset/ref readback afterwards.
 GitHub ref move and asset replacement are not an atomic group transaction;
 partial/uncertain publication requires original-owner reconciliation, not blind
 retry or a new sequence. No local transition is authorized on a mixed group.
@@ -773,9 +774,16 @@ seven archives, sidecars and signed installer bytes before changing Wrapper or
 components. The authenticated tunnel helper must equal the reviewed checkout.
 Only the existing live global installer owner and its direct synchronous child
 may perform preflight/commit; the existing Wrapper transaction/recovery stays
-unchanged. A preflight may initialize the formerly absent Ext lock through the
-existing installer owner. No service stop, hiding, startup, or reentry is
-performed by this path.
+unchanged. If the original unregistered Ext lock is absent, a separately
+authorized preparation-only invocation adds `--prepare-retire-legacy-lock`
+to the same full command with the immutable original draft packet. It
+validates the original group, exclusively creates the canonical lock through
+the existing idle installer owner and emits the exact resulting domain.
+It never adopts an existing lock or performs transition effects. The operator
+must independently approve a final immutable packet binding that exact lock
+identity before invoking normal retirement; a null or replaced lock is
+refused on preflight, commit and every retry. No service stop, hiding,
+startup, or reentry is performed by this path.
 
 All six original roots and the finite nine offline registrations must match
 the approved domain. Retain the exact original current archives. Authenticated

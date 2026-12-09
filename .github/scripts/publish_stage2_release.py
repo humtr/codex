@@ -119,7 +119,7 @@ class Stage2Publisher:
             raise Stage2PublicationError(f"unexpected GitHub API response type for {path}")
         return data
 
-    def _resolve_tag_commit(self, *, allow_404: bool = False) -> tuple[str, str] | None:
+    def _resolve_tag_commit(self, *, allow_404: bool = False) -> tuple[str, str, str] | None:
         ref = self._api_json(f"git/ref/tags/{self.tag}", allow_404=allow_404)
         if ref is None:
             return None
@@ -130,7 +130,7 @@ class Stage2Publisher:
             if not HEX_SHA.fullmatch(sha):
                 raise Stage2PublicationError(f"tag ref contains malformed SHA: {sha!r}")
             if kind == "commit":
-                return sha, root_type
+                return sha, root_type, ref["object"].get("sha")
             if kind != "tag":
                 raise Stage2PublicationError(f"unsupported Git tag object type: {kind!r}")
             tag_obj = self._api_json(f"git/tags/{sha}")
@@ -138,65 +138,20 @@ class Stage2Publisher:
             obj = tag_obj.get("object", {})
         raise Stage2PublicationError("annotated tag chain exceeded max depth")
 
-    def enforce_existing_release_guards(self, existing: dict, current_ref=None) -> None:
-        if self.legacy_predecessor_sha256 is not None:
-            if current_ref is None:
-                raise Stage2PublicationError("legacy predecessor ref absent")
-            names = {"SHA256SUMS", "SHA256SUMS.sig", *self.tarballs,
-                     *(name + ".sha256" for name in self.tarballs)}
-            snapshot = release_sign._release_asset_identity(existing, names, self.tag)
-            with tempfile.TemporaryDirectory(prefix="stage2-legacy-predecessor-") as tmp:
-                for name in sorted(names):
-                    self._run_gh("release", "download", self.tag, "--repo", self.repo,
-                                 "--pattern", name, "--dir", tmp)
-                release_sign._verify_legacy_predecessor(
-                    "openssl", self.public_key, Path(tmp),
-                    manifest_sha256=self.legacy_predecessor_sha256,
-                    component=self.component, commit=current_ref[0], files=self.tarballs,
-                    successor_sequence=self.sequence)
-                release_sign._check_release_asset_bytes(Path(tmp), snapshot)
-            if (self._resolve_tag_commit() != current_ref
-                    or release_sign._release_asset_identity(
-                        self._api_json(f"releases/tags/{self.tag}"), names, self.tag) != snapshot):
-                raise Stage2PublicationError("legacy predecessor changed before effect")
-            return
-        asset_names = [a.get("name") for a in existing.get("assets", [])]
-        if any(asset_names.count(name) != 1 for name in ("SHA256SUMS", "SHA256SUMS.sig")):
-            raise Stage2PublicationError(
-                f"existing release '{self.tag}' is missing SHA256SUMS/signature or has duplicates; refusing to clobber unverified release"
-            )
-        with tempfile.TemporaryDirectory(prefix="stage2-prev-seq-") as tmp:
-            self._run_gh(
-                "release",
-                "download",
-                self.tag,
-                "--repo",
-                self.repo,
-                "--pattern",
-                "SHA256SUMS",
-                "--dir",
-                tmp,
-            )
-            sums_path = Path(tmp) / "SHA256SUMS"
-            if not sums_path.is_file() or sums_path.is_symlink():
-                raise Stage2PublicationError("failed to read downloaded existing SHA256SUMS")
-            self._run_gh("release", "download", self.tag, "--repo", self.repo,
-                         "--pattern", "SHA256SUMS.sig", "--dir", tmp)
-            try:
-                prev = release_sign.verify_manifest("openssl", self.public_key, Path(tmp))
-            except release_sign.SigningError as exc:
-                raise Stage2PublicationError(
-                    f"existing release SHA256SUMS is invalid: {exc}"
-                ) from exc
-            if prev["component"] != self.component:
-                raise Stage2PublicationError(
-                    f"refusing cross-component tag clobber: tag '{self.tag}' belongs to "
-                    f"component '{prev['component']}', expected '{self.component}'"
-                )
-            if self.sequence <= prev["sequence"]:
-                raise Stage2PublicationError(
-                    f"{self.component} sequence {self.sequence} must exceed published sequence {prev['sequence']}"
-                )
+    def enforce_existing_release_guards(self, existing: dict, current_ref) -> None:
+        try:
+            release_sign._authenticate_predecessor(
+                "openssl", self.public_key, existing=existing, ref=current_ref,
+                tag=self.tag, component=self.component, files=self.tarballs,
+                successor_sequence=self.sequence,
+                download=lambda name, tmp: self._run_gh(
+                    "release", "download", self.tag, "--repo", self.repo,
+                    "--pattern", name, "--dir", tmp),
+                read_ref=self._resolve_tag_commit,
+                read_release=lambda: self._api_json(f"releases/tags/{self.tag}"),
+                legacy_digest=self.legacy_predecessor_sha256)
+        except release_sign.SigningError as exc:
+            raise Stage2PublicationError(f"existing signed predecessor invalid: {exc}") from exc
 
     def publish(self) -> None:
         assets = []
@@ -256,10 +211,9 @@ class Stage2Publisher:
                     "-F",
                     "force=true",
                 )
-            if self.legacy_predecessor_sha256 is not None:
-                observed_ref = self._resolve_tag_commit()
-                if observed_ref is None or observed_ref[0] != self.source_sha:
-                    raise Stage2PublicationError("successor ref not established before upload")
+            observed_ref = self._resolve_tag_commit()
+            if observed_ref is None or observed_ref[0] != self.source_sha:
+                raise Stage2PublicationError("successor ref not established before upload")
             self._run_gh("release", "upload", self.tag, *assets, "--repo", self.repo, "--clobber")
             edit_args = [
                 "release",

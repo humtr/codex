@@ -235,10 +235,12 @@ def sync_tree(root: Path) -> None:
 
 
 @contextmanager
-def stable_lock(path: Path, *, create=False):
+def stable_lock(path: Path, *, create=False, exclusive_create=False):
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-    if create:
+    if create or exclusive_create:
         flags |= os.O_CREAT
+        if exclusive_create:
+            flags |= os.O_EXCL
     else:
         owned(path, stat.S_ISREG, single=True)
     fd = os.open(path, flags, 0o600)
@@ -254,7 +256,7 @@ def stable_lock(path: Path, *, create=False):
         except BlockingIOError as err:
             raise SupervisionError(f"another activation or native receiver owns {path}") from err
         verify()
-        if create:
+        if create or exclusive_create:
             os.fsync(fd)
             fsync_dir(path.parent)
         yield verify
@@ -1379,9 +1381,11 @@ class ServiceSupervisor:
         return result
 
     @contextmanager
-    def _activation_lock(self, *, installer=False):
+    def _activation_lock(self, *, installer=False, exclusive_create=False):
         # Existing roots are never silently created by selection.
         roots = self._component_roots()
+        if exclusive_create and (self.component != "ext" or roots != [self.comp_root]):
+            raise SupervisionError("exclusive initial lock creation limited to Ext")
         with ExitStack() as stack:
             checks = []
             root_ids = {}
@@ -1391,7 +1395,8 @@ class ServiceSupervisor:
             for root in present:
                 real_dirs(root)
                 root_ids[root] = identity(owned(root, stat.S_ISDIR))
-                checks.append(stack.enter_context(stable_lock(root / ".activation.lock", create=installer)))
+                checks.append(stack.enter_context(stable_lock(
+                    root / ".activation.lock", create=installer, exclusive_create=exclusive_create)))
             def verify():
                 if [root for root in roots if exists(root)] != present:
                     raise SupervisionError("affected root scope changed")
@@ -1405,7 +1410,7 @@ class ServiceSupervisor:
             yield verify
             verify()
 
-    def _selection_domain(self, registry):
+    def _selection_domain(self, registry, *, absent_ext_lock=False):
         # Captured only while the existing canonical root/native locks are
         # held. Persist exactly this transient transaction's originating
         # domain, not a reusable maintenance assertion.
@@ -1417,7 +1422,9 @@ class ServiceSupervisor:
         roots = {}
         for root in self._component_roots():
             roots[str(root)] = ([item(root, stat.S_ISDIR),
-                                 item(root / ".activation.lock", stat.S_ISREG, single=True)]
+                                 (None if absent_ext_lock and self.component == "ext"
+                                  and not exists(root / ".activation.lock") else
+                                  item(root / ".activation.lock", stat.S_ISREG, single=True))]
                                 if exists(root) else None)
         parent = self.prefix / "var/service"
         services = {}
@@ -2099,37 +2106,41 @@ class ServiceSupervisor:
         fsync_dir(destination.parent)
         verify()
 
-    @contextmanager
-    def _retirement_locked(self, verify_owner, *, preflight=False):
-        scope = self._retirement_scope
-        expected = scope["domain"]
-        root = str(self.comp_root)
-        if (not isinstance(expected, dict) or set(expected.get("roots", {})) !=
-                {str(p) for p in self._component_roots()}):
-            raise SupervisionError("approved originating root scope differs")
-        # Only the unregistered original Ext root may have lacked its existing
-        # activation lock. Validate its original inode and inventory first.
-        missing_ext_lock = (self.component == "ext" and expected["roots"][root][1] is None)
-        initialize = missing_ext_lock and not exists(self.comp_root / ".activation.lock")
-        if initialize:
-            if not preflight or exists(self.comp_root / ".selection-intent.json"):
-                raise SupervisionError("cannot create an interrupted selection lock")
-            meta = owned(self.comp_root, stat.S_ISDIR)
-            if expected["roots"][root][0] != [root, *identity(meta), meta.st_uid, meta.st_mode, None]:
-                raise SupervisionError("original Ext root identity differs")
-            if self._registry() or not self._retirement_state()["initial"]:
-                raise SupervisionError("original Ext is not eligible for lock initialization")
-            verify_owner()
-        with self._activation_lock(installer=initialize) as roots:
+    def _prepare_retirement_lock(self, verify_owner):
+        """Existing idle installer owner; prepare only, before packet approval."""
+        expected = self._retirement_scope["domain"]
+        if (self.component != "ext" or self._registry()
+                or exists(self.comp_root / ".activation.lock")
+                or not self._retirement_state()["initial"]
+                or self._selection_domain({}, absent_ext_lock=True) != expected):
+            raise SupervisionError("original Ext is not eligible for lock initialization")
+        verify_owner()
+        # O_EXCL: never adopt a lock appearing between absence and creation.
+        with self._activation_lock(exclusive_create=True) as roots:
             def verify_roots():
                 roots()
                 verify_owner()
             with self._offline_domain(verify_roots) as (verify, domain):
-                if missing_ext_lock:
-                    # The existing owner created the one previously absent
-                    # lock. Any actual pending intent still binds its inode.
-                    expected = json.loads(json.dumps(expected))
-                    expected["roots"][root][1] = domain["roots"][root][1]
+                before = json.loads(json.dumps(domain))
+                before["roots"][str(self.comp_root)][1] = None
+                if before != expected or not self._retirement_state(domain=domain)["initial"]:
+                    raise SupervisionError("original Ext domain changed during lock preparation")
+                verify()
+                return domain
+
+    @contextmanager
+    def _retirement_locked(self, verify_owner):
+        expected = self._retirement_scope["domain"]
+        if (not isinstance(expected, dict) or set(expected.get("roots", {})) !=
+                {str(p) for p in self._component_roots()}
+                or (self.component == "ext" and
+                    expected["roots"][str(self.comp_root)][1] is None)):
+            raise SupervisionError("approved originating root/lock scope differs")
+        with self._activation_lock() as roots:
+            def verify_roots():
+                roots()
+                verify_owner()
+            with self._offline_domain(verify_roots) as (verify, domain):
                 if domain != expected:
                     raise SupervisionError("first-epoch originating native/root domain differs")
                 services = set(domain["services"])
@@ -2206,7 +2217,8 @@ class ServiceSupervisor:
         if ((self.component, self.binary_name, self.service_name) != ("ext", "codex-ext", "codex-ext")
                 or self.has_runner or self.companion_services):
             raise SupervisionError("invalid first-epoch installer owner")
-        preflight = phase == "preflight"
+        prepare_lock = phase == "prepare-lock"
+        preflight = phase != "commit"
         owner = self._verify_install_owner(recovery=preflight)
         data, verify_inputs = _retirement_inputs(self.home, self.prefix, packet, work, installer)
         wrapper = data["wrapper"]
@@ -2277,12 +2289,16 @@ class ServiceSupervisor:
             sup._retirement_scope = scope
             supervisors.append(sup)
         states = {}
-        # Validate the other groups before the possible existing Ext lock
-        # initialization. No legacy removal or admission during preflight.
-        for sup in supervisors[1:] + supervisors[:1]:
-            with sup._retirement_locked(verify_owner, preflight=preflight) as (verify, domain):
+        # Validate every other group before the separately authorized lock-only
+        # preparation. No legacy removal or admission during either preflight.
+        for sup in supervisors[1:] + ([] if prepare_lock else supervisors[:1]):
+            with sup._retirement_locked(verify_owner) as (verify, domain):
                 states[sup.component] = sup._retirement_state(domain=domain)
                 verify()
+        if prepare_lock:
+            if wrapper_before != "old" or not all(s["initial"] for s in states.values()):
+                raise SupervisionError("lock preparation requires exact original group")
+            return {"phase": phase, "domain": supervisors[0]._prepare_retirement_lock(verify_owner)}
         pending = [s for s in supervisors if any(states[s.component][k] for k in ("intent", "staged"))
                    or (states[s.component]["final"] and states[s.component]["current"] == s._retirement_scope["current"])]
         if len(pending) > 1 or (pending and not all(s["prepared"] for s in states.values())):
@@ -2293,7 +2309,7 @@ class ServiceSupervisor:
         if preflight:
             if complete:
                 for sup in supervisors:
-                    with sup._retirement_locked(verify_owner, preflight=True) as (verify, domain):
+                    with sup._retirement_locked(verify_owner) as (verify, domain):
                         if not sup._retirement_state(require_prepared=True, domain=domain)["complete"]:
                             raise SupervisionError("completed first-epoch state changed")
                         fsync_dir(sup.generations_dir)
@@ -3061,7 +3077,7 @@ def main(argv: list[str] | None = None) -> int:
     p_admit = sub.add_parser("admit-install", help="finalize authenticated installer component admission")
     p_admit.add_argument("source", type=Path)
     p_retire = sub.add_parser("retire-install", help="packet-bound first-epoch installer child only")
-    p_retire.add_argument("phase", choices=("preflight", "commit"))
+    p_retire.add_argument("phase", choices=("prepare-lock", "preflight", "commit"))
     for name in ("packet", "work", "installer"):
         p_retire.add_argument(name, type=Path)
     sub.add_parser("recover-ext-selection", help="installer-owned explicit Ext intent recovery only")

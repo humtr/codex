@@ -2253,7 +2253,7 @@ shutil.copyfile(source, out)
 
         return rel, priv, components, mcp_files, sign_release, run, assert_installed, assert_no_services
 
-    def _first_epoch_fixture(self, *, expanded_inventory=False):
+    def _first_epoch_fixture(self, *, expanded_inventory=False, prepare_missing_lock=False):
         """Fixture keys, actual installer owner, actual isolated native receivers."""
         import importlib.util, json, shlex, sys
         rel, priv, components, mcp_files, sign_release, run, _, _ = self._gnu_signed_fixture(retirement=True)
@@ -2407,10 +2407,11 @@ shutil.copyfile(source, out)
             with sup._activation_lock() as check:
                 with sup._offline_domain(check) as (verify, domain):
                     scopes[component]["domain"] = domain
-        # Exercise actual initial Ext owner lock creation when it was absent.
         ext = supervisors["ext"]
-        (ext.comp_root / ".activation.lock").unlink()
-        scopes["ext"]["domain"]["roots"][str(ext.comp_root)][1] = None
+        lock = ext.comp_root / ".activation.lock"
+        if prepare_missing_lock:
+            lock.unlink()
+            scopes["ext"]["domain"]["roots"][str(ext.comp_root)][1] = None
         wrapper_old = digest(self.prefix / "bin/codex")
         # Retain exact fixture public v1 originals outside the release tree.
         for tag in tags:
@@ -2449,18 +2450,84 @@ shutil.copyfile(source, out)
         document.chmod(0o600)
         approved = packet.with_name(digest(document))
         packet.rename(approved)
-        def invoke(*extra, fault="", selection=("--all",), packet_path=approved):
+        def invoke(*extra, fault="", selection=("--all",), packet_path=None):
             return subprocess.run(["/bin/sh", str(INSTALL), "--prefix", str(self.prefix), "--release", "wrapper",
                  "--skip-upstream", "--no-services", "--no-setup", "--require-signed", "--key-sha256", digest(key),
-                 *selection, "--retire-legacy", str(packet_path), *extra],
+                 *selection, "--retire-legacy", str(packet_path or approved), *extra],
                  env=dict(self.env, EPOCH_TEST_FAULT=fault), cwd=self.root,
                  capture_output=True, text=True, timeout=240)
+        if prepare_missing_lock:
+            draft = approved
+            original_packet = (draft / "packet.json").read_bytes()
+            before = self._gnu_component_snapshot(components)
+            # A draft is not an approved transition. No lock creation on normal preflight.
+            result = invoke()
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertFalse(lock.exists())
+            self.assertEqual(self._gnu_component_snapshot(components), before)
+            # Refuse arbitrary adoption even with explicit preparation.
+            lock.touch(mode=0o600)
+            foreign = self._gnu_component_snapshot(components)
+            result = invoke("--prepare-retire-legacy-lock")
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(self._gnu_component_snapshot(components), foreign)
+            lock.unlink()
+            # Keep generation/entry identities but replace the root itself.
+            # The draft must not grant creation in a new root.
+            old_root = self.root / "original-ext-root"
+            ext.comp_root.rename(old_root)
+            ext.comp_root.mkdir(mode=old_root.stat().st_mode & 0o777)
+            for child in old_root.iterdir():
+                child.rename(ext.comp_root / child.name)
+            try:
+                replaced_root = self._gnu_component_snapshot(components)
+                result = invoke("--prepare-retire-legacy-lock")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("original Ext is not eligible", result.stderr)
+                self.assertFalse(lock.exists())
+                self.assertEqual(self._gnu_component_snapshot(components), replaced_root)
+            finally:
+                for child in ext.comp_root.iterdir():
+                    child.rename(old_root / child.name)
+                ext.comp_root.rmdir()
+                old_root.rename(ext.comp_root)
+            result = invoke("--prepare-retire-legacy-lock")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # The installer prints ordinary progress before the helper's JSON.
+            observed, _ = json.JSONDecoder().raw_decode(result.stdout[result.stdout.index('{\n  "domain"'):])
+            self.assertEqual(observed["phase"], "prepare-lock")
+            domain = observed["domain"]
+            with ext._activation_lock() as check:
+                with ext._offline_domain(check) as (verify, actual):
+                    self.assertEqual(actual, domain)
+                    verify()
+            self.assertEqual(domain["roots"][str(ext.comp_root)][1][1:3], list(rs.identity(lock.stat())))
+            after = self._gnu_component_snapshot(components)
+            self.assertEqual({k:v for k,v in after.items() if k != str(lock)}, before)
+            self.assertEqual(digest(self.prefix / "bin/codex"), wrapper_old)
+            self.assertEqual((self.home / ".local/share/codex/wrapper/release-sequence").read_text().strip(), "2")
+            self.assertFalse((self.home / ".local/state/codex/retired-signed-v1").exists())
+            self.assertEqual((draft / "packet.json").read_bytes(), original_packet)
+            repeated = invoke("--prepare-retire-legacy-lock", packet_path=draft)
+            self.assertNotEqual(repeated.returncode, 0, repeated.stdout)
+            self.assertEqual(self._gnu_component_snapshot(components), after)
+            # Test operator's independent approval: preserve draft, make a new
+            # immutable packet containing the exact lock identity before effects.
+            data["components"]["ext"]["domain"] = domain
+            final = self.root / "approved-epoch"
+            shutil.copytree(draft, final)
+            document = final / "packet.json"
+            document.write_text(json.dumps(data, sort_keys=True) + "\n")
+            approved = final.with_name(digest(document))
+            final.rename(approved)
+            self.assertEqual((draft / "packet.json").read_bytes(), original_packet)
+            print("OBSERVED owner-exclusive absent Ext lock preparation; draft/adoption refused; exact approved identity", flush=True)
         return rs, rel, components, supervisors, data, approved, invoke
 
     @unittest.skipUnless(shutil.which("runsv") and shutil.which("sv"), "actual isolated runit required")
     def test_first_epoch_complete_signed_native_group(self):
         import stat
-        rs, rel, components, supervisors, data, packet, invoke = self._first_epoch_fixture(expanded_inventory=True)
+        rs, rel, components, supervisors, data, packet, invoke = self._first_epoch_fixture(expanded_inventory=True, prepare_missing_lock=True)
         self.assertEqual(sum(len(s["entries"]) for s in data["components"].values()), 23)
         before = self._gnu_component_snapshot(components)
         old_wrapper = (self.prefix / "bin/codex").read_bytes()
@@ -2478,6 +2545,33 @@ shutil.copyfile(source, out)
             refused = invoke(selection=selection)
             self.assertNotEqual(refused.returncode, 0, refused.stdout)
             self.assertEqual(self._gnu_component_snapshot(components), before)
+        lock = supervisors["ext"].comp_root / ".activation.lock"
+        original_lock = self.root / "exact-ext-lock"
+        def replaced_lock_refused():
+            lock.rename(original_lock)
+            try:
+                lock.touch(mode=0o600)
+                self.assertNotEqual(lock.stat().st_ino, original_lock.stat().st_ino)
+                replaced = self._gnu_component_snapshot(components)
+                wrapper_floor = self.home / ".local/share/codex/wrapper/release-sequence"
+                wrapper = self.prefix / "bin/codex"
+                original = (wrapper.read_bytes(), wrapper_floor.read_bytes())
+                custody = self.home / ".local/state/codex/retired-signed-v1"
+                def custody_snapshot():
+                    return {str(p): (p.lstat().st_ino, p.lstat().st_mode,
+                                     hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None)
+                            for p in custody.rglob("*")}
+                retained = custody_snapshot()
+                refusal = invoke()
+                self.assertNotEqual(refusal.returncode, 0, refusal.stdout)
+                self.assertIn("first-epoch originating native/root domain differs", refusal.stderr)
+                self.assertEqual(self._gnu_component_snapshot(components), replaced)
+                self.assertEqual((wrapper.read_bytes(), wrapper_floor.read_bytes()), original)
+                self.assertEqual(custody_snapshot(), retained)
+            finally:
+                lock.unlink()
+                original_lock.rename(lock)
+        replaced_lock_refused()
         actual = invoke(selection=("--components", ",".join(components)))
         self.assertEqual(actual.returncode, 0, actual.stdout + actual.stderr)
         self.assertIn("all nine registrations remain offline", actual.stdout)
@@ -2509,7 +2603,10 @@ shutil.copyfile(source, out)
         self.assertEqual(complete.returncode, 0, complete.stdout + complete.stderr)
         self.assertIn("already complete (read-only)", complete.stdout)
         self.assertEqual(self._gnu_component_snapshot(components), after)
+        replaced_lock_refused()
+        self.assertEqual(self._gnu_component_snapshot(components), after)
         self.assertFalse((self.root / "service-called").exists())
+        print("OBSERVED replacement lock refused before effects and after intent clear/complete; exact retry", flush=True)
         print("OBSERVED 23 original directories, exact inode/file custody, six original archives, nine offline registrations, explicit complete CSV and read-only retry", flush=True)
 
     def _first_epoch_preflight_refusals(self, group):
@@ -2707,6 +2804,11 @@ m = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = m
 spec.loader.exec_module(m)
 fault = os.environ["EPOCH_TEST_FAULT"]
+if fault == "replace-ext-lock-before-commit":
+    home = Path(sys.argv[sys.argv.index("--home")+1])
+    lock = home / ".local/lib/codex/ext/.activation.lock"
+    lock.rename(home / "exact-ext-lock")
+    lock.touch(mode=0o600)
 def die(name):
     if fault == name:
         print("epoch fixture interruption " + name, file=sys.stderr, flush=True)
@@ -2767,6 +2869,20 @@ sys.exit(m.main())
                         + python + " \"$@\"\n")
         shim.chmod(0o755)
         ext = supervisors["ext"]
+        lock = ext.comp_root / ".activation.lock"
+        original_lock = self.home / "exact-ext-lock"
+        before = self._gnu_component_snapshot(components)
+        result = invoke(fault="replace-ext-lock-before-commit")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("first-epoch originating native/root domain differs", result.stderr)
+        self.assertNotEqual(lock.stat().st_ino, original_lock.stat().st_ino)
+        self.assertEqual({k:v for k,v in self._gnu_component_snapshot(components).items() if k != str(lock)},
+                         {k:v for k,v in before.items() if k != str(lock)})
+        self.assertFalse((self.home / ".local/state/codex/retired-signed-v1").exists())
+        lock.unlink()
+        original_lock.rename(lock)
+        self.assertEqual(self._gnu_component_snapshot(components), before)
+        print("OBSERVED substituted Ext lock refused at actual commit; no component effect; exact original restored", flush=True)
         # Advance the same immutable approved packet, never restore a copied
         # tree between interruption attempts. Original durable identities stay.
         for fault in ("after-initial-previous", "after-custody-rename", "after-stage",

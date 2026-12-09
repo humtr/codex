@@ -134,35 +134,81 @@ def verify_manifest(openssl: str, public_key: Path, dist: Path) -> dict:
 def _verify_legacy_predecessor(openssl, public_key, dist, *, manifest_sha256,
                                component, commit, files, successor_sequence):
     """Only the exact existing first-epoch predecessor; never a candidate verifier."""
-    if not HEX64_RE.fullmatch(manifest_sha256) or not COMMIT_RE.fullmatch(commit):
+    if not HEX64_RE.fullmatch(manifest_sha256):
         raise SigningError("invalid legacy predecessor identity")
-    sums = dist / "SHA256SUMS"
-    raw = require_regular(sums, "legacy SHA256SUMS", MAX_SUMS_BYTES)
-    sig = require_regular(dist / "SHA256SUMS.sig", "legacy signature", ED25519_SIG_BYTES)
-    verify_ed25519_file(openssl, public_key, sums, dist / "SHA256SUMS.sig")
-    if (require_regular(sums, "legacy SHA256SUMS", MAX_SUMS_BYTES) != raw
-            or require_regular(dist / "SHA256SUMS.sig", "legacy signature", ED25519_SIG_BYTES) != sig):
-        raise SigningError("legacy signature input changed")
-    if hashlib.sha256(raw).hexdigest() != manifest_sha256:
+    return _verify_signed_predecessor(
+        openssl, public_key, dist, component=component, commit=commit, files=files,
+        successor_sequence=successor_sequence, legacy_digest=manifest_sha256)
+
+
+def _verify_signed_predecessor(openssl, public_key, dist, *, component, commit,
+                               files, successor_sequence, legacy_digest=None,
+                               rotated=False):
+    """Authenticate the complete predecessor, not just its sequence header."""
+    if not COMMIT_RE.fullmatch(commit):
+        raise SigningError("invalid predecessor ref")
+    if rotated:
+        if legacy_digest is not None:
+            raise SigningError("legacy predecessor rotation forbidden")
+        replacement = dist / "release-public-key.pem"
+        require_regular(replacement, "rotation key", MAX_PUBKEY_BYTES)
+        # Publisher must prove the original key's authorization even when the
+        # candidate also carries a rotation. Do not use the consumer shortcut.
+        verify_ed25519_file(openssl, public_key, replacement,
+                            dist / "release-public-key.pem.sig")
+        public_key = replacement
+    sums, sig = dist / "SHA256SUMS", dist / "SHA256SUMS.sig"
+    raw = require_regular(sums, "predecessor SHA256SUMS", MAX_SUMS_BYTES)
+    signature = require_regular(sig, "predecessor signature", ED25519_SIG_BYTES)
+    verify_ed25519_file(openssl, public_key, sums, sig)
+    if (require_regular(sums, "predecessor SHA256SUMS", MAX_SUMS_BYTES) != raw
+            or require_regular(sig, "predecessor signature", ED25519_SIG_BYTES) != signature):
+        raise SigningError("predecessor signature input changed")
+    if legacy_digest is not None and hashlib.sha256(raw).hexdigest() != legacy_digest:
         raise SigningError("legacy predecessor manifest digest differs")
-    previous = _parse_sums(raw, _LEGACY_FORMAT_ID)
-    if (previous["component"] != component or previous["commit"] != commit
-            or set(previous["files"]) != set(files)):
-        raise SigningError("legacy predecessor component/ref/entry set differs")
+    previous = _parse_sums(raw, _LEGACY_FORMAT_ID if legacy_digest is not None else FORMAT_ID)
+    if previous["component"] != component:
+        raise SigningError("refusing cross-component tag clobber")
+    if previous["commit"] != commit or set(previous["files"]) != set(files):
+        raise SigningError("predecessor ref/entry set differs")
     if successor_sequence <= previous["sequence"]:
-        raise SigningError("successor sequence must exceed legacy predecessor")
+        raise SigningError(f"successor sequence must exceed existing published sequence {previous['sequence']}")
     for name, digest in previous["files"].items():
         if sha256_file(dist / name) != digest:
-            raise SigningError(f"legacy predecessor asset differs: {name}")
+            raise SigningError(f"predecessor asset differs: {name}")
         if name.endswith(".tar.gz"):
-            side = require_regular(dist / (name + ".sha256"), "legacy sidecar", 4096)
+            side = require_regular(dist / (name + ".sha256"), "predecessor sidecar", 4096)
             if side != f"{digest}  {name}\n".encode("ascii"):
-                raise SigningError(f"legacy predecessor sidecar differs: {name}")
+                raise SigningError(f"predecessor sidecar differs: {name}")
     return previous
 
 
+def _authenticate_predecessor(openssl, public_key, *, existing, ref, tag,
+                              component, files, successor_sequence, download,
+                              read_ref, read_release, legacy_digest=None,
+                              rotated=False):
+    """One pre-effect guard shared by both serialized publishers."""
+    if ref is None:
+        raise SigningError("existing signed predecessor ref absent")
+    names = {"SHA256SUMS", "SHA256SUMS.sig", *files,
+             *(n + ".sha256" for n in files if n.endswith(".tar.gz"))}
+    if rotated:
+        names.update(("release-public-key.pem", "release-public-key.pem.sig"))
+    snapshot = _release_asset_identity(existing, names, tag)
+    with tempfile.TemporaryDirectory(prefix="release-predecessor-") as tmp:
+        for name in sorted(names):
+            download(name, tmp)
+        _verify_signed_predecessor(
+            openssl, public_key, Path(tmp), component=component, commit=ref[0],
+            files=files, successor_sequence=successor_sequence,
+            legacy_digest=legacy_digest, rotated=rotated)
+        _check_release_asset_bytes(Path(tmp), snapshot)
+    if read_ref() != ref or _release_asset_identity(read_release(), names, tag) != snapshot:
+        raise SigningError("signed predecessor changed before effect")
+
+
 def _release_asset_identity(release, expected_names, tag):
-    """Exact GitHub release/asset identity snapshot for the bounded first epoch."""
+    """Exact GitHub release/asset identity snapshot for signed publication."""
     if (not isinstance(release, dict) or release.get("tag_name") != tag
             or type(release.get("id")) is not int or release["id"] <= 0
             or not isinstance(release.get("assets"), list)):
@@ -187,7 +233,7 @@ def _release_asset_identity(release, expected_names, tag):
 def _check_release_asset_bytes(dist, snapshot):
     for name, (_, size, digest) in snapshot[1].items():
         path = dist / name
-        if (path.stat().st_size != size
+        if (path.is_symlink() or not path.is_file() or path.stat().st_size != size
                 or (digest is not None and digest != "sha256:" + sha256_file(path))):
             raise SigningError(f"release asset metadata differs from bytes: {name}")
 

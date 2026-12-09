@@ -107,6 +107,7 @@ Useful installer options (`./install.sh --help`):
 - `--setup` / `--setup-only` / `--no-setup` / `--login-method <device|browser|api-key|skip>`: run guided account, `cdx` profile, ChatGPT Desktop AppHost, and tunnel setup, including **Device Code login** (`codex login --device-auth`, or `cdx use <ACCOUNT> login --device-auth` for additional profiles).
 - `--verify-key <PEM>` / `--key-sha256 <HEX>` / `--require-signed`: override or strictly pin the Ed25519 public key used to verify `SHA256SUMS.sig`.
 - `--version <X.Y.Z>`: bootstrap a specific upstream Codex release version during install.
+- `--prepare-retire-legacy-lock`: separately authorized lock-only preparation with the original draft retirement packet, before exact final packet approval.
 - `--retire-legacy <DIR>`: temporary first signed v2 epoch option, only for an independently approved complete offline transition with the exact reviewed signed installer, immutable packet and all six components; not an ordinary upgrade. See the [component support boundary](docs/spec/DELIVERY.md#component-support-boundary-and-transition).
 - `--skip-upstream`: install `$PREFIX/bin/codex` without running `codex update --upstream` immediately.
 

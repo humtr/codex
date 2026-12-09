@@ -49,6 +49,9 @@ Options:
   --wrapper-only     Install only the core Wrapper (+ upstream Codex unless --skip-upstream)
   --components <CSV> Install selected signed components (comma-separated list)
   --retire-legacy <DIR> One-time approved signed v1-to-v2 packet (full offline group only)
+  --prepare-retire-legacy-lock
+                     With --retire-legacy: prepare only the absent Ext lock
+                     against the original draft packet; approve exact domain separately
   --no-services      Stage companion binaries/generations without enrolling runit services
   --setup            Run interactive account, profile, ChatGPT & tunnel setup wizard
   --setup-only       Skip binary installation and run only the setup wizard
@@ -701,6 +704,7 @@ wrapper_only=0
 selected_components=''
 selected_component_raw=''
 retire_packet=''
+prepare_retire_lock=0
 no_services=0
 setup_mode='auto'
 setup_only=0
@@ -804,6 +808,10 @@ while [ "$#" -gt 0 ]; do
       selected_components=$(validate_component_list "$2")
       shift 2
       ;;
+    --prepare-retire-legacy-lock)
+      prepare_retire_lock=1
+      shift
+      ;;
     --retire-legacy)
       [ -z "$retire_packet" ] || fail "duplicate retirement packet"
       retire_packet=$2
@@ -874,6 +882,7 @@ if [ -f "$0" ]; then
   ) || fail 'cannot resolve script directory'
 fi
 
+[ "$prepare_retire_lock" -eq 0 ] || [ -n "$retire_packet" ] || fail 'lock preparation requires retirement draft packet'
 if [ -n "$retire_packet" ]; then
   [ "$source_mode" = release ] && [ "$release_tag" = wrapper ] &&
     [ "$repo" = "$DEFAULT_REPO" ] && [ "$require_signed" -eq 1 ] &&
@@ -1948,6 +1957,13 @@ mkdir -p "$dest_dir"
 acquire_install_owner
 if [ -n "$retire_packet" ]; then
   # Direct child of the existing installer owner, not a command substitution.
+  if [ "$prepare_retire_lock" -eq 1 ]; then
+    "$retire_py" "$component_helper" --home "$HOME" --prefix "$prefix" \
+      --component ext --binary codex-ext --service codex-ext retire-install prepare-lock \
+      "$retire_packet" "$work" "$script_dir/install.sh" ||
+      fail 'first-epoch Ext lock preparation refused'
+    exit 0
+  fi
   "$retire_py" "$component_helper" --home "$HOME" --prefix "$prefix" \
     --component ext --binary codex-ext --service codex-ext retire-install preflight \
     "$retire_packet" "$work" "$script_dir/install.sh" > "$work/retire-preflight.json" ||

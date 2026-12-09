@@ -38,6 +38,7 @@ class FakeGh:
         self.assets = {}
         self.calls = []
         self.ref_reads = 0
+        self.release_reads = 0
 
     def _api_data(self, path):
         if path.endswith("/git/commits/" + SOURCE):
@@ -47,10 +48,12 @@ class FakeGh:
         if path.endswith("/releases/tags/" + TAG):
             if self.release is None:
                 return None
+            self.release_reads += 1
+            drift = 1 if self.fault == "asset-drift" and self.release_reads == 2 else 0
             return {
                 **self.release,
                 "assets": [
-                    {"name": name, "id": i + 100, "size": len(data),
+                    {"name": name, "id": i + 100 + drift, "size": len(data),
                      "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
                     for i, (name, data) in enumerate(sorted(self.assets.items()))
                 ],
@@ -61,7 +64,11 @@ class FakeGh:
                 raise RuntimeError("500")
             if self.ref is None:
                 return None
-            if self.fault == "drift-on-final-ref" and self.ref_reads >= 3:
+            if self.fault == "ref-drift" and self.ref_reads == 2:
+                self.ref = "d" * 40
+            elif self.fault == "drift-on-final-ref" and any(
+                c[1:3] == ["release", "upload"] for c in self.calls
+            ):
                 self.ref = OTHER
             if self.annotated:
                 return {"object": {"sha": OBJECT, "type": "tag"}}
@@ -137,9 +144,9 @@ class FakeGh:
             name = argv[argv.index("--pattern") + 1]
             dest = Path(argv[argv.index("--dir") + 1]) / name
             value = self.assets[name]
-            if name == publish.ARCHIVE and self.fault == "corrupt-readback":
+            if name == publish.ARCHIVE and self.fault == "corrupt-readback" and "wrapper-release-readback-" in str(dest):
                 value += b"unauthorized-extra-byte"
-            if name == "SHA256SUMS.sig" and self.fault == "corrupt-sig-readback":
+            if name == "SHA256SUMS.sig" and self.fault == "corrupt-sig-readback" and "wrapper-release-readback-" in str(dest):
                 value = bytes([value[0] ^ 0xFF]) + value[1:]
             dest.write_bytes(value)
             return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -281,6 +288,7 @@ class PublicationTests(unittest.TestCase):
         fake = FakeGh(fault="drift-on-final-ref")
         with self.assertRaisesRegex(publish.PublicationError, "tag commit mismatch"):
             self.make(fake).publish()
+        self.assertTrue(any(c[1:3] == ["release", "upload"] for c in fake.calls))
 
     def test_push_tag_event_mismatch_never_moves_tag(self):
         fake = FakeGh(source=OTHER)
@@ -447,7 +455,57 @@ class PublicationTests(unittest.TestCase):
             candidate(2, signing_key=new, rotation_key=replacement, rotation_sig=rot)
         publish.release_sign.sign_key_rotation(old_private_key=old, new_public_key=replacement, output_sig=rot)
         candidate(2, signing_key=new, rotation_key=replacement, rotation_sig=rot).publish()
+        rotated = dict(fake.assets)
+        for name in (publish.ARCHIVE, publish.ROTATION_ASSETS[1]):
+            fake.assets = dict(rotated)
+            fake.assets[name] = b"wrong" * 13
+            fake.calls.clear()
+            with self.assertRaises(publish.PublicationError):
+                candidate(3, signing_key=new, rotation_key=replacement, rotation_sig=rot).publish()
+            self.assertFalse(any("PATCH" in c or "upload" in c for c in fake.calls))
+        fake.assets = rotated
         candidate(3, signing_key=new, rotation_key=replacement, rotation_sig=rot).publish()
+
+    def test_ordinary_v2_complete_predecessor_before_effect(self):
+        for fault in ("missing", "archive", "sidecar", "installer", "extra",
+                      "signed-entry", "wrong-ref", "asset-drift", "ref-drift", None):
+            with self.subTest(fault=fault):
+                fake = FakeGh(source=OTHER, fault=fault)
+                candidate = self.make(fake)
+                if fault == "missing":
+                    del fake.assets[publish.ARCHIVE]
+                elif fault == "archive":
+                    fake.assets[publish.ARCHIVE] += b"mismatch"
+                elif fault == "sidecar":
+                    fake.assets[publish.ARCHIVE + ".sha256"] = b"mismatch"
+                elif fault == "installer":
+                    fake.assets["install.sh"] += b"mismatch"
+                elif fault == "extra":
+                    fake.assets["unexpected"] = b"extra"
+                elif fault == "signed-entry":
+                    rs = publish.release_sign
+                    rs.sign_release(component="wrapper", sequence=1, commit=OTHER,
+                        dist=self.dist, files=[publish.ARCHIVE],
+                        private_key=self.dist / "ordinary-fixture.priv")
+                    for name in ("SHA256SUMS", "SHA256SUMS.sig"):
+                        fake.assets[name] = (self.dist / name).read_bytes()
+                    candidate = self.make(fake)
+                elif fault == "wrong-ref":
+                    fake.ref = "d" * 40
+                before, ref, metadata = dict(fake.assets), fake.ref, dict(fake.release)
+                if fault is None:
+                    candidate.publish()
+                    self.assertEqual(fake.ref, SOURCE)
+                    self.assertEqual(publish.release_sign.parse_sums(fake.assets["SHA256SUMS"])["sequence"], 2)
+                else:
+                    with self.assertRaises(publish.PublicationError):
+                        candidate.publish()
+                    self.assertEqual(fake.assets, before)
+                    self.assertEqual(fake.release, metadata)
+                    self.assertFalse(any("PATCH" in c or c[1:3] in (["release","upload"],["release","edit"])
+                                         for c in fake.calls))
+                    if fault != "ref-drift":
+                        self.assertEqual(fake.ref, ref)
 
     def test_first_epoch_exact_signed_v1_predecessor(self):
         import subprocess

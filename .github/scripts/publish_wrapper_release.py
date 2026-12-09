@@ -187,7 +187,7 @@ class Publication:
             if not HEX.fullmatch(sha):
                 raise PublicationError("tag ref contains malformed SHA")
             if kind == "commit":
-                return sha, reference["object"].get("type")
+                return sha, reference["object"].get("type"), reference["object"].get("sha")
             if kind != "tag":
                 raise PublicationError(f"tag refers to unsupported Git object type: {kind}")
             tag_object = self.api(f"git/tags/{sha}")
@@ -276,25 +276,8 @@ class Publication:
         return target, names
 
     def enforce_monotonic_sequence(self, existing_release, current=None):
-        if self.legacy_predecessor_sha256 is not None:
-            if existing_release is None or current is None:
-                raise PublicationError("explicit legacy predecessor missing")
-            names = {*ASSETS, *SIGNED_EXTRA_ASSETS}
-            snapshot = release_sign._release_asset_identity(existing_release, names, self.tag)
-            with tempfile.TemporaryDirectory(prefix="wrapper-legacy-predecessor-") as tmp:
-                for name in sorted(names):
-                    self.command("release", "download", self.tag, "--repo", self.repo,
-                                 "--pattern", name, "--dir", tmp)
-                release_sign._verify_legacy_predecessor(
-                    self.openssl, self.trusted_key, Path(tmp),
-                    manifest_sha256=self.legacy_predecessor_sha256,
-                    component="wrapper", commit=current[0], files=(ARCHIVE, "install.sh"),
-                    successor_sequence=self.sequence)
-                release_sign._check_release_asset_bytes(Path(tmp), snapshot)
-            if (self.commit_for_ref() != current or release_sign._release_asset_identity(
-                    self.api(f"releases/tags/{self.tag}"), names, self.tag) != snapshot):
-                raise PublicationError("legacy predecessor changed before effect")
-            return
+        if self.legacy_predecessor_sha256 is not None and existing_release is None:
+            raise PublicationError("explicit legacy predecessor missing")
         if existing_release is None:
             return
         names = [asset.get("name") for asset in existing_release.get("assets", [])]
@@ -312,6 +295,8 @@ class Publication:
         if rotated and not self.has_rotation:
             raise PublicationError("existing rotation assets require reconciliation")
         if not signed:
+            if self.legacy_predecessor_sha256 is not None:
+                raise PublicationError("explicit signed legacy predecessor missing")
             if "- Signature: Ed25519" in (existing_release.get("body") or ""):
                 raise PublicationError("existing release advertises a missing signature")
             if any(name not in (*ASSETS, *RETIRED_ASSETS) for name in names):
@@ -326,26 +311,19 @@ class Publication:
             if self.signed and not self.allow_unsigned_migration:
                 raise PublicationError("unsigned migration requires explicit approval")
             return
-        with tempfile.TemporaryDirectory(prefix="wrapper-release-prev-seq-") as tmp:
-            for name in ("SHA256SUMS", "SHA256SUMS.sig", *(ROTATION_ASSETS if rotated else ())):
-                self.command("release", "download", self.tag, "--repo", self.repo,
-                             "--pattern", name, "--dir", tmp)
-            try:
-                active_key = self.trusted_key
-                if rotated:
-                    replacement = Path(tmp) / ROTATION_ASSETS[0]
-                    release_sign.require_regular(replacement, "rotation key", release_sign.MAX_PUBKEY_BYTES)
-                    release_sign.verify_ed25519_file(self.openssl, active_key, replacement, Path(tmp) / ROTATION_ASSETS[1])
-                    active_key = replacement
-                prev = release_sign.verify_manifest(self.openssl, active_key, Path(tmp))
-            except release_sign.SigningError as exc:
-                raise PublicationError(f"existing signed manifest verification failed: {exc}") from exc
-            if prev["component"] != "wrapper":
-                raise PublicationError("refusing cross-component tag clobber")
-            if self.sequence <= prev["sequence"]:
-                raise PublicationError(
-                    f"signed sequence {self.sequence} must exceed existing published sequence {prev['sequence']}"
-                )
+        try:
+            release_sign._authenticate_predecessor(
+                self.openssl, self.trusted_key, existing=existing_release,
+                ref=current, tag=self.tag, component="wrapper",
+                files=(ARCHIVE, "install.sh"), successor_sequence=self.sequence,
+                download=lambda name, tmp: self.command(
+                    "release", "download", self.tag, "--repo", self.repo,
+                    "--pattern", name, "--dir", tmp),
+                read_ref=self.commit_for_ref,
+                read_release=lambda: self.api(f"releases/tags/{self.tag}"),
+                legacy_digest=self.legacy_predecessor_sha256, rotated=rotated)
+        except release_sign.SigningError as exc:
+            raise PublicationError(f"existing signed predecessor invalid: {exc}") from exc
 
     def publish(self):
         if not self.signed:

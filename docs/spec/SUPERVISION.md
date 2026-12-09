@@ -162,7 +162,11 @@ in `stopped` with no running service PID.
 - The explicitly authorized first signed epoch is a narrow existing installer
   owner operation, not a new selection authority. The complete immutable
   packet binds all original/target identities and the finite original offline
-  domains. Only the exact originally selected v1 current has full archive
+  domains, including exact existing activation-lock identities. Any absent
+  original Ext lock is exclusively established by the idle installer owner
+  in a separate preparation-only invocation before final packet approval;
+  transition guards never create or adopt a lock. Only the exact originally
+  selected v1 current has full archive
   authentication in this scope; metadata-only histories never enter the
   executable pair. Remove old previous, retain the original current archive,
   and move unreferenced old directories outside selectable roots before any

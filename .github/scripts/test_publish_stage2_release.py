@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for fail-closed Stage 2 release publication guards."""
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -59,17 +60,28 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         # Create an existing signed SHA256SUMS belonging to another component
         prev_dir = self.root / "prev-other"
         prev_dir.mkdir()
-        (prev_dir / "other.tar.gz").write_bytes(b"other")
+        (prev_dir / "comp.tar.gz").write_bytes(b"other")
+        (prev_dir / "comp.tar.gz.sha256").write_text(f"{rs_mod.sha256_file(prev_dir / 'comp.tar.gz')}  comp.tar.gz\n")
         rs_mod.sign_release(
             component="termux-codex-mcp",
             sequence=5,
             commit=self.sha_old,
             dist=prev_dir,
-            files=["other.tar.gz"],
+            files=["comp.tar.gz"],
             private_key=self.priv,
         )
 
+        def existing():
+            return {"id": 1, "tag_name": "termux-codex-mcp", "assets": [
+                {"name": f.name, "id": i+1, "size": f.stat().st_size,
+                 "digest": "sha256:" + rs_mod.sha256_file(f)}
+                for i, f in enumerate(sorted(prev_dir.iterdir()))]}
+        ref = (self.sha_old, "commit", self.sha_old)
         def fake_gh(argv):
+            if argv[:2] == ["gh", "api"]:
+                if "git/ref/tags/" in argv[2]:
+                    return FakeProc(0, json.dumps({"object": {"type": "commit", "sha": self.sha_old}}))
+                return FakeProc(0, json.dumps(existing()))
             if argv[:3] == ["gh", "release", "download"]:
                 d = Path(argv[argv.index("--dir") + 1])
                 pat = argv[argv.index("--pattern") + 1]
@@ -92,7 +104,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             runner=fake_gh,
         )
         with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "cross-component tag clobber"):
-            p.enforce_existing_release_guards({"assets": [{"name": "SHA256SUMS"}, {"name": "SHA256SUMS.sig"}]})
+            p.enforce_existing_release_guards(existing(), ref)
 
         # Same component with non-increasing sequence must also fail closed
         p2 = pub_mod.Stage2Publisher(
@@ -109,19 +121,22 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             public_key=self.pub,
             runner=fake_gh,
         )
-        with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "missing SHA256SUMS"):
-            p2.enforce_existing_release_guards({"assets": [{"name": "SHA256SUMS"}]})
-        with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "must exceed published sequence 5"):
-            p2.enforce_existing_release_guards({"assets": [{"name": "SHA256SUMS"}, {"name": "SHA256SUMS.sig"}]})
+        missing = existing()
+        missing["assets"] = [a for a in missing["assets"] if a["name"] != "SHA256SUMS.sig"]
+        with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "asset set differs"):
+            p2.enforce_existing_release_guards(missing, ref)
+        with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "must exceed existing published sequence 5"):
+            p2.enforce_existing_release_guards(existing(), ref)
 
         (prev_dir / "SHA256SUMS").write_bytes((prev_dir / "SHA256SUMS").read_bytes().replace(b"sequence=5", b"sequence=1"))
         with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "invalid"):
-            p2.enforce_existing_release_guards({"assets": [{"name": "SHA256SUMS"}, {"name": "SHA256SUMS.sig"}]})
+            p2.enforce_existing_release_guards(existing(), ref)
 
     def test_existing_release_moves_lightweight_tag_and_verifies_readback(self):
         prev_dir = self.root / "prev-same"
         prev_dir.mkdir()
         (prev_dir / "comp.tar.gz").write_bytes(b"old")
+        (prev_dir / "comp.tar.gz.sha256").write_text(f"{rs_mod.sha256_file(prev_dir / 'comp.tar.gz')}  comp.tar.gz\n")
         rs_mod.sign_release(
             component="termux-chatgpt-mcp",
             sequence=2,
@@ -137,7 +152,10 @@ class Stage2ReleasePublishTests(unittest.TestCase):
 
         def fake_gh(argv):
             if argv[:2] == ["gh", "api"] and "releases/tags/" in argv[2]:
-                return FakeProc(0, json.dumps({"tag_name": "termux-chatgpt-mcp", "assets": [{"name": name} for name in (uploaded or ("SHA256SUMS", "SHA256SUMS.sig"))]}))
+                assets = uploaded or {f.name: f.read_bytes() for f in prev_dir.iterdir()}
+                return FakeProc(0, json.dumps({"id": 123, "tag_name": "termux-chatgpt-mcp", "assets": [
+                    {"name": n, "id": i+1, "size": len(b), "digest": "sha256:" + hashlib.sha256(b).hexdigest()}
+                    for i, (n,b) in enumerate(sorted(assets.items()))]}))
             if argv[:2] == ["gh", "api"] and "git/ref/tags/" in argv[2]:
                 return FakeProc(0, json.dumps({"object": {"type": "commit", "sha": tag_sha["sha"]}}))
             if argv[:4] == ["gh", "api", "-X", "PATCH"]:
@@ -205,7 +223,12 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             p.publish()
 
     def test_exact_first_epoch_all_four_publication_subjects(self):
-        import hashlib
+        self._complete_predecessor_cases(legacy=True)
+
+    def test_ordinary_v2_all_four_publication_subjects(self):
+        self._complete_predecessor_cases(legacy=False)
+
+    def _complete_predecessor_cases(self, *, legacy):
         for component in ("chatgpt-provider", "codex-ext", "tunnel-client", "termux-mcp"):
             archives = sorted(pub_mod.MCP_ARCHIVES if component == "termux-mcp" else
                               {component + "-aarch64-linux-android.tar.gz"})
@@ -220,21 +243,34 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             rs_mod.sign_release(component=component, sequence=7, commit=self.sha_old,
                                 dist=prior, files=archives, private_key=self.priv)
             sums = prior / "SHA256SUMS"
-            sums.write_bytes(sums.read_bytes().replace(b"codex-release-sums-v2", b"codex-release-sums-v1"))
-            rs_mod.sign_ed25519_file("openssl", self.priv, sums, prior / "SHA256SUMS.sig")
+            if legacy:
+                sums.write_bytes(sums.read_bytes().replace(b"codex-release-sums-v2", b"codex-release-sums-v1"))
+                rs_mod.sign_ed25519_file("openssl", self.priv, sums, prior / "SHA256SUMS.sig")
             predecessor = {p.name: p.read_bytes() for p in prior.iterdir()}
             digest = hashlib.sha256(predecessor["SHA256SUMS"]).hexdigest()
-            for fault in ("absent", "bad-digest", "wrong-ref", "missing", "stale",
-                          "asset-drift", "ref-drift", "ignored-patch", "partial-upload",
-                          "readback-drift", None):
+            faults = (("absent", "bad-digest", "ignored-patch") if legacy else
+                      ("archive", "sidecar", "extra", "missing-signature", "ignored-patch", "fresh"))
+            for fault in (*faults, "wrong-ref", "missing", "stale", "asset-drift", "ref-drift",
+                          "partial-upload", "readback-drift", None):
                 with self.subTest(component=component, fault=fault):
                     assets = dict(predecessor)
                     if fault == "missing":
                         del assets[archives[-1]]
-                    ref = self.sha_new if fault == "wrong-ref" else self.sha_old
-                    calls, reads, mutations = [], 0, []
+                    elif fault == "archive":
+                        assets[archives[-1]] += b"wrong"
+                    elif fault == "sidecar":
+                        assets[archives[-1] + ".sha256"] = b"wrong"
+                    elif fault == "extra":
+                        assets["unexpected"] = b"extra"
+                    elif fault == "missing-signature":
+                        del assets["SHA256SUMS.sig"]
+                    before = dict(assets)
+                    ref = None if fault == "fresh" else self.sha_new if fault == "wrong-ref" else self.sha_old
+                    if fault == "fresh":
+                        assets.clear()
+                    calls, reads, ref_reads, mutations = [], 0, 0, []
                     def fake(argv):
-                        nonlocal ref, reads
+                        nonlocal ref, reads, ref_reads
                         calls.append(argv)
                         if argv[1:3] == ["api", "-X"]:
                             mutations.append("patch")
@@ -243,11 +279,16 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                             return FakeProc(0, "{}")
                         if argv[1] == "api":
                             if "git/ref/tags/" in argv[2]:
-                                if fault == "ref-drift" and reads:
+                                ref_reads += 1
+                                if fault == "ref-drift" and ref_reads == 2:
                                     ref = "c"*40
+                                if ref is None:
+                                    return FakeProc(1, stderr="HTTP 404")
                                 return FakeProc(0, json.dumps({"object": {"type": "commit", "sha": ref}}))
                             if "releases/tags/" in argv[2]:
                                 reads += 1
+                                if fault == "fresh" and not assets:
+                                    return FakeProc(1, stderr="HTTP 404")
                                 ident = (1 if fault == "asset-drift" and reads == 2 else 0)
                                 return FakeProc(0, json.dumps({"id": 123, "tag_name": component,
                                     "assets": [{"name": n, "id": i+100+ident, "size": len(b),
@@ -262,8 +303,10 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                                 value += b"wrong"
                             (dest / name).write_bytes(value)
                             return FakeProc()
-                        if argv[1:3] == ["release", "upload"]:
-                            mutations.append("upload")
+                        if argv[1:3] in (["release", "upload"], ["release", "create"]):
+                            mutations.append(argv[2])
+                            if argv[2] == "create":
+                                ref = self.sha_new
                             for path in argv[4:]:
                                 if path.startswith("--"):
                                     break
@@ -280,23 +323,25 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                         component=component, source_sha=self.sha_new, dist=dist, tarballs=archives,
                         title="fixture", notes="fixture", sequence=7 if fault=="stale" else 8,
                         signing_key=self.priv, public_key=self.pub, runner=fake,
-                        legacy_predecessor_sha256=None if fault=="absent" else "0"*64 if fault=="bad-digest" else digest)
-                    if fault is None:
+                        legacy_predecessor_sha256=None if not legacy or fault=="absent" else "0"*64 if fault=="bad-digest" else digest)
+                    if fault in (None, "fresh"):
                         publisher.publish()
                         self.assertEqual(ref, self.sha_new)
                         self.assertEqual(rs_mod.parse_sums(assets["SHA256SUMS"])["sequence"],8)
-                        self.assertEqual(mutations, ["patch","upload","edit"])
-                        # The explicit v1 bridge is no longer applicable.
+                        expected_mutations = ["create"] if fault == "fresh" else ["patch","upload","edit"]
+                        self.assertEqual(mutations, expected_mutations)
+                        # Exact v1 bridge cannot repeat; ordinary sequence cannot repeat.
                         before = dict(assets)
                         with self.assertRaises((pub_mod.Stage2PublicationError, pub_mod.release_sign.SigningError)):
                             publisher.publish()
                         self.assertEqual(assets, before)
-                        self.assertEqual(mutations, ["patch","upload","edit"])
+                        self.assertEqual(mutations, expected_mutations)
                     else:
                         with self.assertRaises((pub_mod.Stage2PublicationError, pub_mod.release_sign.SigningError)):
                             publisher.publish()
                         if fault not in ("ignored-patch","partial-upload","readback-drift"):
                             self.assertEqual(mutations, [])
+                            self.assertEqual(assets, before)
                         elif fault == "ignored-patch":
                             self.assertEqual(mutations, ["patch"])
 
