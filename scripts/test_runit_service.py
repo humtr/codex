@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import stat
 import subprocess
 import sys
@@ -443,6 +444,303 @@ class RunitSupervisionTests(unittest.TestCase):
         self.assertEqual(self.snapshot(sup),before)
         self.cli(sup,"select-offline",c);self.cli(sup,"select-offline","--previous")
         self.assertEqual(self.pair(sup),("generations/"+b,"generations/"+c))
+
+    def _provider_group(self):
+        # The existing generated shape, not enrollment through the proposed
+        # recognizer: this reproduces the actual V9 pre-existing registration.
+        sup = self.sup("providers/chatgpt")
+        reader = b"#!/bin/sh\n[ \"$1\" = binding-reader-level ] || exit 2\necho 2\n"
+        versions = [self.image(sup, seq, label, reader)
+                    for seq, label in ((10, "A"), (11, "B"), (12, "C"))]
+        self.seed_pair(sup, versions[1], versions[0])
+        config_dir = self.home / ".config/codex/providers"
+        config_dir.mkdir(parents=True, mode=0o700)
+        (config_dir / "chatgpt.toml").write_text("[server]\nbind = \"127.0.0.1:4319\"\n")
+        self.enroll(sup)
+        self.assertEqual(set(sup._registry()), {sup.service_name})
+        names = (sup.service_name, "chatgpt-provider-janmori101", "chatgpt-provider-szob")
+        for i, name in enumerate(names[1:], 1):
+            profile = name.removeprefix("chatgpt-provider-")
+            config = config_dir / ("chatgpt-" + profile + ".toml")
+            config.write_text(f'[server]\nbind = "127.0.0.1:{4319+i}"\nstate_dir = "{self.root}/state-{profile}"\n'
+                              f'[host]\nprofile_dir = "{self.root}/profile-{profile}"\n')
+            config.chmod(0o600)
+            member = sup.service_dir.parent / name
+            (member / "log").mkdir(parents=True, mode=0o700)
+            run = member / "run"
+            run.write_text("#!/bin/sh\nset -eu\nexec 2>&1\nexec " +
+                           shlex.join([str(sup.current_link / sup.binary_name), "serve",
+                                       "--config", str(config)]) + "\n")
+            log = member / "log/run"
+            log_out = self.home / ".local/state/codex/services" / name / "log"
+            log_out.mkdir(parents=True, mode=0o700)
+            log.write_text("#!/bin/sh\nexec svlogd -tt " + shlex.quote(str(log_out)) + "\n")
+            run.chmod(0o700)
+            log.chmod(0o700)
+        return sup, names, versions, config_dir
+
+    def test_provider_canonical_standalone_default_and_config(self):
+        sup = self.sup("providers/chatgpt")
+        version = self.image(sup, 10, "canonical")
+        self.seed_pair(sup, version)
+        self.enroll(sup)
+        image = sup.generation_binary(version)
+        sup._proc_reader = lambda _: {"enrolled": True, "state": "running", "pid": 100,
+            "start_ticks": 1000, "uid": os.getuid(), "exe": str(image),
+            "image": rs.identity(image.stat())}
+        self.assertIsNone(sup._registry()[sup.service_name][6])
+        self.assertEqual(sup.status()["activation_state"], "active")
+        config = self.home / ".config/codex/providers/chatgpt.toml"
+        config.parent.mkdir(parents=True, mode=0o700)
+        config.write_text("[server]\nbind = \"127.0.0.1:4319\"\n")
+        config.chmod(0o600)
+        record = sup._registry()[sup.service_name][6]
+        self.assertEqual(record[:3], (str(config), *rs.identity(config.stat())))
+        self.assertEqual(record[-1], rs.sha256_file(config))
+        self.assertEqual(sup.status()["required_services"], [sup.service_name])
+        before = self.snapshot(sup)
+        parked = self.root / "parked-config-dir"
+        config.parent.rename(parked)
+        config.parent.symlink_to(parked)
+        try:
+            with self.assertRaises(SupervisionError):
+                sup.status()
+            self.assertEqual(self.snapshot(sup), before)
+        finally:
+            config.parent.unlink()
+            parked.rename(config.parent)
+        self.assertEqual(sup.status()["activation_state"], "active")
+
+    def test_provider_profile_registry_and_exact_group_readback(self):
+        sup, names, versions, configs = self._provider_group()
+        before = self.snapshot(sup)
+        registry = sup._registry()
+        self.assertEqual(set(registry), set(names))
+        self.assertEqual({v[5] for v in registry.values()}, {"provider"})
+        exact = self.sup("providers/chatgpt", companions=names[1:])
+        self.assertEqual(exact._registry(), registry)
+        image = sup.generation_binary(versions[1])
+        observations = {name: {"enrolled": True, "state": "running", "pid": i + 100,
+                               "start_ticks": i + 1000, "uid": os.getuid(),
+                               "exe": str(image), "image": rs.identity(image.stat())}
+                        for i, name in enumerate(names)}
+        sup._proc_reader = exact._proc_reader = lambda path: observations[path.name].copy()
+        for reader in (sup, exact):
+            result = reader.status(readiness_cmd=["true"])
+            self.assertEqual(result["activation_state"], "active")
+            self.assertEqual(result["required_services"], sorted(names))
+            self.assertEqual({x["service"] for x in result["group"] if x["matched"]}, set(names))
+        # A named member is not a separate component or a narrowed owner.
+        named = self.sup("providers/chatgpt", service=names[1], companions=(names[0], names[2]),
+                         reader=sup._proc_reader)
+        self.assertEqual(named.status()["required_services"], sorted(names))
+        for name in names:
+            prior = observations[name].copy()
+            for changed in ({"start_ticks": None}, {"uid": os.getuid()+1},
+                            {"image": None}, {"exe": str(image)+" (deleted)"},
+                            {"exe": str(sup.generation_binary(versions[0]))},
+                            {"state": "stopped"}):
+                with self.subTest(name=name, changed=changed):
+                    observations[name] = {**prior, **changed}
+                    self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"], "active")
+            observations[name] = prior
+        self.assertEqual(sup.activate(versions[2])["activation_state"], "pending_activation")
+        self.assertEqual(sup.rollback()["activation_state"], "pending_activation")
+        self.assertEqual(self.snapshot(sup), before)
+        self.assertFalse(self.sv_log.exists())
+
+    def test_provider_profile_enrollment_and_scope_refusals(self):
+        sup, names, versions, configs = self._provider_group()
+        parent = sup.service_dir.parent
+        before = self.snapshot(sup)
+        config = configs / "chatgpt-janmori101.toml"
+        member = parent / names[1]
+        run = member / "run"
+        data = run.read_bytes()
+        registry = sup._registry()
+        for name in names[1:]:
+            exact = self.sup("providers/chatgpt", service=name, companions=tuple(n for n in names if n != name))
+            cfg = configs / ("chatgpt-" + name.removeprefix("chatgpt-provider-") + ".toml")
+            self.cli(exact, "enroll", "--arg", "serve", "--arg", "--config", "--arg", str(cfg))
+            self.assertEqual(sup._registry(), registry)
+        # New generated profile enrollment under the same existing root.
+        newname = "chatgpt-provider-fixture-tunnel"
+        newcfg = configs / "chatgpt-fixture-tunnel.toml"
+        newcfg.write_text("[server]\nbind = \"127.0.0.1:4999\"\n")
+        newcfg.chmod(0o600)
+        new = self.sup("providers/chatgpt", service=newname, companions=names)
+        self.cli(new, "enroll", "--arg", "serve", "--arg", "--config", "--arg", str(newcfg))
+        self.assertEqual(set(sup._registry()), set(names) | {newname})
+        shutil.rmtree(new.service_dir)  # owned, never launched fixture registration
+        self.assertEqual(sup._registry(), registry)
+
+        def refuse():
+            with self.assertRaises((SupervisionError, OSError)):
+                sup.status()
+            self.assertEqual(self.snapshot(sup), before)
+
+        for companions in ((names[1],), (*names[1:], "chatgpt-provider-missing"), ("foreign",),
+                           (names[1], names[1]), names):
+            with self.subTest(companions=companions):
+                with self.assertRaises(SupervisionError):
+                    self.sup("providers/chatgpt", companions=companions).status()
+                self.assertEqual(self.snapshot(sup), before)
+        # A valid-looking name cannot point to another profile, noncanonical
+        # path, arbitrary args, or a different inherited HOME.
+        for changed in (data.replace(str(config).encode(), str(configs/"chatgpt-szob.toml").encode()),
+                        data.replace(str(config).encode(), str(configs/"../providers/chatgpt-janmori101.toml").encode()),
+                        data.replace(b"serve --config", b"serve --bind 127.0.0.1:4998 --config"),
+                        data.replace(b"exec 2>&1\n", b"exec 2>&1\nexport HOME=/foreign\n")):
+            run.write_bytes(changed)
+            refuse()
+            run.write_bytes(data)
+        saved = self.root / "config-original"
+        config.rename(saved)
+        try:
+            refuse()
+            config.symlink_to(saved)
+            refuse()
+            config.unlink()
+        finally:
+            saved.rename(config)
+        config.chmod(0o620)
+        refuse()
+        config.chmod(0o600)
+        lstat = Path.lstat
+        def foreign(path, *a, **k):
+            observed = lstat(path, *a, **k)
+            if path == config:
+                fields = list(observed)
+                fields[4] = observed.st_uid + 1
+                return os.stat_result(fields)
+            return observed
+        with mock.patch.object(Path, "lstat", new=foreign):
+            refuse()
+        for alias in ("alternate", ".codex-offline-alternate", "chatgpt-provider-alias"):
+            link = parent / alias
+            link.symlink_to(member)
+            try: refuse()
+            finally: link.unlink()
+        # Existing custom consumer cannot become invisible when hidden.
+        for name in ("custom-provider", ".codex-offline-custom-provider"):
+            custom = parent / name
+            custom.mkdir(mode=0o700)
+            (custom / "run").write_bytes(data)
+            try: refuse()
+            finally: shutil.rmtree(custom)
+        hidden = parent / (".codex-offline-" + names[1])
+        member.rename(hidden)
+        try: refuse()
+        finally: hidden.rename(member)
+        parked = self.root / "canonical-parked"
+        sup.service_dir.rename(parked)
+        try: refuse()
+        finally: parked.rename(sup.service_dir)
+        self.assertEqual(self.snapshot(sup), before)
+        self.assertEqual(run.read_bytes(), data)
+        self.assertFalse(self.sv_log.exists())
+
+    def test_provider_profile_readback_config_and_roster_replacement(self):
+        sup, names, versions, configs = self._provider_group()
+        image = sup.generation_binary(versions[1])
+        sup._proc_reader = lambda path: {"enrolled": True, "state": "running",
+            "pid": 100+names.index(path.name), "start_ticks": 1000+names.index(path.name),
+            "uid": os.getuid(), "exe": str(image), "image": rs.identity(image.stat())}
+        before = self.snapshot(sup)
+        self.assertEqual(sup.status()["activation_state"], "active")
+        config = configs / "chatgpt-janmori101.toml"
+        saved = self.root / "saved-config"
+        def replace_config(*_):
+            config.rename(saved)
+            config.write_bytes(saved.read_bytes())
+            config.chmod(0o600)
+            return None
+        with mock.patch.object(rs, "command_failure", side_effect=replace_config):
+            self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"], "active")
+        config.unlink()
+        saved.rename(config)
+        original_bytes = config.read_bytes()
+        def change_config(*_):
+            config.write_bytes(original_bytes + b"# changed during readback\n")
+            return None
+        with mock.patch.object(rs, "command_failure", side_effect=change_config):
+            self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"], "active")
+        config.write_bytes(original_bytes)
+        member = sup.service_dir.parent / names[2]
+        parked = self.root / "parked-member"
+        def remove_member(*_):
+            member.rename(parked)
+            return None
+        with mock.patch.object(rs, "command_failure", side_effect=remove_member):
+            self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"], "active")
+        parked.rename(member)
+        self.assertEqual(self.snapshot(sup), before)
+        self.assertEqual(sup.status()["activation_state"], "active")
+
+    @unittest.skipUnless(NATIVE, "native runit required for actual isolated fixture")
+    def test_provider_profile_offline_native_and_intent_origin(self):
+        sup, names, (a,b,c), configs = self._provider_group()
+        parent = sup.service_dir.parent
+        for name in names:
+            path = parent / name
+            (path / "down").write_bytes(b"operator-down\n")
+            self.initialize_stopped_native(path)
+            path.rename(parent / (".codex-offline-" + name))
+        rs.fsync_dir(parent)
+        full = self.sup("providers/chatgpt", companions=names[1:])
+        original = self.snapshot(sup)
+        for name in names:
+            lock = parent / (".codex-offline-" + name) / "supervise/lock"
+            with rs.stable_lock(lock):
+                self.cli(full, "select-offline", c, expected=1)
+                self.assertEqual(self.snapshot(sup), original)
+        driver = self._fault_driver()
+        self.cli(full, "select-offline", c, expected=37, script=driver,
+                 env={**os.environ, "S13_TEST_FAULT": "before-current"})
+        self.assertEqual(self.pair(sup), ("generations/"+b, "generations/"+b))
+        intent = sup.comp_root / ".selection-intent.json"
+        record = json.loads(intent.read_text())
+        self.assertEqual(set(record["domain"]["services"]), set(names))
+        self.assertEqual(record["domain"]["names"], sorted(names))
+        self.assertEqual(record["domain"]["plan"]["required"], {n:"provider" for n in names})
+        for name in names:
+            cfg = configs / ("chatgpt" + name.removeprefix("chatgpt-provider") + ".toml")
+            bound = record["domain"]["services"][name]["registration"][6]
+            self.assertEqual(bound[:3], [str(cfg), *rs.identity(cfg.stat())])
+            self.assertEqual(bound[-1], rs.sha256_file(cfg))
+        pending = self.snapshot(sup)
+        # Original config inode/digest must remain bound, even if replacement
+        # has identical bytes; original service and native scope must match.
+        cfg = configs / "chatgpt-szob.toml"
+        saved = self.root / "saved-config"
+        cfg.rename(saved)
+        cfg.write_bytes(saved.read_bytes())
+        cfg.chmod(0o600)
+        self.cli(full, "select-offline", "--previous", expected=1)
+        self.assertEqual(self.snapshot(sup), pending)
+        cfg.unlink()
+        saved.rename(cfg)
+        hidden = parent / (".codex-offline-" + names[2])
+        parked = self.root / "parked-member"
+        hidden.rename(parked)
+        for owner in (sup, full):
+            self.cli(owner, "select-offline", "--previous", expected=1)
+            self.assertEqual(self.snapshot(sup), pending)
+        parked.rename(hidden)
+        lock = hidden / "supervise/lock"
+        saved_lock = self.root / "saved-native-lock"
+        lock.rename(saved_lock)
+        lock.touch(mode=0o600)
+        self.cli(full, "select-offline", "--previous", expected=1)
+        self.assertEqual(self.snapshot(sup), pending)
+        lock.unlink()
+        saved_lock.rename(lock)
+        self.cli(full, "select-offline", "--previous")
+        self.assertEqual(self.pair(sup), ("generations/"+a, "generations/"+b))
+        self.assertFalse(intent.exists())
+        self.assertEqual(rs.read_floor(self.home, sup.binary_name)[1], 12)
+        self.assertTrue(all((parent / (".codex-offline-" + n) / "down").exists() for n in names))
+        self.assertFalse(any((parent / n).exists() for n in names))
 
     def test_unregistered_offline_pair_positive_and_lock_contention(self):
         sup=self.sup();a,b,c=self.three(sup);before=self.snapshot(sup)

@@ -1068,7 +1068,8 @@ fi
         subprocess.run(["openssl","pkey","-in",str(priv),"-pubout","-out",str(pub)],check=True,capture_output=True)
         self._build_signed_release_dir(rel/"wrapper",priv,2,self.new.read_bytes())
         archive=tag+"-aarch64-linux-android.tar.gz"
-        component_root=self.home/".local/lib/codex"/("ext" if tag=="codex-ext" else "transport/tunnel-client")
+        component_root=self.home/".local/lib/codex"/{"codex-ext":"ext", "tunnel-client":"transport/tunnel-client",
+                                                       "chatgpt-provider":"providers/chatgpt"}[tag]
         floor=self.home/".local/share/codex/components"/(tag+".sequence")
         curl=self.shims/"curl"
         curl.write_text("""#!/bin/sh
@@ -1963,6 +1964,129 @@ if fault=='hold-owner':
         self.assertEqual([p.joinpath("run").stat().st_ino for p in paths],[x[0] for x in script_ids])
         self.assertEqual([p.joinpath("run").read_bytes() for p in paths],[x[1] for x in script_ids])
         print("actual signed installer healthy UDS group skip; required stopped companion remains pending, no rebind",flush=True)
+
+    def test_provider_profile_group_signed_installer_path(self):
+        import json, shlex, sys
+        release, run, root, floor = self._s13_release_fixture("chatgpt-provider")
+        rel = self.root / "release-s13"
+        # Inert local ELF gives real runit PID/executable evidence without any
+        # Provider/account/network activity. Non-serve commands terminate.
+        source = self.root / "provider-fixture.c"
+        elf = self.root / "provider-fixture"
+        source.write_text('#include <unistd.h>\n#include <string.h>\n'
+                          'int main(int n,char **a){if(n>1&&!strcmp(a[1],"serve"))'
+                          'for(;;)pause();return 2;}\n')
+        subprocess.run([shutil.which("clang"), str(source), "-o", str(elf)],
+                       check=True, capture_output=True, timeout=20)
+        payload = elf.read_bytes()
+        key = self.root / "s13-private.pem"
+        binary = "chatgpt-provider"
+        names = (binary, binary+"-janmori101", binary+"-szob")
+        def publish(seq, commit):
+            self._build_signed_component_dir(rel/binary, binary, binary,
+                binary+"-aarch64-linux-android.tar.gz", key, seq, commit*40,
+                payload=payload)
+        publish(10, "a")
+        first = run()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        initial_pair = os.readlink(root/"current")
+        configs = self.home/".config/codex/providers"
+        configs.mkdir(parents=True, mode=0o700)
+        paths = [self.prefix/"var/service"/name for name in names]
+        for i, (name, path) in enumerate(zip(names, paths)):
+            cfg = configs/("chatgpt.toml" if i==0 else name.replace(binary,"chatgpt",1)+".toml")
+            cfg.write_text(f'[server]\nbind = "127.0.0.1:{4319+i}"\nstate_dir = "{self.root}/state-{i}"\n'
+                           f'[host]\nprofile_dir = "{self.root}/profile-{i}"\n')
+            cfg.chmod(0o600)
+            args = ["serve"] if i==0 else ["serve","--config",str(cfg)]
+            (path/"log").mkdir(parents=True,mode=0o700)
+            (path/"run").write_text("#!/bin/sh\nset -eu\nexec 2>&1\nexec "+
+                                    shlex.join([str(root/"current"/binary),*args])+"\n")
+            logdir = self.home/".local/state/codex/services"/name/"log"
+            logdir.mkdir(parents=True,mode=0o700)
+            (path/"log/run").write_text("#!/bin/sh\nexec svlogd -tt "+shlex.quote(str(logdir))+"\n")
+            (path/"run").chmod(0o700)
+            (path/"log/run").chmod(0o700)
+        scripts = [(p.joinpath("run").stat().st_ino,p.joinpath("run").read_bytes(),
+                    p.joinpath("log/run").stat().st_ino,p.joinpath("log/run").read_bytes())
+                   for p in paths]
+        def unchanged():
+            self.assertEqual(os.readlink(root/"current"),initial_pair)
+            self.assertFalse(os.path.lexists(root/"previous"))
+            self.assertEqual([(p.joinpath("run").stat().st_ino,p.joinpath("run").read_bytes(),
+                               p.joinpath("log/run").stat().st_ino,p.joinpath("log/run").read_bytes())
+                              for p in paths],scripts)
+        # Actual canonical installer admission must include all three registrations
+        # before selecting or publishing; pre-existing generated scripts are exact.
+        staged = run()
+        self.assertEqual(staged.returncode,0,staged.stderr)
+        self.assertIn("selection pending",staged.stdout)
+        unchanged()
+        processes=[]
+        def cleanup():
+            for proc,path in zip(processes,paths):
+                if proc.poll() is None:
+                    subprocess.run([shutil.which("sv"),"-w","5","shutdown",str(path)],
+                                   capture_output=True,timeout=8)
+                proc.wait(timeout=8)
+        self.addCleanup(cleanup)
+        for path in paths:
+            processes.append(subprocess.Popen([shutil.which("runsv"),str(path)],cwd=self.root,
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL))
+        def status(path):
+            return subprocess.run([shutil.which("sv"),"status",str(path)],
+                capture_output=True,text=True,timeout=3).stdout
+        deadline=time.monotonic()+15
+        while not all(status(path).startswith("run:") for path in paths):
+            self.assertLess(time.monotonic(),deadline,"isolated three-profile startup")
+            time.sleep(.04)
+        helper=INSTALL.parent/"scripts/runit_service.py"
+        args=[sys.executable,str(helper),"--home",str(self.home),"--prefix",str(self.prefix),
+              "--component","providers/chatgpt","--binary",binary,"--service",binary,"status"]
+        def observe():
+            x=subprocess.run(args,env=self.env,capture_output=True,text=True,timeout=20)
+            self.assertEqual(x.returncode,0,x.stderr)
+            return json.loads(x.stdout)
+        readback=observe()
+        self.assertEqual(readback["activation_state"],"active")
+        self.assertEqual(readback["required_services"],sorted(names))
+        self.assertTrue(all(m["matched"] for m in readback["group"]))
+        pids=[p.joinpath("supervise/pid").read_text() for p in paths]
+        actual=self._run_release_install("--components",binary,"--no-setup")
+        self.assertEqual(actual.returncode,0,actual.stderr)
+        self.assertIn("already active (verified read-only noop)",actual.stdout)
+        self.assertEqual([p.joinpath("supervise/pid").read_text() for p in paths],pids)
+        stopped=subprocess.run([shutil.which("sv"),"-w","5","down",str(paths[-1])],
+                               capture_output=True,timeout=8)
+        self.assertEqual(stopped.returncode,0,stopped.stderr)
+        actual=self._run_release_install("--components",binary,"--no-setup")
+        self.assertEqual(actual.returncode,0,actual.stderr)
+        self.assertIn("selection pending",actual.stdout)
+        self.assertNotIn("already active",actual.stdout)
+        self.assertTrue(status(paths[-1]).startswith("down:"))
+        unchanged()
+        self.assertEqual([p.joinpath("supervise/pid").read_text() for p in paths[:2]],pids[:2])
+        # Higher signed release is stage-only in an enrolled group. A malformed
+        # member must fail before the component floor/generation or pair changes.
+        publish(11,"b")
+        member_cfg=configs/"chatgpt-szob.toml"
+        saved=self.root/"saved-config"
+        member_cfg.rename(saved)
+        try:
+            denied=run()
+            self.assertNotEqual(denied.returncode,0,denied.stdout)
+            self.assertEqual(floor.read_text(),"10\n")
+            self.assertFalse((root/"generations/0.1.0-bbbbbbbb").exists())
+            unchanged()
+        finally:
+            saved.rename(member_cfg)
+        actual=run()
+        self.assertEqual(actual.returncode,0,actual.stderr)
+        self.assertIn("selection pending",actual.stdout)
+        self.assertEqual(floor.read_text(),"11\n")
+        self.assertTrue((root/"generations/0.1.0-bbbbbbbb").is_dir())
+        unchanged()
+        print("actual signed canonical installer: all 3 Provider members, active exact noop, stopped companion pending, missing config preeffect refusal, higher stage-only",flush=True)
 
     def _gnu_signed_fixture(self):
         """Use the real standalone installer and the helper in its signed tunnel."""

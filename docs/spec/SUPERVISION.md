@@ -29,6 +29,21 @@ services (`termux-shell-tunnel`, `termux-codex-tunnel`, `chatgpt-provider`,
   scripts execute `$HOME/.local/lib/codex/<component>/current/<binary>` rather than
   hardcoded versioned paths, ensuring reboots and `runsvdir` restarts always
   launch the selected generation.
+- **Provider group:** The existing registry includes the canonical
+  `chatgpt-provider` (`serve`) and all generated
+  `chatgpt-provider-<profile>` registrations with exact
+  `serve --config $HOME/.config/codex/providers/chatgpt-<profile>.toml`
+  arguments in the same component root. Named configurations must be owned
+  regular single-link files on real paths; the canonical default may be absent.
+  Bind exact config identity and digest in the existing registration descriptor,
+  including offline intent and contemporaneous readback. The complete observed
+  visible or hidden roster is authoritative; an explicitly supplied companion
+  list must match its other members. Missing canonical registration, mixed
+  visible/hidden scope, aliases, custom consumers and changed original domains
+  refuse. The Provider's own config loader and existing status remain the
+  authority for effective bind/state/profile; distinct effective identities,
+  sustained exclusion and reentry remain separate operator preflight, not
+  proven by file identity or by group readback alone.
 - **MCP supervision (native parallel UDS `http-streamable` and legacy stdio runner):**
   - **Preferred parallel UDS layout:** Each MCP worker (`termux-{shell,codex,chatgpt}-mcp`)
     runs as its own direct `runit` service listening on a private `0600` Unix

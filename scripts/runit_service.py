@@ -48,6 +48,7 @@ import time
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 VER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+PROVIDER_SERVICE_RE = re.compile(r"chatgpt-provider(?:-[a-z0-9][a-z0-9._-]*)?")
 
 # Match install.sh component_specs: installation directories are not release tags.
 RELEASE_COMPONENTS = {
@@ -607,13 +608,13 @@ class ServiceSupervisor:
             if runner_binary is not None
             else None
         )
-        companions = (
-            validate_token(name, NAME_RE, "companion_service")
-            for name in companion_services or ()
-        )
+        companions = tuple(validate_token(name, NAME_RE, "companion_service")
+                           for name in companion_services or ())
         self.companion_services = tuple(dict.fromkeys(
             name for name in companions if name != self.service_name
         ))
+        if self.component == "providers/chatgpt" and companions != self.companion_services:
+            raise SupervisionError("duplicate or primary Provider companion declaration")
         self.home = home or Path.home()
         self.prefix = prefix or Path(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"))
         self.sv_bin = sv_bin
@@ -770,7 +771,7 @@ class ServiceSupervisor:
 
     @staticmethod
     def _service_component(name):
-        return ("providers/chatgpt" if name == "chatgpt-provider" else
+        return ("providers/chatgpt" if NAME_RE.fullmatch(name) and PROVIDER_SERVICE_RE.fullmatch(name) else
                 "transport/tunnel-client" if name.endswith("-tunnel") else
                 "mcp/" + name.removesuffix("-mcp"))
 
@@ -860,11 +861,45 @@ class ServiceSupervisor:
             return "legacy", digest
         raise SupervisionError("unrecognized or contradictory tunnel MCP domain")
 
+    def _provider_config_identity(self, name, args, environment):
+        profile = name.removeprefix("chatgpt-provider")
+        config = self.home / ".config/codex/providers" / ("chatgpt" + profile + ".toml")
+        expected = ["serve", "--config", str(config)] if profile else ["serve"]
+        if args != expected or environment.get("HOME", str(self.home)) != str(self.home):
+            raise SupervisionError("unknown Provider service arguments or home")
+        # The Provider owns TOML semantics. Bind only the exact owned config
+        # identity and digest here; no config contents or effective profile
+        # claims leave the supervisor. An absent canonical default is supported.
+        if not exists(config) and not profile:
+            for ancestor in config.parents:
+                if exists(ancestor) and not stat.S_ISDIR(ancestor.lstat().st_mode):
+                    raise SupervisionError("non-real Provider config ancestor")
+            return None
+        real_dirs(config.parent)
+        parent = owned(config.parent, stat.S_ISDIR)
+        meta = owned(config, stat.S_ISREG, single=True)
+        def observed(m):
+            return (identity(m), m.st_uid, m.st_mode, m.st_nlink, m.st_size,
+                    m.st_mtime_ns, m.st_ctime_ns)
+        digest = hashlib.sha256()
+        fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if observed(os.fstat(stream.fileno())) != observed(meta):
+                raise SupervisionError("Provider config changed")
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+            if observed(os.fstat(stream.fileno())) != observed(meta):
+                raise SupervisionError("Provider config changed")
+        real_dirs(config.parent)
+        if (identity(owned(config.parent, stat.S_ISDIR)) != identity(parent)
+                or observed(owned(config, stat.S_ISREG, single=True)) != observed(meta)):
+            raise SupervisionError("Provider config changed")
+        return (str(config), *identity(meta), meta.st_uid, meta.st_mode,
+                *identity(parent), digest.hexdigest())
+
     def _registration_plan(self, name, args, environment):
-        if name == "chatgpt-provider":
-            if args != ["serve"]:
-                raise SupervisionError("unknown Provider service arguments")
-            return "provider", None
+        if self._service_component(name) == "providers/chatgpt":
+            return "provider", self._provider_config_identity(name, args, environment)
         if name.endswith("-mcp"):
             socket = self.home / ".local/state/codex/services" / name / "mcp.sock"
             if args != ["--unix-socket", str(socket)]:
@@ -889,6 +924,16 @@ class ServiceSupervisor:
         configs = {name.removesuffix("-tunnel"): self._configured_tunnel(name.removesuffix("-tunnel"))
                    for name in self._service_names() if name.endswith("-tunnel")}
         required = {name: registration[5] for name, registration in registry.items()}
+        if self.component == "providers/chatgpt":
+            if registry and "chatgpt-provider" not in registry:
+                raise SupervisionError("required canonical Provider registration absent")
+            if self.companion_services and set(registry) - {self.service_name} != set(self.companion_services):
+                raise SupervisionError("expected Provider companions differ from actual group")
+            if len({v[0].name.startswith(".codex-offline-") for v in registry.values()}) > 1:
+                raise SupervisionError("mixed visible and hidden Provider group")
+            identities = [v[6][1:3] for v in registry.values() if v[6] is not None]
+            if len(set(identities)) != len(identities):
+                raise SupervisionError("aliased Provider config")
         for short, configured in configs.items():
             worker, tunnel = short + "-mcp", short + "-tunnel"
             direct, transport = registry.get(worker), registry.get(tunnel)
@@ -965,9 +1010,12 @@ class ServiceSupervisor:
         """
         parent = self.prefix / "var/service"
         names = self._service_names()
-        if self.service_name not in names and self.component != "ext":
+        provider = self.component == "providers/chatgpt"
+        def supported(name):
+            return self._service_component(name) == self.component if provider else name in names
+        if not supported(self.service_name) and self.component != "ext":
             raise SupervisionError("unsupported service name")
-        if any(name not in names for name in self.companion_services):
+        if any(not supported(name) for name in self.companion_services):
             raise SupervisionError("unknown required companion")
         if not exists(parent):
             # No directory creation while merely checking registration.
@@ -977,6 +1025,11 @@ class ServiceSupervisor:
             return {}
         real_dirs(parent)
         parent_meta = owned(parent, stat.S_ISDIR)
+        if provider:
+            # Observe the complete existing generated roster, not just the
+            # caller's expected companions. Include physically hidden names.
+            names = sorted(set(names) | {name for path in parent.iterdir()
+                            if supported(name := path.name.removeprefix(".codex-offline-"))})
         result = {}
         for name in names:
             visible, hidden = parent / name, parent / (".codex-offline-" + name)
@@ -991,7 +1044,8 @@ class ServiceSupervisor:
         # distinct valid native registration. Refuse rather than follow it.
         identities = {v[1] for v in result.values()}
         for path in parent.iterdir():
-            if path.name.startswith(".") or path.name in names:
+            name = path.name.removeprefix(".codex-offline-") if provider else path.name
+            if name in names or (path.name.startswith(".") and name == path.name):
                 continue
             try:
                 meta = path.stat()
@@ -1097,7 +1151,7 @@ class ServiceSupervisor:
         # JSON canonical form is identical in memory and after process exit.
         return json.loads(json.dumps({
             "mode": "offline" if registry else "unregistered",
-            "roots": roots, "names": sorted(self._service_names()),
+            "roots": roots, "names": sorted(set(self._service_names()) | registry.keys()),
             "service_parent": item(parent, stat.S_ISDIR) if exists(parent) else [str(parent), None],
             "plan": plan, "configs": configs, "services": services,
         }, default=str, sort_keys=True))
@@ -2055,7 +2109,7 @@ class ServiceSupervisor:
         if self.component == "ext":
             raise SupervisionError("unsupervised component cannot enroll")
         mode, config_digest = self._registration_plan(self.service_name, exec_args, extra_env or {})
-        if self.service_name.endswith("-tunnel"):
+        if self._service_component(self.service_name) == "transport/tunnel-client":
             if self.has_runner != (mode == "legacy") and self.component != "transport/tunnel-client":
                 raise SupervisionError("legacy runner plan differs from enrollment")
             if mode == "legacy" and not self.has_runner:
