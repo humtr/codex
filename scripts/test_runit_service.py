@@ -772,7 +772,7 @@ class RunitSupervisionTests(unittest.TestCase):
                 verify()
         # Exclusive preparation cannot adopt an arbitrary extant lock.
         with self.assertRaises(FileExistsError):
-            with sup._activation_lock(exclusive_create=True):
+            with sup._activation_lock(exclusive_create=bound["roots"][str(sup.comp_root)][0]):
                 pass
         lock.unlink()
         original.rename(lock)

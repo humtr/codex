@@ -143,7 +143,7 @@ def _verify_legacy_predecessor(openssl, public_key, dist, *, manifest_sha256,
 
 def _verify_signed_predecessor(openssl, public_key, dist, *, component, commit,
                                files, successor_sequence, legacy_digest=None,
-                               rotated=False):
+                               rotated=False, successor_key=None):
     """Authenticate the complete predecessor, not just its sequence header."""
     if not COMMIT_RE.fullmatch(commit):
         raise SigningError("invalid predecessor ref")
@@ -151,7 +151,7 @@ def _verify_signed_predecessor(openssl, public_key, dist, *, component, commit,
         if legacy_digest is not None:
             raise SigningError("legacy predecessor rotation forbidden")
         replacement = dist / "release-public-key.pem"
-        require_regular(replacement, "rotation key", MAX_PUBKEY_BYTES)
+        active_key = require_regular(replacement, "rotation key", MAX_PUBKEY_BYTES)
         # Publisher must prove the original key's authorization even when the
         # candidate also carries a rotation. Do not use the consumer shortcut.
         verify_ed25519_file(openssl, public_key, replacement,
@@ -164,6 +164,11 @@ def _verify_signed_predecessor(openssl, public_key, dist, *, component, commit,
     if (require_regular(sums, "predecessor SHA256SUMS", MAX_SUMS_BYTES) != raw
             or require_regular(sig, "predecessor signature", ED25519_SIG_BYTES) != signature):
         raise SigningError("predecessor signature input changed")
+    if rotated:
+        if require_regular(replacement, "rotation key", MAX_PUBKEY_BYTES) != active_key:
+            raise SigningError("predecessor rotation key changed")
+        if active_key != successor_key:
+            raise SigningError("existing rotation requires the same authenticated replacement key")
     if legacy_digest is not None and hashlib.sha256(raw).hexdigest() != legacy_digest:
         raise SigningError("legacy predecessor manifest digest differs")
     previous = _parse_sums(raw, _LEGACY_FORMAT_ID if legacy_digest is not None else FORMAT_ID)
@@ -186,7 +191,7 @@ def _verify_signed_predecessor(openssl, public_key, dist, *, component, commit,
 def _authenticate_predecessor(openssl, public_key, *, existing, ref, tag,
                               component, files, successor_sequence, download,
                               read_ref, read_release, legacy_digest=None,
-                              rotated=False):
+                              rotated=False, successor_key=None):
     """One pre-effect guard shared by both serialized publishers."""
     if ref is None:
         raise SigningError("existing signed predecessor ref absent")
@@ -201,7 +206,7 @@ def _authenticate_predecessor(openssl, public_key, *, existing, ref, tag,
         _verify_signed_predecessor(
             openssl, public_key, Path(tmp), component=component, commit=ref[0],
             files=files, successor_sequence=successor_sequence,
-            legacy_digest=legacy_digest, rotated=rotated)
+            legacy_digest=legacy_digest, rotated=rotated, successor_key=successor_key)
         _check_release_asset_bytes(Path(tmp), snapshot)
     if read_ref() != ref or _release_asset_identity(read_release(), names, tag) != snapshot:
         raise SigningError("signed predecessor changed before effect")

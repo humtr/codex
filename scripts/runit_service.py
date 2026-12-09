@@ -235,34 +235,63 @@ def sync_tree(root: Path) -> None:
 
 
 @contextmanager
-def stable_lock(path: Path, *, create=False, exclusive_create=False):
+def stable_lock(path: Path, *, create=False, exclusive_create=None):
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-    if create or exclusive_create:
-        flags |= os.O_CREAT
-        if exclusive_create:
-            flags |= os.O_EXCL
-    else:
-        owned(path, stat.S_ISREG, single=True)
-    fd = os.open(path, flags, 0o600)
-    try:
-        def verify():
-            named = owned(path, stat.S_ISREG, single=True)
-            held = os.fstat(fd)
-            if identity(named) != identity(held) or not stat.S_ISREG(held.st_mode):
-                raise SupervisionError(f"lock identity changed: {path}")
-        verify()
+    with ExitStack() as stack:
+        root_fd = None
+        if exclusive_create is not None:
+            # Bind the actual creation to the approved directory, not a new
+            # lookup of its pathname. The only caller is Ext preparation.
+            flags |= os.O_CREAT | os.O_EXCL
+            root_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, root_fd)
+
+            def verify_root():
+                held = os.fstat(root_fd)
+                named = owned(path.parent, stat.S_ISDIR)
+                for meta in (held, named):
+                    if [str(path.parent), *identity(meta), meta.st_uid, meta.st_mode, None] != exclusive_create:
+                        raise SupervisionError("approved Ext root identity changed before or during lock preparation")
+            verify_root()
+        elif create:
+            flags |= os.O_CREAT
+        else:
+            owned(path, stat.S_ISREG, single=True)
+        fd = os.open(path if root_fd is None else path.name, flags, 0o600, dir_fd=root_fd)
+        stack.callback(os.close, fd)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as err:
-            raise SupervisionError(f"another activation or native receiver owns {path}") from err
-        verify()
-        if create or exclusive_create:
-            os.fsync(fd)
-            fsync_dir(path.parent)
-        yield verify
-        verify()
-    finally:
-        os.close(fd)
+            def verify():
+                named = owned(path, stat.S_ISREG, single=True)
+                held = os.fstat(fd)
+                if identity(named) != identity(held) or not stat.S_ISREG(held.st_mode):
+                    raise SupervisionError(f"lock identity changed: {path}")
+                if root_fd is not None:
+                    verify_root()
+                    relative = os.stat(path.name, dir_fd=root_fd, follow_symlinks=False)
+                    if identity(relative) != identity(held):
+                        raise SupervisionError(f"held-directory lock identity changed: {path}")
+            # Even a detached original must retain its newly created inode;
+            # never fsync a replacement pathname or silently unlink/adopt it.
+            if root_fd is not None:
+                os.fsync(fd)
+                os.fsync(root_fd)
+            verify()
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as err:
+                raise SupervisionError(f"another activation or native receiver owns {path}") from err
+            verify()
+            if create and root_fd is None:
+                os.fsync(fd)
+                fsync_dir(path.parent)
+            yield verify
+            verify()
+        except BaseException as exc:
+            if root_fd is not None:
+                raise SupervisionError(
+                    f"Ext lock preparation unsettled; original root={identity(os.fstat(root_fd))}, "
+                    f"created lock={identity(os.fstat(fd))}; original-owner reconciliation required: {exc}") from exc
+            raise
 
 
 def _verified_release_manifest(home: Path, signed: Path, tag: str, *,
@@ -1381,10 +1410,10 @@ class ServiceSupervisor:
         return result
 
     @contextmanager
-    def _activation_lock(self, *, installer=False, exclusive_create=False):
+    def _activation_lock(self, *, installer=False, exclusive_create=None):
         # Existing roots are never silently created by selection.
         roots = self._component_roots()
-        if exclusive_create and (self.component != "ext" or roots != [self.comp_root]):
+        if exclusive_create is not None and (self.component != "ext" or roots != [self.comp_root]):
             raise SupervisionError("exclusive initial lock creation limited to Ext")
         with ExitStack() as stack:
             checks = []
@@ -2116,7 +2145,7 @@ class ServiceSupervisor:
             raise SupervisionError("original Ext is not eligible for lock initialization")
         verify_owner()
         # O_EXCL: never adopt a lock appearing between absence and creation.
-        with self._activation_lock(exclusive_create=True) as roots:
+        with self._activation_lock(exclusive_create=expected["roots"][str(self.comp_root)][0]) as roots:
             def verify_roots():
                 roots()
                 verify_owner()

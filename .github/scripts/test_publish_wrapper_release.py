@@ -466,6 +466,70 @@ class PublicationTests(unittest.TestCase):
         fake.assets = rotated
         candidate(3, signing_key=new, rotation_key=replacement, rotation_sig=rot).publish()
 
+    def test_authenticated_rotation_continuity(self):
+        import subprocess
+        rs = publish.release_sign
+        def pair(name):
+            priv, pub = self.dist / (name + ".priv"), self.dist / (name + ".pub")
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv)],
+                           check=True, capture_output=True)
+            pub.write_bytes(rs.derive_public_key_pem("openssl", priv))
+            return priv, pub
+        k0, p0 = pair("original")
+        k1, p1 = pair("first")
+        k2, p2 = pair("second")
+        sig1, sig2, next_sig, wrong_sig = (self.dist / n for n in ("first.sig", "second.sig", "next.sig", "wrong.sig"))
+        for old, new, sig in ((k0, p1, sig1), (k0, p2, sig2), (k1, p2, next_sig), (k2, p1, wrong_sig)):
+            rs.sign_key_rotation(old_private_key=old, new_public_key=new, output_sig=sig)
+        fake = FakeGh(existing=False)
+        def candidate(seq, key, trust=p0, rot=None, sig=None):
+            # Each dispatch has its own clean build output. Never let local
+            # rotation assets from a rejected candidate select another key.
+            dist = Path(tempfile.mkdtemp(prefix="dispatch-", dir=self.dist))
+            for name in (publish.ARCHIVE, publish.ARCHIVE + ".sha256", "install.sh"):
+                (dist / name).write_bytes((self.dist / name).read_bytes())
+            return publish.Publication(REPO, TAG, SOURCE, dist, signing_key=key,
+                public_key=trust, sequence=seq, dispatch=True, rotation_key=rot,
+                rotation_sig=sig, runner=fake)
+        candidate(1, k0).publish()
+        candidate(2, k1, rot=p1, sig=sig1).publish()
+        original = dict(fake.assets)
+        for label, args, damage, reason in (
+                ("fork", (k2, p0, p2, sig2), None, "same authenticated replacement"),
+                ("unreconciled next", (k2, p1, p2, next_sig), None, "predecessor invalid"),
+                ("reconciliation fence", (k1, p1, None, None), None, "require reconciliation"),
+                ("wrong trust", (k1, p2, p1, wrong_sig), None, "predecessor invalid"),
+                ("missing rotation", (k1, p0, p1, sig1), "missing", "incomplete"),
+                ("tampered rotation", (k1, p0, p1, sig1), "tampered", "predecessor invalid")):
+            with self.subTest(label=label):
+                fake.assets = dict(original)
+                if damage == "missing":
+                    del fake.assets[publish.ROTATION_ASSETS[1]]
+                elif damage == "tampered":
+                    fake.assets[publish.ROTATION_ASSETS[1]] = bytes(64)
+                before, ref, release = dict(fake.assets), fake.ref, dict(fake.release)
+                fake.calls.clear()
+                publication = candidate(3, *args)
+                self.assertEqual(fake.calls, [])
+                with self.assertRaisesRegex(publish.PublicationError, reason):
+                    publication.publish()
+                self.assertTrue(any("/releases/tags/" + TAG in str(c) for c in fake.calls))
+                self.assertEqual((fake.assets, fake.ref, fake.release), (before, ref, release))
+                self.assertFalse(any("PATCH" in c or c[1:3] in (["release", "upload"], ["release", "edit"], ["release", "create"], ["release", "delete-asset"]) for c in fake.calls))
+                print("REFUSED", label, "without public effect")
+        fake.assets = dict(original)
+        fake.calls.clear()
+        candidate(3, k1, rot=p1, sig=sig1).publish()
+        self.assertTrue(any(c[1:3] == ["release", "upload"] for c in fake.calls))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            for name, raw in fake.assets.items():
+                (dest / name).write_bytes(raw)
+            for trust in (p0, p1):
+                parsed = rs.verify_release(component="wrapper", dist=dest, public_key=trust, min_sequence=3)
+                self.assertEqual(parsed["sequence"], 3)
+        print("OBSERVED exact K0->K1 continuation consumable by K0 and K1")
+
     def test_ordinary_v2_complete_predecessor_before_effect(self):
         for fault in ("missing", "archive", "sidecar", "installer", "extra",
                       "signed-entry", "wrong-ref", "asset-drift", "ref-drift", None):

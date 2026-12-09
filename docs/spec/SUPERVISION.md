@@ -164,7 +164,9 @@ in `stopped` with no running service PID.
   packet binds all original/target identities and the finite original offline
   domains, including exact existing activation-lock identities. Any absent
   original Ext lock is exclusively established by the idle installer owner
-  in a separate preparation-only invocation before final packet approval;
+  in a separate preparation-only invocation before final packet approval,
+  by relative exclusive creation through the approved held directory. A
+  detached original or uncertain effect requires original-owner reconciliation;
   transition guards never create or adopt a lock. Only the exact originally
   selected v1 current has full archive
   authentication in this scope; metadata-only histories never enter the

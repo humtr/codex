@@ -321,7 +321,8 @@ class Publication:
                     "--pattern", name, "--dir", tmp),
                 read_ref=self.commit_for_ref,
                 read_release=lambda: self.api(f"releases/tags/{self.tag}"),
-                legacy_digest=self.legacy_predecessor_sha256, rotated=rotated)
+                legacy_digest=self.legacy_predecessor_sha256, rotated=rotated,
+                successor_key=self.public_key_pem)
         except release_sign.SigningError as exc:
             raise PublicationError(f"existing signed predecessor invalid: {exc}") from exc
 

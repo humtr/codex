@@ -705,7 +705,10 @@ local ELF adaptation with zero `openssl-tool` or signing-key requirement):
   secrets, never on device and decoupled from historical `0.167.2` keys).
   When key rotation is required, a signed `release-public-key.pem.sig`
   authorizes the replacement public key under the previously trusted key before
-  verifying `SHA256SUMS.sig` under the new key.
+  verifying `SHA256SUMS.sig` under the new key. While an authenticated
+  predecessor still carries that rotation pair, Wrapper publication must
+  continue with the same verified replacement key; a different replacement
+  or a non-rotation successor requires existing-owner reconciliation.
 - **Installer pre-execution verification (`install.sh`):** downloaded Wrapper
   tarballs verify `SHA256SUMS.sig` (and `sequence` / `SHA256SUMS`) before
   extracting or replacing `$PREFIX/bin/codex`. Explicit local installs
@@ -778,7 +781,10 @@ unchanged. If the original unregistered Ext lock is absent, a separately
 authorized preparation-only invocation adds `--prepare-retire-legacy-lock`
 to the same full command with the immutable original draft packet. It
 validates the original group, exclusively creates the canonical lock through
-the existing idle installer owner and emits the exact resulting domain.
+the existing idle installer owner, relative to the opened and verified
+approved root directory, and emits the exact resulting domain. A detached
+original root or uncertain post-creation result requires original-owner
+reconciliation; no replacement-root creation, automatic unlink or adoption.
 It never adopts an existing lock or performs transition effects. The operator
 must independently approve a final immutable packet binding that exact lock
 identity before invoking normal retirement; a null or replaced lock is

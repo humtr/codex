@@ -2525,6 +2525,112 @@ shutil.copyfile(source, out)
         return rs, rel, components, supervisors, data, approved, invoke
 
     @unittest.skipUnless(shutil.which("runsv") and shutil.which("sv"), "actual isolated runit required")
+    def test_first_epoch_ext_creation_bound_to_approved_root(self):
+        import copy
+        rs, rel, components, sups, data, packet, invoke = self._first_epoch_fixture()
+        ext = sups["ext"]
+        root = ext.comp_root
+        lock = root / ".activation.lock"
+        lock.unlink()
+        scope = data["components"]["ext"]
+        scope["domain"]["roots"][str(root)][1] = None
+        scope["target"] = {"generation": "0.1.0-cccccccc", "sequence": data["public"]["new"]["codex-ext"]["sequence"]}
+        scope["archive_source"] = packet / scope["original"]
+        ext._retirement_scope = scope
+        self.assertTrue(ext._retirement_state()["initial"])
+        self.assertEqual(ext._selection_domain({}, absent_ext_lock=True), scope["domain"])
+        baseline = self._gnu_component_snapshot(components)
+        original_id = rs.identity(root.stat())
+        original = self.root / "retained-original-ext-root"
+        original_open, original_fsync = os.open, os.fsync
+        def replace_root():
+            root.rename(original)
+            root.mkdir(mode=original.stat().st_mode & 0o777)
+            for child in list(original.iterdir()):
+                child.rename(root / child.name)
+        def restore_root():
+            for child in list(root.iterdir()):
+                child.rename(original / child.name)
+            root.rmdir()
+            original.rename(root)
+        def unchanged():
+            after = self._gnu_component_snapshot(components)
+            self.assertEqual({k:v for k,v in after.items() if k not in (str(root), str(lock))},
+                             {k:v for k,v in baseline.items() if k not in (str(root), str(lock))})
+        with self.assertRaisesRegex(rs.SupervisionError, "approved Ext root identity changed"):
+            ext._prepare_retirement_lock(replace_root)
+        self.assertNotEqual(rs.identity(root.stat()), original_id)
+        self.assertFalse(lock.exists())
+        self.assertFalse((original / lock.name).exists())
+        unchanged()
+        restore_root()
+        print("OBSERVED exact V14 owner-callback root replacement: neither root receives lock")
+        for boundary in ("syscall", "concurrent", "interrupted"):
+            with self.subTest(boundary=boundary):
+                called = []
+                synced = []
+                def open_hook(path, flags, mode=0o777, *, dir_fd=None):
+                    if flags & os.O_EXCL and Path(path).name == lock.name:
+                        called.append(dir_fd)
+                        self.assertIsNotNone(dir_fd)
+                        self.assertEqual(rs.identity(os.fstat(dir_fd)), original_id)
+                        if boundary == "syscall":
+                            replace_root()
+                        elif boundary == "concurrent":
+                            fd = original_open(lock.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=dir_fd)
+                            os.write(fd, b"foreign")
+                            os.close(fd)
+                    return original_open(path, flags, mode, dir_fd=dir_fd)
+                def fsync_hook(fd):
+                    synced.append(rs.identity(os.fstat(fd)))
+                    if boundary == "interrupted" and lock.exists() and rs.identity(os.fstat(fd)) == rs.identity(lock.stat()):
+                        raise OSError("injected uncertain fsync")
+                    return original_fsync(fd)
+                with mock.patch.object(rs.os, "open", side_effect=open_hook), mock.patch.object(rs.os, "fsync", side_effect=fsync_hook):
+                    if boundary == "concurrent":
+                        with self.assertRaises(FileExistsError):
+                            ext._prepare_retirement_lock(lambda: None)
+                    else:
+                        with self.assertRaisesRegex(rs.SupervisionError, "original-owner reconciliation required") as result:
+                            ext._prepare_retirement_lock(lambda: None)
+                self.assertEqual(len(called), 1)
+                unchanged()
+                if boundary == "syscall":
+                    self.assertFalse(lock.exists())
+                    retained = original / lock.name
+                    self.assertTrue(retained.is_file())
+                    self.assertIn(original_id, synced)
+                    self.assertIn(rs.identity(retained.stat()), synced)
+                    self.assertIn(str(original_id), str(result.exception))
+                    self.assertIn(str(rs.identity(retained.stat())), str(result.exception))
+                    with self.assertRaises(rs.SupervisionError):
+                        ext._prepare_retirement_lock(lambda: None)
+                    self.assertFalse(lock.exists())
+                    restore_root()
+                else:
+                    self.assertTrue(lock.is_file())
+                    if boundary == "concurrent":
+                        self.assertEqual(lock.read_bytes(), b"foreign")
+                retained_id = rs.identity(lock.stat())
+                with self.assertRaises(rs.SupervisionError):
+                    ext._prepare_retirement_lock(lambda: None)
+                self.assertEqual(rs.identity(lock.stat()), retained_id)
+                # Fixture-only original owner reconciliation, never production cleanup.
+                lock.unlink()
+                self.assertEqual(ext._selection_domain({}, absent_ext_lock=True), scope["domain"])
+                print("OBSERVED", boundary, "refusal; no replacement-root effect or adoption")
+        prepared = ext._prepare_retirement_lock(lambda: None)
+        self.assertEqual(prepared["roots"][str(root)][1][1:3], list(rs.identity(lock.stat())))
+        unchanged()
+        with self.assertRaises(rs.SupervisionError):
+            ext._prepare_retirement_lock(lambda: None)
+        ext._retirement_scope = dict(scope, domain=copy.deepcopy(prepared))
+        with ext._retirement_locked(lambda: None) as (verify, domain):
+            self.assertEqual(domain, prepared)
+            verify()
+        print("OBSERVED initial absent preparation and exact separately approved lock retry")
+
+    @unittest.skipUnless(shutil.which("runsv") and shutil.which("sv"), "actual isolated runit required")
     def test_first_epoch_complete_signed_native_group(self):
         import stat
         rs, rel, components, supervisors, data, packet, invoke = self._first_epoch_fixture(expanded_inventory=True, prepare_missing_lock=True)
