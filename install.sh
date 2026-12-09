@@ -884,14 +884,17 @@ fi
 
 [ "$prepare_retire_lock" -eq 0 ] || [ -n "$retire_packet" ] || fail 'lock preparation requires retirement draft packet'
 if [ -n "$retire_packet" ]; then
-  [ "$source_mode" = release ] && [ "$release_tag" = wrapper ] &&
+  if [ "$source_mode" = release ] && [ "$release_tag" = wrapper ] &&
     [ "$repo" = "$DEFAULT_REPO" ] && [ "$require_signed" -eq 1 ] &&
     [ "$skip_upstream" -eq 1 ] && [ "$no_services" -eq 1 ] &&
     [ "$setup_mode" = never ] && [ "$wrapper_only" -eq 0 ] &&
     [ "$setup_only" -eq 0 ] && [ "$recover_only" -eq 0 ] &&
     [ "$recover_ext_only" -eq 0 ] && [ -z "$verify_key" ] &&
-    [ -z "$upstream_version" ] && [ -z "$login_method" ] ||
+    [ -z "$upstream_version" ] && [ -z "$login_method" ]; then
+    :
+  else
     fail 'retirement requires explicit signed full offline release install'
+  fi
   if [ "$all_components" -eq 1 ]; then
     [ -z "$selected_component_raw" ] || fail 'retirement requires one complete component set'
   else
@@ -901,11 +904,17 @@ if [ -n "$retire_packet" ]; then
     [ "$canon" = "$expected" ] || fail 'retirement requires every component exactly once'
   fi
   case "$retire_packet" in /*) ;; *) fail 'retirement packet must be absolute' ;; esac
-  [ -d "$retire_packet" ] && [ ! -L "$retire_packet" ] &&
-    [ "$(CDPATH='' cd -- "$retire_packet" && pwd -P)" = "$retire_packet" ] ||
+  if [ -d "$retire_packet" ] && [ ! -L "$retire_packet" ] &&
+    [ "$(CDPATH='' cd -- "$retire_packet" && pwd -P)" = "$retire_packet" ]; then
+    :
+  else
     fail 'retirement packet path must be canonical'
-  [ -n "$script_dir" ] && [ ! -L "$0" ] && [ -f "$script_dir/scripts/runit_service.py" ] ||
+  fi
+  if [ -n "$script_dir" ] && [ ! -L "$0" ] && [ -f "$script_dir/scripts/runit_service.py" ]; then
+    :
+  else
     fail 'retirement requires the exact reviewed checkout'
+  fi
   require_regular_file "$0" 'executing retirement installer'
   [ "$(sha256_hex "$0")" = "$(sha256_hex "$script_dir/install.sh")" ] ||
     fail 'executing installer differs from reviewed installer'
