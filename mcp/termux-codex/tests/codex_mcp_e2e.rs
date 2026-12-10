@@ -52,7 +52,7 @@ fn temp_dir(prefix: &str) -> PathBuf {
 
 #[test]
 fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions() {
-    let root = temp_dir("termux-codex-e2e");
+    let root = temp_dir("cx");
     let home = root.join("home");
     let tmp = root.join("tmp");
     let rcpt = root.join("rcpt");
@@ -207,22 +207,23 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"codex_status","arguments":{}}}),
         // 1-shot new thread + turn start
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"c-start-1","prompt":"hello","wait_ms":3000}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"c-start-1","prompt":"hello","wait_ms":3000}}}),
         // Duplicate retry with same call_id -> replayed from receipt without calling turn/start again!
-        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"c-start-1","prompt":"hello","wait_ms":3000}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"recovery","action":"start","call_id":"c-start-1","prompt":"hello","wait_ms":3000}}}),
         // Steer with auto-resolved expected_turn_id
-        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"steer","call_id":"c-steer-1","thread_id":"tid-steer","prompt":"change course","wait_ms":1000}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"steer","call_id":"c-steer-1","thread_id":"tid-steer","prompt":"change course","wait_ms":1000}}}),
         // Interrupt with explicit turn_id
-        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"interrupt","call_id":"c-int-1","thread_id":"tid-steer","turn_id":"turn-live-9"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"interrupt","call_id":"c-int-1","thread_id":"tid-steer","turn_id":"turn-live-9"}}}),
         // Extension catalog + call (thread_rename + account_usage)
-        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"thread_rename","arguments":{"thread_id":"tid-new-1","name":"Renamed"}}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"thread_rename","intent":"fresh","call_id":"rename-1","arguments":{"thread_id":"tid-new-1","name":"Renamed"}}}}),
         json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"account_usage","arguments":{}}}}),
         json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"codex_threads","arguments":{"action":"list"}}}),
         json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"codex_threads","arguments":{"action":"list","limit":7,"cursor":"next","source_kinds":["exec"],"all_model_providers":true}}}),
+        json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"thread_rename","intent":"recovery","call_id":"rename-1","arguments":{"thread_id":"tid-new-1","name":"Renamed"}}}}),
     ];
     let lines = ordered_replies(child, &reqs);
     server.join().unwrap();
-    assert_eq!(lines.len(), 11);
+    assert_eq!(lines.len(), 12);
 
     // 5 static tools
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
@@ -257,6 +258,9 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
     assert_eq!(lines[8]["result"]["isError"], false);
     assert_eq!(lines[9]["result"]["isError"], false);
     assert_eq!(lines[10]["result"]["isError"], false);
+    let recovered: Value =
+        serde_json::from_str(lines[11]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(recovered["replayed_from_receipt"], true);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -285,7 +289,7 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
 
     // 2) Stopped daemon returns codex_daemon_not_running WITHOUT poisoning call_id;
     //    starting the daemon afterward allows the SAME call_id to succeed!
-    let root = temp_dir("termux-codex-neg");
+    let root = temp_dir("cn");
     let home = root.join("home");
     let tmp = root.join("tmp");
     let rcpt = root.join("rcpt");
@@ -311,11 +315,11 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
     // Daemon stopped: test codex_turn(start) + strict rejections
     let down_res = run_stdio(&[
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"retry-after-start","prompt":"hi","wait_ms":1000}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"retry-after-start","prompt":"hi","wait_ms":1000}}}),
         // Non-string profile rejected
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"codex_status","arguments":{"profile":123}}}),
         // Invalid approval_policy rejected
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"bad-ap","prompt":"hi","approval_policy":"yolo"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"bad-ap","prompt":"hi","approval_policy":"yolo"}}}),
         // Unknown key on account_usage returns expected_schema
         json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"account_usage","arguments":{"extra":true}}}}),
         // Invalid delivery enum on review_start returns expected_schema
@@ -441,13 +445,13 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
     let up_res = run_stdio(&[
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
         // Same call_id that failed when daemon was down now succeeds!
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"retry-after-start","prompt":"hi","wait_ms":3000}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"retry-after-start","prompt":"hi","wait_ms":3000}}}),
         // Reusing same call_id with DIFFERENT prompt -> codex_call_id_payload_conflict (without opening daemon)!
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"retry-after-start","prompt":"DIFFERENT","wait_ms":3000}}}),
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"active-after-error","prompt":"active","wait_ms":500}}}),
-        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"failed-after-error","prompt":"fail","wait_ms":500}}}),
-        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"different-after-error","prompt":"different","wait_ms":500}}}),
-        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"start","call_id":"crash-mid-poll","prompt":"crash","wait_ms":60000}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"retry-after-start","prompt":"DIFFERENT","wait_ms":3000}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"active-after-error","prompt":"active","wait_ms":500}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"failed-after-error","prompt":"fail","wait_ms":500}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"different-after-error","prompt":"different","wait_ms":500}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"crash-mid-poll","prompt":"crash","wait_ms":60000}}}),
     ]);
     srv.join().unwrap();
 

@@ -62,12 +62,12 @@ fn compiled_binary_describe_tools_stdio_replay_and_cwd_validation() {
     assert_eq!(timeout["minimum"], 1_000);
     assert_eq!(timeout["default"], 180_000);
     assert_eq!(timeout["maximum"], 3_600_000);
-    assert_eq!(desc_json["tools"][0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(desc_json["tools"][0]["annotations"]["readOnlyHint"], false);
     assert_eq!(
         desc_json["tools"][0]["annotations"]["destructiveHint"],
-        false
+        true
     );
-    assert_eq!(desc_json["tools"][0]["annotations"]["openWorldHint"], false);
+    assert_eq!(desc_json["tools"][0]["annotations"]["openWorldHint"], true);
 
     let child = Command::new(bin())
         .env("TERMUX_SHELL_RECEIPT_DIR", &rcpt)
@@ -82,9 +82,9 @@ fn compiled_binary_describe_tools_stdio_replay_and_cwd_validation() {
     let reqs = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"termux_shell","arguments":{"call_id":"e2e-1","command":cmd,"cwd":root}}}),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"termux_shell","arguments":{"call_id":"e2e-1","command":cmd,"cwd":root}}}),
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"termux_shell","arguments":{"call_id":"e2e-badcwd","command":"echo hi","cwd":"/nonexistent-dir-test"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"termux_shell","arguments":{"intent":"fresh","call_id":"e2e-1","command":cmd,"cwd":root}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"termux_shell","arguments":{"intent":"fresh","call_id":"e2e-1","command":cmd,"cwd":root}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"termux_shell","arguments":{"intent":"fresh","call_id":"e2e-badcwd","command":"echo hi","cwd":"/nonexistent-dir-test"}}}),
     ];
     let lines = ordered_replies(child, &reqs);
     assert_eq!(lines.len(), 4);
@@ -123,7 +123,7 @@ fn pending_shell_call_does_not_block_independent_call_or_reexecute_duplicate() {
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let make = |id, call_id, command| {
         json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-        "params":{"name":"termux_shell","arguments":{"call_id":call_id,"command":command,"cwd":root,"timeout_ms":5000}}})
+        "params":{"name":"termux_shell","arguments":{"intent":"fresh","call_id":call_id,"command":command,"cwd":root,"timeout_ms":5000}}})
     };
     let slow = "printf x >> count; while [ ! -e release ]; do sleep 0.02; done";
     writeln!(input, "{}", make(1, "slow", slow)).unwrap();

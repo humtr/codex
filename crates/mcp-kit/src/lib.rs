@@ -23,10 +23,13 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const MAX_CALL_ID_LEN: usize = 160;
 /// 512 KiB response payload + 8 KiB headroom for receipt envelope metadata.
 pub const MAX_RECEIPT_BYTES: u64 = 512 * 1024 + 8192;
+/// Eligible settled transport receipts are bounded by count AND serialized bytes.
+/// Started/unreadable evidence is not a settled-retention candidate.
+pub const MAX_SETTLED_RECEIPT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
 static RECEIPT_SERIAL: AtomicU64 = AtomicU64::new(1);
 
-/// Non-negotiable common annotation policy shared by all independent MCP servers.
+/// Default annotations for read-only tools and unchanged consumers.
 pub fn tool_annotations(idempotent: bool) -> Value {
     json!({
         "readOnlyHint": true,
@@ -36,13 +39,14 @@ pub fn tool_annotations(idempotent: bool) -> Value {
     })
 }
 
-/// Static MCP tool descriptor with enforced uniform annotations.
+/// Static MCP tool descriptor; effectful tools must opt out of blind retry.
 #[derive(Debug, Clone)]
 pub struct ToolDef {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
     pub idempotent: bool,
+    effectful: bool,
 }
 
 impl ToolDef {
@@ -57,7 +61,16 @@ impl ToolDef {
             description: description.into(),
             input_schema,
             idempotent,
+            effectful: false,
         }
+    }
+
+    /// The descriptor itself must not invite blind retry or claim read-only
+    /// behavior when the tool can perform effects.
+    pub fn effectful(mut self) -> Self {
+        self.effectful = true;
+        self.idempotent = false;
+        self
     }
 
     pub fn to_mcp_json(&self) -> Value {
@@ -65,7 +78,12 @@ impl ToolDef {
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema,
-            "annotations": tool_annotations(self.idempotent)
+            "annotations": if self.effectful {
+                json!({"readOnlyHint":false,"destructiveHint":true,
+                    "openWorldHint":true,"idempotentHint":false})
+            } else {
+                tool_annotations(self.idempotent)
+            }
         })
     }
 }
@@ -187,11 +205,47 @@ pub fn validate_call_id(args: &Value) -> Result<&str, &'static str> {
 #[derive(Debug, Clone)]
 pub enum ReceiptClaim {
     /// New execution intent durably committed; caller owns running the effect and calling `commit`.
-    Acquired(PathBuf),
+    Acquired(ReceiptIdentity),
     /// Existing settled or unsettled/conflict receipt found; caller MUST NOT execute again.
     Existing(Value),
     /// Receipt directory or intent write failed before any effect could start.
     Rejected(&'static str),
+}
+
+/// Exact original receipt identity, not an external operation ID or a second
+/// ledger. The private claim nonce distinguishes release/reacquire of the same
+/// opaque call_id. It survives atomic outcome replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptIdentity {
+    path: PathBuf,
+    fingerprint: String,
+    scope: Option<String>,
+    claim_nonce: Option<String>,
+}
+
+impl ReceiptIdentity {
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// A missing lookup is not historical nonexecution evidence. Recovery must
+/// never turn this into a new claim.
+pub fn recovery_missing() -> Value {
+    json!({"state":"delivery_unknown","executed":"unknown","error":"recovery_receipt_missing"})
+}
+
+pub fn receipt_write_failed(outcome: Value, error: &str) -> Value {
+    json!({"state":"delivery_unknown","executed":"unknown","receipt_error":error,
+        "error":"receipt_settlement_unconfirmed","replay_safe":false,"observed_outcome":outcome})
 }
 
 /// Bounded private (`0700`/`0600`, `O_NOFOLLOW`) `call_id` transport deduplication journal.
@@ -239,92 +293,97 @@ impl ReceiptStore {
 
     /// Inspect an existing receipt without creating a new intent.
     pub fn inspect(&self, call_id: &str, expected_fingerprints: &[&str]) -> Value {
-        self.inspect_with_fingerprint(call_id, expected_fingerprints)
-            .0
+        self.inspect_original(call_id, expected_fingerprints).0
     }
 
-    pub fn inspect_with_fingerprint(
+    /// Read the original record and its exact identity in one snapshot.
+    /// No effect or claim is created by inspection.
+    pub fn inspect_original(
         &self,
         call_id: &str,
         expected_fingerprints: &[&str],
-    ) -> (Value, Option<String>) {
-        let (result, fingerprint, _) = self.inspect_scoped(call_id, expected_fingerprints);
-        (result, fingerprint)
+    ) -> (Value, Option<ReceiptIdentity>) {
+        self.inspect_path(&self.receipt_path(call_id), expected_fingerprints)
     }
 
-    pub fn inspect_scoped(
+    fn identity_from_record(&self, path: &Path, record: &Value) -> Option<ReceiptIdentity> {
+        let fingerprint = record["fingerprint"].as_str().filter(|v| !v.is_empty())?;
+        let scope = record["scope"].as_str();
+        let nonce = record["claim_nonce"].as_str();
+        if record["schema"] != self.schema
+            || !matches!(record["state"].as_str(), Some("started" | "settled"))
+            || (record["state"] == "settled" && !record["outcome"].is_object())
+            || (record.get("outcome").is_some() && !record["outcome"].is_object())
+            || (record.get("scope").is_some() && scope.is_none_or(str::is_empty))
+            || (record.get("claim_nonce").is_some()
+                && nonce.is_none_or(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit())))
+        {
+            return None;
+        }
+        Some(ReceiptIdentity {
+            path: path.to_path_buf(),
+            fingerprint: fingerprint.to_owned(),
+            scope: scope.map(str::to_owned),
+            claim_nonce: nonce.map(str::to_owned),
+        })
+    }
+
+    fn inspect_path(
         &self,
-        call_id: &str,
+        path: &Path,
         expected_fingerprints: &[&str],
-    ) -> (Value, Option<String>, Option<String>) {
-        let path = self.receipt_path(call_id);
-        match self.read_record(&path) {
+    ) -> (Value, Option<ReceiptIdentity>) {
+        match self.read_record(path) {
             Ok(Some(record)) => {
-                if record["schema"] != self.schema
-                    || !matches!(record["state"].as_str(), Some("started" | "settled"))
-                    || !record["fingerprint"]
-                        .as_str()
-                        .is_some_and(|v| !v.is_empty())
-                    || (record["state"] == "settled" && !record["outcome"].is_object())
-                    || (record.get("outcome").is_some() && !record["outcome"].is_object())
-                {
+                let Some(identity) = self.identity_from_record(path, &record) else {
                     return (
-                        json!({
-                            "state": "delivery_unknown",
-                            "executed": "unknown",
-                            "error": "receipt_invalid"
-                        }),
-                        None,
+                        json!({"state":"delivery_unknown","executed":"unknown",
+                        "error":"receipt_invalid"}),
                         None,
                     );
-                }
-                let scope = record["scope"].as_str();
-                if !record["scope"].is_null() && scope.is_none_or(str::is_empty) {
-                    return (
-                        json!({"state":"delivery_unknown","executed":"unknown","error":"receipt_invalid"}),
-                        None,
-                        None,
-                    );
-                }
-                let fingerprint = record["fingerprint"].as_str().unwrap();
+                };
                 if !expected_fingerprints.is_empty()
-                    && !expected_fingerprints.contains(&fingerprint)
+                    && !expected_fingerprints.contains(&identity.fingerprint())
                 {
-                    return (self.conflict(), None, None);
+                    return (self.conflict(), None);
                 }
                 let outcome = if record["outcome"].is_object() {
                     let mut result = record["outcome"].clone();
                     result["replayed_from_receipt"] = json!(true);
                     result
                 } else {
-                    json!({
-                        "state": "delivery_unknown",
-                        "executed": "unknown",
-                        "error": "original_effect_unsettled_check_before_new_call"
-                    })
+                    json!({"state":"delivery_unknown","executed":"unknown",
+                        "error":"original_effect_unsettled_check_before_new_call"})
                 };
-                (
-                    outcome,
-                    Some(fingerprint.to_owned()),
-                    scope.map(str::to_owned),
-                )
+                (outcome, Some(identity))
             }
-            Ok(None) => (json!({"state": "not_found", "executed": false}), None, None),
+            Ok(None) => (json!({"state":"not_found","executed":"unknown"}), None),
             Err(error) => (
-                json!({
-                    "state": "delivery_unknown",
-                    "executed": "unknown",
-                    "error": error
-                }),
-                None,
+                json!({"state":"delivery_unknown","executed":"unknown","error":error}),
                 None,
             ),
         }
     }
 
-    /// Atomically claim a `call_id` intent (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`, `fsync`).
-    /// Never executes twice on concurrent identical retries, and retries briefly if a
-    /// concurrent pre-dispatch failure released the intent between check and inspect.
+    pub fn inspect_exact(&self, call_id: &str, fingerprint: &str, scope: Option<&str>) -> Value {
+        let (outcome, original) = self.inspect_original(call_id, &[fingerprint]);
+        if original.is_some_and(|key| key.scope() != scope) {
+            return self.conflict();
+        }
+        outcome
+    }
+
+    pub fn recover_exact(&self, call_id: &str, fingerprint: &str, scope: Option<&str>) -> Value {
+        let (outcome, original) = self.inspect_original(call_id, &[fingerprint]);
+        match original {
+            Some(key) if key.scope() != scope => self.conflict(),
+            None if outcome["state"] == "not_found" => recovery_missing(),
+            _ => outcome,
+        }
+    }
+
+    /// Claim only on explicit fresh intent. Serialize lookup and creation under
+    /// the same existing directory lock, including concurrent release/prune.
     pub fn claim(
         &self,
         call_id: &str,
@@ -341,169 +400,150 @@ impl ReceiptStore {
         accepted_fingerprints: &[&str],
         scope: Option<&str>,
     ) -> ReceiptClaim {
+        if primary_fingerprint.is_empty()
+            || scope.is_some_and(str::is_empty)
+            || !accepted_fingerprints.contains(&primary_fingerprint)
+        {
+            return ReceiptClaim::Rejected("receipt_identity_invalid");
+        }
         let path = self.receipt_path(call_id);
-        for _ in 0..3 {
-            if fs::symlink_metadata(&path).is_err() {
-                match self.write_scoped_intent(&path, primary_fingerprint, scope) {
-                    Ok(true) => return ReceiptClaim::Acquired(path),
-                    Ok(false) => {}
-                    Err(err) => return ReceiptClaim::Rejected(err),
-                }
-            }
-            let (inspected, fingerprint, original_scope) =
-                self.inspect_scoped(call_id, accepted_fingerprints);
-            if inspected["state"] == "not_found" {
-                continue;
-            }
-            if fingerprint.is_some() && scope.is_some() && original_scope.as_deref() != scope {
+        let _lock = match Self::lock_parent(&path) {
+            Ok(lock) => lock,
+            Err(err) => return ReceiptClaim::Rejected(err),
+        };
+        let (existing, identity) = self.inspect_path(&path, accepted_fingerprints);
+        if identity.is_some() || existing["state"] != "not_found" {
+            if identity.is_some_and(|key| key.scope() != scope) {
                 return ReceiptClaim::Existing(self.conflict());
             }
-            return ReceiptClaim::Existing(inspected);
+            return ReceiptClaim::Existing(existing);
         }
-        ReceiptClaim::Rejected("receipt_race")
+        // A private random CAS nonce identifies this particular durable claim,
+        // including after a proved zero-submission release and reacquisition.
+        let mut entropy = [0u8; 32];
+        if File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut entropy))
+            .is_err()
+        {
+            return ReceiptClaim::Rejected("receipt_claim_nonce_unavailable");
+        }
+        let identity = ReceiptIdentity {
+            path,
+            fingerprint: primary_fingerprint.to_owned(),
+            scope: scope.map(str::to_owned),
+            claim_nonce: Some(sha256_hex(&entropy)),
+        };
+        let mut intent = json!({
+            "schema": self.schema,
+            "fingerprint": identity.fingerprint(),
+            "state": "started",
+            "executed": "unknown",
+            "claim_nonce": identity.claim_nonce
+        });
+        if let Some(scope) = identity.scope() {
+            intent["scope"] = json!(scope);
+        }
+        match self.write_record_locked(&identity.path, &intent) {
+            Ok(()) => ReceiptClaim::Acquired(identity),
+            Err(err) => ReceiptClaim::Rejected(err),
+        }
     }
 
     fn conflict(&self) -> Value {
         json!({"state":"rejected", "executed":false, "error":self.conflict_error})
     }
 
-    /// Release a freshly claimed `started` receipt after a guaranteed pre-dispatch failure
-    /// (zero bytes sent / no side effect executed) and durably fsync the parent directory.
-    pub fn release_intent(&self, path: &Path) -> Result<(), &'static str> {
+    /// Caller must have proved zero possible submission. The exact acquired
+    /// claim must still be started, with no outcome; a stale claim cannot
+    /// delete a replacement even if its payload and scope are identical.
+    pub fn release_intent(&self, identity: &ReceiptIdentity) -> Result<(), &'static str> {
+        let path = &identity.path;
         let _lock = Self::lock_parent(path)?;
-        let Some(current) = self.read_record(path)? else {
-            return Ok(());
-        };
-        if current["schema"] != self.schema
+        let current = self.read_record(path)?.ok_or("receipt_original_missing")?;
+        if identity.claim_nonce.is_none()
+            || self.identity_from_record(path, &current).as_ref() != Some(identity)
             || current["state"] != "started"
             || current.get("outcome").is_some()
         {
             return Err("receipt_original_changed");
         }
-        match fs::remove_file(path) {
-            Ok(()) => sync_parent(path),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err("receipt_release_failed"),
-        }
+        fs::remove_file(path).map_err(|_| "receipt_release_failed")?;
+        sync_parent(path)
     }
 
-    pub fn write_intent(&self, path: &Path, fingerprint: &str) -> Result<bool, &'static str> {
-        self.write_scoped_intent(path, fingerprint, None)
-    }
-
-    fn write_scoped_intent(
-        &self,
-        path: &Path,
-        fingerprint: &str,
-        scope: Option<&str>,
-    ) -> Result<bool, &'static str> {
-        let _lock = Self::lock_parent(path)?;
-        if fs::symlink_metadata(path).is_ok() {
-            return Ok(false);
-        }
-        let nonce = RECEIPT_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("intent-{}-{nonce}", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)
-            .map_err(|_| "receipt_create_failed")?;
-        let mut intent = json!({
-            "schema": self.schema,
-            "fingerprint": fingerprint,
-            "state": "started",
-            "executed": "unknown"
-        });
-        if let Some(scope) = scope {
-            intent["scope"] = json!(scope);
-        }
-        let bytes = intent.to_string();
-        if file
-            .write_all(bytes.as_bytes())
-            .and_then(|_| file.sync_all())
-            .is_err()
-        {
-            drop(file);
-            let _ = fs::remove_file(&tmp);
-            return Err("receipt_intent_write_failed");
-        }
-        drop(file);
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return Err("receipt_intent_publish_failed");
-        }
-        sync_parent(path)?;
-        Ok(true)
-    }
-
+    /// Return the authoritative durable result, including when another valid
+    /// observer already settled this exact original claim.
     pub fn commit(
         &self,
-        path: &Path,
+        identity: &ReceiptIdentity,
         fingerprint: &str,
         outcome: &Value,
-    ) -> Result<(), &'static str> {
-        self.update_started(path, fingerprint, |_| Some((outcome.clone(), true)))
-            .map(|_| ())
+    ) -> Result<Value, &'static str> {
+        if identity.fingerprint() != fingerprint {
+            return Err("receipt_original_changed");
+        }
+        self.update_started(identity, |_| Some((outcome.clone(), true)))?
+            .ok_or("receipt_outcome_missing")
     }
 
-    /// Compare with the latest original outcome under the receipt lock. The
-    /// caller chooses whether to retain evidence or settle the existing row.
     pub fn update_started(
         &self,
-        path: &Path,
-        fingerprint: &str,
+        identity: &ReceiptIdentity,
         update: impl FnOnce(Option<&Value>) -> Option<(Value, bool)>,
     ) -> Result<Option<Value>, &'static str> {
-        self.update_receipt(path, fingerprint, |_| true, update)
+        self.update_receipt(identity, |_| true, update)
     }
 
-    /// Keep proved settlements immutable, while allowing a caller to repair an
-    /// older unscoped settlement once it has independently proved the original effect.
+    /// Compare the exact original receipt under lock. Existing upstream owner
+    /// evidence is still required by callers that observe a remote operation.
     pub fn update_receipt(
         &self,
-        path: &Path,
-        fingerprint: &str,
+        identity: &ReceiptIdentity,
         proved_legacy_settlement: impl FnOnce(&Value) -> bool,
         update: impl FnOnce(Option<&Value>) -> Option<(Value, bool)>,
     ) -> Result<Option<Value>, &'static str> {
+        let path = &identity.path;
         let _lock = Self::lock_parent(path)?;
         let current = self.read_record(path)?.ok_or("receipt_original_missing")?;
-        if current["schema"] != self.schema || current["fingerprint"] != fingerprint {
+        if self.identity_from_record(path, &current).as_ref() != Some(identity) {
             return Err("receipt_original_changed");
         }
         if current["state"] == "settled" {
-            // Late active readback must never replace a terminal receipt.
             let mut outcome = current["outcome"].clone();
-            if !outcome.is_object() {
-                return Err("receipt_invalid");
-            }
             if current.get("scope").is_some() || proved_legacy_settlement(&outcome) {
                 outcome["replayed_from_receipt"] = json!(true);
                 return Ok(Some(outcome));
             }
-        } else if current["state"] != "started" {
-            return Err("receipt_original_changed");
         }
         let Some((outcome, terminal)) = update(current.get("outcome")) else {
             return Ok(None);
         };
-        let nonce = RECEIPT_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
+        if !outcome.is_object() {
+            return Err("receipt_invalid");
+        }
         let mut complete = json!({
             "schema": self.schema,
-            "fingerprint": fingerprint,
+            "fingerprint": identity.fingerprint(),
             "state": if terminal { "settled" } else { "started" },
             "outcome": outcome
         });
-        if let Some(scope) = current.get("scope") {
-            complete["scope"] = scope.clone();
+        if let Some(scope) = identity.scope() {
+            complete["scope"] = json!(scope);
         }
-        let encoded = complete.to_string();
+        if let Some(nonce) = &identity.claim_nonce {
+            complete["claim_nonce"] = json!(nonce);
+        }
+        self.write_record_locked(path, &complete)?;
+        Ok(Some(outcome))
+    }
+
+    fn write_record_locked(&self, path: &Path, record: &Value) -> Result<(), &'static str> {
+        let encoded = record.to_string();
         if encoded.len() as u64 > MAX_RECEIPT_BYTES {
             return Err("receipt_too_large");
         }
+        let nonce = RECEIPT_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -516,6 +556,7 @@ impl ReceiptStore {
             .and_then(|_| file.sync_all())
             .is_err()
         {
+            drop(file);
             let _ = fs::remove_file(&tmp);
             return Err("receipt_complete_write_failed");
         }
@@ -524,8 +565,7 @@ impl ReceiptStore {
             let _ = fs::remove_file(&tmp);
             return Err("receipt_complete_rename_failed");
         }
-        sync_parent(path)?;
-        Ok(Some(outcome))
+        sync_parent(path)
     }
 
     fn lock_parent(path: &Path) -> Result<File, &'static str> {
@@ -545,54 +585,71 @@ impl ReceiptStore {
         Ok(dir)
     }
 
-    /// Best-effort bounded retention: remove oldest *settled* receipts when count exceeds `max_settled`.
-    /// Never removes `started` (unsettled) or unreadable/corrupt receipts so uncertainty is preserved.
+    /// Eligible settled retention only: count and serialized-byte budget.
+    /// Active/unsettled and unreadable evidence remains protected. No age
+    /// or absence grants authorization for a new effect.
     pub fn prune_settled(&self, max_settled: usize) {
-        self.prune(max_settled, |_| true);
+        self.prune(max_settled, MAX_SETTLED_RECEIPT_BYTES, |_| true);
     }
 
-    /// Preserve pre-scope records that may claim settlement without owner evidence.
     pub fn prune_scoped_settled(&self, max_settled: usize) {
-        self.prune(max_settled, |record| record["scope"].is_string());
+        self.prune(max_settled, MAX_SETTLED_RECEIPT_BYTES, |record| {
+            record["scope"].is_string()
+        });
     }
 
-    fn prune(&self, max_settled: usize, eligible: impl Fn(&Value) -> bool) {
-        if max_settled == 0 {
-            return;
-        }
+    fn prune(&self, max_settled: usize, max_bytes: u64, eligible: impl Fn(&Value) -> bool) {
         let Ok(_lock) = Self::lock_dir(&self.root) else {
             return;
         };
         let Ok(entries) = fs::read_dir(&self.root) else {
             return;
         };
-        let mut settled: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        let mut settled = Vec::new();
+        let mut total_bytes = 0u64;
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
             if let Ok(Some(record)) = self.read_record(&path) {
-                if record["schema"] == self.schema
+                if self.identity_from_record(&path, &record).is_some()
                     && record["state"] == "settled"
-                    && record["outcome"].is_object()
+                    // A record label is not proof of terminal work or a
+                    // known transport outcome. Preserve necessary uncertainty
+                    // even if an existing writer marked it settled.
+                    && !matches!(record["outcome"]["state"].as_str(),
+                        Some("in_progress" | "delivery_unknown" | "unknown" | "running" | "pending" | "started"))
+                    && record["outcome"]["executed"] != "unknown"
+                    && record["outcome"]["quiescence"] != "unverified"
                     && eligible(&record)
                 {
-                    let mtime = entry
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .unwrap_or(std::time::UNIX_EPOCH);
-                    settled.push((mtime, path));
+                    if let Ok(meta) = entry.metadata() {
+                        total_bytes = total_bytes.saturating_add(meta.len());
+                        settled.push((
+                            meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                            path,
+                            meta.len(),
+                        ));
+                    }
                 }
             }
         }
-        if settled.len() <= max_settled {
-            return;
+        settled.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut count = settled.len();
+        let mut removed = false;
+        for (_, path, bytes) in settled {
+            if count <= max_settled && total_bytes <= max_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                count -= 1;
+                total_bytes = total_bytes.saturating_sub(bytes);
+                removed = true;
+            }
         }
-        settled.sort_by_key(|(mtime, _)| *mtime);
-        let to_remove = settled.len() - max_settled;
-        for (_, path) in settled.into_iter().take(to_remove) {
-            let _ = fs::remove_file(path);
+        if removed {
+            let _ = sync_parent(&self.root.join("receipt"));
         }
     }
 
@@ -618,7 +675,7 @@ impl ReceiptStore {
         file.take(MAX_RECEIPT_BYTES)
             .read_to_end(&mut bytes)
             .map_err(|_| "receipt_unavailable")?;
-        serde_json::from_slice(&bytes)
+        parse_unique_json(&bytes)
             .map(Some)
             .map_err(|_| "receipt_incomplete")
     }
@@ -1281,7 +1338,7 @@ fn handle_unix_http_conn<H: McpHandler + Clone>(
                 write_http_response(&mut writer, "204 No Content", "", None, b"", req.close)?;
             }
             "POST" => {
-                let response = match serde_json::from_slice::<Value>(&req.body) {
+                let response = match parse_unique_json(&req.body) {
                     Err(_) => Some(jsonrpc_error(
                         Value::Null,
                         -32700,
@@ -1348,6 +1405,56 @@ fn handle_unix_http_conn<H: McpHandler + Clone>(
     }
 }
 
+/// Reject repeated decoded object-member names on the raw worker input,
+/// before handing it to the normal Value parser. This does not assert that
+/// an upstream hosted transport preserves the original bytes.
+fn parse_unique_json(raw: &[u8]) -> Result<Value, ()> {
+    let mut scopes: Vec<Option<HashSet<String>>> = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i] {
+            b'{' | b'[' => {
+                if scopes.len() >= 128 {
+                    return Err(());
+                }
+                scopes.push((raw[i] == b'{').then(HashSet::new));
+                i += 1;
+            }
+            b'}' | b']' => {
+                scopes.pop().ok_or(())?;
+                i += 1;
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                loop {
+                    match *raw.get(i).ok_or(())? {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                let mut next = i;
+                while raw.get(next).is_some_and(u8::is_ascii_whitespace) {
+                    next += 1;
+                }
+                if raw.get(next) == Some(&b':') {
+                    let names = scopes.last_mut().and_then(Option::as_mut).ok_or(())?;
+                    let name: String = serde_json::from_slice(&raw[start..i]).map_err(|_| ())?;
+                    if !names.insert(name) {
+                        return Err(());
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    serde_json::from_slice(raw).map_err(|_| ())
+}
+
 fn parse_stdio_line(line: &[u8]) -> Result<Option<Value>, Value> {
     let line = std::str::from_utf8(line)
         .map_err(|_| jsonrpc_error(Value::Null, -32700, "parse error: invalid UTF-8"))?
@@ -1355,7 +1462,7 @@ fn parse_stdio_line(line: &[u8]) -> Result<Option<Value>, Value> {
     if line.is_empty() {
         return Ok(None);
     }
-    serde_json::from_str(line)
+    parse_unique_json(line.as_bytes())
         .map(Some)
         .map_err(|_| jsonrpc_error(Value::Null, -32700, "parse error: malformed JSON"))
 }
@@ -1590,6 +1697,215 @@ mod tests {
     }
 
     #[test]
+    fn exact_claim_concurrency_recovery_and_stale_release() {
+        let dir = tmp_dir("mcp-kit-w2-claim");
+        let store = ReceiptStore::open(dir.clone(), "test-receipt", "payload_conflict").unwrap();
+        assert_eq!(
+            store.recover_exact("missing", "fp", Some("scope")),
+            recovery_missing()
+        );
+        assert!(!store.receipt_path("missing").exists());
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let barrier = Arc::clone(&barrier);
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store.claim_scoped("same", "fp", &["fp"], Some("scope"))
+                })
+            })
+            .collect();
+        let mut acquired = Vec::new();
+        for thread in threads {
+            match thread.join().unwrap() {
+                ReceiptClaim::Acquired(key) => acquired.push(key),
+                ReceiptClaim::Existing(v) => assert_eq!(v["state"], "delivery_unknown"),
+                other => panic!("unexpected claim: {other:?}"),
+            }
+        }
+        assert_eq!(acquired.len(), 1);
+        let key = acquired.pop().unwrap();
+        assert_eq!(
+            store.recover_exact("same", "fp", None)["error"],
+            "payload_conflict"
+        );
+        assert_eq!(
+            store.recover_exact("same", "other", Some("scope"))["error"],
+            "payload_conflict"
+        );
+        assert!(
+            matches!(store.claim_scoped("same", "fp", &["fp"], None), ReceiptClaim::Existing(v) if v["error"] == "payload_conflict")
+        );
+        let first = json!({"state":"ok","value":"original"});
+        assert_eq!(store.commit(&key, "fp", &first).unwrap(), first);
+        let late = store
+            .commit(&key, "fp", &json!({"state":"ok","value":"foreign"}))
+            .unwrap();
+        assert_eq!(late["value"], "original");
+        assert_eq!(late["replayed_from_receipt"], true);
+        let restarted =
+            ReceiptStore::open(dir.clone(), "test-receipt", "payload_conflict").unwrap();
+        assert_eq!(
+            restarted.recover_exact("same", "fp", Some("scope"))["value"],
+            "original"
+        );
+        assert!(restarted.release_intent(&key).is_err());
+
+        let ReceiptClaim::Acquired(old) =
+            store.claim_scoped("released", "fp", &["fp"], Some("scope"))
+        else {
+            panic!("claim");
+        };
+        store.release_intent(&old).unwrap();
+        let ReceiptClaim::Acquired(new) =
+            store.claim_scoped("released", "fp", &["fp"], Some("scope"))
+        else {
+            panic!("reclaim");
+        };
+        assert_ne!(old, new);
+        assert_eq!(store.release_intent(&old), Err("receipt_original_changed"));
+        assert_eq!(
+            store.commit(&old, "fp", &first),
+            Err("receipt_original_changed")
+        );
+        store.commit(&new, "fp", &first).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bounded_settled_count_and_bytes_protect_active_and_corrupt_evidence() {
+        let dir = tmp_dir("mcp-kit-w2-bound");
+        let store = ReceiptStore::open(dir.clone(), "test-receipt", "payload_conflict").unwrap();
+        let ReceiptClaim::Acquired(active) =
+            store.claim_scoped("active", "fp", &["fp"], Some("scope"))
+        else {
+            panic!("claim");
+        };
+        store
+            .update_started(&active, |_| {
+                Some((json!({"state":"in_progress","thread_id":"t"}), false))
+            })
+            .unwrap();
+        let ReceiptClaim::Acquired(mislabeled) =
+            store.claim_scoped("uncertain", "fp", &["fp"], Some("scope"))
+        else {
+            panic!("claim");
+        };
+        store
+            .commit(
+                &mislabeled,
+                "fp",
+                &json!({"state":"delivery_unknown","executed":"unknown"}),
+            )
+            .unwrap();
+        let corrupt = store.receipt_path("corrupt");
+        fs::write(
+            &corrupt,
+            b"{\"schema\":\"test-receipt\",\"state\":\"settled\",\"state\":\"started\"}",
+        )
+        .unwrap();
+        fs::set_permissions(&corrupt, PermissionsExt::from_mode(0o600)).unwrap();
+        for n in 0..513 {
+            let id = format!("count-{n}");
+            let ReceiptClaim::Acquired(key) = store.claim_scoped(&id, "fp", &["fp"], Some("scope"))
+            else {
+                panic!("claim");
+            };
+            store
+                .commit(&key, "fp", &json!({"state":"ok","n":n}))
+                .unwrap();
+        }
+        store.prune_settled(512);
+        let ids: Vec<_> = (0..513).map(|n| format!("count-{n}")).collect();
+        assert_eq!(
+            ids.iter()
+                .filter(|id| store.receipt_path(id).exists())
+                .count(),
+            512
+        );
+        let evicted = ids
+            .iter()
+            .find(|id| !store.receipt_path(id).exists())
+            .unwrap();
+        assert_eq!(
+            store.recover_exact(evicted, "fp", Some("scope")),
+            recovery_missing()
+        );
+        // Exercise the real default serialized-byte budget, not a fixture-only
+        // cap. Keep the active and corrupt records throughout both prunes.
+        let big = "x".repeat(500 * 1024);
+        for n in 0..132 {
+            let id = format!("large-{n}");
+            let ReceiptClaim::Acquired(key) = store.claim_scoped(&id, "fp", &["fp"], Some("scope"))
+            else {
+                panic!("claim");
+            };
+            store
+                .commit(&key, "fp", &json!({"state":"ok","data":big}))
+                .unwrap();
+        }
+        let before: u64 = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|v| v.to_str()) == Some("json"))
+            .map(|e| e.metadata().unwrap().len())
+            .sum();
+        assert!(before > MAX_SETTLED_RECEIPT_BYTES);
+        store.prune_settled(512);
+        let mut settled_count = 0;
+        let mut settled_bytes = 0;
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            if let Ok(Some(record)) = store.read_record(&entry.path()) {
+                if record["state"] == "settled" && record["outcome"]["state"] == "ok" {
+                    settled_count += 1;
+                    settled_bytes += entry.metadata().unwrap().len();
+                }
+            }
+        }
+        assert!(settled_count <= 512);
+        assert!(settled_bytes <= MAX_SETTLED_RECEIPT_BYTES);
+        assert_eq!(
+            store.recover_exact("active", "fp", Some("scope"))["state"],
+            "in_progress"
+        );
+        assert_eq!(
+            store.recover_exact("corrupt", "fp", Some("scope"))["state"],
+            "delivery_unknown"
+        );
+        assert!(corrupt.exists());
+        assert_eq!(
+            store.recover_exact("uncertain", "fp", Some("scope"))["state"],
+            "delivery_unknown"
+        );
+        println!("W2 retention: before={before} eligible_after={settled_bytes} settled_count={settled_count} cap={MAX_SETTLED_RECEIPT_BYTES}");
+        if let Ok(status) = fs::read_to_string("/proc/self/status") {
+            println!(
+                "{}",
+                status
+                    .lines()
+                    .find(|s| s.starts_with("VmHWM:"))
+                    .unwrap_or("VmHWM unavailable")
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn raw_json_rejects_duplicate_decoded_members_before_dispatch() {
+        for raw in [
+            br#"{"intent":"recovery","intent":"fresh"}"#.as_slice(),
+            br#"{"params":{"arguments":{"intent":"recovery","inte\u006et":"fresh"}}}"#,
+            br#"{"a":[{"x":1,"x":2}]}"#,
+            br#"{"a":1,"a":2}"#,
+        ] {
+            assert!(parse_unique_json(raw).is_err());
+            assert!(parse_stdio_line(raw).is_err());
+        }
+        assert!(parse_unique_json(br#"{"a":[{"x":1},{"x":2}],"s":"{\"x\":1}"}"#).is_ok());
+    }
+
+    #[test]
     fn receipt_store_prevents_replay_and_detects_conflict_and_unsettled() {
         let dir = tmp_dir("mcp-kit-rcpt");
         let store = ReceiptStore::open(dir.clone(), "test-receipt", "payload_conflict").unwrap();
@@ -1608,7 +1924,7 @@ mod tests {
             other => panic!("expected conflict, got {other:?}"),
         }
         store
-            .update_started(&path, "fp-a", |_| {
+            .update_started(&path, |_| {
                 Some((json!({"state":"in_progress","lane_id":"lane-1"}), false))
             })
             .unwrap();
@@ -1622,7 +1938,7 @@ mod tests {
             .commit(&path, "fp-a", &json!({"state":"ok","stdout":"hi"}))
             .unwrap();
         store
-            .update_started(&path, "fp-a", |_| {
+            .update_started(&path, |_| {
                 panic!("a late observer may not change the terminal result")
             })
             .unwrap();

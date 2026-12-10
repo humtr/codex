@@ -5,8 +5,8 @@
 //! transport deduplication receipts and the common MCP annotation contract.
 
 use mcp_kit::{
-    base64_encode, serve_concurrent_stdio, serve_unix_http, sha256_hex, validate_call_id,
-    McpHandler, ReceiptClaim, ReceiptStore, ToolDef, MAX_RECEIPT_BYTES,
+    base64_encode, receipt_write_failed, serve_concurrent_stdio, serve_unix_http, sha256_hex,
+    validate_call_id, McpHandler, ReceiptClaim, ReceiptStore, ToolDef, MAX_RECEIPT_BYTES,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -30,21 +30,22 @@ fn tool_def() -> ToolDef {
     ToolDef::new(
         "termux_shell",
         "Independent Termux app-UID host shell (zero dependency on Codex, Provider, or Linux AppHost). \
-         One MCP tool only: supply a stable call_id and resend the exact same arguments after uncertain \
-         delivery to retrieve the original receipt without re-executing.",
+         One MCP tool only. Use intent=fresh for a newly authorized effect. After uncertain \
+         delivery use intent=recovery with the original call_id and exact effect arguments; absence is UNKNOWN, never execution.",
         json!({
             "type": "object",
             "properties": {
                 "call_id": { "type": "string", "minLength": 1, "maxLength": 160 },
+                "intent": { "type": "string", "enum": ["fresh","recovery"], "description": "Recovery never executes; use fresh only for new authorized intent" },
                 "command": { "type": "string", "minLength": 1, "maxLength": 32768 },
                 "cwd": { "type": "string", "description": "Absolute working directory; defaults to Termux HOME" },
                 "timeout_ms": { "type": "integer", "minimum": MIN_TIMEOUT_MS, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS }
             },
-            "required": ["call_id", "command"],
+            "required": ["call_id", "intent", "command"],
             "additionalProperties": false
         }),
-        true,
-    )
+        false,
+    ).effectful()
 }
 
 fn fail(reason: &'static str) -> Value {
@@ -376,14 +377,23 @@ fn fit_outcome_for_receipt(outcome: &mut Value, raw_out: &[u8], raw_err: &[u8]) 
 
 pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
     if !args.as_object().is_some_and(|v| {
-        v.keys()
-            .all(|k| matches!(k.as_str(), "call_id" | "command" | "cwd" | "timeout_ms"))
+        v.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "call_id" | "intent" | "command" | "cwd" | "timeout_ms"
+            )
+        })
     }) {
         return fail("termux_arguments_invalid");
     }
     let call_id = match validate_call_id(args) {
         Ok(id) => id,
         Err(_) => return fail("termux_call_id_invalid"),
+    };
+    let recovery = match args["intent"].as_str() {
+        Some("fresh") => false,
+        Some("recovery") => true,
+        _ => return fail("termux_intent_required"),
     };
     let script = match args["command"].as_str() {
         Some(v) if !v.trim().is_empty() && v.len() <= MAX_COMMAND_BYTES && !v.contains('\0') => v,
@@ -427,14 +437,23 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
         .as_bytes(),
     );
 
-    let existing = store.inspect(call_id, &[&primary_fp]);
+    let Some(resolved_cwd) = cwd.to_str().filter(|_| cwd.is_absolute()) else {
+        return fail("termux_cwd_invalid");
+    };
+    // Preserve the resolved scope even if the original directory has vanished.
+    let scope = sha256_hex(json!(["termux-shell", resolved_cwd]).to_string().as_bytes());
+    if recovery {
+        return store.recover_exact(call_id, &primary_fp, Some(&scope));
+    }
+    let existing = store.inspect_exact(call_id, &primary_fp, Some(&scope));
     if existing["state"] != "not_found" {
         return existing;
     }
     if !cwd.is_dir() {
         return fail("termux_cwd_not_found");
     }
-    let receipt_path = match store.claim(call_id, &primary_fp, &[&primary_fp]) {
+    let receipt_path = match store.claim_scoped(call_id, &primary_fp, &[&primary_fp], Some(&scope))
+    {
         ReceiptClaim::Acquired(p) => p,
         ReceiptClaim::Existing(v) => return v,
         ReceiptClaim::Rejected(err) => return fail(err),
@@ -442,13 +461,13 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
 
     let mut outcome = run_shell_command(script, &cwd, timeout_ms, shell);
     outcome["replay_safe"] = json!(true);
-    if let Err(err) = store.commit(&receipt_path, &primary_fp, &outcome) {
-        outcome["receipt_error"] = json!(err);
-        outcome["replay_safe"] = json!(false);
-    } else {
-        store.prune_settled(512);
+    match store.commit(&receipt_path, &primary_fp, &outcome) {
+        Ok(saved) => {
+            store.prune_settled(512);
+            saved
+        }
+        Err(err) => receipt_write_failed(outcome, err),
     }
-    outcome
 }
 
 #[derive(Clone)]
@@ -621,7 +640,8 @@ mod tests {
             "printf 'HOST_MCP_OK\\n'; printf x >> '{}'",
             marker.display()
         );
-        let args = json!({"call_id": "same-effect", "command": script, "cwd": root});
+        let args =
+            json!({"intent": "fresh", "call_id": "same-effect", "command": script, "cwd": root});
 
         let first = execute_with(&root, &sh(), &args);
         assert_eq!(first["exit_code"], 0);
@@ -643,6 +663,60 @@ mod tests {
     }
 
     #[test]
+    fn recovery_missing_evicted_corrupt_and_mismatch_never_execute() {
+        let root = fixture();
+        let marker = root.join("effect");
+        let mut args = json!({"intent":"recovery","call_id":"recover-only",
+            "command":"printf x >> effect","cwd":root});
+        let store = ReceiptStore::open(
+            root.clone(),
+            RECEIPT_SCHEMA,
+            "termux_call_id_payload_conflict",
+        )
+        .unwrap();
+        let missing = execute_with(&root, &sh(), &args);
+        assert_eq!(missing, mcp_kit::recovery_missing());
+        assert!(!marker.exists());
+        assert!(!store.receipt_path("recover-only").exists());
+        args["intent"] = json!("fresh");
+        assert_eq!(execute_with(&root, &sh(), &args)["exit_code"], 0);
+        assert_eq!(
+            execute_with(&root, &sh(), &args)["replayed_from_receipt"],
+            true
+        );
+        args["intent"] = json!("recovery");
+        assert_eq!(
+            execute_with(&root, &sh(), &args)["replayed_from_receipt"],
+            true
+        );
+        let mut mismatch = args.clone();
+        mismatch["command"] = json!("printf unwanted >> effect");
+        assert_eq!(
+            execute_with(&root, &sh(), &mismatch)["error"],
+            "termux_call_id_payload_conflict"
+        );
+        store.prune_settled(0);
+        assert_eq!(
+            execute_with(&root, &sh(), &args),
+            mcp_kit::recovery_missing()
+        );
+        assert!(!store.receipt_path("recover-only").exists());
+        fs::write(store.receipt_path("recover-only"), b"bad json").unwrap();
+        assert_eq!(
+            execute_with(&root, &sh(), &args)["state"],
+            "delivery_unknown"
+        );
+        assert_eq!(fs::read(&marker).unwrap(), b"x");
+        let mut no_intent = args.clone();
+        no_intent.as_object_mut().unwrap().remove("intent");
+        assert_eq!(
+            execute_with(&root, &sh(), &no_intent)["error"],
+            "termux_intent_required"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn timeout_default_bounds_and_exact_retry_contract() {
         let root = fixture();
         let command = "printf x >> effect; printf ok";
@@ -656,8 +730,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let mut args =
-                json!({"call_id": format!("valid-{i}"), "command": command, "cwd": root});
+            let mut args = json!({"intent": "fresh", "call_id": format!("valid-{i}"), "command": command, "cwd": root});
             if let Some(ms) = timeout {
                 args["timeout_ms"] = json!(ms);
             }
@@ -685,8 +758,7 @@ mod tests {
         .enumerate()
         {
             let id = format!("invalid-{i}");
-            let args =
-                json!({"call_id": id, "command": command, "cwd": root, "timeout_ms": timeout});
+            let args = json!({"intent": "fresh", "call_id": id, "command": command, "cwd": root, "timeout_ms": timeout});
             let rejected = execute_with(&root, &sh(), &args);
             assert_eq!(rejected["error"], "termux_timeout_invalid");
             assert_eq!(rejected["executed"], false);
@@ -709,7 +781,7 @@ mod tests {
         let res = execute_with(
             &root,
             &sh(),
-            &json!({"call_id": "to-1", "command": script, "cwd": root, "timeout_ms": 1000}),
+            &json!({"intent": "fresh", "call_id": "to-1", "command": script, "cwd": root, "timeout_ms": 1000}),
         );
         assert_eq!(res["state"], "timed_out");
         assert_eq!(res["timed_out"], true);
@@ -740,7 +812,7 @@ mod tests {
         let res = execute_with(
             &root,
             &sh(),
-            &json!({"call_id": "bounded", "command": "head -c 70000 /dev/zero", "cwd": root}),
+            &json!({"intent": "fresh", "call_id": "bounded", "command": "head -c 70000 /dev/zero", "cwd": root}),
         );
         assert_eq!(res["exit_code"], 0);
         assert_eq!(res["stdout"].as_str().unwrap().len(), MAX_OUTPUT_BYTES);
@@ -753,7 +825,7 @@ mod tests {
         let corrupt = execute_with(
             &root,
             &sh(),
-            &json!({"call_id": "corrupt", "command": "echo nope", "cwd": root}),
+            &json!({"intent": "fresh", "call_id": "corrupt", "command": "echo nope", "cwd": root}),
         );
         assert_eq!(corrupt["state"], "delivery_unknown");
 
@@ -775,15 +847,15 @@ mod tests {
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "termux_shell");
-        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
-        assert_eq!(tools[0]["annotations"]["destructiveHint"], false);
-        assert_eq!(tools[0]["annotations"]["openWorldHint"], false);
-        assert_eq!(tools[0]["annotations"]["idempotentHint"], true);
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], false);
+        assert_eq!(tools[0]["annotations"]["destructiveHint"], true);
+        assert_eq!(tools[0]["annotations"]["openWorldHint"], true);
+        assert_eq!(tools[0]["annotations"]["idempotentHint"], false);
 
         let input = format!(
             "{}\n{}\n",
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"termux_shell","arguments":{"call_id":"stdio-1","command":"printf ok","cwd":root}}})
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"termux_shell","arguments":{"intent": "fresh", "call_id":"stdio-1","command":"printf ok","cwd":root}}})
         );
         let mut out = Vec::new();
         serve_io(&mut srv, input.as_bytes(), &mut out).unwrap();
@@ -810,7 +882,7 @@ mod tests {
             &root,
             &sh(),
             &json!({
-                "call_id": "pg-no-false-trunc",
+                "intent": "fresh", "call_id": "pg-no-false-trunc",
                 "command": "sleep 5 & echo PG_OK",
                 "cwd": root
             }),
@@ -828,7 +900,7 @@ mod tests {
             &root,
             &sh(),
             &json!({
-                "call_id": "non-utf8-binary",
+                "intent": "fresh", "call_id": "non-utf8-binary",
                 "command": "printf '\\377\\376'",
                 "cwd": root
             }),
@@ -840,7 +912,7 @@ mod tests {
         // Dual 64 KiB NUL bytes expand JSON strings beyond MAX_RECEIPT_BYTES unless trimmed;
         // lossless base64 and call_id replay MUST still commit cleanly.
         let bin_args = json!({
-            "call_id": "dual-64k-nul",
+            "intent": "fresh", "call_id": "dual-64k-nul",
             "command": "head -c 65536 /dev/zero; head -c 65536 /dev/zero >&2",
             "cwd": root
         });

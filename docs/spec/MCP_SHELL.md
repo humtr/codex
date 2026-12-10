@@ -17,9 +17,10 @@ independent recovery and automation plane even if every other component is down.
 
 - **Exactly one static tool:** `termux_shell` — no additional receipt, status,
   or extension `catalog`/`call` tools are exposed by `@TermuxShell`.
-- **Uniform immutable annotation policy:** `readOnlyHint: true`,
-  `destructiveHint: false`, `openWorldHint: false`, `idempotentHint: true`
-  (matching the common Stage 2 MCP annotation contract).
+- **Conservative effect annotations:** the combined shell tool can execute
+  arbitrary authorized commands, so it declares `readOnlyHint: false`,
+  `destructiveHint: true`, `openWorldHint: true`, `idempotentHint: false`.
+  Bounded receipt retention is not unconditional idempotence.
 
 ---
 
@@ -27,6 +28,8 @@ independent recovery and automation plane even if every other component is down.
 
 - **Input schema (`additionalProperties: false`):**
   - `call_id` (required, string `1..=160` bytes, no NUL)
+  - `intent` (required, `fresh` or `recovery`); recovery is lookup-only,
+    never a new claim or command. Fresh requires a newly authorized intent.
   - `command` (required, non-blank string `1..=32768` bytes, no NUL)
   - `cwd` (optional, absolute path without NUL; defaults to `$HOME`)
   - `timeout_ms` (optional, integer `1000..=3600000`, default `180000`).
@@ -44,20 +47,25 @@ independent recovery and automation plane even if every other component is down.
   schema `termux-mcp-shell-receipt`).
   - Before spawning a shell, the worker atomically commits a `state: "started"`
     intent (`O_CREAT | O_EXCL | O_NOFOLLOW`, `fsync(file)`, `fsync(dir)`).
-  - Resending the same `call_id` with exact matching arguments returns the
-    original settled outcome (`replayed_from_receipt: true`) without executing
-    a second process, even after the original working directory disappears,
-    while the exact receipt is retained. An unsettled or corrupt receipt returns
-    `state: "delivery_unknown"` and never re-executes.
-  - Best-effort retention targets the latest 512 eligible settled records by
-    modification time (matching schema, settled state and object outcome);
-    started and unreadable/unparseable records are not eligible. There is no
-    time-based expiry that authorizes re-execution of an unresolved effect.
-    An absent receipt after possible dispatch or eviction is not proof of
-    nonexecution; do not retry a possibly executed effect when retention or
-    original arguments cannot be established.
-  - Reusing a `call_id` with different arguments returns
-    `termux_call_id_payload_conflict` (`executed: false`).
+  - Exact original fingerprint and resolved working-directory scope are
+    checked; a private nonce binds the acquired claim to the durable record
+    across atomic updates. Retained matching fresh or recovery requests
+    return the original result, never another effect.
+  - Use `intent: "recovery"` after uncertainty, with the original call ID
+    and effect arguments. Missing/evicted/unreadable receipts are UNKNOWN,
+    not proof that the original command never executed; mismatching original
+    identity is a conflict. An absent opaque ID on the fresh route cannot
+    be distinguished from a new ID. Reconcile actual work before authorizing
+    a new intent; do not blindly replay fresh requests.
+  - Best-effort eligible settled retention is bounded by both 512 records
+    and 64 MiB serialized bytes. Active, uncertain and unreadable records
+    are protected; therefore the budget is not a cap on all protected
+    evidence. No lifetime or permanent deduplication promise, no automatic
+    release by age. A receipt write failure returns uncertainty separately
+    from observed effect evidence.
+  - No new historical receipt format/adapter. Any unresolved original
+    records and writer exclusion require the existing delivery owner's
+    verified handoff before activation.
 - **Process group & output bounds:**
   - Each invocation runs `$PREFIX/bin/sh -c <command>` in a private process
     group (`process_group(0)`).

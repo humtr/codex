@@ -584,10 +584,14 @@ fn legacy_settlement_requires_original_proof_before_replay_or_pruning() {
         .as_bytes(),
     );
     let path = store.receipt_path("legacy-origin");
-    assert!(store.write_intent(&path, &fingerprint).unwrap());
+    let mcp_kit::ReceiptClaim::Acquired(original) =
+        store.claim("legacy-origin", &fingerprint, &[&fingerprint])
+    else {
+        panic!("fixture claim failed");
+    };
     store
         .commit(
-            &path,
+            &original,
             &fingerprint,
             &json!({"state":"error","http_status":503,"assistant_text":"UNPROVED"}),
         )
