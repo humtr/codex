@@ -11,7 +11,7 @@ const DRIVER_SRC = fs.readFileSync(
   "utf8"
 );
 
-function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, monotonic = now, afterBackendCall = () => {}, admissionBehavior, startupBehavior, ignoreAdmission = false, deferredAdmission = false, preserveOmission = false, electron = false, nativeIdentity, nativeGuard } = {}) {
+function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, monotonic = now, afterBackendCall = () => {}, admissionBehavior, startupBehavior, ignoreAdmission = false, deferredAdmission = false, preserveOmission = false, electron = false, nativeIdentity, nativeGuard, timers } = {}) {
   const startCalls = [];
   const cancelCalls = [];
   const stopCalls = [];
@@ -162,8 +162,8 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
         },
       };
     },
-    setTimeout: (fn, ms) => setTimeout(fn, ms >= 30000 ? ms : Math.min(ms || 0, 50)),
-    clearTimeout,
+    setTimeout: timers?.setTimeout ?? ((fn, ms) => setTimeout(fn, ms >= 30000 ? ms : Math.min(ms || 0, 50))),
+    clearTimeout: timers?.clearTimeout ?? clearTimeout,
     AbortController, performance: {now:monotonic},
     Intl,
     URL,
@@ -7364,25 +7364,46 @@ test("cancelled exact native model control",async()=>{
 
 // Two consumers share the same in-flight graph read. Stopping the send must
 // not cancel a genuine independent reader or start a picker for the stopped lane.
-test("R2 shared graph reader survives stopped lane",async()=>{
-  let release,entered;
-  const waiting=new Promise(r=>release=r),started=new Promise(r=>entered=r);
-  const paths=[];
-  const env=createMockEnv({electron:true,preserveOmission:true,now:()=>100000,
-    nativeIdentity:()=>({id:"account-a",userId:"display-a"}),nativeGuard:()=>"account-a",
-    afterBackendCall:url=>{paths.push(url);if(url.includes("/conversation/"))entered();},
-    apiMap:{"GET /backend-api/conversation/stage2-chat":{status:200,body:b3Graph(),wait:waiting},
-      ["GET "+b3ModelsProject]:{status:200,body:stage2Catalog}}});
-  const send=env.driver.sendMessage({chat_id:"stage2-chat",lane_id:"cancel-shared",expected_account_id:"account-a",model:"z-older",prompt:"fixture",wait_ms:1000});
-  await started;
-  const other=env.driver.readChat({chat_id:"stage2-chat",expected_account_id:"account-a"});
-  await new Promise(r=>setImmediate(r));
-  assert.equal((await env.driver.stopGeneration({lane_id:"cancel-shared"})).state,"rejected");
-  release();
-  assert.equal((await send).state,"rejected");
-  assert.equal((await other).state,"ok");
-  assert.deepEqual(paths,["/backend-api/conversation/stage2-chat"]);
-  assert.equal(env.startCalls.length,0);
+test("R2 shared graph reader survives stopped lane", {timeout:5000}, async t=>{
+  // Keep the real nominal deadline; only this fixture's clock advances on
+  // explicit ticks. Scheduler latency cannot manufacture a fetch timeout.
+  t.mock.timers.enable({apis:["setTimeout"]});
+  for (const expire of [false,true]) {
+    let release,entered,mono=100000,readDone=false;
+    const waiting=new Promise(r=>release=r),started=new Promise(r=>entered=r);
+    const paths=[];
+    const advance=ms=>{mono+=ms;t.mock.timers.tick(ms);};
+    const env=createMockEnv({electron:true,preserveOmission:true,now:()=>100000,monotonic:()=>mono,
+      timers:{setTimeout,clearTimeout},
+      nativeIdentity:()=>({id:"account-a",userId:"display-a"}),nativeGuard:()=>"account-a",
+      afterBackendCall:url=>{paths.push(url);if(url.includes("/conversation/"))entered();},
+      apiMap:{"GET /backend-api/conversation/stage2-chat":{status:200,body:b3Graph(),wait:waiting},
+        ["GET "+b3ModelsProject]:{status:200,body:stage2Catalog}}});
+    const send=env.driver.sendMessage({chat_id:"stage2-chat",lane_id:"cancel-shared",expected_account_id:"account-a",model:"z-older",prompt:"fixture",wait_ms:1000});
+    await started;
+    const other=env.driver.readChat({chat_id:"stage2-chat",expected_account_id:"account-a"}).then(r=>{readDone=true;return r;});
+    // Drain the synchronous fixture identity/read-join microtasks before
+    // stopping either consumer or moving the logical deadline.
+    await new Promise(r=>setImmediate(r));
+    advance(14999);
+    await new Promise(r=>setImmediate(r));
+    assert.equal(readDone,false);
+    if (expire) {
+      advance(1);
+      const result=await other;
+      assert.equal(result.state,"error");
+      assert.equal(result.error,"app_host_fetch_failed");
+      assert.equal(result.detail,"app_host_fetch_timeout");
+      // Once the deadline has fired, the original may already reject.
+    } else {
+      assert.equal((await env.driver.stopGeneration({lane_id:"cancel-shared"})).state,"rejected");
+    }
+    release();
+    assert.equal((await send).state,"rejected");
+    if (!expire) assert.equal((await other).state,"ok");
+    assert.deepEqual(paths,["/backend-api/conversation/stage2-chat"]);
+    assert.equal(env.startCalls.length,0);
+  }
 });
 
 test("R3 utility quoted history preserves native roles, parts, anchor and one start", async () => {
