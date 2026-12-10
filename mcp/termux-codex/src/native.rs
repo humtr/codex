@@ -3,6 +3,7 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod pinned_read;
 use serde_json::{json, Map, Value};
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -222,6 +223,17 @@ pub(crate) trait Authority: Send + Sync {
     fn backend(&self) -> Option<(&'static str, u64)> {
         None
     }
+    fn catalog_reference(&self) -> Option<&str> {
+        None
+    }
+    fn invoke_text(
+        &self,
+        _: Action,
+        _: Map<String, Value>,
+        _: &Caller<'_>,
+    ) -> Result<Value, &'static str> {
+        Err("UTF-8 presentation is not supported by this authority; omit format for Base64")
+    }
     fn admit(
         &self,
         action: Action,
@@ -262,26 +274,35 @@ impl Candidate {
         match (
             std::env::var_os("TERMUX_CODEX_PINNED_READ_ROOT"),
             std::env::var_os("TERMUX_CODEX_PINNED_READ_NAME"),
+            std::env::var_os("TERMUX_CODEX_PINNED_READ_REFERENCE"),
         ) {
-            (None, None) => Ok(Self::closed(mode)),
-            (Some(root), Some(name)) if mode == Mode::ProdCurated => {
-                Self::pinned(mode, scope, Path::new(&root), Path::new(&name))
+            (None, None, None) => Ok(Self::closed(mode)),
+            (Some(root), Some(name), reference) if mode == Mode::ProdCurated => {
+                Self::pinned(mode, scope, Path::new(&root), Path::new(&name), reference.as_deref())
             }
-            _ => Err("configure both pinned-read settings in prod-curated mode, or neither".into()),
+            _ => Err("configure both pinned-read settings in prod-curated mode, or neither; a reference alone never approves a file".into()),
         }
     }
 
-    fn pinned(mode: Mode, scope: PathBuf, root: &Path, name: &Path) -> Result<Self, String> {
+    fn pinned(
+        mode: Mode,
+        scope: PathBuf,
+        root: &Path,
+        name: &Path,
+        reference: Option<&OsStr>,
+    ) -> Result<Self, String> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             Ok(Self {
                 mode,
-                authority: Some(Arc::new(pinned_read::PinnedRead::open(scope, root, name)?)),
+                authority: Some(Arc::new(pinned_read::PinnedRead::open(
+                    scope, root, name, reference,
+                )?)),
             })
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
-            let _ = (mode, scope, root, name);
+            let _ = (mode, scope, root, name, reference);
             Err("pinned read requires Linux or Android openat2".into())
         }
     }
@@ -302,6 +323,9 @@ impl Candidate {
             if let Some((backend, max_bytes)) = authority.backend() {
                 entry["backend"] = json!(backend);
                 entry["maxBytes"] = json!(max_bytes);
+            }
+            if let Some(reference) = authority.catalog_reference() {
+                entry["reference"] = json!({"path":reference});
             }
             Some(entry)
         })

@@ -112,13 +112,14 @@ fn static_tools() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "codex_call",
-            "Invoke an allowlisted extension action discovered via codex_catalog. Existing mutating actions require call_id and intent=fresh or recovery. Read-only actions accept neither. Recovery never dispatches an effect. Validation failures return the exact expected JSON schema.",
+            r#"Read an approved Termux file when codex_catalog lists fs/readFile: use action="fs/readFile" with arguments={"path":"<approved reference>"}. No Shell, model turn, or read receipt; omit call_id and intent. Optional format="text" returns UTF-8 (default Base64). For other actions see codex_catalog. Effects require call_id and intent=fresh or recovery; recovery never dispatches. Validation errors include the expected schema."#,
             json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "profile": { "type": "string" },
                     "arguments": { "type": "object" },
+                    "format": { "type":"string","enum":["base64","text"],"description":"Optional MCP presentation for fs/readFile only; not part of the official arguments." },
                     "call_id": { "type":"string","minLength":1,"maxLength":160 },
                     "intent": { "type":"string","enum":["fresh","recovery"] }
                 },
@@ -2104,12 +2105,25 @@ impl CodexMcpServer {
                 "original_call_id",
                 "intent",
             ]
+        } else if action == native::Action::ReadFile {
+            &["action", "arguments", "profile", "format"]
         } else {
             &["action", "arguments", "profile"]
         };
         if let Err(e) = check_allowed_keys(obj, keys) {
             return reject_payload("codex_native_arguments_invalid", e);
         }
+        let text = match obj.get("format") {
+            None => false,
+            Some(Value::String(v)) if v == "base64" => false,
+            Some(Value::String(v)) if v == "text" => true,
+            _ => {
+                return reject_payload(
+                    "codex_native_arguments_invalid",
+                    "fs/readFile format must be base64 or text",
+                )
+            }
+        };
         let profile = match optional_nonempty_str(obj, "profile") {
             Ok(profile) => profile,
             Err(e) => return reject_payload("codex_profile_invalid", e),
@@ -2171,14 +2185,29 @@ impl CodexMcpServer {
             if let Err(e) = authority.admit(action, &params, &caller) {
                 return reject_payload("codex_native_authority_denied", e);
             }
-            return match authority.invoke(action, params, &caller) {
-                Ok(data) => match check_bounded_response(&data, "native read") {
-                    Ok(()) => (
-                        json!({"state":"ok","action":action.name(),"data":data}),
-                        false,
-                    ),
-                    Err(e) => e,
-                },
+            let data = if text {
+                authority.invoke_text(action, params, &caller)
+            } else {
+                authority.invoke(action, params, &caller)
+            };
+            return match data {
+                Ok(data) => {
+                    if !text {
+                        if let Err(e) = check_bounded_response(&data, "native read") {
+                            return e;
+                        }
+                    }
+                    let outcome = json!({"state":"ok","action":action.name(),"data":data});
+                    if text {
+                        // Check the actual MCP double-escaped response, not raw UTF-8.
+                        // The client supplies the request ID; it is not file output.
+                        let envelope = mcp_kit::tool_result_response(Value::Null, &outcome, false);
+                        if let Err(e) = check_bounded_response(&envelope, "native UTF-8 read") {
+                            return e;
+                        }
+                    }
+                    (outcome, false)
+                }
                 Err(e) => err_payload("codex_native_read_failed", e),
             };
         };

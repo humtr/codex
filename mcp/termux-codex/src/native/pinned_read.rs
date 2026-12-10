@@ -1,7 +1,7 @@
 //! One explicitly approved file, retained by the worker which actually reads it.
 use super::{Action, Authority, Caller};
 use serde_json::{json, Map, Value};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -54,12 +54,35 @@ fn openat2(dir: RawFd, path: &Path, flags: libc::c_int, resolve: u64) -> io::Res
 pub(crate) struct PinnedRead {
     scope: PathBuf,
     label: String,
+    reference: Option<String>,
     file: File,
     uid: u32,
 }
 
 impl PinnedRead {
-    pub(crate) fn open(scope: PathBuf, workspace: &Path, name: &Path) -> Result<Self, String> {
+    pub(crate) fn open(
+        scope: PathBuf,
+        workspace: &Path,
+        name: &Path,
+        disclosure: Option<&OsStr>,
+    ) -> Result<Self, String> {
+        // Only an explicitly approved non-sensitive label, never the actual path.
+        // The reserved absolute form keeps the official "path" argument schema.
+        let reference = disclosure
+            .map(|s| {
+                s.to_str()
+                    .filter(|name| {
+                        !name.is_empty()
+                            && name.len() <= 48
+                            && name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    })
+                    .map(|name| format!("/__termux_codex_pinned__/{name}"))
+                    .ok_or("pinned read reference must be a non-sensitive alphanumeric label")
+            })
+            .transpose()?;
+
         if !scope.is_absolute()
             || !workspace.is_absolute()
             || !workspace
@@ -108,6 +131,7 @@ impl PinnedRead {
         let this = Self {
             scope,
             label,
+            reference,
             file,
             uid,
         };
@@ -166,6 +190,25 @@ impl Authority for PinnedRead {
         Some(("local_pinned_file", MAX_BYTES))
     }
 
+    fn catalog_reference(&self) -> Option<&str> {
+        let reference = self.reference.as_deref()?;
+        self.metadata().ok()?;
+        Some(reference)
+    }
+
+    fn invoke_text(
+        &self,
+        action: Action,
+        params: Map<String, Value>,
+        caller: &Caller<'_>,
+    ) -> Result<Value, &'static str> {
+        self.admit(action, &params, caller)?;
+        let bytes = self.read()?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| "approved file is not UTF-8; omit format or use format=base64")?;
+        Ok(json!({"text":text}))
+    }
+
     fn admit(
         &self,
         action: Action,
@@ -176,7 +219,9 @@ impl Authority for PinnedRead {
             || caller.scope != self.scope
             || caller.call_id.is_some()
             || caller.original_call_id.is_some()
-            || params["path"].as_str() != Some(&self.label)
+            || !params["path"]
+                .as_str()
+                .is_some_and(|path| path == self.label || self.reference.as_deref() == Some(path))
         {
             return Err("only the startup-approved file and profile can be read");
         }
