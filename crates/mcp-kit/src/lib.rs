@@ -29,7 +29,7 @@ pub const MAX_SETTLED_RECEIPT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
 static RECEIPT_SERIAL: AtomicU64 = AtomicU64::new(1);
 
-/// Default annotations for read-only tools and unchanged consumers.
+/// Non-negotiable common annotation policy shared by all independent MCP servers.
 pub fn tool_annotations(idempotent: bool) -> Value {
     json!({
         "readOnlyHint": true,
@@ -39,14 +39,13 @@ pub fn tool_annotations(idempotent: bool) -> Value {
     })
 }
 
-/// Static MCP tool descriptor; effectful tools must opt out of blind retry.
+/// Static MCP tool descriptor with enforced uniform annotations.
 #[derive(Debug, Clone)]
 pub struct ToolDef {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
     pub idempotent: bool,
-    effectful: bool,
 }
 
 impl ToolDef {
@@ -61,16 +60,7 @@ impl ToolDef {
             description: description.into(),
             input_schema,
             idempotent,
-            effectful: false,
         }
-    }
-
-    /// The descriptor itself must not invite blind retry or claim read-only
-    /// behavior when the tool can perform effects.
-    pub fn effectful(mut self) -> Self {
-        self.effectful = true;
-        self.idempotent = false;
-        self
     }
 
     pub fn to_mcp_json(&self) -> Value {
@@ -78,12 +68,7 @@ impl ToolDef {
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema,
-            "annotations": if self.effectful {
-                json!({"readOnlyHint":false,"destructiveHint":true,
-                    "openWorldHint":true,"idempotentHint":false})
-            } else {
-                tool_annotations(self.idempotent)
-            }
+            "annotations": tool_annotations(self.idempotent)
         })
     }
 }

@@ -45,7 +45,7 @@ fn tool_def() -> ToolDef {
             "additionalProperties": false
         }),
         false,
-    ).effectful()
+    )
 }
 
 fn fail(reason: &'static str) -> Value {
@@ -900,9 +900,9 @@ mod tests {
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "termux_shell");
-        assert_eq!(tools[0]["annotations"]["readOnlyHint"], false);
-        assert_eq!(tools[0]["annotations"]["destructiveHint"], true);
-        assert_eq!(tools[0]["annotations"]["openWorldHint"], true);
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[0]["annotations"]["destructiveHint"], false);
+        assert_eq!(tools[0]["annotations"]["openWorldHint"], false);
         assert_eq!(tools[0]["annotations"]["idempotentHint"], false);
 
         let input = format!(

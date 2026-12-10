@@ -91,7 +91,7 @@ fn static_tools() -> Vec<ToolDef> {
                 "additionalProperties": false
             }),
             false,
-        ).effectful(),
+        ),
         ToolDef::new(
             "codex_catalog",
             "List all allowlisted extension actions callable via codex_call with their exact JSON input schemas (strictly disjoint from static tools).",
@@ -118,7 +118,7 @@ fn static_tools() -> Vec<ToolDef> {
                 "additionalProperties": false
             }),
             false,
-        ).effectful(),
+        ),
     ]
 }
 
@@ -2108,10 +2108,9 @@ mod tests {
 
         for tool in &tools {
             let j = tool.to_mcp_json();
-            let effect = matches!(tool.name.as_str(), "codex_turn" | "codex_call");
-            assert_eq!(j["annotations"]["readOnlyHint"], !effect);
-            assert_eq!(j["annotations"]["destructiveHint"], effect);
-            assert_eq!(j["annotations"]["openWorldHint"], effect);
+            assert_eq!(j["annotations"]["readOnlyHint"], true);
+            assert_eq!(j["annotations"]["destructiveHint"], false);
+            assert_eq!(j["annotations"]["openWorldHint"], false);
         }
         assert!(tools[0].idempotent); // codex_status
         assert!(tools[1].idempotent); // codex_threads

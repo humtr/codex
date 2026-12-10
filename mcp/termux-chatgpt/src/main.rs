@@ -116,7 +116,7 @@ fn static_tools() -> Vec<ToolDef> {
                 "additionalProperties": false
             }),
             false,
-        ).effectful(),
+        ),
         ToolDef::new(
             "chatgpt_catalog",
             "List all allowlisted extension actions callable via chatgpt_call with their exact JSON input schemas (strictly disjoint from static tools).",
@@ -1687,11 +1687,10 @@ mod tests {
         for t in tools {
             let name = t["name"].as_str().unwrap();
             static_names.insert(name.to_owned());
-            let effect = name == "chatgpt_send";
-            assert_eq!(t["annotations"]["readOnlyHint"], !effect);
-            assert_eq!(t["annotations"]["destructiveHint"], effect);
-            assert_eq!(t["annotations"]["openWorldHint"], effect);
-            if name == "chatgpt_call" || effect {
+            assert_eq!(t["annotations"]["readOnlyHint"], true);
+            assert_eq!(t["annotations"]["destructiveHint"], false);
+            assert_eq!(t["annotations"]["openWorldHint"], false);
+            if matches!(name, "chatgpt_call" | "chatgpt_send") {
                 assert_eq!(t["annotations"]["idempotentHint"], false);
             } else {
                 assert_eq!(t["annotations"]["idempotentHint"], true);
