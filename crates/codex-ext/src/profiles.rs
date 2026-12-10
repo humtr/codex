@@ -197,6 +197,19 @@ pub fn effective_current_profile(paths: &ExtPaths) -> Result<String, String> {
     Ok(read_default_profile(paths)?.unwrap_or_else(|| "default".to_owned()))
 }
 
+pub fn resolve_current_target(paths: &ExtPaths) -> Result<ProfileTarget, String> {
+    let Some(home) = env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) else {
+        return resolve_default_target(paths);
+    };
+    let home = Path::new(&home);
+    let target = resolve_profile(paths, &profile_name_for_codex_home(paths, home))
+        .map_err(|_| "current CODEX_HOME is not a verified managed profile".to_owned())?;
+    if target.codex_home(paths) != home {
+        return Err("current CODEX_HOME does not match the managed profile home".to_owned());
+    }
+    Ok(target)
+}
+
 pub fn is_daemon_running(paths: &ExtPaths, target: &ProfileTarget) -> (String, Option<u32>) {
     let home = target.codex_home(paths);
     let sock = home.join("app-server-control/app-server-control.sock");
