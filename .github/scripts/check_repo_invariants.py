@@ -4,11 +4,11 @@
 Replaces unstructured prose rules from AGENTS.md, SPEC.md, ARCHITECTURE.md, and
 docs/spec/* with deterministic CI checks:
   1. Standalone Wrapper workspace scope & libc-only dependency boundary.
-  2. Stage 2 independent workspaces & 3-MCP fault-isolation dependency graph.
-  3. Wrapper runtime prohibitions (zero Stage 2 coupling, zero bwrap, FD 34 base config).
+  2. companion independent workspaces & 3-MCP fault-isolation dependency graph.
+  3. Wrapper runtime prohibitions (zero companion coupling, zero bwrap, FD 34 base config).
   4. Zero hardcoded user-account home paths in production code.
   5. Retired paths/architectures permanently fenced (contrib/codex-account, local-tools, DDPE).
-  6. Runtime Stage 2 XDG namespace hygiene (no ~/.cache runtime state).
+  6. Runtime companion XDG namespace hygiene (no ~/.cache runtime state).
   7. Repository hygiene (no committed HANDOFF.md; release-bundled README.md & SPEC.md present).
 """
 from __future__ import annotations
@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WRAPPER_WORKSPACE_MEMBERS = ["crates/wrapper", "crates/release-builder"]
 WRAPPER_LOCK_PACKAGES = ["codex", "codex-release-builder", "libc"]
 
-STAGE2_WORKSPACES = (
+COMPANION_WORKSPACES = (
     "crates/codex-daemon-client",
     "crates/codex-ext",
     "crates/mcp-kit",
@@ -61,7 +61,7 @@ HARDCODED_HOME = re.compile(
 RETIRED_ARCHITECTURE = re.compile(
     r"contrib/codex-account|\b(?:local_function_names|local_function_signatures|DDPE|shared_server|update-index-base|asset-map\.json)\b"
 )
-STAGE2_RUNTIME_CACHE = re.compile(r"['\"][^'\"]*\.cache/codex|XDG_CACHE_HOME")
+COMPANION_RUNTIME_CACHE = re.compile(r"['\"][^'\"]*\.cache/codex|XDG_CACHE_HOME")
 
 AGENTS_MAX_BYTES = 1024
 HYGIENE_SUFFIXES = (".rs", ".py", ".sh", ".yml", ".md")
@@ -129,20 +129,20 @@ def check_workspaces(root: Path, tracked: set[str]) -> list[str]:
             if dep.kind != "dependencies" or dep.package not in required:
                 errors.append(f"{rel}: unexpected {dep.kind} entry {dep.package!r}")
 
-    for ws_dir in STAGE2_WORKSPACES:
+    for ws_dir in COMPANION_WORKSPACES:
         manifest_rel = f"{ws_dir}/Cargo.toml"
         lock_rel = f"{ws_dir}/Cargo.lock"
         if manifest_rel not in tracked:
-            errors.append(f"{manifest_rel}: missing tracked Stage 2 Cargo.toml")
+            errors.append(f"{manifest_rel}: missing tracked companion Cargo.toml")
             continue
         if lock_rel not in tracked:
-            errors.append(f"{lock_rel}: missing tracked independent Stage 2 Cargo.lock")
+            errors.append(f"{lock_rel}: missing tracked independent companion Cargo.lock")
         cargo = tomllib.loads((root / manifest_rel).read_text())
         if "workspace" not in cargo:
-            errors.append(f"{manifest_rel}: Stage 2 crate must declare its own [workspace]")
+            errors.append(f"{manifest_rel}: companion crate must declare its own [workspace]")
         for dep in dependencies(root / manifest_rel, root):
             if dep.package in ("codex", "codex-release-builder"):
-                errors.append(f"{manifest_rel}: Stage 2 crate must not depend on wrapper crate {dep.package}")
+                errors.append(f"{manifest_rel}: companion crate must not depend on wrapper crate {dep.package}")
 
     return errors
 
@@ -246,8 +246,8 @@ def check_source_rules(root: Path, tracked: set[str]) -> list[str]:
             "host/",
             "scripts/runit_service.py",
         )):
-            for hit in STAGE2_RUNTIME_CACHE.findall(code_only):
-                errors.append(f"{rel}: Stage 2 runtime must not store state under ~/.cache ('{hit}')")
+            for hit in COMPANION_RUNTIME_CACHE.findall(code_only):
+                errors.append(f"{rel}: companion runtime must not store state under ~/.cache ('{hit}')")
 
     return errors
 
@@ -269,7 +269,7 @@ def main() -> int:
         return 1
     print(
         f"Repository invariants passed: {len(ALLOWED_CROSS_EDGES)} component boundaries, "
-        f"{len(STAGE2_WORKSPACES)} isolated Stage 2 workspaces, wrapper libc-only & source guards."
+        f"{len(COMPANION_WORKSPACES)} isolated companion workspaces, wrapper libc-only & source guards."
     )
     return 0
 

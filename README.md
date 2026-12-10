@@ -1,6 +1,6 @@
 # Codex for Termux
 
-Standalone Termux compatibility Wrapper for official upstream OpenAI Codex CLI on Android AArch64 (`aarch64-linux-android`, API 24+), plus decoupled optional Stage 2 companions (`codex-ext`/`cdx`, `chatgpt-provider`, independent MCP workers, `tunnel-client`).
+Termux Wrapper for official upstream OpenAI Codex CLI on Android AArch64 (`aarch64-linux-android`, API 24+), plus optional Companion Components (`codex-ext`/`cdx`, `chatgpt-provider`, independent MCP workers, `tunnel-client`).
 
 ## Requirements
 
@@ -35,6 +35,8 @@ codex doctor                          # Upstream diagnostics
 ```
 
 ## Local Development & Verification
+
+The root `cargo test --workspace` checks only the Termux Wrapper and release-builder; use the changed Companion Component’s existing CI commands for its checks.
 
 ```sh
 cargo fmt --check

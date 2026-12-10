@@ -83,7 +83,7 @@ def main():
         "install.sh": "wrapper contract",
         "scripts/runit_service.py": "tunnel contract",
         ".github/scripts/release_sign.py": "contract",
-        ".github/scripts/publish_stage2_release.py": "contract",
+        ".github/scripts/publish_companion_release.py": "contract",
         ".github/scripts/check_component_archive.py": "contract",
         ".github/scripts/cargo_dependencies.py": "contract",
         "release/release-public-key.pem": "wrapper contract",

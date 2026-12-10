@@ -39,7 +39,7 @@ def seed_valid_repo(root: Path) -> set[str]:
         "crates/loopback_http.rs": "pub fn ok() {}\n",
         "providers/chatgpt/src/chatgpt_control.rs": "pub fn ok() {}\n",
     }
-    for ws in inv.STAGE2_WORKSPACES:
+    for ws in inv.COMPANION_WORKSPACES:
         files[f"{ws}/Cargo.toml"] = f'[workspace]\nmembers = ["."]\n[package]\nname = "{Path(ws).name}"\n'
         files[f"{ws}/Cargo.lock"] = '[[package]]\nname = "demo"\n'
     for rel, text in files.items():
@@ -123,7 +123,7 @@ class RepoInvariantsTests(unittest.TestCase):
                     f.write('\n[target.aarch64-linux-android.dependencies]\nextra = { package = "serde", version = "1" }\n')
                 self.assertTrue(any(comp in e and "serde" in e for e in inv.check_workspaces(root, tracked)))
 
-    def test_rejects_wrapper_bwrap_or_stage2_reference(self) -> None:
+    def test_rejects_wrapper_bwrap_or_companion_reference(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tracked = seed_valid_repo(root)
@@ -155,7 +155,7 @@ class RepoInvariantsTests(unittest.TestCase):
             self.assertTrue(any("local_function_names" in e for e in errs), errs)
             self.assertTrue(any("contrib/codex-account" in e for e in errs), errs)
 
-    def test_rejects_stage2_cache_state_and_committed_handoff(self) -> None:
+    def test_rejects_companion_cache_state_and_committed_handoff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tracked = seed_valid_repo(root)

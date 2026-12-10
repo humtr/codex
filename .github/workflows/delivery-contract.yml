@@ -10,8 +10,8 @@ on:
       - 'release/release-public-key.pem'
       - '.github/scripts/release_sign.py'
       - '.github/scripts/test_release_sign.py'
-      - '.github/scripts/publish_stage2_release.py'
-      - '.github/scripts/test_publish_stage2_release.py'
+      - '.github/scripts/publish_companion_release.py'
+      - '.github/scripts/test_publish_companion_release.py'
       - '.github/scripts/publish_wrapper_release.py'
       - '.github/scripts/test_publish_wrapper_release.py'
       - '.github/scripts/check_component_archive.py'
@@ -28,8 +28,8 @@ on:
       - 'release/release-public-key.pem'
       - '.github/scripts/release_sign.py'
       - '.github/scripts/test_release_sign.py'
-      - '.github/scripts/publish_stage2_release.py'
-      - '.github/scripts/test_publish_stage2_release.py'
+      - '.github/scripts/publish_companion_release.py'
+      - '.github/scripts/test_publish_companion_release.py'
       - '.github/scripts/publish_wrapper_release.py'
       - '.github/scripts/test_publish_wrapper_release.py'
       - '.github/scripts/check_component_archive.py'
@@ -56,7 +56,7 @@ jobs:
           shellcheck install.sh
           python3 .github/scripts/test_release_sign.py
           python3 .github/scripts/test_publish_wrapper_release.py
-          python3 .github/scripts/test_publish_stage2_release.py
+          python3 .github/scripts/test_publish_companion_release.py
           python3 .github/scripts/check_delivery_paths.py
       - name: Shared signed installer and supervisor fixture checks
         shell: bash

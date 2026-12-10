@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for fail-closed Stage 2 release publication guards."""
+"""Unit tests for fail-closed Companion Component release publication guards."""
 import importlib.util
 import hashlib
 import json
@@ -18,7 +18,7 @@ def _load(name: str):
     return mod
 
 
-pub_mod = _load("publish_stage2_release")
+pub_mod = _load("publish_companion_release")
 rs_mod = _load("release_sign")
 
 
@@ -29,7 +29,7 @@ class FakeProc:
         self.stderr = stderr
 
 
-class Stage2ReleasePublishTests(unittest.TestCase):
+class CompanionReleasePublishTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="stage2-pub-test-")
         self.addCleanup(self.tmp.cleanup)
@@ -56,8 +56,8 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                 (target, target, ["termux-codex-mcp-aarch64-linux-android.tar.gz"]),
                 (target, target, [archive, archive]),
                 ("foreign", "foreign", ["foreign-aarch64-linux-android.tar.gz"])):
-            with self.subTest(tag=tag, archives=archives), self.assertRaises(pub_mod.Stage2PublicationError):
-                pub_mod.Stage2Publisher(
+            with self.subTest(tag=tag, archives=archives), self.assertRaises(pub_mod.CompanionPublicationError):
+                pub_mod.CompanionPublisher(
                     repo="owner/repo", tag=tag, component=component,
                     source_sha=self.sha_new, dist=self.dist, tarballs=archives,
                     title="Singleton", notes="Notes", sequence=80,
@@ -97,7 +97,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                 return FakeProc(0)
             return FakeProc(0)
 
-        p = pub_mod.Stage2Publisher(
+        p = pub_mod.CompanionPublisher(
             repo="owner/repo",
             tag="termux-codex-mcp",
             component="termux-codex-mcp",
@@ -111,7 +111,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             public_key=self.pub,
             runner=fake_gh,
         )
-        with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "cross-component tag clobber"):
+        with self.assertRaisesRegex(pub_mod.CompanionPublicationError, "cross-component tag clobber"):
             p.enforce_existing_release_guards(existing(), ref)
 
         rs_mod.sign_release(component="termux-codex-mcp", sequence=5,
@@ -120,7 +120,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                             private_key=self.priv)
 
         # Same component with non-increasing sequence must also fail closed
-        p2 = pub_mod.Stage2Publisher(
+        p2 = pub_mod.CompanionPublisher(
             repo="owner/repo",
             tag="termux-codex-mcp",
             component="termux-codex-mcp",
@@ -136,13 +136,13 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         )
         missing = existing()
         missing["assets"] = [a for a in missing["assets"] if a["name"] != "SHA256SUMS.sig"]
-        with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "asset set differs"):
+        with self.assertRaisesRegex(pub_mod.CompanionPublicationError, "asset set differs"):
             p2.enforce_existing_release_guards(missing, ref)
-        with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "must exceed existing published sequence 5"):
+        with self.assertRaisesRegex(pub_mod.CompanionPublicationError, "must exceed existing published sequence 5"):
             p2.enforce_existing_release_guards(existing(), ref)
 
         (prev_dir / "SHA256SUMS").write_bytes((prev_dir / "SHA256SUMS").read_bytes().replace(b"sequence=5", b"sequence=1"))
-        with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "invalid"):
+        with self.assertRaisesRegex(pub_mod.CompanionPublicationError, "invalid"):
             p2.enforce_existing_release_guards(existing(), ref)
 
     def test_existing_release_moves_lightweight_tag_and_verifies_readback(self):
@@ -196,7 +196,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                 return FakeProc(0)
             return FakeProc(0)
 
-        p = pub_mod.Stage2Publisher(
+        p = pub_mod.CompanionPublisher(
             repo="owner/repo",
             tag="termux-chatgpt-mcp",
             component="termux-chatgpt-mcp",
@@ -213,7 +213,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         checksum = self.dist / "termux-chatgpt-mcp-aarch64-linux-android.tar.gz.sha256"
         valid = checksum.read_bytes()
         checksum.write_bytes(b"bad")
-        with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "checksum mismatch"):
+        with self.assertRaisesRegex(pub_mod.CompanionPublicationError, "checksum mismatch"):
             p.publish()
         checksum.write_bytes(valid)
         p.publish()
@@ -221,7 +221,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         self.assertIn("SHA256SUMS.sig", uploaded)
         p.sequence = 4
         fault = "termux-chatgpt-mcp-aarch64-linux-android.tar.gz.sha256"
-        with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "readback asset bytes differ"):
+        with self.assertRaisesRegex(pub_mod.CompanionPublicationError, "readback asset bytes differ"):
             p.publish()
         fault = None
         p.sequence = 5
@@ -232,7 +232,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                             dist=alt, files=[p.tarballs[0]], private_key=self.priv)
         alternate.update({name: (alt / name).read_bytes()
                           for name in (p.tarballs[0], "SHA256SUMS", "SHA256SUMS.sig")})
-        with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "readback identity mismatch"):
+        with self.assertRaisesRegex(pub_mod.CompanionPublicationError, "readback identity mismatch"):
             p.publish()
 
     def test_ordinary_canonical_all_publication_subjects(self):
@@ -320,7 +320,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                             mutations.append("edit")
                             return FakeProc()
                         raise AssertionError(argv)
-                    publisher = pub_mod.Stage2Publisher(repo="humtr/codex", tag=component,
+                    publisher = pub_mod.CompanionPublisher(repo="humtr/codex", tag=component,
                         component=component, source_sha=self.sha_new, dist=dist, tarballs=archives,
                         title="fixture", notes="fixture", sequence=7 if fault=="stale" else 8,
                         signing_key=self.priv, public_key=self.pub, runner=fake)
@@ -332,12 +332,12 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                         self.assertEqual(mutations, expected_mutations)
                         # Ordinary sequence cannot repeat.
                         before = dict(assets)
-                        with self.assertRaises((pub_mod.Stage2PublicationError, pub_mod.release_sign.SigningError)):
+                        with self.assertRaises((pub_mod.CompanionPublicationError, pub_mod.release_sign.SigningError)):
                             publisher.publish()
                         self.assertEqual(assets, before)
                         self.assertEqual(mutations, expected_mutations)
                     else:
-                        with self.assertRaises((pub_mod.Stage2PublicationError, pub_mod.release_sign.SigningError)):
+                        with self.assertRaises((pub_mod.CompanionPublicationError, pub_mod.release_sign.SigningError)):
                             publisher.publish()
                         if fault not in ("ignored-patch","partial-upload","readback-drift"):
                             self.assertEqual(mutations, [])
