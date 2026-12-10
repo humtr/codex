@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
+import zipfile
 
 
 def _load(name: str):
@@ -345,6 +347,110 @@ class CompanionReleasePublishTests(unittest.TestCase):
                         elif fault == "ignored-patch":
                             self.assertEqual(mutations, ["patch"])
 
+
+class ProviderStageTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="provider-stage-test-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.store = self.root / "store"
+        self.store.mkdir()
+        self.dist = self.root / "dist"
+        self.dist.mkdir()
+        self.write_package(b"provider archive fixture")
+        self.stage_priv, self.stage_pub = self.key("stage")
+        self.prod_priv, self.prod_pub = self.key("production")
+        self.kw = dict(source_sha="a" * 40, sequence=169, public_key=self.stage_pub, production_key=self.prod_pub)
+
+    def key(self, label):
+        priv, pub = self.root / f"{label}.pem", self.root / f"{label}-pub.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv)], check=True,
+                       capture_output=True)
+        subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)], check=True,
+                       capture_output=True)
+        return priv, pub
+
+    def write_package(self, body):
+        archive = self.dist / pub_mod.PROVIDER_ARCHIVE
+        archive.write_bytes(body)
+        (self.dist / f"{archive.name}.sha256").write_text(f"{rs_mod.sha256_file(archive)}  {archive.name}\n")
+
+    def stage(self):
+        return pub_mod.stage_provider(self.dist, self.store, signing_key=self.stage_priv, **self.kw)
+
+    def test_stage_and_verified_readback_are_distinct_from_canonical(self):
+        output = self.stage()
+        identity = pub_mod.verify_provider_stage(output, **self.kw)
+        self.assertEqual(identity["component"], "chatgpt-provider-staging")
+        self.assertEqual((identity["commit"], identity["sequence"]), (self.kw["source_sha"], 169))
+        self.assertEqual(tuple(self.store.iterdir()), (output,))
+        with zipfile.ZipFile(output) as zf:
+            for name in pub_mod.STAGE_LIMITS:
+                (self.dist / name).write_bytes(zf.read(name))
+        for key in (self.prod_pub, self.stage_pub):
+            with self.subTest(key=key), self.assertRaises(pub_mod.release_sign.SigningError):
+                pub_mod.release_sign.verify_release(component="chatgpt-provider", dist=self.dist, public_key=key)
+        with self.assertRaisesRegex(pub_mod.CompanionPublicationError, "canonical component tag"):
+            pub_mod.CompanionPublisher(
+                repo="owner/repo", tag=output.stem, component="chatgpt-provider",
+                source_sha=self.kw["source_sha"], dist=self.dist, tarballs=[pub_mod.PROVIDER_ARCHIVE],
+                title="fixture", notes="", sequence=169, signing_key=self.prod_priv, public_key=self.prod_pub)
+        with self.assertRaisesRegex(pub_mod.CompanionPublicationError, "trust keys must differ"):
+            pub_mod.verify_provider_stage(output, **(self.kw | {"production_key": self.stage_pub}))
+
+        pub_mod.release_sign.sign_release(
+            component="chatgpt-provider", sequence=169, commit=self.kw["source_sha"],
+            dist=self.dist, files=[pub_mod.PROVIDER_ARCHIVE], private_key=self.stage_priv)
+        canonical = self.root / "canonical.zip"
+        with zipfile.ZipFile(canonical, "w") as zf:
+            for name in pub_mod.STAGE_LIMITS:
+                zf.writestr(name, (self.dist / name).read_bytes())
+        with self.assertRaisesRegex(pub_mod.release_sign.SigningError, "signed component mismatch"):
+            pub_mod.verify_provider_stage(canonical, **self.kw)
+
+    def test_wrong_identity_and_content_tamper_fail_closed(self):
+        output = self.stage()
+        for field, value in (("source_sha", "b" * 40), ("sequence", 168), ("sequence", 170)):
+            with self.subTest(field=field, value=value), self.assertRaises(
+                (pub_mod.release_sign.SigningError, pub_mod.CompanionPublicationError)
+            ):
+                pub_mod.verify_provider_stage(output, **(self.kw | {field: value}))
+        with zipfile.ZipFile(output) as zf:
+            files = {n: zf.read(n) for n in pub_mod.STAGE_LIMITS}
+        damaged = self.root / "damaged.zip"
+        for altered in (pub_mod.PROVIDER_ARCHIVE, f"{pub_mod.PROVIDER_ARCHIVE}.sha256", "SHA256SUMS.sig", "unexpected"):
+            with self.subTest(altered=altered), zipfile.ZipFile(damaged, "w") as zf:
+                for name, body in (files | {altered: b"wrong"}).items():
+                    zf.writestr(name, body)
+            with self.subTest(altered=altered), self.assertRaises(
+                (pub_mod.release_sign.SigningError, pub_mod.CompanionPublicationError)
+            ):
+                pub_mod.verify_provider_stage(damaged, **self.kw)
+
+    def test_commit_and_retry_never_overwrite_or_clean_other_jobs(self):
+        unrelated = self.store / ".provider-stage-other-job"
+        unrelated.mkdir()
+        with mock.patch.object(pub_mod.os, "link", side_effect=InterruptedError("before commit")):
+            with self.assertRaises(InterruptedError):
+                self.stage()
+        self.assertEqual(tuple(self.store.iterdir()), (unrelated,))
+        real_link = pub_mod.os.link
+
+        def commit_then_lose_receipt(*args, **kwargs):
+            real_link(*args, **kwargs)
+            raise InterruptedError("after commit")
+
+        with mock.patch.object(pub_mod.os, "link", side_effect=commit_then_lose_receipt):
+            with self.assertRaises(InterruptedError):
+                self.stage()
+        output = self.store / pub_mod.provider_stage_name(self.kw["source_sha"], self.kw["sequence"])
+        digest = rs_mod.sha256_file(output)
+        self.assertEqual(self.stage(), output)
+        self.write_package(b"different signed package with same staging identity")
+        with self.assertRaisesRegex(pub_mod.CompanionPublicationError, "different artifact"):
+            self.stage()
+        self.assertEqual(rs_mod.sha256_file(output), digest)
+        self.assertEqual(set(self.store.iterdir()), {output, unrelated})
 
 if __name__ == "__main__":
     unittest.main()

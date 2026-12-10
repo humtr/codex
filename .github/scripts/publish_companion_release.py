@@ -14,11 +14,13 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 HEX_SHA = re.compile(r"^[0-9a-f]{40}$")
 COMPONENTS = frozenset({
@@ -290,7 +292,132 @@ class CompanionPublisher:
         )
 
 
+PROVIDER_STAGE_SUBJECT = "chatgpt-provider-staging"
+PROVIDER_ARCHIVE = "chatgpt-provider-aarch64-linux-android.tar.gz"
+STAGE_LIMITS = {
+    PROVIDER_ARCHIVE: 64 * 1024 * 1024,
+    f"{PROVIDER_ARCHIVE}.sha256": 1024,
+    "SHA256SUMS": release_sign.MAX_SUMS_BYTES,
+    "SHA256SUMS.sig": 64,
+}
+
+
+def provider_stage_name(source_sha: str, sequence: int) -> str:
+    if not HEX_SHA.fullmatch(source_sha) or sequence < 1:
+        raise CompanionPublicationError("staging needs a full commit SHA and positive sequence")
+    return f"{PROVIDER_STAGE_SUBJECT}-{source_sha}-{sequence}.zip"
+
+
+def require_separate_stage_key(public_key: Path, production_key: Path) -> None:
+    def identity(key: Path) -> bytes:
+        release_sign.require_regular(key, "public key", release_sign.MAX_PUBKEY_BYTES)
+        return release_sign.run_openssl(
+            "openssl", ["pkey", "-pubin", "-in", str(key), "-outform", "DER"], "read key identity")
+
+    if identity(public_key) == identity(production_key):
+        raise CompanionPublicationError("staging and production trust keys must differ")
+
+
+def verify_provider_stage(
+    bundle: Path, *, source_sha: str, sequence: int, public_key: Path, production_key: Path,
+) -> dict:
+    provider_stage_name(source_sha, sequence)
+    require_separate_stage_key(public_key, production_key)
+    if (bundle.is_symlink() or not bundle.is_file()
+            or bundle.stat().st_size > sum(STAGE_LIMITS.values()) + 8192):
+        raise CompanionPublicationError("staging bundle must be regular and bounded")
+    with tempfile.TemporaryDirectory(prefix="provider-stage-check-") as tmp:
+        dist = Path(tmp)
+        try:
+            with zipfile.ZipFile(bundle) as zf:
+                entries = zf.infolist()
+                if len(entries) != len(STAGE_LIMITS) or {e.filename for e in entries} != set(STAGE_LIMITS):
+                    raise CompanionPublicationError("staging bundle must contain exactly the four expected files")
+                for entry in entries:
+                    if (entry.compress_type != zipfile.ZIP_STORED
+                            or entry.file_size > STAGE_LIMITS[entry.filename]):
+                        raise CompanionPublicationError(f"invalid staging file size/encoding: {entry.filename}")
+                    # Fixed local paths, not general ZIP extraction.
+                    (dist / entry.filename).write_bytes(zf.read(entry))
+        except (zipfile.BadZipFile, RuntimeError) as exc:
+            if isinstance(exc, CompanionPublicationError):
+                raise
+            raise CompanionPublicationError("invalid staging ZIP") from exc
+        identity = release_sign.verify_release(
+            component=PROVIDER_STAGE_SUBJECT, dist=dist, public_key=public_key, min_sequence=sequence)
+        checksum = (dist / f"{PROVIDER_ARCHIVE}.sha256").read_bytes()
+        if (identity["commit"] != source_sha or identity["sequence"] != sequence
+                or set(identity["files"]) != {PROVIDER_ARCHIVE}
+                or checksum != f"{identity['files'][PROVIDER_ARCHIVE]}  {PROVIDER_ARCHIVE}\n".encode("ascii")):
+            raise CompanionPublicationError("staging commit, sequence or checksum identity mismatch")
+        return identity
+
+
+def stage_provider(
+    dist: Path, store: Path, *, source_sha: str, sequence: int, signing_key: Path,
+    public_key: Path, production_key: Path,
+) -> Path:
+    name = provider_stage_name(source_sha, sequence)
+    if store.is_symlink() or not store.is_dir():
+        raise CompanionPublicationError("staging store must be an isolated real directory")
+    require_separate_stage_key(public_key, production_key)
+    final = store / name
+    # Only this attempt's scratch is cleaned. Commit one file without replacing anything.
+    with tempfile.TemporaryDirectory(prefix=".provider-stage-", dir=store) as tmp:
+        tmp = Path(tmp)
+        for member in (PROVIDER_ARCHIVE, f"{PROVIDER_ARCHIVE}.sha256"):
+            (tmp / member).write_bytes(release_sign.require_regular(
+                dist / member, "staging input", STAGE_LIMITS[member]))
+        release_sign.sign_release(
+            component=PROVIDER_STAGE_SUBJECT, sequence=sequence, commit=source_sha,
+            dist=tmp, files=[PROVIDER_ARCHIVE], private_key=signing_key)
+        pending = tmp / name
+        with zipfile.ZipFile(pending, "x", compression=zipfile.ZIP_STORED) as zf:
+            for member in STAGE_LIMITS:
+                zf.writestr(zipfile.ZipInfo(member), (tmp / member).read_bytes())
+        args = dict(source_sha=source_sha, sequence=sequence, public_key=public_key, production_key=production_key)
+        verify_provider_stage(pending, **args)
+        try:
+            os.link(pending, final, follow_symlinks=False)
+        except FileExistsError:
+            # A retry may observe a complete exact artifact, but cannot overwrite it.
+            verify_provider_stage(final, **args)
+            with zipfile.ZipFile(pending) as new, zipfile.ZipFile(final) as old:
+                if any(new.read(member) != old.read(member) for member in STAGE_LIMITS):
+                    raise CompanionPublicationError("staging slot already holds a different artifact")
+        verify_provider_stage(final, **args)
+    return final
+
+
+def stage_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Prepare or verify a non-production Provider staging bundle")
+    parser.add_argument("action", choices=("stage-provider", "verify-provider-stage"))
+    parser.add_argument("--source-sha", required=True)
+    parser.add_argument("--sequence", required=True, type=int)
+    parser.add_argument("--stage-public-key", required=True, type=Path)
+    parser.add_argument("--production-public-key", required=True, type=Path)
+    values = ("--dist", "--store", "--stage-signing-key") if argv[0] == "stage-provider" else ("--bundle",)
+    for opt in values:
+        parser.add_argument(opt, required=True, type=Path)
+    args = parser.parse_args(argv)
+    kw = dict(source_sha=args.source_sha, sequence=args.sequence, public_key=args.stage_public_key,
+              production_key=args.production_public_key)
+    if args.action == "stage-provider":
+        path = stage_provider(args.dist, args.store, signing_key=args.stage_signing_key, **kw)
+        print(f"{path.name} sha256:{release_sign.sha256_file(path)}")
+    else:
+        print(json.dumps(verify_provider_stage(args.bundle, **kw), sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("stage-provider", "verify-provider-stage"):
+        try:
+            return stage_main(argv)
+        except (CompanionPublicationError, release_sign.SigningError, OSError) as err:
+            print(f"provider staging: {err}", file=sys.stderr)
+            return 1
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--tag", required=True)
