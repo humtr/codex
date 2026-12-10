@@ -71,7 +71,7 @@ fn static_tools() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "codex_turn",
-            "Drive a Codex turn via official app-server daemon JSON-RPC: start (1-shot new thread + first turn when thread_id is omitted, or resume existing thread), steer an active turn, or interrupt an active turn. wait reads an exact original thread_id and turn_id once, without call_id or intent. Use intent=fresh only for newly authorized effects. For uncertain delivery use intent=recovery with the exact original call_id and effect arguments; absence is UNKNOWN, never execution.",
+            "Drive a Codex turn via official app-server daemon JSON-RPC: start (1-shot new thread + first turn when thread_id is omitted, or resume existing thread), steer an active turn, or interrupt an active turn. wait observes an exact original thread_id and turn_id until completion, approval/user input, or wait_ms; zero requests one snapshot. No call_id or intent. Use intent=fresh only for newly authorized effects. For uncertain delivery use intent=recovery with the exact original call_id and effect arguments; absence is UNKNOWN, never execution.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1093,7 +1093,7 @@ impl CodexMcpServer {
         out
     }
 
-    /// One non-effecting observation: no turn admission, no receipt creation,
+    /// Non-effecting observation: no turn admission, no receipt creation,
     /// and never a substitute for the original mutation recovery endpoint.
     fn handle_turn_wait(&self, args: &Value) -> (Value, bool) {
         let Some(obj) = args.as_object() else {
@@ -1102,7 +1102,10 @@ impl CodexMcpServer {
                 "arguments must be an object",
             );
         };
-        if let Err(e) = check_allowed_keys(obj, &["action", "profile", "thread_id", "turn_id"]) {
+        if let Err(e) = check_allowed_keys(
+            obj,
+            &["action", "profile", "thread_id", "turn_id", "wait_ms"],
+        ) {
             return reject_payload("codex_wait_arguments_invalid", e);
         }
         let profile = match optional_nonempty_str(obj, "profile") {
@@ -1127,7 +1130,24 @@ impl CodexMcpServer {
             Ok(v) => v,
             Err(e) => return reject_payload("codex_profile_invalid", e),
         };
-        let mut client = match self.connect(&home) {
+        let wait_ms = match optional_bounded_u64(obj, "wait_ms", 0, MAX_WAIT_MS) {
+            Ok(v) => v.unwrap_or(DEFAULT_WAIT_MS),
+            Err(e) => return reject_payload("codex_wait_ms_invalid", e),
+        };
+        let started = Instant::now();
+        let budget = Duration::from_millis(wait_ms);
+        let timeout = if wait_ms == 0 {
+            DAEMON_RPC_TIMEOUT
+        } else {
+            budget.min(DAEMON_RPC_TIMEOUT)
+        };
+        let mut client = match DaemonClient::connect(
+            &home,
+            &self.tmpdir,
+            timeout,
+            "termux-codex-mcp",
+            env!("CARGO_PKG_VERSION"),
+        ) {
             Ok(client) => client,
             Err(DaemonError::SocketNotFound(_)) => {
                 return err_payload(
@@ -1137,10 +1157,17 @@ impl CodexMcpServer {
             }
             Err(e) => return err_payload("codex_daemon_unreachable", e.to_string()),
         };
-        let result = observe::snapshot(&mut client, thread_id, turn_id);
+        let result = if wait_ms == 0 {
+            observe::snapshot(&mut client, thread_id, turn_id)
+        } else {
+            observe::wait(&mut client, thread_id, turn_id, started + budget)
+        };
         client.close();
         match result {
-            Ok(result) => (result, false),
+            Ok(mut result) => {
+                result["waited_ms"] = json!(started.elapsed().as_millis() as u64);
+                (result, false)
+            }
             Err(e) => (
                 json!({"state":"delivery_unknown","executed":false,"thread_id":thread_id,
                 "turn_id":turn_id,"error":"codex_turn_observation_incomplete","detail":e}),

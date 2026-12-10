@@ -1,6 +1,7 @@
 //! Bounded 0.175.0 observation of the exact original turn.
 use codex_daemon_client::{DaemonClient, Result as DaemonResult};
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
 const PAGES: usize = 3;
 const PAGE_LIMIT: u32 = 16;
@@ -10,13 +11,85 @@ pub(crate) fn snapshot(
     thread: &str,
     turn: &str,
 ) -> Result<Value, String> {
-    snapshot_by(|method, params| client.call(method, params), thread, turn)
+    snapshot_by(
+        |method, params| client.call(method, params),
+        thread,
+        turn,
+        true,
+    )
+}
+
+pub(crate) fn wait(
+    client: &mut DaemonClient,
+    thread: &str,
+    turn: &str,
+    deadline: Instant,
+) -> Result<Value, String> {
+    client
+        .with_observation_deadline(deadline, |client| {
+            wait_by(
+                || {
+                    snapshot_by(
+                        |method, params| client.call(method, params),
+                        thread,
+                        turn,
+                        false,
+                    )
+                },
+                deadline,
+            )
+        })
+        .map_err(|e| e.to_string())?
+}
+
+fn wait_by(
+    mut peek: impl FnMut() -> Result<Value, String>,
+    deadline: Instant,
+) -> Result<Value, String> {
+    let mut delay = Duration::from_millis(100);
+    let mut last = None;
+    let mut samples = 0;
+    let mut bytes = 0;
+    let reply = |mut value: Value, expired: bool, samples: u64, bytes: u64| {
+        value["wait_expired"] = json!(expired);
+        value["observer_samples"] = json!(samples);
+        value["projected_rpc_response_bytes"] = json!(bytes);
+        value
+    };
+    loop {
+        if Instant::now() >= deadline {
+            return last
+                .map(|item| reply(item, true, samples, bytes))
+                .ok_or_else(|| {
+                    "observation budget expired before a verified original turn was read".into()
+                });
+        }
+        let item = match peek() {
+            Ok(item) => item,
+            Err(e) if Instant::now() >= deadline => {
+                return last.map(|item| reply(item, true, samples, bytes)).ok_or(e);
+            }
+            Err(e) => return Err(e),
+        };
+        samples += 1;
+        bytes += item["projected_rpc_response_bytes"].as_u64().unwrap_or(0);
+        if item["state"] == "settled"
+            || item["thread_waiting_on_approval"] == true
+            || item["thread_waiting_on_user_input"] == true
+        {
+            return Ok(reply(item, false, samples, bytes));
+        }
+        last = Some(item);
+        std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = (delay * 2).min(Duration::from_secs(1));
+    }
 }
 
 fn snapshot_by(
     mut rpc: impl FnMut(&str, Value) -> DaemonResult<Value>,
     thread: &str,
     turn: &str,
+    include_progress: bool,
 ) -> Result<Value, String> {
     let mut projected_bytes = 0;
     let mut bounded_rpc = |method: &str, params: Value| -> Result<Value, String> {
@@ -76,7 +149,11 @@ fn snapshot_by(
     let mut latest_message = None;
     let mut cursor = None;
     let mut exhausted = false;
-    for _ in 0..PAGES {
+    for _ in 0..if settled || include_progress {
+        PAGES
+    } else {
+        0
+    } {
         let page = bounded_rpc(
             "thread/items/list",
             json!({"threadId":thread,"turnId":turn,"sortDirection":"desc",
@@ -161,7 +238,7 @@ mod tests {
                 }
                 _ => panic!("unexpected side effect: {method}"),
             })
-        },"thread-1","original").unwrap();
+        },"thread-1","original",true).unwrap();
         assert_eq!(result["final_answer"], "answer");
         assert_eq!(result["latest_message"], "not final");
         assert_eq!(result["thread_waiting_on_approval"], true);
@@ -192,7 +269,67 @@ mod tests {
             },
             "thread-1",
             "original",
+            true,
         );
         assert!(result.unwrap_err().contains("did not identify"));
+    }
+
+    #[test]
+    fn bounded_wait_backs_off_until_terminal_and_does_not_poll_after_deadline() {
+        let mut seen = 0;
+        let t = Instant::now();
+        let result = wait_by(
+            || {
+                seen += 1;
+                Ok(json!({"state":if seen==1 {"in_progress"} else {"settled"},
+                "projected_rpc_response_bytes":25}))
+            },
+            t + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(t.elapsed() >= Duration::from_millis(100));
+        assert_eq!(result["state"], "settled");
+        assert_eq!(result["observer_samples"], 2);
+        assert_eq!(result["projected_rpc_response_bytes"], 50);
+        assert_eq!(result["wait_expired"], false);
+        let t = Instant::now();
+        let result = wait_by(
+            || Ok(json!({"state":"in_progress"})),
+            t + Duration::from_millis(32),
+        )
+        .unwrap();
+        assert_eq!(result["observer_samples"], 1);
+        assert_eq!(result["state"], "in_progress");
+        assert_eq!(result["wait_expired"], true);
+        println!("mock shared wait cutoff {}ms", t.elapsed().as_millis());
+    }
+
+    #[test]
+    fn bounded_wait_returns_approval_without_sleep_or_final_item_read() {
+        let t = Instant::now();
+        let result = wait_by(
+            || Ok(json!({"state":"in_progress","thread_waiting_on_approval":true})),
+            t + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(result["observer_samples"], 1);
+        assert_eq!(result["wait_expired"], false);
+        assert_eq!(result["thread_waiting_on_approval"], true);
+        let mut calls = Vec::new();
+        snapshot_by(
+            |method, _| {
+                calls.push(method.to_owned());
+                Ok(match method {
+                    "thread/read" => json!({"thread":{"id":"t"}}),
+                    "thread/turns/list" => json!({"data":[{"id":"id","status":"inProgress"}]}),
+                    _ => panic!("did not need final items yet"),
+                })
+            },
+            "t",
+            "id",
+            false,
+        )
+        .unwrap();
+        assert_eq!(calls, ["thread/read", "thread/turns/list"]);
     }
 }

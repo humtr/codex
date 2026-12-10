@@ -593,6 +593,31 @@ impl DaemonClient {
         }
     }
 
+    /// The budget is for a dedicated read-only observer connection, never a
+    /// socket owning effects. If a read hangs, close that observer socket at
+    /// the shared deadline. No reconnect, request replay, or turn interrupt.
+    pub fn with_observation_deadline<R>(
+        &mut self,
+        deadline: Instant,
+        observe: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R> {
+        let observer_socket = self.reader.get_ref().try_clone()?;
+        Ok(std::thread::scope(move |scope| {
+            let (finished, wait) = std::sync::mpsc::sync_channel(1);
+            scope.spawn(move || {
+                if matches!(
+                    wait.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    let _ = observer_socket.shutdown(std::net::Shutdown::Both);
+                }
+            });
+            let outcome = observe(self);
+            let _ = finished.try_send(());
+            outcome
+        }))
+    }
+
     pub fn drain_notifications(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.notifications)
     }
@@ -1467,6 +1492,45 @@ mod tests {
         drop(owner);
         io.join().unwrap();
         other.join().unwrap();
+    }
+
+    #[test]
+    fn observation_deadline_unblocks_quiet_rpc_without_sending_cancellation_or_effect() {
+        let (client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut wire = DaemonClient {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            next_id: 1,
+            notifications: Vec::new(),
+            poisoned: false,
+        };
+        let reader = std::thread::spawn(move || {
+            let mut fixture = BufReader::new(server);
+            let request = next_command(&mut fixture);
+            assert_eq!(request["method"], "thread/read");
+            // Leave the designated observer response pending until its own socket closes.
+            let mut next = [0];
+            assert_eq!(fixture.read(&mut next).unwrap(), 0);
+        });
+        let now = Instant::now();
+        let outcome = wire
+            .with_observation_deadline(now + Duration::from_millis(70), |c| {
+                c.call("thread/read", json!({"threadId":"t","includeTurns":false}))
+            })
+            .unwrap();
+        assert!(outcome.is_err());
+        assert!(now.elapsed() < Duration::from_secs(2));
+        println!(
+            "observer quiet RPC interrupted at {} ms without effect",
+            now.elapsed().as_millis()
+        );
+        reader.join().unwrap();
     }
 
     #[test]
