@@ -9,6 +9,19 @@ described below until separately qualified and activated. Prior full evidence is
 [e99f1fe8:CURRENT.md](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/CURRENT.md), including the 2026-12-01
 lightweight refactoring and earlier signed deployments.
 
+## 2026-12-10 — TermuxOrch removal
+
+The owner removed the standalone TermuxOrch component from maintained
+product scope. Its dedicated MCP, relay and tunnel services were stopped
+through their existing runit owner, marked down for restart, and the
+`termux-orch` launcher link was removed. Shell, Codex and ChatGPT MCP services
+were observed running. Old binary payload and historical work/evidence
+remain inactive; no user records were erased. Earlier dated Orch entries
+below are historical observations, not maintained functionality or gates.
+This isolated candidate removes the module, its dedicated workflow and
+exclusive receipt validation/tests. Main and signed release integration
+remain separate; no activation of the remaining MCP candidate is claimed.
+
 ## Unreleased S13 candidate boundary (local engineering)
 
 The owned S13 branch is not the operating snapshot below. The coordinated

@@ -20,12 +20,12 @@ A delegated outcome remains the Lead's responsibility. Front grants authority
 for diagnosis, repair, reruns and independent verification within scope and
 budget, not just a script of worker calls. Choose proportional delegation;
 give each participant a clear boundary and actual acceptance criterion.
-Persist a durable Wait-Set for each participant and inspect settled owner
-receipts before continuing. Before ending a nonterminal orchestrated turn,
-persist the current checkpoint and read back an armed continuation (or a
-supported waiting-user transition for a genuine user-only blocker). A
-milestone report alone is not a continuation. Retain the objective through
-interruptions.
+Preserve the current task objective and necessary checkpoint with its
+existing execution owner. A progress report or a new Front prompt is not
+a stop or completion condition. Continue authorized non-conflicting work;
+wait only at a real dependency, required verification, or explicit user
+stop. Reconcile actual native state and work evidence separately from
+uncertain transport receipts; do not replay an uncertain effect.
 
 ## Investigate the root and design for the whole system
 

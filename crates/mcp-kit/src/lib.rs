@@ -280,7 +280,7 @@ fn current_receipt_outcome(
     // The outer receipt describes the current owner's settlement, not just
     // an arbitrary outcome object with a familiar state string.
     let expected_settlement = match schema {
-        "termux-mcp-shell-receipt" | "termux-orch-mcp-receipt" => Some(true),
+        "termux-mcp-shell-receipt" => Some(true),
         "termux-codex-mcp-receipt" => Some(match state {
             "ok" | "output_unavailable" => !matches!(
                 v["action"].as_str(),
@@ -471,44 +471,6 @@ fn current_receipt_outcome(
                 None
             }
         }
-        "termux-orch-mcp-receipt" => match state {
-            // Orch's receipt acknowledges its owner operation, not terminal
-            // Work/Participant state. Do not change the external owner ledger.
-            "ok" if text("work_id")
-                && ((text("title") && text("tier"))
-                    || (text("tier") && v["lead"].is_object())
-                    || (v["front_generation"].is_u64() && text("front_chat_id"))
-                    || (text("goal") && v["last_seq"].is_u64())
-                    || text("work_state")
-                    || v["participant"].is_object()
-                    || v["wait_armed"].is_boolean()
-                    || (text("report_action")
-                        && text("delivery_id")
-                        && v["pending_deliveries"].is_u64())) =>
-            {
-                Some(Eligible)
-            }
-            "pending"
-                if text("work_id")
-                    && (v["warnings"].is_array()
-                        || (v["participant"].is_object() && text("detail"))) =>
-            {
-                Some(Protected)
-            }
-            // The current owner's fail() envelope also represents committed
-            // post-effect failures without work_id. It is protected evidence,
-            // not a claim that a Work was identified or reached a terminal state.
-            "error" | "rejected" | "delivery_unknown" | "unknown"
-                if (text("work_id") && (text("error") || text("detail")))
-                    || (state == "rejected"
-                        && !obj.contains_key("work_id")
-                        && text("error")
-                        && text("detail")) =>
-            {
-                Some(Protected)
-            }
-            _ => None,
-        },
         #[cfg(test)]
         "test-receipt" => match state {
             "ok" => Some(Eligible),
@@ -2106,10 +2068,6 @@ mod tests {
             (
                 "termux-chatgpt-mcp-receipt",
                 json!({"state":"settled","lane_id":"lane","account_id":"acct","project_id":null,"chat_id":"chat","user_message_id":"user","parent_message_id":"parent","assistant_text":"ok","generating":false}),
-            ),
-            (
-                "termux-orch-mcp-receipt",
-                json!({"state":"ok","work_id":"work","work_state":"running"}),
             ),
         ];
         for (schema, valid) in fixtures {
