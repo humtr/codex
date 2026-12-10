@@ -61,6 +61,9 @@ RETIRED_ARCHITECTURE = re.compile(
 )
 STAGE2_RUNTIME_CACHE = re.compile(r"['\"][^'\"]*\.cache/codex|XDG_CACHE_HOME")
 
+AGENTS_MAX_BYTES = 1024
+HYGIENE_SUFFIXES = (".rs", ".py", ".sh", ".yml", ".md")
+
 EXPECTED_FD34_CONFIG = (
     '# codex-termux-wrapper\\nsandbox_mode = \\"danger-full-access\\"\\n'
     'mcp_oauth_credentials_store = \\"file\\"\\n'
@@ -184,6 +187,30 @@ def check_source_rules(root: Path, tracked: set[str]) -> list[str]:
     for req_doc in ("README.md", "SPEC.md"):
         if req_doc not in tracked:
             errors.append(f"{req_doc}: release-bundled document must be tracked")
+
+    agents_path = root / "AGENTS.md"
+    if "AGENTS.md" in tracked and agents_path.is_file():
+        size = agents_path.stat().st_size
+        if size > AGENTS_MAX_BYTES:
+            errors.append(
+                f"AGENTS.md: {size} bytes exceeds {AGENTS_MAX_BYTES}-byte root instruction budget; "
+                "encode rules in CI/lints/tests instead of prose"
+            )
+
+    for rel in sorted(tracked):
+        p = root / rel
+        if p.suffix not in HYGIENE_SUFFIXES or "/archive/" in rel or not p.is_file():
+            continue
+        raw_bytes = p.read_bytes()
+        if b"\r\n" in raw_bytes:
+            errors.append(f"{rel}: CRLF line endings forbidden")
+        text = raw_bytes.decode("utf-8", "replace")
+        if text and not text.endswith("\n"):
+            errors.append(f"{rel}: missing trailing newline")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if line.endswith((" ", "\t")):
+                errors.append(f"{rel}:{lineno}: trailing whitespace")
+                break
 
     runtime_env_path = root / "crates/wrapper/src/runtime_env.rs"
     if runtime_env_path.is_file():

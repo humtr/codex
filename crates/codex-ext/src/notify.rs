@@ -284,14 +284,110 @@ pub fn list_configured_hooks_json_events(hooks_path: &Path) -> Result<Vec<String
     Ok(events)
 }
 
-fn sanitize_excerpt(raw: &str, max_chars: usize) -> String {
-    let collapsed: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let trimmed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+fn strip_ansi_csi_and_controls(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+                j += 1;
+            }
+            while j < bytes.len() && (0x21..=0x2f).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                i = j + 1;
+                continue;
+            }
+            // Unterminated CSI sequence: drop only ESC so trailing text is never swallowed.
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn is_token_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx - 1] != b'_'
+}
+
+fn match_secret_len(bytes: &[u8], start: usize) -> Option<usize> {
+    if !is_token_boundary(bytes, start) {
+        return None;
+    }
+    let rest = &bytes[start..];
+    if rest.len() > 7 && rest[..6].eq_ignore_ascii_case(b"bearer") && rest[6] == b' ' {
+        let mut tok = 7;
+        while tok < rest.len() && rest[tok] == b' ' {
+            tok += 1;
+        }
+        let tok_start = tok;
+        while tok < rest.len() && is_token_byte(rest[tok]) {
+            tok += 1;
+        }
+        if tok > tok_start {
+            return Some(tok);
+        }
+    }
+    const PREFIXES: &[&[u8]] = &[
+        b"github_pat_",
+        b"ghp_",
+        b"gho_",
+        b"sk-",
+        b"xoxb-",
+        b"xoxa-",
+        b"xoxp-",
+        b"xoxr-",
+        b"xoxs-",
+    ];
+    for prefix in PREFIXES {
+        if rest.starts_with(prefix) {
+            let mut end = prefix.len();
+            while end < rest.len() && is_token_byte(rest[end]) {
+                end += 1;
+            }
+            if end > prefix.len() {
+                return Some(end);
+            }
+        }
+    }
+    None
+}
+
+fn redact_secrets(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(len) = match_secret_len(bytes, i) {
+            out.push_str("[REDACTED]");
+            i += len;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
-    for (idx, ch) in trimmed.chars().enumerate() {
+    for (idx, ch) in text.chars().enumerate() {
         if idx >= max_chars {
             out.push('…');
             break;
@@ -301,32 +397,44 @@ fn sanitize_excerpt(raw: &str, max_chars: usize) -> String {
     out
 }
 
+fn sanitize_excerpt(raw: &str, max_chars: usize) -> String {
+    let clean = strip_ansi_csi_and_controls(raw);
+    let redacted = redact_secrets(&clean);
+    truncate_chars(&redacted, max_chars)
+}
+
 pub fn format_notification(event: &str, payload: Option<&Value>) -> (String, String) {
+    let clean_event = strip_ansi_csi_and_controls(event);
     let cwd_base = payload
         .and_then(|v| v.get("cwd"))
         .and_then(Value::as_str)
         .and_then(|p| Path::new(p).file_name())
         .and_then(|n| n.to_str())
+        .map(strip_ansi_csi_and_controls)
         .filter(|s| !s.is_empty());
 
     let title = match cwd_base {
-        Some(dir) => format!("Codex ({dir}) — {event}"),
-        None => format!("Codex — {event}"),
+        Some(dir) => format!("Codex ({dir}) — {clean_event}"),
+        None => format!("Codex — {clean_event}"),
     };
 
+    const DETAIL_KEYS: &[&str] = &[
+        "last-assistant-message",
+        "last_assistant_message",
+        "message",
+        "reason",
+        "tool_name",
+    ];
     let detail = payload.and_then(|v| {
-        v.get("last-assistant-message")
-            .or_else(|| v.get("last_assistant_message"))
-            .or_else(|| v.get("message"))
-            .or_else(|| v.get("reason"))
-            .or_else(|| v.get("tool_name"))
-            .and_then(Value::as_str)
+        DETAIL_KEYS.iter().find_map(|key| {
+            v.get(*key)
+                .and_then(Value::as_str)
+                .map(|s| sanitize_excerpt(s, 160))
+                .filter(|s| !s.is_empty())
+        })
     });
 
-    let body = match detail {
-        Some(text) if !text.trim().is_empty() => sanitize_excerpt(text, 160),
-        _ => format!("Event: {event}"),
-    };
+    let body = detail.unwrap_or_else(|| format!("Event: {clean_event}"));
     (title, body)
 }
 
@@ -534,13 +642,78 @@ mod tests {
     #[test]
     fn format_notification_sanitizes_and_bounds_excerpt() {
         let payload = json!({
-            "cwd": "/tmp/my-project",
+            "cwd": "/tmp/\x1b[31mmy-project\x1b[0m\n",
             "last-assistant-message": "Hello\n\tworld\x1b[31m! ".repeat(20)
         });
-        let (title, body) = format_notification("Stop", Some(&payload));
+        let (title, body) = format_notification("Stop\x1b[33m\r\n", Some(&payload));
         assert_eq!(title, "Codex (my-project) — Stop");
         assert!(body.chars().count() <= 161);
         assert!(!body.contains('\n'));
         assert!(!body.contains('\x1b'));
+        assert!(!body.contains("[31m"));
+    }
+
+    #[test]
+    fn format_notification_preserves_text_after_unterminated_csi() {
+        let payload = json!({"message": "prefix \x1b[31;42 trailing visible text"});
+        let (_, body) = format_notification("Stop", Some(&payload));
+        assert!(!body.contains('\x1b'));
+        assert!(body.contains("trailing visible text"), "swallowed: {body}");
+
+        let eof = json!({"message": "done \x1b[31;42"});
+        let (_, eof_body) = format_notification("Stop", Some(&eof));
+        assert!(!eof_body.contains('\x1b'));
+        assert!(eof_body.starts_with("done"), "unexpected: {eof_body}");
+    }
+
+    #[test]
+    fn format_notification_redacts_secrets_before_truncation() {
+        let prefix = "a".repeat(150);
+        let payload = json!({
+            "message": format!("{prefix} sk-supersecret99999999999999")
+        });
+        let (_, body) = format_notification("Stop", Some(&payload));
+        assert!(!body.contains("supersecret"), "leaked: {body}");
+        assert!(body.chars().count() <= 161);
+
+        let multi = json!({
+            "message": "Bearer tok.123 sk-abc ghp_123 gho_456 github_pat_789 xoxb-111 Desk task"
+        });
+        let (_, multi_body) = format_notification("Stop", Some(&multi));
+        for secret in [
+            "tok.123",
+            "sk-abc",
+            "ghp_123",
+            "gho_456",
+            "github_pat_789",
+            "xoxb-111",
+        ] {
+            assert!(
+                !multi_body.contains(secret),
+                "leaked {secret}: {multi_body}"
+            );
+        }
+        assert!(
+            multi_body.contains("Desk task"),
+            "over-redacted: {multi_body}"
+        );
+    }
+
+    #[test]
+    fn format_notification_falls_through_blank_ansi_only_and_non_string_fields() {
+        let payload = json!({
+            "last-assistant-message": "\x1b[31m\x1b[0m   ",
+            "last_assistant_message": 42,
+            "message": null,
+            "reason": "",
+            "tool_name": "termux_shell"
+        });
+        let (_, body) = format_notification("PostToolUse", Some(&payload));
+        assert_eq!(body, "termux_shell");
+
+        let empty = json!({"last-assistant-message": "   "});
+        let (title, fallback) = format_notification("Interrupt\x1b[0m", Some(&empty));
+        assert_eq!(title, "Codex — Interrupt");
+        assert_eq!(fallback, "Event: Interrupt");
     }
 }

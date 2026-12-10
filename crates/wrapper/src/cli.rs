@@ -123,6 +123,32 @@ fn unsupported_sandbox_mode(value: &str) -> Option<&str> {
     }
 }
 
+fn config_override_sandbox_mode(override_expr: &str) -> Option<&str> {
+    let (key, raw_value) = override_expr.split_once('=')?;
+    if key.trim() != "sandbox_mode" {
+        return None;
+    }
+    let value = raw_value.trim();
+    let unquoted = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .unwrap_or(value);
+    Some(unquoted)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingGlobalValue {
+    None,
+    Other,
+    Sandbox,
+    Config,
+}
+
 #[derive(Default)]
 pub(super) struct UpstreamArgScan {
     update_index: Option<usize>,
@@ -139,9 +165,8 @@ impl UpstreamArgScan {
         let mut help_pending = true;
         let mut global_done = false;
         let mut daemon_done = false;
-        let mut global_value = false;
+        let mut global_value = PendingGlobalValue::None;
         let mut daemon_value = false;
-        let mut sandbox_value = false;
         let mut sandbox_positionals = [None; 2];
         let mut sandbox_count = 0;
         let mut daemon_positionals = [None; 3];
@@ -158,16 +183,27 @@ impl UpstreamArgScan {
             let arg = raw.to_str();
             let takes_value = arg.is_some_and(upstream_global_option_takes_separate_value);
             if !global_done {
-                if global_value {
-                    if sandbox_value {
-                        scan.check_sandbox_mode(arg);
-                        sandbox_value = false;
+                if global_value != PendingGlobalValue::None {
+                    match global_value {
+                        PendingGlobalValue::Sandbox => scan.check_sandbox_mode(arg),
+                        PendingGlobalValue::Config => {
+                            scan.check_sandbox_mode(arg.and_then(config_override_sandbox_mode));
+                        }
+                        PendingGlobalValue::Other | PendingGlobalValue::None => {}
                     }
-                    global_value = false;
+                    global_value = PendingGlobalValue::None;
                 } else if arg == Some("--") {
                     global_done = true;
                 } else {
-                    global_value = takes_value;
+                    global_value = if matches!(arg, Some("--sandbox" | "-s")) {
+                        PendingGlobalValue::Sandbox
+                    } else if matches!(arg, Some("--config" | "-c")) {
+                        PendingGlobalValue::Config
+                    } else if takes_value {
+                        PendingGlobalValue::Other
+                    } else {
+                        PendingGlobalValue::None
+                    };
                     if help_pending {
                         if arg.is_some_and(|arg| {
                             arg == "help" || is_upstream_help_or_version_flag(arg)
@@ -189,12 +225,18 @@ impl UpstreamArgScan {
                                 sandbox_count += 1;
                             }
                         }
-                    } else if let Some(arg) = arg {
-                        sandbox_value = matches!(arg, "--sandbox" | "-s");
-                        if !sandbox_value {
-                            scan.check_sandbox_mode(arg.strip_prefix("--sandbox=").or_else(|| {
-                                arg.strip_prefix("-s=").or_else(|| arg.strip_prefix("-s"))
-                            }));
+                    } else if global_value == PendingGlobalValue::None {
+                        if let Some(arg) = arg {
+                            let inline_sandbox = arg
+                                .strip_prefix("--sandbox=")
+                                .or_else(|| arg.strip_prefix("-s="))
+                                .or_else(|| arg.strip_prefix("-s"));
+                            let inline_config = arg
+                                .strip_prefix("--config=")
+                                .or_else(|| arg.strip_prefix("-c="))
+                                .or_else(|| arg.strip_prefix("-c"))
+                                .and_then(config_override_sandbox_mode);
+                            scan.check_sandbox_mode(inline_sandbox.or(inline_config));
                         }
                     }
                 }
@@ -396,6 +438,88 @@ mod tests {
                 .is_ok()
         );
         assert!(plan_public_dispatch(os_vec(&["exec", "--", "--sandbox", "read-only"])).is_ok());
+    }
+
+    #[test]
+    fn config_override_sandbox_guard_blocks_unsupported_modes() {
+        for (args, expected) in [
+            (&["-c", "sandbox_mode=read-only", "hi"][..], "read-only"),
+            (
+                &["-c", "sandbox_mode=\"workspace-write\"", "hi"][..],
+                "workspace-write",
+            ),
+            (
+                &["--config", "sandbox_mode='read-only'", "hi"][..],
+                "read-only",
+            ),
+            (
+                &["--config=sandbox_mode=workspace-write", "hi"][..],
+                "workspace-write",
+            ),
+            (&["-c=sandbox_mode=read-only", "hi"][..], "read-only"),
+            (
+                &["-csandbox_mode=workspace-write", "hi"][..],
+                "workspace-write",
+            ),
+            (
+                &["-c", "  sandbox_mode = \"read-only\"  ", "hi"][..],
+                "read-only",
+            ),
+        ] {
+            assert_eq!(
+                plan_public_dispatch(os_vec(args)),
+                Err(DispatchPlanError::UnsupportedSandboxMode(
+                    expected.to_owned()
+                ))
+            );
+            assert_eq!(run_public_main(os_vec(args)), 2);
+        }
+    }
+
+    #[test]
+    fn config_override_sandbox_guard_allows_safe_nested_post_dash_and_preserves_update_and_non_utf8(
+    ) {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        for args in [
+            &["-c", "sandbox_mode=danger-full-access", "hi"][..],
+            &["-c", "sandbox_mode = \"danger-full-access\"", "hi"][..],
+            &["--config", "sandbox_mode='danger-full-access'", "hi"][..],
+            &["-c", "foo.sandbox_mode=read-only", "hi"][..],
+            &["-c", "prompt=\"sandbox_mode=read-only\"", "hi"][..],
+            &["--", "-c", "sandbox_mode=read-only"][..],
+            &["--model", "-csandbox_mode=read-only", "hi"][..],
+        ] {
+            assert!(
+                plan_public_dispatch(os_vec(args)).is_ok(),
+                "should allow {args:?}"
+            );
+        }
+        assert_eq!(
+            plan_public_dispatch(os_vec(&["-c", "sandbox_mode=read-only", "update"])),
+            Err(DispatchPlanError::UpstreamUpdaterDisabled)
+        );
+        let raw = OsString::from_vec(vec![0xff]);
+        let ok_args = vec![
+            OsString::from("-c"),
+            OsString::from("sandbox_mode=danger-full-access"),
+            raw.clone(),
+        ];
+        assert_eq!(
+            plan_public_dispatch(ok_args.clone()),
+            Ok(PublicDispatchRoute::Upstream(ok_args))
+        );
+        let bad_args = vec![
+            OsString::from("-c"),
+            OsString::from("sandbox_mode=read-only"),
+            raw,
+        ];
+        assert_eq!(
+            plan_public_dispatch(bad_args),
+            Err(DispatchPlanError::UnsupportedSandboxMode(
+                "read-only".to_owned()
+            ))
+        );
     }
 
     #[test]

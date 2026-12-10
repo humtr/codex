@@ -133,6 +133,20 @@ class RepoInvariantsTests(unittest.TestCase):
             self.assertTrue(any("TERMUX_WRAPPER_CONFIG_CONTENT" in e for e in errs), errs)
             self.assertTrue(any("thread_unload_delay_secs" in e for e in errs), errs)
 
+    def test_rejects_bloated_agents_md_and_whitespace_hygiene_violations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = seed_valid_repo(root)
+            write(root, "AGENTS.md", "x" * (inv.AGENTS_MAX_BYTES + 1) + "\n")
+            tracked.add("AGENTS.md")
+            rel = "crates/codex-ext/src/messy.rs"
+            write(root, rel, "fn ok() {}   \r\n")
+            tracked.add(rel)
+            errs = inv.validate_repo(root, tracked)
+            self.assertTrue(any("AGENTS.md" in e and "budget" in e for e in errs), errs)
+            self.assertTrue(any("CRLF" in e for e in errs), errs)
+            self.assertTrue(any("trailing whitespace" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()
