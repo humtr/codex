@@ -707,12 +707,14 @@ impl CodexMcpServer {
             Err(env::VarError::NotPresent) => native::Mode::parse(None)?,
             Err(_) => return Err("invalid TERMUX_CODEX_NATIVE_MODE".to_owned()),
         };
+        let (_, scope) = resolve_codex_home(&home, None)?;
+        let native = native::Candidate::from_operator_env(mode, scope)?;
         Ok(Self {
             home,
             tmpdir,
             receipt_root,
             registry: build_extension_registry(),
-            native: native::Candidate::closed(mode),
+            native,
         })
     }
 

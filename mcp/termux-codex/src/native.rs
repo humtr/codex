@@ -1,7 +1,9 @@
 //! The official 0.175.0 native surface. Selection is an operator startup choice,
 //! not a caller entitlement. A build without a qualified authority is closed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod pinned_read;
 use serde_json::{json, Map, Value};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 pub(crate) const TOOL: &str = "codex_mutate";
@@ -217,6 +219,9 @@ impl Action {
 /// including both copy endpoints and origin-scoped process control.
 pub(crate) trait Authority: Send + Sync {
     fn covers(&self, action: Action) -> bool;
+    fn backend(&self) -> Option<(&'static str, u64)> {
+        None
+    }
     fn admit(
         &self,
         action: Action,
@@ -251,18 +256,55 @@ impl Candidate {
         }
     }
 
+    /// Operator-only startup provisioning. An unset pair leaves both modes
+    /// closed; the curated mode may provision only the single pinned read.
+    pub(crate) fn from_operator_env(mode: Mode, scope: PathBuf) -> Result<Self, String> {
+        match (
+            std::env::var_os("TERMUX_CODEX_PINNED_READ_ROOT"),
+            std::env::var_os("TERMUX_CODEX_PINNED_READ_NAME"),
+        ) {
+            (None, None) => Ok(Self::closed(mode)),
+            (Some(root), Some(name)) if mode == Mode::ProdCurated => {
+                Self::pinned(mode, scope, Path::new(&root), Path::new(&name))
+            }
+            _ => Err("configure both pinned-read settings in prod-curated mode, or neither".into()),
+        }
+    }
+
+    fn pinned(mode: Mode, scope: PathBuf, root: &Path, name: &Path) -> Result<Self, String> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            Ok(Self {
+                mode,
+                authority: Some(Arc::new(pinned_read::PinnedRead::open(scope, root, name)?)),
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = (mode, scope, root, name);
+            Err("pinned read requires Linux or Android openat2".into())
+        }
+    }
+
     pub(crate) fn authority(&self, action: Action) -> Option<&dyn Authority> {
-        (self.mode == Mode::CandidateFull).then_some(())?;
+        if self.mode == Mode::ProdCurated && action != Action::ReadFile {
+            return None;
+        }
         self.authority
             .as_deref()
             .filter(|authority| authority.covers(action))
     }
 
     pub(crate) fn catalog_entries(&self) -> impl Iterator<Item = Value> + '_ {
-        ACTIONS
-            .into_iter()
-            .filter(|a| self.authority(*a).is_some())
-            .map(Action::as_catalog_entry)
+        ACTIONS.into_iter().filter_map(|action| {
+            let authority = self.authority(action)?;
+            let mut entry = action.as_catalog_entry();
+            if let Some((backend, max_bytes)) = authority.backend() {
+                entry["backend"] = json!(backend);
+                entry["maxBytes"] = json!(max_bytes);
+            }
+            Some(entry)
+        })
     }
 
     pub(crate) fn has_effects(&self) -> bool {
