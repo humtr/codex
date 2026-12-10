@@ -408,6 +408,19 @@ class ProviderStageTests(unittest.TestCase):
         with self.assertRaisesRegex(pub_mod.release_sign.SigningError, "signed component mismatch"):
             pub_mod.verify_provider_stage(canonical, **self.kw)
 
+    def test_private_path_mismatch_never_enters_signer(self):
+        other_priv, _ = self.key("foreign")
+        with mock.patch.object(pub_mod.release_sign, "sign_release", wraps=pub_mod.release_sign.sign_release) as sign:
+            for path in (self.prod_priv, other_priv):
+                with self.subTest(path=path), self.assertRaisesRegex(
+                    pub_mod.CompanionPublicationError, "private key does not match",
+                ):
+                    pub_mod.stage_provider(self.dist, self.store, signing_key=path, **self.kw)
+            self.assertEqual(sign.call_count, 0)
+            self.assertFalse(tuple(self.store.iterdir()))
+            self.stage()
+            self.assertEqual(sign.call_count, 1)
+
     def test_wrong_identity_and_content_tamper_fail_closed(self):
         output = self.stage()
         for field, value in (("source_sha", "b" * 40), ("sequence", 168), ("sequence", 170)):

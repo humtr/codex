@@ -308,14 +308,27 @@ def provider_stage_name(source_sha: str, sequence: int) -> str:
     return f"{PROVIDER_STAGE_SUBJECT}-{source_sha}-{sequence}.zip"
 
 
-def require_separate_stage_key(public_key: Path, production_key: Path) -> None:
+def require_separate_stage_key(
+    public_key: Path, production_key: Path, *, signing_key: Path | None = None,
+) -> None:
     def identity(key: Path) -> bytes:
         release_sign.require_regular(key, "public key", release_sign.MAX_PUBKEY_BYTES)
         return release_sign.run_openssl(
             "openssl", ["pkey", "-pubin", "-in", str(key), "-outform", "DER"], "read key identity")
 
-    if identity(public_key) == identity(production_key):
+    stage_identity = identity(public_key)
+    if stage_identity == identity(production_key):
         raise CompanionPublicationError("staging and production trust keys must differ")
+    if signing_key is not None:
+        # Deliberately no private key copy in the artifact store. The runner must
+        # own the supplied key path and keep its bytes stable for this invocation.
+        release_sign.require_regular(signing_key, "staging signing key", release_sign.MAX_PUBKEY_BYTES)
+        signer_identity = release_sign.run_openssl(
+            "openssl", ["pkey", "-in", str(signing_key), "-pubout", "-outform", "DER"],
+            "derive staging signing key identity",
+        )
+        if signer_identity != stage_identity:
+            raise CompanionPublicationError("staging private key does not match the staging public key")
 
 
 def verify_provider_stage(
@@ -360,7 +373,7 @@ def stage_provider(
     name = provider_stage_name(source_sha, sequence)
     if store.is_symlink() or not store.is_dir():
         raise CompanionPublicationError("staging store must be an isolated real directory")
-    require_separate_stage_key(public_key, production_key)
+    require_separate_stage_key(public_key, production_key, signing_key=signing_key)
     final = store / name
     # Only this attempt's scratch is cleaned. Commit one file without replacing anything.
     with tempfile.TemporaryDirectory(prefix=".provider-stage-", dir=store) as tmp:
