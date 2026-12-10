@@ -49,7 +49,8 @@ def main():
         block = re.search(rf"^  {event}:\n(.*?)(?=^  [a-z_]+:|^\S|\Z)", cheap, re.M | re.S)
         assert block and block[1].strip() == "branches: [main]", (event, "cheap checks must run on every main change")
     for check in ("check_delivery_paths.py", "check_contract_identifiers.py",
-                  "check_doc_links.py", "test_check_doc_links.py"):
+                  "check_doc_links.py", "test_check_doc_links.py",
+                  "check_repo_invariants.py", "test_check_repo_invariants.py"):
         assert "python3 .github/scripts/" + check in cheap, check
     for module, workflow in MODULES.items():
         assert FILTERS[module] == paths_for(workflow, "pull_request"), workflow

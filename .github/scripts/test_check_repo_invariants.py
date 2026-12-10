@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Positive and negative unit tests for check_repo_invariants.py."""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_repo_invariants as inv  # noqa: E402
+
+
+def write(root: Path, rel: str, text: str) -> None:
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+
+
+def seed_valid_repo(root: Path) -> set[str]:
+    files = {
+        "README.md": "# Codex\n",
+        "SPEC.md": "# Spec\n",
+        "Cargo.toml": '[workspace]\nmembers = ["crates/wrapper", "crates/release-builder"]\n',
+        "Cargo.lock": (
+            '[[package]]\nname = "codex"\n'
+            '[[package]]\nname = "codex-release-builder"\n'
+            '[[package]]\nname = "libc"\n'
+        ),
+        "crates/wrapper/Cargo.toml": (
+            '[package]\nname = "codex"\n[dependencies]\n'
+            'codex-release-builder = { path = "../release-builder" }\nlibc = "0.2"\n'
+        ),
+        "crates/wrapper/src/runtime_env.rs": (
+            f'pub(super) const TERMUX_WRAPPER_CONFIG_CONTENT: &str = "{inv.EXPECTED_FD34_CONFIG}";\n'
+            '#[cfg(test)]\nmod tests {\n    const X: &str = "/home/tester/foo";\n}\n'
+        ),
+        "crates/release-builder/Cargo.toml": '[package]\nname = "codex-release-builder"\n[dependencies]\nlibc = "0.2"\n',
+        "crates/loopback_http.rs": "pub fn ok() {}\n",
+        "providers/chatgpt/src/chatgpt_control.rs": "pub fn ok() {}\n",
+    }
+    for ws in inv.STAGE2_WORKSPACES:
+        files[f"{ws}/Cargo.toml"] = f'[workspace]\nmembers = ["."]\n[package]\nname = "{Path(ws).name}"\n'
+        files[f"{ws}/Cargo.lock"] = '[[package]]\nname = "demo"\n'
+    for rel, text in files.items():
+        write(root, rel, text)
+    return set(files.keys())
+
+
+class RepoInvariantsTests(unittest.TestCase):
+    def test_valid_repo_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = seed_valid_repo(root)
+            self.assertEqual(inv.validate_repo(root, tracked), [])
+
+    def test_rejects_extra_wrapper_dependency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = seed_valid_repo(root)
+            write(root, "Cargo.lock", '[[package]]\nname = "codex"\n[[package]]\nname = "codex-release-builder"\n[[package]]\nname = "libc"\n[[package]]\nname = "serde"\n')
+            errs = inv.validate_repo(root, tracked)
+            self.assertTrue(any("Cargo.lock" in e for e in errs), errs)
+
+    def test_rejects_shell_mcp_coupling_to_daemon_client(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = seed_valid_repo(root)
+            write(
+                root,
+                "mcp/termux-shell/Cargo.toml",
+                '[workspace]\nmembers = ["."]\n[package]\nname = "termux-shell"\n'
+                '[dependencies]\ncodex-daemon-client = { path = "../../crates/codex-daemon-client" }\n',
+            )
+            errs = inv.validate_repo(root, tracked)
+            self.assertTrue(any("unauthorized path dependency" in e for e in errs), errs)
+
+    def test_rejects_wrapper_bwrap_or_stage2_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = seed_valid_repo(root)
+            rel = "crates/wrapper/src/bad.rs"
+            write(root, rel, 'fn run() { let _ = "bwrap"; let _ = "chatgpt-provider"; }\n')
+            tracked.add(rel)
+            errs = inv.validate_repo(root, tracked)
+            self.assertTrue(any("bwrap" in e for e in errs), errs)
+            self.assertTrue(any("chatgpt-provider" in e for e in errs), errs)
+
+    def test_rejects_hardcoded_home_in_production_but_allows_cfg_test(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = seed_valid_repo(root)
+            rel = "crates/codex-ext/src/main.rs"
+            write(root, rel, 'fn x() { let _ = "/home/alice/secret"; }\n')
+            tracked.add(rel)
+            errs = inv.validate_repo(root, tracked)
+            self.assertTrue(any("hardcoded user home path" in e for e in errs), errs)
+
+    def test_rejects_retired_local_tools_and_contrib(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = seed_valid_repo(root)
+            rel = "providers/chatgpt/src/bad.rs"
+            write(root, rel, 'const A: &str = "local_function_names"; const B: &str = "contrib/codex-account";\n')
+            tracked.add(rel)
+            errs = inv.validate_repo(root, tracked)
+            self.assertTrue(any("local_function_names" in e for e in errs), errs)
+            self.assertTrue(any("contrib/codex-account" in e for e in errs), errs)
+
+    def test_rejects_stage2_cache_state_and_committed_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = seed_valid_repo(root)
+            rel = "mcp/termux-codex/src/main.rs"
+            write(root, rel, 'const P: &str = ".cache/codex/state";\n')
+            tracked.add(rel)
+            write(root, "HANDOFF.md", "temp\n")
+            tracked.add("HANDOFF.md")
+            errs = inv.validate_repo(root, tracked)
+            self.assertTrue(any(".cache" in e for e in errs), errs)
+            self.assertTrue(any("HANDOFF.md" in e for e in errs), errs)
+
+    def test_rejects_thread_unload_override_in_wrapper_fd34(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = seed_valid_repo(root)
+            write(
+                root,
+                "crates/wrapper/src/runtime_env.rs",
+                'pub(super) const TERMUX_WRAPPER_CONFIG_CONTENT: &str = "thread_unload_delay_secs = 0\\n";\n',
+            )
+            errs = inv.validate_repo(root, tracked)
+            self.assertTrue(any("TERMUX_WRAPPER_CONFIG_CONTENT" in e for e in errs), errs)
+            self.assertTrue(any("thread_unload_delay_secs" in e for e in errs), errs)
+
+
+if __name__ == "__main__":
+    unittest.main()
