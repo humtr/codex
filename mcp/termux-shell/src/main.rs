@@ -466,9 +466,9 @@ fn execute_with_routes(
     // Preserve the resolved scope even if the original directory has vanished.
     let scope = sha256_hex(json!(["termux-shell", resolved_cwd]).to_string().as_bytes());
     if recovery {
-        return store.recover_exact(call_id, &primary_fp, Some(&scope));
+        return store.recover_exact(call_id, &primary_fp, &scope);
     }
-    let existing = store.inspect_exact(call_id, &primary_fp, Some(&scope));
+    let existing = store.inspect_exact(call_id, &primary_fp, &scope);
     if existing["state"] != "not_found" {
         return existing;
     }
@@ -479,8 +479,7 @@ fn execute_with_routes(
         Ok(shell) => shell,
         Err(err) => return fail(err),
     };
-    let receipt_path = match store.claim_scoped(call_id, &primary_fp, &[&primary_fp], Some(&scope))
-    {
+    let receipt_path = match store.claim_scoped(call_id, &primary_fp, &scope) {
         ReceiptClaim::Acquired(p) => p,
         ReceiptClaim::Existing(v) => return v,
         ReceiptClaim::Rejected(err) => return fail(err),

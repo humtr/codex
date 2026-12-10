@@ -82,8 +82,10 @@ connector lifecycle action is admitted here.
   Retry, observe and stop by `call_id` reuse that route. A different explicit
   profile is a conflict; a changed or unavailable original route cannot
   establish the original effect and returns UNKNOWN without dispatch.
-  Legacy receipts without route
-  information remain scoped to the default route.
+  Records missing required current scope or claim identity are invalid,
+  remain UNKNOWN and cannot select a route, settle, or authorize dispatch.
+  Historical evidence and unresolved identities require the separately
+  authorized existing-owner cutover, not an ongoing compatibility reader.
 - An `in_progress` or unresolved receipt remains `started`, with the
   original lane and confirmed admission identity when available. It is not
   eligible for settled-receipt pruning. Retrying the same call and payload

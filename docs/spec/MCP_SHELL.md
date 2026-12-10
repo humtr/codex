@@ -66,9 +66,10 @@ independent recovery and automation plane even if every other component is down.
     evidence. No lifetime or permanent deduplication promise, no automatic
     release by age. A receipt write failure returns uncertainty separately
     from observed effect evidence.
-  - No new historical receipt format/adapter. Any unresolved original
-    records and writer exclusion require the existing delivery owner's
-    verified handoff before activation.
+  - The current receipt requires its scope and claim nonce. Missing or
+    malformed required fields are UNKNOWN, protected without a historical
+    reader. Any unresolved original records and writer exclusion require
+    the existing delivery owner's verified handoff before activation.
 - **Process group & output bounds:**
   - Each invocation runs `$PREFIX/bin/sh -c <command>` in a private process
     group (`process_group(0)`).

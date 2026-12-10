@@ -1263,14 +1263,14 @@ impl CodexMcpServer {
         };
         let scope = sha256_hex(json!(["termux-codex", scope_path]).to_string().as_bytes());
         if recovery {
-            let outcome = store.recover_exact(call_id, &fp, Some(&scope));
+            let outcome = store.recover_exact(call_id, &fp, &scope);
             let is_err = matches!(
                 outcome["state"].as_str(),
                 Some("rejected" | "delivery_unknown" | "error")
             );
             return (outcome, is_err);
         }
-        let inspected = store.inspect_exact(call_id, &fp, Some(&scope));
+        let inspected = store.inspect_exact(call_id, &fp, &scope);
         if inspected["state"].as_str() != Some("not_found") {
             let is_err = matches!(
                 inspected["state"].as_str(),
@@ -1344,7 +1344,7 @@ impl CodexMcpServer {
         };
 
         // 4) Atomically claim `call_id` receipt strictly BEFORE any mutating RPC!
-        let receipt_path = match store.claim_scoped(call_id, &fp, &[&fp], Some(&scope)) {
+        let receipt_path = match store.claim_scoped(call_id, &fp, &scope) {
             ReceiptClaim::Acquired(p) => p,
             ReceiptClaim::Existing(v) => {
                 client.close();
@@ -1823,9 +1823,9 @@ impl CodexMcpServer {
                 .as_bytes(),
             );
             let original = if recovery {
-                store.recover_exact(call_id, &fp, Some(&scope))
+                store.recover_exact(call_id, &fp, &scope)
             } else {
-                store.inspect_exact(call_id, &fp, Some(&scope))
+                store.inspect_exact(call_id, &fp, &scope)
             };
             if recovery || original["state"] != "not_found" {
                 let is_err = matches!(
@@ -1857,7 +1857,7 @@ impl CodexMcpServer {
             Err(err) => return err_payload("codex_daemon_unreachable", err.to_string()),
         };
         let acquired = if let Some((store, call_id, fp, scope)) = receipt {
-            match store.claim_scoped(call_id, &fp, &[&fp], Some(&scope)) {
+            match store.claim_scoped(call_id, &fp, &scope) {
                 ReceiptClaim::Acquired(key) => Some((store, key, fp)),
                 ReceiptClaim::Existing(v) => {
                     client.close();
@@ -2039,8 +2039,7 @@ mod tests {
         let dir = env::temp_dir().join(format!("turn-save-{}", std::process::id()));
         let store =
             ReceiptStore::open(dir.clone(), "termux-codex-mcp-receipt", "conflict").unwrap();
-        let ReceiptClaim::Acquired(key) = store.claim_scoped("id", "fp", &["fp"], Some("scope"))
-        else {
+        let ReceiptClaim::Acquired(key) = store.claim_scoped("id", "fp", "scope") else {
             panic!("claim")
         };
         let pre = turn_anchor("thread", None, false);
@@ -2066,10 +2065,7 @@ mod tests {
                 Err("receipt_original_changed")
             );
         }
-        assert_eq!(
-            store.recover_exact("id", "fp", Some("scope"))["turn_id"],
-            "turn"
-        );
+        assert_eq!(store.recover_exact("id", "fp", "scope")["turn_id"], "turn");
         let terminal = json!({"state":"settled","executed":true,"thread_id":"thread","turn_id":"turn",
             "turn_status":"completed","assistant_text":"exact","assistant_text_truncated":false,"waited_ms":1});
         assert_eq!(

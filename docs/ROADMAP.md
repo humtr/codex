@@ -23,8 +23,10 @@ Nine original IDs remain NOT_CLOSED (6 P1, 3 P2): D-ATTACH-HOME,
 D-ATTACH-ROUTE, D-ATTACH-PENDING (R5); D-HANDOFF-SOURCE, D-HANDOFF-STOP,
 D-HANDOFF-ROLLBACK (R6); D-RESTART, D-S1-RECOVERY-IMAGE,
 D-S1-DIRECT-READY (R9). Ordinary read-only/stage-only fences are not their
-closure. B (B-DELIVERY-LEGACY-WRITER) and grouped MCP-only delivery remain
-NO_GO. Installed Shell still has maximum 600000 ms; the qualified source
+closure. B (B-DELIVERY-LEGACY-WRITER) remains open as the separately
+qualified one-time writer exclusion and current-state cutover boundary;
+retired grouped MCP delivery is not a maintained route or a future gate.
+Installed Shell still has maximum 600000 ms; the qualified source
 has optional default 180000 / maximum 3600000 ms, not a cloud-hour guarantee.
 
 The next delivery gate is actual existing-owner exclusion under the

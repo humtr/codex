@@ -453,15 +453,13 @@ impl TermuxChatGptServer {
         &self,
         explicit: Option<&str>,
         original_scope: Option<&str>,
-        legacy: bool,
     ) -> Result<Self, &'static str> {
         let original_profile = original_scope
             .and_then(|scope| scope.split_once(':'))
             .map(|(profile, _)| profile);
-        if (legacy && explicit.is_some_and(|name| name != "default"))
-            || explicit
-                .zip(original_profile)
-                .is_some_and(|(name, original)| name != original)
+        if explicit
+            .zip(original_profile)
+            .is_some_and(|(name, original)| name != original)
         {
             return Err("chatgpt_call_id_payload_conflict");
         }
@@ -902,7 +900,7 @@ impl TermuxChatGptServer {
                         Ok(store) => store,
                         Err(code) => return mcp_kit::recovery_unavailable(code),
                     };
-                    let (saved, original) = store.inspect_original(id, &[]);
+                    let (saved, original) = store.inspect_original(id, None);
                     let Some(original) = original else {
                         return if saved["state"] == "not_found" {
                             mcp_kit::recovery_missing()
@@ -910,11 +908,7 @@ impl TermuxChatGptServer {
                             saved
                         };
                     };
-                    let route = match self.for_operation(
-                        profile,
-                        original.scope(),
-                        original.scope().is_none(),
-                    ) {
+                    let route = match self.for_operation(profile, Some(original.scope())) {
                         Ok(route) => route,
                         Err(code) if code == "chatgpt_call_id_payload_conflict" => {
                             return fail(
@@ -1058,26 +1052,19 @@ impl TermuxChatGptServer {
     ) -> Value {
         outcome["replay_safe"] = json!(true);
         let terminal = TurnOutcome::parse(&outcome).is_ok_and(TurnOutcome::terminal);
-        match store.update_receipt(
-            original,
-            |saved| {
-                TurnOutcome::parse(saved).is_ok_and(TurnOutcome::terminal)
-                    && DispatchIdentity::from_result(saved, lane).is_some()
-            },
-            |current| {
-                let agrees = current
-                    .and_then(|result| DispatchIdentity::from_result(result, lane))
-                    .is_none_or(|original| identity.agrees_with(&original));
-                agrees.then(|| (outcome.clone(), terminal))
-            },
-        ) {
+        match store.update_started(original, |current| {
+            let agrees = current
+                .and_then(|result| DispatchIdentity::from_result(result, lane))
+                .is_none_or(|original| identity.agrees_with(&original));
+            agrees.then(|| (outcome.clone(), terminal))
+        }) {
             Ok(Some(saved)) => {
                 if DispatchIdentity::from_result(&saved, lane).is_none() {
                     return json!({"state":"delivery_unknown","executed":"unknown","lane_id":lane,
-                        "error":"legacy_receipt_identity_unconfirmed"});
+                        "error":"dispatch_identity_unconfirmed"});
                 }
                 if terminal {
-                    store.prune_scoped_settled(512);
+                    store.prune_settled(512);
                 }
                 saved
             }
@@ -1166,13 +1153,12 @@ impl TermuxChatGptServer {
             Ok(s) => s,
             Err(code) => return fail(code, "cannot open chatgpt-send receipt directory"),
         };
-        let (existing, original) = store.inspect_original(call_id, &[]);
+        let (existing, original) = store.inspect_original(call_id, None);
         if original.is_none() && existing["state"] != "not_found" {
             return existing;
         }
-        let original_scope = original.as_ref().and_then(|key| key.scope());
-        let legacy = original.is_some() && original_scope.is_none();
-        let route = match self.for_operation(profile, original_scope, legacy) {
+        let original_scope = original.as_ref().map(|key| key.scope());
+        let route = match self.for_operation(profile, original_scope) {
             Ok(route) => route,
             Err(code) if original.is_some() && code != "chatgpt_call_id_payload_conflict" => {
                 return mcp_kit::recovery_unavailable(code)
@@ -1271,7 +1257,7 @@ impl TermuxChatGptServer {
         };
 
         // 3. Atomically claim durable `started` receipt strictly before dispatching POST /control/send.
-        let receipt_path = match store.claim_scoped(call_id, &fp, &[&fp], Some(&scope)) {
+        let receipt_path = match store.claim_scoped(call_id, &fp, &scope) {
             ReceiptClaim::Acquired(p) => p,
             ReceiptClaim::Existing(v)
                 if v["state"] == "rejected"
@@ -1731,7 +1717,7 @@ mod tests {
     }
 
     #[test]
-    fn absent_original_observe_and_stop_do_not_fall_through_to_provider() {
+    fn absent_or_invalid_original_does_not_fall_through_to_provider() {
         let root = std::env::temp_dir().join(format!("cg-w2-miss-{}", std::process::id()));
         let mut srv = TermuxChatGptServer::new();
         srv.receipt_root = Some(root.clone());
@@ -1740,6 +1726,30 @@ mod tests {
             assert_eq!(result, mcp_kit::recovery_missing());
         }
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        srv.provider_url = Some("http://127.0.0.1:1".to_owned());
+        let store = srv.open_receipt_store().unwrap();
+        let ReceiptClaim::Acquired(_) = store.claim_scoped("malformed", "fp", "default:fixture")
+        else {
+            panic!("fixture claim failed");
+        };
+        let path = store.receipt_path("malformed");
+        let current: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for field in ["scope", "claim_nonce"] {
+            let mut malformed = current.clone();
+            malformed.as_object_mut().unwrap().remove(field);
+            let bytes = serde_json::to_vec(&malformed).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            for action in ["send", "observe", "stop"] {
+                let mut request = json!({"action": action, "call_id": "malformed"});
+                if action == "send" {
+                    request["prompt"] = json!("fixture");
+                }
+                let result = srv.handle_send(&request);
+                assert_eq!(result["state"], "delivery_unknown", "{action}: {result}");
+                assert_eq!(result["error"], "receipt_invalid", "{action}: {result}");
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
