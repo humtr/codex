@@ -429,6 +429,107 @@ fn queued_handoff_survives_the_tui_exiting_before_the_launcher_reads_it() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn interrupted_handoff_recovers_only_an_explicit_source_uuid() {
+    const THREAD: &str = "01940000-0000-7000-8000-000000000001";
+    for (late_source, known) in [(false, false), (false, true), (true, false), (true, true)] {
+        let root = temp_root("cdx-late-switch");
+        let fake = root.join("codex");
+        let trace = root.join("trace");
+        let ready = root.join("ready");
+        let retired = if late_source {
+            // A local fixture directory becoming unavailable only after
+            // graceful TUI exit makes the late source observation fail.
+            let home = root.join(".codex");
+            fs::create_dir(&home).unwrap();
+            home.join("app-server-control")
+        } else {
+            root.join(".local/share/codex/manager/profiles/fixture/profile.meta")
+        };
+        fs::write(
+            &fake,
+            format!(
+                r#"#!/bin/sh
+printf '%s|%s\n' "${{CODEX_HOME:-DEFAULT}}" "$*" >> '{trace}'
+if [ "$1" = resume ]; then exit 0; fi
+if [ -f '{ready}' ]; then exit 39; fi
+trap 'printf "fixture retired\n" > "{retired}"; exit 0' TERM
+: > '{ready}'
+for i in $(seq 100); do sleep 0.05; done
+exit 40
+"#,
+                trace = trace.display(),
+                ready = ready.display(),
+                retired = retired.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let command = || {
+            let mut cmd = Command::new(ext_bin());
+            cmd.env("HOME", &root)
+                .env("PREFIX", root.join("usr"))
+                .env("TMPDIR", &root)
+                .env("CODEX_EXT_CODEX_BIN", &fake)
+                .env_remove("CODEX_HOME")
+                .env_remove("CODEX_THREAD_ID")
+                .current_dir(&root);
+            cmd
+        };
+        assert!(command()
+            .args(["profile", "create", "fixture"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let launcher = command()
+            .arg("ordinary one-shot fixture")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = launcher.id().to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "fixture launched");
+        let mut handoff = command();
+        handoff.args(["use", "fixture", "--session", &pid]);
+        if known {
+            handoff.arg(THREAD);
+        }
+        let request = handoff.output().unwrap();
+        assert!(request.status.success(), "{request:?}");
+        let result = launcher.wait_with_output().unwrap();
+        let trace = fs::read_to_string(trace).unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(fs::read_to_string(retired).unwrap(), "fixture retired\n");
+        assert!(
+            stderr.contains(if late_source {
+                "cannot verify daemon state"
+            } else {
+                "unrecognized or mismatched profile metadata"
+            }),
+            "{stderr}"
+        );
+        if known {
+            assert!(result.status.success(), "{stderr}");
+            assert_eq!(
+                trace,
+                format!("DEFAULT|ordinary one-shot fixture\nDEFAULT|resume {THREAD}\n")
+            );
+        } else {
+            assert_eq!(result.status.code(), Some(2), "{stderr}");
+            assert!(
+                stderr.contains("original thread UUID is unknown, not relaunching"),
+                "{stderr}"
+            );
+            assert_eq!(trace, "DEFAULT|ordinary one-shot fixture\n");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 fn exercise_deferred_handoff(args: &[&str], expected_codex_args: &str, expected_ack: &str) {
     let root = temp_root("cdx-busy");
     let work = root.join("work");
