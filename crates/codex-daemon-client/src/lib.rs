@@ -359,6 +359,9 @@ fn read_bounded_line<R: BufRead>(
     Ok(line.len())
 }
 
+mod command_owner;
+pub use command_owner::OwnedCommandChannel;
+
 pub struct DaemonClient {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -1322,6 +1325,172 @@ mod tests {
         assert_eq!(
             compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    fn command_owner_pair() -> (OwnedCommandChannel, BufReader<UnixStream>) {
+        let (client, fixture) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        fixture
+            .set_read_timeout(Some(Duration::from_secs(17)))
+            .unwrap();
+        let wire = DaemonClient {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            next_id: 1,
+            notifications: Vec::new(),
+            poisoned: false,
+        };
+        (
+            OwnedCommandChannel::start(wire).unwrap(),
+            BufReader::new(fixture),
+        )
+    }
+
+    fn next_command(reader: &mut BufReader<UnixStream>) -> Value {
+        let (opcode, bytes) = server_read_ws_text(reader);
+        assert_eq!(opcode, 1);
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn mock_command_reply(reader: &mut BufReader<UnixStream>, value: Value) {
+        server_write_ws(reader.get_mut(), true, 1, value.to_string().as_bytes());
+    }
+
+    #[test]
+    fn command_owner_quiet_past_old_transport_timeout_and_unsolicited_ids_do_not_settle() {
+        let (owner, mut fixture) = command_owner_pair();
+        let remote = std::thread::spawn(move || {
+            let sent = next_command(&mut fixture);
+            assert_eq!(sent["method"], "command/exec");
+            assert_eq!(sent["params"]["processId"], "quiet");
+            // A reverse request can use a numerically identical ID.
+            mock_command_reply(
+                &mut fixture,
+                json!({"jsonrpc":"2.0","method":"test/reverse","id":sent["id"]}),
+            );
+            mock_command_reply(
+                &mut fixture,
+                json!({"jsonrpc":"2.0","method":"test/notice"}),
+            );
+            std::thread::sleep(Duration::from_millis(10_250));
+            mock_command_reply(
+                &mut fixture,
+                json!({"jsonrpc":"2.0","id":sent["id"],"result":{"exitCode":0,"stdout":"","stderr":""}}),
+            );
+        });
+        let timer = Instant::now();
+        let result = owner
+            .exec(json!({"processId":"quiet"}), Duration::from_secs(14))
+            .unwrap();
+        println!(
+            "mock quiet completion {} ms, no extra turn or approval response",
+            timer.elapsed().as_millis()
+        );
+        assert!(timer.elapsed() >= Duration::from_secs(10));
+        assert_eq!(owner.unsolicited_counts(), (1, 1));
+        assert_eq!(result["exitCode"], 0);
+        remote.join().unwrap();
+    }
+
+    #[test]
+    fn command_owner_prioritizes_control_and_keeps_foreign_denial_and_exit_separate() {
+        let (owner, mut fixture) = command_owner_pair();
+        let (foreign, mut foreign_fixture) = command_owner_pair();
+        let (started_rx_tx, started_rx) = std::sync::mpsc::channel();
+        let (permit_tx, permit_rx) = std::sync::mpsc::channel();
+        let io = std::thread::spawn(move || {
+            let start = next_command(&mut fixture);
+            assert_eq!(start["method"], "command/exec");
+            started_rx_tx.send(()).unwrap();
+            let control = next_command(&mut fixture);
+            assert_eq!(control["method"], "command/exec/terminate");
+            assert_eq!(control["params"]["processId"], start["params"]["processId"]);
+            mock_command_reply(&mut fixture, json!({"id":control["id"],"result":{}}));
+            permit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            mock_command_reply(
+                &mut fixture,
+                json!({"id":start["id"],"result":{"exitCode":137,"stdout":"","stderr":""}}),
+            );
+            // A queued request that already expired must not be sent.
+            let (op, _) = server_read_ws_text(&mut fixture);
+            assert_eq!(op, 8);
+        });
+        let other = std::thread::spawn(move || {
+            let call = next_command(&mut foreign_fixture);
+            assert_eq!(call["params"]["processId"], "one");
+            mock_command_reply(
+                &mut foreign_fixture,
+                json!({"id":call["id"],"error":{"code":-32600,"message":"no active command/exec for process id one"}}),
+            );
+        });
+        std::thread::scope(|scope| {
+            let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+            let ctl = &owner;
+            let initial = scope.spawn(move || {
+                let exit = ctl
+                    .exec(json!({"processId":"one"}), Duration::from_secs(5))
+                    .unwrap();
+                exit_tx.send(exit).unwrap();
+            });
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let queued = scope
+                .spawn(|| owner.exec(json!({"processId":"queued-1"}), Duration::from_millis(100)));
+            let queued2 = scope
+                .spawn(|| owner.exec(json!({"processId":"queued-2"}), Duration::from_millis(100)));
+            std::thread::sleep(Duration::from_millis(15));
+            assert!(matches!(
+                foreign.terminate(json!({"processId":"one"}), Duration::from_secs(2)),
+                Err(DaemonError::Rpc { code: -32600, .. })
+            ));
+            assert_eq!(
+                owner
+                    .terminate(json!({"processId":"one"}), Duration::from_secs(2))
+                    .unwrap(),
+                json!({})
+            );
+            assert!(exit_rx.try_recv().is_err());
+            assert!(queued.join().unwrap().is_err());
+            assert!(queued2.join().unwrap().is_err());
+            permit_tx.send(()).unwrap();
+            assert_eq!(
+                exit_rx.recv_timeout(Duration::from_secs(2)).unwrap()["exitCode"],
+                137
+            );
+            initial.join().unwrap();
+        });
+        drop(owner);
+        io.join().unwrap();
+        other.join().unwrap();
+    }
+
+    #[test]
+    fn command_owner_delivery_loss_does_not_retry() {
+        let (owner, mut fixture) = command_owner_pair();
+        let io = std::thread::spawn(move || {
+            let first = next_command(&mut fixture);
+            assert_eq!(first["method"], "command/exec");
+            fixture
+                .get_mut()
+                .shutdown(std::net::Shutdown::Both)
+                .unwrap();
+        });
+        let failed = owner
+            .exec(json!({"processId":"drop"}), Duration::from_secs(2))
+            .unwrap_err();
+        assert!(failed.to_string().contains("result unknown"));
+        io.join().unwrap();
+        let retry = owner
+            .terminate(json!({"processId":"drop"}), Duration::from_secs(1))
+            .unwrap_err();
+        assert!(
+            retry.to_string().contains("not dispatched")
+                || retry.to_string().contains("result unknown")
         );
     }
 

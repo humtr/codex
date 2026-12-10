@@ -86,7 +86,7 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
     // Mock official app-server daemon handling multiple sequential connections!
     let server = thread::spawn(move || {
         let mut active_steer_phase = false;
-        for conn in listener.incoming().take(8) {
+        for conn in listener.incoming().take(9) {
             let stream = conn.unwrap();
             let mut writer = stream.try_clone().unwrap();
             let mut reader = BufReader::new(stream);
@@ -149,7 +149,7 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                     }
                     "thread/read" => {
                         let tid = msg["params"]["threadId"].as_str().unwrap_or("");
-                        if tid == "tid-new-1" {
+                        if tid == "tid-new-1" && msg["params"]["includeTurns"] == true {
                             checkpoint("c-start-1", tid, Some("turn-1"), json!(true));
                         }
                         if tid == "tid-steer" {
@@ -186,6 +186,21 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                                 }
                             }))
                         }
+                    }
+                    "thread/turns/list" => {
+                        assert_eq!(msg["params"]["threadId"], "tid-new-1");
+                        assert_eq!(msg["params"]["itemsView"], "notLoaded");
+                        Some(
+                            json!({"id":id,"result":{"data":[{"id":"turn-1","status":"completed"}]}}),
+                        )
+                    }
+                    "thread/items/list" => {
+                        assert_eq!(msg["params"]["threadId"], "tid-new-1");
+                        assert_eq!(msg["params"]["turnId"], "turn-1");
+                        Some(json!({"id":id,"result":{"data":[
+                            {"turnId":"turn-1","item":{"type":"agentMessage","phase":"commentary","text":"progress"}},
+                            {"turnId":"turn-1","item":{"type":"agentMessage","phase":"final_answer","text":"original final"}}
+                        ]}}))
                     }
                     "turn/steer" => {
                         checkpoint(
@@ -250,10 +265,24 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
         json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"codex_threads","arguments":{"action":"list"}}}),
         json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"codex_threads","arguments":{"action":"list","limit":7,"cursor":"next","source_kinds":["exec"],"all_model_providers":true}}}),
         json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"codex_call","arguments":{"action":"thread_rename","intent":"recovery","call_id":"rename-1","arguments":{"thread_id":"tid-new-1","name":"Renamed"}}}}),
+        json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"wait","thread_id":"tid-new-1","turn_id":"turn-1"}}}),
     ];
     let lines = ordered_replies(child, &reqs);
     server.join().unwrap();
-    assert_eq!(lines.len(), 12);
+    assert_eq!(lines.len(), 13);
+    let waited: Value =
+        serde_json::from_str(lines[12]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(waited["final_answer"], "original final");
+    assert_eq!(waited["latest_message"], "progress");
+    assert_eq!(waited["executed"], false);
+    assert_eq!(
+        fs::read_dir(&rcpt)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+            .count(),
+        4
+    );
 
     // 5 static tools
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
@@ -682,4 +711,51 @@ fn b64(input: &[u8]) -> String {
         });
     }
     s
+}
+
+#[test]
+fn no_standalone_native_authority_or_receipt_is_created_by_mode_selection() {
+    let root = temp_dir("c175");
+    let home = root.join("home");
+    let tmp = root.join("tmp");
+    let receipt = root.join("receipt");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&tmp).unwrap();
+    for mode in ["prod-curated", "candidate-full"] {
+        let child = Command::new(bin())
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp)
+            .env("TERMUX_CODEX_RECEIPT_DIR", &receipt)
+            .env("TERMUX_CODEX_NATIVE_MODE", mode)
+            .env_remove("CODEX_HOME")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let requests = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"codex_catalog","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"codex_mutate","arguments":{
+                "action":"fs/writeFile","call_id":"x","intent":"fresh","arguments":{"path":"/fixture/x","dataBase64":"eA=="}}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"codex_call","arguments":{
+                "action":"fs/readFile","mode":"candidate-full","arguments":{"path":"/fixture/x"}}}}),
+        ];
+        let replies = ordered_replies(child, &requests);
+        let tool_defs = replies[1]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tool_defs.len(), 5);
+        assert!(tool_defs
+            .iter()
+            .all(|t| t["annotations"]["readOnlyHint"] == true));
+        let parse = |n: usize| -> Value {
+            serde_json::from_str(replies[n]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+        assert_eq!(parse(2)["count"], 10);
+        assert_eq!(parse(3)["error"], "codex_native_not_qualified");
+        assert_eq!(parse(4)["error"], "codex_native_not_qualified");
+        assert!(!receipt.exists());
+    }
+    fs::remove_dir_all(root).unwrap();
 }

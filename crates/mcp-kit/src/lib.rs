@@ -46,6 +46,7 @@ pub struct ToolDef {
     pub description: String,
     pub input_schema: Value,
     pub idempotent: bool,
+    effectful: bool,
 }
 
 impl ToolDef {
@@ -60,7 +61,20 @@ impl ToolDef {
             description: description.into(),
             input_schema,
             idempotent,
+            effectful: false,
         }
+    }
+
+    /// Explicit metadata for a new, separately authorized effect tool. Existing
+    /// constructors and their annotations remain unchanged.
+    pub fn new_effectful(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: Value,
+    ) -> Self {
+        let mut tool = Self::new(name, description, input_schema, false);
+        tool.effectful = true;
+        tool
     }
 
     pub fn to_mcp_json(&self) -> Value {
@@ -68,7 +82,10 @@ impl ToolDef {
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema,
-            "annotations": tool_annotations(self.idempotent)
+            "annotations": if self.effectful {
+                json!({"readOnlyHint":false,"destructiveHint":true,
+                    "openWorldHint":true,"idempotentHint":false})
+            } else { tool_annotations(self.idempotent) }
         })
     }
 }
@@ -262,9 +279,24 @@ fn current_receipt_outcome(schema: &str, v: &Value, settled: bool) -> Option<Rec
     let expected_settlement = match schema {
         "termux-mcp-shell-receipt" => Some(true),
         "termux-codex-mcp-receipt" => Some(match state {
+            "output_unavailable"
+                if matches!(
+                    v["action"].as_str(),
+                    Some(
+                        "command/exec"
+                            | "command/exec/terminate"
+                            | "fs/writeFile"
+                            | "fs/createDirectory"
+                            | "fs/copy"
+                            | "fs/remove"
+                    )
+                ) =>
+            {
+                false
+            }
             "ok" | "output_unavailable" => !matches!(
                 v["action"].as_str(),
-                Some("thread_compact" | "review_start")
+                Some("thread_compact" | "review_start" | "command/exec/terminate")
             ),
             "settled" => true,
             _ => false,
@@ -338,6 +370,23 @@ fn current_receipt_outcome(schema: &str, v: &Value, settled: bool) -> Option<Rec
                     result_id(&v["data"]["reviewThreadId"]) && result_id(&v["data"]["turn"]["id"]),
                 ),
                 Some("goal_clear") => Some(v["data"]["cleared"].is_boolean()),
+                Some("command/exec") => Some(
+                    v["data"]["exitCode"]
+                        .as_i64()
+                        .is_some_and(|code| i32::try_from(code).is_ok())
+                        && v["data"]["stdout"].is_string()
+                        && v["data"]["stderr"].is_string(),
+                ),
+                Some(
+                    "command/exec/terminate"
+                    | "fs/writeFile"
+                    | "fs/createDirectory"
+                    | "fs/copy"
+                    | "fs/remove",
+                ) => Some(
+                    data.and_then(Value::as_object)
+                        .is_some_and(|obj| obj.is_empty()),
+                ),
                 Some("thread_archive" | "thread_rename" | "thread_compact") => {
                     Some(data.is_some_and(|d| {
                         d.is_null() || d.as_object().is_some_and(|o| o.is_empty())
@@ -481,18 +530,32 @@ impl ReceiptStore {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(_) => return Err("receipt_directory_unavailable"),
         }
-        let meta = fs::symlink_metadata(&root).map_err(|_| "receipt_directory_unavailable")?;
+        Self::open_existing(root, schema, conflict_error)?.ok_or("receipt_directory_unavailable")
+    }
+
+    /// Lookup-only opening. In particular, a recovery miss creates no directory
+    /// or claim and cannot infer that the original never executed.
+    pub fn open_existing(
+        root: PathBuf,
+        schema: impl Into<String>,
+        conflict_error: impl Into<String>,
+    ) -> Result<Option<Self>, &'static str> {
+        let meta = match fs::symlink_metadata(&root) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("receipt_directory_unavailable"),
+        };
         if !meta.file_type().is_dir()
             || meta.uid() != unsafe { libc::geteuid() }
             || meta.permissions().mode() & 0o077 != 0
         {
             return Err("receipt_directory_unsafe");
         }
-        Ok(Self {
+        Ok(Some(Self {
             root,
             schema: schema.into(),
             conflict_error: conflict_error.into(),
-        })
+        }))
     }
 
     pub fn receipt_path(&self, call_id: &str) -> PathBuf {

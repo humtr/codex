@@ -17,6 +17,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod native;
+mod observe;
+
 const RECEIPT_SCHEMA: &str = "termux-codex-mcp-receipt";
 const STATIC_TOOL_NAMES: &[&str] = &[
     "codex_status",
@@ -68,11 +71,11 @@ fn static_tools() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "codex_turn",
-            "Drive a Codex turn via official app-server daemon JSON-RPC: start (1-shot new thread + first turn when thread_id is omitted, or resume existing thread), steer an active turn, or interrupt an active turn. Use intent=fresh only for newly authorized effects. For uncertain delivery use intent=recovery with the exact original call_id and effect arguments; absence is UNKNOWN, never execution.",
+            "Drive a Codex turn via official app-server daemon JSON-RPC: start (1-shot new thread + first turn when thread_id is omitted, or resume existing thread), steer an active turn, or interrupt an active turn. wait reads an exact original thread_id and turn_id once, without call_id or intent. Use intent=fresh only for newly authorized effects. For uncertain delivery use intent=recovery with the exact original call_id and effect arguments; absence is UNKNOWN, never execution.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["start", "steer", "interrupt"] },
+                     "action": { "type": "string", "enum": ["start", "steer", "interrupt", "wait"] },
                     "call_id": { "type": "string", "minLength": 1, "maxLength": 160 },
                     "intent": { "type":"string", "enum":["fresh","recovery"] },
                     "profile": { "type": "string" },
@@ -87,7 +90,12 @@ fn static_tools() -> Vec<ToolDef> {
                     "turn_id": { "type": "string", "description": "Optional active turn ID for interrupt (auto-resolved if omitted)" },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 120000, "description": "Bounded wait for turn settlement on start/steer (default 15000ms)" }
                 },
-                "required": ["action", "call_id", "intent"],
+                "required": ["action"],
+                "allOf": [{
+                    "if":{"properties":{"action":{"const":"wait"}}},
+                    "then":{"required":["thread_id","turn_id"],"not":{"anyOf":[{"required":["call_id"]},{"required":["intent"]}]}},
+                    "else":{"required":["call_id","intent"]}
+                }],
                 "additionalProperties": false
             }),
             false,
@@ -672,6 +680,7 @@ pub struct CodexMcpServer {
     tmpdir: PathBuf,
     receipt_root: PathBuf,
     registry: ExtensionRegistry,
+    native: native::Candidate,
 }
 
 impl CodexMcpServer {
@@ -693,11 +702,17 @@ impl CodexMcpServer {
             .map(PathBuf::from)
             .unwrap_or_else(|| prefix.join("var/tmp/termux-codex-mcp-receipts"));
 
+        let mode = match env::var("TERMUX_CODEX_NATIVE_MODE") {
+            Ok(value) => native::Mode::parse(Some(&value))?,
+            Err(env::VarError::NotPresent) => native::Mode::parse(None)?,
+            Err(_) => return Err("invalid TERMUX_CODEX_NATIVE_MODE".to_owned()),
+        };
         Ok(Self {
             home,
             tmpdir,
             receipt_root,
             registry: build_extension_registry(),
+            native: native::Candidate::closed(mode),
         })
     }
 
@@ -708,6 +723,7 @@ impl CodexMcpServer {
             tmpdir,
             receipt_root,
             registry: build_extension_registry(),
+            native: native::Candidate::closed(native::Mode::ProdCurated),
         }
     }
 
@@ -1077,7 +1093,66 @@ impl CodexMcpServer {
         out
     }
 
+    /// One non-effecting observation: no turn admission, no receipt creation,
+    /// and never a substitute for the original mutation recovery endpoint.
+    fn handle_turn_wait(&self, args: &Value) -> (Value, bool) {
+        let Some(obj) = args.as_object() else {
+            return reject_payload(
+                "codex_wait_arguments_invalid",
+                "arguments must be an object",
+            );
+        };
+        if let Err(e) = check_allowed_keys(obj, &["action", "profile", "thread_id", "turn_id"]) {
+            return reject_payload("codex_wait_arguments_invalid", e);
+        }
+        let profile = match optional_nonempty_str(obj, "profile") {
+            Ok(profile) => profile,
+            Err(e) => return reject_payload("codex_profile_invalid", e),
+        };
+        let (Some(thread_id), Some(turn_id)) =
+            (args["thread_id"].as_str(), args["turn_id"].as_str())
+        else {
+            return reject_payload(
+                "codex_wait_identifiers_required",
+                "exact thread_id and turn_id are required",
+            );
+        };
+        if thread_id.is_empty() || turn_id.is_empty() {
+            return reject_payload(
+                "codex_wait_identifiers_required",
+                "exact thread_id and turn_id are required",
+            );
+        }
+        let (_, home) = match resolve_codex_home(&self.home, profile) {
+            Ok(v) => v,
+            Err(e) => return reject_payload("codex_profile_invalid", e),
+        };
+        let mut client = match self.connect(&home) {
+            Ok(client) => client,
+            Err(DaemonError::SocketNotFound(_)) => {
+                return err_payload(
+                    "codex_daemon_not_running",
+                    "codex app-server daemon is not running",
+                )
+            }
+            Err(e) => return err_payload("codex_daemon_unreachable", e.to_string()),
+        };
+        let result = observe::snapshot(&mut client, thread_id, turn_id);
+        client.close();
+        match result {
+            Ok(result) => (result, false),
+            Err(e) => (
+                json!({"state":"delivery_unknown","executed":false,"thread_id":thread_id,
+                "turn_id":turn_id,"error":"codex_turn_observation_incomplete","detail":e}),
+                true,
+            ),
+        }
+    }
+
     fn handle_turn(&self, args: &Value) -> (Value, bool) {
+        if args["action"] == "wait" {
+            return self.handle_turn_wait(args);
+        }
         let Some(obj) = args.as_object() else {
             return reject_payload(
                 "codex_turn_arguments_invalid",
@@ -1544,10 +1619,21 @@ impl CodexMcpServer {
                 "codex_catalog takes no arguments",
             );
         }
-        (self.registry.catalog_json(), false)
+        let mut catalog = self.registry.catalog_json();
+        let actions = catalog["actions"].as_array_mut().expect("static catalog");
+        actions.extend(self.native.catalog_entries());
+        catalog["count"] = json!(actions.len());
+        (catalog, false)
     }
 
     fn handle_call_extension(&self, args: &Value) -> (Value, bool) {
+        if args["action"]
+            .as_str()
+            .and_then(native::Action::find)
+            .is_some()
+        {
+            return self.handle_native("codex_call", args);
+        }
         let Some(obj) = args.as_object() else {
             return reject_payload(
                 "codex_call_arguments_invalid",
@@ -1940,6 +2026,223 @@ impl CodexMcpServer {
     }
 }
 
+impl CodexMcpServer {
+    fn handle_native(&self, name: &str, args: &Value) -> (Value, bool) {
+        let Some(obj) = args.as_object() else {
+            return reject_payload(
+                "codex_native_arguments_invalid",
+                "arguments must be an object",
+            );
+        };
+        let Some(action) = obj
+            .get("action")
+            .and_then(Value::as_str)
+            .and_then(native::Action::find)
+        else {
+            return reject_payload("codex_native_action_invalid", "unknown native action");
+        };
+        if action.route() != name {
+            return reject_payload(
+                "codex_native_route_denied",
+                "native effects require the dedicated route",
+            );
+        }
+        let Some(authority) = self.native.authority(action) else {
+            return reject_payload(
+                "codex_native_not_qualified",
+                "this local runtime has no admitted native authority",
+            );
+        };
+        let keys: &[&str] = if action.mutates() {
+            &[
+                "action",
+                "arguments",
+                "profile",
+                "call_id",
+                "original_call_id",
+                "intent",
+            ]
+        } else {
+            &["action", "arguments", "profile"]
+        };
+        if let Err(e) = check_allowed_keys(obj, keys) {
+            return reject_payload("codex_native_arguments_invalid", e);
+        }
+        let profile = match optional_nonempty_str(obj, "profile") {
+            Ok(profile) => profile,
+            Err(e) => return reject_payload("codex_profile_invalid", e),
+        };
+        let params = match action.check(&args["arguments"]) {
+            Ok(params) => params,
+            Err(e) => return reject_payload("codex_native_arguments_invalid", e),
+        };
+        let (call_id, recovery, original_call_id) = if action.mutates() {
+            let id = match validate_call_id(args) {
+                Ok(id) => id,
+                Err(_) => {
+                    return reject_payload(
+                        "codex_call_id_invalid",
+                        "native mutation requires call_id",
+                    )
+                }
+            };
+            let recovery = match obj.get("intent").and_then(Value::as_str) {
+                Some("fresh") => false,
+                Some("recovery") => true,
+                _ => {
+                    return reject_payload(
+                        "codex_intent_required",
+                        "native mutation requires fresh or recovery",
+                    )
+                }
+            };
+            let original_id = match (action, obj.get("original_call_id")) {
+                (native::Action::Terminate, Some(Value::String(id)))
+                    if !id.is_empty() && id.len() <= 160 && !id.contains(' ') =>
+                {
+                    Some(id.as_str())
+                }
+                (native::Action::Terminate, _) | (_, Some(_)) => {
+                    return reject_payload(
+                        "codex_native_origin_invalid",
+                        "terminate alone requires the original exec call ID",
+                    )
+                }
+                (_, None) => None,
+            };
+            (Some(id), recovery, original_id)
+        } else {
+            (None, false, None)
+        };
+        let home = match effect_profile_home(&self.home, profile, recovery) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let caller = native::Caller {
+            scope: &home,
+            call_id,
+            original_call_id,
+        };
+        // Admission and invocation are owned by the same boundary. This worker
+        // does not turn a filter/annotation into a capability.
+        let Some(call_id) = caller.call_id else {
+            if let Err(e) = authority.admit(action, &params, &caller) {
+                return reject_payload("codex_native_authority_denied", e);
+            }
+            return match authority.invoke(action, params, &caller) {
+                Ok(data) => match check_bounded_response(&data, "native read") {
+                    Ok(()) => (
+                        json!({"state":"ok","action":action.name(),"data":data}),
+                        false,
+                    ),
+                    Err(e) => e,
+                },
+                Err(e) => err_payload("codex_native_read_failed", e),
+            };
+        };
+        let Some(scope_path) = caller.scope.to_str() else {
+            return reject_payload("codex_profile_invalid", "profile path must be UTF-8");
+        };
+        // Same durable owner/schema and per-profile scope as existing effects.
+        let scope = sha256_hex(json!(["termux-codex", scope_path]).to_string().as_bytes());
+        let fp = sha256_hex(
+            json!([
+                "termux-codex-native",
+                scope_path,
+                action.name(),
+                params,
+                caller.original_call_id
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+        if !recovery {
+            if let Err(e) = authority.admit(action, &params, &caller) {
+                return reject_payload("codex_native_authority_denied", e);
+            }
+        }
+        let store = if recovery {
+            match ReceiptStore::open_existing(
+                self.receipt_root.clone(),
+                RECEIPT_SCHEMA,
+                "codex_call_id_payload_conflict",
+            ) {
+                Ok(Some(store)) => store,
+                Ok(None) => return (mcp_kit::recovery_missing(), true),
+                Err(e) => return (mcp_kit::recovery_unavailable(e), true),
+            }
+        } else {
+            match ReceiptStore::open(
+                self.receipt_root.clone(),
+                RECEIPT_SCHEMA,
+                "codex_call_id_payload_conflict",
+            ) {
+                Ok(store) => store,
+                Err(e) => return reject_payload(e, "receipt store unavailable"),
+            }
+        };
+        let outcome_error = |v: &Value| {
+            matches!(
+                v["state"].as_str(),
+                Some(
+                    "error" | "rejected" | "delivery_unknown" | "output_unavailable" | "not_found"
+                )
+            )
+        };
+        if recovery {
+            let v = store.recover_exact(call_id, &fp, &scope);
+            return (v.clone(), outcome_error(&v));
+        }
+        let existing = store.inspect_exact(call_id, &fp, &scope);
+        if existing["state"] != "not_found" {
+            let is_error = outcome_error(&existing);
+            return (existing, is_error);
+        }
+        let claim = match store.claim_scoped(call_id, &fp, &scope) {
+            ReceiptClaim::Acquired(key) => key,
+            ReceiptClaim::Existing(v) => return (v.clone(), outcome_error(&v)),
+            ReceiptClaim::Rejected(e) => {
+                return reject_payload(e, "could not acquire call_id receipt")
+            }
+        };
+        let (response, terminal) = match authority.invoke(action, params, &caller) {
+            Ok(data) if data.to_string().len() <= MAX_READ_RESPONSE_BYTES => {
+                let mut response =
+                    json!({"state":"ok","action":action.name(),"data":data,"replay_safe":true});
+                let terminal = action != native::Action::Terminate;
+                if !terminal {
+                    response["quiescence"] = json!("unverified");
+                }
+                (response, terminal)
+            }
+            Ok(_) => (
+                json!({"state":"output_unavailable","executed":"unknown",
+                "rpc_acknowledged":true,"output_unavailable":true,"action":action.name(),
+                "error":"codex_native_response_too_large","replay_safe":true}),
+                false,
+            ),
+            Err(e) => (
+                json!({"state":"delivery_unknown","executed":"unknown","action":action.name(),
+                "detail":e,"error":"codex_native_delivery_unknown","replay_safe":true}),
+                false,
+            ),
+        };
+        let saved = if terminal {
+            store.commit(&claim, &fp, &response).map(Some)
+        } else {
+            store.update_started(&claim, |_| Some((response.clone(), false)))
+        };
+        let result = match saved {
+            Ok(Some(v)) => {
+                store.prune_settled(512);
+                v
+            }
+            Ok(None) => mcp_kit::receipt_write_failed(response, "receipt_outcome_missing"),
+            Err(e) => mcp_kit::receipt_write_failed(response, e),
+        };
+        (result.clone(), outcome_error(&result))
+    }
+}
 impl McpHandler for CodexMcpServer {
     fn server_name(&self) -> &str {
         "TermuxCodex"
@@ -1950,7 +2253,13 @@ impl McpHandler for CodexMcpServer {
     }
 
     fn tools(&self) -> Vec<ToolDef> {
-        static_tools()
+        let mut tools = static_tools();
+        if self.native.has_effects() {
+            tools.push(native::tool(|action| {
+                self.native.authority(action).is_some()
+            }));
+        }
+        tools
     }
 
     fn call_tool(&mut self, name: &str, arguments: &Value) -> (Value, bool) {
@@ -1960,6 +2269,7 @@ impl McpHandler for CodexMcpServer {
             "codex_turn" => self.handle_turn(arguments),
             "codex_catalog" => self.handle_catalog(arguments),
             "codex_call" => self.handle_call_extension(arguments),
+            native::TOOL => self.handle_native(native::TOOL, arguments),
             _ => reject_payload("codex_tool_unknown", format!("unknown tool '{name}'")),
         }
     }
