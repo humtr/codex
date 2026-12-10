@@ -277,3 +277,175 @@ fn synthetic_admission_fails_before_effect_and_recovery_miss_never_executes() {
     assert_eq!(f.effects.load(Ordering::Relaxed), 0);
     assert!(f.files.lock().unwrap().is_empty());
 }
+
+#[test]
+#[ignore = "requires explicit isolated 0.175.0 daemon fixture, never a deployed daemon"]
+fn native_mcp_fixture_to_real_0175_fd35_daemon() {
+    use codex_daemon_client::{DaemonClient, OwnedCommandChannel};
+    use std::time::{Duration, Instant};
+
+    struct RealFixture {
+        scope: PathBuf,
+        tmp: PathBuf,
+        read: PathBuf,
+        expected_exec: Map<String, Value>,
+        owner: OwnedCommandChannel,
+        calls: AtomicUsize,
+    }
+    impl Authority for RealFixture {
+        fn covers(&self, a: Action) -> bool {
+            matches!(a, Action::ReadFile | Action::Exec)
+        }
+        fn admit(
+            &self,
+            a: Action,
+            p: &Map<String, Value>,
+            caller: &Caller<'_>,
+        ) -> Result<(), &'static str> {
+            if caller.scope != self.scope || caller.original_call_id.is_some() {
+                return Err("not the isolated fixture identity");
+            }
+            match a {
+                Action::ReadFile
+                    if p["path"].as_str().map(Path::new) == Some(self.read.as_path())
+                        && caller.call_id.is_none()
+                        && std::fs::symlink_metadata(&self.read)
+                            .is_ok_and(|m| m.file_type().is_file() && m.len() == 13) =>
+                {
+                    Ok(())
+                }
+                Action::Exec
+                    if p == &self.expected_exec && caller.call_id == Some("fixed-0175-exec") =>
+                {
+                    Ok(())
+                }
+                _ => Err("not an exact authorized scratch operation"),
+            }
+        }
+        fn invoke(
+            &self,
+            a: Action,
+            p: Map<String, Value>,
+            caller: &Caller<'_>,
+        ) -> Result<Value, &'static str> {
+            self.admit(a, &p, caller)?;
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            match a {
+                Action::ReadFile => {
+                    let mut c = DaemonClient::connect(
+                        &self.scope,
+                        &self.tmp,
+                        Duration::from_secs(5),
+                        "isolated-native-read",
+                        "0.1",
+                    )
+                    .map_err(|_| "fixture connect failed")?;
+                    let result = c
+                        .call(a.name(), Value::Object(p))
+                        .map_err(|_| "fixture read failed");
+                    c.close();
+                    result
+                }
+                Action::Exec => self
+                    .owner
+                    .exec(Value::Object(p), Duration::from_secs(7))
+                    .map_err(|_| "fixture exec failed"),
+                _ => Err("not implemented by fixture authority"),
+            }
+        }
+    }
+    // Ordinary binaries never compile this authority. This explicitly selected
+    // test runs only against a scratch daemon and owns the scratch file itself.
+    let fixture = PathBuf::from(
+        std::env::var_os("TERMUX_CODEX_TEST_FIXTURE_ROOT").expect("explicit scratch fixture"),
+    );
+    let scoped = PathBuf::from(
+        std::env::var_os("TERMUX_CODEX_TEST_DAEMON_HOME").expect("explicit scratch daemon home"),
+    );
+    let tmp = PathBuf::from(
+        std::env::var_os("TERMUX_CODEX_TEST_DAEMON_TMP").expect("explicit scratch daemon TMPDIR"),
+    );
+    let printf = PathBuf::from(
+        std::env::var_os("TERMUX_CODEX_TEST_PRINTF").expect("explicit scratch fixture printf"),
+    );
+    let fixture = fixture.canonicalize().unwrap();
+    assert!(scoped.canonicalize().unwrap().starts_with(&fixture));
+    assert!(printf.canonicalize().unwrap().starts_with(&fixture));
+    assert!(fixture
+        .components()
+        .any(|c| matches!(c,Component::Normal(n) if n.to_string_lossy().starts_with("r175."))));
+    assert_eq!(
+        std::env::var_os("CODEX_HOME").as_deref(),
+        Some(scoped.as_os_str())
+    );
+    let root = Scratch::new();
+    let work = fixture.join(format!("candidate-actual-{}", std::process::id()));
+    std::fs::create_dir(&work).unwrap();
+    let cleanup = Scratch(work);
+    let file = cleanup.0.join("only-owned-file");
+    std::fs::write(&file, b"ASTRA175\x00FS\xff\n").unwrap();
+    let params = json!({"command":[printf,"r175-integrated"],"cwd":cleanup.0,
+        "processId":"termuxcodex-fixed-0175","timeoutMs":1500,"outputBytesCap":128});
+    let c = DaemonClient::connect(
+        &scoped,
+        &tmp,
+        Duration::from_secs(5),
+        "isolated-native-exec",
+        "0.1",
+    )
+    .unwrap();
+    let backend = Arc::new(RealFixture {
+        scope: scoped,
+        tmp: tmp.clone(),
+        read: file.clone(),
+        expected_exec: params.as_object().unwrap().clone(),
+        owner: OwnedCommandChannel::start(c).unwrap(),
+        calls: AtomicUsize::new(0),
+    });
+    let mut server = CodexMcpServer::for_test(root.0.clone(), tmp, root.0.join("receipts"));
+    server.native = Candidate::fixture(Arc::clone(&backend) as Arc<dyn Authority>);
+    let catalog = server.call_tool("codex_catalog", &json!({})).0;
+    assert_eq!(catalog["count"], 12);
+    assert_eq!(server.tools().len(), 6);
+    let began = Instant::now();
+    let (read, err) = call(&mut server, Action::ReadFile, json!({"path":file}), "", "");
+    assert!(!err, "{read}");
+    assert_eq!(read["data"]["dataBase64"], "QVNUUkExNzUARlP/Cg==");
+    println!(
+        "actual_0175_mcp_fs_read {}ms {}",
+        began.elapsed().as_millis(),
+        read
+    );
+    let began = Instant::now();
+    let (exe, err) = call(
+        &mut server,
+        Action::Exec,
+        params.clone(),
+        "fixed-0175-exec",
+        "fresh",
+    );
+    assert!(!err, "{exe}");
+    assert_eq!(
+        exe["data"],
+        json!({"exitCode":0,"stdout":"r175-integrated","stderr":""})
+    );
+    println!(
+        "actual_0175_mcp_exec {}ms {}",
+        began.elapsed().as_millis(),
+        exe
+    );
+    let (recovered, err) = call(
+        &mut server,
+        Action::Exec,
+        params.clone(),
+        "fixed-0175-exec",
+        "recovery",
+    );
+    assert!(!err, "{recovered}");
+    assert_eq!(recovered["replayed_from_receipt"], true);
+    let mut wrong = params;
+    wrong["command"][1] = json!("not-affirmed-fixture");
+    assert!(call(&mut server, Action::Exec, wrong, "fixed-0175-exec", "fresh").1);
+    assert_eq!(backend.calls.load(Ordering::Relaxed), 2);
+    println!("actual_0175_mcp_native_calls=2 recovery_new_calls=0 model_turns=0");
+}
