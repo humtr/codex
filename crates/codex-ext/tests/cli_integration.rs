@@ -430,103 +430,137 @@ fn queued_handoff_survives_the_tui_exiting_before_the_launcher_reads_it() {
 }
 
 #[test]
-fn interrupted_handoff_recovers_only_an_explicit_source_uuid() {
-    const THREAD: &str = "01940000-0000-7000-8000-000000000001";
-    for (late_source, known) in [(false, false), (false, true), (true, false), (true, true)] {
-        let root = temp_root("cdx-late-switch");
-        let fake = root.join("codex");
-        let trace = root.join("trace");
-        let ready = root.join("ready");
-        let retired = if late_source {
-            // A local fixture directory becoming unavailable only after
-            // graceful TUI exit makes the late source observation fail.
-            let home = root.join(".codex");
-            fs::create_dir(&home).unwrap();
-            home.join("app-server-control")
-        } else {
-            root.join(".local/share/codex/manager/profiles/fixture/profile.meta")
-        };
-        fs::write(
-            &fake,
-            format!(
-                r#"#!/bin/sh
+fn switch_preserves_live_window_or_quits_without_guessing_source() {
+    const STARTED_SOURCE: &str = "01940000-0000-7000-8000-000000000001";
+    const OTHER_DESTINATION: &str = "01940000-0000-7000-8000-000000000002";
+    for early_target in [true, false] {
+        for late_source in [false, true] {
+            if early_target && late_source {
+                continue;
+            }
+            for (start, destination) in [
+                (None, OTHER_DESTINATION),
+                (Some(STARTED_SOURCE), OTHER_DESTINATION),
+                (Some(STARTED_SOURCE), STARTED_SOURCE),
+            ] {
+                let root = temp_root("cdx-switch-authority");
+                let fake = root.join("codex");
+                let trace = root.join("trace");
+                let ready = root.join("ready");
+                let finished = root.join("exit");
+                let terminated = root.join("terminated");
+                let unavailable = if late_source {
+                    // Simulate a source control directory unavailable only
+                    // after the fake TUI is retired; no daemon is contacted.
+                    let home = root.join(".codex");
+                    fs::create_dir(&home).unwrap();
+                    home.join("app-server-control")
+                } else {
+                    root.join(".local/share/codex/manager/profiles/fixture/profile.meta")
+                };
+                fs::write(
+                    &fake,
+                    format!(
+                        r#"#!/bin/sh
 printf '%s|%s\n' "${{CODEX_HOME:-DEFAULT}}" "$*" >> '{trace}'
-if [ "$1" = resume ]; then exit 0; fi
 if [ -f '{ready}' ]; then exit 39; fi
-trap 'printf "fixture retired\n" > "{retired}"; exit 0' TERM
+trap 'printf "fixture unavailable\n" > "{unavailable}"; : > "{terminated}"; exit 0' TERM
 : > '{ready}'
-for i in $(seq 100); do sleep 0.05; done
+for i in $(seq 120); do [ -f '{finished}' ] && exit 0; sleep 0.05; done
 exit 40
 "#,
-                trace = trace.display(),
-                ready = ready.display(),
-                retired = retired.display(),
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-        let command = || {
-            let mut cmd = Command::new(ext_bin());
-            cmd.env("HOME", &root)
-                .env("PREFIX", root.join("usr"))
-                .env("TMPDIR", &root)
-                .env("CODEX_EXT_CODEX_BIN", &fake)
-                .env_remove("CODEX_HOME")
-                .env_remove("CODEX_THREAD_ID")
-                .current_dir(&root);
-            cmd
-        };
-        assert!(command()
-            .args(["profile", "create", "fixture"])
-            .output()
-            .unwrap()
-            .status
-            .success());
-        let launcher = command()
-            .arg("ordinary one-shot fixture")
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = launcher.id().to_string();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while !ready.exists() && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
+                        trace = trace.display(),
+                        ready = ready.display(),
+                        finished = finished.display(),
+                        terminated = terminated.display(),
+                        unavailable = unavailable.display(),
+                    ),
+                )
+                .unwrap();
+                fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+                let command = || {
+                    let mut cmd = Command::new(ext_bin());
+                    cmd.env("HOME", &root)
+                        .env("PREFIX", root.join("usr"))
+                        .env("TMPDIR", &root)
+                        .env("CODEX_EXT_CODEX_BIN", &fake)
+                        .env_remove("CODEX_HOME")
+                        .env_remove("CODEX_THREAD_ID")
+                        .current_dir(&root);
+                    cmd
+                };
+                assert!(command()
+                    .args(["profile", "create", "fixture"])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+                let args = match start {
+                    Some(id) => vec!["resume", id],
+                    None => vec!["ordinary one-shot fixture"],
+                };
+                let mut launcher = command()
+                    .args(&args)
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let pid = launcher.id();
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while !ready.exists() && std::time::Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(ready.exists(), "fixture launched");
+                if early_target {
+                    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) }, 0);
+                }
+                let request = command()
+                    .args(["use", "fixture", destination, "--session", &pid.to_string()])
+                    .output();
+                if early_target {
+                    let write_result = fs::write(&unavailable, "fixture unavailable\n");
+                    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) }, 0);
+                    write_result.unwrap();
+                }
+                let request = request.unwrap();
+                assert!(request.status.success(), "{request:?}");
+                if early_target {
+                    let handoff = root
+                        .join(".local/state/codex/ext/handoff")
+                        .join(format!("{pid}.json"));
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    while (handoff.exists() || handoff.with_extension("claimed").exists())
+                        && std::time::Instant::now() < deadline
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(launcher.try_wait().unwrap().is_none());
+                    fs::write(&finished, "").unwrap();
+                }
+                let result = launcher.wait_with_output().unwrap();
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                assert!(
+                    stderr.contains(if late_source {
+                        "cannot verify daemon state"
+                    } else {
+                        "unrecognized or mismatched profile metadata"
+                    }),
+                    "{stderr}"
+                );
+                assert_eq!(
+                    fs::read_to_string(trace).unwrap(),
+                    format!("DEFAULT|{}\n", args.join(" "))
+                );
+                if early_target {
+                    assert!(!terminated.exists());
+                    assert!(result.status.success(), "{stderr}");
+                } else {
+                    assert!(terminated.exists());
+                    assert_eq!(result.status.code(), Some(2), "{stderr}");
+                    assert!(stderr.contains("no session relaunched"), "{stderr}");
+                }
+                fs::remove_dir_all(root).unwrap();
+            }
         }
-        assert!(ready.exists(), "fixture launched");
-        let mut handoff = command();
-        handoff.args(["use", "fixture", "--session", &pid]);
-        if known {
-            handoff.arg(THREAD);
-        }
-        let request = handoff.output().unwrap();
-        assert!(request.status.success(), "{request:?}");
-        let result = launcher.wait_with_output().unwrap();
-        let trace = fs::read_to_string(trace).unwrap();
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert_eq!(fs::read_to_string(retired).unwrap(), "fixture retired\n");
-        assert!(
-            stderr.contains(if late_source {
-                "cannot verify daemon state"
-            } else {
-                "unrecognized or mismatched profile metadata"
-            }),
-            "{stderr}"
-        );
-        if known {
-            assert!(result.status.success(), "{stderr}");
-            assert_eq!(
-                trace,
-                format!("DEFAULT|ordinary one-shot fixture\nDEFAULT|resume {THREAD}\n")
-            );
-        } else {
-            assert_eq!(result.status.code(), Some(2), "{stderr}");
-            assert!(
-                stderr.contains("original thread UUID is unknown, not relaunching"),
-                "{stderr}"
-            );
-            assert_eq!(trace, "DEFAULT|ordinary one-shot fixture\n");
-        }
-        fs::remove_dir_all(root).unwrap();
     }
 }
 

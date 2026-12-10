@@ -290,14 +290,10 @@ fn stop_switch_source(paths: &ExtPaths, source: &ProfileTarget) -> Result<(), St
     Ok(())
 }
 
-fn recover_original_thread(thread_id: Option<&str>, reason: &str) -> Result<Vec<OsString>, String> {
-    let id = thread_id
-        .filter(|id| crate::looks_like_uuid(id))
-        .ok_or_else(|| {
-            format!("switch aborted: {reason}; original thread UUID is unknown, not relaunching")
-        })?;
-    eprintln!("codex-ext: switch aborted: {reason}; resuming original thread {id}");
-    Ok(vec![OsString::from("resume"), OsString::from(id)])
+fn interrupted_switch_error(reason: &str) -> String {
+    format!(
+        "switch aborted after the original window closed: {reason}; no session relaunched. After resolving the error, reopen the original profile and select its saved conversation explicitly"
+    )
 }
 
 fn terminate_child_gracefully(child: &mut Child, timeout: Duration) {
@@ -446,7 +442,9 @@ pub fn run_launcher(
                     take_valid_handoff_ticket(paths, my_pid, my_start_ticks, generation)
                 {
                     handoff = Some((ticket, now + Duration::from_secs(600)));
-                    check_at = now;
+                    // Let the switching command return before the last
+                    // non-effecting checks, not after those checks pass.
+                    check_at = now + Duration::from_millis(30);
                 } else if let Some(status) = exited {
                     remove_session_file(paths, my_pid)?;
                     return Ok(exit_status_to_code(status));
@@ -492,8 +490,6 @@ pub fn run_launcher(
 
         let (ticket, _) = handoff.expect("handoff admitted by the launcher loop");
 
-        // Brief grace so the daemon-spawned `!cdx` child finishes returning exit 0 cleanly.
-        std::thread::sleep(Duration::from_millis(30));
         if exited.is_none() {
             terminate_child_gracefully(&mut child, Duration::from_secs(3));
         }
@@ -501,13 +497,8 @@ pub fn run_launcher(
 
         match ticket.kind.as_str() {
             "switch" => {
-                let new_target = match resolve_profile(paths, &ticket.target) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        next_args = recover_original_thread(ticket.thread_id.as_deref(), &err)?;
-                        continue;
-                    }
-                };
+                let new_target = resolve_profile(paths, &ticket.target)
+                    .map_err(|err| interrupted_switch_error(&err))?;
                 let old_home = current_target.codex_home(paths);
                 let (daemon_running, busy, auto_tid, auto_prov) =
                     match inspect_daemon_for_switch(paths, &old_home, &cwd, None) {
@@ -518,11 +509,9 @@ pub fn run_launcher(
                             auto_thread_provider,
                         } => (true, busy, auto_thread_id, auto_thread_provider),
                         DaemonProbe::Error(err) => {
-                            next_args = recover_original_thread(
-                                ticket.thread_id.as_deref(),
-                                &format!("cannot verify daemon state ({err})"),
-                            )?;
-                            continue;
+                            return Err(interrupted_switch_error(&format!(
+                                "cannot verify daemon state ({err})"
+                            )));
                         }
                     };
                 let allow_auto_tid = current_provider.is_none()
@@ -533,15 +522,11 @@ pub fn run_launcher(
                     None
                 });
                 if !busy.is_empty() {
-                    next_args = recover_original_thread(
-                        ticket.thread_id.as_deref(),
-                        &format!(
-                            "{} active conversations on '{}'",
-                            busy.len(),
-                            current_target.name()
-                        ),
-                    )?;
-                    continue;
+                    return Err(interrupted_switch_error(&format!(
+                        "{} active conversations on '{}'",
+                        busy.len(),
+                        current_target.name()
+                    )));
                 }
 
                 if daemon_running && current_target != new_target {
@@ -549,7 +534,7 @@ pub fn run_launcher(
                         // Outcome is uncertain; never start a destination or
                         // restart the source to infer whether stop took effect.
                         return Err(format!(
-                            "switch stopped before launching the destination: {err}"
+                            "switch stopped before launching the destination: {err}; no session relaunched. Verify the source daemon state before retrying"
                         ));
                     }
                 }
@@ -558,18 +543,14 @@ pub fn run_launcher(
                     {
                         Ok(true) => {}
                         Ok(false) => {
-                            next_args = recover_original_thread(
-                                ticket.thread_id.as_deref(),
-                                &format!("writer lock for {id} is still held after 3s"),
-                            )?;
-                            continue;
+                            return Err(interrupted_switch_error(&format!(
+                                "writer lock for {id} is still held after 3s"
+                            )));
                         }
                         Err(err) => {
-                            next_args = recover_original_thread(
-                                ticket.thread_id.as_deref(),
-                                &format!("cannot verify writer lock for {id}: {err}"),
-                            )?;
-                            continue;
+                            return Err(interrupted_switch_error(&format!(
+                                "cannot verify writer lock for {id}: {err}"
+                            )));
                         }
                     }
                 }
