@@ -1632,6 +1632,18 @@
     const accountId = account?.id || null;
     const res = await apiFetch(`/conversation/${encodeURIComponent(chatId)}`, accountId ? accountScope(accountId) : undefined);
     if (!res.ok || !res.json) return backendFailure(res);
+    if (opts.binding_only === true) {
+      // The conditional binding write needs identity, never message history.
+      // Retain the existing authenticated read and transport response cap.
+      const graph = res.json, current = graph.current_node;
+      const head = mappedNode(graph.mapping, current);
+      if (!head || (head.id != null && head.id !== current) ||
+          (graph.conversation_id != null && graph.conversation_id !== chatId)) {
+        return backendFailure(res, "remote_head_unavailable", null);
+      }
+      return {state:"ok", chat_id:chatId, account_id:accountId,
+        gizmo_id:graph.gizmo_id || null, current_node:current};
+    }
     let messages = extractLinearMessages(res.json);
     const userTurnCount = messages.filter((message) => message.role === "user").length;
     const limit = Math.max(1, Math.min(200, Number(opts.limit) || 50));

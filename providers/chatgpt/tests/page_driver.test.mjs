@@ -7459,3 +7459,24 @@ test("Provider transport counts distinguish observed 429, native failure and loc
   assert.deepEqual(await counts(), [1,1,1,1]);
   assert.equal(env.startCalls.length,1);
 });
+
+test("binding preflight projects only the selected head and checks explicit identities", async () => {
+  const read = async graph => {
+    const calls = [];
+    const env = createMockEnv({electron:true,nativeIdentity:()=>({id:"acc",userId:"display"}),
+      nativeGuard:()=>"acc", afterBackendCall:url=>calls.push(url),
+      apiMap:{"GET /backend-api/conversation/chat":{status:200,body:graph}}});
+    const ret = await env.driver.readChat({chat_id:"chat",verify_account:true,binding_only:true});
+    assert.deepEqual(calls,["/backend-api/conversation/chat"]);
+    return ret;
+  };
+  const g = {conversation_id:"chat",gizmo_id:"p",current_node:"head",mapping:{
+    head:{id:"head",parent:null,message:deliveryMessage("head")}}};
+  assert.deepEqual({...await read(g)}, {state:"ok",chat_id:"chat",account_id:"acc",gizmo_id:"p",current_node:"head"});
+  for (const bad of [{...g,conversation_id:"other"},{...g,current_node:"missing"},
+    {...g,mapping:{head:{...g.mapping.head,id:"other"}}}]) {
+    const row=await read(bad);
+    assert.equal(row.state,"error");
+    assert.equal(row.current_node,undefined);
+  }
+});
