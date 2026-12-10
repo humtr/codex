@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for fail-closed Companion Component release publication guards."""
 import importlib.util
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -421,6 +422,26 @@ class ProviderStageTests(unittest.TestCase):
             self.stage()
             self.assertEqual(sign.call_count, 1)
 
+    def test_output_capability_failure_never_enters_signer(self):
+        with mock.patch.object(pub_mod.release_sign, "sign_release", wraps=pub_mod.release_sign.sign_release) as sign:
+            with mock.patch.object(pub_mod.sys, "platform", "android"), self.assertRaisesRegex(
+                pub_mod.CompanionPublicationError, "requires Linux",
+            ):
+                self.stage()
+            with mock.patch.object(pub_mod.os, "link", None), self.assertRaisesRegex(
+                pub_mod.CompanionPublicationError, "requires Linux",
+            ):
+                self.stage()
+            for error in (OSError(errno.EOPNOTSUPP, "fixture filesystem"), NotImplementedError()):
+                with mock.patch.object(pub_mod.os, "link", side_effect=error), self.assertRaisesRegex(
+                    pub_mod.CompanionPublicationError, "filesystem hard-link preflight failed",
+                ):
+                    self.stage()
+                self.assertFalse(tuple(self.store.iterdir()))
+            self.assertEqual(sign.call_count, 0)
+            self.assertTrue(self.stage().is_file())
+            self.assertEqual(sign.call_count, 1)
+
     def test_wrong_identity_and_content_tamper_fail_closed(self):
         output = self.stage()
         for field, value in (("source_sha", "b" * 40), ("sequence", 168), ("sequence", 170)):
@@ -443,18 +464,25 @@ class ProviderStageTests(unittest.TestCase):
     def test_commit_and_retry_never_overwrite_or_clean_other_jobs(self):
         unrelated = self.store / ".provider-stage-other-job"
         unrelated.mkdir()
-        with mock.patch.object(pub_mod.os, "link", side_effect=InterruptedError("before commit")):
-            with self.assertRaises(InterruptedError):
-                self.stage()
-        self.assertEqual(tuple(self.store.iterdir()), (unrelated,))
         real_link = pub_mod.os.link
 
-        def commit_then_lose_receipt(*args, **kwargs):
-            real_link(*args, **kwargs)
-            raise InterruptedError("after commit")
+        def commit_before_link(src, dst, **kwargs):
+            if Path(dst).parent == self.store:
+                raise InterruptedError("before commit")
+            real_link(src, dst, **kwargs)
+
+        with mock.patch.object(pub_mod.os, "link", side_effect=commit_before_link):
+            with self.assertRaisesRegex(pub_mod.CompanionPublicationError, "final hard-link commit failed"):
+                self.stage()
+        self.assertEqual(tuple(self.store.iterdir()), (unrelated,))
+
+        def commit_then_lose_receipt(src, dst, **kwargs):
+            real_link(src, dst, **kwargs)
+            if Path(dst).parent == self.store:
+                raise InterruptedError("after commit")
 
         with mock.patch.object(pub_mod.os, "link", side_effect=commit_then_lose_receipt):
-            with self.assertRaises(InterruptedError):
+            with self.assertRaisesRegex(pub_mod.CompanionPublicationError, "final hard-link commit failed"):
                 self.stage()
         output = self.store / pub_mod.provider_stage_name(self.kw["source_sha"], self.kw["sequence"])
         digest = rs_mod.sha256_file(output)

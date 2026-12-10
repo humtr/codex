@@ -371,6 +371,8 @@ def stage_provider(
     public_key: Path, production_key: Path,
 ) -> Path:
     name = provider_stage_name(source_sha, sequence)
+    if sys.platform != "linux" or not callable(getattr(os, "link", None)):
+        raise CompanionPublicationError("staging output requires Linux with hard-link support")
     if store.is_symlink() or not store.is_dir():
         raise CompanionPublicationError("staging store must be an isolated real directory")
     require_separate_stage_key(public_key, production_key, signing_key=signing_key)
@@ -378,6 +380,16 @@ def stage_provider(
     # Only this attempt's scratch is cleaned. Commit one file without replacing anything.
     with tempfile.TemporaryDirectory(prefix=".provider-stage-", dir=store) as tmp:
         tmp = Path(tmp)
+        # Same store filesystem, before signing. Actual commit can still fail
+        # later (for example if the output directory changes).
+        probe, probe_link = tmp / ".link-probe", tmp / ".link-probe-target"
+        probe.touch(exist_ok=False)
+        try:
+            os.link(probe, probe_link, follow_symlinks=False)
+        except (OSError, NotImplementedError) as exc:
+            raise CompanionPublicationError(f"staging filesystem hard-link preflight failed: {exc}") from exc
+        probe_link.unlink()
+        probe.unlink()
         for member in (PROVIDER_ARCHIVE, f"{PROVIDER_ARCHIVE}.sha256"):
             (tmp / member).write_bytes(release_sign.require_regular(
                 dist / member, "staging input", STAGE_LIMITS[member]))
@@ -398,6 +410,8 @@ def stage_provider(
             with zipfile.ZipFile(pending) as new, zipfile.ZipFile(final) as old:
                 if any(new.read(member) != old.read(member) for member in STAGE_LIMITS):
                     raise CompanionPublicationError("staging slot already holds a different artifact")
+        except (OSError, NotImplementedError) as exc:
+            raise CompanionPublicationError(f"staging final hard-link commit failed: {exc}") from exc
         verify_provider_stage(final, **args)
     return final
 
