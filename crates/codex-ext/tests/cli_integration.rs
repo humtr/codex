@@ -545,6 +545,16 @@ fn exercise_deferred_handoff(args: &[&str], expected_codex_args: &str, expected_
 
     let trace = root.join("trace.log");
     let fake_codex = make_fake_codex(&root, &trace);
+    let fake_body = fs::read_to_string(&fake_codex).unwrap();
+    let handoff_body = fake_body.replacen(
+        "if [ \"$1\" = 'app-server' ]; then",
+        "if [ \"$*\" = 'app-server daemon stop' ]; then \
+         rm -f \"$CODEX_HOME/app-server-control/app-server-control.sock\"; fi\n\
+         if [ \"$1\" = 'app-server' ]; then",
+        1,
+    );
+    assert_ne!(fake_body, handoff_body);
+    fs::write(&fake_codex, handoff_body).unwrap();
     fs::write(codex_home.join("chatgpt.config.toml"), "# fixture\n").unwrap();
     Command::new(ext_bin())
         .args(["profile", "create", "szob"])
@@ -639,6 +649,87 @@ fn exercise_deferred_handoff(args: &[&str], expected_codex_args: &str, expected_
         "{actual}"
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn chat_attach_refuses_a_newly_pending_binding_before_contacting_the_daemon() {
+    let root = temp_root("cdx-chat-pending");
+    let state = root.join("fixture-state");
+    fs::create_dir(&state).unwrap();
+    let token = state.join("control.token");
+    fs::write(&token, "synthetic-control-fixture-not-a-real-key").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let server = thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        for (limit, core, pending) in [
+            (5, Value::Null, Value::Null),
+            (1, json!("fixture-thread"), json!("fixture-pending")),
+        ] {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("fixture HTTP accept: {e}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(
+                line.trim_end(),
+                format!("GET /control/chats/test-chat?limit={limit} HTTP/1.1")
+            );
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line.trim_end().is_empty() {
+                    break;
+                }
+            }
+            let body = json!({
+                "state": "ok",
+                "binding": {"account":"fixture","core":core,"pending_lane":pending}
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        }
+    });
+
+    let trace = root.join("unexpected-codex-exec");
+    let fake = make_fake_codex(&root, &trace);
+    let output = Command::new(ext_bin())
+        .args(["chat", "test-chat", "--no-launch"])
+        .env("HOME", &root)
+        .env("PREFIX", root.join("usr"))
+        .env("TMPDIR", &root)
+        .env("CHATGPT_PROVIDER_URL", endpoint)
+        .env("CHATGPT_PROVIDER_STATE_DIR", state)
+        .env("CODEX_EXT_CODEX_BIN", fake)
+        .env_remove("CODEX_HOME")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unresolved pending lane"));
+    assert!(!trace.exists());
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

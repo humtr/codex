@@ -3,7 +3,7 @@ use crate::http_client::{
 };
 use crate::launcher::run_launcher;
 use crate::paths::{ensure_private_dir, ExtPaths};
-use crate::profiles::resolve_default_target;
+use crate::profiles::ProfileTarget;
 use codex_daemon_client::{DaemonClient, DispatchTurnError, DispatchTurnRequest};
 use serde_json::{json, Map, Value};
 use std::env;
@@ -269,24 +269,64 @@ pub fn load_chatgpt_desktop_thread_config(codex_home: &Path) -> Result<Value, St
     Ok(Value::Object(cfg))
 }
 
-fn daemon_has_chatgpt_desktop(client: &mut DaemonClient) -> bool {
-    let Ok(res) = client.list_model_providers() else {
-        return false;
-    };
-    let check_arr = |arr: &[Value]| {
-        arr.iter().any(|item| {
-            item.as_str() == Some("chatgpt_desktop")
-                || item.get("id").and_then(Value::as_str) == Some("chatgpt_desktop")
-                || item.get("name").and_then(Value::as_str) == Some("chatgpt_desktop")
-        })
-    };
-    res.get("data")
+/// The attach binds a chat through the Control plane, so its Responses route
+/// must point to the same listener rather than just sharing a provider id.
+fn verify_response_route(url: Option<&str>, endpoint: &LoopbackEndpoint) -> Result<(), String> {
+    let matches = url
+        .map(|url| url.trim_end_matches('/'))
+        .and_then(|url| url.strip_suffix("/v1"))
+        .and_then(|origin| origin.strip_prefix("http://"))
+        .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+        .is_some_and(|addr| addr == endpoint.addr);
+    if !matches {
+        return Err(
+            "chatgpt_desktop Responses route does not match the selected Control endpoint"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn resolve_dispatch_route(
+    client: &mut DaemonClient,
+    codex_home: &Path,
+    endpoint: &LoopbackEndpoint,
+) -> Result<Option<Value>, String> {
+    let listed = client
+        .list_model_providers()
+        .map_err(|_| "cannot verify model providers on the selected daemon".to_owned())?;
+    let rows = listed
+        .get("data")
+        .or_else(|| listed.get("providers"))
         .and_then(Value::as_array)
-        .is_some_and(|a| check_arr(a))
-        || res
-            .get("providers")
-            .and_then(Value::as_array)
-            .is_some_and(|a| check_arr(a))
+        .ok_or_else(|| "invalid model provider list for the selected daemon".to_owned())?;
+    let mut providers = rows.iter().filter(|row| {
+        row.as_str()
+            .or_else(|| row.get("id").and_then(Value::as_str))
+            == Some("chatgpt_desktop")
+    });
+    if let Some(provider) = providers.next() {
+        if providers.next().is_some() {
+            return Err("selected daemon reports ambiguous chatgpt_desktop providers".to_owned());
+        }
+        verify_response_route(provider.get("baseUrl").and_then(Value::as_str), endpoint)?;
+        return Ok(None);
+    }
+    let config = load_chatgpt_desktop_thread_config(codex_home)?;
+    verify_response_route(
+        config["model_providers"]["chatgpt_desktop"]["base_url"].as_str(),
+        endpoint,
+    )?;
+    Ok(Some(config))
+}
+
+fn verify_binding_attachable(binding: &Value, chat_id: &str) -> Result<(), String> {
+    if let Some(pending) = binding["pending_lane"].as_str() {
+        return Err(format!(
+            "chat {chat_id} has unresolved pending lane '{pending}'; observe before attaching"
+        ));
+    }
+    Ok(())
 }
 
 fn connect_daemon(codex_home: &Path, tmpdir: &Path) -> Result<DaemonClient, String> {
@@ -333,12 +373,14 @@ fn verify_core_thread(
 
 fn resume_bound_chat(
     paths: &ExtPaths,
-    target: crate::profiles::ProfileTarget,
     chat_id: &str,
     core_thread_id: &str,
     binding: &Value,
     no_launch: bool,
 ) -> Result<i32, String> {
+    let mut client = connect_daemon(&paths.shared_home, &paths.tmpdir)?;
+    verify_core_thread(&mut client, core_thread_id, &paths.shared_home)?;
+    client.close();
     if no_launch {
         println!(
             "{}",
@@ -353,7 +395,7 @@ fn resume_bound_chat(
     }
     run_launcher(
         paths,
-        target,
+        ProfileTarget::Default,
         Some("chatgpt".to_owned()),
         vec![
             OsString::from("-p"),
@@ -411,22 +453,14 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
         i += 1;
     }
 
-    let target = resolve_default_target(paths)?;
     let codex_home = paths.shared_home.clone();
     let (endpoint, token) = resolve_provider(paths)?;
     let doc = fetch_chat_binding(&endpoint, &token, chat_id, 5)?;
     let binding = &doc["binding"];
-    if let Some(pending) = binding["pending_lane"].as_str() {
-        return Err(format!(
-            "chat {chat_id} has unresolved pending lane '{pending}'; observe before attaching"
-        ));
-    }
+    verify_binding_attachable(binding, chat_id)?;
 
-    let mut client = connect_daemon(&codex_home, &paths.tmpdir)?;
     if let Some(existing_core) = binding["core"].as_str().filter(|s| !s.is_empty()) {
-        verify_core_thread(&mut client, existing_core, &codex_home)?;
-        client.close();
-        return resume_bound_chat(paths, target, chat_id, existing_core, binding, no_launch);
+        return resume_bound_chat(paths, chat_id, existing_core, binding, no_launch);
     }
 
     let account = binding["account"].as_str().unwrap_or("default");
@@ -435,10 +469,12 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     // Re-read inside lock to prevent concurrent duplicate thread/start.
     let doc = fetch_chat_binding(&endpoint, &token, chat_id, 1)?;
     let binding = &doc["binding"];
+    verify_binding_attachable(binding, chat_id)?;
+    if binding["account"].as_str().unwrap_or("default") != account {
+        return Err(format!("chat {chat_id} account changed during attach"));
+    }
     if let Some(existing_core) = binding["core"].as_str().filter(|s| !s.is_empty()) {
-        verify_core_thread(&mut client, existing_core, &codex_home)?;
-        client.close();
-        return resume_bound_chat(paths, target, chat_id, existing_core, binding, no_launch);
+        return resume_bound_chat(paths, chat_id, existing_core, binding, no_launch);
     }
 
     let first_prompt = prompt
@@ -450,11 +486,8 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
             )
         })?;
 
-    let extra_config = if daemon_has_chatgpt_desktop(&mut client) {
-        None
-    } else {
-        Some(load_chatgpt_desktop_thread_config(&codex_home)?)
-    };
+    let mut client = connect_daemon(&codex_home, &paths.tmpdir)?;
+    let extra_config = resolve_dispatch_route(&mut client, &codex_home, &endpoint)?;
     let cwd = env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| codex_home.display().to_string());
@@ -529,7 +562,7 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     }
     run_launcher(
         paths,
-        target,
+        ProfileTarget::Default,
         Some("chatgpt".to_owned()),
         vec![
             OsString::from("-p"),
@@ -544,6 +577,24 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn responses_route_is_the_same_literal_listener_with_v1_path() {
+        let endpoint = parse_loopback_base_url("http://127.0.0.1:4319").unwrap();
+        assert!(verify_response_route(Some("http://127.0.0.1:4319/v1"), &endpoint).is_ok());
+        assert!(verify_response_route(Some("http://127.0.0.1:4319/v1/"), &endpoint).is_ok());
+        assert!(verify_response_route(Some("http://127.0.0.1:4320/v1"), &endpoint).is_err());
+        assert!(verify_response_route(Some("http://127.0.0.1:4319"), &endpoint).is_err());
+        assert!(verify_response_route(None, &endpoint).is_err());
+    }
+
+    #[test]
+    fn unsettled_binding_is_not_attachable_even_when_it_has_a_core_thread() {
+        let settled = json!({"core": "test-thread", "pending_lane": null});
+        let pending = json!({"core": "test-thread", "pending_lane": "ordinary-test-lane"});
+        assert!(verify_binding_attachable(&settled, "chat").is_ok());
+        assert!(verify_binding_attachable(&pending, "chat").is_err());
+    }
 
     #[test]
     fn loads_chatgpt_desktop_config_from_chatgpt_config_toml() {
