@@ -18,6 +18,8 @@ import re
 import subprocess
 import tomllib
 
+from cargo_dependencies import dependencies
+
 ROOT = Path(__file__).resolve().parents[2]
 
 WRAPPER_WORKSPACE_MEMBERS = ["crates/wrapper", "crates/release-builder"]
@@ -116,21 +118,16 @@ def check_workspaces(root: Path, tracked: set[str]) -> list[str]:
             f"Cargo.lock: packages must be strictly {WRAPPER_LOCK_PACKAGES}, got {pkg_names}"
         )
 
-    wrapper_cargo = tomllib.loads((root / "crates/wrapper/Cargo.toml").read_text())
-    wrapper_deps = sorted(wrapper_cargo.get("dependencies", {}).keys())
-    if wrapper_deps != ["codex-release-builder", "libc"]:
-        errors.append(f"crates/wrapper/Cargo.toml: dependencies must be [codex-release-builder, libc], got {wrapper_deps}")
-    for extra in ("dev-dependencies", "build-dependencies"):
-        if wrapper_cargo.get(extra):
-            errors.append(f"crates/wrapper/Cargo.toml: {extra} must be empty")
-
-    builder_cargo = tomllib.loads((root / "crates/release-builder/Cargo.toml").read_text())
-    builder_deps = sorted(builder_cargo.get("dependencies", {}).keys())
-    if builder_deps != ["libc"]:
-        errors.append(f"crates/release-builder/Cargo.toml: dependencies must be [libc], got {builder_deps}")
-    for extra in ("dev-dependencies", "build-dependencies"):
-        if builder_cargo.get(extra):
-            errors.append(f"crates/release-builder/Cargo.toml: {extra} must be empty")
+    for component, required in (("crates/wrapper", {"codex-release-builder", "libc"}),
+                                ("crates/release-builder", {"libc"})):
+        rel = f"{component}/Cargo.toml"
+        deps = list(dependencies(root / rel, root))
+        base = {d.package for d in deps if not d.targeted and d.kind == "dependencies"}
+        if base != required:
+            errors.append(f"{rel}: dependencies must be {sorted(required)}, got {sorted(base)}")
+        for dep in deps:
+            if dep.kind != "dependencies" or dep.package not in required:
+                errors.append(f"{rel}: unexpected {dep.kind} entry {dep.package!r}")
 
     for ws_dir in STAGE2_WORKSPACES:
         manifest_rel = f"{ws_dir}/Cargo.toml"
@@ -143,10 +140,9 @@ def check_workspaces(root: Path, tracked: set[str]) -> list[str]:
         cargo = tomllib.loads((root / manifest_rel).read_text())
         if "workspace" not in cargo:
             errors.append(f"{manifest_rel}: Stage 2 crate must declare its own [workspace]")
-        for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
-            for dep_name in cargo.get(sec, {}):
-                if dep_name in ("codex", "codex-release-builder"):
-                    errors.append(f"{manifest_rel}: Stage 2 crate must not depend on wrapper crate {dep_name}")
+        for dep in dependencies(root / manifest_rel, root):
+            if dep.package in ("codex", "codex-release-builder"):
+                errors.append(f"{manifest_rel}: Stage 2 crate must not depend on wrapper crate {dep.package}")
 
     return errors
 
@@ -158,13 +154,11 @@ def check_dependency_graph(root: Path, tracked: set[str]) -> list[str]:
         if not manifest.is_file():
             errors.append(f"{comp}/Cargo.toml: missing manifest")
             continue
-        cargo = tomllib.loads(manifest.read_text())
-        for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
-            for dep in cargo.get(sec, {}).values():
-                if isinstance(dep, dict) and "path" in dep:
-                    target = (manifest.parent / dep["path"]).resolve().relative_to(root.resolve()).as_posix()
-                    if target not in allowed:
-                        errors.append(f"{comp}/Cargo.toml: unauthorized path dependency -> {target} (allowed: {sorted(allowed)})")
+        for dep in dependencies(manifest, root):
+            if dep.path is not None:
+                target = dep.path.relative_to(root.resolve()).as_posix()
+                if target not in allowed:
+                    errors.append(f"{comp}/Cargo.toml: unauthorized path dependency -> {target} (allowed: {sorted(allowed)})")
 
         for rel in sorted(tracked):
             if not rel.startswith(comp + "/") or not rel.endswith(".rs"):
