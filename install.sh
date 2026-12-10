@@ -204,7 +204,7 @@ verify_component_sums_headers() {
   h_seq=$(sed -n '3p' "$sums_file")
   h_cmt=$(sed -n '4p' "$sums_file")
   case $h_fmt in
-    '# format=codex-release-sums') ;;
+    '# format=codex-release-sums-v2') ;;
     *) fail "unexpected SHA256SUMS format header: $h_fmt" ;;
   esac
   [ "$h_cmp" = "# component=$expected_component" ] ||

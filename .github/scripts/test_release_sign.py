@@ -81,15 +81,16 @@ class ReleaseSignTests(unittest.TestCase):
         sums = self.dist / "SHA256SUMS"
         sig = self.dist / "SHA256SUMS.sig"
         raw = sums.read_bytes()
-        self.assertTrue(raw.startswith(b"# format=codex-release-sums\n"))
+        self.assertTrue(raw.startswith(b"# format=codex-release-sums-v2\n"))
         sums.write_bytes(raw.replace(b"sequence=7", b"sequence=8"))
         with self.assertRaises(rs.SigningError):
             rs.verify_release(component="wrapper", dist=self.dist, public_key=self.pub)
-        foreign = raw.replace(b"# format=codex-release-sums", b"# format=foreign")
-        sums.write_bytes(foreign)
-        rs.sign_ed25519_file("openssl", self.priv, sums, sig)
-        with self.assertRaises(rs.SigningError):
-            rs.verify_release(component="wrapper", dist=self.dist, public_key=self.pub)
+        for unsupported in (b"foreign", b"codex-release-sums-v1", b"codex-release-sums"):
+            with self.subTest(unsupported=unsupported):
+                sums.write_bytes(raw.replace(b"# format=codex-release-sums-v2", b"# format=" + unsupported))
+                rs.sign_ed25519_file("openssl", self.priv, sums, sig)
+                with self.assertRaisesRegex(rs.SigningError, "unsupported SHA256SUMS format"):
+                    rs.verify_release(component="wrapper", dist=self.dist, public_key=self.pub)
         for bad in (raw[:-1], raw + raw.splitlines(keepends=True)[-1],
                     raw.replace(b"sequence=7", b"sequence=2147483648"),
                     raw.replace(b"sequence=7", b"sequence=07"),

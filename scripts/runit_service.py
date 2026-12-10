@@ -293,7 +293,7 @@ def _verified_release_manifest(home: Path, signed: Path, tag: str):
     if not text.endswith("\n") or "\r" in text:
         raise SupervisionError("invalid authenticated manifest line endings")
     lines = text[:-1].split("\n")
-    if (len(lines) < 5 or lines[0] != "# format=codex-release-sums"
+    if (len(lines) < 5 or lines[0] != "# format=codex-release-sums-v2"
             or lines[1] != f"# component={tag}"
             or not re.fullmatch(r"# sequence=[1-9][0-9]{0,9}", lines[2])
             or not re.fullmatch(r"# commit=[0-9a-f]{40}", lines[3])):

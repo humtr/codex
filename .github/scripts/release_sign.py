@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 
-FORMAT_ID = "codex-release-sums"
+FORMAT_ID = "codex-release-sums-v2"
 COMPONENT_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")

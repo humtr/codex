@@ -3,7 +3,8 @@
 
 This is deliberately a guard for the known identifier families, not a
 substitute for review of all new semantic contracts. The explicit exceptions
-are fixed retry identity-domain bytes, never a compatibility read path.
+are fixed retry identity-domain bytes and the exact already-issued signed
+artifact grammar, never an alternate compatibility read path.
 """
 from collections import Counter
 from pathlib import Path
@@ -15,10 +16,14 @@ OWNED = re.compile(
     r"(?<![A-Za-z0-9_-])(?:codex|termux|chatgpt|control-user|retired-signed)"
     r"[a-z0-9_-]*[-_]v[0-9]+(?![A-Za-z0-9_-])|\b(?:schema_version|format_version)\b"
 )
-# Only the single stable retry-domain byte string is exempt.
-# It is not a schema selector and must not change existing effect identities.
+# Stable retry-domain bytes and the sole authenticated, already-issued signed
+# manifest grammar are fixed external identities, not pre-major schema families.
+# Exact file/token/count only: no old-format or additional reader is exempt.
 IDENTITY_BYTES = {
     ("providers/chatgpt/src/control.rs", "control-user-v1"): 1,
+    (".github/scripts/release_sign.py", "codex-release-sums-v2"): 1,
+    ("install.sh", "codex-release-sums-v2"): 1,
+    ("scripts/runit_service.py", "codex-release-sums-v2"): 1,
 }
 RETIRED_ENTRY = re.compile(
     r"retire-legacy|retire-install|legacy_predecessor_sha256|allow_unsigned_migration"
@@ -38,6 +43,12 @@ def main() -> None:
     assert not violations("new.rs", '"/v1/models" "0.1.0" "project_v2" sequence')
     assert violations("new.rs", '"codex-contract-v2"')
     assert violations("new.rs", 'schema_version: 2')
+    for path in (".github/scripts/release_sign.py", "install.sh", "scripts/runit_service.py"):
+        assert not violations(path, '"codex-release-sums-v2"')
+        assert violations(path, '"codex-release-sums-v2" "codex-release-sums-v2"')
+        assert violations(path, '"codex-release-sums-v1"')
+        assert violations(path, '"codex-release-sums-v3"')
+    assert violations("new.rs", '"codex-release-sums-v2"')
     errors = []
     for path in subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0"):
         p = Path(path)

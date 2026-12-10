@@ -684,7 +684,7 @@ local ELF adaptation with zero `openssl-tool` or signing-key requirement):
 - **Uniform signed GitHub Release format:** each component release publishes
   its archive(s), `SHA256SUMS`, and `SHA256SUMS.sig` (a raw Ed25519 signature
   over the exact `SHA256SUMS` bytes). `SHA256SUMS` carries bounded metadata
-  comment lines at the top (current format `# format=codex-release-sums`,
+  comment lines at the top (current format `# format=codex-release-sums-v2`,
   `# component=<name>`, `# sequence=<N>`, `# commit=<40-hex>`)
   followed by standard `<64-hex>  <filename>` entries. This is the only
   accepted manifest format. The canonical signer, installer and supervisor
