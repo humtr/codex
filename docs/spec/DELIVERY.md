@@ -731,7 +731,6 @@ local ELF adaptation with zero `openssl-tool` or signing-key requirement):
   a mutable selected extracted helper alone is not a trust source. Without
   the helper, retain private verified staging without public admission.
   Actual dependency locks and offline selection/readback remain authoritative.
-  Orch retains its separate delivery and administrative owner.
 - **Component isolation:** Other bundles retain their own release tags.
   Stage 2 signature and update failures stay outside bare `codex`,
   `codex doctor`, and `codex update --upstream` / `--rollback`.

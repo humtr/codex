@@ -236,7 +236,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             p.publish()
 
     def test_ordinary_canonical_all_publication_subjects(self):
-        for component in ("chatgpt-provider", "codex-ext", "tunnel-client", "termux-orch",
+        for component in ("chatgpt-provider", "codex-ext", "tunnel-client",
                           "termux-shell-mcp", "termux-codex-mcp", "termux-chatgpt-mcp"):
             archives = [component + "-aarch64-linux-android.tar.gz"]
             dist = self.root / ("new-" + component)

@@ -22,7 +22,7 @@ import tempfile
 
 HEX_SHA = re.compile(r"^[0-9a-f]{40}$")
 COMPONENTS = frozenset({
-    "chatgpt-provider", "codex-ext", "tunnel-client", "termux-orch",
+    "chatgpt-provider", "codex-ext", "tunnel-client",
     "termux-shell-mcp", "termux-codex-mcp", "termux-chatgpt-mcp",
 })
 

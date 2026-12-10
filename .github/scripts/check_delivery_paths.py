@@ -11,7 +11,7 @@ MODULES = {
     "wrapper": "wrapper", "ext": "codex-ext", "provider": "chatgpt-provider",
     "tunnel": "tunnel-client", "shell": "termux-shell-mcp",
     "codex": "termux-codex-mcp", "chatgpt": "termux-chatgpt-mcp",
-    "orch": "termux-orch", "contract": "delivery-contract",
+    "contract": "delivery-contract",
 }
 
 
@@ -47,7 +47,7 @@ def main():
     cases = {
         "Cargo.toml": "wrapper",
         "Cargo.lock": "wrapper",
-        ".cargo/config.toml": "wrapper ext provider shell codex chatgpt orch",
+        ".cargo/config.toml": "wrapper ext provider shell codex chatgpt",
         "crates/wrapper/src/main.rs": "wrapper",
         "crates/release-builder/src/lib.rs": "wrapper",
         "crates/codex-ext/Cargo.lock": "ext",
@@ -58,18 +58,17 @@ def main():
         "mcp/termux-shell/src/main.rs": "shell",
         "mcp/termux-codex/Cargo.lock": "codex",
         "mcp/termux-chatgpt/src/main.rs": "chatgpt",
-        "mcp/termux-orch/src/main.rs": "orch",
-        "crates/mcp-kit/src/lib.rs": "shell codex chatgpt orch",
-        "crates/codex-daemon-client/src/lib.rs": "ext provider codex orch",
-        "crates/loopback_http.rs": "ext provider chatgpt orch",
-        "providers/chatgpt/src/chatgpt_control.rs": "provider chatgpt orch",
+        "crates/mcp-kit/src/lib.rs": "shell codex chatgpt",
+        "crates/codex-daemon-client/src/lib.rs": "ext provider codex",
+        "crates/loopback_http.rs": "ext provider chatgpt",
+        "providers/chatgpt/src/chatgpt_control.rs": "provider chatgpt",
         "install.sh": "wrapper contract",
         "scripts/runit_service.py": "tunnel contract",
         ".github/scripts/release_sign.py": "contract",
         ".github/scripts/publish_stage2_release.py": "contract",
         ".github/scripts/check_component_archive.py": "contract",
         "release/release-public-key.pem": "wrapper contract",
-        ".github/scripts/qualify_wrapper.py": "wrapper ext provider tunnel shell codex chatgpt orch",
+        ".github/scripts/qualify_wrapper.py": "wrapper ext provider tunnel shell codex chatgpt",
         ".github/workflows/mcp-verify.yml": "shell codex chatgpt",
         ".github/workflows/termux-shell-mcp.yml": "shell",
         ".github/workflows/termux-codex-mcp.yml": "codex",
@@ -85,7 +84,7 @@ def main():
         "wrapper": ("crates/wrapper", "crates/release-builder"),
         "ext": ("crates/codex-ext",), "provider": ("providers/chatgpt",),
         "shell": ("mcp/termux-shell",), "codex": ("mcp/termux-codex",),
-        "chatgpt": ("mcp/termux-chatgpt",), "orch": ("mcp/termux-orch",),
+        "chatgpt": ("mcp/termux-chatgpt",),
     }
     tracked = subprocess.check_output(
         ["git", "ls-files", "*.rs"], cwd=ROOT, text=True).splitlines()

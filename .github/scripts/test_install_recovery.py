@@ -2326,7 +2326,7 @@ os.execv({sys.executable!r},[{sys.executable!r},*sys.argv[1:]])
             lock.rmdir()
         for args in (("--all",), ("--setup",), ("--release", "wrapper")):
             self.assertNotEqual(self._component_only(binary, *args).returncode, 0)
-        self.assertNotEqual(self._component_only("termux-orch").returncode, 0)
+        self.assertNotEqual(self._component_only("unsupported-component").returncode, 0)
         remote = self.root / "standalone-install.sh"
         result = self._component_only(binary, installer=remote)
         self.assertEqual(result.returncode, 0, result.stderr)

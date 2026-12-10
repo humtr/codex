@@ -116,7 +116,6 @@ spot-check is not an independently closed group diagnosis.
   local integration and available evidence. Android screen/clipboard,
   external Remote Control pairing, actual 16 KiB kernel/power loss/other
   devices and restricted promotion retain operator/external prerequisites.
-  Orch Slice7 authenticated E2E remains excluded, not implicitly qualified.
 - **A1 — cross-group synthesis and independent integrated design review:**
   after all six diagnostic groups have scoped dispositions, compare their
   complete finding sets and causal evidence. Assess overlaps across domains,

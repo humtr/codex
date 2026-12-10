@@ -9,6 +9,17 @@ described below until separately qualified and activated. Prior full evidence is
 [e99f1fe8:CURRENT.md](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/CURRENT.md), including the 2026-12-01
 lightweight refactoring and earlier signed deployments.
 
+## 2026-12-10 — Prospective maintained component scope
+
+The owner has removed the separate Orch component from the maintained product
+candidate, including its source, CI, publication and qualification scope.
+The remaining product comprises the standalone Wrapper, Ext, Provider/AppHost,
+tunnel/helper and the three independent Shell, Codex and ChatGPT MCP workers.
+Earlier dated observations below are retained as historical evidence, not a
+support commitment. This source removal does not assert that previously
+installed services, connectors, release history or retained user state have
+been decommissioned. Operating changes require separate authorization.
+
 ## Unreleased S13 candidate boundary (local engineering)
 
 The owned S13 branch is not the operating snapshot below. The coordinated

@@ -64,7 +64,7 @@ binary generations and proved chat continuity, existing Work readback and
 one final delivery from a live smoke Work. The user accepted deferring the
 remaining isolated real-account cases.
 [Device activation](https://github.com/humtr/codex/blob/e99f1fe825e2f8395c02e50a7dba3bc60a9d91b2/CURRENT.md#2026-11-24--signed-provider-and-orch-cutover) ·
-[Long-term checks](../../mcp/termux-orch/README.md#authenticated-qualification)
+[Historical qualification checks](https://github.com/humtr/codex/blob/6a78e045e8b598d7d80aa849ec49eabc9d662d88/mcp/termux-orch/README.md#authenticated-qualification)
 
 ### Baseline Stage 2 releases
 
