@@ -103,6 +103,7 @@ pub async fn handle_responses(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_responses_with_metadata(
     driver: Arc<dyn DriverBackend>,
@@ -114,6 +115,34 @@ pub async fn handle_responses_with_metadata(
     turn_metadata: Option<Value>,
     sse_idle: Duration,
     body: Value,
+) -> Result<Response> {
+    handle_responses_with_owner(
+        driver,
+        model_cfg,
+        history_cfg,
+        mcp_cfg,
+        threads,
+        session_hint,
+        turn_metadata,
+        sse_idle,
+        body,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_responses_with_owner(
+    driver: Arc<dyn DriverBackend>,
+    model_cfg: &ModelConfig,
+    history_cfg: &HistoryConfig,
+    mcp_cfg: &McpConfig,
+    threads: Arc<ResponseThreadMap>,
+    session_hint: Option<String>,
+    turn_metadata: Option<Value>,
+    sse_idle: Duration,
+    body: Value,
+    mut operation: Option<crate::maintenance::Operation>,
 ) -> Result<Response> {
     let (explicit_model, requested_effort) =
         crate::catalog::selection_intent(&body["model"], &body["reasoning"]["effort"])?;
@@ -148,7 +177,13 @@ pub async fn handle_responses_with_metadata(
                 "configure model.compaction to use an independent Codex model",
             )
         })?;
+        if let Some(op) = &mut operation {
+            op.mark_effect_boundary();
+        }
         let summary = compaction::summarize(model, &body).await?;
+        if let Some(op) = &mut operation {
+            op.prove_completion();
+        }
         let id = compaction::local_response_id(turn, &summary);
         let mut encoder = ResponsesEncoder::new(id, requested_model);
         let mut assembly = TurnAssembly::new(true);
@@ -199,9 +234,15 @@ pub async fn handle_responses_with_metadata(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if let Some(op) = &mut operation {
+                op.mark_effect_boundary();
+            }
             let (id, account) = threads
                 .resolve_project_by_name(&driver, pname, Some("project_v2"))
                 .await?;
+            if let Some(op) = &mut operation {
+                op.prove_completion();
+            }
             (Some(id), Some(account), false)
         } else {
             (None, None, true)
@@ -232,6 +273,7 @@ pub async fn handle_responses_with_metadata(
             encoder,
             stream,
             sse_idle,
+            operation,
         )
         .await;
     }
@@ -331,16 +373,28 @@ pub async fn handle_responses_with_metadata(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if let Some(op) = &mut operation {
+            op.mark_effect_boundary();
+        }
         let (id, account) = threads
             .resolve_project_by_name(&driver, pname, None)
             .await?;
+        if let Some(op) = &mut operation {
+            op.prove_completion();
+        }
         expected_account = Some(account);
         Some(id)
     } else if history_cfg.auto_project {
         let auto_name = derive_auto_project_name(cwd.as_deref());
+        if let Some(op) = &mut operation {
+            op.mark_effect_boundary();
+        }
         let (id, account) = threads
             .resolve_project_by_name(&driver, &auto_name, None)
             .await?;
+        if let Some(op) = &mut operation {
+            op.prove_completion();
+        }
         expected_account = Some(account);
         Some(id)
     } else {
@@ -401,6 +455,7 @@ pub async fn handle_responses_with_metadata(
         encoder,
         stream,
         sse_idle,
+        operation,
     )
     .await
 }
@@ -410,6 +465,7 @@ pub async fn handoff(
     threads: Arc<ResponseThreadMap>,
     model_cfg: &ModelConfig,
     request: Handoff,
+    admission: &Arc<crate::maintenance::Admission>,
 ) -> Result<Value> {
     let invalid = || {
         ProviderError::bad_request(
@@ -485,6 +541,7 @@ pub async fn handoff(
     let user = wire_uuid()?;
     let parent = wire_uuid()?;
     let effort = validate_reasoning_effort(request.reasoning_effort.as_deref())?;
+    let operation = admission.acquire()?;
     lease.mark_sending(PendingSend {
         lane_id: lane.clone(),
         user_message_id: Some(user.clone()),
@@ -515,6 +572,7 @@ pub async fn handoff(
         ResponsesEncoder::new(lane.clone(), model_cfg.default.clone()),
         false,
         crate::stream::SSE_IDLE,
+        Some(operation),
     )
     .await;
     threads.check_key_health(&key)?;
@@ -708,6 +766,7 @@ async fn dispatch_responses_turn(
     mut encoder: ResponsesEncoder,
     stream: bool,
     sse_idle: Duration,
+    mut operation: Option<crate::maintenance::Operation>,
 ) -> Result<Response> {
     let (mut delivery, sse_rx, json_rx) = if stream {
         let (tx, rx) = mpsc::channel::<String>(32);
@@ -717,6 +776,9 @@ async fn dispatch_responses_turn(
         (Delivery::Json(tx), None, Some(rx))
     };
     tokio::spawn(async move {
+        if let Some(op) = &mut operation {
+            op.mark_effect_boundary();
+        }
         let (event_tx, mut event_rx) = lane_channel();
         let (stop_tx, stop_rx) = watch::channel(false);
         // JSON and SSE use the same native observation and settlement path.
@@ -795,6 +857,9 @@ async fn dispatch_responses_turn(
                 // Keep the same owner future and lease until the driver returns.
             }
         };
+        let exact_terminal = outcome
+            .as_ref()
+            .is_ok_and(|value| crate::maintenance::exact_completion(value, &lane_id));
         let result = outcome.and_then(|settled| {
             while let Ok(event) = event_rx.try_recv() {
                 let change = assembly.apply_event(event);
@@ -819,7 +884,17 @@ async fn dispatch_responses_turn(
         // No delivery write owns the session after the original result
         // was committed (or its unresolved intent retained).
         drop(turn);
+        let pending_protected = lease
+            .as_ref()
+            .and_then(ThreadLease::entry)
+            .is_some_and(|e| e.sending.is_some());
+        if let Some(op) = &mut operation {
+            if exact_terminal && !pending_protected {
+                op.prove_completion();
+            }
+        }
         drop(lease);
+        drop(operation);
         match delivery {
             Delivery::Sse(tx) => {
                 let frames = match result {

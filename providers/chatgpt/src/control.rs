@@ -22,6 +22,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct ControlState {
     pub driver: Arc<dyn DriverBackend>,
+    pub(crate) admission: Arc<crate::maintenance::Admission>,
     pub token: Arc<str>,
     pub threads: Arc<ResponseThreadMap>,
     pub catalog_path: Option<PathBuf>,
@@ -57,6 +58,10 @@ fn require_bearer(headers: &HeaderMap, expected: &str) -> Result<()> {
 pub fn control_router(state: ControlState) -> Router {
     Router::new()
         .route("/control/status", get(get_status))
+        .route(
+            "/control/admission",
+            get(admission_status).post(change_admission),
+        )
         .route("/control/chats", get(list_chats))
         .route("/control/chats/{id}", get(read_chat))
         .route("/control/chats/{id}/binding", put(put_chat_binding))
@@ -76,6 +81,63 @@ pub fn control_router(state: ControlState) -> Router {
         )
         .route("/control/connectors/{id}/refresh", post(refresh_connector))
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeAdmission {
+    epoch: String,
+    paused: bool,
+}
+
+fn admission_report(
+    st: &ControlState,
+    status: crate::maintenance::AdmissionStatus,
+) -> Result<Json<Value>> {
+    let bindings = st.threads.pending_counts()?;
+    let stable_pause = status.same_paused_snapshot(&st.admission.status()?);
+    Ok(Json(json!({
+        "scope": "this_provider_http",
+        "admission": status,
+        "bindings": bindings,
+        "paused_snapshot_unchanged": stable_pause,
+        "apphost_external_quiescence": "unverified",
+        "mcp_receipt_quiescence": "unverified"
+    })))
+}
+
+async fn admission_status(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    admission_report(&st, st.admission.status()?)
+}
+
+async fn change_admission(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Json(body): Json<ChangeAdmission>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    admission_report(&st, st.admission.change(&body.epoch, body.paused)?)
+}
+
+async fn guarded_value(
+    st: &ControlState,
+    effect: impl std::future::Future<Output = Result<Value>>,
+) -> Result<Json<Value>> {
+    let mut op = st.admission.acquire()?;
+    op.mark_effect_boundary();
+    let value = effect.await?;
+    if matches!(
+        value["state"].as_str(),
+        Some("ok" | "rejected" | "settled" | "stopped" | "failed")
+    ) && value["generating"] != true
+    {
+        op.prove_completion();
+    }
+    Ok(Json(value))
 }
 
 #[derive(Deserialize)]
@@ -249,6 +311,7 @@ async fn put_chat_binding(
     Json(body): Json<PutBindingBody>,
 ) -> Result<Json<Value>> {
     require_bearer(&headers, &st.token)?;
+    let _operation = st.admission.acquire()?;
     if !is_safe_control_id(&id) {
         return Err(ProviderError::bad_request(
             "invalid_chat_id",
@@ -308,11 +371,12 @@ async fn rename_chat(
             "chat_id and non-empty title <= 200 bytes required",
         ));
     }
-    Ok(Json(
+    guarded_value(
+        &st,
         st.driver
-            .rename_chat(json!({ "chat_id": id, "title": title }))
-            .await?,
-    ))
+            .rename_chat(json!({ "chat_id": id, "title": title })),
+    )
+    .await
 }
 
 async fn list_projects(
@@ -378,7 +442,7 @@ async fn create_project(
     if let Some(ref scope) = body.memory_scope {
         params["memory_scope"] = json!(scope);
     }
-    Ok(Json(st.threads.create_project(&st.driver, params).await?))
+    guarded_value(&st, st.threads.create_project(&st.driver, params)).await
 }
 
 fn validate_project_page_pin(q: &ListProjectsQuery) -> Result<()> {
@@ -524,8 +588,21 @@ async fn send_message(
     if let Some(eh) = body.get("expected_head").and_then(Value::as_str) {
         payload["expected_head"] = json!(eh);
     }
+    let mut operation = match st.admission.acquire() {
+        Ok(operation) => operation,
+        Err(error) if error.code == "provider_admission_paused" => {
+            let (_, Json(mut rejected)) = pre_dispatch_bad_request(error.code, &error.detail);
+            rejected["lane_id"] = json!(lane);
+            return Ok((error.status, Json(rejected)));
+        }
+        Err(error) => return Err(error),
+    };
+    operation.mark_effect_boundary();
     let res = st.driver.send_message(payload, None, None, None).await?;
     crate::driver::parse_turn_outcome(&res)?;
+    if crate::maintenance::exact_completion(&res, &lane) {
+        operation.prove_completion();
+    }
     Ok((StatusCode::OK, Json(res)))
 }
 
@@ -542,7 +619,8 @@ async fn handoff(
         ));
     }
     Ok(Json(
-        crate::responses::handoff(st.driver, st.threads, &st.model_cfg, request).await?,
+        crate::responses::handoff(st.driver, st.threads, &st.model_cfg, request, &st.admission)
+            .await?,
     ))
 }
 
@@ -638,16 +716,16 @@ async fn stop_generation(
             "invalid account_id",
         ));
     }
-    Ok(Json(
-        st.driver
-            .stop_generation(json!({
-                "chat_id": body.chat_id,
-                "lane_id": body.lane_id,
-                "account_id": body.account_id,
-                "all": body.all.unwrap_or(false),
-            }))
-            .await?,
-    ))
+    guarded_value(
+        &st,
+        st.driver.stop_generation(json!({
+            "chat_id": body.chat_id,
+            "lane_id": body.lane_id,
+            "account_id": body.account_id,
+            "all": body.all.unwrap_or(false),
+        })),
+    )
+    .await
 }
 
 async fn get_viewer(State(st): State<ControlState>, headers: HeaderMap) -> Result<Json<Value>> {
@@ -657,6 +735,7 @@ async fn get_viewer(State(st): State<ControlState>, headers: HeaderMap) -> Resul
 
 async fn open_viewer(State(st): State<ControlState>, headers: HeaderMap) -> Result<Json<Value>> {
     require_bearer(&headers, &st.token)?;
+    let mut operation = st.admission.acquire()?;
     let info = st.driver.viewer_info().await?;
     let url = info
         .get("url")
@@ -673,7 +752,9 @@ async fn open_viewer(State(st): State<ControlState>, headers: HeaderMap) -> Resu
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "/data/data/com.termux/files/usr".into()),
     );
+    operation.mark_effect_boundary();
     crate::host::open_android_url(&prefix, &url).await?;
+    operation.prove_completion();
     Ok(Json(json!({
         "state": "ok",
         "viewer_open_requested": true,
@@ -683,7 +764,7 @@ async fn open_viewer(State(st): State<ControlState>, headers: HeaderMap) -> Resu
 
 async fn restart_host(State(st): State<ControlState>, headers: HeaderMap) -> Result<Json<Value>> {
     require_bearer(&headers, &st.token)?;
-    Ok(Json(st.driver.restart_host().await?))
+    guarded_value(&st, st.driver.restart_host()).await
 }
 
 #[derive(Deserialize)]
@@ -790,18 +871,18 @@ async fn register_connector(
             "description must be <= 500 bytes",
         ));
     }
-    Ok(Json(
-        st.driver
-            .register_connector(json!({
-                "name": name,
-                "tunnel_id": tunnel_id,
-                "description": description,
-                "account_id": body.account_id,
-                "sku": body.sku,
-                "refresh": body.refresh.unwrap_or(true),
-            }))
-            .await?,
-    ))
+    guarded_value(
+        &st,
+        st.driver.register_connector(json!({
+            "name": name,
+            "tunnel_id": tunnel_id,
+            "description": description,
+            "account_id": body.account_id,
+            "sku": body.sku,
+            "refresh": body.refresh.unwrap_or(true),
+        })),
+    )
+    .await
 }
 
 async fn refresh_connector(
@@ -826,14 +907,14 @@ async fn refresh_connector(
             ));
         }
     }
-    Ok(Json(
-        st.driver
-            .refresh_connector(json!({
-                "connector_id": id,
-                "account_id": body.account_id,
-                "sku": body.sku,
-                "link_if_missing": body.link_if_missing.unwrap_or(false),
-            }))
-            .await?,
-    ))
+    guarded_value(
+        &st,
+        st.driver.refresh_connector(json!({
+            "connector_id": id,
+            "account_id": body.account_id,
+            "sku": body.sku,
+            "link_if_missing": body.link_if_missing.unwrap_or(false),
+        })),
+    )
+    .await
 }

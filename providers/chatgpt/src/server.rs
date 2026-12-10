@@ -8,7 +8,8 @@ use crate::config::{HistoryConfig, McpConfig, ModelConfig};
 use crate::control::{control_router, ControlState};
 use crate::driver::DriverBackend;
 use crate::error::Result;
-use crate::responses::{handle_models, handle_responses_with_metadata, ResponseThreadMap};
+use crate::maintenance::Admission;
+use crate::responses::{handle_models, handle_responses_with_owner, ResponseThreadMap};
 use crate::viewer::{viewer_router, ViewerSlot};
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -27,6 +28,7 @@ pub(crate) const MAX_RESPONSES_BODY_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Clone)]
 struct AppState {
     driver: Arc<dyn DriverBackend>,
+    admission: Arc<Admission>,
     model_cfg: Arc<ModelConfig>,
     history_cfg: Arc<HistoryConfig>,
     mcp_cfg: Arc<McpConfig>,
@@ -71,7 +73,9 @@ pub fn build_router_with_threads(
     let model_cfg = Arc::new(model_cfg);
     let parallel_tool_calls = false;
     let threads = Arc::new(threads);
+    let admission = Arc::new(Admission::default());
     let app_state = AppState {
+        admission: Arc::clone(&admission),
         driver: Arc::clone(&driver),
         model_cfg: Arc::clone(&model_cfg),
         history_cfg: Arc::new(history_cfg),
@@ -90,6 +94,7 @@ pub fn build_router_with_threads(
         .with_state(app_state);
 
     let ctrl_router = control_router(ControlState {
+        admission,
         driver,
         token: control_token.into(),
         threads,
@@ -152,7 +157,8 @@ async fn v1_responses(
         })
         .transpose()?;
     let turn_metadata = crate::turn::resolve_turn_metadata(&body, projected)?;
-    handle_responses_with_metadata(
+    let operation = st.admission.acquire()?;
+    handle_responses_with_owner(
         Arc::clone(&st.driver),
         &st.model_cfg,
         &st.history_cfg,
@@ -162,6 +168,7 @@ async fn v1_responses(
         turn_metadata,
         st.sse_idle,
         body,
+        Some(operation),
     )
     .await
 }
