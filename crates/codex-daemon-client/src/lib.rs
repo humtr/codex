@@ -11,7 +11,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
+use std::os::unix::{ffi::OsStrExt, net::UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -362,6 +362,112 @@ fn read_bounded_line<R: BufRead>(
 mod command_owner;
 pub use command_owner::OwnedCommandChannel;
 
+fn remaining_before(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "observer connection deadline expired",
+        ))
+    } else {
+        Ok(remaining)
+    }
+}
+
+fn connect_unix_before(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    let path = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path.is_empty() || path.contains(&0) || path.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Unix socket path",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (&from, to) in path.iter().zip(addr.sun_path.iter_mut()) {
+        *to = from as libc::c_char;
+    }
+    let len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1) as libc::socklen_t;
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        addr.sun_len = len as u8;
+    }
+
+    remaining_before(deadline)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let kind = libc::SOCK_STREAM;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // From here on all paths own and close the newly opened descriptor.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        stream.set_nonblocking(true)?;
+    }
+    let mut pending = false;
+    loop {
+        let remaining = remaining_before(deadline)?;
+        if pending {
+            let mut poll = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let ms = remaining
+                .as_millis()
+                .saturating_add(1)
+                .min(i32::MAX as u128) as i32;
+            match unsafe { libc::poll(&mut poll, 1, ms) } {
+                -1 => {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                0 => continue,
+                _ => {
+                    if let Some(err) = stream.take_error()? {
+                        return Err(err);
+                    }
+                    break;
+                }
+            }
+        }
+        if unsafe { libc::connect(fd, (&addr as *const libc::sockaddr_un).cast(), len) } == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINPROGRESS | libc::EALREADY | libc::EINTR) => pending = true,
+            Some(libc::EAGAIN) => {
+                // Linux/Android return EAGAIN for a full Unix listen queue,
+                // not EINPROGRESS. POLLOUT alone does not observe that queue.
+                std::thread::sleep(remaining.min(Duration::from_millis(2)));
+            }
+            Some(libc::EISCONN) => break,
+            _ => return Err(err),
+        }
+    }
+    remaining_before(deadline)?;
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 pub struct DaemonClient {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -391,15 +497,50 @@ impl DaemonClient {
         client_name: &str,
         client_version: &str,
     ) -> Result<Self> {
-        let stream = UnixStream::connect(sock_path).map_err(|err| {
+        let stream = Self::map_connect_error(sock_path, UnixStream::connect(sock_path))?;
+        Self::initialize_stream(stream, timeout, None, client_name, client_version)
+    }
+
+    /// POSIX connection, upgrade and initialize all spend the same original
+    /// budget. This endpoint is for an independent, read-only observer.
+    pub fn connect_observer_until(
+        codex_home: &Path,
+        tmpdir: &Path,
+        deadline: Instant,
+        timeout: Duration,
+        client_name: &str,
+        client_version: &str,
+    ) -> Result<Self> {
+        let resolved = discover_control_socket(codex_home, tmpdir)?;
+        let path = &resolved.connect_path;
+        let stream = Self::map_connect_error(path, connect_unix_before(path, deadline))?;
+        Self::initialize_stream(stream, timeout, Some(deadline), client_name, client_version)
+    }
+
+    fn map_connect_error(path: &Path, stream: io::Result<UnixStream>) -> Result<UnixStream> {
+        stream.map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound
                 || err.kind() == io::ErrorKind::ConnectionRefused
             {
-                DaemonError::SocketNotFound(sock_path.to_path_buf())
+                DaemonError::SocketNotFound(path.to_path_buf())
             } else {
                 DaemonError::Io(err)
             }
-        })?;
+        })
+    }
+
+    fn initialize_stream(
+        stream: UnixStream,
+        timeout: Duration,
+        deadline: Option<Instant>,
+        client_name: &str,
+        client_version: &str,
+    ) -> Result<Self> {
+        let startup_timeout = match deadline {
+            Some(deadline) => timeout.min(remaining_before(deadline)?),
+            None => timeout,
+        }
+        .min(HANDSHAKE_TIMEOUT);
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
 
@@ -415,12 +556,18 @@ impl DaemonClient {
         client
             .reader
             .get_ref()
-            .set_read_timeout(Some(timeout.min(HANDSHAKE_TIMEOUT)))?;
-        client
-            .writer
-            .set_write_timeout(Some(timeout.min(HANDSHAKE_TIMEOUT)))?;
-        client.ws_handshake()?;
-        client.initialize(client_name, client_version)?;
+            .set_read_timeout(Some(startup_timeout))?;
+        client.writer.set_write_timeout(Some(startup_timeout))?;
+        let initialize = |client: &mut Self| -> Result<()> {
+            client.ws_handshake()?;
+            client.initialize(client_name, client_version)
+        };
+        if let Some(deadline) = deadline {
+            client.with_observation_deadline(deadline, initialize)??;
+            remaining_before(deadline)?;
+        } else {
+            initialize(&mut client)?;
+        }
         client.reader.get_ref().set_read_timeout(Some(timeout))?;
         client.writer.set_write_timeout(Some(timeout))?;
         Ok(client)
@@ -1725,5 +1872,51 @@ mod tests {
         assert!(
             ThreadSummary::from_thread_value(&json!({"id":"t","status":{"type":"idle"}})).is_ok()
         );
+    }
+}
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod observer_first_connect_tests {
+    use super::*;
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    // Saturated private listener, not a model daemon.
+    #[test]
+    fn native_wait_deadline_covers_saturated_first_unix_connect() {
+        let tmp = std::env::temp_dir().join(format!("obs-q-{}", std::process::id()));
+        let control = tmp.join("app-server-control");
+        fs::create_dir_all(&control).unwrap();
+        let path = tmp.join("q");
+        let listener = UnixListener::bind(&path).unwrap();
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let occupied = UnixStream::connect(&path).unwrap();
+        symlink(
+            "/proc/self/fd/35/q",
+            control.join("app-server-control.sock"),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let budget = Duration::from_millis(55);
+        let connected = DaemonClient::connect_observer_until(
+            &tmp,
+            &tmp,
+            started + budget,
+            Duration::from_secs(10),
+            "fixture-deadline",
+            "0.1",
+        );
+        let elapsed = started.elapsed();
+        drop(occupied);
+        drop(listener);
+        fs::remove_dir_all(&tmp).unwrap();
+        let Err(DaemonError::Io(e)) = connected else {
+            panic!("saturated private listener did not return an I/O timeout");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        println!(
+            "actual_wait_first_unix_connect budget_ms=55 elapsed_ms={} upstream_handshakes=0",
+            elapsed.as_millis()
+        );
+        assert!(elapsed >= budget && elapsed < Duration::from_millis(190));
     }
 }

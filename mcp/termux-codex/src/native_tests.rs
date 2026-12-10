@@ -279,22 +279,29 @@ fn synthetic_admission_fails_before_effect_and_recovery_miss_never_executes() {
 }
 
 #[test]
-#[ignore = "requires explicit isolated 0.175.0 daemon fixture, never a deployed daemon"]
+#[ignore = "needs the explicit private, authenticated-by-fixture 0.175.0 FD35 test daemon"]
 fn native_mcp_fixture_to_real_0175_fd35_daemon() {
     use codex_daemon_client::{DaemonClient, OwnedCommandChannel};
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
     use std::time::{Duration, Instant};
+
+    const EXEC: &str = "fixed-group-0175";
+    const PROCESS: &str = "termuxcodex-fixed-group-0175";
+    const CANCEL: &str = "fixed-cancel-0175";
+    const B64: &str = "QVNUUkExNzUARlP/Cg==";
 
     struct RealFixture {
         scope: PathBuf,
         tmp: PathBuf,
-        read: PathBuf,
-        expected_exec: Map<String, Value>,
+        allowed: Vec<(Action, Option<&'static str>, Map<String, Value>)>,
+        large: PathBuf,
         owner: OwnedCommandChannel,
-        calls: AtomicUsize,
+        calls: Mutex<Vec<(Action, Map<String, Value>)>>,
     }
     impl Authority for RealFixture {
-        fn covers(&self, a: Action) -> bool {
-            matches!(a, Action::ReadFile | Action::Exec)
+        fn covers(&self, _: Action) -> bool {
+            true
         }
         fn admit(
             &self,
@@ -302,25 +309,26 @@ fn native_mcp_fixture_to_real_0175_fd35_daemon() {
             p: &Map<String, Value>,
             caller: &Caller<'_>,
         ) -> Result<(), &'static str> {
-            if caller.scope != self.scope || caller.original_call_id.is_some() {
-                return Err("not the isolated fixture identity");
+            if caller.scope != self.scope
+                || caller.original_call_id != (a == Action::Terminate).then_some(EXEC)
+            {
+                return Err("not the isolated fixture identity or original command");
             }
-            match a {
-                Action::ReadFile
-                    if p["path"].as_str().map(Path::new) == Some(self.read.as_path())
-                        && caller.call_id.is_none()
-                        && std::fs::symlink_metadata(&self.read)
-                            .is_ok_and(|m| m.file_type().is_file() && m.len() == 13) =>
-                {
-                    Ok(())
-                }
-                Action::Exec
-                    if p == &self.expected_exec && caller.call_id == Some("fixed-0175-exec") =>
-                {
-                    Ok(())
-                }
-                _ => Err("not an exact authorized scratch operation"),
+            if !self
+                .allowed
+                .iter()
+                .any(|(op, id, params)| *op == a && *id == caller.call_id && params == p)
+            {
+                return Err("not an exact authorized scratch operation");
             }
+            if a == Action::ReadFile
+                && p["path"].as_str().map(Path::new) == Some(&self.large)
+                && fs::symlink_metadata(&self.large)
+                    .is_ok_and(|m| m.file_type().is_file() && m.len() > MAX_NATIVE_BYTES as u64)
+            {
+                return Err("owned synthetic file exceeds pre-upstream read budget");
+            }
+            Ok(())
         }
         fn invoke(
             &self,
@@ -329,123 +337,360 @@ fn native_mcp_fixture_to_real_0175_fd35_daemon() {
             caller: &Caller<'_>,
         ) -> Result<Value, &'static str> {
             self.admit(a, &p, caller)?;
-            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.calls.lock().unwrap().push((a, p.clone()));
+            let params = Value::Object(p);
             match a {
-                Action::ReadFile => {
+                Action::Exec => self
+                    .owner
+                    .exec(params, Duration::from_secs(14))
+                    .map_err(|_| "fixture exec failed"),
+                Action::Terminate => self
+                    .owner
+                    .terminate(params, Duration::from_secs(5))
+                    .map_err(|_| "fixture terminate failed"),
+                _ => {
                     let mut c = DaemonClient::connect(
                         &self.scope,
                         &self.tmp,
                         Duration::from_secs(5),
-                        "isolated-native-read",
+                        "isolated-native-fs",
                         "0.1",
                     )
                     .map_err(|_| "fixture connect failed")?;
-                    let result = c
-                        .call(a.name(), Value::Object(p))
-                        .map_err(|_| "fixture read failed");
+                    let result = c.call(a.name(), params);
                     c.close();
-                    result
+                    result.map_err(|e| {
+                        eprintln!("actual_0175_daemon_fixture_fs_rejected {}: {e}", a.name());
+                        "fixture filesystem action failed"
+                    })
                 }
-                Action::Exec => self
-                    .owner
-                    .exec(Value::Object(p), Duration::from_secs(7))
-                    .map_err(|_| "fixture exec failed"),
-                _ => Err("not implemented by fixture authority"),
             }
         }
     }
-    // Ordinary binaries never compile this authority. This explicitly selected
-    // test runs only against a scratch daemon and owns the scratch file itself.
-    let fixture = PathBuf::from(
-        std::env::var_os("TERMUX_CODEX_TEST_FIXTURE_ROOT").expect("explicit scratch fixture"),
+
+    fn response(action: Action, began: Instant, result: (Value, bool)) -> Value {
+        let (value, err) = result;
+        assert!(!err, "{}: {value}", action.name());
+        assert_eq!(value["state"], "ok");
+        println!(
+            "actual_0175_mcp {} {}ms {}",
+            action.name(),
+            began.elapsed().as_millis(),
+            value
+        );
+        value
+    }
+
+    fn task_stat(pid: u32) -> Option<(String, u32, u32)> {
+        let content = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields: Vec<_> = content
+            .rsplit_once(") ")?
+            .1
+            .split_ascii_whitespace()
+            .collect();
+        Some((
+            fields.first()?.to_string(),
+            fields.get(1)?.parse().ok()?,
+            fields.get(2)?.parse().ok()?,
+        ))
+    }
+
+    let path_env = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+    let fixture = path_env("TERMUX_CODEX_TEST_FIXTURE_ROOT")
+        .canonicalize()
+        .unwrap();
+    let scoped = path_env("TERMUX_CODEX_TEST_DAEMON_HOME")
+        .canonicalize()
+        .unwrap();
+    let tmp = path_env("TERMUX_CODEX_TEST_DAEMON_TMP")
+        .canonicalize()
+        .unwrap();
+    let shell = path_env("TERMUX_CODEX_TEST_SHELL");
+    let helper = path_env("TERMUX_CODEX_TEST_SLEEP_GROUP");
+    let fixed_sleep = fixture.join("work/mcp-integrated/sleep");
+    assert!(fixture.components().any(|c| matches!(
+        c, Component::Normal(n) if n.to_string_lossy().starts_with("r175.")
+    )));
+    assert_eq!(scoped, fixture.join("ch"));
+    assert_eq!(tmp, fixture.join("tmp"));
+    assert_eq!(shell, fixture.join("prefix/bin/sh"));
+    assert!(shell.canonicalize().unwrap().starts_with(&fixture));
+    assert_eq!(helper, fixture.join("work/mcp-integrated/sleep-group.sh"));
+    assert_eq!(helper.canonicalize().unwrap(), helper);
+    assert_eq!(fixed_sleep.canonicalize().unwrap(), fixed_sleep);
+    assert_eq!(
+        mcp_kit::sha256_hex(&fs::read(&helper).unwrap()),
+        "09c04158339691bde3bea16581248d5a9f7f3702ca079055c921bae96d37526d"
     );
-    let scoped = PathBuf::from(
-        std::env::var_os("TERMUX_CODEX_TEST_DAEMON_HOME").expect("explicit scratch daemon home"),
+    assert_eq!(
+        mcp_kit::sha256_hex(&fs::read(&fixed_sleep).unwrap()),
+        "5ab33aa77423f3668127449fc421ec32385aa5fee02eea27890acfd268daadf2"
     );
-    let tmp = PathBuf::from(
-        std::env::var_os("TERMUX_CODEX_TEST_DAEMON_TMP").expect("explicit scratch daemon TMPDIR"),
-    );
-    let printf = PathBuf::from(
-        std::env::var_os("TERMUX_CODEX_TEST_PRINTF").expect("explicit scratch fixture printf"),
-    );
-    let fixture = fixture.canonicalize().unwrap();
-    assert!(scoped.canonicalize().unwrap().starts_with(&fixture));
-    assert!(printf.canonicalize().unwrap().starts_with(&fixture));
-    assert!(fixture
-        .components()
-        .any(|c| matches!(c,Component::Normal(n) if n.to_string_lossy().starts_with("r175."))));
     assert_eq!(
         std::env::var_os("CODEX_HOME").as_deref(),
         Some(scoped.as_os_str())
     );
-    let root = Scratch::new();
+
+    let store = Scratch::new();
     let work = fixture.join(format!("candidate-actual-{}", std::process::id()));
-    std::fs::create_dir(&work).unwrap();
-    let cleanup = Scratch(work);
-    let file = cleanup.0.join("only-owned-file");
-    std::fs::write(&file, b"ASTRA175\x00FS\xff\n").unwrap();
-    let params = json!({"command":[printf,"r175-integrated"],"cwd":cleanup.0,
-        "processId":"termuxcodex-fixed-0175","timeoutMs":1500,"outputBytesCap":128});
-    let c = DaemonClient::connect(
+    fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+    let work_cleanup = Scratch(work.clone());
+    let sub = work.join("fs");
+    let file = sub.join("source");
+    let copy = sub.join("copy");
+    let large = work.join("owned-2mib");
+    let unadmitted = work.join("intentionally-unadmitted");
+    const LARGE_SIZE: usize = 2 * 1024 * 1024;
+    fs::write(&large, vec![0; LARGE_SIZE]).unwrap();
+    let long = json!({"command":[shell,helper],"cwd":work,
+        "processId":PROCESS,"timeoutMs":32000,"outputBytesCap":128});
+    let term = json!({"processId":PROCESS});
+    let remove_nonempty = json!({"path":sub});
+    let w = json!({"path":file,"dataBase64":B64});
+    let cp = json!({"sourcePath":file,"destinationPath":copy});
+    let file_steps = [
+        (
+            Action::CreateDirectory,
+            Some("mkdir-0175"),
+            json!({"path":sub}),
+        ),
+        (Action::WriteFile, Some("write-0175"), w.clone()),
+        (Action::GetMetadata, None, json!({"path":file})),
+        (Action::ReadDirectory, None, json!({"path":sub})),
+        (Action::ReadFile, None, json!({"path":file})),
+        (Action::Copy, Some("copy-0175"), cp.clone()),
+        (Action::Remove, Some("remove-0175"), json!({"path":copy})),
+    ];
+    let mut allowed: Vec<_> = file_steps
+        .iter()
+        .map(|(a, id, p)| (*a, *id, a.check(p).unwrap()))
+        .collect();
+    for (a, id, p) in [
+        (Action::ReadFile, None, json!({"path":large})),
+        (
+            Action::Remove,
+            Some("deny-nonempty-0175"),
+            remove_nonempty.clone(),
+        ),
+        (Action::Exec, Some(EXEC), long.clone()),
+        (Action::Terminate, Some(CANCEL), term.clone()),
+    ] {
+        allowed.push((a, id, a.check(&p).unwrap()));
+    }
+    let daemon = DaemonClient::connect(
         &scoped,
         &tmp,
         Duration::from_secs(5),
-        "isolated-native-exec",
+        "isolated-native-owner",
         "0.1",
     )
     .unwrap();
     let backend = Arc::new(RealFixture {
         scope: scoped,
         tmp: tmp.clone(),
-        read: file.clone(),
-        expected_exec: params.as_object().unwrap().clone(),
-        owner: OwnedCommandChannel::start(c).unwrap(),
-        calls: AtomicUsize::new(0),
+        allowed,
+        large: large.clone(),
+        owner: OwnedCommandChannel::start(daemon).unwrap(),
+        calls: Mutex::new(Vec::new()),
     });
-    let mut server = CodexMcpServer::for_test(root.0.clone(), tmp, root.0.join("receipts"));
-    server.native = Candidate::fixture(Arc::clone(&backend) as Arc<dyn Authority>);
-    let catalog = server.call_tool("codex_catalog", &json!({})).0;
-    assert_eq!(catalog["count"], 12);
+    let make_server = || {
+        let mut s =
+            CodexMcpServer::for_test(store.0.clone(), tmp.clone(), store.0.join("receipts"));
+        s.native = Candidate::fixture(Arc::clone(&backend) as Arc<dyn Authority>);
+        s
+    };
+    let mut server = make_server();
+    assert_eq!(server.call_tool("codex_catalog", &json!({})).0["count"], 19);
     assert_eq!(server.tools().len(), 6);
-    let began = Instant::now();
-    let (read, err) = call(&mut server, Action::ReadFile, json!({"path":file}), "", "");
-    assert!(!err, "{read}");
-    assert_eq!(read["data"]["dataBase64"], "QVNUUkExNzUARlP/Cg==");
-    println!(
-        "actual_0175_mcp_fs_read {}ms {}",
-        began.elapsed().as_millis(),
-        read
+
+    // Denials never reach invoke(), never inspect the intentionally unadmitted
+    // path, and only read local input length or the owned large-file stat.
+    let wrong_route = server.call_tool(
+        "codex_call",
+        &json!({"action":"fs/writeFile","arguments":w,"call_id":"blocked","intent":"fresh"}),
     );
-    let began = Instant::now();
-    let (exe, err) = call(
+    assert!(wrong_route.1);
+    assert_eq!(wrong_route.0["error"], "codex_native_route_denied");
+    let read = call(
         &mut server,
-        Action::Exec,
-        params.clone(),
-        "fixed-0175-exec",
+        Action::ReadFile,
+        json!({"path":unadmitted}),
+        "",
+        "",
+    );
+    assert!(read.1);
+    assert_eq!(read.0["error"], "codex_native_authority_denied");
+    for pairs in [
+        json!({"sourcePath":file,"destinationPath":unadmitted}),
+        json!({"sourcePath":unadmitted,"destinationPath":copy}),
+    ] {
+        let result = call(&mut server, Action::Copy, pairs, "copy-0175", "fresh");
+        assert!(result.1);
+        assert_eq!(result.0["error"], "codex_native_authority_denied");
+    }
+    let big = "A".repeat(LARGE_SIZE / 3 * 4 + 3) + "=";
+    let blocked = call(
+        &mut server,
+        Action::WriteFile,
+        json!({"path":file,"dataBase64":big}),
+        "write-0175",
         "fresh",
     );
-    assert!(!err, "{exe}");
-    assert_eq!(
-        exe["data"],
-        json!({"exitCode":0,"stdout":"r175-integrated","stderr":""})
-    );
+    assert!(blocked.1);
+    assert_eq!(blocked.0["error"], "codex_native_arguments_invalid");
+    let blocked = call(&mut server, Action::ReadFile, json!({"path":large}), "", "");
+    assert!(blocked.1);
+    assert_eq!(blocked.0["error"], "codex_native_authority_denied");
+    assert!(blocked
+        .0
+        .to_string()
+        .contains("exceeds pre-upstream read budget"));
+    assert!(backend.calls.lock().unwrap().is_empty());
+    assert!(!store.0.join("receipts").exists());
     println!(
-        "actual_0175_mcp_exec {}ms {}",
-        began.elapsed().as_millis(),
-        exe
+        "actual_0175_pre_upstream blocked_checks=6 calls=0 receipts=0 large_bytes={LARGE_SIZE}"
     );
-    let (recovered, err) = call(
-        &mut server,
-        Action::Exec,
-        params.clone(),
-        "fixed-0175-exec",
-        "recovery",
-    );
-    assert!(!err, "{recovered}");
-    assert_eq!(recovered["replayed_from_receipt"], true);
-    let mut wrong = params;
-    wrong["command"][1] = json!("not-affirmed-fixture");
-    assert!(call(&mut server, Action::Exec, wrong, "fixed-0175-exec", "fresh").1);
-    assert_eq!(backend.calls.load(Ordering::Relaxed), 2);
-    println!("actual_0175_mcp_native_calls=2 recovery_new_calls=0 model_turns=0");
+
+    for (op, id, arguments) in file_steps {
+        if op == Action::Remove {
+            // Missing flags are false on the wire. Asking the real daemon
+            // to remove this nonempty, fixture-owned dir must not remove it.
+            let rc = call(
+                &mut server,
+                Action::Remove,
+                remove_nonempty.clone(),
+                "deny-nonempty-0175",
+                "fresh",
+            );
+            assert!(rc.1);
+            assert_eq!(rc.0["error"], "codex_native_delivery_unknown");
+            assert!(file.is_file() && copy.is_file());
+            println!(
+                "actual_0175_remove_default nonempty_directory_unchanged=true response={}",
+                rc.0
+            );
+        }
+        let began = Instant::now();
+        let result = response(
+            op,
+            began,
+            call(
+                &mut server,
+                op,
+                arguments.clone(),
+                id.unwrap_or(""),
+                "fresh",
+            ),
+        );
+        match op {
+            Action::GetMetadata => assert_eq!(result["data"]["sizeBytes"], 13),
+            Action::ReadDirectory => {
+                let entries = result["data"]["entries"].as_array().unwrap();
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0]["fileName"], "source");
+            }
+            Action::ReadFile => assert_eq!(result["data"]["dataBase64"], B64),
+            Action::Copy => {
+                let original = mcp_kit::sha256_hex(&fs::read(&file).unwrap());
+                let copied = mcp_kit::sha256_hex(&fs::read(&copy).unwrap());
+                assert_eq!(original, copied);
+                assert_eq!(
+                    copied,
+                    "638223eb6eabcdad04dc30ee198d06f6305233af8a655b9b0c8e3ed95832ed27"
+                );
+                println!("actual_0175_copy sha256={copied}");
+            }
+            Action::Remove => assert!(!copy.exists() && file.is_file()),
+            _ => {}
+        }
+        if matches!(op, Action::WriteFile | Action::Copy) {
+            let before = backend.calls.lock().unwrap().len();
+            let replay = call(&mut server, op, arguments, id.unwrap(), "recovery");
+            assert!(!replay.1);
+            assert_eq!(replay.0["replayed_from_receipt"], true);
+            assert_eq!(backend.calls.lock().unwrap().len(), before);
+            println!("actual_0175_recovery {} forwarded_delta=0", op.name());
+        }
+    }
+
+    std::thread::scope(|threads| {
+        let execution = threads.spawn(|| {
+            let mut origin = make_server();
+            let began = Instant::now();
+            response(
+                Action::Exec,
+                began,
+                call(&mut origin, Action::Exec, long.clone(), EXEC, "fresh"),
+            )
+        });
+        let marker = work.join("sleep-group.ready");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (leader, child) = loop {
+            let pids = fs::read_to_string(&marker).ok().map(|line| {
+                line.split_ascii_whitespace()
+                    .filter_map(|p| p.parse::<u32>().ok())
+                    .collect::<Vec<_>>()
+            });
+            if let Some(p) = pids {
+                if p.len() == 2 && p[0] > 1 && p[1] > 1 && p[0] != p[1] {
+                    break (p[0], p[1]);
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture never reported both owned tasks"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let (_, _, leader_group) = task_stat(leader).unwrap();
+        let (_, child_parent, child_group) = task_stat(child).unwrap();
+        assert_eq!(
+            (leader_group, child_parent, child_group),
+            (leader, leader, leader)
+        );
+        let began = Instant::now();
+        let ack = response(
+            Action::Terminate,
+            began,
+            server.call_tool(
+                TOOL,
+                &json!({"action":Action::Terminate.name(),"arguments":term,
+                "original_call_id":EXEC,"call_id":CANCEL,"intent":"fresh"}),
+            ),
+        );
+        assert_eq!(ack["data"], json!({}));
+        assert_eq!(ack["quiescence"], "unverified");
+        let exit = execution.join().unwrap();
+        assert_eq!(exit["data"]["exitCode"], 137);
+        let check = Instant::now() + Duration::from_secs(2);
+        loop {
+            let residual = [leader, child]
+                .into_iter()
+                .filter(|&pid| task_stat(pid).is_some())
+                .count();
+            if residual == 0 {
+                println!("actual_0175_group_termination origin_ack_then_exit=137 fixture_group_residual=0 including_zombies=true after_ack_ms={}", began.elapsed().as_millis());
+                break;
+            }
+            assert!(
+                Instant::now() < check,
+                "owned processes still in /proc: {residual}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let forwarded = backend.calls.lock().unwrap();
+    assert_eq!(forwarded.len(), 10); // 9 methods + one refused nonempty remove.
+    for op in ACTIONS {
+        assert!(forwarded.iter().any(|(name, _)| *name == op));
+    }
+    for (_, params) in forwarded.iter().filter(|(name, _)| *name == Action::Remove) {
+        assert_eq!(params["recursive"], false);
+        assert_eq!(params["force"], false);
+    }
+    drop(forwarded);
+    drop(work_cleanup);
+    assert!(!work.exists());
+    println!("actual_0175_mcp distinct_native_methods=9 forwarded=10 recovery_reissued=0 model_turns=0 data_workspace_removed=true");
 }

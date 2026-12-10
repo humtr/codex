@@ -1136,18 +1136,26 @@ impl CodexMcpServer {
         };
         let started = Instant::now();
         let budget = Duration::from_millis(wait_ms);
-        let timeout = if wait_ms == 0 {
-            DAEMON_RPC_TIMEOUT
+        let deadline = started + budget;
+        let connected = if wait_ms == 0 {
+            DaemonClient::connect(
+                &home,
+                &self.tmpdir,
+                DAEMON_RPC_TIMEOUT,
+                "termux-codex-mcp",
+                env!("CARGO_PKG_VERSION"),
+            )
         } else {
-            budget.min(DAEMON_RPC_TIMEOUT)
+            DaemonClient::connect_observer_until(
+                &home,
+                &self.tmpdir,
+                deadline,
+                DAEMON_RPC_TIMEOUT,
+                "termux-codex-mcp",
+                env!("CARGO_PKG_VERSION"),
+            )
         };
-        let mut client = match DaemonClient::connect(
-            &home,
-            &self.tmpdir,
-            timeout,
-            "termux-codex-mcp",
-            env!("CARGO_PKG_VERSION"),
-        ) {
+        let mut client = match connected {
             Ok(client) => client,
             Err(DaemonError::SocketNotFound(_)) => {
                 return err_payload(
@@ -1160,9 +1168,14 @@ impl CodexMcpServer {
         let result = if wait_ms == 0 {
             observe::snapshot(&mut client, thread_id, turn_id)
         } else {
-            observe::wait(&mut client, thread_id, turn_id, started + budget)
+            observe::wait(&mut client, thread_id, turn_id, deadline)
         };
-        client.close();
+        if wait_ms == 0 {
+            client.close();
+        }
+        // The dedicated bounded observer owns no effects. Drop its socket
+        // rather than starting a new blocking write after the shared limit.
+        drop(client);
         match result {
             Ok(mut result) => {
                 result["waited_ms"] = json!(started.elapsed().as_millis() as u64);
