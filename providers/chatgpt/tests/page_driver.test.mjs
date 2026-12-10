@@ -11,7 +11,7 @@ const DRIVER_SRC = fs.readFileSync(
   "utf8"
 );
 
-function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, monotonic = now, afterBackendCall = () => {}, admissionBehavior, startupBehavior, ignoreAdmission = false, deferredAdmission = false, preserveOmission = false, electron = false, nativeIdentity, nativeGuard, timers } = {}) {
+function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {}, completionBehavior, stopBehavior, localFunctionSubmit, now = Date.now, monotonic = now, afterBackendCall = () => {}, afterPublicEvent = () => {}, admissionBehavior, startupBehavior, ignoreAdmission = false, deferredAdmission = false, preserveOmission = false, electron = false, nativeIdentity, nativeGuard, timers } = {}) {
   const startCalls = [];
   const cancelCalls = [];
   const stopCalls = [];
@@ -140,6 +140,7 @@ function createMockEnv({ url = "https://chatgpt.com/c/conv-12345678", apiMap = {
         }
       } else {
         streamUpdates.push(event);
+        afterPublicEvent(event);
       }
     },
     fetch: async (reqUrl, opts = {}) => {
@@ -7479,4 +7480,61 @@ test("binding preflight projects only the selected head and checks explicit iden
     assert.equal(row.state,"error");
     assert.equal(row.current_node,undefined);
   }
+});
+
+test("Provider phase measurement on fixed synthetic cold/warm × fresh/resume does not substitute a later turn", async () => {
+  const hash = x=>createHash("sha256").update(x).digest("hex");
+  const prompt="fixture input", answer="fixture final", prior="fixture history";
+  const rows=[];
+  for(const warm of [false,true]) for(const resume of [false,true]) {
+    const chat="phase-chat", lane="phase-target";
+    const phases={}, ingress=[];
+    const mark=key=>{ assert.ok(!(key in phases)); phases[key]=performance.now(); };
+    const graph={conversation_id:chat,gizmo_id:null,current_node:"prior",mapping:{
+      prior:{id:"prior",parent:null,message:deliveryMessage("prior",{end_turn:true,content:{content_type:"text",parts:[prior]}})}}};
+    let collecting=false;
+    const env=createMockEnv({electron:true,nativeIdentity:()=>({id:"acc",userId:"display"}),nativeGuard:()=>"acc",
+      apiMap:{["GET /backend-api/conversation/"+chat]:{status:200,body:graph}},
+      admissionBehavior(event,ack){ assert.equal(ack(),true); if(collecting){ assert.equal(event.lane_id,lane); mark("admit"); } },
+      afterPublicEvent(event) {
+        if(!collecting || event.kind!=="item_upsert") return;
+        assert.equal(event.lane_id,lane);
+        if(event.item_kind==="commentary" && event.text==="fixture progress") mark("progress");
+        if(event.item_kind==="answer" && event.text===answer) { mark("answer"); ingress.push(hash(event.text)); }
+      },
+      completionBehavior(args) {
+        const current=collecting?chat:"warmup-chat";
+        args.onEarlyStreamHandoff(current);
+        const message=(m)=>{const update={type:"message",conversationId:current,message:m};args.onDecodedEvent({update});args.onUpdate(update);};
+        message(deliveryMessage("progress",{channel:"commentary",end_turn:false,content:{content_type:"text",parts:["fixture progress"]}}));
+        message(deliveryMessage("final",{end_turn:true,content:{content_type:"text",parts:[answer]}}));
+        args.onComplete({reason:"done"});
+        return {streamRequestId:(collecting?"target":"warmup")+"-stream"};
+      }});
+    const send=(id,extend)=>env.driver.sendMessage({lane_id:id,...(extend?{chat_id:chat}:{}),
+      expected_account_id:"acc",model:"fixture-thinking",prompt,push_events:true});
+    if(warm) assert.equal((await send("priming",false)).state,"settled");
+    const counts=async()=>(await env.driver.status({account_only:true})).transport_counts;
+    const before=await counts();
+    collecting=true;
+    const result=await send(lane,resume);
+    mark("complete");
+    assert.equal(result.state,"settled"); assert.equal(result.lane_id,lane);
+    assert.equal(result.chat_id,chat); assert.equal(result.message_id,"final");
+    assert.equal(hash(result.assistant_text),hash(answer));
+    assert.equal(result.parent_message_id==="prior",resume);
+    assert.deepEqual(ingress,[hash(answer)]);
+    const after=await counts();
+    assert.equal(after.native_start_calls-before.native_start_calls,1);
+    assert.ok(phases.admit<=phases.progress && phases.progress<=phases.answer && phases.answer<=phases.complete);
+    const wrong=await env.driver.observeChat({lane_id:lane,chat_id:"foreign-chat",local_only:true});
+    assert.equal(wrong.state,"unknown");
+    assert.equal(wrong.assistant_text,undefined);
+    const ms=k=>+(phases[k]-phases.admit).toFixed(3);
+    rows.push({worker:warm?"warm-renderer":"new-renderer",input:resume?"resume":"fresh",
+      prompt_sha256:hash(prompt),answer_sha256:hash(result.assistant_text),progress_ms:ms("progress"),
+      answer_ms:ms("answer"),complete_ms:ms("complete"),rest_calls:after.rest_fetch_calls-before.rest_fetch_calls,
+      native_start_calls:1,claimed_display:false});
+  }
+  console.log("PROVIDER_PHASE_SYNTHETIC",JSON.stringify(rows));
 });
