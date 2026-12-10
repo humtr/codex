@@ -962,6 +962,14 @@ class RunitSupervisionTests(unittest.TestCase):
         sup._proc_reader=reader
         self.assertEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
         self.assertEqual(sup.status(readiness_cmd=["false"])["activation_state"],"error")
+        rejected=sup.activate(b,readiness_cmd=["false"])
+        self.assertEqual(rejected["activation_state"],"error")
+        self.assertTrue(rejected["running_generation"]["readiness_checked"])
+        self.assertFalse(rejected["running_generation"]["readiness_ok"])
+        self.assertIsNotNone(rejected["running_generation"]["readiness_error"])
+        self.assertEqual(sup.activate(b,readiness_cmd=["true"])["activation_state"],"active")
+        self.assertEqual(sup.activate(c,readiness_cmd=["false"])["activation_state"],"pending_activation")
+        self.assertFalse(self.sv_log.exists())
         reads=iter([tunnel,dict(tunnel,pid=201,start_ticks=1201)])
         sup._proc_reader=lambda path:next(reads) if path==sup.service_dir else peer
         self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
@@ -974,6 +982,32 @@ class RunitSupervisionTests(unittest.TestCase):
             sup.status()
         self.assertTrue(worker.comp_root.joinpath(".selection-intent.json").exists())
         self.assertFalse(sup.active_marker_path.exists())
+
+    def test_pending_readback_uses_one_observation_for_group_and_generation(self):
+        sup=self.sup();a,b,c=self.three(sup);self.enroll(sup)
+        worker=self.sup("mcp/termux-shell",service="termux-shell-mcp")
+        w=worker.selected_generation()["version"]
+        def observation(pid,path):
+            return {"enrolled":True,"state":"running","pid":pid,"start_ticks":1000+pid,
+                    "uid":os.getuid(),"exe":str(path),"image":rs.identity(path.stat())}
+        old=sup._readback_selections()
+        old_tunnel=old[sup.component]
+        current={"version":c,"artifact":sup._artifact(c)}
+        changed={**old,sup.component:{
+            "pair":{"current":current,"previous":old_tunnel["pair"]["current"]},
+            "images":{"current":rs.identity(sup.generation_binary(c).stat()),
+                      "previous":old_tunnel["images"]["current"]}}}
+        with mock.patch.object(sup, "_readback_selections", side_effect=[old,changed]):
+            reads=iter([observation(101,sup.generation_binary(b)),
+                        observation(103,sup.generation_binary(c))])
+            sup._proc_reader=lambda path:next(reads) if path==sup.service_dir else observation(102,worker.generation_binary(w))
+            pending=sup.status(readiness_cmd=["true"])
+        self.assertEqual(pending["activation_state"],"pending_activation")
+        primary=next(m for m in pending["group"] if m["service"]==sup.service_name)
+        self.assertEqual(pending["selected_generation"],primary["selected"])
+        self.assertEqual(pending["selected_generation"]["version"],c)
+        self.assertEqual(pending["running_generation"]["version"],c)
+        self.assertFalse(pending["running_generation"]["readiness_ok"])
 
     def test_readback_required_companion_absence_and_drift(self):
         sup=self.sup();a,b,c=self.three(sup)
