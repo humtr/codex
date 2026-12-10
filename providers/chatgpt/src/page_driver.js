@@ -1927,7 +1927,12 @@
       }
       if (turn && isTerminalTurn(turn)) return turnSnapshot(turn);
       if (!rd) return unknown(account.error || "pinned_account_mismatch", account);
-      if ([...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t))) {
+      // An unrelated historical UNKNOWN is not evidence against this exact
+      // original's idle graph proof. Keep actual reservations/operations,
+      // pending stop effects and competing claims to the admitted user fenced.
+      if ([...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t) &&
+          (t.state === "in_progress" || t.stopRequest !== null ||
+            (t.admissionGranted && t.userMessageId === origin.user_message_id)))) {
         return unknown("response_pending_unknown");
       }
       // A chat-level streaming status alone cannot identify a cold or lost turn.
@@ -1997,7 +2002,9 @@
       );
       if (activeTurns.get(turn.laneId) === turn && !isTerminalTurn(turn)) turn.stopRequest = "accepted";
     } catch (_) {
-      if (activeTurns.get(turn.laneId) === turn && !isTerminalTurn(turn)) turn.stopRequest = null;
+      // A thrown stop may still have taken effect. Retain the obligation;
+      // explicit retry eligibility remains limited by the existing guard.
+      if (activeTurns.get(turn.laneId) === turn && !isTerminalTurn(turn)) turn.stopRequest = "uncertain";
     }
     // The HTTP stop ACK is not a remote terminal event. Do not cancel the
     // native observation stream or suppress a racing normal completion.

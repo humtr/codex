@@ -34,9 +34,9 @@ authenticated `/control/*` plane of
   (`~/.local/lib/codex/mcp/termux-chatgpt/current/termux-chatgpt-mcp`,
   `$PREFIX/bin/termux-chatgpt-mcp`), with zero compile-time or runtime
   dependency on `crates/wrapper`, `codex`, or `codex app-server daemon`.
-- **Uniform immutable MCP annotations:** Every static tool declares
-  `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`, plus
-  an accurate per-tool `idempotentHint`.
+- **Effect-aware MCP annotations:** `chatgpt_send` declares `readOnlyHint: false`,
+  `destructiveHint: true`, `openWorldHint: true`, `idempotentHint: false`.
+  Other static tool annotations remain unchanged in this candidate.
 
 ---
 
@@ -47,11 +47,26 @@ authenticated `/control/*` plane of
 | `chatgpt_status` | `true` | Read-only provider & Linux ChatGPT AppHost status (`host_running`, `auth_state`, `ui_state`, `completion_ready`, account summary, `active_chat_id`, `generating`, live models). Returns `provider_reachable: false` gracefully when `chatgpt-provider` is stopped. Never exposes tokens or cookies. |
 | `chatgpt_chats` | `true` | Pure read-only `list` (`GET /control/chats`, paginated, optional `archived`) and `read` (`GET /control/chats/{id}`, linear branch excluding private `thoughts`). Bounded at `512 KiB`. |
 | `chatgpt_projects` | `true` | Pure read-only `list` (`GET /control/projects`) and `read` (`GET /control/projects/{id}`, paginated). Pass the first page's account ID as `expected_account_id` with each `cursor`. The cursor is opaque and bounded at 4096 bytes. Responses are bounded at `512 KiB`. |
-| `chatgpt_send` | `true` | `send` (`POST /control/send`, requiring `call_id` + `prompt`, optional `chat_id`, `project_id`, `expected_account_id`, `model`, `reasoning_effort`, bounded `wait_ms` `0..=300000`, supporting parallel multi-lane execution across distinct chats), `observe` (`POST /control/observe`, chat/lane identity as appropriate), and `stop` (`POST /control/stop`, requiring a lane or uniquely owned active chat). |
+| `chatgpt_send` | `false` | `send` (`POST /control/send`, requiring `call_id` + `prompt`, optional `chat_id`, `project_id`, `expected_account_id`, `model`, `reasoning_effort`, bounded `wait_ms` `0..=300000`, supporting parallel multi-lane execution across distinct chats), `observe` (`POST /control/observe`, chat/lane identity as appropriate), and `stop` (`POST /control/stop`, requiring a lane or uniquely owned active chat). |
 | `chatgpt_catalog` | `true` | Lists all allowlisted, strictly disjoint extension actions and their exact JSON schemas. |
 | `chatgpt_call` | `false` | Invokes an allowlisted extension action (`project_create`, `chat_rename`, `viewer_url`, `viewer_open`, `host_restart`). Strict schema validation rejects unknown actions/keys/out-of-range values before HTTP dispatch and returns exact `expected_schema` (or `available_actions`) so clients self-correct without connector refresh. |
 
 ---
+
+**Bounded recovery:** `chatgpt_send action=send` is a fresh authorized
+intent; on uncertain delivery use `action=observe` with the original
+`call_id` rather than blindly resending. An absent/evicted/corrupt receipt
+or unavailable original evidence route is UNKNOWN, not a new send or an
+absent-effect proof. Explicit stop is a
+separate authorized control; absent original call ID cannot fall through
+to another target. Original scope, fingerprint and private claim identity
+govern retained outcomes and proved pre-dispatch release. Eligible scoped
+settled receipts are bounded by 512 and 64 MiB serialized bytes, counting
+only positively validated eligible results; protected active, uncertain
+and malformed evidence is not evicted. `chatgpt_send` is effectful and
+does not claim unconditional idempotence. Provider remains the owner of
+live readiness, admission, quota and exact remote observation. No new app
+connector lifecycle action is admitted here.
 
 ## 3. Transport Deduplication & Outage Isolation
 
@@ -65,7 +80,9 @@ authenticated `/control/*` plane of
   `POST /control/send`.
 - The receipt pins the selected profile, canonical endpoint and token path.
   Retry, observe and stop by `call_id` reuse that route. A different explicit
-  profile or a changed route is rejected. Legacy receipts without route
+  profile is a conflict; a changed or unavailable original route cannot
+  establish the original effect and returns UNKNOWN without dispatch.
+  Legacy receipts without route
   information remain scoped to the default route.
 - An `in_progress` or unresolved receipt remains `started`, with the
   original lane and confirmed admission identity when available. It is not

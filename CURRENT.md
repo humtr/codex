@@ -16,9 +16,12 @@ candidate, including its source, CI, publication and qualification scope.
 The remaining product comprises the standalone Wrapper, Ext, Provider/AppHost,
 tunnel/helper and the three independent Shell, Codex and ChatGPT MCP workers.
 Earlier dated observations below are retained as historical evidence, not a
-support commitment. This source removal does not assert that previously
-installed services, connectors, release history or retained user state have
-been decommissioned. Operating changes require separate authorization.
+support commitment. CF1 recorded the separately authorized stop and down
+state of the dedicated services and removal of the launcher link; retained
+payload and historical work/evidence were not erased. That observation does
+not establish removal of every connector or historical artifact. The combined
+source is not installed or activated; further operating changes require
+separate authorization.
 
 ## Unreleased S13 candidate boundary (local engineering)
 

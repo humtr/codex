@@ -14,7 +14,7 @@ distribution.
 | What does the current codebase **actually implement**, and who owns each file/state? | [ARCHITECTURE.md](ARCHITECTURE.md) | Source-traceable active/deferred ownership map; updated when routes, modules, or owners change |
 | What is currently running, verified, and unfinished? | [CURRENT.md](../CURRENT.md) | Crisp live snapshot + recent dated evidence ledger (newest-first); rotate superseded checkpoints to `docs/history/` |
 | How does a Termux user install, update, diagnose, and recover? | [README.md](../README.md) | User guide (bundled in releases); no architecture or release authority |
-| What is the active execution work order? | Authorized execution context or ephemeral `HANDOFF.md` | Task-specific evidence belongs to its execution owner; retire the handoff after completion |
+| What is the active execution work order? | User-authorized task and its existing execution owner; ephemeral `HANDOFF.md` only when needed | Task-specific evidence belongs to its execution owner; retire the handoff after completion |
 | What remains to be implemented or qualified? | [ROADMAP.md](ROADMAP.md) | Unimplemented Stage 2 sequencing, lineage rules, and deferred verification criteria; grants no activation authority |
 | What principles govern coding agents in this repo? | [AGENTS.md](../AGENTS.md) | Engineering, verification, and handoff discipline; not product functionality |
 | What happened in completed Stage 1 and Stage 2 milestones or earlier lineages? | [Historical archives](#historical-archives) (`docs/history/*`) | Non-normative provenance only |

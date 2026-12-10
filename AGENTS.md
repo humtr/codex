@@ -23,7 +23,8 @@ give each participant a clear boundary and actual acceptance criterion.
 Preserve the objective, checkpoint and unresolved dependencies with the
 existing execution owner. A progress report or new Front prompt is not a stop
 or completion condition. Inspect actual results and original receipts before
-dependent work; continue authorized non-conflicting work. Use supported
+dependent work; reconcile actual native state and work evidence separately from
+uncertain transport receipts. Continue authorized non-conflicting work. Use supported
 continuation controls when available, not an invented queue or ledger.
 Wait only at a real dependency, required verification or explicit stop.
 Do not mistake an acknowledgment for continuation or replay an uncertain effect.

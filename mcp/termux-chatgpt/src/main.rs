@@ -93,12 +93,12 @@ fn static_tools() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "chatgpt_send",
-            "Drive a ChatGPT Desktop turn via chatgpt-provider: send a prompt (new chat, existing chat_id, or project_id with call_id deduplication and bounded wait_ms), observe an active/settled chat, or stop an in-flight generation. Supply a stable call_id on action=send to deduplicate retries across mobile transport disconnects.",
+            "Drive a ChatGPT Desktop turn via chatgpt-provider: send a prompt (new chat, existing chat_id, or project_id with call_id deduplication and bounded wait_ms), observe an active/settled chat, or stop an in-flight generation. Action=send is a fresh authorized intent. After uncertain delivery use action=observe with the original call_id; never blindly resend. Missing receipt is UNKNOWN.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["send", "observe", "stop"] },
-                    "call_id": { "type": "string", "minLength": 1, "maxLength": 160, "description": "Required for action=send; resend identical args after uncertain delivery to retrieve original receipt" },
+                    "call_id": { "type": "string", "minLength": 1, "maxLength": 160, "description": "Required for action=send; on uncertainty use action=observe with the original call_id" },
                     "chat_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Target conversation ID (optional for send/observe/stop)" },
                     "lane_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Exact original lane ID for observe/stop; call_id also resolves its own lane" },
                     "expected_account_id": { "type":"string", "minLength":1, "maxLength":128, "description":"Required account ID for a pinned send." },
@@ -115,8 +115,8 @@ fn static_tools() -> Vec<ToolDef> {
                 "required": ["action"],
                 "additionalProperties": false
             }),
-            true,
-        ),
+            false,
+        ).effectful(),
         ToolDef::new(
             "chatgpt_catalog",
             "List all allowlisted extension actions callable via chatgpt_call with their exact JSON input schemas (strictly disjoint from static tools).",
@@ -900,20 +900,31 @@ impl TermuxChatGptServer {
                     body["lane_id"] = json!(lane);
                     let store = match self.open_receipt_store() {
                         Ok(store) => store,
-                        Err(code) => return fail(code, "cannot open original receipt"),
+                        Err(code) => return mcp_kit::recovery_unavailable(code),
                     };
-                    let (saved, fingerprint, scope) = store.inspect_scoped(id, &[]);
-                    let Some(fingerprint) = fingerprint else {
-                        return saved;
+                    let (saved, original) = store.inspect_original(id, &[]);
+                    let Some(original) = original else {
+                        return if saved["state"] == "not_found" {
+                            mcp_kit::recovery_missing()
+                        } else {
+                            saved
+                        };
                     };
-                    let route = match self.for_operation(profile, scope.as_deref(), scope.is_none())
-                    {
+                    let route = match self.for_operation(
+                        profile,
+                        original.scope(),
+                        original.scope().is_none(),
+                    ) {
                         Ok(route) => route,
-                        Err(code) => {
-                            return fail(code, "original Linux AppHost profile is unavailable")
+                        Err(code) if code == "chatgpt_call_id_payload_conflict" => {
+                            return fail(
+                                code,
+                                "original Linux AppHost profile conflicts with request",
+                            )
                         }
+                        Err(code) => return mcp_kit::recovery_unavailable(code),
                     };
-                    receipt = Some((store, id, fingerprint, saved));
+                    receipt = Some((store, original, saved));
                     route
                 } else {
                     match self.for_profile(profile.unwrap_or("default")) {
@@ -932,7 +943,7 @@ impl TermuxChatGptServer {
                 if action == "observe" {
                     let receipt = receipt
                         .as_ref()
-                        .map(|(store, id, fp, saved)| (store, *id, fp.as_str(), saved));
+                        .map(|(store, original, saved)| (store, original, saved));
                     return route.observe_operation(body, receipt);
                 }
                 route.finish_control(route.control_call(
@@ -969,9 +980,9 @@ impl TermuxChatGptServer {
     fn observe_operation(
         &self,
         mut query: Value,
-        receipt: Option<(&ReceiptStore, &str, &str, &Value)>,
+        receipt: Option<(&ReceiptStore, &mcp_kit::ReceiptIdentity, &Value)>,
     ) -> Value {
-        if let Some((_, _, _, saved)) = receipt {
+        if let Some((_, _, saved)) = receipt {
             if let Some(identity) = query["lane_id"]
                 .as_str()
                 .and_then(|lane| DispatchIdentity::from_result(saved, lane))
@@ -1016,8 +1027,8 @@ impl TermuxChatGptServer {
                 return json!({"state":"unknown","lane_id":lane,"error":"dispatch_identity_unconfirmed"});
             }
             return match receipt {
-                Some((store, call_id, fingerprint, _)) => {
-                    Self::retain_outcome(store, call_id, fingerprint, lane, identity, result)
+                Some((store, original, _)) => {
+                    Self::retain_outcome(store, original, lane, identity, result)
                 }
                 None => result,
             };
@@ -1040,8 +1051,7 @@ impl TermuxChatGptServer {
 
     fn retain_outcome(
         store: &ReceiptStore,
-        call_id: &str,
-        fingerprint: &str,
+        original: &mcp_kit::ReceiptIdentity,
         lane: &str,
         identity: DispatchIdentity,
         mut outcome: Value,
@@ -1049,8 +1059,7 @@ impl TermuxChatGptServer {
         outcome["replay_safe"] = json!(true);
         let terminal = TurnOutcome::parse(&outcome).is_ok_and(TurnOutcome::terminal);
         match store.update_receipt(
-            &store.receipt_path(call_id),
-            fingerprint,
+            original,
             |saved| {
                 TurnOutcome::parse(saved).is_ok_and(TurnOutcome::terminal)
                     && DispatchIdentity::from_result(saved, lane).is_some()
@@ -1075,11 +1084,7 @@ impl TermuxChatGptServer {
             Ok(None) => {
                 json!({"state":"unknown","lane_id":lane,"error":"dispatch_identity_unconfirmed"})
             }
-            Err(err) => {
-                outcome["receipt_error"] = json!(err);
-                outcome["replay_safe"] = json!(false);
-                outcome
-            }
+            Err(err) => mcp_kit::receipt_write_failed(outcome, err),
         }
     }
 
@@ -1161,13 +1166,17 @@ impl TermuxChatGptServer {
             Ok(s) => s,
             Err(code) => return fail(code, "cannot open chatgpt-send receipt directory"),
         };
-        let (existing, fingerprint, original_scope) = store.inspect_scoped(call_id, &[]);
-        if fingerprint.is_none() && existing["state"] != "not_found" {
+        let (existing, original) = store.inspect_original(call_id, &[]);
+        if original.is_none() && existing["state"] != "not_found" {
             return existing;
         }
-        let legacy = fingerprint.is_some() && original_scope.is_none();
-        let route = match self.for_operation(profile, original_scope.as_deref(), legacy) {
+        let original_scope = original.as_ref().and_then(|key| key.scope());
+        let legacy = original.is_some() && original_scope.is_none();
+        let route = match self.for_operation(profile, original_scope, legacy) {
             Ok(route) => route,
+            Err(code) if original.is_some() && code != "chatgpt_call_id_payload_conflict" => {
+                return mcp_kit::recovery_unavailable(code)
+            }
             Err(code) => {
                 return fail(
                     code,
@@ -1177,6 +1186,7 @@ impl TermuxChatGptServer {
         };
         let endpoint = match route.resolve_endpoint() {
             Ok(ep) => ep,
+            Err(err) if original.is_some() => return mcp_kit::recovery_unavailable(err.code()),
             Err(err) => return fail(err.code(), err.detail()),
         };
 
@@ -1203,10 +1213,11 @@ impl TermuxChatGptServer {
         // 1. Inspect existing receipt FIRST so replays and payload conflicts work even while provider is down.
         let scope = match route.receipt_scope(&endpoint) {
             Ok(scope) => scope,
+            Err(code) if original.is_some() => return mcp_kit::recovery_unavailable(code),
             Err(code) => return fail(code, "cannot identify original Provider"),
         };
-        if let Some(saved_fingerprint) = fingerprint {
-            if saved_fingerprint != fp {
+        if let Some(original) = original.as_ref() {
+            if original.fingerprint() != fp {
                 return json!({"state":"rejected","executed":false,"error":"chatgpt_call_id_payload_conflict"});
             }
             if TurnOutcome::parse(&existing).is_ok_and(TurnOutcome::terminal)
@@ -1225,8 +1236,7 @@ impl TermuxChatGptServer {
             if let Some(account) = expected_account {
                 query["account_id"] = json!(account);
             }
-            let mut observed =
-                route.observe_operation(query, Some((&store, call_id, &fp, &existing)));
+            let mut observed = route.observe_operation(query, Some((&store, original, &existing)));
             if DispatchIdentity::from_result(&observed, &lane_id).is_some() {
                 observed["replayed_from_receipt"] = json!(true);
                 return observed;
@@ -1361,14 +1371,12 @@ impl TermuxChatGptServer {
                         )
                     );
                 if rejected || auth_rejected {
-                    if let Err(error) = store.release_intent(&receipt_path) {
-                        let mut saved = store.inspect(call_id, &[&fp]);
-                        saved["receipt_error"] = json!(error);
-                        return saved;
-                    }
                     outcome["state"] = json!("rejected");
                     outcome["executed"] = json!(false);
-                    return outcome;
+                    return match store.release_intent(&receipt_path) {
+                        Ok(()) => outcome,
+                        Err(error) => mcp_kit::receipt_write_failed(outcome, error),
+                    };
                 }
                 let Some(identity) =
                     DispatchIdentity::from_result(&outcome, &lane_id).filter(|identity| {
@@ -1383,7 +1391,7 @@ impl TermuxChatGptServer {
                         "error":outcome["error"].as_str().unwrap_or("dispatch_identity_unconfirmed"),
                         "detail":outcome["detail"],"retry_after":outcome["retry_after"]});
                 };
-                Self::retain_outcome(&store, call_id, &fp, &lane_id, identity, outcome)
+                Self::retain_outcome(&store, &receipt_path, &lane_id, identity, outcome)
             }
             Err(HttpClientError::TransportLost(detail)) => {
                 // Leave the `started` receipt unsettled so exact retry returns delivery_unknown
@@ -1399,13 +1407,16 @@ impl TermuxChatGptServer {
             Err(err @ (HttpClientError::Unavailable(_, _) | HttpClientError::Config(_, _))) => {
                 // Guaranteed pre-dispatch failure (zero bytes written to provider): release the
                 // freshly claimed intent (with parent fsync) so the caller's call_id is never poisoned.
-                let _ = store.release_intent(&receipt_path);
-                json!({
+                let outcome = json!({
                     "state": "rejected",
                     "executed": false,
                     "error": err.code(),
                     "detail": err.detail()
-                })
+                });
+                match store.release_intent(&receipt_path) {
+                    Ok(()) => outcome,
+                    Err(error) => mcp_kit::receipt_write_failed(outcome, error),
+                }
             }
         }
     }
@@ -1690,10 +1701,11 @@ mod tests {
         for t in tools {
             let name = t["name"].as_str().unwrap();
             static_names.insert(name.to_owned());
-            assert_eq!(t["annotations"]["readOnlyHint"], true);
-            assert_eq!(t["annotations"]["destructiveHint"], false);
-            assert_eq!(t["annotations"]["openWorldHint"], false);
-            if name == "chatgpt_call" {
+            let effect = name == "chatgpt_send";
+            assert_eq!(t["annotations"]["readOnlyHint"], !effect);
+            assert_eq!(t["annotations"]["destructiveHint"], effect);
+            assert_eq!(t["annotations"]["openWorldHint"], effect);
+            if name == "chatgpt_call" || effect {
                 assert_eq!(t["annotations"]["idempotentHint"], false);
             } else {
                 assert_eq!(t["annotations"]["idempotentHint"], true);
@@ -1716,6 +1728,19 @@ mod tests {
             assert!(!static_names.contains(act_name));
             assert!(a["inputSchema"].is_object());
         }
+    }
+
+    #[test]
+    fn absent_original_observe_and_stop_do_not_fall_through_to_provider() {
+        let root = std::env::temp_dir().join(format!("cg-w2-miss-{}", std::process::id()));
+        let mut srv = TermuxChatGptServer::new();
+        srv.receipt_root = Some(root.clone());
+        for action in ["observe", "stop"] {
+            let result = srv.handle_send(&json!({"action":action,"call_id":"missing"}));
+            assert_eq!(result, mcp_kit::recovery_missing());
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

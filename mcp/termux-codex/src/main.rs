@@ -68,12 +68,13 @@ fn static_tools() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "codex_turn",
-            "Drive a Codex turn via official app-server daemon JSON-RPC: start (1-shot new thread + first turn when thread_id is omitted, or resume existing thread), steer an active turn, or interrupt an active turn. Supply a stable call_id to deduplicate retries across mobile transport disconnects.",
+            "Drive a Codex turn via official app-server daemon JSON-RPC: start (1-shot new thread + first turn when thread_id is omitted, or resume existing thread), steer an active turn, or interrupt an active turn. Use intent=fresh only for newly authorized effects. For uncertain delivery use intent=recovery with the exact original call_id and effect arguments; absence is UNKNOWN, never execution.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["start", "steer", "interrupt"] },
                     "call_id": { "type": "string", "minLength": 1, "maxLength": 160 },
+                    "intent": { "type":"string", "enum":["fresh","recovery"] },
                     "profile": { "type": "string" },
                     "thread_id": { "type": "string", "description": "Existing thread UUID; omit on action=start to create a new thread and run its first turn in 1 shot" },
                     "prompt": { "type": "string", "minLength": 1, "maxLength": 65536, "description": "Required for start and steer" },
@@ -86,11 +87,11 @@ fn static_tools() -> Vec<ToolDef> {
                     "turn_id": { "type": "string", "description": "Optional active turn ID for interrupt (auto-resolved if omitted)" },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 120000, "description": "Bounded wait for turn settlement on start/steer (default 15000ms)" }
                 },
-                "required": ["action", "call_id"],
+                "required": ["action", "call_id", "intent"],
                 "additionalProperties": false
             }),
-            true,
-        ),
+            false,
+        ).effectful(),
         ToolDef::new(
             "codex_catalog",
             "List all allowlisted extension actions callable via codex_call with their exact JSON input schemas (strictly disjoint from static tools).",
@@ -103,20 +104,35 @@ fn static_tools() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "codex_call",
-            "Invoke an allowlisted extension action discovered via codex_catalog. Validation failures return the exact expected JSON schema in the error body.",
+            "Invoke an allowlisted extension action discovered via codex_catalog. Existing mutating actions require call_id and intent=fresh or recovery. Read-only actions accept neither. Recovery never dispatches an effect. Validation failures return the exact expected JSON schema.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "profile": { "type": "string" },
-                    "arguments": { "type": "object" }
+                    "arguments": { "type": "object" },
+                    "call_id": { "type":"string","minLength":1,"maxLength":160 },
+                    "intent": { "type":"string","enum":["fresh","recovery"] }
                 },
                 "required": ["action"],
                 "additionalProperties": false
             }),
             false,
-        ),
+        ).effectful(),
     ]
+}
+
+fn extension_mutates(action: &str) -> bool {
+    matches!(
+        action,
+        "thread_fork"
+            | "thread_archive"
+            | "thread_unarchive"
+            | "thread_rename"
+            | "thread_compact"
+            | "review_start"
+            | "goal_clear"
+    )
 }
 
 fn build_extension_registry() -> ExtensionRegistry {
@@ -257,7 +273,11 @@ fn build_extension_registry() -> ExtensionRegistry {
             true,
         ),
     ];
-    for spec in specs {
+    for mut spec in specs {
+        if extension_mutates(&spec.action) {
+            spec.idempotent = false;
+            spec.description.push_str(" Outer codex_call requires call_id and intent=fresh or recovery; never retry fresh after uncertainty.");
+        }
         reg.register(spec)
             .expect("static and extension names must be disjoint");
     }
@@ -462,16 +482,26 @@ fn assistant_text_retains_chronological_and_empty_direct_policy() {
     );
 }
 
-fn find_active_turn_id(thread_val: &Value) -> Option<String> {
-    let turns = thread_val.get("turns").and_then(Value::as_array)?;
+fn find_active_turn_id(
+    thread_val: &Value,
+    expected_thread_id: &str,
+) -> Result<Option<String>, &'static str> {
+    if thread_val["id"].as_str() != Some(expected_thread_id) {
+        return Err("thread/read did not identify the requested thread");
+    }
+    let turns = thread_val["turns"]
+        .as_array()
+        .ok_or("thread/read did not return turns")?;
     for turn in turns.iter().rev() {
-        if turn.get("status").and_then(Value::as_str) == Some("inProgress") {
-            if let Some(id) = turn.get("id").and_then(Value::as_str) {
-                return Some(id.to_owned());
-            }
+        if turn["status"] == "inProgress" {
+            return turn["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(|id| Some(id.to_owned()))
+                .ok_or("active turn did not have an identity");
         }
     }
-    None
+    Ok(None)
 }
 
 fn find_turn_by_id<'a>(thread_val: &'a Value, turn_id: &str) -> Option<&'a Value> {
@@ -548,6 +578,92 @@ fn reject_payload(code: &str, detail: impl Into<String>) -> (Value, bool) {
         }),
         true,
     )
+}
+
+fn effect_profile_home(
+    home: &Path,
+    profile: Option<&str>,
+    recovery: bool,
+) -> Result<PathBuf, (Value, bool)> {
+    if let Some(name) = profile {
+        validate_profile_name(name).map_err(|e| reject_payload("codex_profile_invalid", e))?;
+    }
+    resolve_codex_home(home, profile)
+        .map(|(_, path)| path)
+        .map_err(|e| {
+            if recovery {
+                let mut unknown = mcp_kit::recovery_unavailable("codex_profile_invalid");
+                unknown["detail"] = json!(e);
+                (unknown, true)
+            } else {
+                reject_payload("codex_profile_invalid", e)
+            }
+        })
+}
+
+fn turn_anchor(thread_id: &str, turn_id: Option<&str>, acknowledged: bool) -> Value {
+    let mut outcome = json!({"state":"delivery_unknown", "executed":if acknowledged { json!(true) } else { json!("unknown") },
+        "thread_id":thread_id, "error":"original_effect_unsettled_check_before_new_call", "replay_safe":true});
+    if let Some(turn_id) = turn_id {
+        outcome["turn_id"] = json!(turn_id);
+    }
+    outcome
+}
+
+/// The same original-anchor transition is applied under the receipt CAS for
+/// checkpoint and final writes. Missing identity is not evidence of change;
+/// conflicting identity or a regression of execution evidence is refused.
+fn save_turn_outcome(
+    store: &ReceiptStore,
+    key: &mcp_kit::ReceiptIdentity,
+    outcome: &Value,
+    terminal: bool,
+) -> Result<Value, &'static str> {
+    store
+        .update_started(key, |current| {
+            let mut next = outcome.clone();
+            let fields = next.as_object_mut()?;
+            if let Some(old) = current {
+                if old["executed"] == true && fields.get("executed") != Some(&Value::Bool(true)) {
+                    return None;
+                }
+                for field in ["thread_id", "turn_id", "target_thread_id"] {
+                    if let Some(known) = old.get(field).filter(|v| !v.is_null()) {
+                        match fields.get(field) {
+                            None | Some(Value::Null) => {
+                                fields.insert(field.to_owned(), known.clone());
+                            }
+                            Some(value) if value == known => {}
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            Some((next, terminal))
+        })?
+        .ok_or("receipt_original_changed")
+}
+
+/// A checkpoint must be durable before a subsequent effect or poll.
+/// An authoritative settled result stops the checkpoint caller.
+fn retain_turn_anchor(
+    store: &ReceiptStore,
+    key: &mcp_kit::ReceiptIdentity,
+    anchor: &Value,
+) -> Result<(), Value> {
+    match save_turn_outcome(store, key, anchor, false) {
+        Ok(value) if value["replayed_from_receipt"] != true => Ok(()),
+        Ok(authoritative) => Err(authoritative),
+        Err(error) => Err(mcp_kit::receipt_write_failed(anchor.clone(), error)),
+    }
+}
+
+fn anchor_failure_result(outcome: Value) -> (Value, bool) {
+    let is_error = matches!(
+        outcome["state"].as_str(),
+        Some("error" | "rejected" | "delivery_unknown" | "output_unavailable")
+    );
+    (outcome, is_error)
 }
 
 #[derive(Clone)]
@@ -917,6 +1033,10 @@ impl CodexMcpServer {
                                     .to_owned(),
                             ),
                         }
+                    } else {
+                        poll_error.get_or_insert_with(|| {
+                            "turn polling response did not identify the original turn".to_owned()
+                        });
                     }
                 }
                 Err(err) if is_fatal_daemon_transport(&err) => {
@@ -969,6 +1089,7 @@ impl CodexMcpServer {
             &[
                 "action",
                 "call_id",
+                "intent",
                 "profile",
                 "thread_id",
                 "prompt",
@@ -1006,6 +1127,14 @@ impl CodexMcpServer {
             );
         }
 
+        let recovery = match obj.get("intent").and_then(Value::as_str) {
+            Some("fresh") => false,
+            Some("recovery") => true,
+            _ => {
+                return reject_payload("codex_intent_required", "intent must be fresh or recovery")
+            }
+        };
+
         let prompt = match optional_nonempty_str(obj, "prompt") {
             Ok(v) => v,
             Err(e) => return reject_payload("codex_prompt_invalid", e),
@@ -1039,10 +1168,8 @@ impl CodexMcpServer {
             Ok(v) => v,
             Err(e) => return reject_payload("codex_cwd_invalid", e),
         };
-        if let Some(c) = cwd_arg {
-            if let Err(e) = validate_cwd_dir(c) {
-                return reject_payload("codex_cwd_invalid", e);
-            }
+        if cwd_arg.is_some_and(|c| !Path::new(c).is_absolute()) {
+            return reject_payload("codex_cwd_invalid", "cwd must be an absolute directory");
         }
         let model_arg = match optional_nonempty_str(obj, "model") {
             Ok(v) => v,
@@ -1093,9 +1220,9 @@ impl CodexMcpServer {
             Err(e) => return reject_payload("codex_wait_ms_invalid", e),
         };
 
-        let (_, codex_home) = match resolve_codex_home(&self.home, profile) {
+        let codex_home = match effect_profile_home(&self.home, profile, recovery) {
             Ok(v) => v,
-            Err(e) => return reject_payload("codex_profile_invalid", e),
+            Err(e) => return e,
         };
 
         let store = match ReceiptStore::open(
@@ -1104,6 +1231,7 @@ impl CodexMcpServer {
             "codex_call_id_payload_conflict",
         ) {
             Ok(s) => s,
+            Err(e) if recovery => return (mcp_kit::recovery_unavailable(e), true),
             Err(e) => return reject_payload(e, "receipt store unavailable"),
         };
         let mut fp_items = vec![
@@ -1126,13 +1254,35 @@ impl CodexMcpServer {
         let fp = sha256_hex(Value::Array(fp_items).to_string().as_bytes());
 
         // 1) Inspect existing receipt first so replays/conflicts succeed even if daemon is down.
-        let inspected = store.inspect(call_id, &[&fp]);
+        let Some(scope_path) = codex_home.to_str() else {
+            return if recovery {
+                (mcp_kit::recovery_unavailable("codex_profile_invalid"), true)
+            } else {
+                reject_payload("codex_profile_invalid", "profile path must be UTF-8")
+            };
+        };
+        let scope = sha256_hex(json!(["termux-codex", scope_path]).to_string().as_bytes());
+        if recovery {
+            let outcome = store.recover_exact(call_id, &fp, Some(&scope));
+            let is_err = matches!(
+                outcome["state"].as_str(),
+                Some("rejected" | "delivery_unknown" | "error")
+            );
+            return (outcome, is_err);
+        }
+        let inspected = store.inspect_exact(call_id, &fp, Some(&scope));
         if inspected["state"].as_str() != Some("not_found") {
             let is_err = matches!(
                 inspected["state"].as_str(),
                 Some("rejected" | "delivery_unknown" | "error")
             );
             return (inspected, is_err);
+        }
+
+        if let Some(c) = cwd_arg {
+            if let Err(e) = validate_cwd_dir(c) {
+                return reject_payload("codex_cwd_invalid", e);
+            }
         }
 
         // 2) Connect to the daemon BEFORE claiming a brand-new call_id so daemon-stopped
@@ -1149,52 +1299,44 @@ impl CodexMcpServer {
         };
 
         // 3) Read-only pre-flight target resolution for steer/interrupt before claiming receipt.
-        let resolved_steer_id = if action == "steer" {
+        let control_target = if matches!(action, "steer" | "interrupt") {
             let tid = thread_id_arg.unwrap();
-            let target = match expected_turn_id_arg {
-                Some(v) => Some(v.to_owned()),
-                None => client
-                    .read_thread_raw(tid, true)
-                    .ok()
-                    .and_then(|r| find_active_turn_id(r.get("thread").unwrap_or(&r))),
+            let explicit = if action == "steer" {
+                expected_turn_id_arg
+            } else {
+                turn_id_arg
+            };
+            let target = match explicit {
+                Some(id) => Some(id.to_owned()),
+                None => match client.read_thread_raw(tid, true) {
+                    Ok(r) => match find_active_turn_id(r.get("thread").unwrap_or(&r), tid) {
+                        Ok(target) => target,
+                        Err(detail) => {
+                            client.close();
+                            return reject_payload("codex_control_target_unconfirmed", detail);
+                        }
+                    },
+                    Err(err) => {
+                        client.close();
+                        return reject_payload("codex_control_target_unconfirmed", err.to_string());
+                    }
+                },
             };
             if target.is_none() {
                 client.close();
-                return (
-                    json!({
-                        "state": "rejected",
-                        "executed": false,
-                        "thread_id": tid,
-                        "error": "codex_no_active_turn_to_steer"
-                    }),
-                    true,
-                );
-            }
-            target
-        } else {
-            None
-        };
-
-        let resolved_interrupt_id = if action == "interrupt" {
-            let tid = thread_id_arg.unwrap();
-            let target = match turn_id_arg {
-                Some(v) => Some(v.to_owned()),
-                None => client
-                    .read_thread_raw(tid, true)
-                    .ok()
-                    .and_then(|r| find_active_turn_id(r.get("thread").unwrap_or(&r))),
-            };
-            if target.is_none() {
-                client.close();
-                return (
-                    json!({
-                        "state": "idle",
-                        "executed": false,
-                        "thread_id": tid,
-                        "detail": "no active turn in progress"
-                    }),
-                    false,
-                );
+                return if action == "steer" {
+                    (
+                        json!({"state":"rejected","executed":false,"thread_id":tid,
+                        "error":"codex_no_active_turn_to_steer"}),
+                        true,
+                    )
+                } else {
+                    (
+                        json!({"state":"idle","executed":false,"thread_id":tid,
+                        "detail":"no active turn in progress"}),
+                        false,
+                    )
+                };
             }
             target
         } else {
@@ -1202,7 +1344,7 @@ impl CodexMcpServer {
         };
 
         // 4) Atomically claim `call_id` receipt strictly BEFORE any mutating RPC!
-        let receipt_path = match store.claim(call_id, &fp, &[&fp]) {
+        let receipt_path = match store.claim_scoped(call_id, &fp, &[&fp], Some(&scope)) {
             ReceiptClaim::Acquired(p) => p,
             ReceiptClaim::Existing(v) => {
                 client.close();
@@ -1218,6 +1360,16 @@ impl CodexMcpServer {
             }
         };
 
+        // Caller-supplied existing thread and resolved control targets are
+        // known before mutation. A new thread is checkpointed by before_turn.
+        let initial_anchor =
+            thread_id_arg.map(|tid| turn_anchor(tid, control_target.as_deref(), false));
+        if let Some(anchor) = &initial_anchor {
+            if let Err(failure) = retain_turn_anchor(&store, &receipt_path, anchor) {
+                client.close();
+                return anchor_failure_result(failure);
+            }
+        }
         let mut outcome = match action {
             "start" => {
                 let default_cwd = self.home.display().to_string();
@@ -1232,88 +1384,85 @@ impl CodexMcpServer {
                     approval_policy: approval_policy_arg,
                     config: None,
                 };
-                match client.dispatch_turn(&req, |_| Ok(())) {
-                    Ok(dispatched) => Self::poll_turn_completion(
-                        &mut client,
-                        &dispatched.thread_id,
-                        &dispatched.turn_id,
-                        wait_ms,
-                    ),
+                let mut checkpoint_failure = None;
+                let dispatched = client.dispatch_turn(&req, |tid| {
+                    match retain_turn_anchor(&store, &receipt_path, &turn_anchor(tid, None, false))
+                    {
+                        Ok(()) => Ok(()),
+                        Err(failure) => {
+                            checkpoint_failure = Some(failure);
+                            Err("original thread receipt checkpoint unconfirmed".to_owned())
+                        }
+                    }
+                });
+                if let Some(failure) = checkpoint_failure {
+                    client.close();
+                    return anchor_failure_result(failure);
+                }
+                match dispatched {
+                    Ok(dispatched) => {
+                        let anchor =
+                            turn_anchor(&dispatched.thread_id, Some(&dispatched.turn_id), true);
+                        if let Err(failure) = retain_turn_anchor(&store, &receipt_path, &anchor) {
+                            client.close();
+                            return anchor_failure_result(failure);
+                        }
+                        Self::poll_turn_completion(
+                            &mut client,
+                            &dispatched.thread_id,
+                            &dispatched.turn_id,
+                            wait_ms,
+                        )
+                    }
                     Err(codex_daemon_client::DispatchTurnError::PreDispatch { code, detail }) => {
-                        client.close();
-                        let _ = store.release_intent(&receipt_path);
-                        return (
-                            json!({
-                                "state": "error",
-                                "executed": false,
-                                "error": code,
-                                "detail": detail
-                            }),
-                            true,
-                        );
+                        if matches!(
+                            code,
+                            "codex_thread_read_failed" | "codex_model_provider_conflict"
+                        ) {
+                            client.close();
+                            let out = json!({"state":"error","executed":false,"error":code,"detail":detail});
+                            return match store
+                                .release_intent_matching(&receipt_path, initial_anchor.as_ref())
+                            {
+                                Ok(()) => (out, true),
+                                Err(err) => (mcp_kit::receipt_write_failed(out, err), true),
+                            };
+                        }
+                        // A failed thread/resume RPC is already past possible submission.
+                        json!({"state":"delivery_unknown","executed":"unknown","error":code,
+                            "detail":detail,"thread_id":thread_id_arg})
                     }
                     Err(codex_daemon_client::DispatchTurnError::ThreadStartRpcFailed(detail)) => {
-                        client.close();
-                        let out = json!({
-                            "state": "error",
-                            "executed": false,
-                            "error": "codex_thread_start_failed",
-                            "detail": detail,
-                            "replay_safe": true
-                        });
-                        let _ = store.commit(&receipt_path, &fp, &out);
-                        return (out, true);
+                        json!({"state":"delivery_unknown","executed":"unknown",
+                            "error":"codex_thread_start_failed","detail":detail})
                     }
                     Err(codex_daemon_client::DispatchTurnError::TurnStartRpcFailed {
                         thread_id,
                         detail,
                     }) => {
-                        json!({
-                            "state": "error",
-                            "executed": false,
-                            "thread_id": thread_id,
-                            "error": "codex_turn_start_failed",
-                            "detail": detail
-                        })
+                        json!({"state":"delivery_unknown","executed":"unknown","thread_id":thread_id,
+                            "error":"codex_turn_start_failed","detail":detail})
                     }
                     Err(codex_daemon_client::DispatchTurnError::Uncertain {
                         thread_id,
                         code,
                         detail,
                     }) => {
-                        client.close();
-                        let mut out = json!({
-                            "state": "delivery_unknown",
-                            "executed": "unknown",
-                            "error": code,
-                            "detail": detail
-                        });
-                        if let Some(tid) = thread_id {
-                            out["thread_id"] = json!(tid);
-                        }
-                        return (out, true);
+                        json!({"state":"delivery_unknown","executed":"unknown","error":code,
+                            "detail":detail,"thread_id":thread_id})
                     }
                     Err(codex_daemon_client::DispatchTurnError::BeforeTurnFailed {
                         thread_id,
                         detail,
                     }) => {
-                        client.close();
-                        return (
-                            json!({
-                                "state": "error",
-                                "executed": false,
-                                "thread_id": thread_id,
-                                "error": "codex_before_turn_failed",
-                                "detail": detail
-                            }),
-                            true,
-                        );
+                        json!({"state":"delivery_unknown","executed":"unknown","thread_id":thread_id,
+                            "error":"codex_before_turn_failed","detail":detail})
                     }
                 }
             }
             "steer" => {
                 let tid = thread_id_arg.unwrap();
-                let expected_turn_id = resolved_steer_id.unwrap();
+                let expected_turn_id = control_target.unwrap();
                 match client.call(
                     "turn/steer",
                     json!({
@@ -1322,36 +1471,27 @@ impl CodexMcpServer {
                         "input": [{ "type": "text", "text": prompt.unwrap() }]
                     }),
                 ) {
-                    Ok(_) => {
+                    Ok(result) if result["turnId"].as_str() == Some(expected_turn_id.as_str()) => {
+                        if let Err(failure) = retain_turn_anchor(
+                            &store,
+                            &receipt_path,
+                            &turn_anchor(tid, Some(&expected_turn_id), true),
+                        ) {
+                            client.close();
+                            return anchor_failure_result(failure);
+                        }
                         Self::poll_turn_completion(&mut client, tid, &expected_turn_id, wait_ms)
                     }
-                    Err(err) => {
-                        if !matches!(err, DaemonError::Rpc { .. }) {
-                            client.close();
-                            return (
-                                json!({
-                                    "state": "delivery_unknown",
-                                    "executed": "unknown",
-                                    "thread_id": tid,
-                                    "error": "codex_daemon_transport_lost",
-                                    "detail": err.to_string()
-                                }),
-                                true,
-                            );
-                        }
-                        json!({
-                            "state": "error",
-                            "executed": false,
-                            "thread_id": tid,
-                            "error": "codex_turn_steer_failed",
-                            "detail": err.to_string()
-                        })
-                    }
+                    Ok(_) => json!({"state":"delivery_unknown","executed":"unknown",
+                        "thread_id":tid,"turn_id":expected_turn_id,"error":"codex_turn_steer_anchor_unconfirmed"}),
+                    Err(err) => json!({"state":"delivery_unknown","executed":"unknown",
+                        "thread_id":tid,"turn_id":expected_turn_id,"error":"codex_turn_steer_failed",
+                        "detail":err.to_string()}),
                 }
             }
             "interrupt" => {
                 let tid = thread_id_arg.unwrap();
-                let active_id = resolved_interrupt_id.unwrap();
+                let active_id = control_target.unwrap();
                 match client.call(
                     "turn/interrupt",
                     json!({ "threadId": tid, "turnId": active_id }),
@@ -1360,30 +1500,12 @@ impl CodexMcpServer {
                         "state": "interrupted",
                         "executed": true,
                         "thread_id": tid,
-                        "turn_id": active_id
+                        "turn_id": active_id,
+                        "quiescence": "unverified"
                     }),
-                    Err(err) => {
-                        if !matches!(err, DaemonError::Rpc { .. }) {
-                            client.close();
-                            return (
-                                json!({
-                                    "state": "delivery_unknown",
-                                    "executed": "unknown",
-                                    "thread_id": tid,
-                                    "error": "codex_daemon_transport_lost",
-                                    "detail": err.to_string()
-                                }),
-                                true,
-                            );
-                        }
-                        json!({
-                            "state": "error",
-                            "executed": false,
-                            "thread_id": tid,
-                            "error": "codex_turn_interrupt_failed",
-                            "detail": err.to_string()
-                        })
-                    }
+                    Err(err) => json!({"state":"delivery_unknown","executed":"unknown",
+                        "thread_id":tid,"turn_id":active_id,"error":"codex_turn_interrupt_failed",
+                        "detail":err.to_string()}),
                 }
             }
             _ => unreachable!(),
@@ -1391,15 +1513,20 @@ impl CodexMcpServer {
 
         client.close();
         outcome["replay_safe"] = json!(true);
-        if let Err(err) = store.commit(&receipt_path, &fp, &outcome) {
-            outcome["receipt_error"] = json!(err);
-            outcome["replay_safe"] = json!(false);
-        } else {
-            store.prune_settled(512);
-        }
+        let terminal = !matches!(
+            outcome["state"].as_str(),
+            Some("in_progress" | "delivery_unknown" | "interrupted")
+        );
+        outcome = match save_turn_outcome(&store, &receipt_path, &outcome, terminal) {
+            Ok(saved) => {
+                store.prune_settled(512);
+                saved
+            }
+            Err(err) => mcp_kit::receipt_write_failed(outcome, err),
+        };
         let is_err = matches!(
             outcome["state"].as_str(),
-            Some("error" | "rejected" | "delivery_unknown")
+            Some("error" | "rejected" | "delivery_unknown" | "output_unavailable")
         );
         (outcome, is_err)
     }
@@ -1427,7 +1554,10 @@ impl CodexMcpServer {
                 "arguments must be a JSON object",
             );
         };
-        if let Err(e) = check_allowed_keys(obj, &["action", "profile", "arguments"]) {
+        if let Err(e) = check_allowed_keys(
+            obj,
+            &["action", "profile", "arguments", "call_id", "intent"],
+        ) {
             return reject_payload("codex_call_arguments_invalid", e);
         }
         let Some(action) = obj.get("action").and_then(Value::as_str) else {
@@ -1452,11 +1582,6 @@ impl CodexMcpServer {
                     .validation_error(action, "arguments must be a JSON object"),
                 true,
             );
-        };
-
-        let (_, codex_home) = match resolve_codex_home(&self.home, profile) {
-            Ok(v) => v,
-            Err(e) => return reject_payload("codex_profile_invalid", e),
         };
 
         // Strictly validate keys, types, enums, and bounds BEFORE opening daemon RPC!
@@ -1485,8 +1610,12 @@ impl CodexMcpServer {
                 }
                 match optional_nonempty_str(ext_obj, "cwd") {
                     Ok(Some(v)) => {
-                        if let Err(e) = validate_cwd_dir(v) {
-                            return (self.registry.validation_error(action, &e), true);
+                        if !Path::new(v).is_absolute() {
+                            return (
+                                self.registry
+                                    .validation_error(action, "cwd must be absolute"),
+                                true,
+                            );
                         }
                         p["cwd"] = json!(v);
                     }
@@ -1628,6 +1757,95 @@ impl CodexMcpServer {
             _ => unreachable!(),
         };
 
+        let effect = extension_mutates(action);
+        let intent = if effect {
+            let call_id = match validate_call_id(args) {
+                Ok(id) => id,
+                Err(_) => {
+                    return reject_payload(
+                        "codex_call_id_invalid",
+                        "mutating extension requires call_id",
+                    )
+                }
+            };
+            let recovery = match obj.get("intent").and_then(Value::as_str) {
+                Some("fresh") => false,
+                Some("recovery") => true,
+                _ => {
+                    return reject_payload(
+                        "codex_intent_required",
+                        "mutating extension requires intent=fresh or recovery",
+                    )
+                }
+            };
+            Some((call_id, recovery))
+        } else {
+            if obj.contains_key("call_id") || obj.contains_key("intent") {
+                return reject_payload(
+                    "codex_read_only_no_receipt",
+                    "read-only extension does not accept call_id or intent",
+                );
+            }
+            None
+        };
+        let recovery = intent.is_some_and(|(_, recovery)| recovery);
+        let codex_home = match effect_profile_home(&self.home, profile, recovery) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let receipt = if let Some((call_id, recovery)) = intent {
+            let store = match ReceiptStore::open(
+                self.receipt_root.clone(),
+                RECEIPT_SCHEMA,
+                "codex_call_id_payload_conflict",
+            ) {
+                Ok(store) => store,
+                Err(e) if recovery => return (mcp_kit::recovery_unavailable(e), true),
+                Err(e) => return reject_payload(e, "receipt store unavailable"),
+            };
+            let Some(scope_path) = codex_home.to_str() else {
+                return if recovery {
+                    (mcp_kit::recovery_unavailable("codex_profile_invalid"), true)
+                } else {
+                    reject_payload("codex_profile_invalid", "profile path must be UTF-8")
+                };
+            };
+            let scope = sha256_hex(json!(["termux-codex", scope_path]).to_string().as_bytes());
+            let fp = sha256_hex(
+                json!([
+                    "termux-codex-extension",
+                    scope_path,
+                    profile,
+                    action,
+                    ext_args
+                ])
+                .to_string()
+                .as_bytes(),
+            );
+            let original = if recovery {
+                store.recover_exact(call_id, &fp, Some(&scope))
+            } else {
+                store.inspect_exact(call_id, &fp, Some(&scope))
+            };
+            if recovery || original["state"] != "not_found" {
+                let is_err = matches!(
+                    original["state"].as_str(),
+                    Some("error" | "rejected" | "delivery_unknown" | "output_unavailable")
+                );
+                return (original, is_err);
+            }
+            if action == "thread_fork" {
+                if let Some(cwd) = rpc_params["cwd"].as_str() {
+                    if let Err(e) = validate_cwd_dir(cwd) {
+                        return (self.registry.validation_error(action, &e), true);
+                    }
+                }
+            }
+            Some((store, call_id, fp, scope))
+        } else {
+            None
+        };
+
         let mut client = match self.connect(&codex_home) {
             Ok(c) => c,
             Err(DaemonError::SocketNotFound(_)) => {
@@ -1638,15 +1856,87 @@ impl CodexMcpServer {
             }
             Err(err) => return err_payload("codex_daemon_unreachable", err.to_string()),
         };
-        let res = match client.call(rpc_method, rpc_params) {
-            Ok(data) => (
-                json!({"state": "ok", "action": action, "data": data}),
-                false,
+        let acquired = if let Some((store, call_id, fp, scope)) = receipt {
+            match store.claim_scoped(call_id, &fp, &[&fp], Some(&scope)) {
+                ReceiptClaim::Acquired(key) => Some((store, key, fp)),
+                ReceiptClaim::Existing(v) => {
+                    client.close();
+                    let is_err = matches!(
+                        v["state"].as_str(),
+                        Some("error" | "rejected" | "delivery_unknown" | "output_unavailable")
+                    );
+                    return (v, is_err);
+                }
+                ReceiptClaim::Rejected(e) => {
+                    client.close();
+                    return reject_payload(e, "could not acquire call_id receipt");
+                }
+            }
+        } else {
+            None
+        };
+        let target_thread = rpc_params["threadId"].as_str().map(str::to_owned);
+        let (mut result, mut is_err) = match client.call(rpc_method, rpc_params) {
+            Ok(data) => (json!({"state":"ok","action":action,"data":data}), false),
+            Err(err) if effect => (
+                json!({"state":"delivery_unknown","executed":"unknown",
+                "action":action,"error":"codex_rpc_failed","detail":err.to_string()}),
+                true,
             ),
             Err(err) => err_payload("codex_rpc_failed", err.to_string()),
         };
         client.close();
-        res
+        if let Some((store, key, fp)) = acquired {
+            result["replay_safe"] = json!(true);
+            let terminal = !is_err && !matches!(action, "thread_compact" | "review_start");
+            if !is_err && !terminal {
+                result["quiescence"] = json!("unverified");
+            }
+            // Oversized result is unavailable, not permission to repeat.
+            if !is_err && result.to_string().len() > MAX_READ_RESPONSE_BYTES {
+                let mut projection = json!({"state":"output_unavailable","action":action,
+                    "rpc_acknowledged":true,"executed":"unknown","output_unavailable":true,
+                    "error":"codex_response_too_large","replay_safe":true});
+                if let Some(target) = &target_thread {
+                    projection["target_thread_id"] = json!(target);
+                }
+                if let Some(thread) = result["data"]["thread"]["id"]
+                    .as_str()
+                    .or_else(|| result["data"]["reviewThreadId"].as_str())
+                    .filter(|v| !v.is_empty())
+                {
+                    projection["thread_id"] = json!(thread);
+                }
+                if let Some(turn) = result["data"]["turn"]["id"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                {
+                    projection["turn_id"] = json!(turn);
+                }
+                if !terminal {
+                    projection["quiescence"] = json!("unverified");
+                }
+                result = projection;
+            }
+            let saved = if terminal {
+                store.commit(&key, &fp, &result).map(Some)
+            } else {
+                store.update_started(&key, |_| Some((result.clone(), false)))
+            };
+            result = match saved {
+                Ok(Some(v)) => {
+                    store.prune_settled(512);
+                    v
+                }
+                Ok(None) => mcp_kit::receipt_write_failed(result, "receipt_outcome_missing"),
+                Err(e) => mcp_kit::receipt_write_failed(result, e),
+            };
+            is_err = matches!(
+                result["state"].as_str(),
+                Some("error" | "rejected" | "delivery_unknown" | "output_unavailable")
+            );
+        }
+        (result, is_err)
     }
 }
 
@@ -1745,6 +2035,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn original_turn_save_preserves_identity_rejects_regression_and_returns_authoritative() {
+        let dir = env::temp_dir().join(format!("turn-save-{}", std::process::id()));
+        let store =
+            ReceiptStore::open(dir.clone(), "termux-codex-mcp-receipt", "conflict").unwrap();
+        let ReceiptClaim::Acquired(key) = store.claim_scoped("id", "fp", &["fp"], Some("scope"))
+        else {
+            panic!("claim")
+        };
+        let pre = turn_anchor("thread", None, false);
+        retain_turn_anchor(&store, &key, &pre).unwrap();
+        let missing = json!({"state":"delivery_unknown","executed":"unknown","error":"fixture"});
+        assert_eq!(
+            save_turn_outcome(&store, &key, &missing, false).unwrap()["thread_id"],
+            "thread"
+        );
+        let ack = turn_anchor("thread", Some("turn"), true);
+        retain_turn_anchor(&store, &key, &ack).unwrap();
+        let absent = json!({"state":"delivery_unknown","executed":true,"error":"fixture"});
+        let saved = save_turn_outcome(&store, &key, &absent, false).unwrap();
+        assert_eq!(saved["thread_id"], "thread");
+        assert_eq!(saved["turn_id"], "turn");
+        for invalid in [
+            missing,
+            turn_anchor("foreign", Some("turn"), true),
+            turn_anchor("thread", Some("foreign"), true),
+        ] {
+            assert_eq!(
+                save_turn_outcome(&store, &key, &invalid, false),
+                Err("receipt_original_changed")
+            );
+        }
+        assert_eq!(
+            store.recover_exact("id", "fp", Some("scope"))["turn_id"],
+            "turn"
+        );
+        let terminal = json!({"state":"settled","executed":true,"thread_id":"thread","turn_id":"turn",
+            "turn_status":"completed","assistant_text":"exact","assistant_text_truncated":false,"waited_ms":1});
+        assert_eq!(
+            save_turn_outcome(&store, &key, &terminal, true).unwrap(),
+            terminal
+        );
+        let replay = save_turn_outcome(&store, &key, &ack, false).unwrap();
+        assert_eq!(replay["assistant_text"], "exact");
+        assert_eq!(replay["replayed_from_receipt"], true);
+        assert_eq!(retain_turn_anchor(&store, &key, &ack), Err(replay));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inferred_control_target_requires_exact_thread_and_active_turn() {
+        let raw = json!({"id":"thread","turns":[{"id":"turn","status":"inProgress"}]});
+        assert_eq!(
+            find_active_turn_id(&raw, "thread"),
+            Ok(Some("turn".to_owned()))
+        );
+        assert!(find_active_turn_id(&raw, "foreign").is_err());
+        assert!(find_active_turn_id(&json!({"id":"thread"}), "thread").is_err());
+        assert!(find_active_turn_id(
+            &json!({"id":"thread","turns":[{"id":"","status":"inProgress"}]}),
+            "thread"
+        )
+        .is_err());
+        assert_eq!(
+            find_active_turn_id(&json!({"id":"thread","turns":[]}), "thread"),
+            Ok(None)
+        );
+    }
+
+    #[test]
     fn exposes_exactly_five_static_tools_with_uniform_annotations_and_disjoint_extensions() {
         let tools = static_tools();
         assert_eq!(tools.len(), 5);
@@ -1753,13 +2112,14 @@ mod tests {
 
         for tool in &tools {
             let j = tool.to_mcp_json();
-            assert_eq!(j["annotations"]["readOnlyHint"], true);
-            assert_eq!(j["annotations"]["destructiveHint"], false);
-            assert_eq!(j["annotations"]["openWorldHint"], false);
+            let effect = matches!(tool.name.as_str(), "codex_turn" | "codex_call");
+            assert_eq!(j["annotations"]["readOnlyHint"], !effect);
+            assert_eq!(j["annotations"]["destructiveHint"], effect);
+            assert_eq!(j["annotations"]["openWorldHint"], effect);
         }
         assert!(tools[0].idempotent); // codex_status
         assert!(tools[1].idempotent); // codex_threads
-        assert!(tools[2].idempotent); // codex_turn (call_id deduplicated)
+        assert!(!tools[2].idempotent); // bounded fresh intent is not forever idempotent
         assert!(tools[3].idempotent); // codex_catalog
         assert!(!tools[4].idempotent); // codex_call
 
@@ -1771,6 +2131,40 @@ mod tests {
             let act_name = a["action"].as_str().unwrap();
             assert!(!STATIC_TOOL_NAMES.contains(&act_name));
         }
+    }
+
+    #[test]
+    fn recovery_only_misses_never_reach_native_and_read_only_has_no_receipt() {
+        let dir = env::temp_dir().join(format!("termux-codex-w2-recovery-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut srv = CodexMcpServer::for_test(dir.clone(), dir.clone(), dir.join("rcpt"));
+        let (missing, err) = srv.call_tool(
+            "codex_turn",
+            &json!({"action":"start","call_id":"missing","intent":"recovery","prompt":"test"}),
+        );
+        assert!(err);
+        assert_eq!(missing, mcp_kit::recovery_missing());
+        let (ext, err) = srv.call_tool(
+            "codex_call",
+            &json!({"action":"thread_rename","call_id":"ext-missing","intent":"recovery",
+                "arguments":{"thread_id":"fixture","name":"fixture"}}),
+        );
+        assert!(err);
+        assert_eq!(ext, mcp_kit::recovery_missing());
+        let (ro, err) = srv.call_tool(
+            "codex_call",
+            &json!({"action":"models_list","call_id":"read","intent":"fresh"}),
+        );
+        assert!(err);
+        assert_eq!(ro["error"], "codex_read_only_no_receipt");
+        let (missing_intent, err) = srv.call_tool(
+            "codex_turn",
+            &json!({"action":"start","call_id":"no-intent","prompt":"test"}),
+        );
+        assert!(err);
+        assert_eq!(missing_intent["error"], "codex_intent_required");
+        assert_eq!(fs::read_dir(dir.join("rcpt")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
