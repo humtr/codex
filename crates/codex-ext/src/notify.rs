@@ -397,14 +397,13 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn sanitize_excerpt(raw: &str, max_chars: usize) -> String {
+fn sanitize_excerpt(raw: &str) -> String {
     let clean = strip_ansi_csi_and_controls(raw);
     let redacted = redact_secrets(&clean);
-    truncate_chars(&redacted, max_chars)
+    truncate_chars(&redacted, 160)
 }
 
 pub fn format_notification(event: &str, payload: Option<&Value>) -> (String, String) {
-    let clean_event = strip_ansi_csi_and_controls(event);
     let cwd_base = payload
         .and_then(|v| v.get("cwd"))
         .and_then(Value::as_str)
@@ -413,10 +412,10 @@ pub fn format_notification(event: &str, payload: Option<&Value>) -> (String, Str
         .map(strip_ansi_csi_and_controls)
         .filter(|s| !s.is_empty());
 
-    let title = match cwd_base {
-        Some(dir) => format!("Codex ({dir}) — {clean_event}"),
-        None => format!("Codex — {clean_event}"),
-    };
+    let title = sanitize_excerpt(&match cwd_base {
+        Some(dir) => format!("Codex ({dir}) — {event}"),
+        None => format!("Codex — {event}"),
+    });
 
     const DETAIL_KEYS: &[&str] = &[
         "last-assistant-message",
@@ -429,12 +428,12 @@ pub fn format_notification(event: &str, payload: Option<&Value>) -> (String, Str
         DETAIL_KEYS.iter().find_map(|key| {
             v.get(*key)
                 .and_then(Value::as_str)
-                .map(|s| sanitize_excerpt(s, 160))
+                .map(sanitize_excerpt)
                 .filter(|s| !s.is_empty())
         })
     });
 
-    let body = detail.unwrap_or_else(|| format!("Event: {clean_event}"));
+    let body = detail.unwrap_or_else(|| sanitize_excerpt(&format!("Event: {event}")));
     (title, body)
 }
 
@@ -715,5 +714,28 @@ mod tests {
         let (title, fallback) = format_notification("Interrupt\x1b[0m", Some(&empty));
         assert_eq!(title, "Codex — Interrupt");
         assert_eq!(fallback, "Event: Interrupt");
+    }
+
+    #[test]
+    fn notification_display_redacts_cwd_event_and_fallback_without_changing_payload() {
+        let payload = json!({"cwd": "/tmp/ghp_SYNTHETIC_CWD", "message": "  "});
+        let original = payload.clone();
+        let (title, fallback) =
+            format_notification("Bearer \x1b[31mSYNTHETIC_EVENT\x1b[0m", Some(&payload));
+        assert_eq!(title, "Codex ([REDACTED]) — [REDACTED]");
+        assert_eq!(fallback, "Event: [REDACTED]");
+        assert_eq!(payload, original);
+    }
+
+    #[test]
+    fn notification_display_bounds_complete_unicode_title_and_fallback_after_redaction() {
+        let prefix = "한".repeat(145);
+        let event = format!("{prefix} sk-SYNTHETIC {}!", "🦀".repeat(200));
+        let (title, fallback) = format_notification(&event, None);
+        for (field, label) in [(title, "Codex — "), (fallback, "Event: ")] {
+            let clean = format!("{label}{prefix} [REDACTED] {}!", "🦀".repeat(200));
+            let expected = format!("{}…", clean.chars().take(160).collect::<String>());
+            assert_eq!(field, expected);
+        }
     }
 }
