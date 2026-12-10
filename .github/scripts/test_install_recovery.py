@@ -2182,7 +2182,7 @@ shutil.copyfile(source, out)
         self.assertEqual(initial.returncode, 0, initial.stderr)
         wrapper = self._wrapper_snapshot()
         requests = self.root / "curl-requests"
-        publisher = runpy.run_path(str(INSTALL.parent / ".github/scripts/publish_stage2_release.py"))["Stage2Publisher"]
+        publisher = runpy.run_path(str(INSTALL.parent / ".github/scripts/publish_companion_release.py"))["CompanionPublisher"]
         pub = self.home / ".local/lib/codex/wrapper/release-public-key.pem"
         for binary, (component, seq, _) in components.items():
             with self.subTest(binary=binary):

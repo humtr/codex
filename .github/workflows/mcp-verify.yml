@@ -184,4 +184,4 @@ jobs:
             --sequence "$seq" --signing-key "$key_file" --public-key release/release-public-key.pem
           )
           if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
-          PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/publish_stage2_release.py "${args[@]}"
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/publish_companion_release.py "${args[@]}"

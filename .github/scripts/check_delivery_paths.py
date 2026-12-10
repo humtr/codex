@@ -3,7 +3,7 @@
 from pathlib import Path
 import re
 import subprocess
-import tomllib
+from cargo_dependencies import dependencies
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -41,6 +41,14 @@ def assert_fanout(path, expected):
     assert actual == set(expected.split()), (path, actual, expected)
 
 
+def dependency_paths(module, manifest, root):
+    for dep in dependencies(manifest, root):
+        if dep.path is not None:
+            rel = (dep.path / "Cargo.toml").relative_to(root.resolve()).as_posix()
+            assert accepts(module, rel), (module, rel)
+            yield module, rel
+
+
 def main():
     # The lightweight repository-wide guard must not be path-filtered.
     # Component build filters below still have exact dependency fanout.
@@ -75,8 +83,9 @@ def main():
         "install.sh": "wrapper contract",
         "scripts/runit_service.py": "tunnel contract",
         ".github/scripts/release_sign.py": "contract",
-        ".github/scripts/publish_stage2_release.py": "contract",
+        ".github/scripts/publish_companion_release.py": "contract",
         ".github/scripts/check_component_archive.py": "contract",
+        ".github/scripts/cargo_dependencies.py": "contract",
         "release/release-public-key.pem": "wrapper contract",
         ".github/scripts/qualify_wrapper.py": "wrapper ext provider tunnel shell codex chatgpt",
         ".github/workflows/mcp-verify.yml": "shell codex chatgpt",
@@ -102,14 +111,7 @@ def main():
     for module, directories in crates.items():
         for directory in directories:
             manifest = ROOT / directory / "Cargo.toml"
-            cargo = tomllib.loads(manifest.read_text())
-            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-                for dep in cargo.get(section, {}).values():
-                    if isinstance(dep, dict) and "path" in dep:
-                        path = (manifest.parent / dep["path"] / "Cargo.toml").resolve()
-                        rel = path.relative_to(ROOT).as_posix()
-                        assert accepts(module, rel), (module, rel)
-                        edges.add((module, rel))
+            edges.update(dependency_paths(module, manifest, ROOT))
             for filename in tracked:
                 if not filename.startswith(directory + "/"):
                     continue

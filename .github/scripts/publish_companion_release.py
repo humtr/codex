@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed signed GitHub Release publisher for Stage 2 standalone components.
+"""Fail-closed signed GitHub Release publisher for standalone Companion Components.
 
 Mirrors the safety invariants of `.github/scripts/publish_wrapper_release.py`:
 - Signs `SHA256SUMS` + `SHA256SUMS.sig` with Ed25519 and verifies locally before any upload.
@@ -27,7 +27,7 @@ COMPONENTS = frozenset({
 })
 
 
-class Stage2PublicationError(RuntimeError):
+class CompanionPublicationError(RuntimeError):
     pass
 
 
@@ -43,7 +43,7 @@ def _load_release_sign():
 release_sign = _load_release_sign()
 
 
-class Stage2Publisher:
+class CompanionPublisher:
     def __init__(
         self,
         *,
@@ -62,13 +62,13 @@ class Stage2Publisher:
         runner=None,
     ):
         if not HEX_SHA.fullmatch(source_sha):
-            raise Stage2PublicationError(f"invalid source commit SHA: {source_sha!r}")
+            raise CompanionPublicationError(f"invalid source commit SHA: {source_sha!r}")
         if sequence < 1:
-            raise Stage2PublicationError(f"sequence must be >= 1, got {sequence}")
+            raise CompanionPublicationError(f"sequence must be >= 1, got {sequence}")
         if component not in COMPONENTS or tag != component:
-            raise Stage2PublicationError("canonical component tag required")
+            raise CompanionPublicationError("canonical component tag required")
         if tarballs != [f"{component}-aarch64-linux-android.tar.gz"]:
-            raise Stage2PublicationError("exact singleton component archive required")
+            raise CompanionPublicationError("exact singleton component archive required")
         self.repo = repo
         self.tag = tag
         self.component = component
@@ -92,7 +92,7 @@ class Stage2Publisher:
             combined = f"{res.stderr or ''}\n{res.stdout or ''}"
             if allow_404 and ("404" in combined or "Not Found" in combined or "release not found" in combined):
                 return None
-            raise Stage2PublicationError(
+            raise CompanionPublicationError(
                 f"{' '.join(argv[:5])} failed ({res.returncode}): {combined.strip()[:400]}"
             )
         return res.stdout
@@ -104,9 +104,9 @@ class Stage2Publisher:
         try:
             data = json.loads(raw)
         except (ValueError, TypeError) as exc:
-            raise Stage2PublicationError(f"malformed GitHub API JSON for {path}") from exc
+            raise CompanionPublicationError(f"malformed GitHub API JSON for {path}") from exc
         if not isinstance(data, dict):
-            raise Stage2PublicationError(f"unexpected GitHub API response type for {path}")
+            raise CompanionPublicationError(f"unexpected GitHub API response type for {path}")
         return data
 
     def _resolve_tag_commit(self, *, allow_404: bool = False) -> tuple[str, str, str] | None:
@@ -118,15 +118,15 @@ class Stage2Publisher:
         for _ in range(5):
             kind, sha = obj.get("type"), obj.get("sha", "")
             if not HEX_SHA.fullmatch(sha):
-                raise Stage2PublicationError(f"tag ref contains malformed SHA: {sha!r}")
+                raise CompanionPublicationError(f"tag ref contains malformed SHA: {sha!r}")
             if kind == "commit":
                 return sha, root_type, ref["object"].get("sha")
             if kind != "tag":
-                raise Stage2PublicationError(f"unsupported Git tag object type: {kind!r}")
+                raise CompanionPublicationError(f"unsupported Git tag object type: {kind!r}")
             tag_obj = self._api_json(f"git/tags/{sha}")
             assert tag_obj is not None
             obj = tag_obj.get("object", {})
-        raise Stage2PublicationError("annotated tag chain exceeded max depth")
+        raise CompanionPublicationError("annotated tag chain exceeded max depth")
 
     def enforce_existing_release_guards(self, existing: dict, current_ref) -> None:
         try:
@@ -140,7 +140,7 @@ class Stage2Publisher:
                 read_ref=self._resolve_tag_commit,
                 read_release=lambda: self._api_json(f"releases/tags/{self.tag}"))
         except release_sign.SigningError as exc:
-            raise Stage2PublicationError(f"existing signed predecessor invalid: {exc}") from exc
+            raise CompanionPublicationError(f"existing signed predecessor invalid: {exc}") from exc
 
     def publish(self) -> None:
         assets = []
@@ -149,10 +149,10 @@ class Stage2Publisher:
             tar_path = self.dist / tarball
             sha_path = self.dist / f"{tarball}.sha256"
             if not tar_path.is_file() or not sha_path.is_file():
-                raise Stage2PublicationError(f"missing release artifacts for {tarball} in {self.dist}")
+                raise CompanionPublicationError(f"missing release artifacts for {tarball} in {self.dist}")
             expected_checksum = f"{release_sign.sha256_file(tar_path)}  {tarball}\n".encode("ascii")
             if release_sign.require_regular(sha_path, "archive checksum", 1024) != expected_checksum:
-                raise Stage2PublicationError(f"archive checksum mismatch for {tarball}")
+                raise CompanionPublicationError(f"archive checksum mismatch for {tarball}")
             assets.extend((str(tar_path), str(sha_path)))
 
         # 1. Sign and locally verify BEFORE touching GitHub.
@@ -182,10 +182,10 @@ class Stage2Publisher:
         if existing is not None:
             self.enforce_existing_release_guards(existing, current_ref)
             if current_ref is None:
-                raise Stage2PublicationError(f"existing release '{self.tag}' has no Git tag ref")
+                raise CompanionPublicationError(f"existing release '{self.tag}' has no Git tag ref")
             if current_ref[0] != self.source_sha:
                 if current_ref[1] != "commit":
-                    raise Stage2PublicationError(
+                    raise CompanionPublicationError(
                         f"annotated tag '{self.tag}' targets {current_ref[0]}; refusing overwrite"
                     )
                 self._run_gh(
@@ -200,7 +200,7 @@ class Stage2Publisher:
                 )
             observed_ref = self._resolve_tag_commit()
             if observed_ref is None or observed_ref[0] != self.source_sha:
-                raise Stage2PublicationError("successor ref not established before upload")
+                raise CompanionPublicationError("successor ref not established before upload")
             self._run_gh("release", "upload", self.tag, *assets, "--repo", self.repo, "--clobber")
             edit_args = [
                 "release",
@@ -217,7 +217,7 @@ class Stage2Publisher:
             self._run_gh(*edit_args)
         else:
             if current_ref is not None and current_ref[0] != self.source_sha:
-                raise Stage2PublicationError(
+                raise CompanionPublicationError(
                     f"unpublished existing tag '{self.tag}' targets {current_ref[0]} != {self.source_sha}"
                 )
             create_args = [
@@ -241,13 +241,13 @@ class Stage2Publisher:
         # 3. Verify peeled tag ref & mandatory post-upload signed readback.
         verified_ref = self._resolve_tag_commit(allow_404=False)
         if not verified_ref or verified_ref[0] != self.source_sha:
-            raise Stage2PublicationError(
+            raise CompanionPublicationError(
                 f"post-publish tag commit mismatch: expected {self.source_sha}, got {verified_ref}"
             )
         readback_snapshot = release_sign._release_asset_identity(
             self._api_json(f"releases/tags/{self.tag}"), expected, self.tag)
         if existing is not None and readback_snapshot[0] != existing["id"]:
-            raise Stage2PublicationError("release identity changed")
+            raise CompanionPublicationError("release identity changed")
         with tempfile.TemporaryDirectory(prefix="stage2-readback-") as rb:
             for name in expected:
                 self._run_gh(
@@ -269,21 +269,21 @@ class Stage2Publisher:
             )
             if (observed["commit"] != self.source_sha or observed["sequence"] != self.sequence
                     or observed["files"] != {name: expected[name] for name in self.tarballs}):
-                raise Stage2PublicationError("signed readback identity mismatch")
+                raise CompanionPublicationError("signed readback identity mismatch")
             for name, digest in expected.items():
                 if release_sign.sha256_file(Path(rb) / name) != digest:
-                    raise Stage2PublicationError(f"readback asset bytes differ: {name}")
+                    raise CompanionPublicationError(f"readback asset bytes differ: {name}")
             release_sign._check_release_asset_bytes(Path(rb), readback_snapshot)
         release = self._api_json(f"releases/tags/{self.tag}")
         if release.get("tag_name") != self.tag:
-            raise Stage2PublicationError("readback release tag mismatch")
+            raise CompanionPublicationError("readback release tag mismatch")
         names = [a.get("name") for a in release.get("assets", [])]
         if len(names) != len(expected) or set(names) != set(expected):
-            raise Stage2PublicationError("readback asset set mismatch")
+            raise CompanionPublicationError("readback asset set mismatch")
         if release_sign._release_asset_identity(release, expected, self.tag) != readback_snapshot:
-            raise Stage2PublicationError("release assets changed during readback")
+            raise CompanionPublicationError("release assets changed during readback")
         if self._resolve_tag_commit() != verified_ref:
-            raise Stage2PublicationError("tag changed during readback")
+            raise CompanionPublicationError("tag changed during readback")
         print(
             f"STAGE2_RELEASE_VERIFIED component={self.component} tag={self.tag} "
             f"commit={self.source_sha} sequence={self.sequence}"
@@ -306,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prerelease", action="store_true")
     args = parser.parse_args(argv)
     try:
-        Stage2Publisher(
+        CompanionPublisher(
             repo=args.repo,
             tag=args.tag,
             component=args.component,
@@ -321,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
             prerelease=args.prerelease,
         ).publish()
         return 0
-    except (Stage2PublicationError, release_sign.SigningError, OSError) as err:
+    except (CompanionPublicationError, release_sign.SigningError, OSError) as err:
         print(f"stage2 release: {err}", file=sys.stderr)
         return 1
 
