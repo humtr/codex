@@ -1937,7 +1937,12 @@
       }
       if (turn && isTerminalTurn(turn)) return turnSnapshot(turn);
       if (!rd) return unknown(account.error || "pinned_account_mismatch", account);
-      if ([...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t))) {
+      // An unrelated historical UNKNOWN is not evidence against this exact
+      // original's idle graph proof. Keep actual reservations/operations,
+      // pending stop effects and competing claims to the admitted user fenced.
+      if ([...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t) &&
+          (t.state === "in_progress" || t.stopRequest === "requested" || t.stopRequest === "in_flight" ||
+            (t.admissionGranted && t.userMessageId === origin.user_message_id)))) {
         return unknown("response_pending_unknown");
       }
       // A chat-level streaming status alone cannot identify a cold or lost turn.

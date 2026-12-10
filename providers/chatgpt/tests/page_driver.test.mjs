@@ -5319,6 +5319,191 @@ test("D3 done without public output and qualified stop preserve outcome, not vis
   assert.ok(!h.events.some(e=>e.kind==="item_upsert"&&e.item_kind==="answer"));
 });
 
+// W3-A historical and reservation diagnostics: use the actual driver and
+// existing fixture. A later local lane is not proof of the earlier origin.
+function w3ExactFixture({completionBehavior, startupBehavior, stopBehavior} = {}) {
+  const chat = "w3-exact-chat", account = "w3-account", project = "w3-project";
+  const message = (id, role, text, extra = {}) => ({id, author:{role}, recipient:"all",
+    status:"finished_successfully", content:{content_type:"text", parts:[text]}, ...extra});
+  const final = (id, text) => message(id, "assistant", text, {channel:"final", end_turn:true});
+  const graph = {conversation_id:chat, gizmo_id:project, current_node:"a2", mapping:{
+    root:{id:"root", parent:null, message:null},
+    u:{id:"u", parent:"root", message:message("u", "user", "original user")},
+    a:{id:"a", parent:"u", message:final("a", "ORIGINAL \u20ac")},
+    u2:{id:"u2", parent:"a", message:message("u2", "user", "later user")},
+    a2:{id:"a2", parent:"u2", message:final("a2", "LATER")},
+  }};
+  const origin = {lane_id:"old-original", chat_id:chat, account_id:account, project_id:project,
+    parent_message_id:"root", user_message_id:"u"};
+  const status = {status:200, body:{status:"IDLE"}};
+  const graphRoute = {status:200, body:graph};
+  const reads = [];
+  let currentAccount = account, callback;
+  const env = createMockEnv({electron:true, now:()=>100000,
+    nativeIdentity:()=>({id:currentAccount, userId:"fixture-display"}), nativeGuard:()=>currentAccount,
+    afterBackendCall:(url,opts)=>reads.push([url,opts.headers?.["X-OpenAI-Expected-Account-Id"]]),
+    startupBehavior, stopBehavior, completionBehavior(args) {
+      callback = args;
+      args.onEarlyStreamHandoff(chat);
+      if (completionBehavior) return completionBehavior(args);
+      args.onComplete({reason:"eof"});
+      return {streamRequestId:"w3-stream"};
+    }, apiMap:{[`GET /backend-api/conversation/${chat}`]:graphRoute,
+      [`GET /backend-api/conversation/${chat}/stream_status`]:status}});
+  const send = (lane_id = "historical-lane") => env.driver.sendMessage({chat_id:chat, lane_id,
+    expected_account_id:account, project_id:project, expected_head:"a2", prompt:"fixture", wait_ms:0});
+  const local = lane_id => env.driver.observeChat({lane_id, chat_id:chat, local_only:true});
+  const readiness = () => env.driver.observeChat({chat_id:chat, account_id:account, project_id:project});
+  return {env, graph, origin, graphRoute, status, reads, send, local, readiness,
+    setAccount:id=>{currentAccount=id;}, callback:()=>callback};
+}
+
+test("W3 exact original recovery ignores only unrelated historical UNKNOWN", async () => {
+  const h = w3ExactFixture();
+  const sent = await h.send();
+  assert.equal(sent.state, "unknown");
+  assert.equal(sent.error, "completion_outcome_unknown");
+  const before = await h.local(sent.lane_id);
+  const readCount = h.reads.length;
+  const ready = await h.readiness();
+  assert.equal(ready.error, "response_pending_unknown");
+  assert.equal(h.reads.length, readCount);
+  const recovered = await h.env.driver.observeChat(h.origin);
+  console.log("W3_EXACT", JSON.stringify({state:recovered.state,error:recovered.error,
+    answer:recovered.assistant_text,head:recovered.remote_head,reads:h.reads.length-readCount}));
+  assert.equal(recovered.state, "settled");
+  for (const [key,value] of Object.entries(h.origin)) assert.equal(recovered[key],value,key);
+  assert.equal(recovered.message_id,"a");
+  assert.equal(recovered.assistant_text,"ORIGINAL \u20ac");
+  assert.equal(recovered.remote_head,null);
+  assert.equal(recovered.generating,false);
+  assert.equal(recovered.output_unavailable,false);
+  assert.equal(h.reads.length,readCount+2);
+  assert.ok(h.reads.every(([,pin])=>pin===h.origin.account_id));
+  const blocked = await h.send("fresh-report");
+  assert.equal(blocked.error,"response_pending_unknown");
+  assert.equal(blocked.executed,false);
+  assert.equal((await h.readiness()).error,"response_pending_unknown");
+  assert.deepEqual(await h.local(sent.lane_id),before);
+  assert.equal(h.env.startCalls.length,1);
+  assert.equal(h.env.nativeAttempts.length,1);
+  assert.equal(h.env.stopCalls.length,0);
+});
+
+test("W3 historical UNKNOWN does not weaken exact graph and identity fences", async () => {
+  for (const mode of ["busy", "stream-unknown", "foreign-chat", "foreign-project", "account",
+    "missing-parent", "missing-user", "incomplete-head", "missing-ancestor", "later-only", "same-anchor", "rate"]) {
+    const h = w3ExactFixture();
+    const sent = await h.send();
+    assert.equal(sent.state,"unknown",mode);
+    const before = await h.local(sent.lane_id);
+    const origin = {...h.origin};
+    if (mode === "busy") h.status.body = {status:"IS_STREAMING"};
+    if (mode === "stream-unknown") h.status.body = {status:"FUTURE_STATUS"};
+    if (mode === "foreign-chat") h.graph.conversation_id = "foreign";
+    if (mode === "foreign-project") h.graph.gizmo_id = "foreign";
+    if (mode === "account") h.setAccount("foreign");
+    if (mode === "missing-parent") origin.parent_message_id = "absent";
+    if (mode === "missing-user") origin.user_message_id = "absent";
+    if (mode === "incomplete-head") h.graph.mapping.a2.message.status = "in_progress";
+    if (mode === "missing-ancestor") delete h.graph.mapping.u;
+    if (mode === "later-only") h.graph.mapping.a.message.end_turn = false;
+    if (mode === "same-anchor") {
+      // A different local lane already owns this admitted user ID. Even
+      // a complete graph for it is not proof for an alias lane.
+      origin.user_message_id = sent.user_message_id;
+      origin.parent_message_id = sent.parent_message_id;
+      const u = origin.user_message_id;
+      h.graph.mapping[u] = {id:u,parent:origin.parent_message_id,message:{id:u,author:{role:"user"},
+        status:"finished_successfully",content:{content_type:"text",parts:["fixture"]}}};
+      h.graph.mapping.terminal = {id:"terminal",parent:u,message:{...h.graph.mapping.a2.message,id:"terminal"}};
+      h.graph.current_node = "terminal";
+    }
+    if (mode === "rate") {h.status.status=429;h.status.headers={"retry-after":"17"};h.status.body={error:"fixture throttle"};}
+    const observed = await h.env.driver.observeChat(origin);
+    assert.equal(observed.state,"unknown",mode);
+    assert.equal(observed.assistant_text??"","",mode);
+    if (mode === "rate") {assert.equal(observed.error,"backend_http_429");assert.equal(observed.retry_after,"17");}
+    assert.deepEqual(await h.local(sent.lane_id),before,mode);
+    assert.equal(h.env.startCalls.length,1,mode);
+    assert.equal(h.env.stopCalls.length,0,mode);
+  }
+});
+
+test("W3 exact original recovery retains a distinct reservation and live lane", async () => {
+  for (const mode of ["reservation","streaming"]) {
+    let release, reached;
+    const gate = new Promise(r=>release=r), atGate = new Promise(r=>reached=r);
+    const h = w3ExactFixture({startupBehavior:mode === "reservation" ? async()=>{reached();await gate;} : undefined,
+      completionBehavior(){reached();return {streamRequestId:"w3-live-stream"};}});
+    const pending = h.send("active-lane");
+    await atGate;
+    try {
+      const before = await h.local("active-lane");
+      assert.equal(before.state,"in_progress");
+      assert.equal((await h.readiness()).state,"busy");
+      // Deliberately keep the status/graph idle and complete: the local
+      // distinct reservation or live operation still must veto this proof.
+      const observed = await h.env.driver.observeChat(h.origin);
+      assert.equal(observed.state,"unknown");
+      assert.equal(observed.error,"response_pending_unknown");
+      const blocked = await h.send("new-lane");
+      assert.equal(blocked.error,"generation_already_active");
+      assert.equal(blocked.executed,false);
+      assert.deepEqual(await h.local("active-lane"),before);
+      assert.equal(h.env.startCalls.length,mode === "reservation" ? 0 : 1);
+    } finally {
+      release();
+      await pending;
+      h.callback()?.onComplete({reason:"done"});
+    }
+    assert.equal((await h.local("active-lane")).state,"settled");
+    assert.equal(h.env.startCalls.length,1);
+    assert.equal(h.env.stopCalls.length,0);
+  }
+});
+
+test("W3 historical UNKNOWN with an in-flight stop remains a distinct effect obligation", async () => {
+  let release, reached;
+  const gate = new Promise(r=>release=r), stopping = new Promise(r=>reached=r);
+  const h = w3ExactFixture({completionBehavior:()=>({streamRequestId:"w3-stop-stream"}),
+    stopBehavior:async()=>{reached();await gate;}});
+  const sent = await h.send("stopping-lane");
+  assert.equal(sent.state,"in_progress");
+  const pending = h.env.driver.stopGeneration({lane_id:sent.lane_id,chat_id:sent.chat_id});
+  await stopping;
+  try {
+    h.callback().onComplete({reason:"eof"});
+    const before = await h.local(sent.lane_id);
+    assert.equal(before.state,"unknown");
+    assert.equal((await h.env.driver.observeChat(h.origin)).state,"unknown");
+    assert.deepEqual(await h.local(sent.lane_id),before);
+    assert.equal(h.env.startCalls.length,1);
+    assert.equal(h.env.stopCalls.length,1);
+  } finally {release();await pending;}
+});
+
+test("W3 exact original recovery rejects a newly occupied and cancelled original lane", {timeout:5000}, async () => {
+  const h = w3ExactFixture();
+  let release;
+  h.graphRoute.wait = new Promise(r=>release=r);
+  const observing = h.env.driver.observeChat(h.origin);
+  while (h.reads.length < 2) await new Promise(r=>setImmediate(r));
+  const pending = h.send(h.origin.lane_id);
+  try {
+    assert.equal((await h.local(h.origin.lane_id)).state,"in_progress");
+    const stopped = await h.env.driver.stopGeneration({lane_id:h.origin.lane_id,chat_id:h.origin.chat_id});
+    assert.equal(stopped.state,"rejected");
+    assert.equal(stopped.executed,false);
+  } finally {release();await pending;}
+  const observed = await observing;
+  assert.equal(observed.state,"unknown");
+  assert.equal(observed.error,"dispatch_identity_changed");
+  assert.equal(h.env.startCalls.length,0);
+  assert.equal(h.env.stopCalls.length,0);
+  assert.equal((await h.local(h.origin.lane_id)).state,"rejected");
+});
+
 test("D3 EOF keeps the original fence until exact graph recovery", async () => {
   for(const terminal of [deliveryTerminal,deliveryEmpty]){
     const h=await deliveryProjection([deliveryToolError,deliveryExcluded[0],terminal],{reason:"eof"});
