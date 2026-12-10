@@ -1941,7 +1941,7 @@
       // original's idle graph proof. Keep actual reservations/operations,
       // pending stop effects and competing claims to the admitted user fenced.
       if ([...activeTurns.values()].some(t => t !== turn && t.chatId === origin.chat_id && !isTerminalTurn(t) &&
-          (t.state === "in_progress" || t.stopRequest === "requested" || t.stopRequest === "in_flight" ||
+          (t.state === "in_progress" || t.stopRequest !== null ||
             (t.admissionGranted && t.userMessageId === origin.user_message_id)))) {
         return unknown("response_pending_unknown");
       }
@@ -2012,7 +2012,9 @@
       );
       if (activeTurns.get(turn.laneId) === turn && !isTerminalTurn(turn)) turn.stopRequest = "accepted";
     } catch (_) {
-      if (activeTurns.get(turn.laneId) === turn && !isTerminalTurn(turn)) turn.stopRequest = null;
+      // A thrown stop may still have taken effect. Retain the obligation;
+      // explicit retry eligibility remains limited by the existing guard.
+      if (activeTurns.get(turn.laneId) === turn && !isTerminalTurn(turn)) turn.stopRequest = "uncertain";
     }
     // The HTTP stop ACK is not a remote terminal event. Do not cancel the
     // native observation stream or suppress a racing normal completion.

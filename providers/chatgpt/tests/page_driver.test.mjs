@@ -2140,8 +2140,12 @@ test("stop remains in progress for pending handle and rejected owner stop", asyn
   assert.equal(cancelCalls.length, 0);
   assert.equal((await observe()).state, "in_progress");
   assert.equal((await stop()).state, "in_progress");
+  assert.equal(stopCalls.length, 2, "explicit retry while still in progress");
   allowStop = true;
   assert.equal((await stop()).state, "in_progress");
+  assert.equal(stopCalls.length, 3, "explicit retry after an uncertain return");
+  assert.equal((await stop()).state, "in_progress");
+  assert.equal(stopCalls.length, 3, "ACK is not retried");
   assert.equal((await observe()).state, "in_progress");
   assert.deepEqual(cancelCalls, []);
   callbacks.onUpdate({ type: "message", conversationId: "conv-stop-confirm", message: {
@@ -5482,6 +5486,65 @@ test("W3 historical UNKNOWN with an in-flight stop remains a distinct effect obl
     assert.equal(h.env.stopCalls.length,1);
   } finally {release();await pending;}
 });
+
+// WV independently reproduced the returned-stop veto regression. Exercise both
+// return orders using the existing completion fixture and real driver owner.
+for (const mode of ["ack", "throw"]) {
+  for (const order of ["before-eof", "after-eof"]) {
+    test(`W3 WV returned stop ${mode} ${order} retains distinct UNKNOWN fence`, async () => {
+      let release, reached;
+      const gate = new Promise(r => release = r), entered = new Promise(r => reached = r);
+      const h = w3ExactFixture({completionBehavior: () => ({streamRequestId:"wv-stop"}),
+        stopBehavior: async () => { reached(); await gate; if (mode === "throw") throw new Error("fixture uncertain stop return"); }});
+      const sent = await h.send("wv-distinct-stop");
+      assert.equal(sent.state,"in_progress");
+      const pending = h.env.driver.stopGeneration({lane_id:sent.lane_id,chat_id:sent.chat_id});
+      await entered;
+      const observe = () => h.env.driver.observeChat(h.origin);
+      const fence = async state => {
+        const snap = await h.local(sent.lane_id);
+        assert.equal(snap.state,state);
+        const read = await observe();
+        assert.deepEqual(await h.local(sent.lane_id),snap);
+        assert.equal(h.env.startCalls.length,1);
+        assert.equal(h.env.stopCalls.length,1);
+        assert.equal(h.env.cancelCalls.length,0);
+        return read;
+      };
+      let during, returned, after;
+      try {
+        if (order === "after-eof") h.callback().onComplete({reason:"eof"});
+        during = await fence(order === "after-eof" ? "unknown" : "in_progress");
+        release();
+        returned = await pending;
+        assert.equal(returned.state,order === "after-eof" ? "unknown" : "in_progress");
+        if (order === "before-eof") {
+          assert.equal((await h.local(sent.lane_id)).state,"in_progress");
+          h.callback().onComplete({reason:"eof"});
+        }
+        after = await fence("unknown");
+        const snap = await h.local(sent.lane_id);
+        // Neither observation nor a fresh send nor a new explicit stop may
+        // create another effect from the unresolved UNKNOWN lane.
+        const fresh = await h.send("wv-new");
+        assert.equal(fresh.executed,false);
+        assert.equal(fresh.error,"response_pending_unknown");
+        assert.equal((await h.readiness()).error,"response_pending_unknown");
+        assert.equal((await h.env.driver.stopGeneration({lane_id:sent.lane_id,chat_id:sent.chat_id})).state,"unknown");
+        assert.deepEqual(await h.local(sent.lane_id),snap);
+        assert.equal(h.env.startCalls.length,1);
+        assert.equal(h.env.stopCalls.length,1);
+        assert.equal(h.env.cancelCalls.length,0);
+        console.log("WV_STOP_RETURN",JSON.stringify({mode,order,during:during.state,after:after.state,error:after.error,distinct:snap.state,fresh:fresh.error,starts:h.env.startCalls.length,stops:h.env.stopCalls.length}));
+        assert.equal(during.state,"unknown");
+        assert.equal(during.error,"response_pending_unknown");
+        assert.equal(after.state,"unknown");
+        assert.equal(after.error,"response_pending_unknown");
+        assert.equal(after.assistant_text ?? "","");
+      } finally { release(); await pending; }
+    });
+  }
+}
 
 test("W3 exact original recovery rejects a newly occupied and cancelled original lane", {timeout:5000}, async () => {
   const h = w3ExactFixture();
