@@ -263,7 +263,7 @@ async fn put_chat_binding(
     }
     let live = st
         .driver
-        .read_chat(json!({ "chat_id": id, "limit": 1, "verify_account": true }))
+        .read_chat(json!({ "chat_id": id, "binding_only": true, "verify_account": true }))
         .await?;
     if live.get("state").and_then(Value::as_str) != Some("ok") {
         return Err(ProviderError::unavailable(

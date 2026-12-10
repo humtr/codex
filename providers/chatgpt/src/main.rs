@@ -5433,6 +5433,13 @@ stream_max_retries = 0
             }
             fn read_chat(&self, p: Value) -> BoxFuture<'_, Result<Value>> {
                 Box::pin(async move {
+                    assert_eq!(p["verify_account"], true);
+                    if p.get("limit").is_none() {
+                        assert_eq!(p["binding_only"], true);
+                    } else {
+                        assert!(p.get("binding_only").is_none());
+                        assert_eq!(p["limit"], 50);
+                    }
                     Ok(json!({
                         "state": "ok",
                         "chat_id": p["chat_id"],
