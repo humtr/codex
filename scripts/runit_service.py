@@ -2100,7 +2100,7 @@ class ServiceSupervisor:
         current = pair["current"] and pair["current"]["version"]
         self._check_provider_transition(current, self._component_generation(version))
         status = self._status(readiness, verify)
-        if current == version and status["activation_state"] == "active":
+        if current == version and status["activation_state"] in ("active", "error"):
             return status
         status.update(activation_state="pending_activation",
                       deferred_reason="ordinary rebind requires offline selection or future guarded activation")

@@ -962,6 +962,14 @@ class RunitSupervisionTests(unittest.TestCase):
         sup._proc_reader=reader
         self.assertEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
         self.assertEqual(sup.status(readiness_cmd=["false"])["activation_state"],"error")
+        rejected=sup.activate(b,readiness_cmd=["false"])
+        self.assertEqual(rejected["activation_state"],"error")
+        self.assertTrue(rejected["running_generation"]["readiness_checked"])
+        self.assertFalse(rejected["running_generation"]["readiness_ok"])
+        self.assertIsNotNone(rejected["running_generation"]["readiness_error"])
+        self.assertEqual(sup.activate(b,readiness_cmd=["true"])["activation_state"],"active")
+        self.assertEqual(sup.activate(c,readiness_cmd=["false"])["activation_state"],"pending_activation")
+        self.assertFalse(self.sv_log.exists())
         reads=iter([tunnel,dict(tunnel,pid=201,start_ticks=1201)])
         sup._proc_reader=lambda path:next(reads) if path==sup.service_dir else peer
         self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
