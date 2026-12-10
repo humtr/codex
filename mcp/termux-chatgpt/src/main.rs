@@ -900,7 +900,7 @@ impl TermuxChatGptServer {
                     body["lane_id"] = json!(lane);
                     let store = match self.open_receipt_store() {
                         Ok(store) => store,
-                        Err(code) => return fail(code, "cannot open original receipt"),
+                        Err(code) => return mcp_kit::recovery_unavailable(code),
                     };
                     let (saved, original) = store.inspect_original(id, &[]);
                     let Some(original) = original else {
@@ -916,9 +916,13 @@ impl TermuxChatGptServer {
                         original.scope().is_none(),
                     ) {
                         Ok(route) => route,
-                        Err(code) => {
-                            return fail(code, "original Linux AppHost profile is unavailable")
+                        Err(code) if code == "chatgpt_call_id_payload_conflict" => {
+                            return fail(
+                                code,
+                                "original Linux AppHost profile conflicts with request",
+                            )
                         }
+                        Err(code) => return mcp_kit::recovery_unavailable(code),
                     };
                     receipt = Some((store, original, saved));
                     route
@@ -1170,6 +1174,9 @@ impl TermuxChatGptServer {
         let legacy = original.is_some() && original_scope.is_none();
         let route = match self.for_operation(profile, original_scope, legacy) {
             Ok(route) => route,
+            Err(code) if original.is_some() && code != "chatgpt_call_id_payload_conflict" => {
+                return mcp_kit::recovery_unavailable(code)
+            }
             Err(code) => {
                 return fail(
                     code,
@@ -1179,6 +1186,7 @@ impl TermuxChatGptServer {
         };
         let endpoint = match route.resolve_endpoint() {
             Ok(ep) => ep,
+            Err(err) if original.is_some() => return mcp_kit::recovery_unavailable(err.code()),
             Err(err) => return fail(err.code(), err.detail()),
         };
 
@@ -1205,6 +1213,7 @@ impl TermuxChatGptServer {
         // 1. Inspect existing receipt FIRST so replays and payload conflicts work even while provider is down.
         let scope = match route.receipt_scope(&endpoint) {
             Ok(scope) => scope,
+            Err(code) if original.is_some() => return mcp_kit::recovery_unavailable(code),
             Err(code) => return fail(code, "cannot identify original Provider"),
         };
         if let Some(original) = original.as_ref() {

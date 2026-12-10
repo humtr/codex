@@ -41,7 +41,8 @@ and [crates/mcp-kit](../../crates/mcp-kit/src/lib.rs).
 
 - `codex_turn` requires `intent=fresh|recovery`. Recovery validates the
   exact original effect fingerprint and resolved profile scope and looks up
-  only the retained receipt; missing, evicted or unreadable is UNKNOWN,
+  only the retained receipt; missing, evicted, unreadable or malformed original
+  evidence (including an unavailable original profile/store) is UNKNOWN,
   never authority to dispatch. Fresh is a new authorized effect, not an
   automatic retry. `codex_turn` inspects existing `call_id` receipts first (so replays and
   payload-conflict checks work even while a daemon is stopped), connects to the
@@ -50,10 +51,19 @@ and [crates/mcp-kit](../../crates/mcp-kit/src/lib.rs).
   atomic `0600` (`O_NOFOLLOW`, `fsync`) `started` receipt under
   `$PREFIX/var/tmp/termux-codex-mcp-receipts` strictly before issuing any
   mutating RPC, pruning eligible oldest settled receipts to 512 entries
-  and 64 MiB serialized bytes. Original claim identity, fingerprint and
+  and 64 MiB serialized bytes, counting only positively validated eligible
+  Codex outcomes. Malformed evidence is preserved. Original claim identity, fingerprint and
   scope govern release and settlement. Active or uncertain outcomes remain
   protected; a mutation RPC error after possible submission is not proof of
-  zero effects. An interrupt acknowledgment does not prove quiescence. Start/resume and turn dispatch use the shared `DaemonClient::dispatch_turn` boundary; existing Core thread and turn ownership stays upstream.
+  zero effects. An interrupt acknowledgment does not prove quiescence.
+  Start/resume and turn dispatch use the shared `DaemonClient::dispatch_turn`
+  boundary; existing Core thread and turn ownership stays upstream. The
+  original known thread is checkpointed before the next turn mutation,
+  and acknowledged thread/turn IDs before polling. Steer/interrupt targets
+  are checkpointed before their RPC. Checkpoint failure stops the next
+  effect or poll; unknown execution before ACK stays unknown. Oversized
+  acknowledged extension results preserve known target/result identities
+  without inventing a missing identity or terminal work state.
 - Existing mutating `codex_call` actions require the same outer `call_id`
   and `intent`; the read-only `account_usage`, `goal_get` and
   `models_list` actions accept neither and create no dedup receipts.

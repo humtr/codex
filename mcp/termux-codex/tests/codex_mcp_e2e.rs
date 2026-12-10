@@ -71,6 +71,17 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
 
     let turn_start_count = Arc::new(AtomicUsize::new(0));
     let turn_count_srv = Arc::clone(&turn_start_count);
+    let receipts_srv = rcpt.clone();
+    let checkpoint = move |call: &str, thread: &str, turn: Option<&str>, executed: Value| {
+        let path = receipts_srv.join(format!("{}.json", mcp_kit::sha256_hex(call.as_bytes())));
+        let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(record["state"], "started");
+        let outcome = &record["outcome"];
+        assert_eq!(outcome["state"], "delivery_unknown");
+        assert_eq!(outcome["thread_id"], thread);
+        assert_eq!(outcome["turn_id"].as_str(), turn);
+        assert_eq!(outcome["executed"], executed);
+    };
 
     // Mock official app-server daemon handling multiple sequential connections!
     let server = thread::spawn(move || {
@@ -132,12 +143,19 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                         Some(json!({"id": id, "result": {"thread": {"id": "tid-new-1"}}}))
                     }
                     "turn/start" => {
+                        checkpoint("c-start-1", "tid-new-1", None, json!("unknown"));
                         turn_count_srv.fetch_add(1, Ordering::SeqCst);
                         Some(json!({"id": id, "result": {"turn": {"id": "turn-1"}}}))
                     }
                     "thread/read" => {
                         let tid = msg["params"]["threadId"].as_str().unwrap_or("");
+                        if tid == "tid-new-1" {
+                            checkpoint("c-start-1", tid, Some("turn-1"), json!(true));
+                        }
                         if tid == "tid-steer" {
+                            if active_steer_phase {
+                                checkpoint("c-steer-1", tid, Some("turn-live-9"), json!(true));
+                            }
                             let status = if active_steer_phase {
                                 "completed"
                             } else {
@@ -170,11 +188,23 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                         }
                     }
                     "turn/steer" => {
+                        checkpoint(
+                            "c-steer-1",
+                            "tid-steer",
+                            Some("turn-live-9"),
+                            json!("unknown"),
+                        );
                         assert_eq!(msg["params"]["expectedTurnId"], "turn-live-9");
                         active_steer_phase = true;
                         Some(json!({"id": id, "result": {}}))
                     }
                     "turn/interrupt" => {
+                        checkpoint(
+                            "c-int-1",
+                            "tid-steer",
+                            Some("turn-live-9"),
+                            json!("unknown"),
+                        );
                         assert_eq!(msg["params"]["turnId"], "turn-live-9");
                         Some(json!({"id": id, "result": {}}))
                     }
@@ -246,6 +276,27 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
         serde_json::from_str(lines[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(t1_replay["replayed_from_receipt"], true);
     assert_eq!(turn_start_count.load(Ordering::SeqCst), 1);
+    let hidden = root.join("hidden");
+    fs::rename(&rcpt, &hidden).unwrap();
+    fs::write(&rcpt, b"unavailable").unwrap();
+    let child = Command::new(bin())
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp)
+        .env("TERMUX_CODEX_RECEIPT_DIR", &rcpt)
+        .env_remove("CODEX_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for line in ordered_replies(child, &[reqs[4].clone(), reqs[11].clone()]) {
+        let outcome: Value =
+            serde_json::from_str(line["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(outcome["state"], "delivery_unknown");
+        assert_eq!(outcome["executed"], "unknown");
+    }
+    fs::remove_file(&rcpt).unwrap();
+    fs::rename(&hidden, &rcpt).unwrap();
 
     // steer + interrupt + extensions
     let steer: Value =

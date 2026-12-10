@@ -52,13 +52,16 @@ independent recovery and automation plane even if every other component is down.
     across atomic updates. Retained matching fresh or recovery requests
     return the original result, never another effect.
   - Use `intent: "recovery"` after uncertainty, with the original call ID
-    and effect arguments. Missing/evicted/unreadable receipts are UNKNOWN,
-    not proof that the original command never executed; mismatching original
-    identity is a conflict. An absent opaque ID on the fresh route cannot
+    and effect arguments. Missing/evicted/unreadable receipts, unavailable
+    original evidence routes and malformed current results are UNKNOWN;
+    local recovery does not require the execution binary.
+    They do not prove that the original command never executed; mismatching
+    original identity is a conflict. An absent opaque ID on the fresh route cannot
     be distinguished from a new ID. Reconcile actual work before authorizing
     a new intent; do not blindly replay fresh requests.
   - Best-effort eligible settled retention is bounded by both 512 records
-    and 64 MiB serialized bytes. Active, uncertain and unreadable records
+    and 64 MiB serialized bytes, counting only positively validated settled
+    Shell results. Active, uncertain, malformed and unreadable records
     are protected; therefore the budget is not a cap on all protected
     evidence. No lifetime or permanent deduplication promise, no automatic
     release by age. A receipt write failure returns uncertainty separately

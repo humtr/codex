@@ -56,12 +56,14 @@ authenticated `/control/*` plane of
 **Bounded recovery:** `chatgpt_send action=send` is a fresh authorized
 intent; on uncertain delivery use `action=observe` with the original
 `call_id` rather than blindly resending. An absent/evicted/corrupt receipt
-is UNKNOWN, not a new send or an absent-effect proof. Explicit stop is a
+or unavailable original evidence route is UNKNOWN, not a new send or an
+absent-effect proof. Explicit stop is a
 separate authorized control; absent original call ID cannot fall through
 to another target. Original scope, fingerprint and private claim identity
 govern retained outcomes and proved pre-dispatch release. Eligible scoped
-settled receipts are bounded by 512 and 64 MiB serialized bytes; protected
-active/uncertain evidence is not evicted. `chatgpt_send` is effectful and
+settled receipts are bounded by 512 and 64 MiB serialized bytes, counting
+only positively validated eligible results; protected active, uncertain
+and malformed evidence is not evicted. `chatgpt_send` is effectful and
 does not claim unconditional idempotence. Provider remains the owner of
 live readiness, admission, quota and exact remote observation. No new app
 connector lifecycle action is admitted here.
@@ -78,7 +80,9 @@ connector lifecycle action is admitted here.
   `POST /control/send`.
 - The receipt pins the selected profile, canonical endpoint and token path.
   Retry, observe and stop by `call_id` reuse that route. A different explicit
-  profile or a changed route is rejected. Legacy receipts without route
+  profile is a conflict; a changed or unavailable original route cannot
+  establish the original effect and returns UNKNOWN without dispatch.
+  Legacy receipts without route
   information remain scoped to the default route.
 - An `in_progress` or unresolved receipt remains `started`, with the
   original lane and confirmed admission identity when available. It is not

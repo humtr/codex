@@ -240,12 +240,270 @@ impl ReceiptIdentity {
 /// A missing lookup is not historical nonexecution evidence. Recovery must
 /// never turn this into a new claim.
 pub fn recovery_missing() -> Value {
-    json!({"state":"delivery_unknown","executed":"unknown","error":"recovery_receipt_missing"})
+    recovery_unavailable("recovery_receipt_missing")
+}
+
+/// Failure to obtain original evidence cannot prove original nonexecution.
+pub fn recovery_unavailable(error: &str) -> Value {
+    json!({"state":"delivery_unknown","executed":"unknown","error":error})
 }
 
 pub fn receipt_write_failed(outcome: Value, error: &str) -> Value {
     json!({"state":"delivery_unknown","executed":"unknown","receipt_error":error,
         "error":"receipt_settlement_unconfirmed","replay_safe":false,"observed_outcome":outcome})
+}
+
+/// Validate current owner result envelopes, not work quiescence by inference.
+/// A valid protected outcome may still describe an uncertain original effect.
+/// Only a positively recognized eligible outcome can be pruned. Keep this
+/// classification identical on inspection, CAS replacement and retention.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptOutcome {
+    Protected,
+    Eligible,
+}
+
+fn current_receipt_outcome(
+    schema: &str,
+    v: &Value,
+    scoped: bool,
+    settled: bool,
+) -> Option<ReceiptOutcome> {
+    use ReceiptOutcome::{Eligible, Protected};
+    let obj = v.as_object()?;
+    let state = v["state"].as_str()?;
+    let text = |k: &str| v[k].as_str().is_some_and(|s| !s.is_empty());
+    let optional_text = |k: &str| obj.get(k).is_none_or(|x| x.is_null() || text(k));
+    let strings = |keys: &[&str]| keys.iter().all(|k| v[*k].is_string());
+    let booleans = |keys: &[&str]| keys.iter().all(|k| v[*k].is_boolean());
+    let unknown_execution = v["executed"] == "unknown";
+    // The outer receipt describes the current owner's settlement, not just
+    // an arbitrary outcome object with a familiar state string.
+    let expected_settlement = match schema {
+        "termux-mcp-shell-receipt" | "termux-orch-mcp-receipt" => Some(true),
+        "termux-codex-mcp-receipt" => Some(match state {
+            "ok" | "output_unavailable" => !matches!(
+                v["action"].as_str(),
+                Some("thread_compact" | "review_start")
+            ),
+            "settled" => true,
+            _ => false,
+        }),
+        "termux-chatgpt-mcp-receipt" => {
+            Some(matches!(state, "settled" | "stopped" | "failed" | "error"))
+        }
+        _ => None,
+    };
+    if expected_settlement.is_some_and(|expected| expected != settled) {
+        return None;
+    }
+    if obj
+        .get("executed")
+        .is_some_and(|x| !x.is_boolean() && x != "unknown")
+        || obj.get("quiescence").is_some_and(|x| !x.is_string())
+        || obj.get("replay_safe").is_some_and(|x| !x.is_boolean())
+    {
+        return None;
+    }
+    match schema {
+        "termux-mcp-shell-receipt" => match state {
+            "exited" | "timed_out"
+                if v["executed"] == true
+                    && v["pid"].as_u64().is_some_and(|n| n > 0)
+                    && v["duration_ms"].is_u64()
+                    && v["timed_out"] == (state == "timed_out")
+                    && ["exit_code", "signal"]
+                        .iter()
+                        .all(|k| obj.get(*k).is_some_and(|x| x.is_null() || x.is_i64()))
+                    && (v["exit_code"].is_i64() != v["signal"].is_i64())
+                    && strings(&["stdout", "stderr"])
+                    && booleans(&["stdout_truncated", "stderr_truncated"])
+                    && text("cwd")
+                    && ["stdout_base64", "stderr_base64"]
+                        .iter()
+                        .all(|k| obj.get(*k).is_none_or(Value::is_string))
+                    && ["stdout_text_truncated", "stderr_text_truncated"]
+                        .iter()
+                        .all(|k| obj.get(*k).is_none_or(Value::is_boolean)) =>
+            {
+                Some(Eligible)
+            }
+            "spawn_failed" if v["executed"] == false && text("error") => Some(Eligible),
+            "delivery_unknown" if (v["executed"] == true || unknown_execution) && text("error") => {
+                Some(Protected)
+            }
+            _ => None,
+        },
+        "termux-codex-mcp-receipt" => {
+            let turn = text("thread_id") && text("turn_id");
+            let poll = turn
+                && v["executed"] == true
+                && v["assistant_text"].is_string()
+                && v["assistant_text_truncated"].is_boolean()
+                && v["waited_ms"].is_u64();
+            let action = v["action"].as_str();
+            let extension = matches!(
+                action,
+                Some(
+                    "thread_fork"
+                        | "thread_archive"
+                        | "thread_unarchive"
+                        | "thread_rename"
+                        | "thread_compact"
+                        | "review_start"
+                        | "goal_clear"
+                )
+            );
+            match state {
+                "settled"
+                    if poll
+                        && matches!(
+                            v["turn_status"].as_str(),
+                            Some("completed" | "failed" | "interrupted")
+                        )
+                        && !obj.contains_key("poll_error") =>
+                {
+                    Some(Eligible)
+                }
+                "in_progress" if poll && v["turn_status"] == "inProgress" => Some(Protected),
+                "delivery_unknown"
+                    if (unknown_execution || (v["executed"] == true && turn))
+                        && optional_text("thread_id")
+                        && optional_text("turn_id")
+                        && (text("error")
+                            || (poll && v["turn_status"] == "unknown" && text("poll_error"))) =>
+                {
+                    Some(Protected)
+                }
+                "interrupted"
+                    if turn && v["executed"] == true && v["quiescence"] == "unverified" =>
+                {
+                    Some(Protected)
+                }
+                // Unit RPC replies may be null or empty objects. The action
+                // and presence of its actual result, not an invented executed
+                // field, distinguish these from an incomplete receipt.
+                "ok" if extension
+                    && obj.contains_key("data")
+                    && !unknown_execution
+                    && v["executed"] != false =>
+                {
+                    if matches!(action, Some("thread_compact" | "review_start"))
+                        || v["quiescence"] == "unverified"
+                    {
+                        Some(Protected)
+                    } else {
+                        Some(Eligible)
+                    }
+                }
+                "output_unavailable"
+                    if extension
+                        && unknown_execution
+                        && v["rpc_acknowledged"] == true
+                        && v["output_unavailable"] == true
+                        && text("error") =>
+                {
+                    Some(Protected)
+                }
+                _ => None,
+            }
+        }
+        "termux-chatgpt-mcp-receipt" => {
+            // Current admitted Provider outcomes carry exact origin identity.
+            // The bridge additionally verifies the original lane and route.
+            let id = |k: &str| {
+                v[k].as_str().is_some_and(|s| {
+                    !s.is_empty()
+                        && s.len() <= 256
+                        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
+            };
+            let nullable_id = |k: &str| obj.get(k).is_some_and(|x| x.is_null() || id(k));
+            let terminal = matches!(state, "settled" | "stopped" | "failed");
+            if matches!(
+                state,
+                "in_progress" | "unknown" | "settled" | "stopped" | "failed"
+            ) && v["executed"] != false
+                && obj.get("generating").is_none_or(Value::is_boolean)
+                && (!terminal || v["generating"] != true)
+                && [
+                    "lane_id",
+                    "account_id",
+                    "user_message_id",
+                    "parent_message_id",
+                ]
+                .iter()
+                .all(|k| id(k))
+                && nullable_id("project_id")
+                && nullable_id("chat_id")
+                && (!terminal || id("chat_id"))
+                && obj.get("assistant_text").is_none_or(Value::is_string)
+                && obj.get("output_unavailable").is_none_or(Value::is_boolean)
+                && (state != "settled"
+                    || v["assistant_text"].is_string()
+                    || v["output_unavailable"] == true)
+            {
+                Some(if terminal && !unknown_execution {
+                    Eligible
+                } else {
+                    Protected
+                })
+            } else if !scoped
+                && state == "error"
+                && v["http_status"]
+                    .as_u64()
+                    .is_some_and(|n| (400..600).contains(&n))
+            {
+                // Preserve the existing unscoped unconfirmed HTTP evidence;
+                // only the pre-existing original-owner proof may reconcile it.
+                Some(Protected)
+            } else {
+                None
+            }
+        }
+        "termux-orch-mcp-receipt" if text("work_id") => match state {
+            // Orch's receipt acknowledges its owner operation, not terminal
+            // Work/Participant state. Do not change the external owner ledger.
+            "ok" if (text("title") && text("tier"))
+                || (text("tier") && v["lead"].is_object())
+                || (v["front_generation"].is_u64() && text("front_chat_id"))
+                || (text("goal") && v["last_seq"].is_u64())
+                || text("work_state")
+                || v["participant"].is_object()
+                || v["wait_armed"].is_boolean()
+                || (text("report_action")
+                    && text("delivery_id")
+                    && v["pending_deliveries"].is_u64()) =>
+            {
+                Some(Eligible)
+            }
+            "pending"
+                if v["warnings"].is_array() || (v["participant"].is_object() && text("detail")) =>
+            {
+                Some(Protected)
+            }
+            "error" | "rejected" | "delivery_unknown" | "unknown"
+                if text("error") || text("detail") =>
+            {
+                Some(Protected)
+            }
+            _ => None,
+        },
+        #[cfg(test)]
+        "test-receipt" => match state {
+            "ok" => Some(Eligible),
+            "in_progress" | "delivery_unknown" => Some(Protected),
+            _ => None,
+        },
+        _ => None,
+    }
+    .map(|kind| {
+        if unknown_execution || v["quiescence"] == "unverified" {
+            Protected
+        } else {
+            kind
+        }
+    })
 }
 
 /// Bounded private (`0700`/`0600`, `O_NOFOLLOW`) `call_id` transport deduplication journal.
@@ -312,8 +570,17 @@ impl ReceiptStore {
         let nonce = record["claim_nonce"].as_str();
         if record["schema"] != self.schema
             || !matches!(record["state"].as_str(), Some("started" | "settled"))
-            || (record["state"] == "settled" && !record["outcome"].is_object())
-            || (record.get("outcome").is_some() && !record["outcome"].is_object())
+            || (record["state"] == "settled" && record.get("outcome").is_none())
+            || record.get("outcome").is_some_and(|outcome| {
+                current_receipt_outcome(
+                    &self.schema,
+                    outcome,
+                    scope.is_some(),
+                    record["state"] == "settled",
+                )
+                .is_none()
+            })
+            || (record.get("outcome").is_none() && record["executed"] != "unknown")
             || (record.get("scope").is_some() && scope.is_none_or(str::is_empty))
             || (record.get("claim_nonce").is_some()
                 && nonce.is_none_or(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit())))
@@ -457,13 +724,32 @@ impl ReceiptStore {
     /// claim must still be started, with no outcome; a stale claim cannot
     /// delete a replacement even if its payload and scope are identical.
     pub fn release_intent(&self, identity: &ReceiptIdentity) -> Result<(), &'static str> {
+        self.release_intent_matching(identity, None)
+    }
+
+    /// The same zero-submission proof is required for a pre-dispatch target
+    /// checkpoint. Compare its exact value under the acquired-claim CAS;
+    /// neither an ACK nor a later observer's outcome can be released this way.
+    pub fn release_intent_matching(
+        &self,
+        identity: &ReceiptIdentity,
+        checkpoint: Option<&Value>,
+    ) -> Result<(), &'static str> {
         let path = &identity.path;
         let _lock = Self::lock_parent(path)?;
         let current = self.read_record(path)?.ok_or("receipt_original_missing")?;
         if identity.claim_nonce.is_none()
             || self.identity_from_record(path, &current).as_ref() != Some(identity)
             || current["state"] != "started"
-            || current.get("outcome").is_some()
+            || current.get("outcome") != checkpoint
+            || checkpoint.is_some_and(|v| {
+                self.schema != "termux-codex-mcp-receipt"
+                    || v["state"] != "delivery_unknown"
+                    || v["executed"] != "unknown"
+                    || v["error"] != "original_effect_unsettled_check_before_new_call"
+                    || !v["thread_id"].as_str().is_some_and(|id| !id.is_empty())
+                    || v.get("turn_id").is_some()
+            })
         {
             return Err("receipt_original_changed");
         }
@@ -518,7 +804,9 @@ impl ReceiptStore {
         let Some((outcome, terminal)) = update(current.get("outcome")) else {
             return Ok(None);
         };
-        if !outcome.is_object() {
+        if current_receipt_outcome(&self.schema, &outcome, identity.scope().is_some(), terminal)
+            .is_none()
+        {
             return Err("receipt_invalid");
         }
         let mut complete = json!({
@@ -615,13 +903,12 @@ impl ReceiptStore {
             if let Ok(Some(record)) = self.read_record(&path) {
                 if self.identity_from_record(&path, &record).is_some()
                     && record["state"] == "settled"
-                    // A record label is not proof of terminal work or a
-                    // known transport outcome. Preserve necessary uncertainty
-                    // even if an existing writer marked it settled.
-                    && !matches!(record["outcome"]["state"].as_str(),
-                        Some("in_progress" | "delivery_unknown" | "unknown" | "running" | "pending" | "started"))
-                    && record["outcome"]["executed"] != "unknown"
-                    && record["outcome"]["quiescence"] != "unverified"
+                    && current_receipt_outcome(
+                        &self.schema,
+                        &record["outcome"],
+                        record["scope"].is_string(),
+                        true,
+                    ) == Some(ReceiptOutcome::Eligible)
                     && eligible(&record)
                 {
                     if let Ok(meta) = entry.metadata() {
@@ -656,7 +943,7 @@ impl ReceiptStore {
     fn read_record(&self, path: &Path) -> Result<Option<Value>, &'static str> {
         let file = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
         {
             Ok(v) => v,
@@ -1771,6 +2058,121 @@ mod tests {
         );
         store.commit(&new, "fp", &first).unwrap();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn current_owner_outcome_validation_preserves_invalid_evidence() {
+        let fixtures = [
+            (
+                "termux-mcp-shell-receipt",
+                json!({"state":"spawn_failed","executed":false,"error":"termux_shell_spawn_failed"}),
+            ),
+            (
+                "termux-codex-mcp-receipt",
+                json!({"state":"ok","action":"thread_rename","data":{}}),
+            ),
+            (
+                "termux-chatgpt-mcp-receipt",
+                json!({"state":"settled","lane_id":"lane","account_id":"acct","project_id":null,"chat_id":"chat","user_message_id":"user","parent_message_id":"parent","assistant_text":"ok","generating":false}),
+            ),
+            (
+                "termux-orch-mcp-receipt",
+                json!({"state":"ok","work_id":"work","work_state":"running"}),
+            ),
+        ];
+        for (schema, valid) in fixtures {
+            let dir = tmp_dir(schema);
+            let store = ReceiptStore::open(dir.clone(), schema, "conflict").unwrap();
+            let ReceiptClaim::Acquired(key) =
+                store.claim_scoped("bad", "fp", &["fp"], Some("scope"))
+            else {
+                panic!("claim")
+            };
+            assert_eq!(store.commit(&key, "fp", &json!({})), Err("receipt_invalid"));
+            store.commit(&key, "fp", &valid).unwrap();
+            let path = store.receipt_path("bad");
+            let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            record["state"] = json!("started");
+            let contradictory = serde_json::to_vec(&record).unwrap();
+            fs::write(&path, &contradictory).unwrap();
+            assert_eq!(
+                store.recover_exact("bad", "fp", Some("scope"))["state"],
+                "delivery_unknown",
+                "{schema}"
+            );
+            assert!(store.commit(&key, "fp", &valid).is_err());
+            store.prune_settled(0);
+            assert_eq!(fs::read(&path).unwrap(), contradictory);
+            record["state"] = json!("settled");
+            for invalid in [
+                json!({}),
+                json!({"state":valid["state"]}),
+                json!({"state":"not-a-current-outcome"}),
+            ] {
+                record["outcome"] = invalid;
+                let bytes = serde_json::to_vec(&record).unwrap();
+                fs::write(&path, &bytes).unwrap();
+                assert_eq!(
+                    store.recover_exact("bad", "fp", Some("scope"))["state"],
+                    "delivery_unknown",
+                    "{schema}"
+                );
+                assert!(
+                    matches!(store.claim_scoped("bad", "fp", &["fp"], Some("scope")), ReceiptClaim::Existing(v) if v["state"] == "delivery_unknown")
+                );
+                assert!(store.commit(&key, "fp", &valid).is_err());
+                let ReceiptClaim::Acquired(other) =
+                    store.claim_scoped("good", "fp", &["fp"], Some("scope"))
+                else {
+                    panic!("claim good")
+                };
+                store.commit(&other, "fp", &valid).unwrap();
+                store.prune_settled(0);
+                assert!(!store.receipt_path("good").exists(), "{schema}");
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn codex_pre_dispatch_checkpoint_release_is_exact_and_never_releases_ack() {
+        let dir = tmp_dir("codex-checkpoint");
+        let store =
+            ReceiptStore::open(dir.clone(), "termux-codex-mcp-receipt", "conflict").unwrap();
+        let ReceiptClaim::Acquired(key) = store.claim_scoped("turn", "fp", &["fp"], Some("scope"))
+        else {
+            panic!("claim")
+        };
+        let checkpoint = json!({"state":"delivery_unknown","executed":"unknown","thread_id":"t","error":"original_effect_unsettled_check_before_new_call"});
+        store
+            .update_started(&key, |_| Some((checkpoint.clone(), false)))
+            .unwrap();
+        assert!(store.release_intent(&key).is_err());
+        assert!(store.release_intent_matching(&key, Some(&json!({"state":"delivery_unknown","executed":"unknown","thread_id":"other","error":"original_effect_unsettled_check_before_new_call"}))).is_err());
+        store
+            .release_intent_matching(&key, Some(&checkpoint))
+            .unwrap();
+        let ReceiptClaim::Acquired(new) = store.claim_scoped("turn", "fp", &["fp"], Some("scope"))
+        else {
+            panic!("reclaim")
+        };
+        assert!(store
+            .update_started(&key, |_| Some((checkpoint.clone(), false)))
+            .is_err());
+        assert!(store
+            .release_intent_matching(&key, Some(&checkpoint))
+            .is_err());
+        let ack = json!({"state":"delivery_unknown","executed":true,"thread_id":"t","turn_id":"u","error":"original_effect_unsettled_check_before_new_call"});
+        store
+            .update_started(&new, |_| Some((ack.clone(), false)))
+            .unwrap();
+        assert!(store.release_intent_matching(&new, Some(&ack)).is_err());
+        assert_eq!(
+            store.recover_exact("turn", "fp", Some("scope"))["turn_id"],
+            "u"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

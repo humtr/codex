@@ -375,7 +375,16 @@ fn fit_outcome_for_receipt(outcome: &mut Value, raw_out: &[u8], raw_err: &[u8]) 
     }
 }
 
+#[cfg(test)]
 pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
+    execute_with_routes(Ok(receipt_root), Ok(shell), args)
+}
+
+fn execute_with_routes(
+    receipt_root: Result<&Path, &'static str>,
+    shell: Result<&Path, &'static str>,
+    args: &Value,
+) -> Value {
     if !args.as_object().is_some_and(|v| {
         v.keys().all(|k| {
             matches!(
@@ -399,15 +408,12 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
         Some(v) if !v.trim().is_empty() && v.len() <= MAX_COMMAND_BYTES && !v.contains('\0') => v,
         _ => return fail("termux_command_invalid"),
     };
-    let cwd = match args.get("cwd") {
-        Some(Value::String(v)) if Path::new(v).is_absolute() && !v.contains('\0') => {
-            PathBuf::from(v)
+    let unavailable = |error| {
+        if recovery {
+            mcp_kit::recovery_unavailable(error)
+        } else {
+            fail(error)
         }
-        None => match env::var_os("HOME").filter(|v| !v.is_empty()) {
-            Some(v) => PathBuf::from(v),
-            None => return fail("termux_home_unavailable"),
-        },
-        _ => return fail("termux_cwd_invalid"),
     };
     let timeout_ms = match args.get("timeout_ms") {
         None => DEFAULT_TIMEOUT_MS,
@@ -416,14 +422,34 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
             _ => return fail("termux_timeout_invalid"),
         },
     };
-
+    let cwd = match args.get("cwd") {
+        Some(Value::String(v)) if Path::new(v).is_absolute() && !v.contains('\0') => {
+            PathBuf::from(v)
+        }
+        None => match env::var_os("HOME").filter(|v| !v.is_empty()) {
+            Some(v) => PathBuf::from(v),
+            None => return unavailable("termux_home_unavailable"),
+        },
+        _ => return fail("termux_cwd_invalid"),
+    };
+    let Some(resolved_cwd) = cwd.to_str().filter(|_| cwd.is_absolute()) else {
+        return if args.get("cwd").is_none() {
+            unavailable("termux_home_unavailable")
+        } else {
+            fail("termux_cwd_invalid")
+        };
+    };
+    let receipt_root = match receipt_root {
+        Ok(root) => root,
+        Err(err) => return unavailable(err),
+    };
     let store = match ReceiptStore::open(
         receipt_root.to_path_buf(),
         RECEIPT_SCHEMA,
         "termux_call_id_payload_conflict",
     ) {
         Ok(s) => s,
-        Err(err) => return fail(err),
+        Err(err) => return unavailable(err),
     };
 
     let primary_fp = sha256_hex(
@@ -437,9 +463,6 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
         .as_bytes(),
     );
 
-    let Some(resolved_cwd) = cwd.to_str().filter(|_| cwd.is_absolute()) else {
-        return fail("termux_cwd_invalid");
-    };
     // Preserve the resolved scope even if the original directory has vanished.
     let scope = sha256_hex(json!(["termux-shell", resolved_cwd]).to_string().as_bytes());
     if recovery {
@@ -452,6 +475,10 @@ pub fn execute_with(receipt_root: &Path, shell: &Path, args: &Value) -> Value {
     if !cwd.is_dir() {
         return fail("termux_cwd_not_found");
     }
+    let shell = match shell {
+        Ok(shell) => shell,
+        Err(err) => return fail(err),
+    };
     let receipt_path = match store.claim_scoped(call_id, &primary_fp, &[&primary_fp], Some(&scope))
     {
         ReceiptClaim::Acquired(p) => p,
@@ -501,10 +528,11 @@ impl McpHandler for TermuxShellServer {
                 Some(p) => Ok(p.clone()),
                 None => default_shell_path(),
             };
-            match (root_res, shell_res) {
-                (Ok(root), Ok(shell)) => execute_with(&root, &shell, arguments),
-                (Err(e), _) | (_, Err(e)) => fail(e),
-            }
+            execute_with_routes(
+                root_res.as_deref().map_err(|e| *e),
+                shell_res.as_deref().map_err(|e| *e),
+                arguments,
+            )
         };
         let is_error = matches!(
             result["state"].as_str(),
@@ -660,6 +688,32 @@ mod tests {
             "termux_call_id_payload_conflict"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unavailable_original_store_and_shell_do_not_assert_nonexecution() {
+        let root = fixture();
+        let receipts = root.join("receipts");
+        let hidden = root.join("hidden");
+        let mut args = json!({"intent":"fresh","call_id":"original","command":"printf x >> effect","cwd":root});
+        assert_eq!(execute_with(&receipts, &sh(), &args)["exit_code"], 0);
+        args["intent"] = json!("recovery");
+        let replay =
+            execute_with_routes(Ok(&receipts), Err("termux_shell_binary_unavailable"), &args);
+        assert_eq!(replay["replayed_from_receipt"], true);
+        fs::rename(&receipts, &hidden).unwrap();
+        fs::write(&receipts, b"unavailable").unwrap();
+        let unknown = execute_with(&receipts, &sh(), &args);
+        assert_eq!(unknown["state"], "delivery_unknown");
+        assert_eq!(unknown["executed"], "unknown");
+        fs::remove_file(&receipts).unwrap();
+        fs::rename(&hidden, &receipts).unwrap();
+        assert_eq!(
+            execute_with(&receipts, &sh(), &args)["replayed_from_receipt"],
+            true
+        );
+        assert_eq!(fs::read(root.join("effect")).unwrap(), b"x");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

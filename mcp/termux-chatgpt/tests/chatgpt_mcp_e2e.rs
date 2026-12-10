@@ -603,7 +603,7 @@ fn legacy_settlement_requires_original_proof_before_replay_or_pruning() {
             panic!("fresh fixture receipt was not acquired");
         };
         store
-            .commit(&path, id, &json!({"state":"settled"}))
+            .commit(&path, id, &json!({"state":"settled","lane_id":format!("fixture-{id}"),"account_id":"fixture-account","project_id":null,"chat_id":"fixture-chat","user_message_id":"fixture-user","parent_message_id":"fixture-parent","assistant_text":"fixture","generating":false}))
             .unwrap();
     }
     store.prune_scoped_settled(1);
@@ -868,6 +868,25 @@ fn explicit_profile_and_pagination_pin_keep_the_original_receipt_route() {
     for r in &replies {
         assert_eq!(tool_payload(r).0["replayed_from_receipt"], true);
     }
+    let observe = call(
+        20,
+        "chatgpt_send",
+        json!({"action":"observe","call_id":"original"}),
+    );
+    let hidden = home.join("hidden-receipts");
+    fs::rename(&receipts, &hidden).unwrap();
+    fs::write(&receipts, b"unavailable").unwrap();
+    let unavailable = tool_payload(&execute(&[observe.clone()])[0]).0;
+    assert_eq!(unavailable["state"], "delivery_unknown");
+    assert_eq!(unavailable["executed"], "unknown");
+    fs::remove_file(&receipts).unwrap();
+    fs::rename(&hidden, &receipts).unwrap();
+    let hidden_config = config.with_extension("hidden");
+    fs::rename(&config, &hidden_config).unwrap();
+    let unavailable = tool_payload(&execute(&[observe])[0]).0;
+    assert_eq!(unavailable["state"], "delivery_unknown");
+    assert_eq!(unavailable["executed"], "unknown");
+    fs::rename(&hidden_config, &config).unwrap();
     write_config(&a, &default_token);
     let replies = execute(&[call(
         9,

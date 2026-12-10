@@ -570,6 +570,77 @@ fn reject_payload(code: &str, detail: impl Into<String>) -> (Value, bool) {
     )
 }
 
+fn effect_profile_home(
+    home: &Path,
+    profile: Option<&str>,
+    recovery: bool,
+) -> Result<PathBuf, (Value, bool)> {
+    if let Some(name) = profile {
+        validate_profile_name(name).map_err(|e| reject_payload("codex_profile_invalid", e))?;
+    }
+    resolve_codex_home(home, profile)
+        .map(|(_, path)| path)
+        .map_err(|e| {
+            if recovery {
+                let mut unknown = mcp_kit::recovery_unavailable("codex_profile_invalid");
+                unknown["detail"] = json!(e);
+                (unknown, true)
+            } else {
+                reject_payload("codex_profile_invalid", e)
+            }
+        })
+}
+
+fn turn_anchor(thread_id: &str, turn_id: Option<&str>, acknowledged: bool) -> Value {
+    let mut outcome = json!({"state":"delivery_unknown", "executed":if acknowledged { json!(true) } else { json!("unknown") },
+        "thread_id":thread_id, "error":"original_effect_unsettled_check_before_new_call", "replay_safe":true});
+    if let Some(turn_id) = turn_id {
+        outcome["turn_id"] = json!(turn_id);
+    }
+    outcome
+}
+
+/// Checkpoint only exact anchors observed at the existing owner boundary.
+/// Do not issue a subsequent effect or poll if the acquired receipt changed
+/// or could not be made durable. An authoritative settled result wins.
+fn retain_turn_anchor(
+    store: &ReceiptStore,
+    key: &mcp_kit::ReceiptIdentity,
+    anchor: &Value,
+) -> Result<(), Value> {
+    let saved = store.update_started(key, |current| {
+        let agrees = current.is_none_or(|v| {
+            v["thread_id"] == anchor["thread_id"]
+                && (v.get("turn_id").is_none() || v["turn_id"] == anchor["turn_id"])
+                && (v["executed"] != true || anchor["executed"] == true)
+        });
+        agrees.then(|| (anchor.clone(), false))
+    });
+    match saved {
+        Ok(Some(value)) if value == *anchor => Ok(()),
+        Ok(Some(authoritative)) => Err(authoritative),
+        result => {
+            let mut failure = mcp_kit::receipt_write_failed(
+                anchor.clone(),
+                result.err().unwrap_or("receipt_original_changed"),
+            );
+            failure["thread_id"] = anchor["thread_id"].clone();
+            if let Some(turn) = anchor.get("turn_id") {
+                failure["turn_id"] = turn.clone();
+            }
+            Err(failure)
+        }
+    }
+}
+
+fn anchor_failure_result(outcome: Value) -> (Value, bool) {
+    let is_error = matches!(
+        outcome["state"].as_str(),
+        Some("error" | "rejected" | "delivery_unknown" | "output_unavailable")
+    );
+    (outcome, is_error)
+}
+
 #[derive(Clone)]
 pub struct CodexMcpServer {
     home: PathBuf,
@@ -1124,9 +1195,9 @@ impl CodexMcpServer {
             Err(e) => return reject_payload("codex_wait_ms_invalid", e),
         };
 
-        let (_, codex_home) = match resolve_codex_home(&self.home, profile) {
+        let codex_home = match effect_profile_home(&self.home, profile, recovery) {
             Ok(v) => v,
-            Err(e) => return reject_payload("codex_profile_invalid", e),
+            Err(e) => return e,
         };
 
         let store = match ReceiptStore::open(
@@ -1135,6 +1206,7 @@ impl CodexMcpServer {
             "codex_call_id_payload_conflict",
         ) {
             Ok(s) => s,
+            Err(e) if recovery => return (mcp_kit::recovery_unavailable(e), true),
             Err(e) => return reject_payload(e, "receipt store unavailable"),
         };
         let mut fp_items = vec![
@@ -1158,7 +1230,11 @@ impl CodexMcpServer {
 
         // 1) Inspect existing receipt first so replays/conflicts succeed even if daemon is down.
         let Some(scope_path) = codex_home.to_str() else {
-            return reject_payload("codex_profile_invalid", "profile path must be UTF-8");
+            return if recovery {
+                (mcp_kit::recovery_unavailable("codex_profile_invalid"), true)
+            } else {
+                reject_payload("codex_profile_invalid", "profile path must be UTF-8")
+            };
         };
         let scope = sha256_hex(json!(["termux-codex", scope_path]).to_string().as_bytes());
         if recovery {
@@ -1267,6 +1343,23 @@ impl CodexMcpServer {
             }
         };
 
+        // Caller-supplied existing thread and resolved control targets are
+        // known before mutation. A new thread is checkpointed by before_turn.
+        let initial_anchor = thread_id_arg.map(|tid| {
+            turn_anchor(
+                tid,
+                resolved_steer_id
+                    .as_deref()
+                    .or(resolved_interrupt_id.as_deref()),
+                false,
+            )
+        });
+        if let Some(anchor) = &initial_anchor {
+            if let Err(failure) = retain_turn_anchor(&store, &receipt_path, anchor) {
+                client.close();
+                return anchor_failure_result(failure);
+            }
+        }
         let mut outcome = match action {
             "start" => {
                 let default_cwd = self.home.display().to_string();
@@ -1281,13 +1374,36 @@ impl CodexMcpServer {
                     approval_policy: approval_policy_arg,
                     config: None,
                 };
-                match client.dispatch_turn(&req, |_| Ok(())) {
-                    Ok(dispatched) => Self::poll_turn_completion(
-                        &mut client,
-                        &dispatched.thread_id,
-                        &dispatched.turn_id,
-                        wait_ms,
-                    ),
+                let mut checkpoint_failure = None;
+                let dispatched = client.dispatch_turn(&req, |tid| {
+                    match retain_turn_anchor(&store, &receipt_path, &turn_anchor(tid, None, false))
+                    {
+                        Ok(()) => Ok(()),
+                        Err(failure) => {
+                            checkpoint_failure = Some(failure);
+                            Err("original thread receipt checkpoint unconfirmed".to_owned())
+                        }
+                    }
+                });
+                if let Some(failure) = checkpoint_failure {
+                    client.close();
+                    return anchor_failure_result(failure);
+                }
+                match dispatched {
+                    Ok(dispatched) => {
+                        let anchor =
+                            turn_anchor(&dispatched.thread_id, Some(&dispatched.turn_id), true);
+                        if let Err(failure) = retain_turn_anchor(&store, &receipt_path, &anchor) {
+                            client.close();
+                            return anchor_failure_result(failure);
+                        }
+                        Self::poll_turn_completion(
+                            &mut client,
+                            &dispatched.thread_id,
+                            &dispatched.turn_id,
+                            wait_ms,
+                        )
+                    }
                     Err(codex_daemon_client::DispatchTurnError::PreDispatch { code, detail }) => {
                         if matches!(
                             code,
@@ -1295,7 +1411,9 @@ impl CodexMcpServer {
                         ) {
                             client.close();
                             let out = json!({"state":"error","executed":false,"error":code,"detail":detail});
-                            return match store.release_intent(&receipt_path) {
+                            return match store
+                                .release_intent_matching(&receipt_path, initial_anchor.as_ref())
+                            {
                                 Ok(()) => (out, true),
                                 Err(err) => (mcp_kit::receipt_write_failed(out, err), true),
                             };
@@ -1344,6 +1462,14 @@ impl CodexMcpServer {
                     }),
                 ) {
                     Ok(_) => {
+                        if let Err(failure) = retain_turn_anchor(
+                            &store,
+                            &receipt_path,
+                            &turn_anchor(tid, Some(&expected_turn_id), true),
+                        ) {
+                            client.close();
+                            return anchor_failure_result(failure);
+                        }
                         Self::poll_turn_completion(&mut client, tid, &expected_turn_id, wait_ms)
                     }
                     Err(err) => json!({"state":"delivery_unknown","executed":"unknown",
@@ -1445,11 +1571,6 @@ impl CodexMcpServer {
                     .validation_error(action, "arguments must be a JSON object"),
                 true,
             );
-        };
-
-        let (_, codex_home) = match resolve_codex_home(&self.home, profile) {
-            Ok(v) => v,
-            Err(e) => return reject_payload("codex_profile_invalid", e),
         };
 
         // Strictly validate keys, types, enums, and bounds BEFORE opening daemon RPC!
@@ -1626,7 +1747,7 @@ impl CodexMcpServer {
         };
 
         let effect = extension_mutates(action);
-        let receipt = if effect {
+        let intent = if effect {
             let call_id = match validate_call_id(args) {
                 Ok(id) => id,
                 Err(_) => {
@@ -1646,16 +1767,37 @@ impl CodexMcpServer {
                     )
                 }
             };
+            Some((call_id, recovery))
+        } else {
+            if obj.contains_key("call_id") || obj.contains_key("intent") {
+                return reject_payload(
+                    "codex_read_only_no_receipt",
+                    "read-only extension does not accept call_id or intent",
+                );
+            }
+            None
+        };
+        let recovery = intent.is_some_and(|(_, recovery)| recovery);
+        let codex_home = match effect_profile_home(&self.home, profile, recovery) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let receipt = if let Some((call_id, recovery)) = intent {
             let store = match ReceiptStore::open(
                 self.receipt_root.clone(),
                 RECEIPT_SCHEMA,
                 "codex_call_id_payload_conflict",
             ) {
                 Ok(store) => store,
+                Err(e) if recovery => return (mcp_kit::recovery_unavailable(e), true),
                 Err(e) => return reject_payload(e, "receipt store unavailable"),
             };
             let Some(scope_path) = codex_home.to_str() else {
-                return reject_payload("codex_profile_invalid", "profile path must be UTF-8");
+                return if recovery {
+                    (mcp_kit::recovery_unavailable("codex_profile_invalid"), true)
+                } else {
+                    reject_payload("codex_profile_invalid", "profile path must be UTF-8")
+                };
             };
             let scope = sha256_hex(json!(["termux-codex", scope_path]).to_string().as_bytes());
             let fp = sha256_hex(
@@ -1690,12 +1832,6 @@ impl CodexMcpServer {
             }
             Some((store, call_id, fp, scope))
         } else {
-            if obj.contains_key("call_id") || obj.contains_key("intent") {
-                return reject_payload(
-                    "codex_read_only_no_receipt",
-                    "read-only extension does not accept call_id or intent",
-                );
-            }
             None
         };
 
@@ -1728,6 +1864,7 @@ impl CodexMcpServer {
         } else {
             None
         };
+        let target_thread = rpc_params["threadId"].as_str().map(str::to_owned);
         let (mut result, mut is_err) = match client.call(rpc_method, rpc_params) {
             Ok(data) => (json!({"state":"ok","action":action,"data":data}), false),
             Err(err) if effect => (
@@ -1746,9 +1883,29 @@ impl CodexMcpServer {
             }
             // Oversized result is unavailable, not permission to repeat.
             if !is_err && result.to_string().len() > MAX_READ_RESPONSE_BYTES {
-                result = json!({"state":"output_unavailable","action":action,
+                let mut projection = json!({"state":"output_unavailable","action":action,
                     "rpc_acknowledged":true,"executed":"unknown","output_unavailable":true,
                     "error":"codex_response_too_large","replay_safe":true});
+                if let Some(target) = &target_thread {
+                    projection["target_thread_id"] = json!(target);
+                }
+                if let Some(thread) = result["data"]["thread"]["id"]
+                    .as_str()
+                    .or_else(|| result["data"]["reviewThreadId"].as_str())
+                    .filter(|v| !v.is_empty())
+                {
+                    projection["thread_id"] = json!(thread);
+                }
+                if let Some(turn) = result["data"]["turn"]["id"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                {
+                    projection["turn_id"] = json!(turn);
+                }
+                if !terminal {
+                    projection["quiescence"] = json!("unverified");
+                }
+                result = projection;
             }
             let saved = if terminal {
                 store.commit(&key, &fp, &result).map(Some)
