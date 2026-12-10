@@ -7424,3 +7424,38 @@ test("R3 utility quoted history preserves native roles, parts, anchor and one st
   assert.equal(request.messages[3].metadata.is_visually_hidden_from_conversation,true);
   assert.equal(result.user_message_id,"u2");
 });
+
+test("Provider transport counts distinguish observed 429, native failure and local Retry-After without replay", async () => {
+  let now = 100000;
+  const reads = [], chatPath = "/backend-api/conversation/counter-fixture";
+  const env = createMockEnv({electron:true, now:()=>now,
+    nativeIdentity:()=>({id:"acc",userId:"display"}), nativeGuard:()=>"acc",
+    afterBackendCall:url=>reads.push(url), apiMap:{
+      ["GET "+chatPath]:{status:429,headers:{"Retry-After":"3"},body:{error:"fixture"}},
+    }, completionBehavior(args) {
+      args.onError({responseStatus:429,message:"fixture",responseHeaders:{"Retry-After":"7"}});
+      return {streamRequestId:"fixture-stream"};
+    }});
+  const counts = async () => {
+    const {transport_counts:c} = await env.driver.status({account_only:true});
+    assert.ok(c, "transport counts are required at the existing status boundary");
+    return [c.rest_fetch_calls,c.rest_status_429,c.native_start_calls,c.native_status_429_events];
+  };
+  assert.deepEqual(await counts(), [0,0,0,0]);
+  const read = () => env.driver.readChat({chat_id:"counter-fixture",expected_account_id:"acc"});
+  assert.equal((await read()).error,"backend_http_429");
+  assert.deepEqual(await counts(), [1,1,0,0]); // one observed transport status
+  now += 2999;
+  assert.equal((await read()).retry_after,"1");
+  assert.deepEqual(await counts(), [1,1,0,0]); // same public 429; no request at all
+  assert.deepEqual(reads,[chatPath]);
+  now += 1;
+  const send = lane_id=>env.driver.sendMessage({lane_id,expected_account_id:"acc",model:"fixture-thinking",prompt:"fixture",push_events:true});
+  const native = await send("native");
+  assert.equal(native.retry_after,"7");
+  assert.deepEqual(await counts(), [1,1,1,1]);
+  const held = await send("held");
+  assert.equal(held.state,"rejected");
+  assert.deepEqual(await counts(), [1,1,1,1]);
+  assert.equal(env.startCalls.length,1);
+});

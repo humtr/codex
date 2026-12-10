@@ -101,7 +101,12 @@
     }
   }
 
+  // Renderer-lifetime observations at actual call boundaries. AppHost or browser
+  // responses and native stream callbacks are not proof of upstream HTTP or inference.
+  const transportCounts = {rest_fetch_calls:0, rest_status_429:0, native_start_calls:0, native_status_429_events:0};
+
   function responseEvidence(status, headers, operation, failed = status < 200 || status >= 300) {
+    if (status === 429) transportCounts.rest_status_429++;
     const received_at = Date.now();
     const headerSource = !Array.isArray(headers) && typeof headers?.entries === "function"
       ? Array.from(headers.entries()) : headers;
@@ -164,6 +169,7 @@
       else if (monotonicNow() >= endAt) throw fetchTimeout("app_host_fetch_timeout");
       if (cancelled?.()) return cancelledRead();
       requestId = id;
+      transportCounts.rest_fetch_calls++;
       request = service.fetch(requestId, init);
       result = await withDeadline(request, "app_host_fetch_timeout");
       if (result && typeof result === "object" && "response" in result) {
@@ -518,6 +524,7 @@
       try {
         operation?.dispatch();
         if (cancelled?.()) return cancelledRead();
+        transportCounts.rest_fetch_calls++;
         const resp = await fetch(`${apiBase}${path}`, {
           credentials: "include",
           headers: {
@@ -1486,6 +1493,7 @@
       completion_ready: completionReady,
       pinned_send: true,
       rate_limiter: { read: readBudget.status(), send: sendBudget.status() },
+      transport_counts: { ...transportCounts },
       onboarding_visible: onboarding,
       account,
       active_chat_id: (primaryTurn && primaryTurn.chatId) || currentChatIdFromUrl(),
@@ -2656,6 +2664,7 @@
     const stopBeforeDispatch = () => turn.state === "rejected";
     const transportFailure = (err) => {
       if (isTerminalTurn(turn) || turn.error?.code === "native_chat_changed") return;
+      if (err?.responseStatus === 429) transportCounts.native_status_429_events++;
       const code = err?.errorCode || (err?.responseStatus ? `backend_http_${err.responseStatus}` : "completion_stream_error");
       const retry_after = noteRetryAfter(err, err?.responseStatus === 429 || code === "backend_http_429");
       if (policyError(turn.error?.code) || (turn.state === "unknown" && turn.error && !err?.errorCode && !err?.responseStatus)) return;
@@ -2676,6 +2685,7 @@
           retry_after: String(remainingRetryAfterSecs()) });
       }
       turn.dispatched = true;
+      transportCounts.native_start_calls++;
       const start = client.startCompletionStream({
         request: requestPayload,
         expectedAccountId: dispatchAccountId,
@@ -2714,6 +2724,7 @@
         onRecoverableError: err => {
           if (isTerminalTurn(turn)) return;
           activity();
+          if (err?.responseStatus === 429) transportCounts.native_status_429_events++;
           noteRetryAfter(err, err?.responseStatus === 429);
         },
         // These are native transport observations, including recoverable
