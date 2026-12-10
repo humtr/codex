@@ -290,10 +290,14 @@ fn stop_switch_source(paths: &ExtPaths, source: &ProfileTarget) -> Result<(), St
     Ok(())
 }
 
-fn resume_arguments(thread_id: Option<&str>) -> Vec<OsString> {
-    thread_id
-        .map(|id| vec![OsString::from("resume"), OsString::from(id)])
-        .unwrap_or_default()
+fn recover_original_thread(thread_id: Option<&str>, reason: &str) -> Result<Vec<OsString>, String> {
+    let id = thread_id
+        .filter(|id| crate::looks_like_uuid(id))
+        .ok_or_else(|| {
+            format!("switch aborted: {reason}; original thread UUID is unknown, not relaunching")
+        })?;
+    eprintln!("codex-ext: switch aborted: {reason}; resuming original thread {id}");
+    Ok(vec![OsString::from("resume"), OsString::from(id)])
 }
 
 fn terminate_child_gracefully(child: &mut Child, timeout: Duration) {
@@ -411,7 +415,8 @@ pub fn run_launcher(
             paths,
             current_provider.as_deref(),
         );
-        cmd.args(&next_args);
+        // Launch arguments are one-shot; a failed handoff cannot resend them.
+        cmd.args(next_args);
         // SAFETY: signal() with SIG_DFL is async-signal-safe in pre_exec.
         unsafe {
             cmd.pre_exec(|| {
@@ -499,49 +504,43 @@ pub fn run_launcher(
                 let new_target = match resolve_profile(paths, &ticket.target) {
                     Ok(t) => t,
                     Err(err) => {
-                        eprintln!("codex-ext: switch aborted: {err}");
-                        if let Some(id) = ticket.thread_id.as_deref() {
-                            next_args = resume_arguments(Some(id));
-                        }
+                        next_args = recover_original_thread(ticket.thread_id.as_deref(), &err)?;
                         continue;
                     }
                 };
                 let old_home = current_target.codex_home(paths);
-                let (daemon_running, busy, auto_tid, auto_prov) = match inspect_daemon_for_switch(
-                    paths, &old_home, &cwd, None,
-                ) {
-                    DaemonProbe::NotRunning => (false, Vec::new(), None, None),
-                    DaemonProbe::Ready {
-                        busy,
-                        auto_thread_id,
-                        auto_thread_provider,
-                    } => (true, busy, auto_thread_id, auto_thread_provider),
-                    DaemonProbe::Error(err) => {
-                        eprintln!(
-                                "codex-ext: switch aborted: cannot verify daemon state ({err}). Reopening profile '{}'.",
-                                current_target.name()
-                            );
-                        if let Some(id) = ticket.thread_id.as_deref() {
-                            next_args = resume_arguments(Some(id));
+                let (daemon_running, busy, auto_tid, auto_prov) =
+                    match inspect_daemon_for_switch(paths, &old_home, &cwd, None) {
+                        DaemonProbe::NotRunning => (false, Vec::new(), None, None),
+                        DaemonProbe::Ready {
+                            busy,
+                            auto_thread_id,
+                            auto_thread_provider,
+                        } => (true, busy, auto_thread_id, auto_thread_provider),
+                        DaemonProbe::Error(err) => {
+                            next_args = recover_original_thread(
+                                ticket.thread_id.as_deref(),
+                                &format!("cannot verify daemon state ({err})"),
+                            )?;
+                            continue;
                         }
-                        continue;
-                    }
-                };
+                    };
                 let allow_auto_tid = current_provider.is_none()
                     && is_openai_compatible_provider(auto_prov.as_deref());
-                let tid = ticket
-                    .thread_id
-                    .or(if allow_auto_tid { auto_tid } else { None });
+                let tid = ticket.thread_id.as_deref().or(if allow_auto_tid {
+                    auto_tid.as_deref()
+                } else {
+                    None
+                });
                 if !busy.is_empty() {
-                    eprintln!(
-                        "codex-ext: switch aborted: {} active conversations on '{}'. Reopening the original profile.",
-                        busy.len(),
-                        current_target.name(),
-                    );
-                    next_args = match tid {
-                        Some(ref id) => vec![OsString::from("resume"), OsString::from(id)],
-                        None => Vec::new(),
-                    };
+                    next_args = recover_original_thread(
+                        ticket.thread_id.as_deref(),
+                        &format!(
+                            "{} active conversations on '{}'",
+                            busy.len(),
+                            current_target.name()
+                        ),
+                    )?;
                     continue;
                 }
 
@@ -554,24 +553,22 @@ pub fn run_launcher(
                         ));
                     }
                 }
-                if let Some(ref id) = tid {
+                if let Some(id) = tid {
                     match wait_writer_lock_released(&paths.shared_home, id, Duration::from_secs(3))
                     {
                         Ok(true) => {}
                         Ok(false) => {
-                            eprintln!(
-                                "codex-ext: switch aborted: writer lock for {id} is still held after 3s. Trying to resume {id} on '{}'.",
-                                current_target.name()
-                            );
-                            next_args = vec![OsString::from("resume"), OsString::from(id)];
+                            next_args = recover_original_thread(
+                                ticket.thread_id.as_deref(),
+                                &format!("writer lock for {id} is still held after 3s"),
+                            )?;
                             continue;
                         }
                         Err(err) => {
-                            eprintln!(
-                                "codex-ext: switch aborted: cannot verify writer lock for {id}: {err}. Trying to resume {id} on '{}'.",
-                                current_target.name()
-                            );
-                            next_args = vec![OsString::from("resume"), OsString::from(id)];
+                            next_args = recover_original_thread(
+                                ticket.thread_id.as_deref(),
+                                &format!("cannot verify writer lock for {id}: {err}"),
+                            )?;
                             continue;
                         }
                     }
