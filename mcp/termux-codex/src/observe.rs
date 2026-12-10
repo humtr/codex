@@ -6,16 +6,28 @@ use std::time::{Duration, Instant};
 const PAGES: usize = 3;
 const PAGE_LIMIT: u32 = 16;
 
+#[derive(Clone, Copy)]
+enum View {
+    Status,
+    TerminalMessages,
+    AllMessages,
+}
+
 pub(crate) fn snapshot(
     client: &mut DaemonClient,
     thread: &str,
     turn: &str,
+    status_only: bool,
 ) -> Result<Value, String> {
     snapshot_by(
         |method, params| client.call(method, params),
         thread,
         turn,
-        true,
+        if status_only {
+            View::Status
+        } else {
+            View::AllMessages
+        },
     )
 }
 
@@ -24,7 +36,13 @@ pub(crate) fn wait(
     thread: &str,
     turn: &str,
     deadline: Instant,
+    status_only: bool,
 ) -> Result<Value, String> {
+    let view = if status_only {
+        View::Status
+    } else {
+        View::TerminalMessages
+    };
     client
         .with_observation_deadline(deadline, |client| {
             wait_by(
@@ -33,7 +51,7 @@ pub(crate) fn wait(
                         |method, params| client.call(method, params),
                         thread,
                         turn,
-                        false,
+                        view,
                     )
                 },
                 deadline,
@@ -89,7 +107,7 @@ fn snapshot_by(
     mut rpc: impl FnMut(&str, Value) -> DaemonResult<Value>,
     thread: &str,
     turn: &str,
-    include_progress: bool,
+    view: View,
 ) -> Result<Value, String> {
     let mut projected_bytes = 0;
     let mut bounded_rpc = |method: &str, params: Value| -> Result<Value, String> {
@@ -145,11 +163,19 @@ fn snapshot_by(
     }
     let status = found.ok_or("original turn not identified in bounded turn pages")?;
     let settled = status != "inProgress";
+    let mut outcome = json!({"state":if settled {"settled"} else {"in_progress"},"executed":false,
+        "thread_id":thread,"turn_id":turn,"turn_status":status,
+        "thread_waiting_on_approval":approval,"thread_waiting_on_user_input":user_input});
+    if matches!(view, View::Status) {
+        outcome["projected_rpc_response_bytes"] = json!(projected_bytes);
+        return Ok(outcome);
+    }
+
     let mut final_answer = None;
     let mut latest_message = None;
     let mut cursor = None;
     let mut exhausted = false;
-    for _ in 0..if settled || include_progress {
+    for _ in 0..if settled || matches!(view, View::AllMessages) {
         PAGES
     } else {
         0
@@ -198,15 +224,17 @@ fn snapshot_by(
         latest_message.as_deref().unwrap_or(""),
         super::MAX_ASSISTANT_TEXT_CHARS,
     );
-    Ok(
-        json!({"state":if settled {"settled"} else {"in_progress"},"executed":false,
-        "thread_id":thread,"turn_id":turn,"turn_status":status,
-        "thread_waiting_on_approval":approval,"thread_waiting_on_user_input":user_input,
-        "final_answer":if settled && final_answer.is_some() {Some(final_text)} else {None},
-        "final_answer_truncated":final_truncated,
-        "latest_message":progress,"latest_message_truncated":progress_truncated,
-        "item_scan_exhausted":exhausted,"projected_rpc_response_bytes":projected_bytes}),
-    )
+    outcome["final_answer"] = json!(if settled && final_answer.is_some() {
+        Some(final_text)
+    } else {
+        None
+    });
+    outcome["final_answer_truncated"] = json!(final_truncated);
+    outcome["latest_message"] = json!(progress);
+    outcome["latest_message_truncated"] = json!(progress_truncated);
+    outcome["item_scan_exhausted"] = json!(exhausted);
+    outcome["projected_rpc_response_bytes"] = json!(projected_bytes);
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -238,7 +266,7 @@ mod tests {
                 }
                 _ => panic!("unexpected side effect: {method}"),
             })
-        },"thread-1","original",true).unwrap();
+        },"thread-1","original",View::AllMessages).unwrap();
         assert_eq!(result["final_answer"], "answer");
         assert_eq!(result["latest_message"], "not final");
         assert_eq!(result["thread_waiting_on_approval"], true);
@@ -252,6 +280,39 @@ mod tests {
             result["projected_rpc_response_bytes"]
         );
         assert!(result["projected_rpc_response_bytes"].as_u64().unwrap() < old_len as u64);
+    }
+
+    #[test]
+    fn status_view_checks_exact_turn_without_reading_terminal_messages() {
+        let mut calls = Vec::new();
+        let result = snapshot_by(
+            |method, params| {
+                calls.push(method.to_owned());
+                assert_eq!(params["threadId"], "requested");
+                Ok(match method {
+                    "thread/read" => {
+                        assert_eq!(params["includeTurns"], false);
+                        json!({"thread":{"id":"requested"}})
+                    }
+                    "thread/turns/list" => {
+                        assert_eq!(params["itemsView"], "notLoaded");
+                        json!({"data":[{"id":"other","status":"inProgress"},
+                                      {"id":"original","status":"completed"}]})
+                    }
+                    _ => panic!("status-only must not read messages or start turns"),
+                })
+            },
+            "requested",
+            "original",
+            View::Status,
+        )
+        .unwrap();
+        assert_eq!(calls, ["thread/read", "thread/turns/list"]);
+        assert_eq!(result["turn_id"], "original");
+        assert_eq!(result["turn_status"], "completed");
+        assert_eq!(result["executed"], false);
+        assert!(result.get("final_answer").is_none());
+        assert!(result.get("latest_message").is_none());
     }
 
     #[test]
@@ -269,7 +330,7 @@ mod tests {
             },
             "thread-1",
             "original",
-            true,
+            View::AllMessages,
         );
         assert!(result.unwrap_err().contains("did not identify"));
     }
@@ -327,7 +388,7 @@ mod tests {
             },
             "t",
             "id",
-            false,
+            View::TerminalMessages,
         )
         .unwrap();
         assert_eq!(calls, ["thread/read", "thread/turns/list"]);
