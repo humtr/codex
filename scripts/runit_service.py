@@ -1894,7 +1894,11 @@ class ServiceSupervisor:
             activation_state = "active"
         else:
             activation_state = "pending_activation"
-        running = (after[2].get(self.service_name) or {}) if not identical else (primary or {})
+        # A pending result must not combine a stale selection with a fresh
+        # process observation. Publish both from the same final snapshot.
+        if not identical:
+            selected = self._readback_image(after[1], self.component)
+        running = after[2].get(self.service_name) or {}
         process = running.get("process", {})
         exe = process.get("exe")
         run_version = self._version_from_exe(exe)
