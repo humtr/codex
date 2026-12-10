@@ -1752,16 +1752,6 @@
     if (!account.id) return { ...account, state: "error" };
     const scope = accountScope(account.id);
     operation.phase = "read";
-    if (opts.metadata_only) {
-      const res = await apiFetch(`/gizmos/${encodeURIComponent(project_id)}`, scope, undefined, operation);
-      if (!res.ok || !res.json) return backendFailure(res);
-      const gizmo = res.json.gizmo?.gizmo || res.json.gizmo;
-      const name = gizmo?.display?.name || gizmo?.name;
-      if (gizmo?.id !== project_id || typeof name !== "string" || !name) {
-        return backendFailure(res, "project_identity_unavailable", null);
-      }
-      return { state: "ok", account_id: account.id, project_id, name };
-    }
     const cursor = opts.cursor ? `&cursor=${encodeURIComponent(opts.cursor)}` : "";
     const res = await apiFetch(
       `/gizmos/${encodeURIComponent(project_id)}/conversations?limit=${Math.max(1, Math.min(100, Number(opts.limit) || DEFAULT_LIMIT))}${cursor}`,

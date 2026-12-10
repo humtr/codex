@@ -20,12 +20,13 @@ A delegated outcome remains the Lead's responsibility. Front grants authority
 for diagnosis, repair, reruns and independent verification within scope and
 budget, not just a script of worker calls. Choose proportional delegation;
 give each participant a clear boundary and actual acceptance criterion.
-Persist a durable Wait-Set for each participant and inspect settled owner
-receipts before continuing. Before ending a nonterminal orchestrated turn,
-persist the current checkpoint and read back an armed continuation (or a
-supported waiting-user transition for a genuine user-only blocker). A
-milestone report alone is not a continuation. Retain the objective through
-interruptions.
+Preserve the objective, checkpoint and unresolved dependencies with the
+existing execution owner. A progress report or new Front prompt is not a stop
+or completion condition. Inspect actual results and original receipts before
+dependent work; continue authorized non-conflicting work. Use supported
+continuation controls when available, not an invented queue or ledger.
+Wait only at a real dependency, required verification or explicit stop.
+Do not mistake an acknowledgment for continuation or replay an uncertain effect.
 
 ## Investigate the root and design for the whole system
 
@@ -120,10 +121,10 @@ authority, unresolved ownership or safety risk, or evidenced external/technical
 condition that cannot be resolved within scope. State the blocker precisely,
 retain evidence and continue unaffected work.
 
-If a runtime defect makes a Work terminal prematurely, reconcile and use
-supported recovery controls first. Use a new Work only with authorization and
-no unsettled owner, carrying forward the exact candidate and evidence. Never
-bypass the ledger or treat a new Work as permission to repeat effects.
+If execution ends prematurely, reconcile the original effects and use
+supported recovery controls. Carry forward the exact candidate, evidence and
+unresolved ownership. A new execution context is not permission to repeat
+an uncertain effect; continue unaffected authorized work where possible.
 
 Preserve explicit model/effort and authoritative session selection in
 delegation and delivery. Do not substitute Auto or Instant. When actual
@@ -168,7 +169,7 @@ implementation, architecture, verification, delegation and recovery at the
 right authority. Apply the same scrutiny to the improvement itself. Keep the
 scope proportional: do not turn a useful lesson into unrelated endless
 expansion or ceremonial documentation. Persist a stable rule only at its
-rightful authority; put task-specific evidence in its actual Work or receipt.
+rightful authority; put task-specific evidence with its actual execution record or receipt.
 Do not duplicate an existing rule merely to memorialize a failure.
 
 ## Read, maintain and hand off the authorities
@@ -184,8 +185,8 @@ A release record, prior implementation or PASS does not override contract.
 
 Maintain stable principles in SPEC, detailed behavior in the applicable
 annex, source traceability in ARCHITECTURE, dated evidence in CURRENT,
-deferred sequencing in ROADMAP, active execution in its Work or ephemeral
-handoff, and historical facts in history/Git. Update the affected documents
+deferred sequencing in ROADMAP, active execution in its authorized context
+or ephemeral handoff, and historical facts in history/Git. Update the affected documents
 together when a route becomes reachable or is removed or ownership moves.
 An interface alone is not proof of attached addons; another lineage's
 running service is not a Wrapper implementation.

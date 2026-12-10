@@ -857,8 +857,7 @@ work includes O2 continuation of O1 missing-output diagnosis, cold/warm latency 
 Native REST counts, broader real entrypoint/model-effort/presentation and
 recovery checks, actual destination-account continuation, compatible
 rollback/return for the relevant signed generation, physical pixels,
-clipboard and external pairing. Orch Slice7 authenticated E2E remains
-excluded; loaded orchestration is not qualified by these tests.
+clipboard and external pairing.
 Lower-reader rollback remains forbidden. No legacy behavior is restored
 merely to satisfy an old gate.
 

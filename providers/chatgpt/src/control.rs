@@ -98,7 +98,6 @@ struct RenameBody {
 #[derive(Deserialize)]
 struct ListProjectsQuery {
     expected_account_id: Option<String>,
-    metadata_only: Option<bool>,
     limit: Option<u64>,
     cursor: Option<String>,
 }
@@ -348,7 +347,7 @@ async fn read_project(
     let limit = q.limit.unwrap_or(20).clamp(1, 100);
     Ok(Json(
         st.driver
-            .read_project(json!({ "project_id": id, "limit": limit, "cursor": q.cursor, "metadata_only": q.metadata_only, "expected_account_id": q.expected_account_id }))
+            .read_project(json!({ "project_id": id, "limit": limit, "cursor": q.cursor, "expected_account_id": q.expected_account_id }))
             .await?,
     ))
 }

@@ -766,15 +766,7 @@ pub fn serve_io<H: McpHandler, R: Read, W: Write>(
     }
 }
 
-/// Run the MCP stdio server on process stdin/stdout.
-pub fn serve_stdio<H: McpHandler>(handler: &mut H) -> io::Result<()> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    serve_io(handler, stdin.lock(), stdout.lock())
-}
-
 /// Run independent calls with bounded admission and a single reply writer.
-/// Stateful consumers continue to use the serial entrypoint.
 pub fn serve_concurrent_stdio<H: McpHandler + Clone + Send>(handler: H) -> io::Result<()> {
     serve_concurrent(handler, io::stdin().lock(), io::stdout())
 }

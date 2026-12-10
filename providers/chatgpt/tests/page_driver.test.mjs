@@ -1909,7 +1909,7 @@ test("send admission enforces burst and minute without optional consumer callbac
 
 });
 
-test("pinned project metadata uses one direct read and membership is fresh", async () => {
+test("project conversation read uses one direct read and membership is fresh", async () => {
   let time = 100_000;
   let checks = 0;
   let projects = 0;
@@ -1917,9 +1917,9 @@ test("pinned project metadata uses one direct read and membership is fresh", asy
     now: () => time,
     apiMap: {
       "GET /backend-api/me":{status:200,body:{account_id:"fixture"}},
-      "GET /backend-api/gizmos/g-p-fixture": { status: 200, body: () => {
+      "GET /backend-api/gizmos/g-p-fixture/conversations?limit=20": { status: 200, body: () => {
         projects++;
-        return { gizmo: { gizmo: { id: "g-p-fixture", display: { name: "Fixture" } } } };
+        return { items: [{id:"fixture-chat",title:"Fixture"}], cursor:null };
       }},
       "GET /backend-api/accounts/check/v4-2023-04-27": { status: 200, body: () => {
         checks++;
@@ -1927,9 +1927,11 @@ test("pinned project metadata uses one direct read and membership is fresh", asy
       }},
     },
   });
-  const project = await driver.readProject({ project_id: "g-p-fixture", metadata_only: true });
+  const project = await driver.readProject({ project_id: "g-p-fixture", limit:20 });
   assert.equal(project.state, "ok");
-  assert.equal(project.name, "Fixture");
+  assert.equal(project.project_id,"g-p-fixture");
+  assert.equal(project.chats.length,1);
+  assert.equal(project.chats[0].id,"fixture-chat");
   assert.equal(projects, 1);
   await driver.listConnectors({ include_details: false });
   time += 10000;
@@ -3827,14 +3829,14 @@ test("stage2 canonical account pin stays unchanged at every project and send eff
     "GET /backend-api/me":{status:200,body:()=>({id:"user-same",account_id:active})},
     "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=2":{status:200,body:opts=>{guard(opts);return {items:[],cursor:"next"};}},
     "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=2&cursor=next":{status:200,body:opts=>{guard(opts);return {items:[],cursor:null};}},
-    "GET /backend-api/gizmos/project":{status:200,body:opts=>{guard(opts);return {gizmo:{id:"project",name:"fixture"}};}},
+    "GET /backend-api/gizmos/project/conversations?limit=20":{status:200,body:opts=>{guard(opts);return {items:[],cursor:null};}},
     "POST /backend-api/projects":{status:200,body:opts=>{guard(opts);return {gizmo:{id:"project",name:"fixture"}};}},
     "GET /backend-api/conversation/stage2-chat":{status:200,body:opts=>{guard(opts);return stage2Graph();}},
   }});
   const first=await env.driver.listProjects({limit:2});
   assert.equal(first.account_id,"account-a");
   const good={expected_account_id:first.account_id};
-  assert.equal((await env.driver.readProject({...good,project_id:"project",metadata_only:true})).state,"ok");
+  assert.equal((await env.driver.readProject({...good,project_id:"project",limit:20})).state,"ok");
   assert.equal((await env.driver.createProject({...good,name:"fixture"})).state,"ok");
   assert.equal((await env.driver.sendMessage({...good,model:"auto",prompt:"first",wait_ms:1000})).state,"settled");
   const count=effects.length;
@@ -3843,7 +3845,7 @@ test("stage2 canonical account pin stays unchanged at every project and send eff
     const scope={expected_account_id:pin};
     assert.equal((await env.driver.listProjects({...scope,limit:2,cursor:"next"})).state,"error");
     assert.equal((await env.driver.createProject({...scope,name:"other"})).state,"error");
-    assert.equal((await env.driver.readProject({...scope,project_id:"project",metadata_only:true})).state,"error");
+    assert.equal((await env.driver.readProject({...scope,project_id:"project",limit:20})).state,"error");
     assert.equal((await env.driver.readChat({...scope,chat_id:"stage2-chat"})).state,"error");
     assert.equal((await env.driver.sendMessage({...scope,model:"auto",prompt:"rejected",wait_ms:1000})).executed,false);
   }
@@ -3999,7 +4001,7 @@ test("stage2 native effect guard is final authority even with stale renderer sta
     now:()=>time,afterBackendCall:(url)=>paths.push(url),apiMap:{
       "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=2":{status:200,body:{items:[{id:"p",name:"Fixture"}],cursor:"page2"}},
       "GET /backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0&limit=2&cursor=page2":{status:200,body:{items:[],cursor:null}},
-      "GET /backend-api/gizmos/p":{status:200,body:{gizmo:{id:"p",name:"Fixture"}}},
+      "GET /backend-api/gizmos/p/conversations?limit=20":{status:200,body:{items:[],cursor:null}},
       "POST /backend-api/projects":{status:200,body:{gizmo:{id:"new-p",name:"Fixture"}}},
       "GET /backend-api/conversation/stage2-chat":{status:200,body:stage2Graph()},
     }});
@@ -4009,7 +4011,7 @@ test("stage2 native effect guard is final authority even with stale renderer sta
   for (const [method,args] of [
     ["listProjects",{limit:2,cursor:"page2"}],
     ["createProject",{name:"Fixture"}],
-    ["readProject",{project_id:"p",metadata_only:true}],
+    ["readProject",{project_id:"p",limit:20}],
     ["readChat",{chat_id:"stage2-chat"}],
   ]) {
     assert.equal((await env.driver[method]({...args,expected_account_id:"account-a"})).state,"error");
@@ -4693,9 +4695,9 @@ test("stage2 account rejection never borrows a valid display header or arms a lo
   }
 });
 
-test("stage2 malformed graph and project shapes propagate actual headers but valid local mismatches do not", async () => {
-  const graphPath="/backend-api/conversation/chat", projectPath="/backend-api/gizmos/project";
-  for (const scenario of ["missing-node","missing-mapping","ready-missing-mapping","metadata","expected-head","expected-project","busy","future"]) {
+test("stage2 malformed graph shapes propagate actual headers but valid local mismatches do not", async () => {
+  const graphPath="/backend-api/conversation/chat";
+  for (const scenario of ["missing-node","missing-mapping","ready-missing-mapping","expected-head","expected-project","busy","future"]) {
     const reads=[];
     const env=createMockEnv({electron:true,now:()=>100000,nativeIdentity:()=>({id:"a",userId:"display"}),nativeGuard:()=>"a",
       afterBackendCall:url=>reads.push(url),apiMap:{
@@ -4703,19 +4705,17 @@ test("stage2 malformed graph and project shapes propagate actual headers but val
           ...(scenario==="missing-node"?{}:{current_node:"head"}),mapping:["missing-mapping","ready-missing-mapping"].includes(scenario)?{}:
           {head:{parent:null,message:{status:scenario==="busy"?"in_progress":"finished_successfully",author:{role:"assistant"}}}}}},
         ["GET "+graphPath+"/stream_status"]:{status:200,headers:{"retry-after":"17"},body:{status:scenario==="future"?"FUTURE":"IDLE"}},
-        ["GET "+projectPath]:{status:200,headers:{"retry-after":"17"},body:{gizmo:{id:"wrong",display:{name:"Project"}}}},
       }});
-    const result=scenario==="metadata"?await env.driver.readProject({project_id:"project",metadata_only:true}):
-      ["ready-missing-mapping","future"].includes(scenario)?await env.driver.observeChat({chat_id:"chat",account_id:"a"}):
+    const result=["ready-missing-mapping","future"].includes(scenario)?await env.driver.observeChat({chat_id:"chat",account_id:"a"}):
       await env.driver.sendMessage({chat_id:"chat",expected_account_id:"a",model:"fixture-thinking",prompt:"fixture",wait_ms:1000,
         ...(scenario==="expected-head"?{expected_head:"old"}:scenario==="expected-project"?{project_id:"project"}:{})});
     const shape=["missing-node","missing-mapping","ready-missing-mapping","metadata"].includes(scenario);
-    const expected={"metadata":"project_identity_unavailable","expected-head":"expected_head_mismatch","expected-project":"pinned_project_mismatch",busy:"generation_already_active",future:"stream_status_unknown"};
+    const expected={"expected-head":"expected_head_mismatch","expected-project":"pinned_project_mismatch",busy:"generation_already_active",future:"stream_status_unknown"};
     assert.equal(result.error,expected[scenario]||"remote_head_unavailable",scenario);
     assert.equal(result.retry_after,shape?"17":undefined,scenario);
     assert.equal((await env.driver.status({account_only:true})).retry_after,shape?"17":undefined,scenario);
-    if (["ready-missing-mapping","metadata","future"].includes(scenario)) assert.equal(result.detail,undefined);
-    assert.deepEqual(reads,scenario==="metadata"?[projectPath]:["ready-missing-mapping","future"].includes(scenario)?
+    if (["ready-missing-mapping","future"].includes(scenario)) assert.equal(result.detail,undefined);
+    assert.deepEqual(reads,["ready-missing-mapping","future"].includes(scenario)?
       [graphPath+"/stream_status",...(scenario==="future"?[]:[graphPath])]:[graphPath]);
     assert.equal(env.nativeAttempts.length,0);
   }
