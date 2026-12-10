@@ -40,19 +40,27 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         self.pub = self.root / "pub.pem"
         subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(self.priv)], check=True, capture_output=True)
         subprocess.run(["openssl", "pkey", "-in", str(self.priv), "-pubout", "-out", str(self.pub)], check=True, capture_output=True)
-        (self.dist / "comp.tar.gz").write_bytes(b"tarball-bytes")
-        (self.dist / "comp.tar.gz.sha256").write_text(f"{rs_mod.sha256_file(self.dist / 'comp.tar.gz')}  comp.tar.gz\n")
+        for component in ("termux-codex-mcp", "termux-chatgpt-mcp"):
+            name = component + "-aarch64-linux-android.tar.gz"
+            archive = self.dist / name
+            archive.write_bytes(b"tarball-bytes")
+            (self.dist / (name + ".sha256")).write_text(f"{rs_mod.sha256_file(archive)}  {name}\n")
         self.sha_old = "a" * 40
         self.sha_new = "b" * 40
 
-    def test_mcp_bundle_requires_all_three_distinct_archives(self):
-        names = sorted(pub_mod.MCP_ARCHIVES)
-        for archive_list in (names[:2], [names[0], names[1], names[1]]):
-            with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "three distinct"):
+    def test_exact_canonical_subject_and_singleton_archive(self):
+        target = "termux-shell-mcp"
+        archive = target + "-aarch64-linux-android.tar.gz"
+        for tag, component, archives in (
+                ("foreign", target, [archive]),
+                (target, target, ["termux-codex-mcp-aarch64-linux-android.tar.gz"]),
+                (target, target, [archive, archive]),
+                ("foreign", "foreign", ["foreign-aarch64-linux-android.tar.gz"])):
+            with self.subTest(tag=tag, archives=archives), self.assertRaises(pub_mod.Stage2PublicationError):
                 pub_mod.Stage2Publisher(
-                    repo="owner/repo", tag="termux-mcp", component="termux-mcp",
-                    source_sha=self.sha_new, dist=self.dist, tarballs=archive_list,
-                    title="MCP bundle", notes="Notes", sequence=80,
+                    repo="owner/repo", tag=tag, component=component,
+                    source_sha=self.sha_new, dist=self.dist, tarballs=archives,
+                    title="Singleton", notes="Notes", sequence=80,
                     signing_key=self.priv, public_key=self.pub,
                 )
 
@@ -60,14 +68,14 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         # Create an existing signed SHA256SUMS belonging to another component
         prev_dir = self.root / "prev-other"
         prev_dir.mkdir()
-        (prev_dir / "comp.tar.gz").write_bytes(b"other")
-        (prev_dir / "comp.tar.gz.sha256").write_text(f"{rs_mod.sha256_file(prev_dir / 'comp.tar.gz')}  comp.tar.gz\n")
+        (prev_dir / "termux-codex-mcp-aarch64-linux-android.tar.gz").write_bytes(b"other")
+        (prev_dir / "termux-codex-mcp-aarch64-linux-android.tar.gz.sha256").write_text(f"{rs_mod.sha256_file(prev_dir / 'termux-codex-mcp-aarch64-linux-android.tar.gz')}  termux-codex-mcp-aarch64-linux-android.tar.gz\n")
         rs_mod.sign_release(
-            component="termux-codex-mcp",
+            component="termux-chatgpt-mcp",
             sequence=5,
             commit=self.sha_old,
             dist=prev_dir,
-            files=["comp.tar.gz"],
+            files=["termux-codex-mcp-aarch64-linux-android.tar.gz"],
             private_key=self.priv,
         )
 
@@ -92,10 +100,10 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         p = pub_mod.Stage2Publisher(
             repo="owner/repo",
             tag="termux-codex-mcp",
-            component="termux-chatgpt-mcp",
+            component="termux-codex-mcp",
             source_sha=self.sha_new,
             dist=self.dist,
-            tarballs=["comp.tar.gz"],
+            tarballs=["termux-codex-mcp-aarch64-linux-android.tar.gz"],
             title="Test",
             notes="Notes",
             sequence=6,
@@ -106,6 +114,11 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "cross-component tag clobber"):
             p.enforce_existing_release_guards(existing(), ref)
 
+        rs_mod.sign_release(component="termux-codex-mcp", sequence=5,
+                            commit=self.sha_old, dist=prev_dir,
+                            files=["termux-codex-mcp-aarch64-linux-android.tar.gz"],
+                            private_key=self.priv)
+
         # Same component with non-increasing sequence must also fail closed
         p2 = pub_mod.Stage2Publisher(
             repo="owner/repo",
@@ -113,7 +126,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             component="termux-codex-mcp",
             source_sha=self.sha_new,
             dist=self.dist,
-            tarballs=["comp.tar.gz"],
+            tarballs=["termux-codex-mcp-aarch64-linux-android.tar.gz"],
             title="Test",
             notes="Notes",
             sequence=5,
@@ -135,14 +148,14 @@ class Stage2ReleasePublishTests(unittest.TestCase):
     def test_existing_release_moves_lightweight_tag_and_verifies_readback(self):
         prev_dir = self.root / "prev-same"
         prev_dir.mkdir()
-        (prev_dir / "comp.tar.gz").write_bytes(b"old")
-        (prev_dir / "comp.tar.gz.sha256").write_text(f"{rs_mod.sha256_file(prev_dir / 'comp.tar.gz')}  comp.tar.gz\n")
+        (prev_dir / "termux-chatgpt-mcp-aarch64-linux-android.tar.gz").write_bytes(b"old")
+        (prev_dir / "termux-chatgpt-mcp-aarch64-linux-android.tar.gz.sha256").write_text(f"{rs_mod.sha256_file(prev_dir / 'termux-chatgpt-mcp-aarch64-linux-android.tar.gz')}  termux-chatgpt-mcp-aarch64-linux-android.tar.gz\n")
         rs_mod.sign_release(
             component="termux-chatgpt-mcp",
             sequence=2,
             commit=self.sha_old,
             dist=prev_dir,
-            files=["comp.tar.gz"],
+            files=["termux-chatgpt-mcp-aarch64-linux-android.tar.gz"],
             private_key=self.priv,
         )
         tag_sha = {"sha": self.sha_old}
@@ -189,7 +202,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             component="termux-chatgpt-mcp",
             source_sha=self.sha_new,
             dist=self.dist,
-            tarballs=["comp.tar.gz"],
+            tarballs=["termux-chatgpt-mcp-aarch64-linux-android.tar.gz"],
             title="Test",
             notes="Notes",
             sequence=3,
@@ -197,7 +210,7 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             public_key=self.pub,
             runner=fake_gh,
         )
-        checksum = self.dist / "comp.tar.gz.sha256"
+        checksum = self.dist / "termux-chatgpt-mcp-aarch64-linux-android.tar.gz.sha256"
         valid = checksum.read_bytes()
         checksum.write_bytes(b"bad")
         with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "checksum mismatch"):
@@ -207,14 +220,14 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         self.assertEqual(tag_sha["sha"], self.sha_new)
         self.assertIn("SHA256SUMS.sig", uploaded)
         p.sequence = 4
-        fault = "comp.tar.gz.sha256"
+        fault = "termux-chatgpt-mcp-aarch64-linux-android.tar.gz.sha256"
         with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "readback asset bytes differ"):
             p.publish()
         fault = None
         p.sequence = 5
         alt = self.root / "alternate"
         alt.mkdir()
-        (alt / "comp.tar.gz").write_bytes(b"different valid archive")
+        (alt / "termux-chatgpt-mcp-aarch64-linux-android.tar.gz").write_bytes(b"different valid archive")
         rs_mod.sign_release(component=p.component, sequence=6, commit=self.sha_old,
                             dist=alt, files=[p.tarballs[0]], private_key=self.priv)
         alternate.update({name: (alt / name).read_bytes()
@@ -223,9 +236,9 @@ class Stage2ReleasePublishTests(unittest.TestCase):
             p.publish()
 
     def test_ordinary_canonical_all_publication_subjects(self):
-        for component in ("chatgpt-provider", "codex-ext", "tunnel-client", "termux-mcp", "termux-orch"):
-            archives = sorted(pub_mod.MCP_ARCHIVES if component == "termux-mcp" else
-                              {component + "-aarch64-linux-android.tar.gz"})
+        for component in ("chatgpt-provider", "codex-ext", "tunnel-client", "termux-orch",
+                          "termux-shell-mcp", "termux-codex-mcp", "termux-chatgpt-mcp"):
+            archives = [component + "-aarch64-linux-android.tar.gz"]
             dist = self.root / ("new-" + component)
             prior = self.root / ("old-" + component)
             for directory in (dist, prior):

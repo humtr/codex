@@ -1,0 +1,28 @@
+name: Delivery dependency paths
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/**', '.github/scripts/check_delivery_paths.py', 'crates/**/Cargo.toml', 'mcp/**/Cargo.toml', 'providers/**/Cargo.toml', '*.md', '**/*.md', '.github/scripts/check_doc_links.py', '.github/scripts/test_check_doc_links.py', '.github/scripts/check_contract_identifiers.py']
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/**', '.github/scripts/check_delivery_paths.py', 'crates/**/Cargo.toml', 'mcp/**/Cargo.toml', 'providers/**/Cargo.toml', '*.md', '**/*.md', '.github/scripts/check_doc_links.py', '.github/scripts/test_check_doc_links.py', '.github/scripts/check_contract_identifiers.py']
+
+permissions:
+  contents: read
+
+jobs:
+  paths:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify paths and normative document references
+        run: |
+          set -euo pipefail
+          for workflow in .github/workflows/*.yml; do
+            ruby -e 'require "psych"; Psych.parse_file(ARGV.fetch(0))' "$workflow"
+          done
+          python3 .github/scripts/check_delivery_paths.py
+          python3 .github/scripts/test_check_doc_links.py
+          python3 .github/scripts/check_doc_links.py
+          python3 .github/scripts/check_contract_identifiers.py

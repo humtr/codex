@@ -55,7 +55,6 @@ RELEASE_COMPONENTS = {
     "mcp/termux-codex": "termux-codex-mcp",
     "mcp/termux-chatgpt": "termux-chatgpt-mcp",
 }
-MCP_BUNDLE_COMPONENTS = frozenset({"termux-shell-mcp", "termux-codex-mcp", "termux-chatgpt-mcp"})
 
 KNOWN_CLI_FLAGS = frozenset(
     {
@@ -322,18 +321,23 @@ def artifact_identity(home: Path, root: Path, component: str, binary: str) -> di
     real_dirs(root)
     owned(root, stat.S_ISDIR)
     signed = root / "signed"
-    tag = "termux-mcp" if release in MCP_BUNDLE_COMPONENTS else release
+    tag = release
     manifest = _verified_release_manifest(home, signed, tag)
     seq, commit = manifest["sequence"], manifest["commit"]
     archive_name = f"{release}-aarch64-linux-android.tar.gz"
+    if set(manifest["files"]) != {archive_name}:
+        raise SupervisionError("exact singleton component manifest required")
     archive = signed / archive_name
     owned(archive, stat.S_ISREG, single=True)
     digest = sha256_file(archive)
     if archive.stat().st_size > 67108864 or manifest["files"].get(archive_name) != digest:
         raise SupervisionError("signed archive mismatch")
     sidecar = signed / (archive_name + ".sha256")
-    if read_checksums(sidecar) != {archive_name: digest}:
+    owned(sidecar, stat.S_ISREG, single=True)
+    if (sidecar.stat().st_size > 256 or sidecar.read_bytes() != f"{digest}  {archive_name}\n".encode("ascii")):
         raise SupervisionError("archive sidecar mismatch")
+    if {p.name for p in signed.iterdir()} != {archive_name, sidecar.name, "SHA256SUMS", "SHA256SUMS.sig", "release-public-key.pem"}:
+        raise SupervisionError("unexpected retained signed asset")
     extracted = {}
     total = 0
     # Never extract from the archive here: compare actual existing files to its
@@ -417,7 +421,7 @@ def artifact_identity(home: Path, root: Path, component: str, binary: str) -> di
     if component == "transport/tunnel-client":
         build = json.loads((root / "build.json").read_text())
         version = validate_token(build.get("upstream_version", build.get("version", "")), VER_RE, "version")
-    generation = f"{version}-{commit[:8]}" + (f"-{seq}" if tag == "termux-mcp" else "")
+    generation = f"{version}-{commit[:8]}" + (f"-{seq}" if component.startswith("mcp/") else "")
     validate_token(generation, VER_RE, "generation")
     return {"sequence": seq, "generation": generation, "commit": commit,
             "manifest": manifest["manifest"], "signature": manifest["signature"],
@@ -1345,10 +1349,29 @@ class ServiceSupervisor:
                 raise SupervisionError("component recovery requires separate idle installer ownership")
         else:
             receipt = lock / "transaction"
-            owned(receipt, stat.S_ISREG, single=True)
-            lines = receipt.read_text().splitlines()
-            if lines[:2] != ["format=codex-install", "phase=committed"]:
-                raise SupervisionError("installer transaction not committed under current contract")
+            receipt_meta = owned(receipt, stat.S_ISREG, single=True)
+            raw = receipt.read_bytes()
+            child_identity = None
+            if raw == (f"format=codex-install\nphase=component-admitting\n"
+                       f"component={self.binary_name}\n").encode("ascii"):
+                # Finite typed selection under the same live installer owner;
+                # not authority to admit a sibling or to forge Wrapper commit.
+                if RELEASE_COMPONENTS.get(self.component) != self.binary_name:
+                    raise SupervisionError("component installer selection mismatch")
+                child = lock / "updater"
+                child_meta = owned(child, stat.S_ISREG, single=True)
+                child_raw = child.read_bytes()
+                child_match = re.fullmatch(rb"pid=([1-9][0-9]*)\nstart=([1-9][0-9]*)\npgid=(0|[1-9][0-9]*)\n", child_raw)
+                if (not child_match or int(child_match[1]) != os.getpid()
+                        or int(child_match[2]) != proc_start_ticks(os.getpid())
+                        or int(child_match[3]) not in (0, os.getpgrp())
+                        or (int(child_match[3]) and os.getsid(0) != os.getpid())):
+                    raise SupervisionError("component admission child identity mismatch")
+                child_identity = (identity(child_meta), hashlib.sha256(child_raw).hexdigest())
+            elif raw.splitlines()[:2] != [b"format=codex-install", b"phase=committed"]:
+                raise SupervisionError("installer transaction not committed for this component")
+            return (identity(owned(lock.parent, stat.S_ISDIR)), identity(lock_meta), identity(owner_meta),
+                    identity(receipt_meta), hashlib.sha256(raw).hexdigest(), child_identity)
         return identity(owned(lock.parent, stat.S_ISDIR)), identity(lock_meta), identity(owner_meta)
 
     def recover_ext_selection(self):

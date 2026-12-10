@@ -73,8 +73,8 @@ class RunitSupervisionTests(unittest.TestCase):
         Not a product first-creation or floor-publication test."""
         commit = hashlib.sha1(f"{sup.component}:{seq}:{label}".encode()).hexdigest()
         ver = label if sup.component == "transport/tunnel-client" else "0.1.0"
-        tag = "termux-mcp" if sup.binary_name in rs.MCP_BUNDLE_COMPONENTS else sup.binary_name
-        version = f"{ver}-{commit[:8]}" + (f"-{seq}" if tag == "termux-mcp" else "")
+        tag = sup.binary_name
+        version = f"{ver}-{commit[:8]}" + (f"-{seq}" if sup.component.startswith("mcp/") else "")
         g = sup.generation_dir(version)
         (g / "bin").mkdir(parents=True, mode=0o700)
         (g / "signed").mkdir(mode=0o700)

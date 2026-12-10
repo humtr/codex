@@ -47,8 +47,9 @@ Options:
   --skip-upstream    Install wrapper only without running `codex update --upstream`
   --all              Install all signed companion components & runit services too
   --wrapper-only     Install only the core Wrapper (+ upstream Codex unless --skip-upstream)
-  --components <CSV> Install selected signed components (comma-separated list)
-                     against the original draft packet; approve exact domain separately
+  --components <CSV> Install Wrapper and selected signed companions
+  --component-only <NAME> Admit exactly one signed companion without Wrapper,
+                     upstream update, setup or service enrollment
   --no-services      Stage companion binaries/generations without enrolling runit services
   --setup            Run interactive account, profile, ChatGPT & tunnel setup wizard
   --setup-only       Skip binary installation and run only the setup wizard
@@ -452,6 +453,11 @@ write_install_phase() {
   publish_install_file "$install_lock/transaction.next" "$install_lock/transaction"
 }
 
+write_component_phase() {
+  printf 'format=codex-install\nphase=%s\ncomponent=%s\n' "$1" "$component_only" > "$install_lock/transaction.next"
+  publish_install_file "$install_lock/transaction.next" "$install_lock/transaction"
+}
+
 install_record_owner() {
   start=$(proc_start_ticks "$$") || fail 'cannot identify installer process start time'
   boot=$(boot_identity) || fail 'cannot identify kernel boot for install ownership'
@@ -527,6 +533,43 @@ updater_is_quiescent() {
   fi
 }
 
+run_install_child() {
+  # Keep setsid in the installer job's group until it creates its session,
+    # so it can exec in place and wait observes the actual updater.
+    set +m
+    updater_session=''
+    if command -v setsid >/dev/null 2>&1; then
+      updater_session=setsid
+    fi
+    updater_script=$(cat <<'UPDATER'
+lock=$1
+isolated=$2
+shift 2
+identity=$(awk -v pid="$$" -v isolated="$isolated" '
+  {
+    sub(/^.*[)] /, "")
+    if (NF >= 20 && $20 ~ /^[1-9][0-9]*$/ &&
+        (isolated == "" || ($3 == pid && $4 == pid))) {
+      printf "pid=%s\nstart=%s\npgid=%s\n", pid, $20, isolated == "" ? 0 : $3
+    }
+  }
+' "/proc/$$/stat")
+if [ -z "$identity" ]; then
+  printf '%s\n' 'codex install: cannot establish updater process identity' >&2
+  exit 1
+fi
+# Publish the identity of this same process before it can mutate activation.
+printf '%s\n' "$identity" > "$lock/updater.next"
+sync "$lock/updater.next"
+mv -f "$lock/updater.next" "$lock/updater"
+sync "$lock"
+exec "$@"
+UPDATER
+    )
+    ${updater_session:+"$updater_session"} sh -ec "$updater_script" codex-install "$install_lock" "$updater_session" "$@" &
+    wait "$!"
+}
+
 remove_owned_install_file() {
   if [ -e "$1" ] || [ -L "$1" ]; then
     require_regular_file "$1" 'install temporary/backup'
@@ -584,6 +627,31 @@ recover_install_lock() {
   install_format=$(record_value format "$install_lock/transaction")
   [ "$install_format" = codex-install ] || fail 'unknown install transaction format'
   recovered_phase=$(record_value phase "$install_lock/transaction")
+  case $recovered_phase in
+    component-preparing|component-admitting)
+      recovered_component=$(record_value component "$install_lock/transaction")
+      case $recovered_component in ''|*[!a-z0-9-]*) fail 'invalid component transaction target' ;; esac
+      case " $ALL_COMPONENTS " in *" $recovered_component "*) ;; *) fail 'unknown component transaction target' ;; esac
+      [ "$(cat "$install_lock/transaction")" = "$(printf 'format=codex-install\nphase=%s\ncomponent=%s\n' "$recovered_phase" "$recovered_component")" ] &&
+        [ "$(wc -l < "$install_lock/transaction")" -eq 3 ] || fail 'invalid component transaction receipt'
+      if [ "$recovered_phase" = component-admitting ]; then
+        updater_is_quiescent
+      elif [ -e "$install_lock/updater" ] || [ -L "$install_lock/updater" ] ||
+           [ -e "$install_lock/updater.next" ] || [ -L "$install_lock/updater.next" ]; then
+        fail 'unexpected child receipt before component admission'
+      fi
+      for asset in "$install_lock"/* "$install_lock"/.[!.]* "$install_lock"/..?*; do
+        [ -e "$asset" ] || [ -L "$asset" ] || continue
+        case ${asset##*/} in owner|transaction|transaction.next|updater|updater.next) ;; *) fail 'unexpected component transaction asset' ;; esac
+        require_regular_file "$asset" 'component transaction asset'
+      done
+      clear_install_lock || fail 'cannot release component installer lock'
+      rmdir "$recovery_gate" || fail 'cannot release installer recovery gate'
+      recovery_gate_owned=0
+      note "component installer ownership reconciled ($recovered_component); retry exact signed admission, no effects replayed"
+      return 0
+      ;;
+  esac
   before_sha=$(record_value old_sha "$install_lock/transaction")
   candidate_sha=$(record_value new_sha "$install_lock/transaction")
   state_before_sha=$(record_value state_before "$install_lock/transaction")
@@ -683,6 +751,8 @@ recover_ext_only=0
 all_components=0
 wrapper_only=0
 selected_components=''
+component_only=''
+component_child_pending=0
 no_services=0
 setup_mode='auto'
 setup_only=0
@@ -714,7 +784,7 @@ validate_component_list() {
 
 while [ "$#" -gt 0 ]; do
   case $1 in
-    --prefix|--binary|--release|--repo|--verify-key|--key-sha256|--version|--components|--login-method)
+    --prefix|--binary|--release|--repo|--verify-key|--key-sha256|--version|--components|--component-only|--login-method)
       require_value "$1" "${2:-}" ;;
   esac
   case $1 in
@@ -785,6 +855,13 @@ while [ "$#" -gt 0 ]; do
       selected_components=$(validate_component_list "$2")
       shift 2
       ;;
+    --component-only)
+      [ -z "$component_only" ] || fail 'specify one --component-only target'
+      case $2 in ''|*[!a-z0-9-]*) fail 'invalid component-only target' ;; esac
+      case " $ALL_COMPONENTS " in *" $2 "*) ;; *) fail 'unknown component-only target' ;; esac
+      component_only=$2
+      shift 2
+      ;;
     --no-services)
       no_services=1
       shift
@@ -819,6 +896,17 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ -n "$component_only" ]; then
+  if [ -n "$source_mode" ] || [ -n "$upstream_version" ] || [ "$skip_upstream" -ne 0 ] ||
+     [ "$all_components" -ne 0 ] || [ "$wrapper_only" -ne 0 ] || [ -n "$selected_components" ] ||
+     [ "$recover_only" -ne 0 ] || [ "$recover_ext_only" -ne 0 ] || [ "$setup_only" -ne 0 ] ||
+     [ "$setup_mode" = always ] || [ -n "$login_method" ]; then
+    fail '--component-only is separate from Wrapper, recovery and setup options'
+  fi
+  no_services=1
+  setup_mode=never
+fi
 
 if [ "$wrapper_only" -eq 1 ] && { [ "$all_components" -eq 1 ] || [ -n "$selected_components" ]; }; then
   fail '--wrapper-only cannot be combined with --all or --components'
@@ -887,6 +975,14 @@ finish_install() {
   result=$1
   trap - EXIT HUP INT TERM
   set +e
+
+  if [ "$component_child_pending" -eq 1 ]; then
+    if ! (owner_boot=$(record_value boot "$install_lock/owner") &&
+          now_boot=$(boot_identity) && [ -n "$now_boot" ] && updater_is_quiescent); then
+      printf '%s\n' "codex install: component child outcome unresolved; preserving $install_lock and $work for explicit --recover" >&2
+      exit 1
+    fi
+  fi
 
   if [ "$swap_pending" -eq 1 ] && [ "$install_committed" -eq 0 ] && [ "$signed_commit_started" -eq 0 ]; then
     # A failed updater may already have committed the new generation. Never
@@ -979,7 +1075,7 @@ if [ "$recover_only" -eq 1 ] || [ "$recover_ext_only" -eq 1 ]; then
   [ "$repo" = "$DEFAULT_REPO" ] || fail 'recovery may only be combined with --prefix'
 fi
 
-if [ "$require_signed" -eq 1 ] && [ "$source_mode" != release ]; then
+if [ "$require_signed" -eq 1 ] && [ "$source_mode" != release ] && [ -z "$component_only" ]; then
   fail '--require-signed is supported only with --release; local bundle/binary/build sources have no signature proof'
 fi
 
@@ -1008,7 +1104,17 @@ check_verifier_pin() {
 
 ensure_component_verify_key() {
   [ -z "$component_verify_key_path" ] || return 0
-  if [ -n "$verified_active_pubkey" ]; then
+  if [ -n "$component_only" ]; then
+    require_regular_file "$default_key" 'installed component trust root'
+    if [ -n "$verify_key" ]; then
+      check_verifier_pin "$verify_key"
+      [ "$(sha256_hex "$verify_key")" = "$(sha256_hex "$default_key")" ] || fail 'component-only cannot change installed trust'
+    fi
+    check_verifier_pin "$default_key"
+    component_verify_key_path="$work/component-trust.pem"
+    cp "$default_key" "$component_verify_key_path"
+    [ "$(sha256_hex "$component_verify_key_path")" = "$(sha256_hex "$default_key")" ] || fail 'installed trust changed during admission'
+  elif [ -n "$verified_active_pubkey" ]; then
     require_regular_file "$verified_active_pubkey" 'component verifier public key'
     component_verify_key_path=$verified_active_pubkey
   else
@@ -1263,10 +1369,7 @@ prepare_signed_component() {
   ic_work="$work/comp-$ic_tag"
   mkdir -p "$ic_work/extract"
   chmod 0700 "$ic_work" "$ic_work/extract"
-  case $ic_tag in
-    termux-shell-mcp|termux-codex-mcp|termux-chatgpt-mcp) ic_release=termux-mcp ;;
-    *) ic_release=$ic_tag ;;
-  esac
+  ic_release=$ic_tag
   ic_url="https://github.com/$repo/releases/download/$ic_release"
   ic_manifest="$work/manifest-$ic_release"
   ic_sums="$ic_manifest/SHA256SUMS"
@@ -1281,6 +1384,7 @@ prepare_signed_component() {
     verify_ed25519_sig "$ic_openssl" "$component_verify_key_path" "$ic_sums" "$ic_sig"
   fi
   ic_seq=$(verify_component_sums_headers "$ic_sums" "$ic_release")
+  [ "$(sed -n '5,$p' "$ic_sums" | wc -l)" -eq 1 ] || fail "exact singleton component manifest required"
   ic_cmt=$(parse_signed_sums_commit "$ic_sums")
   ic_cmt8=$(printf '%.8s\n' "$ic_cmt")
 
@@ -1293,6 +1397,8 @@ prepare_signed_component() {
   verify_sha256_file "$ic_tb" "$ic_sums" "$ic_asset"
   fetch_https "$ic_url/$ic_asset.sha256" "$ic_tb_sha" "$MAX_SHA256_BYTES"
   verify_sha256_file "$ic_tb" "$ic_tb_sha" "$ic_asset"
+  [ "$(wc -l < "$ic_tb_sha")" -eq 1 ] &&
+    [ "$(cat "$ic_tb_sha")" = "$(sha256_hex "$ic_tb")  $ic_asset" ] || fail 'noncanonical component archive sidecar'
 
   unpack_release_archive "$ic_tb" "$ic_work/extract" "$ic_tar"
   require_regular_file "$ic_work/extract/bin/$ic_bin" "$ic_tag bin/$ic_bin"
@@ -1318,9 +1424,9 @@ prepare_signed_component() {
     esac
   fi
   ic_gen="${ic_ver}-${ic_cmt8}"
-  if [ "$ic_release" != "$ic_tag" ]; then
-    ic_gen="$ic_gen-$ic_seq"
-  fi
+  case $ic_tag in
+    termux-shell-mcp|termux-codex-mcp|termux-chatgpt-mcp) ic_gen="$ic_gen-$ic_seq" ;;
+  esac
   ic_root="$HOME/.local/lib/codex/$ic_comp"
   ic_source="$ic_work/candidate"
   mkdir -m 0700 "$ic_source" "$ic_source/signed"
@@ -1370,12 +1476,21 @@ install_signed_component() {
     tunnel-client) ic_service=termux-shell-tunnel ;;
     *) ic_service=$ic_tag ;;
   esac
-  # Direct synchronous child of the existing installer owner (not a
-  # subshell-held lock and not an authority boolean). The helper validates
-  # the existing committed installer receipt and takes all affected roots.
-  "$ic_py" "$ic_helper" --home "$HOME" --prefix "$prefix" --component "$ic_comp" \
-    --binary "$ic_bin" --service "$ic_service" admit-install "$ic_source" > "$ic_work/admission.json" ||
-    fail "signed $ic_tag admission failed; inspect retained evidence"
+  # One direct child of the same owner, with a typed component receipt
+  # for standalone admission. The existing Wrapper transaction stays intact.
+  if [ -n "$component_only" ]; then
+    write_component_phase component-admitting
+    component_child_pending=1
+    ic_rc=0
+    run_install_child "$ic_py" "$ic_helper" --home "$HOME" --prefix "$prefix" --component "$ic_comp" \
+      --binary "$ic_bin" --service "$ic_service" admit-install "$ic_source" > "$ic_work/admission.json" || ic_rc=$?
+    component_child_pending=0
+    [ "$ic_rc" -eq 0 ] || fail "signed $ic_tag admission failed; inspect retained evidence"
+  else
+    "$ic_py" "$ic_helper" --home "$HOME" --prefix "$prefix" --component "$ic_comp" \
+      --binary "$ic_bin" --service "$ic_service" admit-install "$ic_source" > "$ic_work/admission.json" ||
+      fail "signed $ic_tag admission failed; inspect retained evidence"
+  fi
   ic_result=$("$ic_py" -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -1394,7 +1509,7 @@ EOF
     note "admitted and selected $ic_tag generation $ic_gen (sequence $ic_seq); not a running receipt"
     if [ "$ic_tag" != codex-ext ]; then
       activate_component_service "$ic_tag" "$ic_comp" "$ic_bin" "$ic_gen"
-      if [ "$ic_tag" = chatgpt-provider ]; then
+      if [ "$ic_tag" = chatgpt-provider ] && [ -z "$component_only" ]; then
         ensure_chatgpt_profile_config "$ic_root/generations/$ic_gen/bin/chatgpt-provider"
       fi
     fi
@@ -1671,6 +1786,14 @@ maybe_run_components_and_setup() {
   fi
 }
 
+if [ -n "$component_only" ]; then
+  [ -d "$dest_dir" ] || fail 'component-only requires the existing installer prefix/bin'
+  acquire_install_owner
+  write_component_phase component-preparing
+  install_signed_component "$component_only"
+  exit 0
+fi
+
 if [ "$setup_only" -eq 1 ]; then
   run_setup_wizard
   exit 0
@@ -1930,40 +2053,7 @@ elif [ -x /system/bin/linker64 ]; then
     set -- "$dest_bin" update --upstream
     [ -z "$upstream_version" ] || set -- "$@" --version "$upstream_version"
 
-    # Keep setsid in the installer job's group until it creates its session,
-    # so it can exec in place and wait observes the actual updater.
-    set +m
-    updater_session=''
-    if command -v setsid >/dev/null 2>&1; then
-      updater_session=setsid
-    fi
-    updater_script=$(cat <<'UPDATER'
-lock=$1
-isolated=$2
-shift 2
-identity=$(awk -v pid="$$" -v isolated="$isolated" '
-  {
-    sub(/^.*[)] /, "")
-    if (NF >= 20 && $20 ~ /^[1-9][0-9]*$/ &&
-        (isolated == "" || ($3 == pid && $4 == pid))) {
-      printf "pid=%s\nstart=%s\npgid=%s\n", pid, $20, isolated == "" ? 0 : $3
-    }
-  }
-' "/proc/$$/stat")
-if [ -z "$identity" ]; then
-  printf '%s\n' 'codex install: cannot establish updater process identity' >&2
-  exit 1
-fi
-# Publish the identity of this same process before it can mutate activation.
-printf '%s\n' "$identity" > "$lock/updater.next"
-sync "$lock/updater.next"
-mv -f "$lock/updater.next" "$lock/updater"
-sync "$lock"
-exec "$@"
-UPDATER
-    )
-    ${updater_session:+"$updater_session"} sh -ec "$updater_script" codex-install "$install_lock" "$updater_session" "$@" &
-    if wait "$!"; then
+    if run_install_child "$@"; then
       write_install_phase updated
     else
       result=$?

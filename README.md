@@ -109,16 +109,19 @@ Useful installer options (`./install.sh --help`):
 - `--version <X.Y.Z>`: bootstrap a specific upstream Codex release version during install.
 - `--skip-upstream`: install `$PREFIX/bin/codex` without running `codex update --upstream` immediately.
 
-The [Termux MCP release](https://github.com/humtr/codex/releases/tag/termux-mcp)
-signs three separate archives with a shared manifest. In a normal install,
-`--components` limits requested companion archives, not Wrapper installation;
-`--skip-upstream` skips only upstream bootstrap. Each MCP retains its own
-archive digest, floor and service selection. The maintained installer/helper
-may stage or refuse companion admission; selection or running activation is
-not guaranteed. The public legacy installer is not qualified by the maintained
-owner safeguards. B and grouped MCP-only successor delivery remain NO_GO:
-see [CURRENT](CURRENT.md) and the
-[component support boundary](docs/spec/DELIVERY.md#component-support-boundary-and-transition).
+Each MCP has its own signed release tag, archive, sidecar, manifest and
+sequence floor: `termux-shell-mcp`, `termux-codex-mcp`, `termux-chatgpt-mcp`.
+From a reviewed compatible checkout, `sh install.sh --component-only <NAME>`
+admits just the named signed companion using the existing installed trust key
+and installer owner. It does not reinstall Wrapper, update upstream, configure
+accounts, enroll services, or restart a running service. If a compatible
+trusted helper is unavailable, it can only stage verified bytes privately.
+Existing enrolled domains require the supervisor's explicit offline selection
+and running-identity readback; a selected generation is not proof of activation.
+Normal `--components` still selects companions of a Wrapper install.
+The first cutover of the previously installed/public state is separately
+authorized; this source contract does not establish production readiness.
+See [CURRENT](CURRENT.md) and [delivery](docs/spec/DELIVERY.md).
 
 ## Installer interruption and recovery
 

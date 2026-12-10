@@ -1,0 +1,48 @@
+name: Termux Codex MCP CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.cargo/**'
+      - 'mcp/termux-codex/**'
+      - 'crates/mcp-kit/**'
+      - '.github/workflows/termux-codex-mcp.yml'
+      - '.github/workflows/mcp-verify.yml'
+      - '.github/scripts/qualify_wrapper.py'
+      - 'crates/codex-daemon-client/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.cargo/**'
+      - 'mcp/termux-codex/**'
+      - 'crates/mcp-kit/**'
+      - '.github/workflows/termux-codex-mcp.yml'
+      - '.github/workflows/mcp-verify.yml'
+      - '.github/scripts/qualify_wrapper.py'
+      - 'crates/codex-daemon-client/**'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        type: boolean
+        default: false
+      prerelease:
+        type: boolean
+        default: false
+      release_sequence:
+        description: Next monotonic codex MCP release sequence
+        type: string
+        default: ''
+
+jobs:
+  verify:
+    permissions:
+      contents: write
+    uses: ./.github/workflows/mcp-verify.yml
+    with:
+      server: codex
+      publish_release: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true }}
+      prerelease: ${{ inputs.prerelease == true }}
+      release_sequence: ${{ inputs.release_sequence || '' }}
+    secrets:
+      CODEX_SIGNING_KEY: ${{ secrets.CODEX_SIGNING_KEY }}

@@ -6,6 +6,19 @@ on:
       - main
       - wrapper
       - rewrite/wrapper
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'crates/wrapper/**'
+      - 'crates/release-builder/**'
+      - 'install.sh'
+      - '.github/workflows/wrapper.yml'
+      - '.github/workflows/wrapper-verify.yml'
+      - '.github/scripts/qualify_wrapper.py'
+      - '.github/scripts/publish_wrapper_release.py'
+      - '.github/scripts/test_publish_wrapper_release.py'
+      - 'release/release-public-key.pem'
     tags:
       - 'wrapper'
       - 'wrapper-*'
@@ -15,6 +28,19 @@ on:
       - main
       - wrapper
       - rewrite/wrapper
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'crates/wrapper/**'
+      - 'crates/release-builder/**'
+      - 'install.sh'
+      - '.github/workflows/wrapper.yml'
+      - '.github/workflows/wrapper-verify.yml'
+      - '.github/scripts/qualify_wrapper.py'
+      - '.github/scripts/publish_wrapper_release.py'
+      - '.github/scripts/test_publish_wrapper_release.py'
+      - 'release/release-public-key.pem'
   workflow_dispatch:
     inputs:
       check_upstream:

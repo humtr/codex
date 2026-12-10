@@ -713,16 +713,25 @@ local ELF adaptation with zero `openssl-tool` or signing-key requirement):
   extracting or replacing `$PREFIX/bin/codex`. Explicit local installs
   (`--binary`, `--build`, local unpacked bundle) remain offline-usable without
   requiring remote signature metadata.
-- **MCP signing bundle:** `termux-mcp` publishes the Shell, Codex and ChatGPT
-  MCP archives and their individual checksum sidecars from the same source
-  commit. One `# component=termux-mcp` manifest signs the three distinct
-  archive digests. The installer downloads and verifies a single manifest
-  per invocation and fetches only the selected archives. Each worker retains
-  its own sequence floor, installation path, service and rollback selection.
-  The bundle sequence advances only the floors for the components installed.
-  The current supervisor requires the grouped component header and exact
-  requested archive and extracted inventory. Historical singleton MCP
-  metadata is not ordinary artifact admission or rollback proof.
+- **Singleton MCP releases:** `termux-shell-mcp`, `termux-codex-mcp` and
+  `termux-chatgpt-mcp` each own one canonical tag and manifest subject, one
+  exact archive digest, its canonical checksum sidecar, and its signature.
+  Each retains an independent sequence floor and immutable source-commit and
+  sequence-bound generation identity. No grouped release is admissible.
+- **Component-only delivery:** `install.sh --component-only NAME` selects one
+  finite Wrapper companion, verifies it against the installed active trust
+  key, and acquires the existing global installer lock with a typed
+  component-preparing/admitting transaction. No Wrapper/upstream installation,
+  setup, service enrollment, or restart is performed. The admission child
+  must match the recorded live owner, exact subject and child process identity.
+  After interruption, explicit `--recover` verifies owner/child quiescence
+  before releasing this lock; admission recovery and exact retry remain with
+  the existing component helper. Missing identity is not proof of quiescence.
+  A reviewed compatible checkout or exact authenticated helper is required;
+  a mutable selected extracted helper alone is not a trust source. Without
+  the helper, retain private verified staging without public admission.
+  Actual dependency locks and offline selection/readback remain authoritative.
+  Orch retains its separate delivery and administrative owner.
 - **Component isolation:** Other bundles retain their own release tags.
   Stage 2 signature and update failures stay outside bare `codex`,
   `codex doctor`, and `codex update --upstream` / `--rollback`.

@@ -12,9 +12,6 @@ on:
       - 'scripts/test_runit_service.py'
       - '.github/workflows/tunnel-client.yml'
       - '.github/scripts/qualify_wrapper.py'
-      - '.github/scripts/release_sign.py'
-      - '.github/scripts/check_component_archive.py'
-      - '.github/scripts/publish_stage2_release.py'
   pull_request:
     branches:
       - main
@@ -26,19 +23,12 @@ on:
       - 'scripts/test_runit_service.py'
       - '.github/workflows/tunnel-client.yml'
       - '.github/scripts/qualify_wrapper.py'
-      - '.github/scripts/release_sign.py'
-      - '.github/scripts/check_component_archive.py'
-      - '.github/scripts/publish_stage2_release.py'
   workflow_dispatch:
     inputs:
       publish_release:
         description: Publish signed tunnel-client GitHub Release assets
         type: boolean
         default: false
-      release_tag:
-        description: Target GitHub Release tag when publish_release is true
-        type: string
-        default: tunnel-client
       prerelease:
         description: Mark published GitHub Release as prerelease
         type: boolean
@@ -165,7 +155,7 @@ jobs:
       contents: write
     timeout-minutes: 10
     concurrency:
-      group: tunnel-client-publish-${{ github.repository }}-${{ inputs.release_tag }}
+      group: tunnel-client-publish-${{ github.repository }}-tunnel-client
       cancel-in-progress: false
     steps:
       - name: Checkout exact commit
@@ -180,7 +170,7 @@ jobs:
       - name: Sign, enforce monotonic sequence, publish, and verify readback
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
+          TAG: tunnel-client
           PRERELEASE: ${{ inputs.prerelease }}
           INPUT_SEQUENCE: ${{ inputs.release_sequence }}
           CODEX_SIGNING_KEY: ${{ secrets.CODEX_SIGNING_KEY }}

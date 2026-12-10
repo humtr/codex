@@ -21,9 +21,10 @@ import sys
 import tempfile
 
 HEX_SHA = re.compile(r"^[0-9a-f]{40}$")
-MCP_ARCHIVES = frozenset(
-    f"termux-{name}-mcp-aarch64-linux-android.tar.gz" for name in ("shell", "codex", "chatgpt")
-)
+COMPONENTS = frozenset({
+    "chatgpt-provider", "codex-ext", "tunnel-client", "termux-orch",
+    "termux-shell-mcp", "termux-codex-mcp", "termux-chatgpt-mcp",
+})
 
 
 class Stage2PublicationError(RuntimeError):
@@ -64,11 +65,10 @@ class Stage2Publisher:
             raise Stage2PublicationError(f"invalid source commit SHA: {source_sha!r}")
         if sequence < 1:
             raise Stage2PublicationError(f"sequence must be >= 1, got {sequence}")
-        if component == "termux-mcp":
-            if len(tarballs) != len(MCP_ARCHIVES) or set(tarballs) != MCP_ARCHIVES:
-                raise Stage2PublicationError("termux-mcp requires all three distinct MCP archives")
-        elif len(tarballs) != 1:
-            raise Stage2PublicationError("a standalone component requires exactly one archive")
+        if component not in COMPONENTS or tag != component:
+            raise Stage2PublicationError("canonical component tag required")
+        if tarballs != [f"{component}-aarch64-linux-android.tar.gz"]:
+            raise Stage2PublicationError("exact singleton component archive required")
         self.repo = repo
         self.tag = tag
         self.component = component

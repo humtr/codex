@@ -1006,7 +1006,10 @@ fi
         bundle = tag_dir / "_bundle"
         (bundle / "bin").mkdir(parents=True, exist_ok=True)
         if payload is None:
-            payload = f"#!/bin/sh\necho '{component} {sequence}'\n".encode()
+            if component == "chatgpt-provider":
+                payload = b'#!/bin/sh\n[ "$1" = binding-reader-level ] || exit 2\necho 2\n'
+            else:
+                payload = f"#!/bin/sh\necho '{component} {sequence}'\n".encode()
         bin_path = bundle / "bin" / bin_name
         bin_path.write_bytes(payload)
         bin_path.chmod(0o755)
@@ -1704,9 +1707,9 @@ if fault=='hold-owner':
         # Actual signed worker admission and canonical UDS companion
         # enrollment; no native watcher in this particular fixture.
         import sys
-        rel=self.root/"release-s13/termux-mcp"
+        rel=self.root/"release-s13/termux-shell-mcp"
         archive="termux-shell-mcp-aarch64-linux-android.tar.gz"
-        self._build_signed_component_dir(rel,"termux-mcp","termux-shell-mcp",archive,
+        self._build_signed_component_dir(rel,"termux-shell-mcp","termux-shell-mcp",archive,
             self.root/"s13-private.pem",10,"c"*40)
         worker_install=self._run_release_install("--components","termux-shell-mcp","--no-services","--no-setup")
         self.assertEqual(worker_install.returncode,0,worker_install.stderr)
@@ -1760,7 +1763,7 @@ if fault=='hold-owner':
             payload=payload)
         first=run();self.assertEqual(first.returncode,0,first.stderr)
         worker="termux-shell-mcp";tunnel="termux-shell-tunnel"
-        self._build_signed_component_dir(rel/"termux-mcp","termux-mcp",worker,
+        self._build_signed_component_dir(rel/worker,worker,worker,
             worker+"-aarch64-linux-android.tar.gz",key,10,"b"*40,payload=payload)
         installed=self._run_release_install("--components",worker,"--no-services","--no-setup")
         self.assertEqual(installed.returncode,0,installed.stderr)
@@ -1854,6 +1857,25 @@ if fault=='hold-owner':
                   "installer stderr:",actual.stderr,flush=True)
         self.assertIn("already active (verified read-only noop)",actual.stdout)
         self.assertEqual([p.joinpath("supervise/pid").read_text() for p in paths],pids)
+        # Standalone higher-sequence worker admission cannot rebind an active
+        # worker or its real tunnel dependency. Admission/readback are distinct.
+        wrapper_before = self._wrapper_snapshot()
+        worker_root = self.home / ".local/lib/codex/mcp/termux-shell"
+        worker_current = os.readlink(worker_root / "current")
+        self._build_signed_component_dir(rel/worker, worker, worker,
+            worker+"-aarch64-linux-android.tar.gz", key, 11, "c"*40, payload=payload)
+        standalone = self._component_only(worker)
+        self.assertEqual(standalone.returncode, 0, standalone.stderr)
+        self.assertIn("selection pending", standalone.stdout)
+        self.assertEqual(os.readlink(worker_root / "current"), worker_current)
+        self.assertTrue((worker_root / "generations/0.1.0-cccccccc-11").is_dir())
+        self.assertEqual((floor.parent / (worker+".sequence")).read_text(), "11\n")
+        self.assertEqual(os.readlink(root/"current"), previous)
+        self.assertEqual(floor.read_text(), "10\n")
+        self.assertEqual([p.joinpath("supervise/pid").read_text() for p in paths], pids)
+        self.assertEqual(self._wrapper_snapshot(), wrapper_before)
+        self.assertEqual(observe_worker()["activation_state"], "active")
+        self.assertEqual([p.joinpath("run").read_bytes() for p in paths], [x[1] for x in script_ids])
         # Actual stopped required companion cannot be skipped/started.
         stopped=subprocess.run([shutil.which("sv"),"-w","5","down",str(paths[0])],
                                capture_output=True,text=True,timeout=8)
@@ -2018,19 +2040,10 @@ if fault=='hold-owner':
         }
         commit = "b" * 40
         sign_release = runpy.run_path(str(Path(__file__).with_name("release_sign.py")))["sign_release"]
-        grouped = rel / "termux-mcp"
-        grouped.mkdir()
-        mcp_files = []
         for binary, (_, seq, extras) in components.items():
             name = binary + "-aarch64-linux-android.tar.gz"
             self._build_signed_component_dir(rel / binary, binary, binary, name, priv,
                                              seq, commit, extras, producer_root=True)
-            if binary.endswith("-mcp"):
-                for asset in (name, name + ".sha256"):
-                    shutil.move(rel / binary / asset, grouped / asset)
-                mcp_files.append(name)
-        sign_release(component="termux-mcp", sequence=8, commit=commit, dist=grouped,
-                     files=mcp_files, private_key=priv)
         # Strict local fixture routing; never run curl against a real endpoint.
         curl = self.shims / "curl"
         curl.write_text(f"""#!{sys.executable}
@@ -2052,7 +2065,7 @@ prefix = 'https://github.com/humtr/codex/releases/download/'
 if not out or not url or not url.startswith(prefix):
     sys.exit(99)
 parts = url[len(prefix):].split('/')
-if len(parts) != 2 or parts[0] not in {set(components) | {'wrapper', 'termux-mcp'}!r}:
+if len(parts) != 2 or parts[0] not in {set(components) | {'wrapper'}!r}:
     sys.exit(99)
 tag, name = parts
 if name in ('', '.', '..') or not all(c.isascii() and (c.isalnum() or c in '._-') for c in name):
@@ -2060,6 +2073,8 @@ if name in ('', '.', '..') or not all(c.isascii() and (c.isalnum() or c in '._-'
 source = pathlib.Path({str(rel)!r}) / tag / name
 if not source.is_file() or source.is_symlink():
     sys.exit(22)
+with open({str(self.root / "curl-requests")!r}, 'a') as log:
+    log.write(tag + '/' + name + '\\n')
 shutil.copyfile(source, out)
 """)
         curl.chmod(0o700)
@@ -2094,7 +2109,7 @@ shutil.copyfile(source, out)
             self.assertEqual(floor.read_text(), str(seq) + "\n")
             selected = root / "current"
             archive = binary + "-aarch64-linux-android.tar.gz"
-            source = rel / ("termux-mcp" if binary.endswith("-mcp") else binary) / archive
+            source = rel / binary / archive
             self.assertEqual(hashlib.sha256((selected / "signed" / archive).read_bytes()).hexdigest(),
                              hashlib.sha256(source.read_bytes()).hexdigest())
             helper = self.home / ".local/lib/codex/transport/tunnel-client/current/scripts/runit_service.py"
@@ -2114,7 +2129,7 @@ shutil.copyfile(source, out)
                 self.assertEqual((self.prefix / "bin/codex-ext").read_bytes(), (selected / binary).read_bytes())
                 self.assertEqual(os.readlink(self.prefix / "bin/cdx"), "codex-ext")
 
-        return rel, priv, components, mcp_files, sign_release, run, assert_installed, assert_no_services
+        return rel, priv, components, sign_release, run, assert_installed, assert_no_services
 
     def _gnu_component_snapshot(self, components):
         """Exact public component state; the distinct Wrapper may commit on refusal."""
@@ -2143,9 +2158,299 @@ shutil.copyfile(source, out)
             visit(root)
         return records
 
+    def _component_only(self, binary, *args, installer=INSTALL, env=None):
+        return subprocess.run(
+            ["sh", str(installer), "--prefix", str(self.prefix), "--component-only", binary, *args],
+            env=self.env if env is None else env, cwd=self.root,
+            capture_output=True, text=True, timeout=120)
+
+    def _wrapper_snapshot(self):
+        paths = [self.prefix / "bin/codex", self.home / ".local/share/codex/wrapper/release-sequence",
+                 self.home / ".local/lib/codex/wrapper/release-public-key.pem",
+                 self.home / ".local/share/codex/wrapper/activation-state",
+                 self.home / "update-started", self.home / "verify-args"]
+        return {str(p): (p.stat().st_ino, p.read_bytes()) if p.exists() else None for p in paths}
+
+    def test_component_only_each_signed_subject_and_unrelated_state(self):
+        import fcntl
+        import json
+        import sys
+        rel, priv, components, _, run, _, no_services = self._gnu_signed_fixture()
+        initial = run("--all")
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        wrapper = self._wrapper_snapshot()
+        requests = self.root / "curl-requests"
+        for binary, (component, seq, extras) in components.items():
+            with self.subTest(binary=binary):
+                seq += 1
+                commit = "b" * 40 if binary.endswith("-mcp") else "c" * 40
+                archive = binary + "-aarch64-linux-android.tar.gz"
+                self._build_signed_component_dir(rel / binary, binary, binary, archive, priv,
+                                                 seq, commit, extras, producer_root=True)
+                root = self.home / ".local/lib/codex" / component
+                old = os.readlink(root / "current")
+                floors = self.home / ".local/share/codex/components"
+                ignored = [str(root), str(floors / (binary + ".sequence"))]
+                if binary == "codex-ext":
+                    ignored += [str(self.prefix / "bin/codex-ext"), str(self.prefix / "bin/cdx")]
+                def other_state():
+                    return {k: v for k, v in self._gnu_component_snapshot(components).items()
+                            if not any(k == x or k.startswith(x + "/") for x in ignored)}
+                before = other_state()
+                requests.write_text("")
+                # An unrelated Ext lock cannot block Shell; a real related
+                # tunnel lock remains checked by the existing UDS group owner.
+                if binary == "termux-shell-mcp":
+                    unrelated = self.home / ".local/lib/codex/ext/.activation.lock"
+                    with unrelated.open("r+b") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        result = self._component_only(binary)
+                else:
+                    result = self._component_only(binary)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("admitted and selected " + binary, result.stdout)
+                self.assertEqual(set(requests.read_text().splitlines()), {
+                    binary + "/" + n for n in ("SHA256SUMS", "SHA256SUMS.sig", archive, archive + ".sha256")})
+                self.assertEqual(other_state(), before)
+                self.assertEqual(self._wrapper_snapshot(), wrapper)
+                self.assertEqual((floors / (binary + ".sequence")).read_text(), str(seq) + "\n")
+                selected = os.readlink(root / "current")
+                self.assertNotEqual(selected, old)
+                self.assertEqual(os.readlink(root / "previous"), old)
+                if binary.endswith("-mcp"):
+                    self.assertTrue(selected.endswith(f"-{seq}"))
+                service = "termux-shell-tunnel" if binary == "tunnel-client" else binary
+                cli = [sys.executable, str(INSTALL.parent / "scripts/runit_service.py"),
+                       "--home", str(self.home), "--prefix", str(self.prefix), "--component", component,
+                       "--binary", binary, "--service", service]
+                status = subprocess.run([*cli, "status"], env=self.env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(status.returncode, 0, status.stderr)
+                observed = json.loads(status.stdout)
+                self.assertEqual(observed["activation_state"], "not_enrolled")
+                self.assertTrue(observed["selected_generation"]["valid"])
+                self.assertEqual(observed["selected_generation"]["version"], Path(selected).name)
+                self.assertIsNone(observed["running_generation"]["version"])
+                # Exact retry and explicit current-contract rollback preserve
+                # unrelated roots and the selected component's monotonic floor.
+                retry = self._component_only(binary)
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                self.assertEqual(os.readlink(root / "current"), selected)
+                if binary == "termux-shell-mcp":
+                    rollback = subprocess.run([*cli, "select-offline", "--previous"],
+                                              env=self.env, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(rollback.returncode, 0, rollback.stderr)
+                    self.assertEqual(os.readlink(root / "current"), old)
+                    self.assertEqual((floors / (binary + ".sequence")).read_text(), str(seq) + "\n")
+                    self.assertEqual(other_state(), before)
+                no_services()
+        self.assertEqual(self._wrapper_snapshot(), wrapper)
+        self.assertFalse(self.has_lock())
+
+    def test_component_only_negative_subject_helper_lock_and_equal_conflict(self):
+        import fcntl
+        import sys
+        rel, priv, components, sign, run, _, no_services = self._gnu_signed_fixture()
+        initial = run("--all")
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        wrapper = self._wrapper_snapshot()
+        binary = "termux-codex-mcp"
+        archive = binary + "-aarch64-linux-android.tar.gz"
+        directory = rel / binary
+        floor = self.home / ".local/share/codex/components" / (binary + ".sequence")
+        before = self._gnu_component_snapshot(components)
+        # Wrong subject and extra signed entry fail before admission.
+        for subject, names in (("termux-shell-mcp", [archive]),
+                               (binary, [archive, archive + ".sha256"])):
+            sign(component=subject, sequence=9, commit="c" * 40, dist=directory,
+                 files=names, private_key=priv)
+            result = self._component_only(binary)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(self._gnu_component_snapshot(components), before)
+        self._build_signed_component_dir(directory, binary, binary, archive, priv, 7, "c" * 40)
+        result = self._component_only(binary)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rollback rejected", result.stderr)
+        self.assertEqual(self._gnu_component_snapshot(components), before)
+        # Equal sequence with a different signed archive/commit is not retry.
+        self._build_signed_component_dir(directory, binary, binary, archive, priv, 8, "c" * 40)
+        result = self._component_only(binary)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("conflicting equal-sequence", result.stderr)
+        self.assertEqual(self._gnu_component_snapshot(components), before)
+        self._build_signed_component_dir(directory, binary, binary, archive, priv, 9, "c" * 40)
+        _, wrong_key, _ = self._gen_key("untrusted-component")
+        result = self._component_only(binary, "--verify-key", str(wrong_key))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot change installed trust", result.stderr)
+        self.assertEqual(self._gnu_component_snapshot(components), before)
+        sidecar = directory / (archive + ".sha256")
+        original_sidecar = sidecar.read_bytes()
+        sidecar.write_bytes(original_sidecar + b"\n")
+        result = self._component_only(binary)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("noncanonical component archive sidecar", result.stderr)
+        sidecar.write_bytes(original_sidecar)
+        self.assertEqual(self._gnu_component_snapshot(components), before)
+        related = self.home / ".local/lib/codex/transport/tunnel-client/.activation.lock"
+        with related.open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self._component_only(binary)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("another activation", result.stderr)
+            self.assertEqual(self._gnu_component_snapshot(components), before)
+        # Standalone typed owner cannot be coerced to admit a sibling.
+        driver = self.root / "wrong-component.py"
+        driver.write_text(f"""import os,sys
+if 'admit-install' in sys.argv:
+    for flag,value in (('--component','mcp/termux-shell'),('--binary','termux-shell-mcp'),('--service','termux-shell-mcp')):
+        sys.argv[sys.argv.index(flag)+1]=value
+os.execv({sys.executable!r},[{sys.executable!r},*sys.argv[1:]])
+""")
+        shim = self.shims / "python3"
+        shim.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{driver}' \"$@\"\n")
+        shim.chmod(0o700)
+        result = self._component_only(binary)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("installer transaction not committed for this component", result.stderr)
+        self.assertEqual(self._gnu_component_snapshot(components), before)
+        shim.unlink()
+        # A stale/unowned lock is not silently reclaimed by component-only.
+        lock = self.prefix / "bin/.codex-install.lock"
+        lock.mkdir()
+        try:
+            result = self._component_only(binary)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(lock.is_dir())
+            self.assertEqual(self._gnu_component_snapshot(components), before)
+        finally:
+            lock.rmdir()
+        for args in (("--all",), ("--setup",), ("--release", "wrapper")):
+            self.assertNotEqual(self._component_only(binary, *args).returncode, 0)
+        self.assertNotEqual(self._component_only("termux-orch").returncode, 0)
+        remote = self.root / "standalone-install.sh"
+        result = self._component_only(binary, installer=remote)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("not admitted or selected (compatible helper unavailable)", result.stdout)
+        after = self._gnu_component_snapshot(components)
+        hold = str(floor.parent / ("." + binary + ".unselected.9."))
+        self.assertTrue(any(k.startswith(hold) for k in after))
+        self.assertEqual({k: v for k, v in after.items() if not k.startswith(hold)}, before)
+        self.assertEqual(self._wrapper_snapshot(), wrapper)
+        no_services()
+
+    @unittest.skipUnless(shutil.which("setsid"), "isolated child group required")
+    def test_component_only_interrupted_owner_recovery(self):
+        import sys
+        release, run, root, floor = self._s13_release_fixture()
+        release(10, "a")
+        first = run()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        wrapper = self._wrapper_snapshot()
+        previous = os.readlink(root / "current")
+        release(12, "b")
+        shim = self.shims / "python3"
+        original = shim.read_bytes()
+        marker = self.root / "child-entered"
+        allow_exit = self.root / "child-exit"
+        finished = self.root / "child-finished"
+        driver = self.root / "hold-admission.py"
+        driver.write_text(f"""import os,sys,time,pathlib
+if 'admit-install' in sys.argv:
+    pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))
+    end=time.monotonic()+25
+    while not pathlib.Path({str(allow_exit)!r}).exists() and time.monotonic()<end:
+        time.sleep(.05)
+    pathlib.Path({str(finished)!r}).touch()
+    sys.exit(37)
+os.execv({sys.executable!r},[{sys.executable!r},*sys.argv[1:]])
+""")
+        shim.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{driver}' \"$@\"\n")
+        shim.chmod(0o700)
+        log = self.root / "interrupted.log"
+        with log.open("w") as out:
+            proc = subprocess.Popen(["sh", str(INSTALL), "--prefix", str(self.prefix),
+                                     "--component-only", "codex-ext"], env=self.env, cwd=self.root,
+                                    stdout=out, stderr=out)
+            try:
+                deadline = time.monotonic()+20
+                while not marker.exists():
+                    self.assertIsNone(proc.poll(), log.read_text())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.05)
+                lock = self.prefix / "bin/.codex-install.lock"
+                self.assertIn("phase=component-admitting", (lock / "transaction").read_text())
+                self.assertIn("pid="+marker.read_text()+"\n", (lock / "updater").read_text())
+                proc.kill()
+                proc.wait(timeout=5)
+                blocked = self.recover()
+                self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
+                self.assertTrue(lock.is_dir())
+                self.assertEqual(floor.read_text(), "10\n")
+                allow_exit.touch()
+                deadline = time.monotonic()+15
+                while not finished.exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.05)
+                while True:
+                    recovered = self.recover()
+                    if recovered.returncode == 0:
+                        break
+                    self.assertLess(time.monotonic(), deadline, recovered.stderr)
+                    time.sleep(.05)
+                self.assertIn("component installer ownership reconciled", recovered.stdout)
+                self.assertFalse(lock.exists())
+                self.assertEqual(os.readlink(root / "current"), previous)
+                self.assertEqual(floor.read_text(), "10\n")
+            finally:
+                allow_exit.touch()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                shim.write_bytes(original)
+        exact = self._component_only("codex-ext")
+        self.assertEqual(exact.returncode, 0, exact.stderr)
+        self.assertEqual(floor.read_text(), "12\n")
+        self.assertEqual(self._wrapper_snapshot(), wrapper)
+
+    def test_component_only_floor_crash_and_exact_retry(self):
+        release, run, root, floor = self._s13_release_fixture()
+        release(10, "a")
+        first = run()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        wrapper = self._wrapper_snapshot()
+        previous = os.readlink(root / "current")
+        expected = release(12, "b")
+        env = dict(self.env, S13_COMPONENT_FAULT="publish")
+        failed = self._component_only("codex-ext", env=env)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("injected public generation publication failure", failed.stderr)
+        self.assertEqual(floor.read_text(), "12\n")
+        self.assertTrue((floor.parent / ".codex-ext.admission").is_dir())
+        self.assertEqual(os.readlink(root / "current"), previous)
+        self.assertFalse((root / "generations/0.1.0-bbbbbbbb").exists())
+        exact = self._component_only("codex-ext")
+        self.assertEqual(exact.returncode, 0, exact.stderr)
+        self.assertEqual((self.prefix / "bin/codex-ext").read_bytes(), expected)
+        self.assertEqual(os.readlink(root / "previous"), previous)
+        self.assertEqual(self._wrapper_snapshot(), wrapper)
+        self.assertFalse(self.has_lock())
+
+    def test_packaging_consumer_all_managed_singletons(self):
+        import json
+        import sys
+        rel, _, components, _, _, _, _ = self._gnu_signed_fixture()
+        for binary, (component, _, _) in components.items():
+            with self.subTest(binary=binary):
+                archive = rel / binary / (binary + "-aarch64-linux-android.tar.gz")
+                result = subprocess.run([sys.executable, str(INSTALL.parent / ".github/scripts/check_component_archive.py"),
+                                         str(archive), "--component", component, "--commit", "b" * 40],
+                                        env=self.env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["sequence"], 1)
+
     def test_gnu_tar_signed_all_components_and_refusals(self):
         import fcntl
-        rel, priv, components, mcp_files, sign, run, check, no_services = self._gnu_signed_fixture()
+        rel, priv, components, sign, run, check, no_services = self._gnu_signed_fixture()
         result = run("--all")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for binary in components:
@@ -2160,18 +2465,18 @@ shutil.copyfile(source, out)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("another activation", rejected.stderr)
             self.assertEqual(self._gnu_component_snapshot(components), before)
-        # Substitution of one member under a different group's signed filename.
-        group = rel / "termux-mcp"
+        # Cross-component archive substitution under the selected signed filename.
+        group = rel / "termux-codex-mcp"
         name = "termux-codex-mcp-aarch64-linux-android.tar.gz"
         sibling = "termux-shell-mcp-aarch64-linux-android.tar.gz"
-        shutil.copyfile(group / sibling, group / name)
+        shutil.copyfile(rel / "termux-shell-mcp" / sibling, group / name)
         rejected = run("--components", "termux-codex-mcp")
         self.assertNotEqual(rejected.returncode, 0)
         self.assertEqual(self._gnu_component_snapshot(components), before)
         digest = hashlib.sha256((group / name).read_bytes()).hexdigest()
         (group / (name + ".sha256")).write_text(f"{digest}  {name}\n")
-        sign(component="termux-mcp", sequence=9, commit="c" * 40, dist=group,
-             files=mcp_files, private_key=priv)
+        sign(component="termux-codex-mcp", sequence=9, commit="c" * 40, dist=group,
+             files=[name], private_key=priv)
         rejected = run("--components", "termux-codex-mcp")
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("termux-codex-mcp", rejected.stderr)
@@ -2181,7 +2486,7 @@ shutil.copyfile(source, out)
     def test_gnu_tar_root_refusals_before_component_effect(self):
         import io
         import tarfile
-        rel, priv, components, _, sign, run, _, no_services = self._gnu_signed_fixture()
+        rel, priv, components, sign, run, _, no_services = self._gnu_signed_fixture()
         tag = "tunnel-client"
         name = tag + "-aarch64-linux-android.tar.gz"
         archive = rel / tag / name
@@ -2209,7 +2514,7 @@ shutil.copyfile(source, out)
                 no_services()
 
     def test_gnu_tar_existing_unselected_root_stays_pending(self):
-        _, _, components, _, _, run, check, no_services = self._gnu_signed_fixture()
+        _, _, components, _, run, check, no_services = self._gnu_signed_fixture()
         root = self.home / ".local/lib/codex/ext"
         root.mkdir(parents=True, mode=0o700)
         result = run("--components", "tunnel-client,codex-ext")
@@ -2255,19 +2560,13 @@ shutil.copyfile(source, out)
         import shutil
         import runpy
         sign_release = runpy.run_path(str(Path(__file__).with_name("release_sign.py")))["sign_release"]
-        mcp_release = rel / "termux-mcp"
-        mcp_release.mkdir()
-        mcp_archive_names = [archive for tag, _, archive, _, _ in components if tag.endswith("-mcp")]
-        for tag, _, archive, _, _ in components:
-            if archive in mcp_archive_names:
-                for name in (archive, archive + ".sha256"):
-                    shutil.move(rel / tag / name, mcp_release / name)
+        codex_release = rel / "termux-codex-mcp"
+        codex_archive = "termux-codex-mcp-aarch64-linux-android.tar.gz"
+        chat_archive = "termux-chatgpt-mcp-aarch64-linux-android.tar.gz"
 
-        def sign_bundle(sequence):
-            sign_release(component="termux-mcp", sequence=sequence, commit=commit_hex,
-                         dist=mcp_release, files=mcp_archive_names, private_key=priv)
-
-        sign_bundle(8)
+        def sign_codex(sequence):
+            sign_release(component="termux-codex-mcp", sequence=sequence, commit=commit_hex,
+                         dist=codex_release, files=[codex_archive], private_key=priv)
 
         curl = self.shims / "curl"
         curl.write_text(
@@ -2326,28 +2625,22 @@ shutil.copyfile(source, out)
 
         # The selected component is staged and advances its own floor even when
         # an unrelated archive is unavailable. The other floor and link stay split.
-        sign_bundle(9)
-        chat_archive = next(name for name in mcp_archive_names if name.startswith("termux-chatgpt-"))
-        (mcp_release / chat_archive).unlink()
+        sign_codex(9)
+        (rel / "termux-chatgpt-mcp" / chat_archive).unlink()
         chat_current = self.home / ".local/lib/codex/mcp/termux-chatgpt/current"
         chat_link = os.readlink(chat_current)
         updated = self._run_release_install("--components", "termux-codex-mcp", "--no-services", "--no-setup")
         self.assertEqual(updated.returncode, 0, updated.stderr)
         floors = self.home / ".local/share/codex/components"
         self.assertEqual((floors / "termux-codex-mcp.sequence").read_text(), "9\n")
-        self.assertEqual((floors / "termux-chatgpt-mcp.sequence").read_text(), "8\n")
+        self.assertEqual((floors / "termux-chatgpt-mcp.sequence").read_text(), "5\n")
         self.assertEqual(os.readlink(chat_current), chat_link)
         codex_root = self.home / ".local/lib/codex/mcp/termux-codex"
         staged = codex_root / f"generations/0.1.0-{commit_hex[:8]}-9/signed/SHA256SUMS"
-        self.assertEqual(staged.read_bytes(), (mcp_release / "SHA256SUMS").read_bytes())
+        self.assertEqual(staged.read_bytes(), (codex_release / "SHA256SUMS").read_bytes())
 
-        # Recreate the archived inputs to sign an older bundle. Its selected
-        # Codex component must be rejected before any artifact is used.
-        self._build_signed_component_dir(
-            mcp_release, "termux-chatgpt-mcp", "termux-chatgpt-mcp", chat_archive,
-            priv, 5, commit_hex,
-        )
-        sign_bundle(8)
+        # Older ordinary singleton publication is rejected by the same floor.
+        sign_codex(8)
         rb = self._run_release_install("--components", "termux-codex-mcp", "--no-services", "--no-setup")
         self.assertNotEqual(rb.returncode, 0)
         self.assertIn("rollback rejected", rb.stderr)

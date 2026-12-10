@@ -17,7 +17,7 @@ from scripts import runit_service as rs
 
 def check_archive(archive: Path, component: str, commit: str) -> dict:
     binary = rs.RELEASE_COMPONENTS[component]
-    tag = "termux-mcp" if binary in rs.MCP_BUNDLE_COMPONENTS else binary
+    tag = binary
     name = f"{binary}-aarch64-linux-android.tar.gz"
     if archive.name != name:
         raise ValueError(f"expected {name}")
