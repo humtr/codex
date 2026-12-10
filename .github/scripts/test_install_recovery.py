@@ -18,7 +18,6 @@ from unittest import mock
 
 INSTALL = Path(__file__).resolve().parents[2] / "install.sh"
 ARCHIVE = "codex-aarch64-linux-android.tar.gz"
-OLD_ARCHIVE = "codex-wrapper-aarch64-linux-android.tar.gz"
 IS_ANDROID_LINKER = Path("/system/bin/linker64").is_file()
 
 
@@ -688,53 +687,26 @@ fi
             env=self.env, capture_output=True, text=True,
         )
 
-    def test_archive_transition_rejects_mixed_release_before_replacement(self):
-        previous_installer = self.root / "previous-install.sh"
-        snapshot = subprocess.run(
-            ["git", "show", "a498398505538c6828708be21d36ebde1b7cf85a:install.sh"],
-            cwd=INSTALL.parent, capture_output=True,
-        )
-        # Shallow CI checkouts may no longer contain the original installer.
-        # The release verification path uses the same code and its old basename.
-        previous_installer.write_bytes(snapshot.stdout if snapshot.returncode == 0 else
-                                       INSTALL.read_bytes().replace(ARCHIVE.encode(), OLD_ARCHIVE.encode()))
-        priv, pub, _ = self._gen_key("archive-transition")
-        old = self.root / "old-release"
-        new = self.root / "new-release"
+    def test_canonical_release_rejects_mixed_signed_bytes_before_replacement(self):
+        priv, pub, _ = self._gen_key("mixed-canonical")
+        first = self.root / "first-release"
+        second = self.root / "second-release"
         mixed = self.root / "mixed-release"
-        self._build_signed_release_dir(old, priv, 1, self.old.read_bytes(),
-                                       archive=OLD_ARCHIVE, installer=previous_installer)
-        self._build_signed_release_dir(new, priv, 2, self.new.read_bytes())
+        self._build_signed_release_dir(first, priv, 1, self.old.read_bytes())
+        self._build_signed_release_dir(second, priv, 2, self.new.read_bytes())
         mixed.mkdir()
         self._install_curl_shim(mixed)
-
-        scenarios = [
-            (previous_installer, new, new, (old, new)),
-            (INSTALL, old, old, (old, new)),
-            (INSTALL, new, old, (old, new)),
-            (INSTALL, old, new, (old, new)),
-            (INSTALL, new, new, (old,)),
-            (previous_installer, new, new, (new,)),
-        ]
-        for installer, manifest, signature, archives in scenarios:
-            with self.subTest(installer=installer.name, manifest=manifest.name,
-                              signature=signature.name, archives=archives):
-                for file in mixed.iterdir():
-                    file.unlink()
-                shutil.copyfile(manifest / "SHA256SUMS", mixed / "SHA256SUMS")
-                shutil.copyfile(signature / "SHA256SUMS.sig", mixed / "SHA256SUMS.sig")
-                for release in archives:
-                    archive = OLD_ARCHIVE if release == old else ARCHIVE
-                    for name in (archive, archive + ".sha256"):
-                        shutil.copyfile(release / name, mixed / name)
-                result = self._run_release_install("--verify-key", str(pub), installer=installer)
+        for manifest, signature, archive in ((first, first, second), (first, second, first),
+                                             (second, first, second), (second, second, first)):
+            with self.subTest(manifest=manifest.name, signature=signature.name, archive=archive.name):
+                shutil.copyfile(manifest/"SHA256SUMS", mixed/"SHA256SUMS")
+                shutil.copyfile(signature/"SHA256SUMS.sig", mixed/"SHA256SUMS.sig")
+                shutil.copyfile(archive/ARCHIVE, mixed/ARCHIVE)
+                result = self._run_release_install("--verify-key", str(pub))
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("SHA256SUMS", result.stderr + result.stdout)
-                self.assertNotIn("installed codex wrapper to", result.stdout)
                 self.assertTrue(self.old_bytes())
                 self.assertFalse(self.has_lock())
-                self.assertFalse(list((self.prefix / "bin").glob(".codex.previous.*")))
-                self.assertFalse((self.home / "update-started").exists())
+                self.assertFalse((self.home/"update-started").exists())
 
     @unittest.skipUnless(IS_ANDROID_LINKER, "requires real Android linker branch")
     def test_blocked_verification_never_starts_updater(self):
@@ -793,8 +765,9 @@ fi
         lock.mkdir()
         (lock / "owner").write_text("pid=12345\nstart=1\nboot=prior-boot\n")
         (lock / "transaction").write_text(
-            "format=codex-install-v1\nphase=updated\nold_sha=none\n"
+            "format=codex-install\nphase=updated\nold_sha=none\n"
             f"new_sha={candidate_sha}\nstate_before=none\nskip_upstream=0\nrequested_version=none\n"
+            "signed_sequence=none\nsigned_key_sha=none\nsigned_previous_sequence=none\nsigned_previous_key_sha=none\n"
         )
         transaction = (lock / "transaction").read_bytes()
         activation = active.read_bytes()
@@ -818,7 +791,7 @@ fi
                        check=True, capture_output=True)
         return priv, pub, hashlib.sha256(pub.read_bytes()).hexdigest()
 
-    def test_signed_v2_manifest_canonical_line_grammar(self):
+    def test_signed_manifest_canonical_line_grammar(self):
         import runpy
         rs = runpy.run_path(str(Path(__file__).with_name("release_sign.py")))
         priv, pub, pin = self._gen_key("strict-reader")
@@ -849,12 +822,17 @@ fi
                 self.assertEqual((self.prefix / "bin/codex").read_bytes(), before)
                 self.assertFalse(floor.exists())
                 print("REFUSED coherent signature with", name, flush=True)
+        manifest.write_bytes(raw.replace(b"# format=codex-release-sums", b"# format=foreign"))
+        rs["sign_ed25519_file"]("openssl", priv, manifest, sig)
+        denied = self._run_release_install(*args)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("unexpected SHA256SUMS format", denied.stderr)
+        self.assertFalse(floor.exists())
         manifest.write_bytes(raw)
         rs["sign_ed25519_file"]("openssl", priv, manifest, sig)
         actual = self._run_release_install(*args)
         self.assertEqual(actual.returncode, 0, actual.stderr + actual.stdout)
         self.assertEqual(floor.read_text(), "2\n")
-        print("canonical signed v2 positive PASS", flush=True)
 
     def test_i17_signed_release_verify_rollback_tamper_and_key_rotation(self):
         import importlib.util
@@ -1011,36 +989,6 @@ fi
                     self.assertEqual(retired.read_bytes(), pub1.read_bytes())
                 self.assertEqual(self.recover().returncode, 0)
                 self.assertFalse((self.home / "update-started").exists())
-
-    def test_legacy_signed_journal_recovers_without_replay(self):
-        _, pub, sha = self._gen_key("legacy")
-        seq = self.home / ".local/share/codex/wrapper/release-sequence"
-        key = self.home / ".local/lib/codex/wrapper/release-public-key.pem"
-        for path in (seq, key):
-            path.parent.mkdir(parents=True)
-        key.write_bytes(pub.read_bytes())
-        lock = self.prefix / "bin/.codex-install.lock"
-        candidate = self.prefix / "bin/codex"
-        for phase in ("swapped", "committing", "committed"):
-            with self.subTest(phase=phase):
-                seq.write_text("6\n" if phase == "committed" else "5\n")
-                lock.mkdir()
-                # Different boot identity proves the recorded writer is gone.
-                (lock / "owner").write_text("pid=12345\nstart=1\nboot=prior-boot\n")
-                shutil.copyfile(self.new, candidate)
-                shutil.copyfile(self.old, candidate.parent / ".codex.previous.12345")
-                (lock / "transaction").write_text(
-                    f"format=codex-install-v1\nphase={phase}\n"
-                    f"old_sha={hashlib.sha256(self.old.read_bytes()).hexdigest()}\n"
-                    f"new_sha={hashlib.sha256(self.new.read_bytes()).hexdigest()}\n"
-                    f"state_before=none\nskip_upstream=1\nrequested_version=none\n"
-                    f"signed_sequence=6\nsigned_key_sha={sha}\n")
-                result = self.recover()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertFalse(self.has_lock())
-                self.assertEqual(seq.read_text().strip(), "5" if phase == "swapped" else "6")
-                self.assertEqual(key.read_bytes(), pub.read_bytes())
-                self.assertEqual(self.old_bytes(), phase == "swapped")
 
     def _build_signed_component_dir(
         self, tag_dir: Path, component: str, bin_name: str, tarball_name: str,
@@ -1633,38 +1581,6 @@ if fault=='hold-owner':
         x=recover();self.assertEqual(x.returncode,0,x.stderr)
         self._ext_assert_complete(root,floor,after,new,12)
 
-    def test_v12_ext_recovery_legacy_higher_floor(self):
-        (release,run,recover,helper,root,floor,old,new,before,after,entry,alias,
-         intent,raw,record,signed_release,exact_release,refuse)=self._ext_pending_setup()
-        x=recover();self.assertEqual(x.returncode,0,x.stderr)
-        r=run();self.assertEqual(r.returncode,0,r.stderr)
-        self._ext_assert_complete(root,floor,after,new,12)
-        # Reconstruct an older compatible writer's reachable pending-floor
-        # reservation using actual authenticated public13 from real install.
-        # No new product lower reservation or arbitrary rollback is invoked.
-        latest=release(13,"d");r=run();self.assertEqual(r.returncode,0,r.stderr)
-        self.assertEqual(floor.read_text(),"13\n")
-        for name,target in zip(("current","previous"),(before[0],before[0])):
-            p=root/name;p.unlink();p.symlink_to(target)
-        entry.write_bytes(old);intent.write_bytes(raw)
-        floor.write_text("12\n")
-        refuse("authenticated public13 above regressed floor12")
-        floor.write_text("13\n")
-        x=recover();self.assertEqual(x.returncode,0,x.stderr)
-        self._ext_assert_complete(root,floor,before,old,13)
-        print("Ext legacy higher actual authenticated floor13 preserved on precommit12 recovery",flush=True)
-        floor.write_text("12\n")
-        refuse("settled no-intent with regressed floor")
-        floor.write_text("13\n")
-        # Committed pair from the same retained intent with old public entry.
-        for name,target in zip(("current","previous"),after):
-            p=root/name;p.unlink();p.symlink_to(target)
-        intent.write_bytes(raw)
-        x=recover();self.assertEqual(x.returncode,0,x.stderr)
-        self._ext_assert_complete(root,floor,after,new,13)
-        r=run();self.assertEqual(r.returncode,0,r.stderr)
-        self._ext_assert_complete(root,floor,("generations/0.1.0-dddddddd",after[0]),latest,13)
-
     def test_s13_floor_write_uncertain_sync_and_exact_retry(self):
         self._assert_floor_write_uncertain_sync_and_exact_retry(producer_root=False)
 
@@ -1726,88 +1642,37 @@ if fault=='hold-owner':
         self.assertEqual((os.readlink(root/"current"),entry.read_bytes()),before[:2])
         self.assertFalse((root/"generations/0.1.0-bbbbbbbb").exists())
 
-    def test_s13_legacy_lagging_floor_and_public_prefix_proof(self):
-        release,run,root,floor=self._s13_release_fixture()
-        old=release(10,"a");r=run();self.assertEqual(r.returncode,0,r.stderr)
-        new=release(12,"b");r=run();self.assertEqual(r.returncode,0,r.stderr)
-        entry=self.prefix/"bin/codex-ext"
-        final=root/"generations/0.1.0-bbbbbbbb"
-        # Original old writer could publish the prefix before updating
-        # selected/current or the numeric floor. Exact actual public bytes.
-        (root/"current").unlink();(root/"current").symlink_to("generations/0.1.0-aaaaaaaa")
-        (root/"previous").unlink()
-        floor.write_text("10\n")
-        self.assertEqual(entry.read_bytes(),new)
-        release(11,"c");r=run();self.assertNotEqual(r.returncode,0);self.assertIn("rollback rejected",r.stderr)
-        self.assertEqual(floor.read_text(),"12\n")
-        self.assertEqual(entry.read_bytes(),new)
-        self.assertFalse((root/"generations/0.1.0-cccccccc").exists())
-        # An ambiguous/tampered prefix is not authenticated provenance.
-        entry.write_bytes(b"ambiguous-public")
-        release(13,"d");r=run();self.assertNotEqual(r.returncode,0);self.assertIn("ambiguous codex-ext public entry",r.stderr)
-        self.assertEqual(floor.read_text(),"12\n")
-        self.assertFalse((root/"generations/0.1.0-dddddddd").exists())
-
-    def test_v11_unselected_public_legacy_floor(self):
-        # Exact old public generation before prefix/pair/floor interruption,
-        # reconstructed from actual locally signed installs as in V11.
-        release,run,root,floor=self._s13_release_fixture()
-        old=release(10,"a");r=run();self.assertEqual(r.returncode,0,r.stderr)
-        high=release(12,"b");r=run();self.assertEqual(r.returncode,0,r.stderr)
-        entry=self.prefix/"bin/codex-ext"
-        final=root/"generations/0.1.0-bbbbbbbb"
-        archive=final/"signed/codex-ext-aarch64-linux-android.tar.gz"
-        saved_archive=archive.read_bytes()
-        high_release={p.name:p.read_bytes() for p in (self.root/"release-s13/codex-ext").iterdir() if p.is_file()}
-        (root/"current").unlink();(root/"current").symlink_to("generations/0.1.0-aaaaaaaa")
-        (root/"previous").unlink();entry.write_bytes(old)
-        initial=(os.readlink(root/"current"),entry.read_bytes())
-        release(11,"c")
-        manifest=final/"signed/SHA256SUMS"
-        signed_manifest=manifest.read_bytes()
-        for kind in ("absent-archive","forged-sequence","tampered-extraction","authenticated"):
-            with self.subTest(kind=kind):
-                floor.write_text("10\n")
-                if kind=="absent-archive":archive.unlink()
-                elif kind=="forged-sequence":manifest.write_bytes(signed_manifest.replace(b"# sequence=12",b"# sequence=9"))
-                elif kind=="tampered-extraction":(final/"codex-ext").write_bytes(b"forged")
-                r=run()
-                self.assertNotEqual(r.returncode,0,r.stderr)
-                self.assertFalse((root/"generations/0.1.0-cccccccc").exists())
-                self.assertEqual((os.readlink(root/"current"),entry.read_bytes()),initial)
-                self.assertFalse(os.path.lexists(root/"previous"))
-                self.assertTrue(final.is_dir())
-                self.assertEqual(floor.read_text(),"12\n" if kind=="authenticated" else "10\n")
-                print("V11 unselected legacy public12:",kind,"exit",r.returncode,"floor",floor.read_text().strip(),"no public11",flush=True)
-                if kind=="absent-archive":archive.write_bytes(saved_archive)
-                elif kind=="forged-sequence":manifest.write_bytes(signed_manifest)
-                elif kind=="tampered-extraction":(final/"codex-ext").write_bytes(high)
-        # Actual exact same authenticated12 then higher13 remains useful.
-        for name,data in high_release.items():(self.root/"release-s13/codex-ext"/name).write_bytes(data)
-        r=run();self.assertEqual(r.returncode,0,r.stderr)
-        self.assertEqual(entry.read_bytes(),high)
-        self.assertEqual(floor.read_text(),"12\n")
-        release(13,"d");r=run();self.assertEqual(r.returncode,0,r.stderr)
-        self.assertEqual(floor.read_text(),"13\n")
-        self.assertFalse(self.has_lock())
-
-    def test_s13_legacy_archive_reattest_exact_not_local_sums(self):
-        release,run,root,floor=self._s13_release_fixture()
-        old=release(10,"a");r=run();self.assertEqual(r.returncode,0,r.stderr)
-        final=root/"generations/0.1.0-aaaaaaaa"
-        archive=final/"signed/codex-ext-aarch64-linux-android.tar.gz"
-        archive.unlink();floor.write_text("9\n")
-        r=run();self.assertEqual(r.returncode,0,r.stderr)
-        self.assertTrue(archive.is_file());self.assertEqual(floor.read_text(),"10\n")
-        self.assertEqual((self.prefix/"bin/codex-ext").read_bytes(),old)
-        archive.unlink()
-        (final/"bin/codex-ext").write_bytes(b"forged")
-        (final/"codex-ext").write_bytes(b"forged")
-        (final/"SHA256SUMS").write_text(hashlib.sha256(b"forged").hexdigest()+"  bin/codex-ext\n")
-        floor.write_text("9\n")
-        r=run();self.assertNotEqual(r.returncode,0)
-        self.assertEqual(floor.read_text(),"9\n")
-        self.assertFalse(archive.exists())
+    def test_public_inventory_requires_canonical_floor_and_retained_archive(self):
+        release, run, root, floor = self._s13_release_fixture()
+        old = release(10, "a")
+        r = run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        current = root / "generations/0.1.0-aaaaaaaa"
+        archive = current / "signed/codex-ext-aarch64-linux-android.tar.gz"
+        saved = archive.read_bytes()
+        entry = self.prefix / "bin/codex-ext"
+        before = (os.readlink(root / "current"), entry.read_bytes())
+        release(12, "b")
+        for fault in ("missing-archive", "regressed-floor"):
+            with self.subTest(fault=fault):
+                if fault == "missing-archive":
+                    archive.unlink()
+                else:
+                    floor.write_text("9\n")
+                result = run()
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((os.readlink(root / "current"), entry.read_bytes()), before)
+                self.assertFalse((root / "generations/0.1.0-bbbbbbbb").exists())
+                self.assertEqual(floor.read_text(), "9\n" if fault == "regressed-floor" else "10\n")
+                if fault == "missing-archive":
+                    self.assertFalse(archive.exists())
+                    archive.write_bytes(saved)
+                else:
+                    floor.write_text("10\n")
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(floor.read_text(), "12\n")
+        self.assertNotEqual(entry.read_bytes(), old)
 
     def test_s13_unknown_root_and_remote_no_helper_private_stage_only(self):
         release,run,root,floor=self._s13_release_fixture()
@@ -2126,7 +1991,7 @@ if fault=='hold-owner':
         unchanged()
         print("actual signed canonical installer: all 3 Provider members, active exact noop, stopped companion pending, missing config preeffect refusal, higher stage-only",flush=True)
 
-    def _gnu_signed_fixture(self, *, retirement=False):
+    def _gnu_signed_fixture(self):
         """Use the real standalone installer and the helper in its signed tunnel."""
         import json
         import runpy
@@ -2158,10 +2023,8 @@ if fault=='hold-owner':
         mcp_files = []
         for binary, (_, seq, extras) in components.items():
             name = binary + "-aarch64-linux-android.tar.gz"
-            reader = b'#!/bin/sh\n[ "$1" = binding-reader-level ] || exit 2\necho 2\n'
             self._build_signed_component_dir(rel / binary, binary, binary, name, priv,
-                                             seq, commit, extras, producer_root=True,
-                                             payload=reader if retirement and binary == "chatgpt-provider" else None)
+                                             seq, commit, extras, producer_root=True)
             if binary.endswith("-mcp"):
                 for asset in (name, name + ".sha256"):
                     shutil.move(rel / binary / asset, grouped / asset)
@@ -2252,770 +2115,6 @@ shutil.copyfile(source, out)
                 self.assertEqual(os.readlink(self.prefix / "bin/cdx"), "codex-ext")
 
         return rel, priv, components, mcp_files, sign_release, run, assert_installed, assert_no_services
-
-    def _first_epoch_fixture(self, *, expanded_inventory=False, prepare_missing_lock=False):
-        """Fixture keys, actual installer owner, actual isolated native receivers."""
-        import importlib.util, json, shlex, sys
-        rel, priv, components, mcp_files, sign_release, run, _, _ = self._gnu_signed_fixture(retirement=True)
-        original = run("--all")
-        self.assertEqual(original.returncode, 0, original.stderr)
-        spec = importlib.util.spec_from_file_location("epoch_supervisor", INSTALL.parent / "scripts/runit_service.py")
-        rs = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(rs)
-        spec = importlib.util.spec_from_file_location("epoch_signer", Path(__file__).with_name("release_sign.py"))
-        signing = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(signing)
-        key = self.home / ".local/lib/codex/wrapper/release-public-key.pem"
-        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
-        tags = ("wrapper", "chatgpt-provider", "codex-ext", "tunnel-client", "termux-mcp")
-        packet = self.root / "epoch-packet"
-        packet.mkdir(mode=0o700)
-        def v1(directory):
-            sums, sig = directory / "SHA256SUMS", directory / "SHA256SUMS.sig"
-            sums.write_bytes(sums.read_bytes().replace(b"codex-release-sums-v2", b"codex-release-sums-v1"))
-            signing.sign_ed25519_file("openssl", priv, sums, sig)
-        def capture(epoch):
-            result = {}
-            for number, tag in enumerate(tags, 1):
-                directory = packet / epoch / tag
-                directory.mkdir(parents=True, mode=0o700)
-                files = sorted(p for p in (rel / tag).iterdir() if p.is_file())
-                for source in files:
-                    shutil.copyfile(source, directory / source.name)
-                    (directory / source.name).chmod(0o600)
-                manifest = signing._parse_sums((directory / "SHA256SUMS").read_bytes(),
-                                               "codex-release-sums-" + ("v1" if epoch == "old" else "v2"))
-                result[tag] = {"id": number, "ref": manifest["commit"], "sequence": manifest["sequence"],
-                    "assets": {p.name: {"id": number * 100 + i, "sha256": digest(directory / p.name)}
-                               for i, p in enumerate(files, 1)}}
-            return result
-        for tag in tags:
-            v1(rel / tag)
-        old_public = capture("old")
-        scopes, supervisors = {}, {}
-        roots = self.home / ".local/lib/codex"
-        for binary, (component, sequence, extras) in components.items():
-            root = roots / component
-            version = os.readlink(root / "current").split("/")[-1]
-            current = root / "generations" / version
-            tag = "termux-mcp" if binary.endswith("-mcp") else binary
-            archive = binary + "-aarch64-linux-android.tar.gz"
-            for name in ("SHA256SUMS", "SHA256SUMS.sig"):
-                shutil.copyfile(packet / "old" / tag / name, current / "signed" / name)
-            # One metadata-only original previous per root, including the
-            # historical singleton MCP naming, with no original archive.
-            prior_version = ("v0.0.22" if binary == "tunnel-client" else "0.1.0") + "-dddddddd"
-            prior = root / "generations" / prior_version
-            (prior / "signed").mkdir(parents=True, mode=0o700)
-            shutil.copyfile(packet / "old" / tag / archive, prior / "signed" / archive)
-            sign_release(component=binary, sequence=1, commit="d" * 40,
-                         dist=prior / "signed", files=[archive], private_key=priv)
-            v1(prior / "signed")
-            (prior / "signed" / archive).unlink()
-            (prior / "historical-bytes").write_bytes(b"preserve exactly; not an executable proof")
-            (root / "previous").symlink_to("generations/" + prior_version)
-            (current / "signed" / archive).unlink()
-            def entry(path, tag):
-                signed = path / "signed"
-                m = rs._verified_release_manifest(self.home, signed, tag, predecessor=True)
-                return {"inode": list(rs.identity(path.stat())), "sequence": m["sequence"],
-                        "commit": m["commit"], "manifest": m["manifest"], "signature": m["signature"],
-                        "key": m["key"], "archive": m["files"][archive], "tag": m["tag"]}
-            scope = {"old_floor": sequence, "current": version, "previous": prior_version,
-                     "entries": {version: entry(current, tag), prior_version: entry(prior, binary)},
-                     "original": f"old/{tag}/{archive}", "domain": None,
-                     "ext_alias": list(rs.identity((self.prefix / "bin/cdx").lstat())) if component == "ext" else None}
-            if expanded_inventory:
-                # Match V7's finite 23-directory shape: six active originals,
-                # six previous and eleven noncurrent histories (seven historical
-                # singleton MCP manifests). All history remains metadata-only.
-                extra = {"codex-ext": 2, "chatgpt-provider": 3, "tunnel-client": 2,
-                         "termux-shell-mcp": 1, "termux-codex-mcp": 2,
-                         "termux-chatgpt-mcp": 1}[binary]
-                for number in range(2, 2 + extra):
-                    old_commit = f"{number:08x}" + "e" * 32
-                    old_version = ("v0.0.21" if binary == "tunnel-client" else "0.1.0") + "-" + old_commit[:8]
-                    history = root / "generations" / old_version
-                    (history / "signed").mkdir(parents=True, mode=0o700)
-                    shutil.copyfile(packet / "old" / tag / archive, history / "signed" / archive)
-                    sign_release(component=binary, sequence=number, commit=old_commit,
-                                 dist=history / "signed", files=[archive], private_key=priv)
-                    v1(history / "signed")
-                    (history / "signed" / archive).unlink()
-                    (history / "historical-bytes").write_bytes(("original history " + old_version).encode())
-                    scope["entries"][old_version] = entry(history, binary)
-            scopes[component] = scope
-            service = "termux-shell-tunnel" if binary == "tunnel-client" else binary
-            companions = ["chatgpt-provider-janmori101", "chatgpt-provider-szob"] if binary == "chatgpt-provider" else []
-            supervisors[component] = rs.ServiceSupervisor(home=self.home, prefix=self.prefix, component=component,
-                                                         binary_name=binary, service_name=service,
-                                                         companion_services=companions)
-            with self.assertRaises(rs.SupervisionError):
-                rs.artifact_identity(self.home, current, component, binary,
-                                     archive_source=packet / "old" / tag / archive)
-        # Build the exact generated registration shape and let actual isolated
-        # runsv receivers create and settle native lock/FIFO state.
-        services = {}
-        for short in ("termux-shell", "termux-codex", "termux-chatgpt"):
-            worker, tunnel = short + "-mcp", short + "-tunnel"
-            socket = self.home / ".local/state/codex/services" / worker / "mcp.sock"
-            config = self.home / ".config/codex/tunnels" / (short + ".yaml")
-            config.parent.mkdir(parents=True, exist_ok=True)
-            config.write_text('mcp:\n  server_urls:\n    - channel: main\n      url: "http://localhost/mcp"\n      unix_socket: "' + str(socket) + '"\n  oauth_discovery: disabled\n  startup_wait_timeout: 30s\n  max_concurrent_requests: 10\n')
-            config.chmod(0o600)
-            services[worker] = (roots / "mcp" / short / "current" / worker, ["--unix-socket", str(socket)])
-            services[tunnel] = (roots / "transport/tunnel-client/current/tunnel-client",
-                                ["run", "--admin-ui.codex-enabled=false", "--config", str(config)])
-        for i, suffix in enumerate(("", "-janmori101", "-szob")):
-            name = "chatgpt-provider" + suffix
-            config = self.home / ".config/codex/providers" / ("chatgpt" + suffix + ".toml")
-            config.parent.mkdir(parents=True, exist_ok=True)
-            config.write_text(f'[server]\nbind = "127.0.0.1:{4319+i}"\nstate_dir = "{self.root}/state-{i}"\n'
-                              f'[host]\nprofile_dir = "{self.root}/profile-{i}"\n')
-            config.chmod(0o600)
-            services[name] = (roots / "providers/chatgpt/current/chatgpt-provider",
-                              ["serve"] if not suffix else ["serve", "--config", str(config)])
-        for name, (image, args) in services.items():
-            path = self.prefix / "var/service" / (".codex-offline-" + name)
-            (path / "log").mkdir(parents=True, mode=0o700)
-            log = self.home / ".local/state/codex/services" / name / "log"
-            log.mkdir(parents=True, mode=0o700)
-            (path / "run").write_text("#!/bin/sh\nset -eu\nexec 2>&1\nexec " + shlex.join([str(image), *args]) + "\n")
-            (path / "log/run").write_text("#!/bin/sh\nexec svlogd -tt " + shlex.quote(str(log)) + "\n")
-            (path / "run").chmod(0o700)
-            (path / "log/run").chmod(0o700)
-            (path / "down").touch(mode=0o600)
-            proc = subprocess.Popen([shutil.which("runsv"), str(path)], cwd=self.root,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                deadline = time.monotonic() + 12
-                while True:
-                    out = subprocess.run([shutil.which("sv"), "status", str(path)], capture_output=True, text=True)
-                    if out.stdout.startswith("down:"):
-                        break
-                    self.assertLess(time.monotonic(), deadline, "isolated native receiver startup")
-                    time.sleep(.04)
-                stopped = subprocess.run([shutil.which("sv"), "-w", "5", "shutdown", str(path)],
-                                         capture_output=True, timeout=8)
-                self.assertEqual(stopped.returncode, 0, stopped.stderr)
-                proc.wait(timeout=8)
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.wait(timeout=8)
-        for component, sup in supervisors.items():
-            with sup._activation_lock() as check:
-                with sup._offline_domain(check) as (verify, domain):
-                    scopes[component]["domain"] = domain
-        ext = supervisors["ext"]
-        lock = ext.comp_root / ".activation.lock"
-        if prepare_missing_lock:
-            lock.unlink()
-            scopes["ext"]["domain"]["roots"][str(ext.comp_root)][1] = None
-        wrapper_old = digest(self.prefix / "bin/codex")
-        # Retain exact fixture public v1 originals outside the release tree.
-        for tag in tags:
-            shutil.rmtree(rel / tag)
-        new_commit = "c" * 40
-        new_payload = self.new.read_bytes() + b"\n# exact first-epoch successor\n"
-        self._build_signed_release_dir(rel / "wrapper", priv, 3, new_payload,
-                                       installer=INSTALL, commit=new_commit)
-        (rel / "termux-mcp").mkdir()
-        for binary, (_, sequence, extras) in components.items():
-            archive = binary + "-aarch64-linux-android.tar.gz"
-            # Old singleton fixture directories were left by the grouped producer.
-            if (rel / binary).exists():
-                shutil.rmtree(rel / binary)
-            reader = b'#!/bin/sh\n[ "$1" = binding-reader-level ] || exit 2\necho 3\n'
-            self._build_signed_component_dir(rel / binary, binary, binary, archive, priv,
-                sequence + 1, new_commit, extras, producer_root=True,
-                payload=reader if binary == "chatgpt-provider" else None)
-            if binary.endswith("-mcp"):
-                for name in (archive, archive + ".sha256"):
-                    shutil.move(rel / binary / name, rel / "termux-mcp" / name)
-        sign_release(component="termux-mcp", sequence=9, commit=new_commit,
-                     dist=rel / "termux-mcp", files=mcp_files, private_key=priv)
-        new_public = capture("new")
-        upstream = self.home / ".local/share/codex/wrapper/activation-state"
-        data = {"repo": "humtr/codex", "home": str(self.home), "prefix": str(self.prefix),
-                "key": digest(key), "commit": new_commit, "public": {"old": old_public, "new": new_public},
-                "wrapper": {"old_floor": 2, "old_binary": wrapper_old,
-                            "new_binary": hashlib.sha256(new_payload).hexdigest(),
-                            "upstream": digest(upstream) if upstream.exists() else "none",
-                            "original": {"path": "old/wrapper",
-                                         "assets": {name: v["sha256"] for name, v in old_public["wrapper"]["assets"].items()}}},
-                "components": scopes}
-        document = packet / "packet.json"
-        document.write_text(json.dumps(data, sort_keys=True) + "\n")
-        document.chmod(0o600)
-        approved = packet.with_name(digest(document))
-        packet.rename(approved)
-        def invoke(*extra, fault="", selection=("--all",), packet_path=None):
-            return subprocess.run(["/bin/sh", str(INSTALL), "--prefix", str(self.prefix), "--release", "wrapper",
-                 "--skip-upstream", "--no-services", "--no-setup", "--require-signed", "--key-sha256", digest(key),
-                 *selection, "--retire-legacy", str(packet_path or approved), *extra],
-                 env=dict(self.env, EPOCH_TEST_FAULT=fault), cwd=self.root,
-                 capture_output=True, text=True, timeout=240)
-        if prepare_missing_lock:
-            draft = approved
-            original_packet = (draft / "packet.json").read_bytes()
-            before = self._gnu_component_snapshot(components)
-            # A draft is not an approved transition. No lock creation on normal preflight.
-            result = invoke()
-            self.assertNotEqual(result.returncode, 0, result.stdout)
-            self.assertFalse(lock.exists())
-            self.assertEqual(self._gnu_component_snapshot(components), before)
-            # Refuse arbitrary adoption even with explicit preparation.
-            lock.touch(mode=0o600)
-            foreign = self._gnu_component_snapshot(components)
-            result = invoke("--prepare-retire-legacy-lock")
-            self.assertNotEqual(result.returncode, 0, result.stdout)
-            self.assertEqual(self._gnu_component_snapshot(components), foreign)
-            lock.unlink()
-            # Keep generation/entry identities but replace the root itself.
-            # The draft must not grant creation in a new root.
-            old_root = self.root / "original-ext-root"
-            ext.comp_root.rename(old_root)
-            ext.comp_root.mkdir(mode=old_root.stat().st_mode & 0o777)
-            for child in old_root.iterdir():
-                child.rename(ext.comp_root / child.name)
-            try:
-                replaced_root = self._gnu_component_snapshot(components)
-                result = invoke("--prepare-retire-legacy-lock")
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("original Ext is not eligible", result.stderr)
-                self.assertFalse(lock.exists())
-                self.assertEqual(self._gnu_component_snapshot(components), replaced_root)
-            finally:
-                for child in ext.comp_root.iterdir():
-                    child.rename(old_root / child.name)
-                ext.comp_root.rmdir()
-                old_root.rename(ext.comp_root)
-            result = invoke("--prepare-retire-legacy-lock")
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            # The installer prints ordinary progress before the helper's JSON.
-            observed, _ = json.JSONDecoder().raw_decode(result.stdout[result.stdout.index('{\n  "domain"'):])
-            self.assertEqual(observed["phase"], "prepare-lock")
-            domain = observed["domain"]
-            with ext._activation_lock() as check:
-                with ext._offline_domain(check) as (verify, actual):
-                    self.assertEqual(actual, domain)
-                    verify()
-            self.assertEqual(domain["roots"][str(ext.comp_root)][1][1:3], list(rs.identity(lock.stat())))
-            after = self._gnu_component_snapshot(components)
-            self.assertEqual({k:v for k,v in after.items() if k != str(lock)}, before)
-            self.assertEqual(digest(self.prefix / "bin/codex"), wrapper_old)
-            self.assertEqual((self.home / ".local/share/codex/wrapper/release-sequence").read_text().strip(), "2")
-            self.assertFalse((self.home / ".local/state/codex/retired-signed-v1").exists())
-            self.assertEqual((draft / "packet.json").read_bytes(), original_packet)
-            repeated = invoke("--prepare-retire-legacy-lock", packet_path=draft)
-            self.assertNotEqual(repeated.returncode, 0, repeated.stdout)
-            self.assertEqual(self._gnu_component_snapshot(components), after)
-            # Test operator's independent approval: preserve draft, make a new
-            # immutable packet containing the exact lock identity before effects.
-            data["components"]["ext"]["domain"] = domain
-            final = self.root / "approved-epoch"
-            shutil.copytree(draft, final)
-            document = final / "packet.json"
-            document.write_text(json.dumps(data, sort_keys=True) + "\n")
-            approved = final.with_name(digest(document))
-            final.rename(approved)
-            self.assertEqual((draft / "packet.json").read_bytes(), original_packet)
-            print("OBSERVED owner-exclusive absent Ext lock preparation; draft/adoption refused; exact approved identity", flush=True)
-        return rs, rel, components, supervisors, data, approved, invoke
-
-    @unittest.skipUnless(shutil.which("runsv") and shutil.which("sv"), "actual isolated runit required")
-    def test_first_epoch_ext_creation_bound_to_approved_root(self):
-        import copy
-        rs, rel, components, sups, data, packet, invoke = self._first_epoch_fixture()
-        ext = sups["ext"]
-        root = ext.comp_root
-        lock = root / ".activation.lock"
-        lock.unlink()
-        scope = data["components"]["ext"]
-        scope["domain"]["roots"][str(root)][1] = None
-        scope["target"] = {"generation": "0.1.0-cccccccc", "sequence": data["public"]["new"]["codex-ext"]["sequence"]}
-        scope["archive_source"] = packet / scope["original"]
-        ext._retirement_scope = scope
-        self.assertTrue(ext._retirement_state()["initial"])
-        self.assertEqual(ext._selection_domain({}, absent_ext_lock=True), scope["domain"])
-        baseline = self._gnu_component_snapshot(components)
-        original_id = rs.identity(root.stat())
-        original = self.root / "retained-original-ext-root"
-        original_open, original_fsync = os.open, os.fsync
-        def replace_root():
-            root.rename(original)
-            root.mkdir(mode=original.stat().st_mode & 0o777)
-            for child in list(original.iterdir()):
-                child.rename(root / child.name)
-        def restore_root():
-            for child in list(root.iterdir()):
-                child.rename(original / child.name)
-            root.rmdir()
-            original.rename(root)
-        def unchanged():
-            after = self._gnu_component_snapshot(components)
-            self.assertEqual({k:v for k,v in after.items() if k not in (str(root), str(lock))},
-                             {k:v for k,v in baseline.items() if k not in (str(root), str(lock))})
-        with self.assertRaisesRegex(rs.SupervisionError, "approved Ext root identity changed"):
-            ext._prepare_retirement_lock(replace_root)
-        self.assertNotEqual(rs.identity(root.stat()), original_id)
-        self.assertFalse(lock.exists())
-        self.assertFalse((original / lock.name).exists())
-        unchanged()
-        restore_root()
-        print("OBSERVED exact V14 owner-callback root replacement: neither root receives lock")
-        for boundary in ("syscall", "concurrent", "interrupted"):
-            with self.subTest(boundary=boundary):
-                called = []
-                synced = []
-                def open_hook(path, flags, mode=0o777, *, dir_fd=None):
-                    if flags & os.O_EXCL and Path(path).name == lock.name:
-                        called.append(dir_fd)
-                        self.assertIsNotNone(dir_fd)
-                        self.assertEqual(rs.identity(os.fstat(dir_fd)), original_id)
-                        if boundary == "syscall":
-                            replace_root()
-                        elif boundary == "concurrent":
-                            fd = original_open(lock.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=dir_fd)
-                            os.write(fd, b"foreign")
-                            os.close(fd)
-                    return original_open(path, flags, mode, dir_fd=dir_fd)
-                def fsync_hook(fd):
-                    synced.append(rs.identity(os.fstat(fd)))
-                    if boundary == "interrupted" and lock.exists() and rs.identity(os.fstat(fd)) == rs.identity(lock.stat()):
-                        raise OSError("injected uncertain fsync")
-                    return original_fsync(fd)
-                with mock.patch.object(rs.os, "open", side_effect=open_hook), mock.patch.object(rs.os, "fsync", side_effect=fsync_hook):
-                    if boundary == "concurrent":
-                        with self.assertRaises(FileExistsError):
-                            ext._prepare_retirement_lock(lambda: None)
-                    else:
-                        with self.assertRaisesRegex(rs.SupervisionError, "original-owner reconciliation required") as result:
-                            ext._prepare_retirement_lock(lambda: None)
-                self.assertEqual(len(called), 1)
-                unchanged()
-                if boundary == "syscall":
-                    self.assertFalse(lock.exists())
-                    retained = original / lock.name
-                    self.assertTrue(retained.is_file())
-                    self.assertIn(original_id, synced)
-                    self.assertIn(rs.identity(retained.stat()), synced)
-                    self.assertIn(str(original_id), str(result.exception))
-                    self.assertIn(str(rs.identity(retained.stat())), str(result.exception))
-                    with self.assertRaises(rs.SupervisionError):
-                        ext._prepare_retirement_lock(lambda: None)
-                    self.assertFalse(lock.exists())
-                    restore_root()
-                else:
-                    self.assertTrue(lock.is_file())
-                    if boundary == "concurrent":
-                        self.assertEqual(lock.read_bytes(), b"foreign")
-                retained_id = rs.identity(lock.stat())
-                with self.assertRaises(rs.SupervisionError):
-                    ext._prepare_retirement_lock(lambda: None)
-                self.assertEqual(rs.identity(lock.stat()), retained_id)
-                # Fixture-only original owner reconciliation, never production cleanup.
-                lock.unlink()
-                self.assertEqual(ext._selection_domain({}, absent_ext_lock=True), scope["domain"])
-                print("OBSERVED", boundary, "refusal; no replacement-root effect or adoption")
-        prepared = ext._prepare_retirement_lock(lambda: None)
-        self.assertEqual(prepared["roots"][str(root)][1][1:3], list(rs.identity(lock.stat())))
-        unchanged()
-        with self.assertRaises(rs.SupervisionError):
-            ext._prepare_retirement_lock(lambda: None)
-        ext._retirement_scope = dict(scope, domain=copy.deepcopy(prepared))
-        with ext._retirement_locked(lambda: None) as (verify, domain):
-            self.assertEqual(domain, prepared)
-            verify()
-        print("OBSERVED initial absent preparation and exact separately approved lock retry")
-
-    @unittest.skipUnless(shutil.which("runsv") and shutil.which("sv"), "actual isolated runit required")
-    def test_first_epoch_complete_signed_native_group(self):
-        import stat
-        rs, rel, components, supervisors, data, packet, invoke = self._first_epoch_fixture(expanded_inventory=True, prepare_missing_lock=True)
-        self.assertEqual(sum(len(s["entries"]) for s in data["components"].values()), 23)
-        before = self._gnu_component_snapshot(components)
-        old_wrapper = (self.prefix / "bin/codex").read_bytes()
-        # Reject changed fetched bytes and a partial/duplicate component set
-        # before any Wrapper or component effect.
-        asset = rel / "termux-mcp/termux-chatgpt-mcp-aarch64-linux-android.tar.gz"
-        saved = asset.read_bytes()
-        asset.write_bytes(saved + b"bad")
-        refused = invoke()
-        self.assertNotEqual(refused.returncode, 0, refused.stdout)
-        self.assertEqual(self._gnu_component_snapshot(components), before)
-        self.assertEqual((self.prefix / "bin/codex").read_bytes(), old_wrapper)
-        asset.write_bytes(saved)
-        for selection in (("--components", "codex-ext"), ("--components", ",".join([*components, "codex-ext"]))):
-            refused = invoke(selection=selection)
-            self.assertNotEqual(refused.returncode, 0, refused.stdout)
-            self.assertEqual(self._gnu_component_snapshot(components), before)
-        lock = supervisors["ext"].comp_root / ".activation.lock"
-        original_lock = self.root / "exact-ext-lock"
-        def replaced_lock_refused():
-            lock.rename(original_lock)
-            try:
-                lock.touch(mode=0o600)
-                self.assertNotEqual(lock.stat().st_ino, original_lock.stat().st_ino)
-                replaced = self._gnu_component_snapshot(components)
-                wrapper_floor = self.home / ".local/share/codex/wrapper/release-sequence"
-                wrapper = self.prefix / "bin/codex"
-                original = (wrapper.read_bytes(), wrapper_floor.read_bytes())
-                custody = self.home / ".local/state/codex/retired-signed-v1"
-                def custody_snapshot():
-                    return {str(p): (p.lstat().st_ino, p.lstat().st_mode,
-                                     hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None)
-                            for p in custody.rglob("*")}
-                retained = custody_snapshot()
-                refusal = invoke()
-                self.assertNotEqual(refusal.returncode, 0, refusal.stdout)
-                self.assertIn("first-epoch originating native/root domain differs", refusal.stderr)
-                self.assertEqual(self._gnu_component_snapshot(components), replaced)
-                self.assertEqual((wrapper.read_bytes(), wrapper_floor.read_bytes()), original)
-                self.assertEqual(custody_snapshot(), retained)
-            finally:
-                lock.unlink()
-                original_lock.rename(lock)
-        replaced_lock_refused()
-        actual = invoke(selection=("--components", ",".join(components)))
-        self.assertEqual(actual.returncode, 0, actual.stdout + actual.stderr)
-        self.assertIn("all nine registrations remain offline", actual.stdout)
-        for component, sup in supervisors.items():
-            scope = data["components"][component]
-            pair = sup._pair()
-            self.assertIsNone(pair["previous"])
-            self.assertEqual(pair["current"]["artifact"]["commit"], data["commit"])
-            custody = sup._retirement_custody()
-            self.assertEqual(set(p.name for p in custody.iterdir()), set(scope["entries"]))
-            for version, entry in scope["entries"].items():
-                self.assertEqual(list(rs.identity((custody / version).stat())), entry["inode"])
-                source = sup.generation_dir(version)
-                for path, original in before.items():
-                    if path == str(source) or path.startswith(str(source) + "/"):
-                        destination = custody / version / Path(path).relative_to(source)
-                        meta = destination.lstat()
-                        value = (os.readlink(destination) if stat.S_ISLNK(meta.st_mode) else
-                                 hashlib.sha256(destination.read_bytes()).hexdigest() if stat.S_ISREG(meta.st_mode) else None)
-                        self.assertEqual((meta.st_ino, meta.st_mode, value), original, str(destination))
-            archive = custody / scope["current"] / "signed" / (sup.binary_name + "-aarch64-linux-android.tar.gz")
-            self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),
-                             scope["entries"][scope["current"]]["archive"])
-            self.assertEqual(len(sup._public_inventory()[0]), 1)
-            self.assertFalse(rs.exists(sup._admission_stage()))
-            self.assertFalse(rs.exists(sup.comp_root / ".selection-intent.json"))
-        after = self._gnu_component_snapshot(components)
-        complete = invoke()
-        self.assertEqual(complete.returncode, 0, complete.stdout + complete.stderr)
-        self.assertIn("already complete (read-only)", complete.stdout)
-        self.assertEqual(self._gnu_component_snapshot(components), after)
-        replaced_lock_refused()
-        self.assertEqual(self._gnu_component_snapshot(components), after)
-        self.assertFalse((self.root / "service-called").exists())
-        print("OBSERVED replacement lock refused before effects and after intent clear/complete; exact retry", flush=True)
-        print("OBSERVED 23 original directories, exact inode/file custody, six original archives, nine offline registrations, explicit complete CSV and read-only retry", flush=True)
-
-    def _first_epoch_preflight_refusals(self, group):
-        import json
-        rs, rel, components, supervisors, data, packet, invoke = self._first_epoch_fixture()
-        root = supervisors["providers/chatgpt"]
-        scope = data["components"][root.component]
-        current = root.generation_dir(scope["current"])
-        history = root.generation_dir(scope["previous"])
-        floor = self.home / ".local/share/codex/components/chatgpt-provider.sequence"
-        wrapper = self.prefix / "bin/codex"
-        original_wrapper = wrapper.read_bytes()
-        initial = self._gnu_component_snapshot(components)
-        reasons = {"aliased packet": "retirement packet path must be canonical",
-                   "unsupported upstream": "retirement requires explicit signed full offline release install",
-                   "alternate key": "retirement requires explicit signed full offline release install",
-                   "changed packet digest": "retirement input differs",
-                   "above approved floor": "sequence rollback rejected",
-                   "equal floor without stage": "unproved first-epoch floor",
-                   "forged current executable": "public generation binary mismatch",
-                   "invalid history signature": "untrusted artifact signature",
-                   "changed original archive": "retirement input differs",
-                   "unknown public generation": "unknown, missing or duplicate legacy custody",
-                   "duplicate custody": "unknown, missing or duplicate legacy custody",
-                   "changed original config": "first-epoch originating native/root domain differs",
-                   "mixed native visibility": "mixed visible and hidden Provider group",
-                   "foreign intent": "unexpected first-epoch interrupted selection state"}
-        def refuse(label, *args, **kw):
-            observed = self._gnu_component_snapshot(components)
-            result = invoke(*args, **kw)
-            self.assertNotEqual(result.returncode, 0, label + result.stdout)
-            self.assertIn(reasons[label], result.stderr + result.stdout, label)
-            self.assertEqual(wrapper.read_bytes(), original_wrapper, label)
-            self.assertEqual(self._gnu_component_snapshot(components), observed, label)
-            self.assertFalse((self.root / "service-called").exists())
-            print("REFUSED", label, (result.stderr + result.stdout).splitlines()[-2:], flush=True)
-        def mutate_file(path, content, label):
-            old = path.read_bytes()
-            try:
-                path.write_bytes(content)
-                refuse(label)
-            finally:
-                path.write_bytes(old)
-        if group == "authority":
-            alias = self.root / "packet-alias"
-            alias.symlink_to(packet)
-            refuse("aliased packet", packet_path=alias)
-            refuse("unsupported upstream", "--version", "0.174.0")
-            refuse("alternate key", "--verify-key", str(self.root / "gnu.pub.pem"))
-            mutate_file(packet / "packet.json", (packet / "packet.json").read_bytes() + b" ", "changed packet digest")
-            archive = packet / scope["original"]
-            mutate_file(archive, archive.read_bytes() + b"bad", "changed original archive")
-        elif group == "inventory":
-            mutate_file(floor, b"2147483647\n", "above approved floor")
-            mutate_file(floor, (str(data["public"]["new"]["chatgpt-provider"]["sequence"]) + "\n").encode(),
-                        "equal floor without stage")
-            mutate_file(current / root.binary_name, b"#!/bin/sh\nexit 0\n", "forged current executable")
-            mutate_file(history / "signed/SHA256SUMS.sig", b"x" * 64, "invalid history signature")
-        elif group == "custody":
-            unknown = root.generations_dir / "unknown"
-            unknown.mkdir()
-            try:
-                refuse("unknown public generation")
-            finally:
-                unknown.rmdir()
-            custody = root._retirement_custody()
-            custody.mkdir(parents=True)
-            duplicate = custody / scope["previous"]
-            shutil.copytree(history, duplicate)
-            try:
-                refuse("duplicate custody")
-            finally:
-                shutil.rmtree(custody)
-            foreign = root.comp_root / ".selection-intent.json"
-            foreign.write_text(json.dumps({"foreign": True}))
-            try:
-                refuse("foreign intent")
-            finally:
-                foreign.unlink()
-        elif group == "native":
-            hidden = self.prefix / "var/service/.codex-offline-chatgpt-provider-szob"
-            other = hidden.with_name("chatgpt-provider-szob")
-            hidden.rename(other)
-            try:
-                refuse("mixed native visibility")
-            finally:
-                other.rename(hidden)
-            config = self.home / ".config/codex/providers/chatgpt-janmori101.toml"
-            mutate_file(config, config.read_bytes() + b"\n# changed config identity\n", "changed original config")
-        else:
-            self.fail("unknown refusal group")
-        # Rewrites in these fixture-only negatives may alter ctime but never
-        # generation inode, bytes, permissions, pair or floor. No acceptance.
-        self.assertEqual(self._gnu_component_snapshot(components), initial)
-        self.assertEqual(wrapper.read_bytes(), original_wrapper)
-
-    @unittest.skipUnless(shutil.which("runsv") and shutil.which("sv"), "actual isolated runit required")
-    def test_first_epoch_refuse_authority(self):
-        self._first_epoch_preflight_refusals("authority")
-
-    @unittest.skipUnless(shutil.which("runsv") and shutil.which("sv"), "actual isolated runit required")
-    def test_first_epoch_refuse_inventory(self):
-        self._first_epoch_preflight_refusals("inventory")
-
-    @unittest.skipUnless(shutil.which("runsv") and shutil.which("sv"), "actual isolated runit required")
-    def test_first_epoch_refuse_custody(self):
-        self._first_epoch_preflight_refusals("custody")
-
-    @unittest.skipUnless(shutil.which("runsv") and shutil.which("sv"), "actual isolated runit required")
-    def test_first_epoch_refuse_native(self):
-        self._first_epoch_preflight_refusals("native")
-
-    @unittest.skipUnless(shutil.which("runsv") and shutil.which("sv"), "actual isolated runit required")
-    def test_first_epoch_refuse_coherent_public_mismatch(self):
-        import copy, json, runpy
-        rs, rel, components, supervisors, data, packet, invoke = self._first_epoch_fixture()
-        signer = runpy.run_path(str(Path(__file__).with_name("release_sign.py")))
-        priv = self.root / "gnu.priv.pem"
-        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
-        wrapper = self.prefix / "bin/codex"
-        floor = self.home / ".local/share/codex/wrapper/release-sequence"
-        initial = self._gnu_component_snapshot(components)
-        old_wrapper, old_floor = wrapper.read_bytes(), floor.read_bytes()
-        def refuse(label, tag, modify, reason):
-            directory = rel / tag
-            original = {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()}
-            variant = self.root / "public-variant"
-            shutil.copytree(packet, variant)
-            approved = None
-            try:
-                altered = copy.deepcopy(data)
-                record = altered["public"]["new"][tag]
-                manifest = signer["parse_sums"]((directory / "SHA256SUMS").read_bytes())
-                modify(directory, manifest)
-                observed = signer["parse_sums"]((directory / "SHA256SUMS").read_bytes())
-                record["ref"], record["sequence"] = observed["commit"], observed["sequence"]
-                for name, info in record["assets"].items():
-                    target = variant / "new" / tag / name
-                    shutil.copyfile(directory / name, target)
-                    info["sha256"] = digest(target)
-                doc = variant / "packet.json"
-                doc.write_text(json.dumps(altered, sort_keys=True) + "\n")
-                approved = variant.with_name(digest(doc))
-                variant.rename(approved)
-                result = invoke(packet_path=approved)
-                self.assertNotEqual(result.returncode, 0, label + result.stdout)
-                self.assertIn(reason, result.stderr + result.stdout, label)
-                self.assertEqual(self._gnu_component_snapshot(components), initial, label)
-                self.assertEqual((wrapper.read_bytes(), floor.read_bytes()), (old_wrapper, old_floor), label)
-                self.assertFalse((self.root / "service-called").exists())
-                print("REFUSED coherent public", label, reason, flush=True)
-            finally:
-                for name, content in original.items():
-                    (directory / name).write_bytes(content)
-                shutil.rmtree(approved or variant)
-        def resign(directory, manifest, *, files=None, commit=None, sequence=None):
-            signer["sign_release"](component=manifest["component"],
-                sequence=manifest["sequence"] if sequence is None else sequence,
-                commit=commit or manifest["commit"], dist=directory,
-                files=list(manifest["files"]) if files is None else files, private_key=priv)
-        def missing_mcp(directory, manifest):
-            resign(directory, manifest, files=[n for n in manifest["files"] if not n.startswith("termux-chatgpt-mcp-")])
-        refuse("signed missing MCP member", "termux-mcp", missing_mcp, "missing unique SHA-256 entry")
-        refuse("cross-commit v2 group", "chatgpt-provider",
-               lambda d, m: resign(d, m, commit="e" * 40), "first-epoch source or public sequence differs")
-        refuse("non-increasing signed group sequence", "termux-mcp",
-               lambda d, m: resign(d, m, sequence=data["public"]["old"]["termux-mcp"]["sequence"]),
-               "first-epoch source or public sequence differs")
-        def wrong_installer(directory, manifest):
-            path = directory / "install.sh"
-            path.write_bytes(path.read_bytes() + b"\n# different signed installer\n")
-            resign(directory, manifest)
-        refuse("different signed installer", "wrapper", wrong_installer,
-               "reviewed installer differs from signed first-epoch asset")
-        def wrong_helper(directory, manifest):
-            _, _, extras = components["tunnel-client"]
-            extras = dict(extras)
-            extras["scripts/runit_service.py"] += b"\n# different signed helper\n"
-            self._build_signed_component_dir(directory, "tunnel-client", "tunnel-client",
-                "tunnel-client-aarch64-linux-android.tar.gz", priv, manifest["sequence"],
-                manifest["commit"], extras, producer_root=True)
-        refuse("different signed tunnel helper", "tunnel-client", wrong_helper,
-               "verified tunnel helper differs from reviewed checkout")
-
-    @unittest.skipUnless(shutil.which("runsv") and shutil.which("sv"), "actual isolated runit required")
-    def test_first_epoch_interrupted_existing_owners(self):
-        import json, shlex, sys
-        rs, rel, components, supervisors, data, packet, invoke = self._first_epoch_fixture()
-        driver = self.root / "epoch-fault-driver.py"
-        driver.write_text('''import importlib.util, os, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-spec = importlib.util.spec_from_file_location("epoch_exact_helper", path)
-m = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = m
-spec.loader.exec_module(m)
-fault = os.environ["EPOCH_TEST_FAULT"]
-if fault == "replace-ext-lock-before-commit":
-    home = Path(sys.argv[sys.argv.index("--home")+1])
-    lock = home / ".local/lib/codex/ext/.activation.lock"
-    lock.rename(home / "exact-ext-lock")
-    lock.touch(mode=0o600)
-def die(name):
-    if fault == name:
-        print("epoch fixture interruption " + name, file=sys.stderr, flush=True)
-        os._exit(37)
-pointer = m.ServiceSupervisor._write_pointer
-def write_pointer(self, name, entry, verify):
-    if self.component == "ext" and name == "previous" and entry is None:
-        current = self._strict_link(self.current_link)
-        point = ("initial-previous" if current == self._retirement_scope["current"] else "final-previous")
-        die("before-" + point)
-        pointer(self, name, entry, verify)
-        die("after-" + point)
-    else:
-        pointer(self, name, entry, verify)
-        if self.component == "ext" and entry is not None:
-            die("after-pointer-" + name)
-m.ServiceSupervisor._write_pointer = write_pointer
-rename = m.rename_noreplace
-def move(src, dst):
-    src, dst = Path(src), Path(dst)
-    rename(src, dst)
-    if "retired-signed-v1" in dst.parts and dst.parent.name == "ext":
-        die("after-custody-rename")
-    if dst.name == ".codex-ext.admission":
-        die("after-stage")
-    if src.name == ".codex-ext.admission" and dst.parent.name == "generations":
-        die("after-final")
-m.rename_noreplace = move
-atomic = m.atomic_write_private
-def write(path, body, *args, **kwargs):
-    atomic(path, body, *args, **kwargs)
-    if path.name == "codex-ext.sequence":
-        die("after-floor")
-    if path.name == ".selection-intent.json" and path.parent.name == "ext":
-        die("after-intent")
-m.atomic_write_private = write
-replace = m.os.replace
-def swap(src, dst, *args, **kwargs):
-    replace(src, dst, *args, **kwargs)
-    if Path(dst).name == "codex-ext" and Path(dst).parent.name == "bin":
-        die("after-ext-entry")
-m.os.replace = swap
-unlink = m.Path.unlink
-def clear(path, *args, **kwargs):
-    unlink(path, *args, **kwargs)
-    if path.name == ".selection-intent.json" and path.parent.name == "ext":
-        die("after-intent-clear")
-m.Path.unlink = clear
-sys.argv = [str(path), *sys.argv[2:]]
-sys.exit(m.main())
-''')
-        shim = self.shims / "python3"
-        python = shlex.quote(sys.executable)
-        shim.write_text("#!/bin/sh\ncase \"$1\" in */comp-tunnel-client/candidate/scripts/runit_service.py)\n"
-                        "  if [ -n \"$EPOCH_TEST_FAULT\" ]; then\n"
-                        "    case \" $* \" in *' retire-install commit '*) exec " + python + " "
-                        + shlex.quote(str(driver)) + " \"$@\" ;; esac\n  fi ;; esac\nexec "
-                        + python + " \"$@\"\n")
-        shim.chmod(0o755)
-        ext = supervisors["ext"]
-        lock = ext.comp_root / ".activation.lock"
-        original_lock = self.home / "exact-ext-lock"
-        before = self._gnu_component_snapshot(components)
-        result = invoke(fault="replace-ext-lock-before-commit")
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("first-epoch originating native/root domain differs", result.stderr)
-        self.assertNotEqual(lock.stat().st_ino, original_lock.stat().st_ino)
-        self.assertEqual({k:v for k,v in self._gnu_component_snapshot(components).items() if k != str(lock)},
-                         {k:v for k,v in before.items() if k != str(lock)})
-        self.assertFalse((self.home / ".local/state/codex/retired-signed-v1").exists())
-        lock.unlink()
-        original_lock.rename(lock)
-        self.assertEqual(self._gnu_component_snapshot(components), before)
-        print("OBSERVED substituted Ext lock refused at actual commit; no component effect; exact original restored", flush=True)
-        # Advance the same immutable approved packet, never restore a copied
-        # tree between interruption attempts. Original durable identities stay.
-        for fault in ("after-initial-previous", "after-custody-rename", "after-stage",
-                      "after-floor", "after-final", "after-intent", "after-pointer-previous",
-                      "after-pointer-current", "after-ext-entry", "after-intent-clear",
-                      "after-final-previous"):
-            with self.subTest(fault=fault):
-                result = invoke(fault=fault)
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("epoch fixture interruption " + fault, result.stdout + result.stderr)
-                self.assertFalse((self.root / "service-called").exists())
-                for component, sup in supervisors.items():
-                    scope = data["components"][component]
-                    for version, entry in scope["entries"].items():
-                        source = sup.generation_dir(version)
-                        dest = sup._retirement_custody() / version
-                        self.assertNotEqual(source.exists(), dest.exists())
-                        self.assertEqual(list(rs.identity((source if source.exists() else dest).stat())), entry["inode"])
-                print("OBSERVED", fault, flush=True)
-        result = invoke()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for component, sup in supervisors.items():
-            self.assertIsNone(sup._pair()["previous"])
-            self.assertEqual(sup._pair()["current"]["artifact"]["commit"], data["commit"])
-            self.assertFalse(rs.exists(sup._admission_stage()))
-            self.assertFalse(rs.exists(sup.comp_root / ".selection-intent.json"))
-        self.assertFalse((self.root / "service-called").exists())
 
     def _gnu_component_snapshot(self, components):
         """Exact public component state; the distinct Wrapper may commit on refusal."""

@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(updated["participants"][0]["future_worker"], 19);
         assert_eq!(updated["wait_set"]["future_wait"], json!([1, 2]));
 
-        record["schema"] = json!("termux-orch-work-v2");
+        record["schema"] = json!("termux-orch-work-unknown");
         write(&record);
         let err = ledger.list_works().unwrap_err().to_string();
         assert!(err.contains("work-fixture") && err.contains("unsupported Work schema"));

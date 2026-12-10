@@ -42,7 +42,7 @@ retired pre-rewrite (`0.167.x`) history consult
      authenticated local `/control/*` (including programmatic `/control/connectors*`).
    - **Each MCP worker (`@TermuxShell`, `@TermuxCodex`, `@TermuxChatGPT`)** is
      an independent stateless process (serving parallel Streamable HTTP over a
-     private `0600` Unix domain socket or legacy stdio) sharing `crates/mcp-kit`
+     private `0600` Unix domain socket or direct CLI stdio) sharing `crates/mcp-kit`
      (uniform annotations, disjoint `*_catalog`/`*_call`, bounded `call_id`
      transport receipts) and connected via its own opt-in `runit` tunnel. Codex RPC dispatch is shared through `crates/codex-daemon-client`; Provider loopback HTTP is shared through `crates/loopback_http.rs`. Neither is a second executor.
 3. **Fault isolation across the 3 MCP planes:**
@@ -86,7 +86,7 @@ retired pre-rewrite (`0.167.x`) history consult
   Over private `0600` Unix domain sockets (`--unix-socket`, paired with
   upstream `tunnel-client` `http-streamable`), each MCP worker accepts up to
   ten concurrent `tools/call` requests (`crates/mcp-kit` caps `1..=32`); in
-  legacy standalone stdio mode each worker accepts up to four concurrent
+  standalone CLI stdio mode each worker accepts up to four concurrent
   `tools/call` requests. Further requests receive JSON-RPC error `-32001`
   before tool execution. Responses carry the original IDs and may arrive out of
   order. Clients wait for a prerequisite response before sending dependent

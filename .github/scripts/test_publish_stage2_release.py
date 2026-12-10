@@ -222,14 +222,8 @@ class Stage2ReleasePublishTests(unittest.TestCase):
         with self.assertRaisesRegex(pub_mod.Stage2PublicationError, "readback identity mismatch"):
             p.publish()
 
-    def test_exact_first_epoch_all_four_publication_subjects(self):
-        self._complete_predecessor_cases(legacy=True)
-
-    def test_ordinary_v2_all_four_publication_subjects(self):
-        self._complete_predecessor_cases(legacy=False)
-
-    def _complete_predecessor_cases(self, *, legacy):
-        for component in ("chatgpt-provider", "codex-ext", "tunnel-client", "termux-mcp"):
+    def test_ordinary_canonical_all_publication_subjects(self):
+        for component in ("chatgpt-provider", "codex-ext", "tunnel-client", "termux-mcp", "termux-orch"):
             archives = sorted(pub_mod.MCP_ARCHIVES if component == "termux-mcp" else
                               {component + "-aarch64-linux-android.tar.gz"})
             dist = self.root / ("new-" + component)
@@ -242,14 +236,8 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                     (directory / (name + ".sha256")).write_text(f"{rs_mod.sha256_file(path)}  {name}\n")
             rs_mod.sign_release(component=component, sequence=7, commit=self.sha_old,
                                 dist=prior, files=archives, private_key=self.priv)
-            sums = prior / "SHA256SUMS"
-            if legacy:
-                sums.write_bytes(sums.read_bytes().replace(b"codex-release-sums-v2", b"codex-release-sums-v1"))
-                rs_mod.sign_ed25519_file("openssl", self.priv, sums, prior / "SHA256SUMS.sig")
             predecessor = {p.name: p.read_bytes() for p in prior.iterdir()}
-            digest = hashlib.sha256(predecessor["SHA256SUMS"]).hexdigest()
-            faults = (("absent", "bad-digest", "ignored-patch") if legacy else
-                      ("archive", "sidecar", "extra", "missing-signature", "ignored-patch", "fresh"))
+            faults = ("archive", "sidecar", "extra", "missing-signature", "ignored-patch", "fresh")
             for fault in (*faults, "wrong-ref", "missing", "stale", "asset-drift", "ref-drift",
                           "partial-upload", "readback-drift", None):
                 with self.subTest(component=component, fault=fault):
@@ -322,15 +310,14 @@ class Stage2ReleasePublishTests(unittest.TestCase):
                     publisher = pub_mod.Stage2Publisher(repo="humtr/codex", tag=component,
                         component=component, source_sha=self.sha_new, dist=dist, tarballs=archives,
                         title="fixture", notes="fixture", sequence=7 if fault=="stale" else 8,
-                        signing_key=self.priv, public_key=self.pub, runner=fake,
-                        legacy_predecessor_sha256=None if not legacy or fault=="absent" else "0"*64 if fault=="bad-digest" else digest)
+                        signing_key=self.priv, public_key=self.pub, runner=fake)
                     if fault in (None, "fresh"):
                         publisher.publish()
                         self.assertEqual(ref, self.sha_new)
                         self.assertEqual(rs_mod.parse_sums(assets["SHA256SUMS"])["sequence"],8)
                         expected_mutations = ["create"] if fault == "fresh" else ["patch","upload","edit"]
                         self.assertEqual(mutations, expected_mutations)
-                        # Exact v1 bridge cannot repeat; ordinary sequence cannot repeat.
+                        # Ordinary sequence cannot repeat.
                         before = dict(assets)
                         with self.assertRaises((pub_mod.Stage2PublicationError, pub_mod.release_sign.SigningError)):
                             publisher.publish()

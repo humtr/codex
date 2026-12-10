@@ -16,8 +16,7 @@ import subprocess
 import sys
 import tempfile
 
-FORMAT_ID = "codex-release-sums-v2"
-_LEGACY_FORMAT_ID = "codex-release-sums-v1"
+FORMAT_ID = "codex-release-sums"
 COMPONENT_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -131,25 +130,13 @@ def verify_manifest(openssl: str, public_key: Path, dist: Path) -> dict:
 
 
 
-def _verify_legacy_predecessor(openssl, public_key, dist, *, manifest_sha256,
-                               component, commit, files, successor_sequence):
-    """Only the exact existing first-epoch predecessor; never a candidate verifier."""
-    if not HEX64_RE.fullmatch(manifest_sha256):
-        raise SigningError("invalid legacy predecessor identity")
-    return _verify_signed_predecessor(
-        openssl, public_key, dist, component=component, commit=commit, files=files,
-        successor_sequence=successor_sequence, legacy_digest=manifest_sha256)
-
-
 def _verify_signed_predecessor(openssl, public_key, dist, *, component, commit,
-                               files, successor_sequence, legacy_digest=None,
+                               files, successor_sequence,
                                rotated=False, successor_key=None):
     """Authenticate the complete predecessor, not just its sequence header."""
     if not COMMIT_RE.fullmatch(commit):
         raise SigningError("invalid predecessor ref")
     if rotated:
-        if legacy_digest is not None:
-            raise SigningError("legacy predecessor rotation forbidden")
         replacement = dist / "release-public-key.pem"
         active_key = require_regular(replacement, "rotation key", MAX_PUBKEY_BYTES)
         # Publisher must prove the original key's authorization even when the
@@ -169,9 +156,7 @@ def _verify_signed_predecessor(openssl, public_key, dist, *, component, commit,
             raise SigningError("predecessor rotation key changed")
         if active_key != successor_key:
             raise SigningError("existing rotation requires the same authenticated replacement key")
-    if legacy_digest is not None and hashlib.sha256(raw).hexdigest() != legacy_digest:
-        raise SigningError("legacy predecessor manifest digest differs")
-    previous = _parse_sums(raw, _LEGACY_FORMAT_ID if legacy_digest is not None else FORMAT_ID)
+    previous = parse_sums(raw)
     if previous["component"] != component:
         raise SigningError("refusing cross-component tag clobber")
     if previous["commit"] != commit or set(previous["files"]) != set(files):
@@ -190,7 +175,7 @@ def _verify_signed_predecessor(openssl, public_key, dist, *, component, commit,
 
 def _authenticate_predecessor(openssl, public_key, *, existing, ref, tag,
                               component, files, successor_sequence, download,
-                              read_ref, read_release, legacy_digest=None,
+                              read_ref, read_release,
                               rotated=False, successor_key=None):
     """One pre-effect guard shared by both serialized publishers."""
     if ref is None:
@@ -206,7 +191,7 @@ def _authenticate_predecessor(openssl, public_key, *, existing, ref, tag,
         _verify_signed_predecessor(
             openssl, public_key, Path(tmp), component=component, commit=ref[0],
             files=files, successor_sequence=successor_sequence,
-            legacy_digest=legacy_digest, rotated=rotated, successor_key=successor_key)
+            rotated=rotated, successor_key=successor_key)
         _check_release_asset_bytes(Path(tmp), snapshot)
     if read_ref() != ref or _release_asset_identity(read_release(), names, tag) != snapshot:
         raise SigningError("signed predecessor changed before effect")
@@ -297,10 +282,6 @@ def render_sums(component: str, sequence: int, commit: str, entries: dict[str, s
 
 
 def parse_sums(raw: bytes) -> dict:
-    return _parse_sums(raw, FORMAT_ID)
-
-
-def _parse_sums(raw: bytes, expected_format: str) -> dict:
     if len(raw) == 0 or len(raw) > MAX_SUMS_BYTES:
         raise SigningError("SHA256SUMS is empty or exceeds size bound")
     try:
@@ -321,7 +302,7 @@ def _parse_sums(raw: bytes, expected_format: str) -> dict:
             raise SigningError(f"SHA256SUMS line {idx + 1} must start with {prefix!r}")
         headers[key] = lines[idx][len(prefix):]
 
-    if headers["format"] != expected_format:
+    if headers["format"] != FORMAT_ID:
         raise SigningError(f"unsupported SHA256SUMS format: {headers['format']!r}")
     if not COMPONENT_RE.fullmatch(headers["component"]):
         raise SigningError(f"invalid component header: {headers['component']!r}")

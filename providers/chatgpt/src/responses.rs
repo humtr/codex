@@ -2730,12 +2730,10 @@ mod tests {
     #[test]
     #[allow(clippy::field_reassign_with_default)]
     fn per_row_store_isolates_corrupt_rows_persists_pending_and_blocks_duplicate_writer() {
-        use crate::session::{
-            sha256_hex, PendingSend, ThreadBinding, ThreadEntry, THREAD_SCHEMA_VERSION,
-        };
+        use crate::session::{sha256_hex, PendingSend, ThreadBinding, ThreadEntry, THREAD_SCHEMA};
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("cgp-sess-v4-{}", random_hex(6).unwrap()));
+        let dir = std::env::temp_dir().join(format!("cgp-binding-{}", random_hex(6).unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -2782,10 +2780,10 @@ mod tests {
         std::fs::write(&corrupt_path, b"{not-valid-json").unwrap();
         std::fs::set_permissions(&corrupt_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        // Write a valid v4 row directly to verify exact schema round-trip.
+        // A canonical direct row retains its original identity across reopen and update.
         let direct_path = bindings.join(format!("{}.json", sha256_hex(b"session:s_direct")));
         let direct = json!({
-            "schema_version": THREAD_SCHEMA_VERSION,
+            "schema": THREAD_SCHEMA,
             "key": "session:s_direct",
             "entry": {
                 "chat_id": "chat-d",
@@ -2804,7 +2802,12 @@ mod tests {
         std::fs::write(&direct_path, serde_json::to_vec(&direct).unwrap()).unwrap();
         std::fs::set_permissions(&direct_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
+        let original_direct = std::fs::read(&direct_path).unwrap();
         let reopened = ResponseThreadMap::open(&dir).unwrap();
+        assert_eq!(std::fs::read(&direct_path).unwrap(), original_direct);
+        let b_path = bindings.join(format!("{}.json", sha256_hex(b"session:s_b")));
+        let written: Value = serde_json::from_slice(&std::fs::read(b_path).unwrap()).unwrap();
+        assert_eq!(written["schema"], THREAD_SCHEMA);
         assert_eq!(reopened.corrupt_row_count(), 1);
         assert!(reopened.check_key_health("session:s_corrupt").is_err());
         assert!(reopened.check_key_health("session:s_b").is_ok());
@@ -2815,6 +2818,21 @@ mod tests {
 
         let d = reopened.get("session:s_direct").unwrap();
         assert_eq!(d.chat_id, "chat-d");
+        reopened
+            .update_key(
+                "session:s_direct",
+                |e| {
+                    let mut row = e.unwrap().clone();
+                    row.input_len += 1;
+                    Ok(Some(row))
+                },
+                |p| std::fs::File::open(p)?.sync_all(),
+            )
+            .unwrap();
+        let normalized: Value =
+            serde_json::from_slice(&std::fs::read(&direct_path).unwrap()).unwrap();
+        assert_eq!(normalized["schema"], THREAD_SCHEMA);
+        assert_eq!(normalized["entry"]["chat_id"], "chat-d");
 
         let p = reopened.get("session:s_pending").unwrap();
         assert_eq!(p.sending.unwrap().lane_id, "resp_p1");

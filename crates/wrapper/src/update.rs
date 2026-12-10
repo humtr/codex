@@ -29,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const WRAPPER_CREATION_METADATA: &str = "codex-wrapper";
 pub(super) const UPDATE_CHECK_CACHE_FILE: &str = "update-check.cache";
-const UPDATE_CHECK_CACHE_HEADER: &str = "codex-update-check-v1";
+const UPDATE_CHECK_CACHE_HEADER: &str = "codex-update-check";
 pub(super) const UPDATE_CHECK_CACHE_TTL_SECS: u64 = 15 * 60;
 const UPDATE_CHECK_CACHE_MAX_BYTES: u64 = 4096;
 const DISABLE_UPDATE_PROMPT_ENV: &str = "CODEX_DISABLE_UPDATE_PROMPT";
@@ -396,7 +396,7 @@ fn check_release(
             let installed_version = installed.as_ref().map_or("null".to_owned(), |old| {
                 format!("\"{}\"", old.manifest.upstream_package_version)
             });
-            Ok(format!("{{\"schema_version\":1,\"status\":\"{status}\",\"upstream_version\":\"{}\",\"archive_url\":\"{archive_url}\",\"archive_sha256\":\"{}\",\"metadata_url\":\"{url}\",\"metadata_sha256\":\"{descriptor_sha}\",\"wrapper_sha256\":\"{wrapper_sha}\",\"installed_version\":{installed_version}}}\n", metadata.version, metadata.package_sha256))
+            Ok(format!("{{\"schema\":\"codex-update-check\",\"status\":\"{status}\",\"upstream_version\":\"{}\",\"archive_url\":\"{archive_url}\",\"archive_sha256\":\"{}\",\"metadata_url\":\"{url}\",\"metadata_sha256\":\"{descriptor_sha}\",\"wrapper_sha256\":\"{wrapper_sha}\",\"installed_version\":{installed_version}}}\n", metadata.version, metadata.package_sha256))
         } else {
             Ok(format!(
                 "Codex {}: {status}\narchive: {archive_url}\nsha256: {}\n",

@@ -107,8 +107,6 @@ Useful installer options (`./install.sh --help`):
 - `--setup` / `--setup-only` / `--no-setup` / `--login-method <device|browser|api-key|skip>`: run guided account, `cdx` profile, ChatGPT Desktop AppHost, and tunnel setup, including **Device Code login** (`codex login --device-auth`, or `cdx use <ACCOUNT> login --device-auth` for additional profiles).
 - `--verify-key <PEM>` / `--key-sha256 <HEX>` / `--require-signed`: override or strictly pin the Ed25519 public key used to verify `SHA256SUMS.sig`.
 - `--version <X.Y.Z>`: bootstrap a specific upstream Codex release version during install.
-- `--prepare-retire-legacy-lock`: separately authorized lock-only preparation with the original draft retirement packet, before exact final packet approval.
-- `--retire-legacy <DIR>`: temporary first signed v2 epoch option, only for an independently approved complete offline transition with the exact reviewed signed installer, immutable packet and all six components; not an ordinary upgrade. See the [component support boundary](docs/spec/DELIVERY.md#component-support-boundary-and-transition).
 - `--skip-upstream`: install `$PREFIX/bin/codex` without running `codex update --upstream` immediately.
 
 The [Termux MCP release](https://github.com/humtr/codex/releases/tag/termux-mcp)
@@ -126,10 +124,10 @@ see [CURRENT](CURRENT.md) and the
 
 `install.sh` creates an exclusive `$PREFIX/bin/.codex-install.lock` containing a
 synced owner identity (PID, process start ticks, boot ID) and a durable
-`codex-install-v2` receipt with the previous/new executable SHA-256, the
+`codex-install` receipt with the previous/new executable SHA-256, the
 pre-install activation-state digest, commit phase and signed sequence/key
-transition evidence when applicable. Verified original v1 journal recovery
-remains supported, distinct from release-format compatibility. The exact
+transition evidence when applicable. Recovery uses only the current receipt
+contract. The exact
 previous executable is SHA-256-verified and synchronized **before** the atomic
 rename. The upstream activation journal remains independent.
 

@@ -44,28 +44,21 @@ services (`termux-shell-tunnel`, `termux-codex-tunnel`, `chatgpt-provider`,
   authority for effective bind/state/profile; distinct effective identities,
   sustained exclusion and reentry remain separate operator preflight, not
   proven by file identity or by group readback alone.
-- **MCP supervision (native parallel UDS `http-streamable` and legacy stdio runner):**
-  - **Preferred parallel UDS layout:** Each MCP worker (`termux-{shell,codex,chatgpt}-mcp`)
-    runs as its own direct `runit` service listening on a private `0600` Unix
-    domain socket (`--unix-socket $HOME/.local/state/codex/services/<svc>/mcp.sock`),
-    and its companion tunnel (`termux-{shell,codex,chatgpt}-tunnel`) runs
-    `transport/tunnel-client` directly over upstream `http-streamable` (`mcp.server_urls`
-    with `unix_socket`, `oauth_discovery: disabled`, `startup_wait_timeout: 30s`).
-    Updating either artifact stages it while enrolled. The exact supported
-    generated UDS or legacy runner/child group must be established before
-    selection or readback; custom or ambiguous plans refuse.
-  - **Legacy tunnel-wrapped stdio (`--runner-component` / `--runner-binary`):**
-    For services where a transport runner hosts a stdio MCP child process,
-    `run` executes `<runner>/current/<runner-binary>`. Both `status` and
-    `activate` verify the live runner PID's `/proc/<pid>/exe` and the live MCP
-    child's executable (including deleted MCP child images in `deleted_image`),
-    failing closed on `/proc` errors or overlapping children. A running runner
-    with no observed MCP child remains pending.
+- **MCP supervision (direct native UDS `http-streamable`):**
+  Each MCP worker (`termux-{shell,codex,chatgpt}-mcp`) runs as its own direct
+  `runit` service listening on a private `0600` Unix domain socket
+  (`--unix-socket $HOME/.local/state/codex/services/<svc>/mcp.sock`).
+  Its optional companion tunnel (`termux-{shell,codex,chatgpt}-tunnel`)
+  runs `transport/tunnel-client` directly over upstream `http-streamable`
+  (`mcp.server_urls` with `unix_socket`, `oauth_discovery: disabled`,
+  `startup_wait_timeout: 30s`). Updating either artifact stages it while
+  enrolled. Exact configured UDS groups require both selected artifacts and
+  positive identity of both registered processes. Unknown plans refuse.
   - Historical activation receipts may remain under
     `$HOME/.local/state/codex/services/<service>/active-generation.json`;
     status neither trusts them as current proof nor rewrites them.
-  - Enrollment of known MCP tunnel services (both direct `termux-*-tunnel` under
-    `transport/tunnel-client` and legacy `mcp/*` with `tunnel-client`)
+  - Enrollment of known direct MCP tunnel services (`termux-*-tunnel` under
+    `transport/tunnel-client`)
     explicitly disables the admin UI's embedded Codex bridge via
     `--admin-ui.codex-enabled=false` (and newly generated MCP YAML declares
     `admin_ui.codex_enabled: false`). Conflicting enrollment flags or
@@ -94,7 +87,7 @@ It reports three independent fields:
 3. **`activation_state`**:
    - `active`: the exact admitted selection and entire required group have
      positive PID/start-ticks/UID and nondeleted executable inode identity;
-     the same process, runner, child, companion, registration and selection
+     the same process, companion, registration and selection
      identities and the same finite configured plan are observed before and
      after any declared readiness check. A configured UDS group requires its
      worker and matching tunnel with admitted selected artifacts; the
@@ -113,7 +106,7 @@ in `stopped` with no running service PID.
 ## 3. Offline Selection and Read-Only Ordinary Actions
 
 - Compatible writers and readback use the same ordered relevant component
-  and runner activation locks. Ordinary `activate` and `rollback` are
+  and tunnel activation locks. Ordinary `activate` and `rollback` are
   read-only: an exact healthy same-target noop remains active; otherwise
   report pending or refuse, with no stop, start, link change or recovery.
   A successful busy-check does not prove sustained admission or ingress
@@ -126,7 +119,7 @@ in `stopped` with no running service PID.
   does not remove current previous selections or recovery gates. For an
   enrolled domain, a separately authorized
   external non-target owner must first establish actual sustained ingress,
-  idle, old-writer, registration and prior process/runner/child/logger exit
+  idle, old-writer, registration and prior worker/tunnel/logger exit
   proof. The original native registration directory must be physically
   hidden at `.codex-offline-<service>` in the same watched parent, normal
   entry absent including dangling aliases, with its existing durable
@@ -159,30 +152,11 @@ in `stopped` with no running service PID.
   Ambiguous, corrupt or unverifiable state remains pending/error.
   Ordinary status and installer admission never repair a pending pair.
   No automatic reentry or running rollback follows recovery.
-- The explicitly authorized first signed epoch is a narrow existing installer
-  owner operation, not a new selection authority. The complete immutable
-  packet binds all original/target identities and the finite original offline
-  domains, including exact existing activation-lock identities. Any absent
-  original Ext lock is exclusively established by the idle installer owner
-  in a separate preparation-only invocation before final packet approval,
-  by relative exclusive creation through the approved held directory. A
-  detached original or uncertain effect requires original-owner reconciliation;
-  transition guards never create or adopt a lock. Only the exact originally
-  selected v1 current has full archive
-  authentication in this scope; metadata-only histories never enter the
-  executable pair. Remove old previous, retain the original current archive,
-  and move unreferenced old directories outside selectable roots before any
-  new admission. Existing stage/floor publication admits only the exact v2
-  target. The existing journal's before pair is (old current, absent previous),
-  after pair (new current, old current). Before current commits, recover the
-  exact before pair; after commit, finish the exact after pair including Ext
-  entry/alias. Then retire temporary old previous using the same pointer owner
-  and preserve the original directory and archive. No new journal field,
-  ledger, lock, or running rollback. Reacquire the same affected roots/native
-  locks and verify the original intent/domain on retry; no cross-retired
-  rollback or activation from a mixed group. Normal artifact and pair
-  verification is strict v2; external actual maintenance and reentry remain
-  separately authorized (see [delivery](DELIVERY.md#component-support-boundary-and-transition)).
+- Entering the canonical signed contract from superseded installations is
+  a separately authorized cutover outside product execution. Ordinary
+  supervision admits only canonical signed artifacts; historical executable
+  selections and custody remain outside active inventory. See
+  [delivery](DELIVERY.md#component-support-boundary-and-transition).
 - Ext is excluded from ordinary offline selection/rollback because its
   executable and alias are installer-owned. The explicit existing installer
   recovery-only path described in [DELIVERY](DELIVERY.md) reacquires the exact

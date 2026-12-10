@@ -87,7 +87,7 @@ independent recovery and automation plane even if every other component is down.
 - It connects to ChatGPT via its own opt-in `runit` services
   (`termux-shell-mcp --unix-socket ...` serving stateless parallel Streamable HTTP
   over a private `0600` Unix domain socket, fronted by `termux-shell-tunnel`
-  running upstream `tunnel-client` `http-streamable`; legacy stdio remains supported)
+  running upstream `tunnel-client` `http-streamable`)
   using stable `current` generation symlinks ([SUPERVISION.md](SUPERVISION.md)).
 - `termux-shell-mcp --describe-tools` prints the exact static `tools/list`
   payload for offline connector schema verification.

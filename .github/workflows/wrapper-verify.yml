@@ -82,6 +82,7 @@ jobs:
           PYCHECK
           python3 .github/scripts/test_check_doc_links.py
           python3 .github/scripts/check_doc_links.py
+          python3 .github/scripts/check_contract_identifiers.py
           if git rev-parse HEAD^ >/dev/null 2>&1; then
             git diff --check HEAD^ HEAD
           fi

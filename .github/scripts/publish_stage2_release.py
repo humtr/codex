@@ -59,7 +59,6 @@ class Stage2Publisher:
         public_key: Path,
         prerelease: bool = False,
         runner=None,
-        legacy_predecessor_sha256: str | None = None,
     ):
         if not HEX_SHA.fullmatch(source_sha):
             raise Stage2PublicationError(f"invalid source commit SHA: {source_sha!r}")
@@ -83,15 +82,6 @@ class Stage2Publisher:
         self.public_key = public_key
         self.prerelease = prerelease
         self._runner = runner
-        self.legacy_predecessor_sha256 = legacy_predecessor_sha256
-        if legacy_predecessor_sha256 is not None:
-            archives = (MCP_ARCHIVES if component == "termux-mcp" else
-                        {f"{component}-aarch64-linux-android.tar.gz"})
-            if (repo != "humtr/codex" or component not in {"chatgpt-provider", "codex-ext", "tunnel-client", "termux-mcp"}
-                    or tag != component or set(tarballs) != archives
-                    or not release_sign.HEX64_RE.fullmatch(legacy_predecessor_sha256)):
-                raise Stage2PublicationError("invalid first-epoch predecessor scope")
-
     def _run_gh(self, *args: str, allow_404: bool = False) -> str | None:
         argv = ["gh", *args]
         if self._runner is not None:
@@ -148,8 +138,7 @@ class Stage2Publisher:
                     "release", "download", self.tag, "--repo", self.repo,
                     "--pattern", name, "--dir", tmp),
                 read_ref=self._resolve_tag_commit,
-                read_release=lambda: self._api_json(f"releases/tags/{self.tag}"),
-                legacy_digest=self.legacy_predecessor_sha256)
+                read_release=lambda: self._api_json(f"releases/tags/{self.tag}"))
         except release_sign.SigningError as exc:
             raise Stage2PublicationError(f"existing signed predecessor invalid: {exc}") from exc
 
@@ -190,8 +179,6 @@ class Stage2Publisher:
         existing = self._api_json(f"releases/tags/{self.tag}", allow_404=True)
         current_ref = self._resolve_tag_commit(allow_404=True)
 
-        if self.legacy_predecessor_sha256 is not None and existing is None:
-            raise Stage2PublicationError("explicit legacy predecessor missing")
         if existing is not None:
             self.enforce_existing_release_guards(existing, current_ref)
             if current_ref is None:
@@ -257,12 +244,10 @@ class Stage2Publisher:
             raise Stage2PublicationError(
                 f"post-publish tag commit mismatch: expected {self.source_sha}, got {verified_ref}"
             )
-        readback_snapshot = None
-        if self.legacy_predecessor_sha256 is not None:
-            readback_snapshot = release_sign._release_asset_identity(
-                self._api_json(f"releases/tags/{self.tag}"), expected, self.tag)
-            if readback_snapshot[0] != existing["id"]:
-                raise Stage2PublicationError("release identity changed")
+        readback_snapshot = release_sign._release_asset_identity(
+            self._api_json(f"releases/tags/{self.tag}"), expected, self.tag)
+        if existing is not None and readback_snapshot[0] != existing["id"]:
+            raise Stage2PublicationError("release identity changed")
         with tempfile.TemporaryDirectory(prefix="stage2-readback-") as rb:
             for name in expected:
                 self._run_gh(
@@ -285,19 +270,17 @@ class Stage2Publisher:
             if (observed["commit"] != self.source_sha or observed["sequence"] != self.sequence
                     or observed["files"] != {name: expected[name] for name in self.tarballs}):
                 raise Stage2PublicationError("signed readback identity mismatch")
-            if readback_snapshot is not None:
-                release_sign._check_release_asset_bytes(Path(rb), readback_snapshot)
             for name, digest in expected.items():
                 if release_sign.sha256_file(Path(rb) / name) != digest:
                     raise Stage2PublicationError(f"readback asset bytes differ: {name}")
+            release_sign._check_release_asset_bytes(Path(rb), readback_snapshot)
         release = self._api_json(f"releases/tags/{self.tag}")
         if release.get("tag_name") != self.tag:
             raise Stage2PublicationError("readback release tag mismatch")
         names = [a.get("name") for a in release.get("assets", [])]
         if len(names) != len(expected) or set(names) != set(expected):
             raise Stage2PublicationError("readback asset set mismatch")
-        if (readback_snapshot is not None and release_sign._release_asset_identity(
-                release, expected, self.tag) != readback_snapshot):
+        if release_sign._release_asset_identity(release, expected, self.tag) != readback_snapshot:
             raise Stage2PublicationError("release assets changed during readback")
         if self._resolve_tag_commit() != verified_ref:
             raise Stage2PublicationError("tag changed during readback")
@@ -321,7 +304,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--signing-key", type=Path, required=True)
     parser.add_argument("--public-key", type=Path, required=True)
     parser.add_argument("--prerelease", action="store_true")
-    parser.add_argument("--legacy-predecessor-sha256")
     args = parser.parse_args(argv)
     try:
         Stage2Publisher(
@@ -337,7 +319,6 @@ def main(argv: list[str] | None = None) -> int:
             signing_key=args.signing_key,
             public_key=args.public_key,
             prerelease=args.prerelease,
-            legacy_predecessor_sha256=args.legacy_predecessor_sha256,
         ).publish()
         return 0
     except (Stage2PublicationError, release_sign.SigningError, OSError) as err:

@@ -76,30 +76,20 @@ class ReleaseSignTests(unittest.TestCase):
         self.assertEqual(verified["sequence"], 5)
         self.assertEqual(len(verified["files"]), 2)
 
-    def test_v2_contract_and_exact_legacy_predecessor(self):
+    def test_canonical_manifest_grammar(self):
         self.sign(sequence=7)
         sums = self.dist / "SHA256SUMS"
         sig = self.dist / "SHA256SUMS.sig"
         raw = sums.read_bytes()
-        self.assertTrue(raw.startswith(b"# format=codex-release-sums-v2\n"))
-        archive = "codex-aarch64-linux-android.tar.gz"
-        side = self.dist / (archive + ".sha256")
-        side.write_text(f"{rs.sha256_file(self.dist / archive)}  {archive}\n")
-        legacy = raw.replace(b"codex-release-sums-v2", b"codex-release-sums-v1")
-        sums.write_bytes(legacy)
+        self.assertTrue(raw.startswith(b"# format=codex-release-sums\n"))
+        sums.write_bytes(raw.replace(b"sequence=7", b"sequence=8"))
+        with self.assertRaises(rs.SigningError):
+            rs.verify_release(component="wrapper", dist=self.dist, public_key=self.pub)
+        foreign = raw.replace(b"# format=codex-release-sums", b"# format=foreign")
+        sums.write_bytes(foreign)
         rs.sign_ed25519_file("openssl", self.priv, sums, sig)
         with self.assertRaises(rs.SigningError):
             rs.verify_release(component="wrapper", dist=self.dist, public_key=self.pub)
-        with self.assertRaises(rs.SigningError):
-            rs.parse_sums(legacy)
-        args = dict(manifest_sha256=hashlib.sha256(legacy).hexdigest(), component="wrapper",
-                    commit=COMMIT, files=[archive, "install.sh"], successor_sequence=8)
-        self.assertEqual(rs._verify_legacy_predecessor("openssl", self.pub, self.dist, **args)["sequence"], 7)
-        for change in ({"successor_sequence": 7}, {"commit": "f"*40},
-                       {"manifest_sha256": "0"*64}, {"component": "codex-ext"},
-                       {"files": [archive]}):
-            with self.subTest(change=change), self.assertRaises(rs.SigningError):
-                rs._verify_legacy_predecessor("openssl", self.pub, self.dist, **(args | change))
         for bad in (raw[:-1], raw + raw.splitlines(keepends=True)[-1],
                     raw.replace(b"sequence=7", b"sequence=2147483648"),
                     raw.replace(b"sequence=7", b"sequence=07"),

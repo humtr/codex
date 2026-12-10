@@ -68,18 +68,11 @@ pub fn validate_profile_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_profile_meta(meta_path: &Path, name: &str) -> Result<(), String> {
+fn verify_profile_meta(meta_path: &Path) -> Result<(), String> {
     require_owned_regular_file(meta_path, "profile metadata")?;
     let content = fs::read_to_string(meta_path)
         .map_err(|e| format!("cannot read {}: {e}", meta_path.display()))?;
-    if matches!(
-        content.as_str(),
-        "codex-manager-profile\n" | "codex-manager-profile-v2\n"
-    ) || content
-        .strip_prefix("codex-manager-profile-v1\nid\t")
-        .and_then(|identity| identity.strip_suffix('\n'))
-        == Some(name)
-    {
+    if content == "codex-manager-profile\n" {
         Ok(())
     } else {
         Err(format!(
@@ -166,7 +159,7 @@ fn inspect_profile(paths: &ExtPaths, name: &str) -> Result<ProfileTarget, String
             ));
         }
     }
-    verify_profile_meta(&meta_path, name)?;
+    verify_profile_meta(&meta_path)?;
     Ok(ProfileTarget::Named {
         name: name.to_owned(),
         home: profile_home,
@@ -908,22 +901,6 @@ mod tests {
         assert!(resolve_profile(&paths, "badpermissions").is_err());
         fs::set_permissions(&bad_permissions, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir_all(&bad_permissions).unwrap();
-
-        let work_meta = paths.profiles_dir.join("work/profile.meta");
-        for metadata in [
-            b"codex-manager-profile-v1\nid\twork\n".as_slice(),
-            b"codex-manager-profile-v2\n",
-        ] {
-            atomic_write_private(&work_meta, metadata, 0o600).unwrap();
-            assert!(resolve_profile(&paths, "work").is_ok());
-        }
-        atomic_write_private(
-            &bad_dir.join("profile.meta"),
-            b"codex-manager-profile-v1\nid\twork\n",
-            0o600,
-        )
-        .unwrap();
-        assert!(resolve_profile(&paths, "badmeta").is_err());
 
         write_default_profile(&paths, Some("work")).unwrap();
         assert_eq!(

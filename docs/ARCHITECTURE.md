@@ -43,7 +43,7 @@ Operator / shell / existing ChatGPT or terminal client
   interrupted-install receipt. It may invoke the Wrapper's upstream updater,
   but does not own the updater's activation pointer or journal. One operation
   is **not** an atomic two-component transaction. New install receipts use
-  codex-install-v2; the existing recovery path also reads genuine v1 journals.
+  codex-install; only the current receipt grammar is admitted.
 - **Wrapper** owns public-route classification, upstream release discovery,
   archive verification, local ELF compatibility transforms, generation
   activation/rollback and Termux process setup. It `exec`s the **actual

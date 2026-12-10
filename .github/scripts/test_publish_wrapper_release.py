@@ -134,12 +134,6 @@ class FakeGh:
                 file = Path(path)
                 self.assets[file.name] = file.read_bytes()
             return SimpleNamespace(returncode=0, stdout="", stderr="")
-        if argv[1:3] == ["release", "delete-asset"]:
-            name = argv[4]
-            assert name in publish.RETIRED_ASSETS
-            if self.fault != "stale-asset-delete-ignored":
-                del self.assets[name]
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
         if argv[1:3] == ["release", "download"]:
             name = argv[argv.index("--pattern") + 1]
             dest = Path(argv[argv.index("--dir") + 1]) / name
@@ -169,7 +163,7 @@ class PublicationTests(unittest.TestCase):
             (self.dist / name).write_bytes(data)
 
     def make(self, fake, *, source=SOURCE, dispatch=True, prerelease=False):
-        # Existing publication cases exercise the now mandatory signed v2 path.
+        # Existing publication cases exercise the now canonical signed path.
         import subprocess
         key = self.dist / "ordinary-fixture.priv"
         pub = self.dist / "ordinary-fixture.pub"
@@ -378,41 +372,6 @@ class PublicationTests(unittest.TestCase):
                 runner=fake,
             )
 
-    def test_archive_transition_removes_only_retired_assets_after_signed_readback(self):
-        import subprocess
-
-        priv = Path(self.temp.name) / "archive-transition.pem"
-        subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(priv)], check=True)
-        pub = priv.with_suffix(".pub.pem")
-        pub.write_bytes(publish.release_sign.derive_public_key_pem("openssl", priv))
-        for fault in (None, "partial-upload", "corrupt-sig-readback", "stale-asset-delete-ignored"):
-            with self.subTest(fault=fault):
-                fake = FakeGh(fault=fault)
-                fake.assets.update({name: b"old" for name in publish.RETIRED_ASSETS})
-                publication = publish.Publication(
-                    REPO, TAG, SOURCE, self.dist, dispatch=True, prerelease=False,
-                    signing_key=priv, public_key=pub, sequence=2,
-                    allow_unsigned_migration=True, runner=fake,
-                )
-                if fault:
-                    with self.assertRaises(publish.PublicationError):
-                        publication.publish()
-                else:
-                    publication.publish()
-                deletes = [i for i, call in enumerate(fake.calls)
-                           if call[1:3] == ["release", "delete-asset"]]
-                if fault in ("partial-upload", "corrupt-sig-readback"):
-                    self.assertFalse(deletes)
-                    self.assertTrue(set(publish.RETIRED_ASSETS) <= fake.assets.keys())
-                else:
-                    verified_download = next(i for i, call in enumerate(fake.calls)
-                                             if call[1:3] == ["release", "download"]
-                                             and "SHA256SUMS.sig" in call)
-                    self.assertEqual(len(deletes), 2)
-                    self.assertGreater(min(deletes), verified_download)
-                    if not fault:
-                        self.assertFalse(set(publish.RETIRED_ASSETS) & fake.assets.keys())
-
     def test_existing_signed_guards_and_rotation(self):
         import subprocess
         def keypair(name):
@@ -530,7 +489,7 @@ class PublicationTests(unittest.TestCase):
                 self.assertEqual(parsed["sequence"], 3)
         print("OBSERVED exact K0->K1 continuation consumable by K0 and K1")
 
-    def test_ordinary_v2_complete_predecessor_before_effect(self):
+    def test_canonical_complete_predecessor_before_effect(self):
         for fault in ("missing", "archive", "sidecar", "installer", "extra",
                       "signed-entry", "wrong-ref", "asset-drift", "ref-drift", None):
             with self.subTest(fault=fault):
@@ -570,48 +529,6 @@ class PublicationTests(unittest.TestCase):
                                          for c in fake.calls))
                     if fault != "ref-drift":
                         self.assertEqual(fake.ref, ref)
-
-    def test_first_epoch_exact_signed_v1_predecessor(self):
-        import subprocess
-        rs = publish.release_sign
-        priv = self.dist / "first-epoch.priv"
-        pub = self.dist / "first-epoch.pub"
-        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv)],
-                       check=True, capture_output=True)
-        pub.write_bytes(rs.derive_public_key_pem("openssl", priv))
-        first = publish.Publication(REPO, TAG, OTHER, self.dist, dispatch=True,
-                                    signing_key=priv, public_key=pub, sequence=7, runner=FakeGh())
-        sums, sig = self.dist / "SHA256SUMS", self.dist / "SHA256SUMS.sig"
-        sums.write_bytes(sums.read_bytes().replace(b"codex-release-sums-v2", b"codex-release-sums-v1"))
-        rs.sign_ed25519_file("openssl", priv, sums, sig)
-        predecessor = {name: (self.dist / name).read_bytes() for name in first.assets}
-        digest = hashlib.sha256(predecessor["SHA256SUMS"]).hexdigest()
-        for fault in ("absent", "wrong-digest", "wrong-ref", "missing-asset", "stale-sequence", "v2", "partial-upload", None):
-            with self.subTest(fault=fault):
-                fake = FakeGh(source=SOURCE if fault == "wrong-ref" else OTHER,
-                              fault=fault if fault == "partial-upload" else None)
-                fake.assets = dict(predecessor)
-                if fault == "missing-asset":
-                    del fake.assets[publish.ARCHIVE + ".sha256"]
-                if fault == "v2":
-                    publish.Publication(REPO, TAG, OTHER, self.dist, dispatch=True,
-                                        signing_key=priv, public_key=pub, sequence=7, runner=fake)
-                    for name in ("SHA256SUMS", "SHA256SUMS.sig"):
-                        fake.assets[name] = (self.dist / name).read_bytes()
-                flag = None if fault == "absent" else "0" * 64 if fault == "wrong-digest" else digest
-                candidate = publish.Publication(REPO, TAG, SOURCE, self.dist, dispatch=True,
-                    signing_key=priv, public_key=pub, sequence=7 if fault == "stale-sequence" else 8,
-                    runner=fake, legacy_predecessor_sha256=flag)
-                if fault is not None:
-                    with self.assertRaises((publish.PublicationError, rs.SigningError)):
-                        candidate.publish()
-                    if fault != "partial-upload":
-                        self.assertFalse(any("PATCH" in call or "upload" in call for call in fake.calls))
-                else:
-                    candidate.publish()
-                    self.assertEqual(fake.ref, SOURCE)
-                    self.assertEqual(rs.parse_sums(fake.assets["SHA256SUMS"])["sequence"], 8)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

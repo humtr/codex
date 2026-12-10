@@ -418,7 +418,10 @@ fn pre_dispatch_bad_request(code: &str, detail: &str) -> (StatusCode, Json<Value
 }
 
 fn control_user_uuid(lane: &str) -> String {
-    let hex = crate::session::sha256_hex(format!("control-user-v1:{lane}").as_bytes());
+    // Immutable identity-domain bytes for existing and pending control
+    // receipts. Renaming the domain would change remote retry identity.
+    const CONTROL_USER_ID_DOMAIN: &str = "control-user-v1:";
+    let hex = crate::session::sha256_hex(format!("{CONTROL_USER_ID_DOMAIN}{lane}").as_bytes());
     format!(
         "{}-{}-4{}-8{}-{}",
         &hex[..8],

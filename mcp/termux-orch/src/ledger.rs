@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const WORK_SCHEMA: &str = "termux-orch-work-v1";
+pub const WORK_SCHEMA: &str = "termux-orch-work";
 pub const DEFAULT_MAX_WAKEUPS: u32 = 20;
 pub const DEFAULT_MAX_WALL_SECS: u64 = 14_400; // 4 hours
 pub const DEFAULT_MAX_CONCURRENT_WORKERS: u32 = 8;
@@ -427,10 +427,6 @@ pub struct PendingDelivery {
     pub created_at_unix: u64,
 }
 
-fn default_lead_rollover_turns() -> u32 {
-    80
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeadRollover {
     pub lane_id: String,
@@ -462,7 +458,6 @@ pub struct WorkBudget {
     pub max_concurrent_workers: u32,
     pub min_cooldown_secs: u64,
     pub last_wakeup_unix: u64,
-    #[serde(default = "default_lead_rollover_turns")]
     pub lead_rollover_turns: u32,
 }
 

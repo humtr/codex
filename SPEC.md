@@ -38,6 +38,20 @@ In descending priority order:
 6. **Keep Stage 2 companion tools and services (`codex-ext`/`cdx`, `providers/chatgpt`, independent MCP servers, `tunnel-client`) strictly decoupled as separate executables/services — never compiled into, spawned by, or prerequisites for standalone `codex`.**
 7. **Maintain independent qualification gates; never trade correctness for velocity.**
 
+**Owned contract identity.** Until the owner explicitly declares the major
+product release, new owned internal contract, schema, format, path and protocol
+identifiers are semantic and unnumbered. Maintain one current contract, not
+parallel numbered families. Exact upstream-required identifiers, required package
+metadata, real artifact/build identities, monotonic signed anti-rollback and
+reader-capability fences are not internal schema versions. Authenticate and
+preserve already-issued signed bytes, durable user state and immutable retry
+identities under their existing owners. No superseded schema reader, writer,
+compatibility adapter, migration flag or retirement executor remains in ordinary
+product code. Convert existing state once under separate cutover authority,
+keep immutable evidence outside active selection, and establish a canonical
+baseline before reentry. Never change a stable identity if doing so would lose
+state or repeat an uncertain effect.
+
 This repository maintains the standalone Wrapper and independent optional companions. Legacy source is historical reference only
 ([docs/history/LEGACY_RUST_CORE.md](docs/history/LEGACY_RUST_CORE.md)), never a runtime dependency.
 

@@ -117,7 +117,7 @@ fn status_observes_profiles_sessions_and_daemon_without_writes() {
     let stale = sessions.join("999999.json");
     let data = json!({"pid": 999999, "start_ticks": 0, "account": "work",
                       "codex_home": home, "cwd": root, "provider": null,
-                      "deferred_provider_switch": false, "created_at_ms": 1});
+                      "generation": 1, "created_at_ms": 1});
     fs::write(&stale, data.to_string()).unwrap();
     let status = run_status();
     let named = &status["profiles"][1];
@@ -596,25 +596,6 @@ fn exercise_deferred_handoff(args: &[&str], expected_codex_args: &str, expected_
     assert_eq!(blocked.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("other-active-tid"));
     concurrent_turn.store(args.contains(&"--wait"), Ordering::Release);
-
-    if args[0] == "provider" {
-        let record_path = sessions.join(format!("{}.json", win.id()));
-        let original = fs::read(&record_path).unwrap();
-        let mut legacy: Value = serde_json::from_slice(&original).unwrap();
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("deferred_provider_switch");
-        fs::write(&record_path, legacy.to_string()).unwrap();
-        let rejected = run_switch("active-tid-42", args);
-        assert_eq!(rejected.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&rejected.stderr).contains("older cdx launcher"));
-        assert!(win.try_wait().unwrap().is_none());
-        assert!(!root
-            .join(format!(".local/state/codex/ext/handoff/{}.json", win.id()))
-            .exists());
-        fs::write(&record_path, original).unwrap();
-    }
 
     let queued = run_switch("active-tid-42", args);
     assert!(queued.status.success(), "{:?}", queued);

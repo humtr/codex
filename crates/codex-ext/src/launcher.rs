@@ -1,12 +1,14 @@
-use crate::paths::{is_live_matching_process, now_millis, proc_start_ticks, ExtPaths};
+use crate::paths::{now_millis, proc_start_ticks, ExtPaths};
 use crate::profiles::{
     apply_profile_env, effective_current_profile, resolve_profile, ProfileTarget,
 };
 use crate::session::{
     cleanup_handoff_files, find_matching_session, lock_handoff, normalize_match_path,
     publish_handoff, register_current_session_generation, release_handoff_claim,
-    remove_session_file, take_handoff_ticket, HandoffTicket, SessionMatch, SessionRecord,
+    remove_session_file, take_handoff_ticket, HandoffTicket, SessionMatch,
 };
+#[cfg(test)]
+use crate::session::SessionRecord;
 use codex_daemon_client::{
     daemon_stop_via_cli, wait_writer_lock_released, DaemonClient, DaemonError, ThreadSummary,
 };
@@ -16,35 +18,15 @@ use std::io::{self, IsTerminal, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-static HANDOFF_SIGNALED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn handle_sigusr1(_sig: libc::c_int) {
-    HANDOFF_SIGNALED.store(true, Ordering::SeqCst);
-}
-
 struct SignalGuard {
-    prev_usr1: libc::sigaction,
     prev_int: libc::sigaction,
 }
 
 impl SignalGuard {
     fn install_parent_signals() -> Result<Self, String> {
-        HANDOFF_SIGNALED.store(false, Ordering::SeqCst);
         unsafe {
-            let mut usr1_action: libc::sigaction = std::mem::zeroed();
-            usr1_action.sa_sigaction = handle_sigusr1 as *const () as usize;
-            libc::sigemptyset(&mut usr1_action.sa_mask);
-            usr1_action.sa_flags = 0; // Do not SA_RESTART so wait loops wake promptly.
-            let mut prev_usr1: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(libc::SIGUSR1, &usr1_action, &mut prev_usr1) != 0 {
-                return Err(format!(
-                    "failed to install SIGUSR1 handler: {}",
-                    io::Error::last_os_error()
-                ));
-            }
             // Ignore SIGINT in parent launcher while child TUI runs in the same foreground
             // process group; child restores SIG_DFL in pre_exec so Ctrl-C goes only to Codex TUI.
             let mut int_action: libc::sigaction = std::mem::zeroed();
@@ -53,14 +35,12 @@ impl SignalGuard {
             int_action.sa_flags = 0;
             let mut prev_int: libc::sigaction = std::mem::zeroed();
             if libc::sigaction(libc::SIGINT, &int_action, &mut prev_int) != 0 {
-                let _ = libc::sigaction(libc::SIGUSR1, &prev_usr1, std::ptr::null_mut());
                 return Err(format!(
                     "failed to ignore SIGINT in parent launcher: {}",
                     io::Error::last_os_error()
                 ));
             }
             Ok(Self {
-                prev_usr1,
                 prev_int,
             })
         }
@@ -70,7 +50,6 @@ impl SignalGuard {
 impl Drop for SignalGuard {
     fn drop(&mut self) {
         unsafe {
-            let _ = libc::sigaction(libc::SIGUSR1, &self.prev_usr1, std::ptr::null_mut());
             let _ = libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
         }
     }
@@ -141,8 +120,8 @@ fn take_valid_handoff_ticket(
 ) -> Option<HandoffTicket> {
     match take_handoff_ticket(paths, pid) {
         Ok(Some(ticket)) => {
-            if ticket.target_start_ticks != Some(expected_start_ticks)
-                || ticket.target_generation != Some(expected_generation)
+            if ticket.target_start_ticks != expected_start_ticks
+                || ticket.target_generation != expected_generation
             {
                 eprintln!(
                     "codex-ext: ignoring handoff ticket for an unverified launcher generation"
@@ -356,7 +335,7 @@ pub fn validate_provider_name(paths: &ExtPaths, name: &str) -> Result<(), String
 
 /// Non-PTY parent launcher: inherits Termux TTY fd 0/1/2 directly (zero PTY proxy,
 /// lossless OSC 52 `/copy` and `SIGWINCH`), saves/restores `termios`, and handles
-/// `SIGUSR1` / mailbox handoff tickets from in-TUI `!cdx use` / `!cdx provider`.
+/// mailbox handoff tickets from in-TUI `!cdx use` / `!cdx provider`.
 pub fn run_launcher(
     paths: &ExtPaths,
     initial_target: ProfileTarget,
@@ -425,9 +404,7 @@ pub fn run_launcher(
             }
             let now = Instant::now();
             if handoff.is_none()
-                && (HANDOFF_SIGNALED.swap(false, Ordering::SeqCst)
-                    || now >= poll_at
-                    || exited.is_some())
+                && (now >= poll_at || exited.is_some())
             {
                 let _lock = lock_handoff(paths)?;
                 poll_at = now + Duration::from_millis(100);
@@ -620,33 +597,6 @@ fn caller_is_only_active(busy: &[ThreadSummary], caller_thread: Option<&str>) ->
     matches!(busy, [thread] if caller_thread == Some(thread.id.as_str()))
 }
 
-fn signal_handoff(
-    paths: &ExtPaths,
-    parent: &SessionRecord,
-    ticket: &HandoffTicket,
-) -> Result<(), String> {
-    publish_handoff(paths, parent, ticket)?;
-    if parent.generation != 0 {
-        // Current launchers poll the mailbox. Avoid signaling a recycled PID.
-        return Ok(());
-    }
-    if !is_live_matching_process(parent.pid, parent.start_ticks) {
-        return Err(format!(
-            "parent codex-ext session {} exited before handoff",
-            parent.pid
-        ));
-    }
-    let rc = unsafe { libc::kill(parent.pid as libc::pid_t, libc::SIGUSR1) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        return Err(format!(
-            "failed to signal parent codex-ext ({}): {err}",
-            parent.pid
-        ));
-    }
-    Ok(())
-}
-
 pub fn run_switch_command(
     paths: &ExtPaths,
     target_account: &str,
@@ -709,10 +659,10 @@ pub fn run_switch_command(
                 thread_id: resolved_tid,
                 wait: wait || !busy.is_empty(),
                 requested_at_ms: now_millis(),
-                target_start_ticks: (parent.start_ticks > 0).then_some(parent.start_ticks),
-                target_generation: (parent.generation > 0).then_some(parent.generation),
+                target_start_ticks: parent.start_ticks,
+                target_generation: parent.generation,
             };
-            signal_handoff(paths, &parent, &ticket)?;
+            publish_handoff(paths, &parent, &ticket)?;
             if other_conversations_active {
                 println!(
                     "Switch to '{}' requested. Waiting for {} active conversations on '{}' to become idle.",
@@ -870,9 +820,6 @@ pub fn run_provider_command(
                 DaemonProbe::Ready { busy, .. }
                     if caller_is_only_active(&busy, caller_thread.as_deref()) =>
                 {
-                    if !parent.deferred_provider_switch {
-                        return Err("this Codex window was opened by an older cdx launcher that cannot defer a provider switch".to_owned());
-                    }
                     true
                 }
                 DaemonProbe::Ready { busy, .. } => {
@@ -898,10 +845,10 @@ pub fn run_provider_command(
                 thread_id: None,
                 wait,
                 requested_at_ms: now_millis(),
-                target_start_ticks: (parent.start_ticks > 0).then_some(parent.start_ticks),
-                target_generation: (parent.generation > 0).then_some(parent.generation),
+                target_start_ticks: parent.start_ticks,
+                target_generation: parent.generation,
             };
-            signal_handoff(paths, &parent, &ticket)?;
+            publish_handoff(paths, &parent, &ticket)?;
             println!("Provider switch to '{provider_name}' requested.");
             return Ok(0);
         }
@@ -999,13 +946,10 @@ mod tests {
                         thread_id: Some("tid-99".to_owned()),
                         wait: false,
                         requested_at_ms: now_millis(),
-                        target_start_ticks: proc_start_ticks(parent_pid),
-                        target_generation: Some(1),
+                        target_start_ticks: proc_start_ticks(parent_pid).unwrap(),
+                        target_generation: 1,
                     };
                     write_handoff_ticket(&paths_clone, parent_pid, &ticket).unwrap();
-                    unsafe {
-                        libc::kill(parent_pid as libc::pid_t, libc::SIGUSR1);
-                    }
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -1066,11 +1010,10 @@ mod tests {
                         thread_id: Some("bad-tid".to_owned()),
                         wait: false,
                         requested_at_ms: now_millis(),
-                        target_start_ticks: Some(my_ticks + 999),
-                        target_generation: Some(1),
+                        target_start_ticks: my_ticks + 999,
+                        target_generation: 1,
                     };
                     write_handoff_ticket(&p2_bg, parent_pid, &wrong_pid_ticket).unwrap();
-                    unsafe { libc::kill(parent_pid as libc::pid_t, libc::SIGUSR1) };
                     let end = Instant::now() + Duration::from_secs(1);
                     while crate::session::handoff_file_path(&p2_bg, parent_pid).exists()
                         && Instant::now() < end
@@ -1084,7 +1027,7 @@ mod tests {
                     let first = HandoffTicket {
                         target: "janmori101".to_owned(),
                         thread_id: Some("tid-janmori101".to_owned()),
-                        target_start_ticks: Some(my_ticks),
+                        target_start_ticks: my_ticks,
                         ..wrong_pid_ticket
                     };
                     publish_handoff(&p2_bg, &rec, &first).unwrap();
@@ -1095,7 +1038,6 @@ mod tests {
                     assert!(publish_handoff(&p2_bg, &rec, &competing)
                         .unwrap_err()
                         .contains("already pending"));
-                    unsafe { libc::kill(parent_pid as libc::pid_t, libc::SIGUSR1) };
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -1145,11 +1087,10 @@ mod tests {
                                 thread_id: Some("tid-g1".to_owned()),
                                 wait: false,
                                 requested_at_ms: now_millis(),
-                                target_start_ticks: Some(rec.start_ticks),
-                                target_generation: Some(1),
+                                target_start_ticks: rec.start_ticks,
+                                target_generation: 1,
                             };
                             write_handoff_ticket(&p3_bg, parent_pid, &t1).unwrap();
-                            unsafe { libc::kill(parent_pid as libc::pid_t, libc::SIGUSR1) };
                         } else if rec.generation == 2 {
                             // Inject stale generation=1 ticket while gen-2 is running!
                             let stale = HandoffTicket {
@@ -1158,11 +1099,10 @@ mod tests {
                                 thread_id: Some("tid-stale".to_owned()),
                                 wait: false,
                                 requested_at_ms: now_millis(),
-                                target_start_ticks: Some(rec.start_ticks),
-                                target_generation: Some(1),
+                                target_start_ticks: rec.start_ticks,
+                                target_generation: 1,
                             };
                             write_handoff_ticket(&p3_bg, parent_pid, &stale).unwrap();
-                            unsafe { libc::kill(parent_pid as libc::pid_t, libc::SIGUSR1) };
                             return;
                         }
                     }

@@ -16,9 +16,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub const MAX_RESPONSE_THREADS: usize = 256;
-pub const THREAD_SCHEMA_VERSION: u32 = 4;
-// First reader that preserves unresolved automatic project creation.
-pub const BINDING_READER_LEVEL: u32 = 2;
+pub const THREAD_SCHEMA: &str = "chatgpt-provider-binding";
+// Monotonic rollback capability: this reader preserves pending creation and
+// understands the canonical unnumbered row. A lower reader must not resume it.
+pub const BINDING_READER_LEVEL: u32 = 3;
 const MAX_ROW_BYTES: usize = 16 * 1024;
 const MAX_TOTAL_BYTES: usize = 1_048_576;
 // Eight pages of fifty 128-byte IDs, including JSON escaping.
@@ -165,10 +166,28 @@ impl ThreadEntry {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RowFile {
-    schema_version: u32,
+    schema: String,
     key: String,
     entry: ThreadEntry,
+}
+
+impl RowFile {
+    fn current(key: &str, entry: &ThreadEntry) -> Self {
+        Self {
+            schema: THREAD_SCHEMA.to_owned(),
+            key: key.to_owned(),
+            entry: entry.clone(),
+        }
+    }
+
+    fn check_schema(&self) -> io::Result<()> {
+        if self.schema != THREAD_SCHEMA {
+            return Err(io::Error::other("unsupported binding schema"));
+        }
+        Ok(())
+    }
 }
 
 struct RowStore {
@@ -578,12 +597,8 @@ fn check_private_dir(path: &Path) -> io::Result<()> {
 }
 
 fn write_row_atomic(bindings_dir: &Path, key: &str, entry: &ThreadEntry) -> Result<()> {
-    let bytes = serde_json::to_vec(&RowFile {
-        schema_version: THREAD_SCHEMA_VERSION,
-        key: key.to_owned(),
-        entry: entry.clone(),
-    })
-    .map_err(|err| ProviderError::internal("response_thread_map_write", err.to_string()))?;
+    let bytes = serde_json::to_vec(&RowFile::current(key, entry))
+        .map_err(|err| ProviderError::internal("response_thread_map_write", err.to_string()))?;
     if bytes.len() > row_byte_limit(key) {
         return Err(ProviderError::unavailable(
             "response_thread_row_too_large",
@@ -631,13 +646,9 @@ fn row_byte_limit(key: &str) -> usize {
 }
 
 fn serialized_row_size(key: &str, entry: &ThreadEntry) -> usize {
-    serde_json::to_vec(&RowFile {
-        schema_version: THREAD_SCHEMA_VERSION,
-        key: key.to_owned(),
-        entry: entry.clone(),
-    })
-    .map(|b| b.len())
-    .unwrap_or(MAX_TOTAL_BYTES + 1)
+    serde_json::to_vec(&RowFile::current(key, entry))
+        .map(|b| b.len())
+        .unwrap_or(MAX_TOTAL_BYTES + 1)
 }
 
 fn row_usage(bindings_dir: &Path, exclude_key: &str) -> io::Result<(usize, usize)> {
@@ -1060,9 +1071,7 @@ impl ResponseThreadMap {
                         return Err(io::Error::other("binding row exceeds size budget"));
                     }
                     let row: RowFile = serde_json::from_slice(&data).map_err(io::Error::other)?;
-                    if row.schema_version != THREAD_SCHEMA_VERSION {
-                        return Err(io::Error::other("unsupported binding schema version"));
-                    }
+                    row.check_schema()?;
                     if sha256_hex(row.key.as_bytes()) != stem {
                         return Err(io::Error::other("binding key hash mismatch"));
                     }
@@ -1481,6 +1490,28 @@ impl ResponseThreadMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_row_requires_canonical_schema() {
+        let row = RowFile::current("session:fixture", &ThreadEntry::default());
+        let current = serde_json::to_value(&row).unwrap();
+        assert_eq!(current["schema"], THREAD_SCHEMA);
+        let parse = |v: Value| -> bool {
+            serde_json::from_value::<RowFile>(v).is_ok_and(|row| row.check_schema().is_ok())
+        };
+        assert!(parse(current.clone()));
+        for value in [json!("foreign"), json!(null), json!(4)] {
+            let mut bad = current.clone();
+            bad["schema"] = value;
+            assert!(!parse(bad));
+        }
+        let mut extra = current.clone();
+        extra["unexpected"] = json!(true);
+        assert!(!parse(extra));
+        let mut absent = current;
+        absent.as_object_mut().unwrap().remove("schema");
+        assert!(!parse(absent));
+    }
 
     #[test]
     fn unsuccessful_handoff_preserves_binding_without_a_destination() {

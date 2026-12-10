@@ -401,7 +401,7 @@ install.sh --prefix <DIR> --recover-ext-selection
   before the candidate can replace `$PREFIX/bin/codex`. This applies to all
   executable sources and to `--skip-upstream`.
 - A single exclusive installer writer stores a synced owner identity plus
-  a phased codex-install-v2 SHA-256 receipt for the prior/new executable,
+  a phased codex-install SHA-256 receipt for the prior/new executable,
   original activation-state and signed sequence/key transition evidence, and
   a verified same-directory previous executable before
   renaming the candidate into place. The standalone executable commit and the
@@ -442,8 +442,8 @@ install.sh --prefix <DIR> --recover-ext-selection
   first and uses the same `update --verify --wrapper-sha256` contract as normal
   installation. An unsupported or failed verifier leaves the candidate,
   backup and recovery lock intact.
-  Genuine codex-install-v1 journal recovery remains supported under its
-  original evidence checks; it is not legacy release-format rollback.
+  Only the canonical install receipt is accepted; transition settlement
+  must occur before entering the new contract.
   Activation-journal recovery remains owned by Wrapper.
 
 For Stage 2 components, the existing installer transaction owner remains
@@ -462,15 +462,12 @@ generation, prefix executable, current/previous link or enrollment. A failed or
 uncertain floor write preserves the exact stage and does not publish it. Equal
 sequence requires exact authenticated stage/final identity; missing/conflicting
 proof refuses, lower ordinary installs refuse, and compatible explicit
-selection rollback never lowers the floor. Legacy lagging floors require
-authenticated actual referenced/public bytes and archive/extraction proof,
-not an arbitrary directory maximum or local checksums. Authenticate the
-entire actual public generation inventory (all non-dot entries), including
-unreferenced legacy images published before the old prefix/pair/floor writes.
-Reconcile only authenticated higher sequence evidence; missing/conflicting
-proof refuses before lower ordinary admission. Exact archive reauthentication
-is allowed only with the matching incoming signed identity, not metadata-only
-execution or a reconstructed archive. Stage 1 journaling is unchanged.
+selection rollback never lowers the floor. Authenticate the entire canonical
+public generation inventory (all non-dot entries), requiring retained signed
+archive, exact checksum sidecar and key evidence. Public sequence above the
+durable floor, missing archive, contradictory identity or unproved selection
+refuses. No archive reattestation or floor repair is an ordinary admission
+operation. Stage 1 journaling is unchanged.
 
 An interrupted Ext selection/public-entry transaction has one explicit
 recovery-only invocation: run `install.sh --prefix <DIR> --recover-ext-selection`
@@ -486,7 +483,7 @@ ordinary signed retry. A missing/conflicting archive, regressed or unproved
 floor, unexpected prefix, changed originating domain or unjournaled mismatch
 refuses; no arbitrary Ext rollback or live replacement authority follows.
 The recovery-only owner preserves the recorded floor, authenticating the
-actual public inventory (including any higher legacy reservation) before
+actual canonical public inventory before
 effects. It never repairs or lowers that floor. An unsettled outer installer
 owner remains an independent refusal, not automatic stale-lock recovery.
 See [SUPERVISION](SUPERVISION.md) for precise selection recovery semantics.
@@ -687,9 +684,11 @@ local ELF adaptation with zero `openssl-tool` or signing-key requirement):
 - **Uniform signed GitHub Release format:** each component release publishes
   its archive(s), `SHA256SUMS`, and `SHA256SUMS.sig` (a raw Ed25519 signature
   over the exact `SHA256SUMS` bytes). `SHA256SUMS` carries bounded metadata
-  comment lines at the top (maintained format `# format=codex-release-sums-v2`,
+  comment lines at the top (current format `# format=codex-release-sums`,
   `# component=<name>`, `# sequence=<N>`, `# commit=<40-hex>`)
-  followed by standard `<64-hex>  <filename>` entries.
+  followed by standard `<64-hex>  <filename>` entries. This is the only
+  accepted manifest format. The canonical signer, installer and supervisor
+  must be qualified together at their actual shared contract boundary.
 - **Three-step verification before execution or swap:**
   1. Verify `SHA256SUMS.sig` against the pinned Ed25519 verifier key
      (`release-public-key.pem`, bound by pinned public-key SHA-256) using
@@ -730,83 +729,21 @@ local ELF adaptation with zero `openssl-tool` or signing-key requirement):
 
 ### Component support boundary and transition
 
-Exhaustive historical archive acquisition and cross-retired-format component
-rollback are no longer future release prerequisites. In one existing HOME/PREFIX
-domain, preserve historical bytes and records; ineligibility requires actual
-exclusion from selection and execution, not deletion. The current full
-public inventory check cannot narrow until then; full signed verification
-still applies to every selectable generation. Keep exact original archives
-for active, selectable and actual recovery identities; unknown/conflicting
-evidence or unproved higher reservations refuse.
+Only canonical signed generations participate in ordinary admission, recovery
+and rollback. Existing signed historical bytes and user records remain evidence
+outside the active inventory, not alternate formats or selectable generations.
 
-A one-time incompatible transition needs an authorized existing non-target
-maintenance owner, actual incompatible reader/writer, cached/in-flight
-admission, publisher, ingress and native registration/runner/handle exclusion,
-sustained idle, exact original receipt/transaction settlement, complete signed
-publication/readback and proved interruption recovery and authorized reentry.
-Version or format alone cannot revoke admitted old bytes or handles. First
-compatible epoch: no compatible previous. Later exact signed compatible
-rollback/return retains floor, reader and native-owner gates. No separate
-installation account, parallel domain, new owner or weakened journal/selection
-recovery. The maintained successor implementation is strict signed v2;
-publication, installation and reentry remain separately qualified and authorized.
-See [CURRENT](../../CURRENT.md) for evidence and unresolved authority.
-
-For the incompatible first signed epoch, the existing five publishers
-(`wrapper`, `chatgpt-provider`, `codex-ext`, `tunnel-client`, `termux-mcp`)
-take an explicit `legacy_predecessor_sha256` only for the exact authenticated
-v1 predecessor on its existing default tag. All use the same qualified commit
-and unchanged verifier key; each sequence must exceed the authenticated public
-predecessor and installed floor/reservation. The four Stage 2 subjects precede
-Wrapper. The existing serialized publishers verify complete signed predecessor
-asset set, authenticated bytes and stable ref/release identity before effect
-for ordinary v2 successors too, and signed asset/ref readback afterwards.
-GitHub ref move and asset replacement are not an atomic group transaction;
-partial/uncertain publication requires original-owner reconciliation, not blind
-retry or a new sequence. No local transition is authorized on a mixed group.
-
-Only an independently authorized non-target operator may invoke the reviewed
-checkout's signed installer using `--release wrapper --require-signed --all
---no-services --skip-upstream --no-setup --retire-legacy <absolute-approved-packet>`.
-The immutable private packet directory is named by SHA-256 of its `packet.json`.
-It contains exact old/new public identities and assets, retained original
-archives, current/previous/history identities and floors, root/native domain
-facts, original Wrapper and upstream state. It is input evidence, not a new
-ledger or authorization. The installer fetches and verifies all five manifests,
-seven archives, sidecars and signed installer bytes before changing Wrapper or
-components. The authenticated tunnel helper must equal the reviewed checkout.
-Only the existing live global installer owner and its direct synchronous child
-may perform preflight/commit; the existing Wrapper transaction/recovery stays
-unchanged. If the original unregistered Ext lock is absent, a separately
-authorized preparation-only invocation adds `--prepare-retire-legacy-lock`
-to the same full command with the immutable original draft packet. It
-validates the original group, exclusively creates the canonical lock through
-the existing idle installer owner, relative to the opened and verified
-approved root directory, and emits the exact resulting domain. A detached
-original root or uncertain post-creation result requires original-owner
-reconciliation; no replacement-root creation, automatic unlink or adoption.
-It never adopts an existing lock or performs transition effects. The operator
-must independently approve a final immutable packet binding that exact lock
-identity before invoking normal retirement; a null or replaced lock is
-refused on preflight, commit and every retry. No service stop, hiding,
-startup, or reentry is performed by this path.
-
-All six original roots and the finite nine offline registrations must match
-the approved domain. Retain the exact original current archives. Authenticated
-metadata-only previous/history is removed from selection and preserved via
-same-device no-replace moves under `~/.local/state/codex/retired-signed-v1/`;
-it never proves an executable. Stage, floor, selection and recovery reuse the
-existing owner and journal (see [supervision](SUPERVISION.md)). Exact interrupted
-continuation uses the same immutable packet and original offline domain;
-unknown or changed inputs refuse. Reconcile an interrupted Wrapper transaction
-first through its existing recovery owner. On complete readback each root has
-one strict-v2 current, no previous/intent/stage, exact new floor, and all
-original custody retained. A completed exact packet is a no-change retry.
-Later compatible releases use ordinary signed v2 admission and selection.
-Old v1 cached/in-flight/local/direct writers are not revoked by the format
-change; real exclusion through final reentry remains mandatory. Remove the
-temporary bridge only in a separately reviewed compatible release after
-actual settlement.
+Entering the canonical contract from a superseded installation is a separately
+authorized one-time offline cutover, not an install option or a permanent
+compatibility executor. The existing non-target maintenance authority must
+settle original receipts and transactions, exclude incompatible writers,
+readers and native handles, preserve authenticated sequence floors, key
+continuity and user/retry identities, and qualify exact canonical publication,
+installation and reentry. The first canonical baseline has no previous
+generation. Later rollback uses only qualified canonical artifacts and never
+lowers the floor. Incomplete or uncertain effects require original-owner
+reconciliation, never blind replay. Development changes do not authorize
+the cutover, publication, installation or live activation.
 
 ### Bounded installed-artifact retention
 
@@ -1235,9 +1172,9 @@ authorized current-version rebuild uses its exact qualified upstream/archive and
 normal next sequence, with all ordinary integrity/publication gates intact.
 
 Remove completed one-shot acceptance/deployment code paths, old mutation workflows
-and experimental preview construction. Existing immutable migration releases and
-required consumer compatibility remain ordinary product support, not executable
-historical producer modes. Preserve normal signature/inventory verification,
+and experimental preview construction. Immutable historical release evidence
+remains outside ordinary product support; no historical producer or consumer
+mode remains. Preserve normal signature/inventory verification,
 LKG continuity, candidate site size, complete public readback, disposable consumer
 proof and non-forced exact-parent CAS. No public release or installed activation
 is implied by a development-plane change.

@@ -9,31 +9,28 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionRecord {
     pub pid: u32,
     pub start_ticks: u64,
-    #[serde(default)]
     pub generation: u64,
     pub account: String,
     pub codex_home: String,
     pub cwd: String,
     pub provider: Option<String>,
-    #[serde(default)]
-    pub deferred_provider_switch: bool,
     pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HandoffTicket {
     pub kind: String, // "switch" | "provider"
     pub target: String,
     pub thread_id: Option<String>,
     pub wait: bool,
     pub requested_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_start_ticks: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_generation: Option<u64>,
+    pub target_start_ticks: u64,
+    pub target_generation: u64,
 }
 
 pub enum SessionMatch {
@@ -101,7 +98,6 @@ pub fn register_current_session_generation(
         codex_home: normalize_match_path(codex_home),
         cwd: normalize_match_path(cwd),
         provider: provider.map(ToOwned::to_owned),
-        deferred_provider_switch: true,
         created_at_ms: now_millis(),
     };
     let body = serde_json::to_string_pretty(&rec)
@@ -157,6 +153,8 @@ pub fn publish_handoff(
     if (current.pid, current.start_ticks, current.generation)
         != (parent.pid, parent.start_ticks, parent.generation)
         || parent.start_ticks == 0
+        || parent.generation == 0
+        || (ticket.target_start_ticks, ticket.target_generation) != (parent.start_ticks, parent.generation)
         || !is_live_matching_process(parent.pid, parent.start_ticks)
     {
         return Err("handoff target changed. Retry from the active window.".to_owned());
@@ -262,7 +260,7 @@ fn scan_live_sessions(
         let Ok(rec) = serde_json::from_str::<SessionRecord>(&raw) else {
             continue;
         };
-        if rec.start_ticks > 0 && is_live_matching_process(rec.pid, rec.start_ticks) {
+        if rec.start_ticks > 0 && rec.generation > 0 && is_live_matching_process(rec.pid, rec.start_ticks) {
             live.push(rec);
         } else {
             stale(&path);
@@ -335,12 +333,11 @@ mod tests {
         let dead = SessionRecord {
             pid: 999_999,
             start_ticks: 1,
-            generation: 0,
+            generation: 1,
             account: "dead".to_owned(),
             codex_home: paths.shared_home.display().to_string(),
             cwd: cwd.display().to_string(),
             provider: None,
-            deferred_provider_switch: false,
             created_at_ms: 0,
         };
         atomic_write_private(
@@ -363,8 +360,8 @@ mod tests {
             thread_id: Some("tid-123".to_owned()),
             wait: false,
             requested_at_ms: now_millis(),
-            target_start_ticks: Some(rec.start_ticks),
-            target_generation: Some(rec.generation),
+            target_start_ticks: rec.start_ticks,
+            target_generation: rec.generation,
         };
         publish_handoff(&paths, &rec, &ticket).unwrap();
         let later = HandoffTicket {
@@ -385,15 +382,11 @@ mod tests {
         release_handoff_claim(&paths, rec.pid).unwrap();
         assert!(take_handoff_ticket(&paths, rec.pid).unwrap().is_none());
 
-        // Legacy JSON without target_start_ticks/target_generation deserializes cleanly,
-        // and cleanup_handoff_files removes both pending and claimed tickets.
-        let legacy_json = r#"{"kind":"switch","target":"szob","thread_id":null,"wait":false,"requested_at_ms":1}"#;
-        let legacy: HandoffTicket = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(legacy.target_start_ticks, None);
-        assert_eq!(legacy.target_generation, None);
-        write_handoff_ticket(&paths, rec.pid, &legacy).unwrap();
+        let malformed = r#"{"kind":"switch","target":"szob","thread_id":null,"wait":false,"requested_at_ms":1}"#;
+        assert!(serde_json::from_str::<HandoffTicket>(malformed).is_err());
+        write_handoff_ticket(&paths, rec.pid, &later).unwrap();
         let _claimed2 = claim_handoff_ticket(&paths, rec.pid).unwrap().unwrap();
-        write_handoff_ticket(&paths, rec.pid, &legacy).unwrap();
+        write_handoff_ticket(&paths, rec.pid, &later).unwrap();
         cleanup_handoff_files(&paths, rec.pid);
         assert!(!handoff_file_path(&paths, rec.pid).exists());
         assert!(!claimed_handoff_path(&paths, rec.pid).exists());

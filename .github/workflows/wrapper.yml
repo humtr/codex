@@ -49,10 +49,6 @@ on:
         description: Monotonic signed release sequence (used when CODEX_SIGNING_KEY secret is set)
         type: string
         default: ''
-      legacy_predecessor_sha256:
-        description: Exact authenticated signed v1 predecessor manifest SHA-256 for first epoch only
-        type: string
-        default: ''
 
 
 permissions:
@@ -120,7 +116,6 @@ jobs:
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_SEQUENCE: ${{ inputs.release_sequence }}
-          LEGACY_PREDECESSOR: ${{ inputs.legacy_predecessor_sha256 }}
           CODEX_SIGNING_KEY: ${{ secrets.CODEX_SIGNING_KEY }}
         run: |
           set -euo pipefail
@@ -135,7 +130,4 @@ jobs:
                  --source-sha "$GITHUB_SHA" --dist "$RUNNER_TEMP/dist"
                  --signing-key "$key_file" --sequence "$INPUT_SEQUENCE")
           if [ "$INPUT_PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
-          if [ -n "$LEGACY_PREDECESSOR" ]; then
-            flags+=(--legacy-predecessor-sha256 "$LEGACY_PREDECESSOR")
-          fi
           PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/publish_wrapper_release.py "${flags[@]}"

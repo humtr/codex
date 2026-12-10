@@ -553,8 +553,14 @@ and [providers/chatgpt/src/main.rs](../../providers/chatgpt/src/main.rs).
     pin and name lock it observes uncertain creation with a fresh, complete
     listing. It may use a unique matching ID absent from the pre-create
     listing. Negative or inconclusive observations leave the intent unresolved
-    across restart and fence subsequent automatic POSTs. Binding reader level 2
-    preserves these intents in addition to earlier binding rows. Resolve with
+    across restart and fence subsequent automatic POSTs. Reader capability
+    level 3 uses only the canonical unnumbered `chatgpt-provider-binding`
+    row and preserves these intents. Both reads and locked writes use the same
+    required identity and key/hash/ownership validation. Missing, foreign or
+    ambiguous envelope fields refuse. The supervisor's monotonic reader-level
+    fence excludes incompatible readers. Frozen `control-user-v1:` hash-domain bytes are
+    retained exactly to preserve pending and previously observed remote
+    retry identity, not as a versioned selectable contract. Resolve with
     a later listing or specify a project ID explicitly. Explicit Control
     creation reports uncertainty for caller reconciliation.
     Preserve explicit native model/effort and Auto. A genuinely omitted

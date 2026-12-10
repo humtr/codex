@@ -56,6 +56,17 @@ remove superseded callers, tests and documentation together when the
 replacement is qualified. Avoid speculative framework layers, unused fields,
 ceremonial plans, parallel policies and duplicate evidence ledgers.
 
+Apply the owned contract identity invariant in [SPEC.md](SPEC.md): one
+unnumbered current semantic identity, no self-declared pre-major schema
+version families. Inventory writers and readers before editing. Distinguish
+upstream identifiers, required package/build metadata, genuine monotonic
+security fences and immutable historic signed or retry identities. Do not
+rename authentic bytes or change idempotency keys to satisfy a text search.
+Remove superseded readers, writers, adapters, flags and their dedicated tests.
+Keep one canonical contract; separate any one-time offline cutover from product
+code. Test malformed/foreign input refusal and current-contract recovery; keep
+maintained docs and regression checks in the same change.
+
 ### Minimality is an acceptance gate, not a preference
 
 For every architectural change, including work resumed in a fresh session,

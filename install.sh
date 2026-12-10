@@ -48,9 +48,6 @@ Options:
   --all              Install all signed companion components & runit services too
   --wrapper-only     Install only the core Wrapper (+ upstream Codex unless --skip-upstream)
   --components <CSV> Install selected signed components (comma-separated list)
-  --retire-legacy <DIR> One-time approved signed v1-to-v2 packet (full offline group only)
-  --prepare-retire-legacy-lock
-                     With --retire-legacy: prepare only the absent Ext lock
                      against the original draft packet; approve exact domain separately
   --no-services      Stage companion binaries/generations without enrolling runit services
   --setup            Run interactive account, profile, ChatGPT & tunnel setup wizard
@@ -205,8 +202,10 @@ verify_component_sums_headers() {
   h_cmp=$(sed -n '2p' "$sums_file")
   h_seq=$(sed -n '3p' "$sums_file")
   h_cmt=$(sed -n '4p' "$sums_file")
-  [ "$h_fmt" = '# format=codex-release-sums-v2' ] ||
-    fail "unexpected SHA256SUMS format header: $h_fmt"
+  case $h_fmt in
+    '# format=codex-release-sums') ;;
+    *) fail "unexpected SHA256SUMS format header: $h_fmt" ;;
+  esac
   [ "$h_cmp" = "# component=$expected_component" ] ||
     fail "unexpected SHA256SUMS component header: $h_cmp (expected $expected_component)"
   case $h_seq in
@@ -347,31 +346,22 @@ persist_signed_release_state() {
   validate_signed_journal
   [ "$seq_now" -le "$signed_sequence" ] || fail 'signed release sequence advanced outside installer transaction'
 
-  if [ "$install_format" = codex-install-v2 ]; then
-    validate_release_sequence "$signed_previous_sequence" 'journal prior sequence'
-    valid_sha_or_none "$signed_previous_key_sha" || fail 'invalid journal prior key digest'
-    [ "$signed_previous_sequence" -le "$signed_sequence" ] || fail 'invalid signed sequence transition'
-    if [ "$seq_now" != "$signed_sequence" ] && [ "$seq_now" != "$signed_previous_sequence" ]; then
-      fail 'signed release sequence differs from both transaction states'
-    fi
-    if [ "$key_now" != "$signed_previous_key_sha" ] &&
-       ! { [ "$key_now" = "$signed_key_sha" ] && [ "$seq_now" = "$signed_sequence" ]; }; then
-      fail 'signed release key differs from transaction state'
-    fi
-    if [ "$key_now" != "$signed_key_sha" ]; then
-      [ "$(digest_or_none "$install_lock/release-public-key.pem")" = "$signed_key_sha" ] ||
-        fail 'admitted recovery public key missing or corrupt'
-    elif [ "$signed_previous_key_sha" != none ] && [ "$signed_previous_key_sha" != "$signed_key_sha" ]; then
-      [ "$(digest_or_none "$key_dir/retired-keys/$signed_previous_key_sha.pem")" = "$signed_previous_key_sha" ] ||
-        fail 'retired release key missing or corrupt'
-    fi
-  elif [ "$key_now" != "$signed_key_sha" ]; then
-    # Older journals did not save the admitted verifier. Never invent it or
-    # trust a new download; only an already staged exact key can finish.
-    if ! { [ "$seq_now" = "$signed_sequence" ] &&
-           [ "$(digest_or_none "$key_dir/.release-public-key.pem.tmp.$owner_pid")" = "$signed_key_sha" ]; }; then
-      fail 'legacy signed recovery lacks the admitted public key; preserving journal'
-    fi
+  validate_release_sequence "$signed_previous_sequence" 'journal prior sequence'
+  valid_sha_or_none "$signed_previous_key_sha" || fail 'invalid journal prior key digest'
+  [ "$signed_previous_sequence" -le "$signed_sequence" ] || fail 'invalid signed sequence transition'
+  if [ "$seq_now" != "$signed_sequence" ] && [ "$seq_now" != "$signed_previous_sequence" ]; then
+    fail 'signed release sequence differs from both transaction states'
+  fi
+  if [ "$key_now" != "$signed_previous_key_sha" ] &&
+     ! { [ "$key_now" = "$signed_key_sha" ] && [ "$seq_now" = "$signed_sequence" ]; }; then
+    fail 'signed release key differs from transaction state'
+  fi
+  if [ "$key_now" != "$signed_key_sha" ]; then
+    [ "$(digest_or_none "$install_lock/release-public-key.pem")" = "$signed_key_sha" ] ||
+      fail 'admitted recovery public key missing or corrupt'
+  elif [ "$signed_previous_key_sha" != none ] && [ "$signed_previous_key_sha" != "$signed_key_sha" ]; then
+    [ "$(digest_or_none "$key_dir/retired-keys/$signed_previous_key_sha.pem")" = "$signed_previous_key_sha" ] ||
+      fail 'retired release key missing or corrupt'
   fi
 
   signed_commit_started=1
@@ -388,10 +378,8 @@ persist_signed_release_state() {
   publish_install_file "$seq_tmp" "$seq_dest"
   key_tmp="$key_dir/.release-public-key.pem.tmp.$owner_pid"
   if [ "$key_now" != "$signed_key_sha" ]; then
-    if [ "$install_format" = codex-install-v2 ]; then
-      remove_owned_install_file "$key_tmp"
-      cp "$install_lock/release-public-key.pem" "$key_tmp"
-    fi
+    remove_owned_install_file "$key_tmp"
+    cp "$install_lock/release-public-key.pem" "$key_tmp"
     chmod 0600 "$key_tmp"
     install_sync "$key_tmp"
     mv -f "$key_tmp" "$key_dest"
@@ -459,10 +447,8 @@ write_install_phase() {
   printf 'format=%s\nphase=%s\nold_sha=%s\nnew_sha=%s\nstate_before=%s\nskip_upstream=%s\nrequested_version=%s\nsigned_sequence=%s\nsigned_key_sha=%s\n' \
     "$install_format" "$phase" "$before_sha" "$candidate_sha" "$state_before_sha" "$skip_upstream" "${upstream_version:-none}" "$signed_sequence" "$signed_key_sha" \
     > "$install_lock/transaction.next"
-  if [ "$install_format" = codex-install-v2 ]; then
-    printf 'signed_previous_sequence=%s\nsigned_previous_key_sha=%s\n' \
-      "$signed_previous_sequence" "$signed_previous_key_sha" >> "$install_lock/transaction.next"
-  fi
+  printf 'signed_previous_sequence=%s\nsigned_previous_key_sha=%s\n' \
+    "$signed_previous_sequence" "$signed_previous_key_sha" >> "$install_lock/transaction.next"
   publish_install_file "$install_lock/transaction.next" "$install_lock/transaction"
 }
 
@@ -596,22 +582,17 @@ recover_install_lock() {
   done
   owner_is_quiescent
   install_format=$(record_value format "$install_lock/transaction")
-  case $install_format in codex-install-v1|codex-install-v2) ;; *) fail 'unknown install transaction format' ;; esac
+  [ "$install_format" = codex-install ] || fail 'unknown install transaction format'
   recovered_phase=$(record_value phase "$install_lock/transaction")
   before_sha=$(record_value old_sha "$install_lock/transaction")
   candidate_sha=$(record_value new_sha "$install_lock/transaction")
   state_before_sha=$(record_value state_before "$install_lock/transaction")
   skip_upstream=$(record_value skip_upstream "$install_lock/transaction")
   upstream_version=$(record_value requested_version "$install_lock/transaction")
-  if [ "$install_format" = codex-install-v2 ]; then
-    signed_sequence=$(record_value signed_sequence "$install_lock/transaction") || fail 'missing journal signed sequence'
-    signed_key_sha=$(record_value signed_key_sha "$install_lock/transaction") || fail 'missing journal signed key digest'
-    signed_previous_sequence=$(record_value signed_previous_sequence "$install_lock/transaction") || fail 'missing journal prior sequence'
-    signed_previous_key_sha=$(record_value signed_previous_key_sha "$install_lock/transaction") || fail 'missing journal prior key digest'
-  else
-    signed_sequence=$(record_value signed_sequence "$install_lock/transaction" 2>/dev/null || printf 'none')
-    signed_key_sha=$(record_value signed_key_sha "$install_lock/transaction" 2>/dev/null || printf 'none')
-  fi
+  signed_sequence=$(record_value signed_sequence "$install_lock/transaction") || fail 'missing journal signed sequence'
+  signed_key_sha=$(record_value signed_key_sha "$install_lock/transaction") || fail 'missing journal signed key digest'
+  signed_previous_sequence=$(record_value signed_previous_sequence "$install_lock/transaction") || fail 'missing journal prior sequence'
+  signed_previous_key_sha=$(record_value signed_previous_key_sha "$install_lock/transaction") || fail 'missing journal prior key digest'
   validate_signed_journal
   if ! { valid_sha_or_none "$before_sha" && valid_sha_or_none "$candidate_sha" &&
          valid_sha_or_none "$state_before_sha" && [ "$candidate_sha" != none ]; }; then
@@ -634,7 +615,7 @@ recover_install_lock() {
     preparing|ready|swapped)
       [ "$(activation_snapshot)" = "$state_before_sha" ] ||
         fail 'activation state changed before updater admission; manual reconciliation required'
-      if [ "$install_format" = codex-install-v2 ] && [ "$signed_sequence" != none ]; then
+      if [ "$signed_sequence" != none ]; then
         if ! { [ "$(read_recorded_release_sequence "$HOME/.local/share/codex/wrapper/release-sequence")" = "$signed_previous_sequence" ] &&
                [ "$(digest_or_none "$HOME/.local/lib/codex/wrapper/release-public-key.pem")" = "$signed_previous_key_sha" ]; }; then
           fail 'signed state changed before commit; preserving recovery journal'
@@ -702,9 +683,6 @@ recover_ext_only=0
 all_components=0
 wrapper_only=0
 selected_components=''
-selected_component_raw=''
-retire_packet=''
-prepare_retire_lock=0
 no_services=0
 setup_mode='auto'
 setup_only=0
@@ -736,7 +714,7 @@ validate_component_list() {
 
 while [ "$#" -gt 0 ]; do
   case $1 in
-    --prefix|--binary|--release|--repo|--verify-key|--key-sha256|--version|--components|--login-method|--retire-legacy)
+    --prefix|--binary|--release|--repo|--verify-key|--key-sha256|--version|--components|--login-method)
       require_value "$1" "${2:-}" ;;
   esac
   case $1 in
@@ -804,17 +782,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --components)
-      selected_component_raw="${selected_component_raw:+$selected_component_raw,}$2"
       selected_components=$(validate_component_list "$2")
-      shift 2
-      ;;
-    --prepare-retire-legacy-lock)
-      prepare_retire_lock=1
-      shift
-      ;;
-    --retire-legacy)
-      [ -z "$retire_packet" ] || fail "duplicate retirement packet"
-      retire_packet=$2
       shift 2
       ;;
     --no-services)
@@ -880,46 +848,6 @@ if [ -f "$0" ]; then
     CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null &&
       pwd -P
   ) || fail 'cannot resolve script directory'
-fi
-
-[ "$prepare_retire_lock" -eq 0 ] || [ -n "$retire_packet" ] || fail 'lock preparation requires retirement draft packet'
-if [ -n "$retire_packet" ]; then
-  if [ "$source_mode" = release ] && [ "$release_tag" = wrapper ] &&
-    [ "$repo" = "$DEFAULT_REPO" ] && [ "$require_signed" -eq 1 ] &&
-    [ "$skip_upstream" -eq 1 ] && [ "$no_services" -eq 1 ] &&
-    [ "$setup_mode" = never ] && [ "$wrapper_only" -eq 0 ] &&
-    [ "$setup_only" -eq 0 ] && [ "$recover_only" -eq 0 ] &&
-    [ "$recover_ext_only" -eq 0 ] && [ -z "$verify_key" ] &&
-    [ -z "$upstream_version" ] && [ -z "$login_method" ]; then
-    :
-  else
-    fail 'retirement requires explicit signed full offline release install'
-  fi
-  if [ "$all_components" -eq 1 ]; then
-    [ -z "$selected_component_raw" ] || fail 'retirement requires one complete component set'
-  else
-    # Compare the raw list too: the ordinary selector deduplicates.
-    canon=$(printf '%s\n' "$selected_component_raw" | tr ',' '\n' | LC_ALL=C sort)
-    expected=$(printf '%s\n' "$ALL_COMPONENTS" | tr ' ' '\n' | LC_ALL=C sort)
-    [ "$canon" = "$expected" ] || fail 'retirement requires every component exactly once'
-  fi
-  case "$retire_packet" in /*) ;; *) fail 'retirement packet must be absolute' ;; esac
-  if [ -d "$retire_packet" ] && [ ! -L "$retire_packet" ] &&
-    [ "$(CDPATH='' cd -- "$retire_packet" && pwd -P)" = "$retire_packet" ]; then
-    :
-  else
-    fail 'retirement packet path must be canonical'
-  fi
-  if [ -n "$script_dir" ] && [ ! -L "$0" ] && [ -f "$script_dir/scripts/runit_service.py" ]; then
-    :
-  else
-    fail 'retirement requires the exact reviewed checkout'
-  fi
-  require_regular_file "$0" 'executing retirement installer'
-  [ "$(sha256_hex "$0")" = "$(sha256_hex "$script_dir/install.sh")" ] ||
-    fail 'executing installer differs from reviewed installer'
-  require_regular_file "$HOME/.local/lib/codex/wrapper/release-public-key.pem" 'existing retirement trust'
-  key_sha256=${key_sha256:-$PINNED_RELEASE_PUBKEY_SHA256}
 fi
 
 work_parent=${TMPDIR:-"$prefix/tmp"}
@@ -1186,13 +1114,8 @@ service_matches_target() {
   m_bin=$4
   m_svc=$5
   m_gen=$6
-  m_runner_comp=${7:-}
-  m_runner_bin=${8:-}
   [ -d "$prefix/var/service/$m_svc" ] || return 1
   set -- --component "$m_comp" --binary "$m_bin" --service "$m_svc"
-  if [ -n "$m_runner_comp" ]; then
-    set -- "$@" --runner-component "$m_runner_comp" --runner-binary "$m_runner_bin"
-  fi
   m_out=$("$m_py" "$m_script" --home "$HOME" --prefix "$prefix" "$@" status 2>/dev/null) || return 1
   printf '%s\n' "$m_out" | "$m_py" -c '
 import json, sys
@@ -1258,15 +1181,7 @@ component_matches() {
       return 1
       ;;
     termux-shell-mcp|termux-codex-mcp|termux-chatgpt-mcp)
-      # Use the existing authenticated helper's finite plan, not absence
-      # of a visible member, to route the read-only status call. Status
-      # independently rechecks the same actual plan at both observations.
-      if [ "$ic_enrollment_mode" = legacy ]; then
-        cm_short=$(printf '%s' "$ic_tag" | sed 's/-mcp$//')
-        service_matches_target "$ic_py" "$ic_helper" "$ic_comp" "$ic_bin" "$cm_short-tunnel" "$ic_gen" transport/tunnel-client tunnel-client
-      else
-        service_matches_target "$ic_py" "$ic_helper" "$ic_comp" "$ic_bin" "$ic_tag" "$ic_gen"
-      fi
+      service_matches_target "$ic_py" "$ic_helper" "$ic_comp" "$ic_bin" "$ic_tag" "$ic_gen"
       ;;
     *) return 1 ;;
   esac
@@ -1319,9 +1234,6 @@ activate_component_service() {
         --binary tunnel-client --service "$ac_svc" enroll --selected-version "$(basename -- "$(readlink "$HOME/.local/lib/codex/transport/tunnel-client/current")")" \
         --arg run --arg --config --arg "$ac_yaml" >/dev/null
     fi
-  elif [ "$ic_enrollment_mode" = legacy ] && [ -L "$HOME/.local/lib/codex/transport/tunnel-client/current" ]; then
-    component_action "$ac_svc" --runner-component transport/tunnel-client --runner-binary tunnel-client \
-      enroll --selected-version "$ac_gen" --arg run --arg --config --arg "$ac_yaml" --arg --mcp.stdio-send-initialized-notification
   fi
 }
 
@@ -1331,37 +1243,9 @@ unpack_release_archive() (
   if printf '%s\n' "$listing" | grep -E '(^/|(^|/)\.\.(/|$))' >/dev/null 2>&1; then
     fail 'release tarball contains unsafe path entries'
   fi
-  if [ -n "$retire_packet" ]; then
-    archive_py=$(find_tool python3) || fail 'first-epoch archive preflight requires python3'
-    "$archive_py" - "$archive" <<'PY_ARCHIVE' || fail 'unsafe first-epoch archive'
-import pathlib, sys, tarfile
-seen, total = set(), 0
-with tarfile.open(sys.argv[1], "r:gz") as tf:
-    for m in tf:
-        name = m.name.removeprefix("./")
-        if m.name in (".", "./") and m.isdir():
-            name = "."
-        elif (not name or name.startswith("/") or str(pathlib.PurePosixPath(name)) != name
-              or ".." in pathlib.PurePosixPath(name).parts or name == "."
-              or any(ord(c) < 32 or 127 <= ord(c) <= 159 or 0xd800 <= ord(c) <= 0xdfff for c in name)):
-            raise ValueError("unsafe path")
-        if (name in seen or m.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE)
-                or m.linkname or m.sparse is not None or m.size < 0
-                or (m.isdir() and m.size != 0)):
-            raise ValueError("unsafe archive member")
-        seen.add(name)
-        total += m.size
-        if len(seen) > 4096 or total > 268435456:
-            raise ValueError("archive bound exceeded")
-PY_ARCHIVE
-  fi
   mkdir -p "$target"
   "$tar_cmd" -xzf "$archive" -C "$target"
 )
-
-matches_regular_file() {
-  [ -f "$1" ] && [ ! -L "$1" ] && cmp -s "$1" "$2"
-}
 
 prepare_signed_component() {
   ic_tag=$1
@@ -1407,12 +1291,8 @@ prepare_signed_component() {
 
   fetch_https "$ic_url/$ic_asset" "$ic_tb" "$MAX_COMPONENT_TARBALL_BYTES"
   verify_sha256_file "$ic_tb" "$ic_sums" "$ic_asset"
-  if [ -n "$retire_packet" ]; then
-    fetch_https "$ic_url/$ic_asset.sha256" "$ic_tb_sha" "$MAX_SHA256_BYTES"
-    verify_sha256_file "$ic_tb" "$ic_tb_sha" "$ic_asset"
-  elif fetch_optional_https "$ic_url/$ic_asset.sha256" "$ic_tb_sha" "$MAX_SHA256_BYTES"; then
-    verify_sha256_file "$ic_tb" "$ic_tb_sha" "$ic_asset"
-  fi
+  fetch_https "$ic_url/$ic_asset.sha256" "$ic_tb_sha" "$MAX_SHA256_BYTES"
+  verify_sha256_file "$ic_tb" "$ic_tb_sha" "$ic_asset"
 
   unpack_release_archive "$ic_tb" "$ic_work/extract" "$ic_tar"
   require_regular_file "$ic_work/extract/bin/$ic_bin" "$ic_tag bin/$ic_bin"
@@ -1450,7 +1330,7 @@ prepare_signed_component() {
   # Normalize the verifier filename independently of the caller's path.
   cp "$component_verify_key_path" "$ic_source/signed/release-public-key.pem"
   cp "$ic_tb" "$ic_source/signed/$ic_asset"
-  if [ -f "$ic_tb_sha" ]; then cp "$ic_tb_sha" "$ic_source/signed/"; fi
+  cp "$ic_tb_sha" "$ic_source/signed/"
   chmod 0700 "$ic_source" "$ic_source/bin" "$ic_source/signed" "$ic_source/bin/$ic_bin" "$ic_source/$ic_bin"
   chmod 0600 "$ic_source/signed/"* "$ic_source/SHA256SUMS"
   if [ -d "$ic_source/scripts" ]; then
@@ -1502,7 +1382,7 @@ d = json.load(open(sys.argv[1]))
 if d.get("admitted") is not True or d.get("generation") != sys.argv[2] or d.get("sequence") != int(sys.argv[3]):
     sys.exit(1)
 mode = d.get("enrollment_mode")
-if mode not in ("uds", "legacy", "none"):
+if mode not in ("uds", "none"):
     sys.exit(1)
 print("yes" if d.get("selected") is True else "no", mode)
 ' "$ic_work/admission.json" "$ic_gen" "$ic_seq") || fail "component admission readback mismatch"
@@ -1802,7 +1682,6 @@ fi
 # An existing lock may be safely reconciled only if its durable receipt
 # proves it never launched an updater, or proves activation finished.
 if [ -d "$install_lock" ] && [ ! -L "$install_lock" ]; then
-  [ -z "$retire_packet" ] || fail "settle original Wrapper transaction with its existing recovery owner first"
   wanted_skip=$skip_upstream
   wanted_version=$upstream_version
   recover_install_lock
@@ -1890,7 +1769,6 @@ case $source_mode in
       rot_sig="$work/release-public-key.pem.sig"
       rot_key="$work/release-public-key.pem"
       if fetch_optional_https "$base_url/release-public-key.pem.sig" "$rot_sig" "$ED25519_SIG_BYTES"; then
-        [ -z "$retire_packet" ] || fail "first-epoch key rotation is unsupported"
         fetch_https "$base_url/release-public-key.pem" "$rot_key" "$MAX_PUBKEY_BYTES"
         require_regular_file "$rot_key" 'rotated public key'
         grep -F 'BEGIN PUBLIC KEY' "$rot_key" >/dev/null 2>&1 ||
@@ -1917,14 +1795,6 @@ case $source_mode in
     if [ -n "$verified_release_sequence" ]; then
       verify_sha256_file "$tarball" "$sums_file" "$ASSET_NAME"
       note 'verified release archive SHA-256 against signed SHA256SUMS'
-      if [ -n "$retire_packet" ]; then
-        fetch_https "$base_url/$ASSET_NAME.sha256" "$tarball_sha" "$MAX_SHA256_BYTES"
-        verify_sha256_file "$tarball" "$tarball_sha" "$ASSET_NAME"
-        fetch_https "$base_url/install.sh" "$work/install.sh" 1048576
-        verify_sha256_file "$work/install.sh" "$sums_file" install.sh
-        matches_regular_file "$script_dir/install.sh" "$work/install.sh" ||
-          fail 'reviewed installer differs from signed first-epoch asset'
-      fi
     else
       fetch_https "$base_url/$ASSET_NAME.sha256" "$tarball_sha" "$MAX_SHA256_BYTES"
       verify_sha256_file "$tarball" "$tarball_sha"
@@ -1951,45 +1821,9 @@ if [ "$skip_upstream" -eq 0 ]; then
   done
 fi
 
-if [ -n "$retire_packet" ]; then
-  resolve_component_list
-  prepare_signed_component tunnel-client
-  for mr_tag in $mr_list; do
-    [ "$mr_tag" = tunnel-client ] || prepare_signed_component "$mr_tag"
-  done
-  retire_py=$(find_tool python3) || fail 'first-epoch transition requires python3'
-  matches_regular_file "$component_helper" "$script_dir/scripts/runit_service.py" ||
-    fail 'verified tunnel helper differs from reviewed checkout'
-fi
-
 mkdir -p "$dest_dir"
 acquire_install_owner
-if [ -n "$retire_packet" ]; then
-  # Direct child of the existing installer owner, not a command substitution.
-  if [ "$prepare_retire_lock" -eq 1 ]; then
-    "$retire_py" "$component_helper" --home "$HOME" --prefix "$prefix" \
-      --component ext --binary codex-ext --service codex-ext retire-install prepare-lock \
-      "$retire_packet" "$work" "$script_dir/install.sh" ||
-      fail 'first-epoch Ext lock preparation refused'
-    exit 0
-  fi
-  "$retire_py" "$component_helper" --home "$HOME" --prefix "$prefix" \
-    --component ext --binary codex-ext --service codex-ext retire-install preflight \
-    "$retire_packet" "$work" "$script_dir/install.sh" > "$work/retire-preflight.json" ||
-    fail 'first-epoch full group preflight refused'
-  retire_complete=$("$retire_py" -c '
-import json, sys
-d = json.load(open(sys.argv[1]))
-if d.get("phase") != "preflight" or type(d.get("complete")) is not bool:
-    sys.exit(1)
-print("yes" if d["complete"] else "no")
-' "$work/retire-preflight.json") || fail 'first-epoch preflight readback differs'
-  if [ "$retire_complete" = yes ]; then
-    note 'exact first-epoch group already complete (read-only)'
-    exit 0
-  fi
-fi
-install_format=codex-install-v2
+install_format=codex-install
 signed_sequence=${verified_release_sequence:-none}
 signed_key_sha=none
 signed_previous_sequence=none
@@ -2144,17 +1978,4 @@ else
 fi
 persist_signed_release_state
 commit_wrapper_transaction
-if [ -n "$retire_packet" ]; then
-  "$retire_py" "$component_helper" --home "$HOME" --prefix "$prefix" \
-    --component ext --binary codex-ext --service codex-ext retire-install commit \
-    "$retire_packet" "$work" "$script_dir/install.sh" > "$work/retire-commit.json" ||
-    fail 'first-epoch retirement not settled; preserve original packet and exact state'
-  "$retire_py" -c '
-import json, sys
-d = json.load(open(sys.argv[1]))
-sys.exit(0 if d == {"complete": True, "phase": "commit"} else 1)
-' "$work/retire-commit.json" || fail 'first-epoch group readback differs'
-  note 'exact signed first-epoch group selected; all nine registrations remain offline'
-else
-  maybe_run_components_and_setup
-fi
+maybe_run_components_and_setup

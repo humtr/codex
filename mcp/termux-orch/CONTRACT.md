@@ -125,7 +125,9 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
      `ref_id`, `slug`, `owner_scope`, `call_id`, `state`, `result_summary`),
      `consumed_seq`, and `budget` (`max_wakeups`, `wakeups_used`,
      `max_wall_secs`, `max_concurrent_workers`, `min_cooldown_secs`).
-   - The reader validates `termux-orch-work-v1` and the Work ID in the record.
+   - The reader validates `termux-orch-work` and the Work ID in the record.
+     Only this canonical identity is admitted. Ordinary owner writes use
+     the same identity; no compatibility reader or runtime conversion exists.
      It preserves unknown fields on the Work, participant and wait-set
      records across updates. Strict nested records, such as step definitions
      and session prefixes, reject unrecognized fields. Work listing and
@@ -312,7 +314,7 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
     `/healthz` readiness endpoint + `termux-wake-lock` guidance).
   - `termux-orch mcp [--unix-socket <path>]` — opt-in direct UDS
     `http-streamable` `runit` service (`termux-orch-mcp`, fronted by
-    `termux-orch-tunnel`, or legacy stdio; registered programmatically via
+    `termux-orch-tunnel`; standalone CLI stdio is separate; registered programmatically via
     `POST /control/connectors` as `@TermuxOrch`).
 - **Asynchronous owner operations.** The MCP process validates obvious local
   argument errors before enqueuing and durably accepts Work creation, promotion,
@@ -376,8 +378,8 @@ State root: `~/.local/state/codex/orchestration/jobs/<work_id>/` (`0700`,
 - A ChatGPT Lead can roll over on explicit request or at a configured
   user-turn count. Set `lead_rollover_turns` on `orch_work(create)`; the Work
   stores it in the budget. New Works default to zero, which disables the
-  turn-count trigger. Existing Works retain their persisted threshold and
-  older records without the field retain their legacy default. The runtime
+  turn-count trigger. The persisted threshold is required in each Work
+  budget. The runtime
   budgets its generated checkpoint and replay payloads at 32 KiB. A proved
   size rejection pauses the affected delivery or handoff with its error and
   preserves the current Lead. A request-size error cannot authorize a new

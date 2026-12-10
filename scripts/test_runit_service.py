@@ -53,14 +53,13 @@ class RunitSupervisionTests(unittest.TestCase):
         subprocess.run(["openssl", "pkey", "-in", str(self.private), "-pubout", "-out", str(self.trust)],
                        check=True, capture_output=True)
 
-    def sup(self, component="transport/tunnel-client", service=None, *, runner=False,
+    def sup(self, component="transport/tunnel-client", service=None, *,
             companions=(), reader=None, native=False):
         binary = rs.RELEASE_COMPONENTS[component]
         if service is None:
             service = "termux-shell-tunnel" if binary == "tunnel-client" else binary
         return ServiceSupervisor(component=component, binary_name=binary, service_name=service,
-            runner_component="transport/tunnel-client" if runner else None,
-            runner_binary="tunnel-client" if runner else None, companion_services=companions,
+            companion_services=companions,
             home=self.home, prefix=self.prefix, sv_bin=shutil.which("sv") if native else str(self.sv_bin),
             proc_reader=reader)
 
@@ -105,7 +104,7 @@ class RunitSupervisionTests(unittest.TestCase):
         (signed / "release-public-key.pem").write_bytes(self.trust.read_bytes())
         (signed / (archive_name + ".sha256")).write_text(f"{digest}  {archive_name}\n")
         manifest = signed / "SHA256SUMS"
-        manifest.write_text(f"# format=codex-release-sums-v2\n# component={tag}\n"
+        manifest.write_text(f"# format=codex-release-sums\n# component={tag}\n"
                             f"# sequence={seq}\n# commit={commit}\n{digest}  {archive_name}\n")
         self._sign(manifest)
         floor_path, floor = rs.read_floor(self.home, sup.binary_name)
@@ -138,8 +137,6 @@ class RunitSupervisionTests(unittest.TestCase):
     def args(self,sup,*tail):
         args = ["--home",str(self.home),"--prefix",str(self.prefix),"--component",sup.component,
                 "--binary",sup.binary_name,"--service",sup.service_name]
-        if sup.has_runner:
-            args += ["--runner-component",sup.runner_component,"--runner-binary",sup.runner_binary]
         for name in sup.companion_services:
             args += ["--companion-service",name]
         return args+list(tail)
@@ -158,45 +155,39 @@ class RunitSupervisionTests(unittest.TestCase):
     def enroll(self,sup):
         if sup.service_name.endswith("-tunnel"):
             short=sup.service_name.removesuffix("-tunnel")
-            # Standard legacy generated script, explicit runner/component plan,
-            # known fixture worker artifact, and no direct worker registration.
-            worker=self.sup("mcp/"+short,service=sup.service_name,runner=True)
+            worker=self.sup("mcp/"+short,service=short+"-mcp")
             if not worker.current_link.exists():
                 version=self.image(worker,10,"worker")
                 self.seed_pair(worker,version)
             config=self.home/".config/codex/tunnels"/(short+".yaml")
             config.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-            config.write_text('mcp:\n  commands:\n    - channel: main\n      command: "'+
-                              str(worker.current_link/worker.binary_name)+'"\n')
+            sock=self.home/".local/state/codex/services"/worker.service_name/"mcp.sock"
+            config.write_text('mcp:\n  server_urls:\n    - channel: main\n      unix_socket: "'+str(sock)+'"\n')
             config.chmod(0o600)
-            actual=worker
-            args=["run","--config",str(config),"--mcp.stdio-send-initialized-notification"]
+            self.enroll(worker)
+            args=["run","--config",str(config)]
         else:
-            actual=sup
             args=["serve"] if sup.component=="providers/chatgpt" else [
                 "--unix-socket",str(self.home/".local/state/codex/services"/sup.service_name/"mcp.sock")]
         tail=["enroll"]
         for arg in args:
             tail += ["--arg",arg]
-        return self.cli(actual,*tail)
+        return self.cli(sup,*tail)
 
-    def test_archive_exact_identity_and_legacy_no_key_copy(self):
-        sup=self.sup()
-        version=self.image(sup,10,"archive")
-        g=sup.generation_dir(version); signed=g/"signed"
+    def test_archive_requires_exact_key_sidecar_and_archive(self):
+        sup = self.sup()
+        version = self.image(sup, 10, "archive")
+        signed = sup.generation_dir(version) / "signed"
         self.assertTrue(sup._component_generation(version)["valid"])
-        (signed/"release-public-key.pem").unlink()
-        (signed/"tunnel-client-aarch64-linux-android.tar.gz.sha256").unlink()
-        self.assertTrue(sup._component_generation(version)["valid"])
-        archive=signed/"tunnel-client-aarch64-linux-android.tar.gz"
-        archive.unlink()
-        self.assertFalse(sup._component_generation(version)["valid"])
-        # Headerless directly signed old binary does not establish sequence or
-        # admitted archive identity under approved S13.
-        manifest=signed/"SHA256SUMS"
-        manifest.write_text(f"{rs.sha256_file(g/sup.binary_name)}  bin/{sup.binary_name}\n")
-        self._sign(manifest)
-        self.assertFalse(sup._component_generation(version)["valid"])
+        for name in ("release-public-key.pem", "tunnel-client-aarch64-linux-android.tar.gz.sha256",
+                     "tunnel-client-aarch64-linux-android.tar.gz"):
+            with self.subTest(name=name):
+                path = signed / name
+                data = path.read_bytes()
+                path.unlink()
+                self.assertFalse(sup._component_generation(version)["valid"])
+                path.write_bytes(data)
+                self.assertTrue(sup._component_generation(version)["valid"])
 
     def test_corrupt_archive_and_extracted_bundle_controls(self):
         sup=self.sup()
@@ -430,20 +421,36 @@ class RunitSupervisionTests(unittest.TestCase):
         self.assertFalse(sup.selected_generation()["valid"])
         self.assertTrue(sup._component_generation(b)["valid"])
 
+    def test_manifest_requires_canonical_identity(self):
+        sup = self.sup("ext")
+        version = self.image(sup, 10, "canonical")
+        root = sup.generation_dir(version)
+        path = root / "signed/SHA256SUMS"
+        original = path.read_bytes()
+        proof = rs.artifact_identity(self.home, root, sup.component, sup.binary_name)
+        self.assertEqual(proof["sequence"], 10)
+        path.write_bytes(original.replace(b"# format=codex-release-sums", b"# format=foreign"))
+        self._sign(path)
+        with self.assertRaises(rs.SupervisionError):
+            rs.artifact_identity(self.home, root, sup.component, sup.binary_name)
+
     def test_provider_reader_level_rollback_guard(self):
         sup=self.sup("providers/chatgpt")
         def reader(level):
-            return (f"#!{sys.executable}\nimport sys\nassert sys.argv[1:]==['binding-reader-level']\n"
-                    + (f"print({level})\n" if level else
-                       "print(\"chatgpt-provider: unknown subcommand 'binding-reader-level' (try --help)\",file=sys.stderr)\nsys.exit(2)\n")).encode()
-        a=self.image(sup,10,"old",reader(0));b=self.image(sup,11,"new",reader(2))
+            return (f"#!{sys.executable}\nimport sys\nassert sys.argv[1:]==['binding-reader-level']\nprint({level})\n").encode()
+        a=self.image(sup,10,"lower-reader",reader(1));b=self.image(sup,11,"new",reader(2))
         c=self.image(sup,12,"compatible",reader(2))
+        d=self.image(sup,13,"canonical-row-reader",reader(3))
         self.seed_pair(sup,a);self.cli(sup,"select-offline",b)
         before=self.snapshot(sup)
         self.assertIn("lower binding reader",self.cli(sup,"select-offline","--previous",expected=1))
         self.assertEqual(self.snapshot(sup),before)
         self.cli(sup,"select-offline",c);self.cli(sup,"select-offline","--previous")
         self.assertEqual(self.pair(sup),("generations/"+b,"generations/"+c))
+        self.cli(sup,"select-offline",d)
+        before=self.snapshot(sup)
+        self.assertIn("lower binding reader",self.cli(sup,"select-offline","--previous",expected=1))
+        self.assertEqual(self.snapshot(sup),before)
 
     def _provider_group(self):
         # The existing generated shape, not enrollment through the proposed
@@ -742,44 +749,6 @@ class RunitSupervisionTests(unittest.TestCase):
         self.assertTrue(all((parent / (".codex-offline-" + n) / "down").exists() for n in names))
         self.assertFalse(any((parent / n).exists() for n in names))
 
-    def test_first_epoch_exact_lock_guard_no_wildcard(self):
-        import copy
-        sup = self.sup("ext")
-        sup.comp_root.mkdir(parents=True)
-        (sup.comp_root / "generations/0.1.0-aaaaaaaa").mkdir(parents=True)
-        sup.current_link.symlink_to("generations/0.1.0-aaaaaaaa")
-        (self.prefix / "var/service").mkdir(parents=True)
-        lock = sup.comp_root / ".activation.lock"
-        lock.touch(mode=0o600)
-        with sup._activation_lock() as check:
-            with sup._offline_domain(check) as (verify, bound):
-                verify()
-        expected = copy.deepcopy(bound)
-        expected["roots"][str(sup.comp_root)][1] = None
-        sup._retirement_scope = {"domain": expected}
-        original = self.root / "original-lock"
-        lock.rename(original)
-        lock.touch(mode=0o600)
-        for phase in ("preflight", "commit"):
-            with self.subTest(phase=phase), self.assertRaisesRegex(SupervisionError, "root/lock scope differs"):
-                with sup._retirement_locked(lambda: None) as (verify, domain):
-                    verify()
-            lock.rename(self.root / (phase + "-lock"))
-            lock.touch(mode=0o600)
-        sup._retirement_scope = {"domain": bound}
-        with self.assertRaisesRegex(SupervisionError, "originating native/root domain differs"):
-            with sup._retirement_locked(lambda: None) as (verify, domain):
-                verify()
-        # Exclusive preparation cannot adopt an arbitrary extant lock.
-        with self.assertRaises(FileExistsError):
-            with sup._activation_lock(exclusive_create=bound["roots"][str(sup.comp_root)][0]):
-                pass
-        lock.unlink()
-        original.rename(lock)
-        with sup._retirement_locked(lambda: None) as (verify, domain):
-            self.assertEqual(domain, bound)
-            verify()
-
     def test_unregistered_offline_pair_positive_and_lock_contention(self):
         sup=self.sup();a,b,c=self.three(sup);before=self.snapshot(sup)
         root_mode=stat.S_IMODE(sup.comp_root.stat().st_mode)
@@ -819,53 +788,30 @@ class RunitSupervisionTests(unittest.TestCase):
         self.assertFalse(sup.service_dir.exists())
         self.assertEqual((hidden/"run").read_bytes(),before[1])
 
-    def test_v11_prospective_mixed_and_missing_selected_refuse(self):
-        # Exact V11 public CLI: legacy first, direct worker would previously
-        # become visible before the mixed-group error.
-        runner=self.sup()
-        a=self.image(runner,10,"runner");self.seed_pair(runner,a)
-        self.enroll(runner)
+    def test_prospective_uds_missing_selected_and_wrong_role_refuse(self):
+        tunnel=self.sup()
+        a=self.image(tunnel,10,"runner");self.seed_pair(tunnel,a)
         worker=self.sup("mcp/termux-shell",service="termux-shell-mcp")
-        sock=self.home/".local/state/codex/services"/worker.service_name/"mcp.sock"
-        args=("enroll","--arg","--unix-socket","--arg",str(sock))
-        before=(runner.service_dir/"run").stat().st_ino,(runner.service_dir/"run").read_bytes()
-        err=self.cli(worker,*args,expected=1)
-        self.assertIn("mixed legacy and direct MCP consumers",err)
-        self.assertFalse(os.path.lexists(worker.service_dir))
-        self.assertEqual(((runner.service_dir/"run").stat().st_ino,(runner.service_dir/"run").read_bytes()),before)
-        print("V11 legacy->direct: refused before visible worker; original unchanged",flush=True)
-
-        # Exact opposite direction and missing selected required worker.
-        # Dispose only the isolated legacy registration; keep signed roots.
-        runner.service_dir.rename(self.root/"legacy-registration")
+        w=self.image(worker,10,"worker");self.seed_pair(worker,w)
+        self.enroll(worker)
+        before=(worker.service_dir/"run").stat().st_ino,(worker.service_dir/"run").read_bytes()
         config=self.home/".config/codex/tunnels/termux-shell.yaml"
-        config.unlink()
-        self.cli(worker,*args)
-        worker_before=(worker.service_dir/"run").stat().st_ino,(worker.service_dir/"run").read_bytes()
-        config.write_text('mcp:\n  commands:\n    - channel: main\n      command: "'+
-                          str(worker.current_link/worker.binary_name)+'"\n')
-        legacy=self.sup("mcp/termux-shell",service=runner.service_name,runner=True)
-        self.cli(legacy,"enroll","--arg","run","--arg","--config","--arg",str(config),
-                 "--arg","--mcp.stdio-send-initialized-notification",expected=1)
-        self.assertFalse(os.path.lexists(runner.service_dir))
-        self.assertEqual(((worker.service_dir/"run").stat().st_ino,(worker.service_dir/"run").read_bytes()),worker_before)
+        config.parent.mkdir(parents=True,mode=0o700)
+        sock=self.home/".local/state/codex/services"/worker.service_name/"mcp.sock"
         config.write_text('mcp:\n  server_urls:\n    - channel: main\n      unix_socket: "'+str(sock)+'"\n')
-        worker_version=worker.selected_generation()["version"]
         worker.current_link.unlink()
-        err=self.cli(runner,"enroll","--arg","run","--arg","--config","--arg",str(config),expected=1)
+        args=("enroll","--arg","run","--arg","--config","--arg",str(config))
+        err=self.cli(tunnel,*args,expected=1)
         self.assertIn("required group selected artifact",err)
-        self.assertFalse(os.path.lexists(runner.service_dir))
-        self.assertFalse(os.path.lexists(worker.current_link))
-        self.assertEqual(((worker.service_dir/"run").stat().st_ino,(worker.service_dir/"run").read_bytes()),worker_before)
-        print("V11 required worker current absent: refused before visible tunnel; original unchanged",flush=True)
-        self.seed_pair(worker,worker_version)
-        self.cli(runner,"enroll","--arg","run","--arg","--config","--arg",str(config))
-        self.assertTrue((runner.service_dir/"run").is_file())
-        # A different caller role cannot publish a canonical name using a
-        # different stable executable. Existing exact group stays unchanged.
+        self.assertFalse(tunnel.service_dir.exists())
+        self.assertFalse(worker.current_link.exists())
+        self.assertEqual(((worker.service_dir/"run").stat().st_ino,(worker.service_dir/"run").read_bytes()),before)
+        self.seed_pair(worker,w)
+        self.cli(tunnel,*args)
+        self.assertTrue((tunnel.service_dir/"run").is_file())
         wrong=self.sup(service=worker.service_name)
-        self.cli(wrong,*args,expected=1)
-        self.assertEqual(((worker.service_dir/"run").stat().st_ino,(worker.service_dir/"run").read_bytes()),worker_before)
+        self.cli(wrong,"enroll","--arg","--unix-socket","--arg",str(sock),expected=1)
+        self.assertEqual(((worker.service_dir/"run").stat().st_ino,(worker.service_dir/"run").read_bytes()),before)
 
     def test_v11_worker_first_requires_selected_runner(self):
         worker=self.sup("mcp/termux-shell",service="termux-shell-mcp")
@@ -932,15 +878,6 @@ class RunitSupervisionTests(unittest.TestCase):
         self.assertFalse(self.sv_log.exists())
         # Not a D-RESTART, actual-A recovery, or direct fresh health closure.
 
-    def test_old_health_predicate_preserved_nonclosure(self):
-        sup=self.sup();sup.state_dir.mkdir(parents=True,mode=0o700)
-        health=sup.state_dir/"health.url";health.write_text("http://127.0.0.1:12345\n")
-        stamp=sup._health_file_stamp()
-        self.assertFalse(sup._tunnel_ready(stamp,.05,required=True))
-        health.unlink()
-        self.assertFalse(sup._tunnel_ready(stamp,.05,required=True))
-        self.assertTrue(sup._tunnel_ready(None,.05,required=False))
-
     def test_missing_ticks_and_stopped_joint_no_false_active(self):
         sup=self.sup();a,b,c=self.three(sup);self.enroll(sup)
         sup._proc_reader=lambda _:{"enrolled":True,"state":"running","pid":1001,
@@ -951,114 +888,90 @@ class RunitSupervisionTests(unittest.TestCase):
 
     @unittest.skipUnless(NATIVE and shutil.which("clang"),"native runit and local compiler required")
     def test_readback_real_native_group_and_readiness_exit(self):
-        # Real signed ELF fixtures, no real service/config/socket/network.
-        # Legacy runner spawns exactly one inert MCP child; both are under
-        # the disposable native runsv's supervision.
+        # Two real signed inert ELF images, independent runsv receivers.
         sup=self.sup(native=True)
-        worker=self.sup("mcp/termux-shell",service=sup.service_name,runner=True,native=True)
+        worker=self.sup("mcp/termux-shell",service="termux-shell-mcp",native=True)
         cc=shutil.which("clang")
-        source=self.root/"worker.c"
-        elf=self.root/"worker-elf"
+        source=self.root/"fixture.c"; elf=self.root/"fixture-elf"
         source.write_text("#include <unistd.h>\nint main(void){for(;;)pause();}\n")
         subprocess.run([cc,str(source),"-o",str(elf)],check=True,capture_output=True,timeout=20)
-        v=self.image(worker,10,"worker",elf.read_bytes())
-        self.seed_pair(worker,v)
-        child=str(worker.generation_binary(v))
-        source=self.root/"runner.c";elf=self.root/"runner-elf"
-        source.write_text("#include <unistd.h>\n#include <signal.h>\n#include <sys/wait.h>\n"
-            "static volatile sig_atomic_t done=0;static void stop(int sig){(void)sig;done=1;}\n"
-            "int main(void){signal(SIGTERM,stop);pid_t p=fork();"
-            "if(p==0){execl("+json.dumps(child)+",\"worker\",(char*)0);_exit(111);}"
-            "if(p<0)return 111;while(!done)pause();kill(p,SIGTERM);waitpid(p,0,0);return 0;}\n")
-        subprocess.run([cc,str(source),"-o",str(elf)],check=True,capture_output=True,timeout=20)
-        selected=self.image(sup,10,"runner",elf.read_bytes())
-        self.seed_pair(sup,selected)
+        v=self.image(worker,10,"worker",elf.read_bytes()); self.seed_pair(worker,v)
+        selected=self.image(sup,10,"tunnel",elf.read_bytes()); self.seed_pair(sup,selected)
         self.enroll(sup)
-        p=sup.service_dir
-        proc=subprocess.Popen([shutil.which("runsv"),str(p)],cwd=self.root,
-                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        paths=[sup.service_dir,worker.service_dir]
+        processes=[subprocess.Popen([shutil.which("runsv"),str(p)],cwd=self.root,
+                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) for p in paths]
         def cleanup():
-            if proc.poll() is None:
-                subprocess.run([shutil.which("sv"),"-w","5","shutdown",str(p)],
-                               capture_output=True,timeout=8)
-            proc.wait(timeout=8)
+            for p,proc in zip(paths,processes):
+                if proc.poll() is None:
+                    subprocess.run([shutil.which("sv"),"-w","5","shutdown",str(p)],
+                                   capture_output=True,timeout=8)
+                proc.wait(timeout=8)
         self.addCleanup(cleanup)
-        self.wait(lambda:self.native_status(p).startswith("run:"),"actual native running")
+        self.wait(lambda:all(self.native_status(p).startswith("run:") for p in paths),"native UDS pair running")
         self.wait(lambda:sup.status(readiness_cmd=["true"])["activation_state"]=="active",
-                  "actual signed runner and child active",seconds=12)
-        initial=self.snapshot(sup);worker_initial=self.snapshot(worker)
+                  "actual signed direct group active",seconds=12)
+        initial=self.snapshot(sup); worker_initial=self.snapshot(worker)
         result=sup.status(readiness_cmd=["true"])
-        self.assertEqual(result["activation_state"],"active")
         self.assertTrue(result["running_generation"]["readiness_checked"])
         self.assertTrue(result["running_generation"]["readiness_ok"])
-        self.assertEqual(len(result["group"]),1)
-        member=result["group"][0]
-        self.assertEqual(member["mode"],"legacy")
-        self.assertTrue(member["matched"])
-        self.assertEqual(member["children"][0]["exe"],child)
-        self.assertEqual(member["process"]["uid"],os.getuid())
-        self.assertGreater(member["process"]["start_ticks"],0)
+        self.assertEqual(len(result["group"]),2)
+        self.assertEqual({m["mode"] for m in result["group"]},{"uds","worker"})
+        for m in result["group"]:
+            self.assertTrue(m["matched"])
+            self.assertEqual(m["process"]["uid"],os.getuid())
+            self.assertGreater(m["process"]["start_ticks"],0)
         self.assertEqual(worker.status(readiness_cmd=["true"])["running_generation"]["version"],v)
         noop=sup.activate(selected,busy_check_cmd=["false"],readiness_cmd=["true"])
         self.assertEqual(noop["activation_state"],"active")
         self.assertEqual(noop["running_generation"]["pid"],result["running_generation"]["pid"])
+        stopped=sup.status(readiness_cmd=[shutil.which("sv"),"-w","5","down",str(worker.service_dir)])
+        self.assertNotEqual(stopped["activation_state"],"active")
+        self.assertFalse(stopped["running_generation"]["readiness_ok"])
+        subprocess.run([shutil.which("sv"),"-w","5","down",str(sup.service_dir)],check=True,capture_output=True,timeout=8)
+        self.wait(lambda:all(self.native_status(p).startswith("down:") for p in paths),"stopped pair")
+        self.assertEqual(sup.status()["activation_state"],"stopped")
         self.assertEqual(self.snapshot(sup),initial)
         self.assertEqual(self.snapshot(worker),worker_initial)
         self.assertFalse(sup.active_marker_path.exists())
-        # Actual declared readiness succeeds as a command but the exact
-        # prior process/child are stopped before readback. Not active.
-        stopped=sup.status(readiness_cmd=[shutil.which("sv"),"-w","5","down",str(p)])
-        self.assertNotEqual(stopped["activation_state"],"active")
-        self.assertFalse(stopped["running_generation"]["readiness_ok"])
-        self.wait(lambda:self.native_status(p).startswith("down:"),"stopped service")
-        final=sup.status()
-        self.assertEqual(final["activation_state"],"stopped")
-        self.assertIsNone(final["running_generation"]["pid"])
-        self.assertEqual(self.snapshot(sup),initial)
-        self.assertEqual(self.snapshot(worker),worker_initial)
-        print("actual signed ELF native runner/child healthy noop, successful readiness exits prior process, stopped/logger verified",flush=True)
 
     def test_readback_group_identity_negative_controls(self):
-        # Exact synthetic identity records test loss/replacement, without
-        # claiming real running state. The separate native ELF fixture
-        # exercises real proc identity and readiness.
         sup=self.sup();a,b,c=self.three(sup);self.enroll(sup)
-        worker=self.sup("mcp/termux-shell",service=sup.service_name,runner=True)
+        worker=self.sup("mcp/termux-shell",service="termux-shell-mcp")
         w=worker.selected_generation()["version"]
         def observation(pid,path):
-            return {"pid":pid,"start_ticks":1000+pid,"uid":os.getuid(),
-                    "exe":str(path),"image":rs.identity(path.stat())}
-        runner=observation(101,sup.generation_binary(b))
-        child=observation(102,worker.generation_binary(w))
-        def state(**overrides):
-            return {"enrolled":True,"state":"running",**runner,"children":[child],**overrides}
-        for name,kwargs in (("missing-ticks",{"start_ticks":None}),
-                            ("wrong-uid",{"uid":os.getuid()+1}),
-                            ("missing-image",{"image":None}),
-                            ("deleted",{"exe":runner["exe"]+" (deleted)"}),
-                            ("drift",{"exe":str(sup.generation_binary(a))}),
-                            ("missing-child",{"children":[]}),
-                            ("extra-child",{"children":[child,dict(child,pid=103)]}),
-                            ("wrong-child-uid",{"children":[dict(child,uid=os.getuid()+1)]})):
-            with self.subTest(name=name):
-                sup._proc_reader=lambda _,k=kwargs:state(**k)
+            return {"enrolled":True,"state":"running","pid":pid,"start_ticks":1000+pid,
+                    "uid":os.getuid(),"exe":str(path),"image":rs.identity(path.stat())}
+        tunnel=observation(101,sup.generation_binary(b))
+        peer=observation(102,worker.generation_binary(w))
+        def reader(path, primary=None, companion=None):
+            return (dict(tunnel,**(primary or {})) if path==sup.service_dir
+                    else dict(peer,**(companion or {})))
+        faults=({"start_ticks":None},{"uid":os.getuid()+1},{"image":None},
+                {"exe":tunnel["exe"]+" (deleted)"},{"exe":str(sup.generation_binary(a))})
+        for kwargs in faults:
+            with self.subTest(primary=kwargs):
+                sup._proc_reader=lambda path,k=kwargs:reader(path,primary=k)
                 self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
-        sup._proc_reader=lambda _:state()
+        for kwargs in ({"start_ticks":None},{"uid":os.getuid()+1},{"image":None},{"exe":peer["exe"]+" (deleted)"}):
+            with self.subTest(companion=kwargs):
+                sup._proc_reader=lambda path,k=kwargs:reader(path,companion=k)
+                self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
+        sup._proc_reader=reader
         self.assertEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
         self.assertEqual(sup.status(readiness_cmd=["false"])["activation_state"],"error")
-        reads=iter([state(),state(pid=201,start_ticks=1201)])
-        sup._proc_reader=lambda _:next(reads)
+        reads=iter([tunnel,dict(tunnel,pid=201,start_ticks=1201)])
+        sup._proc_reader=lambda path:next(reads) if path==sup.service_dir else peer
         self.assertNotEqual(sup.status(readiness_cmd=["true"])["activation_state"],"active")
         with rs.stable_lock(sup.comp_root/".activation.lock"):
             with self.assertRaises(SupervisionError):
                 sup.status()
-        sup._proc_reader=lambda _:state()
+        sup._proc_reader=reader
         worker.comp_root.joinpath(".selection-intent.json").write_text("pending")
         with self.assertRaises(SupervisionError):
             sup.status()
         self.assertTrue(worker.comp_root.joinpath(".selection-intent.json").exists())
         self.assertFalse(sup.active_marker_path.exists())
-        self.assertFalse(self.sv_log.exists())
 
     def test_readback_required_companion_absence_and_drift(self):
         sup=self.sup();a,b,c=self.three(sup)
@@ -1217,7 +1130,9 @@ raise SystemExit(m.main(sys.argv[1:]))
             self.assertEqual(self.snapshot(sup),before)
 
     def test_v11_unregistered_origin_registration_and_root_change(self):
-        sup=self.sup();a,b,c=self.three(sup)
+        sup=self.sup("mcp/termux-shell");a,b,c=self.three(sup)
+        tunnel=self.sup()
+        t=self.image(tunnel,10,"tunnel");self.seed_pair(tunnel,t)
         # Produce a genuine registration under the CLI first, then exclude
         # it in a fixture-owned unregistered domain; no native watcher.
         self.enroll(sup)
@@ -1238,8 +1153,7 @@ raise SystemExit(m.main(sys.argv[1:]))
         finally:p.rename(parked);rs.fsync_dir(p.parent)
         # Replace a related root lock by a new inode, with original exact
         # lock retained; even valid current group may not downgrade origin.
-        worker=self.sup("mcp/termux-shell",service="termux-shell-mcp")
-        lock=worker.comp_root/".activation.lock"
+        lock=tunnel.comp_root/".activation.lock"
         old=lock.with_name(".old-lock-fixture")
         lock.rename(old);lock.touch(mode=0o600)
         try:
@@ -1303,14 +1217,17 @@ raise SystemExit(m.main(sys.argv[1:]))
 
     @unittest.skipUnless(NATIVE,"native runit required for actual isolated fixture")
     def test_actual_native_offline_pair_old_fd_and_reentry(self):
-        sup=self.sup(native=True);a,b,c=self.three(sup);self.enroll(sup)
+        sup=self.sup("mcp/termux-shell",native=True);a,b,c=self.three(sup);self.enroll(sup)
         p=sup.service_dir;hidden=p.with_name(".codex-offline-"+p.name)
         marker=p/"down";marker.write_bytes(b"operator-down\n")
         with marker.open("rb") as f:os.fsync(f.fileno())
         rs.fsync_dir(p);rs.fsync_dir(p.parent)
-        other=self.sup("mcp/termux-codex",service="termux-codex-mcp")
-        other_version=self.image(other,10,"other-worker");self.seed_pair(other,other_version)
+        other=self.sup()
+        other_version=self.image(other,10,"other-tunnel");self.seed_pair(other,other_version)
         self.enroll(other)
+        config=self.home/".config/codex/tunnels/termux-shell.yaml"
+        parked_config=self.root/"parked-config"
+        config.rename(parked_config)
         (other.service_dir/"down").write_bytes(b"operator-down-other\n")
         parked_other=self.root/"parked-other-registration"
         other.service_dir.rename(parked_other)
@@ -1380,13 +1297,16 @@ raise SystemExit(m.main(sys.argv[1:]))
             # Change the actual finite group while preserving the exact
             # original directory/lock. It may not be inferred as the origin.
             extra=other.service_dir.with_name(".codex-offline-"+other.service_name)
+            parked_config.rename(config)
             parked_other.rename(extra);rs.fsync_dir(extra.parent)
             try:
                 self.assertIn("originating selection domain differs",
                               self.cli(sup,"select-offline","--previous",expected=1))
                 self.assertEqual(self.snapshot(sup),before)
                 print("V11 changed complete hidden native group refused; original intent retained",flush=True)
-            finally:extra.rename(parked_other);rs.fsync_dir(extra.parent)
+            finally:
+                extra.rename(parked_other);rs.fsync_dir(extra.parent)
+                config.rename(parked_config)
             # Same exact original hidden domain persists, old writer still exists.
             time.sleep(5.2)
             self.assertTrue(exclusive());fcntl.flock(fd,fcntl.LOCK_UN)
@@ -1424,11 +1344,6 @@ raise SystemExit(m.main(sys.argv[1:]))
             if old is not None:os.close(old)
             os.close(fd)
 
-    def test_proc_child_failure_controls_retained(self):
-        with mock.patch("scripts.runit_service.Path.iterdir",side_effect=OSError("proc unavailable")):
-            self.assertEqual(rs.proc_child_exes(os.getpid(),1),[])
-        with mock.patch("scripts.runit_service.proc_start_ticks",return_value=999999999):
-            self.assertEqual(rs.proc_child_exes(os.getpid(),1),[])
 
 
 if __name__ == "__main__":

@@ -157,7 +157,7 @@ class Qualification:
         self.binary = self.prefix / "bin/codex"
         self.daemon_possible = False
         self.runtime_present = False
-        self.report = {"schema_version": 1, "status": "running", "steps": {},
+        self.report = {"schema": "codex-wrapper-qualification", "status": "running", "steps": {},
                        "environment": {"machine": os.uname().machine, "kernel": os.uname().release,
                                        "page_size": os.sysconf("SC_PAGE_SIZE"), "android_api": None},
                        "authenticated_inference": "not_requested", "external_pairing": "not_requested"}
@@ -599,13 +599,13 @@ class Qualification:
         if self.args.version:
             check_args += ["--version", self.args.version]
         selected = json.loads(self.cli("release-check", *check_args))
-        if selected["schema_version"] != 1 or selected["status"] == "older":
+        if selected.get("schema") != "codex-update-check" or selected["status"] == "older":
             raise RuntimeError("discovery schema or downgrade rejected")
         previous_release = None
         if self.args.previous_version:
             previous_release = json.loads(self.cli("previous-release-check", "update", "--check", "--json",
                                                    "--version", self.args.previous_version))
-            if (previous_release["schema_version"] != 1
+            if (previous_release.get("schema") != "codex-update-check"
                     or previous_release["upstream_version"] != self.args.previous_version
                     or previous_release["upstream_version"] == selected["upstream_version"]):
                 raise RuntimeError("cross-version rollback requires a distinct, exact previous release")

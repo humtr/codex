@@ -182,13 +182,11 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
     explicitly uses `--wait`. A shell turn on the calling conversation alone
     gets the same acknowledgment as an idle daemon. Launcher diagnostics
     describe a handoff failure or timeout. The target Codex process reports
-    its startup and resume outcome. The legacy signal path remains for launchers without a
-    generation field. Current launchers require generation-bound tickets.
+    its startup and resume outcome. Launchers require generation-bound
+    tickets and poll their mailbox; no signal-based fallback is used.
     Parent `cdx` leaves the TUI running while waiting for the
     daemon to become idle. An expired wait or an unavailable status check
-    leaves the existing TUI in place. Deferred provider switches require a
-    launcher that advertises support in its session record. Sessions opened by
-    older launchers keep running and decline deferred provider requests.
+    leaves the existing TUI in place.
   - On launcher exit (including an abruptly exiting child) and before a
     handoff, the same terminal guard restores saved termios and emits the
     seven existing screen/cursor/paste/mouse reset sequences only to a TTY.
@@ -210,12 +208,10 @@ symlink) that shares `crates/codex-daemon-client` with `@TermuxCodex` and has
 
 ### 2.3 Profile lifecycle (`cdx profile`)
 
-- Storage layout (compatible with existing profiles):
+- Canonical storage layout:
   - Directory: `$HOME/.local/share/codex/manager/profiles/<NAME>/` (`0700`),
     child `home/` (`0700`), metadata `profile.meta` (`0600`).
-  - New metadata uses `codex-manager-profile\n`. Existing `ai` profiles with
-    `codex-manager-profile-v2\n` or `codex-manager-profile-v1\nid\t<NAME>\n`
-    are also accepted. The v1 ID must match the directory name.
+  - Metadata is exactly the canonical `codex-manager-profile\n` header.
   - Default selection pointer: `$HOME/.local/share/codex/manager/default-profile`
     (`0600`, `codex-manager-default-profile\nprofile\t<NAME>\n`).
 - Name validation: 1..=64 chars matching `[A-Za-z0-9][A-Za-z0-9._-]*`; `default`,
