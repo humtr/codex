@@ -335,6 +335,12 @@ fn current_receipt_outcome(
             _ => None,
         },
         "termux-codex-mcp-receipt" => {
+            if !["thread_id", "turn_id", "target_thread_id"]
+                .iter()
+                .all(|k| optional_text(k))
+            {
+                return None;
+            }
             let turn = text("thread_id") && text("turn_id");
             let poll = turn
                 && v["executed"] == true
@@ -342,18 +348,25 @@ fn current_receipt_outcome(
                 && v["assistant_text_truncated"].is_boolean()
                 && v["waited_ms"].is_u64();
             let action = v["action"].as_str();
-            let extension = matches!(
-                action,
-                Some(
-                    "thread_fork"
-                        | "thread_archive"
-                        | "thread_unarchive"
-                        | "thread_rename"
-                        | "thread_compact"
-                        | "review_start"
-                        | "goal_clear"
-                )
-            );
+            // Only the current owner result anchors are required here, not a
+            // second copy of the complete app-server response schema.
+            let data = obj.get("data");
+            let result_id = |value: &Value| value.as_str().is_some_and(|s| !s.is_empty());
+            let extension_result = match action {
+                Some("thread_fork" | "thread_unarchive") => {
+                    Some(result_id(&v["data"]["thread"]["id"]))
+                }
+                Some("review_start") => Some(
+                    result_id(&v["data"]["reviewThreadId"]) && result_id(&v["data"]["turn"]["id"]),
+                ),
+                Some("goal_clear") => Some(v["data"]["cleared"].is_boolean()),
+                Some("thread_archive" | "thread_rename" | "thread_compact") => {
+                    Some(data.is_some_and(|d| {
+                        d.is_null() || d.as_object().is_some_and(|o| o.is_empty())
+                    }))
+                }
+                _ => None,
+            };
             match state {
                 "settled"
                     if poll
@@ -368,8 +381,6 @@ fn current_receipt_outcome(
                 "in_progress" if poll && v["turn_status"] == "inProgress" => Some(Protected),
                 "delivery_unknown"
                     if (unknown_execution || (v["executed"] == true && turn))
-                        && optional_text("thread_id")
-                        && optional_text("turn_id")
                         && (text("error")
                             || (poll && v["turn_status"] == "unknown" && text("poll_error"))) =>
                 {
@@ -383,8 +394,7 @@ fn current_receipt_outcome(
                 // Unit RPC replies may be null or empty objects. The action
                 // and presence of its actual result, not an invented executed
                 // field, distinguish these from an incomplete receipt.
-                "ok" if extension
-                    && obj.contains_key("data")
+                "ok" if extension_result == Some(true)
                     && !unknown_execution
                     && v["executed"] != false =>
                 {
@@ -397,7 +407,7 @@ fn current_receipt_outcome(
                     }
                 }
                 "output_unavailable"
-                    if extension
+                    if extension_result.is_some()
                         && unknown_execution
                         && v["rpc_acknowledged"] == true
                         && v["output_unavailable"] == true
@@ -461,29 +471,39 @@ fn current_receipt_outcome(
                 None
             }
         }
-        "termux-orch-mcp-receipt" if text("work_id") => match state {
+        "termux-orch-mcp-receipt" => match state {
             // Orch's receipt acknowledges its owner operation, not terminal
             // Work/Participant state. Do not change the external owner ledger.
-            "ok" if (text("title") && text("tier"))
-                || (text("tier") && v["lead"].is_object())
-                || (v["front_generation"].is_u64() && text("front_chat_id"))
-                || (text("goal") && v["last_seq"].is_u64())
-                || text("work_state")
-                || v["participant"].is_object()
-                || v["wait_armed"].is_boolean()
-                || (text("report_action")
-                    && text("delivery_id")
-                    && v["pending_deliveries"].is_u64()) =>
+            "ok" if text("work_id")
+                && ((text("title") && text("tier"))
+                    || (text("tier") && v["lead"].is_object())
+                    || (v["front_generation"].is_u64() && text("front_chat_id"))
+                    || (text("goal") && v["last_seq"].is_u64())
+                    || text("work_state")
+                    || v["participant"].is_object()
+                    || v["wait_armed"].is_boolean()
+                    || (text("report_action")
+                        && text("delivery_id")
+                        && v["pending_deliveries"].is_u64())) =>
             {
                 Some(Eligible)
             }
             "pending"
-                if v["warnings"].is_array() || (v["participant"].is_object() && text("detail")) =>
+                if text("work_id")
+                    && (v["warnings"].is_array()
+                        || (v["participant"].is_object() && text("detail"))) =>
             {
                 Some(Protected)
             }
+            // The current owner's fail() envelope also represents committed
+            // post-effect failures without work_id. It is protected evidence,
+            // not a claim that a Work was identified or reached a terminal state.
             "error" | "rejected" | "delivery_unknown" | "unknown"
-                if text("error") || text("detail") =>
+                if (text("work_id") && (text("error") || text("detail")))
+                    || (state == "rejected"
+                        && !obj.contains_key("work_id")
+                        && text("error")
+                        && text("detail")) =>
             {
                 Some(Protected)
             }
@@ -498,7 +518,7 @@ fn current_receipt_outcome(
         _ => None,
     }
     .map(|kind| {
-        if unknown_execution || v["quiescence"] == "unverified" {
+        if !settled || unknown_execution || v["quiescence"] == "unverified" {
             Protected
         } else {
             kind
@@ -564,35 +584,43 @@ impl ReceiptStore {
         self.inspect_path(&self.receipt_path(call_id), expected_fingerprints)
     }
 
-    fn identity_from_record(&self, path: &Path, record: &Value) -> Option<ReceiptIdentity> {
+    fn classified_record(
+        &self,
+        path: &Path,
+        record: &Value,
+    ) -> Option<(ReceiptIdentity, ReceiptOutcome)> {
         let fingerprint = record["fingerprint"].as_str().filter(|v| !v.is_empty())?;
         let scope = record["scope"].as_str();
         let nonce = record["claim_nonce"].as_str();
         if record["schema"] != self.schema
-            || !matches!(record["state"].as_str(), Some("started" | "settled"))
-            || (record["state"] == "settled" && record.get("outcome").is_none())
-            || record.get("outcome").is_some_and(|outcome| {
-                current_receipt_outcome(
-                    &self.schema,
-                    outcome,
-                    scope.is_some(),
-                    record["state"] == "settled",
-                )
-                .is_none()
-            })
-            || (record.get("outcome").is_none() && record["executed"] != "unknown")
             || (record.get("scope").is_some() && scope.is_none_or(str::is_empty))
             || (record.get("claim_nonce").is_some()
                 && nonce.is_none_or(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit())))
         {
             return None;
         }
-        Some(ReceiptIdentity {
-            path: path.to_path_buf(),
-            fingerprint: fingerprint.to_owned(),
-            scope: scope.map(str::to_owned),
-            claim_nonce: nonce.map(str::to_owned),
-        })
+        // The current writer stores execution evidence in exactly one place:
+        // outer UNKNOWN for a blank intent, inner outcome for all later writes.
+        let kind = match (
+            record["state"].as_str()?,
+            record.get("outcome"),
+            record.get("executed"),
+        ) {
+            ("started", None, Some(executed)) if executed == "unknown" => ReceiptOutcome::Protected,
+            (state @ ("started" | "settled"), Some(outcome), None) => {
+                current_receipt_outcome(&self.schema, outcome, scope.is_some(), state == "settled")?
+            }
+            _ => return None,
+        };
+        Some((
+            ReceiptIdentity {
+                path: path.to_path_buf(),
+                fingerprint: fingerprint.to_owned(),
+                scope: scope.map(str::to_owned),
+                claim_nonce: nonce.map(str::to_owned),
+            },
+            kind,
+        ))
     }
 
     fn inspect_path(
@@ -602,7 +630,7 @@ impl ReceiptStore {
     ) -> (Value, Option<ReceiptIdentity>) {
         match self.read_record(path) {
             Ok(Some(record)) => {
-                let Some(identity) = self.identity_from_record(path, &record) else {
+                let Some((identity, _)) = self.classified_record(path, &record) else {
                     return (
                         json!({"state":"delivery_unknown","executed":"unknown",
                         "error":"receipt_invalid"}),
@@ -739,7 +767,11 @@ impl ReceiptStore {
         let _lock = Self::lock_parent(path)?;
         let current = self.read_record(path)?.ok_or("receipt_original_missing")?;
         if identity.claim_nonce.is_none()
-            || self.identity_from_record(path, &current).as_ref() != Some(identity)
+            || self
+                .classified_record(path, &current)
+                .as_ref()
+                .map(|(key, _)| key)
+                != Some(identity)
             || current["state"] != "started"
             || current.get("outcome") != checkpoint
             || checkpoint.is_some_and(|v| {
@@ -791,7 +823,12 @@ impl ReceiptStore {
         let path = &identity.path;
         let _lock = Self::lock_parent(path)?;
         let current = self.read_record(path)?.ok_or("receipt_original_missing")?;
-        if self.identity_from_record(path, &current).as_ref() != Some(identity) {
+        if self
+            .classified_record(path, &current)
+            .as_ref()
+            .map(|(key, _)| key)
+            != Some(identity)
+        {
             return Err("receipt_original_changed");
         }
         if current["state"] == "settled" {
@@ -901,15 +938,10 @@ impl ReceiptStore {
                 continue;
             }
             if let Ok(Some(record)) = self.read_record(&path) {
-                if self.identity_from_record(&path, &record).is_some()
-                    && record["state"] == "settled"
-                    && current_receipt_outcome(
-                        &self.schema,
-                        &record["outcome"],
-                        record["scope"].is_string(),
-                        true,
-                    ) == Some(ReceiptOutcome::Eligible)
-                    && eligible(&record)
+                if matches!(
+                    self.classified_record(&path, &record),
+                    Some((_, ReceiptOutcome::Eligible))
+                ) && eligible(&record)
                 {
                     if let Ok(meta) = entry.metadata() {
                         total_bytes = total_bytes.saturating_add(meta.len());

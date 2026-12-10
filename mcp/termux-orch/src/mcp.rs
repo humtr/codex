@@ -805,3 +805,46 @@ fn check_lead_fence(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn committed_owner_failure_envelopes_replay_without_work_id_or_reexecution() {
+    use crate::owners::OwnerConfig;
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("orch-owner-receipt-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let ledger = Ledger::open(root.join("state")).unwrap();
+    let owners = OwnerClient::new(OwnerConfig {
+        provider_url: "http://127.0.0.1:1".to_owned(),
+        token_path: Some(root.join("absent-token")),
+        home: root.clone(),
+        tmpdir: root.clone(),
+        codex_socket_override: Some(root.join("absent.sock")),
+        notify_cmd: None,
+    });
+    let handler = OrchMcpHandler::new(ledger, owners, root.join("receipts"));
+    for code in [
+        "worktree_prepare_failed",
+        "dispatch_confirmation_pending",
+        "ledger_write_failed",
+    ] {
+        let args = json!({"call_id":code});
+        let outcome = fail(code, "local owner failure fixture");
+        assert_eq!(
+            handler.with_call_id_receipt(&args, "orch_dispatch:register_worker", || (
+                outcome.clone(),
+                true
+            )),
+            outcome
+        );
+        let replay = handler.with_call_id_receipt(&args, "orch_dispatch:register_worker", || {
+            panic!("must not repeat owner operation")
+        });
+        assert_eq!(replay["error"], code);
+        assert_eq!(replay["replayed_from_receipt"], true);
+        let store = handler.open_receipts().unwrap();
+        store.prune_settled(0);
+        assert!(store.receipt_path(code).exists());
+    }
+    fs::remove_dir_all(root).unwrap();
+}

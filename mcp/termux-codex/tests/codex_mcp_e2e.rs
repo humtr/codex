@@ -196,7 +196,7 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                         );
                         assert_eq!(msg["params"]["expectedTurnId"], "turn-live-9");
                         active_steer_phase = true;
-                        Some(json!({"id": id, "result": {}}))
+                        Some(json!({"id": id, "result": {"turnId":"turn-live-9"}}))
                     }
                     "turn/interrupt" => {
                         checkpoint(

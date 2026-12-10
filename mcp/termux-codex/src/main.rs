@@ -482,16 +482,26 @@ fn assistant_text_retains_chronological_and_empty_direct_policy() {
     );
 }
 
-fn find_active_turn_id(thread_val: &Value) -> Option<String> {
-    let turns = thread_val.get("turns").and_then(Value::as_array)?;
+fn find_active_turn_id(
+    thread_val: &Value,
+    expected_thread_id: &str,
+) -> Result<Option<String>, &'static str> {
+    if thread_val["id"].as_str() != Some(expected_thread_id) {
+        return Err("thread/read did not identify the requested thread");
+    }
+    let turns = thread_val["turns"]
+        .as_array()
+        .ok_or("thread/read did not return turns")?;
     for turn in turns.iter().rev() {
-        if turn.get("status").and_then(Value::as_str) == Some("inProgress") {
-            if let Some(id) = turn.get("id").and_then(Value::as_str) {
-                return Some(id.to_owned());
-            }
+        if turn["status"] == "inProgress" {
+            return turn["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(|id| Some(id.to_owned()))
+                .ok_or("active turn did not have an identity");
         }
     }
-    None
+    Ok(None)
 }
 
 fn find_turn_by_id<'a>(thread_val: &'a Value, turn_id: &str) -> Option<&'a Value> {
@@ -600,36 +610,51 @@ fn turn_anchor(thread_id: &str, turn_id: Option<&str>, acknowledged: bool) -> Va
     outcome
 }
 
-/// Checkpoint only exact anchors observed at the existing owner boundary.
-/// Do not issue a subsequent effect or poll if the acquired receipt changed
-/// or could not be made durable. An authoritative settled result wins.
+/// The same original-anchor transition is applied under the receipt CAS for
+/// checkpoint and final writes. Missing identity is not evidence of change;
+/// conflicting identity or a regression of execution evidence is refused.
+fn save_turn_outcome(
+    store: &ReceiptStore,
+    key: &mcp_kit::ReceiptIdentity,
+    outcome: &Value,
+    terminal: bool,
+) -> Result<Value, &'static str> {
+    store
+        .update_started(key, |current| {
+            let mut next = outcome.clone();
+            let fields = next.as_object_mut()?;
+            if let Some(old) = current {
+                if old["executed"] == true && fields.get("executed") != Some(&Value::Bool(true)) {
+                    return None;
+                }
+                for field in ["thread_id", "turn_id", "target_thread_id"] {
+                    if let Some(known) = old.get(field).filter(|v| !v.is_null()) {
+                        match fields.get(field) {
+                            None | Some(Value::Null) => {
+                                fields.insert(field.to_owned(), known.clone());
+                            }
+                            Some(value) if value == known => {}
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            Some((next, terminal))
+        })?
+        .ok_or("receipt_original_changed")
+}
+
+/// A checkpoint must be durable before a subsequent effect or poll.
+/// An authoritative settled result stops the checkpoint caller.
 fn retain_turn_anchor(
     store: &ReceiptStore,
     key: &mcp_kit::ReceiptIdentity,
     anchor: &Value,
 ) -> Result<(), Value> {
-    let saved = store.update_started(key, |current| {
-        let agrees = current.is_none_or(|v| {
-            v["thread_id"] == anchor["thread_id"]
-                && (v.get("turn_id").is_none() || v["turn_id"] == anchor["turn_id"])
-                && (v["executed"] != true || anchor["executed"] == true)
-        });
-        agrees.then(|| (anchor.clone(), false))
-    });
-    match saved {
-        Ok(Some(value)) if value == *anchor => Ok(()),
-        Ok(Some(authoritative)) => Err(authoritative),
-        result => {
-            let mut failure = mcp_kit::receipt_write_failed(
-                anchor.clone(),
-                result.err().unwrap_or("receipt_original_changed"),
-            );
-            failure["thread_id"] = anchor["thread_id"].clone();
-            if let Some(turn) = anchor.get("turn_id") {
-                failure["turn_id"] = turn.clone();
-            }
-            Err(failure)
-        }
+    match save_turn_outcome(store, key, anchor, false) {
+        Ok(value) if value["replayed_from_receipt"] != true => Ok(()),
+        Ok(authoritative) => Err(authoritative),
+        Err(error) => Err(mcp_kit::receipt_write_failed(anchor.clone(), error)),
     }
 }
 
@@ -1274,52 +1299,44 @@ impl CodexMcpServer {
         };
 
         // 3) Read-only pre-flight target resolution for steer/interrupt before claiming receipt.
-        let resolved_steer_id = if action == "steer" {
+        let control_target = if matches!(action, "steer" | "interrupt") {
             let tid = thread_id_arg.unwrap();
-            let target = match expected_turn_id_arg {
-                Some(v) => Some(v.to_owned()),
-                None => client
-                    .read_thread_raw(tid, true)
-                    .ok()
-                    .and_then(|r| find_active_turn_id(r.get("thread").unwrap_or(&r))),
+            let explicit = if action == "steer" {
+                expected_turn_id_arg
+            } else {
+                turn_id_arg
+            };
+            let target = match explicit {
+                Some(id) => Some(id.to_owned()),
+                None => match client.read_thread_raw(tid, true) {
+                    Ok(r) => match find_active_turn_id(r.get("thread").unwrap_or(&r), tid) {
+                        Ok(target) => target,
+                        Err(detail) => {
+                            client.close();
+                            return reject_payload("codex_control_target_unconfirmed", detail);
+                        }
+                    },
+                    Err(err) => {
+                        client.close();
+                        return reject_payload("codex_control_target_unconfirmed", err.to_string());
+                    }
+                },
             };
             if target.is_none() {
                 client.close();
-                return (
-                    json!({
-                        "state": "rejected",
-                        "executed": false,
-                        "thread_id": tid,
-                        "error": "codex_no_active_turn_to_steer"
-                    }),
-                    true,
-                );
-            }
-            target
-        } else {
-            None
-        };
-
-        let resolved_interrupt_id = if action == "interrupt" {
-            let tid = thread_id_arg.unwrap();
-            let target = match turn_id_arg {
-                Some(v) => Some(v.to_owned()),
-                None => client
-                    .read_thread_raw(tid, true)
-                    .ok()
-                    .and_then(|r| find_active_turn_id(r.get("thread").unwrap_or(&r))),
-            };
-            if target.is_none() {
-                client.close();
-                return (
-                    json!({
-                        "state": "idle",
-                        "executed": false,
-                        "thread_id": tid,
-                        "detail": "no active turn in progress"
-                    }),
-                    false,
-                );
+                return if action == "steer" {
+                    (
+                        json!({"state":"rejected","executed":false,"thread_id":tid,
+                        "error":"codex_no_active_turn_to_steer"}),
+                        true,
+                    )
+                } else {
+                    (
+                        json!({"state":"idle","executed":false,"thread_id":tid,
+                        "detail":"no active turn in progress"}),
+                        false,
+                    )
+                };
             }
             target
         } else {
@@ -1345,15 +1362,8 @@ impl CodexMcpServer {
 
         // Caller-supplied existing thread and resolved control targets are
         // known before mutation. A new thread is checkpointed by before_turn.
-        let initial_anchor = thread_id_arg.map(|tid| {
-            turn_anchor(
-                tid,
-                resolved_steer_id
-                    .as_deref()
-                    .or(resolved_interrupt_id.as_deref()),
-                false,
-            )
-        });
+        let initial_anchor =
+            thread_id_arg.map(|tid| turn_anchor(tid, control_target.as_deref(), false));
         if let Some(anchor) = &initial_anchor {
             if let Err(failure) = retain_turn_anchor(&store, &receipt_path, anchor) {
                 client.close();
@@ -1452,7 +1462,7 @@ impl CodexMcpServer {
             }
             "steer" => {
                 let tid = thread_id_arg.unwrap();
-                let expected_turn_id = resolved_steer_id.unwrap();
+                let expected_turn_id = control_target.unwrap();
                 match client.call(
                     "turn/steer",
                     json!({
@@ -1461,7 +1471,7 @@ impl CodexMcpServer {
                         "input": [{ "type": "text", "text": prompt.unwrap() }]
                     }),
                 ) {
-                    Ok(_) => {
+                    Ok(result) if result["turnId"].as_str() == Some(expected_turn_id.as_str()) => {
                         if let Err(failure) = retain_turn_anchor(
                             &store,
                             &receipt_path,
@@ -1472,6 +1482,8 @@ impl CodexMcpServer {
                         }
                         Self::poll_turn_completion(&mut client, tid, &expected_turn_id, wait_ms)
                     }
+                    Ok(_) => json!({"state":"delivery_unknown","executed":"unknown",
+                        "thread_id":tid,"turn_id":expected_turn_id,"error":"codex_turn_steer_anchor_unconfirmed"}),
                     Err(err) => json!({"state":"delivery_unknown","executed":"unknown",
                         "thread_id":tid,"turn_id":expected_turn_id,"error":"codex_turn_steer_failed",
                         "detail":err.to_string()}),
@@ -1479,7 +1491,7 @@ impl CodexMcpServer {
             }
             "interrupt" => {
                 let tid = thread_id_arg.unwrap();
-                let active_id = resolved_interrupt_id.unwrap();
+                let active_id = control_target.unwrap();
                 match client.call(
                     "turn/interrupt",
                     json!({ "threadId": tid, "turnId": active_id }),
@@ -1505,12 +1517,11 @@ impl CodexMcpServer {
             outcome["state"].as_str(),
             Some("in_progress" | "delivery_unknown" | "interrupted")
         );
-        outcome = match store.update_started(&receipt_path, |_| Some((outcome.clone(), terminal))) {
-            Ok(Some(saved)) => {
+        outcome = match save_turn_outcome(&store, &receipt_path, &outcome, terminal) {
+            Ok(saved) => {
                 store.prune_settled(512);
                 saved
             }
-            Ok(None) => mcp_kit::receipt_write_failed(outcome, "receipt_outcome_missing"),
             Err(err) => mcp_kit::receipt_write_failed(outcome, err),
         };
         let is_err = matches!(
@@ -2022,6 +2033,75 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_turn_save_preserves_identity_rejects_regression_and_returns_authoritative() {
+        let dir = env::temp_dir().join(format!("turn-save-{}", std::process::id()));
+        let store =
+            ReceiptStore::open(dir.clone(), "termux-codex-mcp-receipt", "conflict").unwrap();
+        let ReceiptClaim::Acquired(key) = store.claim_scoped("id", "fp", &["fp"], Some("scope"))
+        else {
+            panic!("claim")
+        };
+        let pre = turn_anchor("thread", None, false);
+        retain_turn_anchor(&store, &key, &pre).unwrap();
+        let missing = json!({"state":"delivery_unknown","executed":"unknown","error":"fixture"});
+        assert_eq!(
+            save_turn_outcome(&store, &key, &missing, false).unwrap()["thread_id"],
+            "thread"
+        );
+        let ack = turn_anchor("thread", Some("turn"), true);
+        retain_turn_anchor(&store, &key, &ack).unwrap();
+        let absent = json!({"state":"delivery_unknown","executed":true,"error":"fixture"});
+        let saved = save_turn_outcome(&store, &key, &absent, false).unwrap();
+        assert_eq!(saved["thread_id"], "thread");
+        assert_eq!(saved["turn_id"], "turn");
+        for invalid in [
+            missing,
+            turn_anchor("foreign", Some("turn"), true),
+            turn_anchor("thread", Some("foreign"), true),
+        ] {
+            assert_eq!(
+                save_turn_outcome(&store, &key, &invalid, false),
+                Err("receipt_original_changed")
+            );
+        }
+        assert_eq!(
+            store.recover_exact("id", "fp", Some("scope"))["turn_id"],
+            "turn"
+        );
+        let terminal = json!({"state":"settled","executed":true,"thread_id":"thread","turn_id":"turn",
+            "turn_status":"completed","assistant_text":"exact","assistant_text_truncated":false,"waited_ms":1});
+        assert_eq!(
+            save_turn_outcome(&store, &key, &terminal, true).unwrap(),
+            terminal
+        );
+        let replay = save_turn_outcome(&store, &key, &ack, false).unwrap();
+        assert_eq!(replay["assistant_text"], "exact");
+        assert_eq!(replay["replayed_from_receipt"], true);
+        assert_eq!(retain_turn_anchor(&store, &key, &ack), Err(replay));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inferred_control_target_requires_exact_thread_and_active_turn() {
+        let raw = json!({"id":"thread","turns":[{"id":"turn","status":"inProgress"}]});
+        assert_eq!(
+            find_active_turn_id(&raw, "thread"),
+            Ok(Some("turn".to_owned()))
+        );
+        assert!(find_active_turn_id(&raw, "foreign").is_err());
+        assert!(find_active_turn_id(&json!({"id":"thread"}), "thread").is_err());
+        assert!(find_active_turn_id(
+            &json!({"id":"thread","turns":[{"id":"","status":"inProgress"}]}),
+            "thread"
+        )
+        .is_err());
+        assert_eq!(
+            find_active_turn_id(&json!({"id":"thread","turns":[]}), "thread"),
+            Ok(None)
+        );
+    }
 
     #[test]
     fn exposes_exactly_five_static_tools_with_uniform_annotations_and_disjoint_extensions() {
