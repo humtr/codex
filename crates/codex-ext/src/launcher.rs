@@ -2,13 +2,13 @@ use crate::paths::{now_millis, proc_start_ticks, ExtPaths};
 use crate::profiles::{
     apply_profile_env, effective_current_profile, resolve_profile, ProfileTarget,
 };
+#[cfg(test)]
+use crate::session::SessionRecord;
 use crate::session::{
     cleanup_handoff_files, find_matching_session, lock_handoff, normalize_match_path,
     publish_handoff, register_current_session_generation, release_handoff_claim,
     remove_session_file, take_handoff_ticket, HandoffTicket, SessionMatch,
 };
-#[cfg(test)]
-use crate::session::SessionRecord;
 use codex_daemon_client::{
     daemon_stop_via_cli, wait_writer_lock_released, DaemonClient, DaemonError, ThreadSummary,
 };
@@ -40,9 +40,7 @@ impl SignalGuard {
                     io::Error::last_os_error()
                 ));
             }
-            Ok(Self {
-                prev_int,
-            })
+            Ok(Self { prev_int })
         }
     }
 }
@@ -403,9 +401,7 @@ pub fn run_launcher(
                     .map_err(|err| format!("waitpid failed: {err}"))?;
             }
             let now = Instant::now();
-            if handoff.is_none()
-                && (now >= poll_at || exited.is_some())
-            {
+            if handoff.is_none() && (now >= poll_at || exited.is_some()) {
                 let _lock = lock_handoff(paths)?;
                 poll_at = now + Duration::from_millis(100);
                 if let Some(ticket) =

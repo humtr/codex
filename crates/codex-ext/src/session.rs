@@ -154,7 +154,8 @@ pub fn publish_handoff(
         != (parent.pid, parent.start_ticks, parent.generation)
         || parent.start_ticks == 0
         || parent.generation == 0
-        || (ticket.target_start_ticks, ticket.target_generation) != (parent.start_ticks, parent.generation)
+        || (ticket.target_start_ticks, ticket.target_generation)
+            != (parent.start_ticks, parent.generation)
         || !is_live_matching_process(parent.pid, parent.start_ticks)
     {
         return Err("handoff target changed. Retry from the active window.".to_owned());
@@ -260,7 +261,10 @@ fn scan_live_sessions(
         let Ok(rec) = serde_json::from_str::<SessionRecord>(&raw) else {
             continue;
         };
-        if rec.start_ticks > 0 && rec.generation > 0 && is_live_matching_process(rec.pid, rec.start_ticks) {
+        if rec.start_ticks > 0
+            && rec.generation > 0
+            && is_live_matching_process(rec.pid, rec.start_ticks)
+        {
             live.push(rec);
         } else {
             stale(&path);

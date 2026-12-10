@@ -716,8 +716,12 @@ local ELF adaptation with zero `openssl-tool` or signing-key requirement):
 - **Singleton MCP releases:** `termux-shell-mcp`, `termux-codex-mcp` and
   `termux-chatgpt-mcp` each own one canonical tag and manifest subject, one
   exact archive digest, its canonical checksum sidecar, and its signature.
-  Each retains an independent sequence floor and immutable source-commit and
-  sequence-bound generation identity. No grouped release is admissible.
+  No grouped release is admissible. All six signed companion subjects
+  (including Ext, Provider and tunnel-client) retain independent sequence
+  floors and use one generation identity: `<version>-<commit8>-<sequence>`.
+  The full signed commit and exact artifact identity are verified; the
+  authenticated sequence distinguishes new releases of the same source.
+  Equal-sequence retries require identical authenticated bytes.
 - **Component-only delivery:** `install.sh --component-only NAME` selects one
   finite Wrapper companion, verifies it against the installed active trust
   key, and acquires the existing global installer lock with a typed

@@ -74,7 +74,7 @@ class RunitSupervisionTests(unittest.TestCase):
         commit = hashlib.sha1(f"{sup.component}:{seq}:{label}".encode()).hexdigest()
         ver = label if sup.component == "transport/tunnel-client" else "0.1.0"
         tag = sup.binary_name
-        version = f"{ver}-{commit[:8]}" + (f"-{seq}" if sup.component.startswith("mcp/") else "")
+        version = f"{ver}-{commit[:8]}-{seq}"
         g = sup.generation_dir(version)
         (g / "bin").mkdir(parents=True, mode=0o700)
         (g / "signed").mkdir(mode=0o700)

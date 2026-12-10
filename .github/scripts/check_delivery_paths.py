@@ -42,6 +42,15 @@ def assert_fanout(path, expected):
 
 
 def main():
+    # The lightweight repository-wide guard must not be path-filtered.
+    # Component build filters below still have exact dependency fanout.
+    cheap = (WORKFLOWS / "delivery-paths.yml").read_text()
+    for event in ("push", "pull_request"):
+        block = re.search(rf"^  {event}:\n(.*?)(?=^  [a-z_]+:|^\S|\Z)", cheap, re.M | re.S)
+        assert block and block[1].strip() == "branches: [main]", (event, "cheap checks must run on every main change")
+    for check in ("check_delivery_paths.py", "check_contract_identifiers.py",
+                  "check_doc_links.py", "test_check_doc_links.py"):
+        assert "python3 .github/scripts/" + check in cheap, check
     for module, workflow in MODULES.items():
         assert FILTERS[module] == paths_for(workflow, "pull_request"), workflow
     cases = {
@@ -113,7 +122,7 @@ def main():
                             edges.add((module, rel))
     assert not (WORKFLOWS / "termux-mcp.yml").exists()
     print(f"delivery path matrix: {len(cases)} positive/negative fanout cases; "
-          f"{len(edges)} actual Cargo/include edges; {len(MODULES)} symmetric push/PR filters")
+          f"{len(edges)} actual Cargo/include edges; {len(MODULES)} symmetric push/PR filters; unfiltered cheap checks")
     for module, path in sorted(edges):
         print(f"{module}: {path}")
 

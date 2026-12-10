@@ -1274,7 +1274,7 @@ if fault=='hold-owner':
 
     def _ext_pair_upgrade_boundaries(self,faults):
         release,run,recover,helper,root,floor,old,new=self._ext_upgrade_setup()
-        before=self._ext_pair(root);after=("generations/0.1.0-cccccccc",before[0])
+        before=self._ext_pair(root);after=("generations/0.1.0-cccccccc-12",before[0])
         entry=self.prefix/"bin/codex-ext";alias=self.prefix/"bin/cdx"
         alias_id=alias.lstat().st_ino
         intent=root/".selection-intent.json"
@@ -1342,7 +1342,7 @@ if fault=='hold-owner':
         release,run,recover,helper,root,floor=self._ext_pair_fixture()
         new=release(10,"a")
         entry=self.prefix/"bin/codex-ext";alias=self.prefix/"bin/cdx"
-        after=("generations/0.1.0-aaaaaaaa",None)
+        after=("generations/0.1.0-aaaaaaaa-10",None)
         for index,fault in enumerate(faults):
             with self.subTest(fault=fault):
                 # Fresh genuinely creator-owned namespace for each trial.
@@ -1433,12 +1433,12 @@ if fault=='hold-owner':
         try:refuse("different creator root lock")
         finally:canonical.unlink();old.rename(canonical)
         x=recover();self.assertEqual(x.returncode,0,x.stderr)
-        self._ext_assert_complete(root,floor,("generations/0.1.0-aaaaaaaa",None),new,10)
+        self._ext_assert_complete(root,floor,("generations/0.1.0-aaaaaaaa-10",None),new,10)
 
     def _ext_pending_setup(self):
         import fcntl,json
         release,run,recover,helper,root,floor,old,new=self._ext_upgrade_setup()
-        before=self._ext_pair(root);after=("generations/0.1.0-cccccccc",before[0])
+        before=self._ext_pair(root);after=("generations/0.1.0-cccccccc-12",before[0])
         entry=self.prefix/"bin/codex-ext";alias=self.prefix/"bin/cdx"
         intent=root/".selection-intent.json"
         failed=run(fault="before-current");self.assertNotEqual(failed.returncode,0)
@@ -1460,7 +1460,7 @@ if fault=='hold-owner':
          intent,raw,record,signed_release,exact_release,refuse)=self._ext_pending_setup()
         refuse("direct helper without installer owner",lambda:helper("recover-ext-selection"))
         refuse("arbitrary offline rollback",lambda:helper("select-offline","--previous"))
-        refuse("arbitrary offline target",lambda:helper("select-offline","0.1.0-cccccccc"))
+        refuse("arbitrary offline target",lambda:helper("select-offline","0.1.0-cccccccc-12"))
         refuse("recovery with caller target",lambda:recover(extra=("--version","0.1.0")))
         refuse("Stage1 recovery combined",lambda:recover(extra=("--recover",)))
         remote=self.root/"ext-recovery-without-helper.sh";shutil.copyfile(INSTALL,remote)
@@ -1600,7 +1600,7 @@ if fault=='hold-owner':
         candidate=release(12,"b")
         saved={p.name:p.read_bytes() for p in (self.root/"release-s13/codex-ext").iterdir() if p.is_file()}
         pending=floor.parent/".codex-ext.admission"
-        final=root/"generations/0.1.0-bbbbbbbb"
+        final=root/"generations/0.1.0-bbbbbbbb-12"
         r=run(fault="floor-write");self.assertNotEqual(r.returncode,0);self.assertIn("injected floor write failure",r.stderr)
         self.assertTrue((pending/"signed/codex-ext-aarch64-linux-android.tar.gz").is_file())
         self.assertEqual(floor.read_text(),"10\n");self.assertFalse(final.exists())
@@ -1616,7 +1616,7 @@ if fault=='hold-owner':
         self.assertEqual((os.readlink(root/"current"),os.path.lexists(previous),entry.read_bytes()),before)
         r=run();self.assertEqual(r.returncode,0,r.stderr);self.assertFalse(pending.exists())
         self.assertEqual(entry.read_bytes(),candidate)
-        self.assertEqual(os.readlink(root/"current"),"generations/0.1.0-bbbbbbbb")
+        self.assertEqual(os.readlink(root/"current"),"generations/0.1.0-bbbbbbbb-12")
         self.assertEqual(os.readlink(previous),before[0])
         self.assertEqual(floor.read_text(),"12\n")
         self.assertTrue((final/"signed/codex-ext-aarch64-linux-android.tar.gz").is_file())
@@ -1638,19 +1638,19 @@ if fault=='hold-owner':
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             r=run();self.assertNotEqual(r.returncode,0);self.assertIn("another activation",r.stderr)
             self.assertEqual((os.readlink(root/"current"),entry.read_bytes(),floor.read_bytes()),before)
-        self.assertFalse((root/"generations/0.1.0-bbbbbbbb").exists())
+        self.assertFalse((root/"generations/0.1.0-bbbbbbbb-12").exists())
         # Missing authenticated identity at an already durable sequence.
         floor.write_text("12\n")
         r=run();self.assertNotEqual(r.returncode,0);self.assertIn("missing equal-sequence",r.stderr)
         self.assertEqual((os.readlink(root/"current"),entry.read_bytes()),before[:2])
-        self.assertFalse((root/"generations/0.1.0-bbbbbbbb").exists())
+        self.assertFalse((root/"generations/0.1.0-bbbbbbbb-12").exists())
 
     def test_public_inventory_requires_canonical_floor_and_retained_archive(self):
         release, run, root, floor = self._s13_release_fixture()
         old = release(10, "a")
         r = run()
         self.assertEqual(r.returncode, 0, r.stderr)
-        current = root / "generations/0.1.0-aaaaaaaa"
+        current = root / "generations/0.1.0-aaaaaaaa-10"
         archive = current / "signed/codex-ext-aarch64-linux-android.tar.gz"
         saved = archive.read_bytes()
         entry = self.prefix / "bin/codex-ext"
@@ -1665,7 +1665,7 @@ if fault=='hold-owner':
                 result = run()
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertEqual((os.readlink(root / "current"), entry.read_bytes()), before)
-                self.assertFalse((root / "generations/0.1.0-bbbbbbbb").exists())
+                self.assertFalse((root / "generations/0.1.0-bbbbbbbb-12").exists())
                 self.assertEqual(floor.read_text(), "9\n" if fault == "regressed-floor" else "10\n")
                 if fault == "missing-archive":
                     self.assertFalse(archive.exists())
@@ -1694,7 +1694,7 @@ if fault=='hold-owner':
         self.assertEqual(floor.read_text(),"10\n")
         self.assertFalse(os.path.lexists(root/"current"))
         self.assertFalse((self.prefix/"bin/codex-ext").exists())
-        self.assertTrue((root/"generations/0.1.0-aaaaaaaa").is_dir())
+        self.assertTrue((root/"generations/0.1.0-aaaaaaaa-10").is_dir())
 
     def test_s13_tunnel_remote_verified_helper_and_watched_no_services(self):
         release,run,root,floor=self._s13_release_fixture("tunnel-client")
@@ -1702,7 +1702,7 @@ if fault=='hold-owner':
         remote=self.root/"remote-install.sh";shutil.copyfile(INSTALL,remote)
         r=run(installer=remote);self.assertEqual(r.returncode,0,r.stderr)
         before=os.readlink(root/"current")
-        self.assertEqual(before,"generations/v1.0.0-aaaaaaaa")
+        self.assertEqual(before,"generations/v1.0.0-aaaaaaaa-10")
         helper=root/"current/scripts/runit_service.py"
         # Actual signed worker admission and canonical UDS companion
         # enrollment; no native watcher in this particular fixture.
@@ -1741,7 +1741,7 @@ if fault=='hold-owner':
         self.assertEqual((service/"run").read_bytes(),run_script)
         self.assertEqual((service/"down").stat().st_ino,mark)
         self.assertEqual(floor.read_text(),"12\n")
-        self.assertTrue((root/"generations/v1.0.0-bbbbbbbb").is_dir())
+        self.assertTrue((root/"generations/v1.0.0-bbbbbbbb-12").is_dir())
 
     @unittest.skipUnless(all(shutil.which(n) for n in ("clang","runsv","sv","svlogd")),
                          "actual local compiler and native runit required")
@@ -2001,7 +2001,7 @@ if fault=='hold-owner':
             denied=run()
             self.assertNotEqual(denied.returncode,0,denied.stdout)
             self.assertEqual(floor.read_text(),"10\n")
-            self.assertFalse((root/"generations/0.1.0-bbbbbbbb").exists())
+            self.assertFalse((root/"generations/0.1.0-bbbbbbbb-11").exists())
             unchanged()
         finally:
             saved.rename(member_cfg)
@@ -2009,7 +2009,7 @@ if fault=='hold-owner':
         self.assertEqual(actual.returncode,0,actual.stderr)
         self.assertIn("selection pending",actual.stdout)
         self.assertEqual(floor.read_text(),"11\n")
-        self.assertTrue((root/"generations/0.1.0-bbbbbbbb").is_dir())
+        self.assertTrue((root/"generations/0.1.0-bbbbbbbb-11").is_dir())
         unchanged()
         print("actual signed canonical installer: all 3 Provider members, active exact noop, stopped companion pending, missing config preeffect refusal, higher stage-only",flush=True)
 
@@ -2099,9 +2099,7 @@ shutil.copyfile(source, out)
 
         def assert_installed(binary):
             component, seq, _ = components[binary]
-            version = ("v0.0.22" if binary == "tunnel-client" else "0.1.0") + "-bbbbbbbb"
-            if binary.endswith("-mcp"):
-                version += "-8"
+            version = ("v0.0.22" if binary == "tunnel-client" else "0.1.0") + f"-bbbbbbbb-{seq}"
             root = self.home / ".local/lib/codex" / component
             self.assertEqual(os.readlink(root / "current"), "generations/" + version)
             self.assertFalse(os.path.lexists(root / "previous"))
@@ -2174,19 +2172,69 @@ shutil.copyfile(source, out)
     def test_component_only_each_signed_subject_and_unrelated_state(self):
         import fcntl
         import json
+        import runpy
         import sys
         rel, priv, components, _, run, _, no_services = self._gnu_signed_fixture()
         initial = run("--all")
         self.assertEqual(initial.returncode, 0, initial.stderr)
         wrapper = self._wrapper_snapshot()
         requests = self.root / "curl-requests"
-        for binary, (component, seq, extras) in components.items():
+        publisher = runpy.run_path(str(INSTALL.parent / ".github/scripts/publish_stage2_release.py"))["Stage2Publisher"]
+        pub = self.home / ".local/lib/codex/wrapper/release-public-key.pem"
+        for binary, (component, seq, _) in components.items():
             with self.subTest(binary=binary):
                 seq += 1
-                commit = "b" * 40 if binary.endswith("-mcp") else "c" * 40
+                commit = "b" * 40
                 archive = binary + "-aarch64-linux-android.tar.gz"
-                self._build_signed_component_dir(rel / binary, binary, binary, archive, priv,
-                                                 seq, commit, extras, producer_root=True)
+                release = rel / binary
+                old_assets = {p.name:p.read_bytes() for p in release.iterdir() if p.is_file()}
+                assets = dict(old_assets)
+                mutations = []
+
+                def fake_gh(argv):
+                    def ok(stdout=""):
+                        return subprocess.CompletedProcess(argv, 0, stdout, "")
+                    if argv[:2] == ["gh", "api"]:
+                        if "git/ref/tags/" in argv[2]:
+                            return ok(json.dumps({"object":{"type":"commit","sha":commit}}))
+                        if "releases/tags/" in argv[2]:
+                            return ok(json.dumps({"id":123,"tag_name":binary,"assets":[
+                                {"name":n,"id":i+100,"size":len(data),
+                                 "digest":"sha256:"+hashlib.sha256(data).hexdigest()}
+                                for i,(n,data) in enumerate(sorted(assets.items()))]}))
+                    if argv[:3] == ["gh", "release", "download"]:
+                        name = argv[argv.index("--pattern")+1]
+                        (Path(argv[argv.index("--dir")+1]) / name).write_bytes(assets[name])
+                        return ok()
+                    if argv[:3] == ["gh", "release", "upload"]:
+                        mutations.append("upload")
+                        for token in argv[4:]:
+                            if token.startswith("--"):
+                                break
+                            path = Path(token)
+                            assets[path.name] = path.read_bytes()
+                        return ok()
+                    if argv[:3] == ["gh", "release", "edit"]:
+                        mutations.append("edit")
+                        return ok()
+                    # No tag movement for identical source; no actual network.
+                    raise AssertionError(argv)
+
+                with tempfile.TemporaryDirectory(prefix="same-source-publisher-", dir=self.root) as tmp:
+                    dist = Path(tmp)
+                    for name in (archive, archive + ".sha256"):
+                        (dist / name).write_bytes(old_assets[name])
+                    publisher(repo="fixture/fixture", tag=binary, component=binary,
+                              source_sha=commit, dist=dist, tarballs=[archive],
+                              title="Fixture", notes="Same source, next sequence",
+                              sequence=seq, signing_key=priv, public_key=pub,
+                              runner=fake_gh).publish()
+                self.assertEqual(mutations, ["upload", "edit"])
+                self.assertEqual(assets[archive], old_assets[archive])
+                self.assertEqual(assets[archive + ".sha256"], old_assets[archive + ".sha256"])
+                self.assertNotEqual(assets["SHA256SUMS"], old_assets["SHA256SUMS"])
+                for name, data in assets.items():
+                    (release / name).write_bytes(data)
                 root = self.home / ".local/lib/codex" / component
                 old = os.readlink(root / "current")
                 floors = self.home / ".local/share/codex/components"
@@ -2217,8 +2265,8 @@ shutil.copyfile(source, out)
                 selected = os.readlink(root / "current")
                 self.assertNotEqual(selected, old)
                 self.assertEqual(os.readlink(root / "previous"), old)
-                if binary.endswith("-mcp"):
-                    self.assertTrue(selected.endswith(f"-{seq}"))
+                version = "v0.0.22" if binary == "tunnel-client" else "0.1.0"
+                self.assertEqual(selected, f"generations/{version}-{commit[:8]}-{seq}")
                 service = "termux-shell-tunnel" if binary == "tunnel-client" else binary
                 cli = [sys.executable, str(INSTALL.parent / "scripts/runit_service.py"),
                        "--home", str(self.home), "--prefix", str(self.prefix), "--component", component,
@@ -2235,6 +2283,24 @@ shutil.copyfile(source, out)
                 retry = self._component_only(binary)
                 self.assertEqual(retry.returncode, 0, retry.stderr)
                 self.assertEqual(os.readlink(root / "current"), selected)
+                self.assertEqual(os.readlink(root / "previous"), old)
+                self.assertEqual((floors / (binary + ".sequence")).read_text(), str(seq) + "\n")
+                admitted = self._gnu_component_snapshot(components)
+                # The valid prior signature is still an ordinary lower-sequence
+                # refusal, not authority to replace this generation or floor.
+                try:
+                    for name, data in old_assets.items():
+                        (release / name).write_bytes(data)
+                    refused = self._component_only(binary)
+                    self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                    self.assertIn("rollback rejected", refused.stdout + refused.stderr)
+                    self.assertEqual(self._gnu_component_snapshot(components), admitted)
+                finally:
+                    for name, data in assets.items():
+                        (release / name).write_bytes(data)
+                self.assertEqual(self._wrapper_snapshot(), wrapper)
+                self.assertEqual(other_state(), before)
+                print(f"same-source publisher -> installer {binary} sequence {seq}: selected, exact retry and lower floor refusal", flush=True)
                 if binary == "termux-shell-mcp":
                     rollback = subprocess.run([*cli, "select-offline", "--previous"],
                                               env=self.env, capture_output=True, text=True, timeout=30)
@@ -2427,7 +2493,7 @@ os.execv({sys.executable!r},[{sys.executable!r},*sys.argv[1:]])
         self.assertEqual(floor.read_text(), "12\n")
         self.assertTrue((floor.parent / ".codex-ext.admission").is_dir())
         self.assertEqual(os.readlink(root / "current"), previous)
-        self.assertFalse((root / "generations/0.1.0-bbbbbbbb").exists())
+        self.assertFalse((root / "generations/0.1.0-bbbbbbbb-12").exists())
         exact = self._component_only("codex-ext")
         self.assertEqual(exact.returncode, 0, exact.stderr)
         self.assertEqual((self.prefix / "bin/codex-ext").read_bytes(), expected)
@@ -2520,12 +2586,12 @@ os.execv({sys.executable!r},[{sys.executable!r},*sys.argv[1:]])
         result = run("--components", "tunnel-client,codex-ext")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         check("tunnel-client")
-        self.assertIn("codex-ext generation 0.1.0-bbbbbbbb (sequence 11); selection pending", result.stdout)
+        self.assertIn("codex-ext generation 0.1.0-bbbbbbbb-11 (sequence 11); selection pending", result.stdout)
         self.assertFalse(os.path.lexists(root / "current"))
         self.assertFalse(os.path.lexists(root / "previous"))
         self.assertFalse((self.prefix / "bin/codex-ext").exists())
         self.assertFalse(os.path.lexists(self.prefix / "bin/cdx"))
-        self.assertTrue((root / "generations/0.1.0-bbbbbbbb/signed/SHA256SUMS.sig").is_file())
+        self.assertTrue((root / "generations/0.1.0-bbbbbbbb-11/signed/SHA256SUMS.sig").is_file())
         self.assertEqual((self.home / ".local/share/codex/components/codex-ext.sequence").read_text(), "11\n")
         no_services()
 
@@ -2620,7 +2686,7 @@ os.execv({sys.executable!r},[{sys.executable!r},*sys.argv[1:]])
         )
         self.assertEqual(
             os.readlink(self.home / ".local/lib/codex/transport/tunnel-client/current"),
-            f"generations/v0.0.22-{commit_hex[:8]}",
+            f"generations/v0.0.22-{commit_hex[:8]}-5",
         )
 
         # The selected component is staged and advances its own floor even when

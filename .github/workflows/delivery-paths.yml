@@ -3,10 +3,8 @@ name: Delivery dependency paths
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/**', '.github/scripts/check_delivery_paths.py', 'crates/**/Cargo.toml', 'mcp/**/Cargo.toml', 'providers/**/Cargo.toml', '*.md', '**/*.md', '.github/scripts/check_doc_links.py', '.github/scripts/test_check_doc_links.py', '.github/scripts/check_contract_identifiers.py']
   pull_request:
     branches: [main]
-    paths: ['.github/workflows/**', '.github/scripts/check_delivery_paths.py', 'crates/**/Cargo.toml', 'mcp/**/Cargo.toml', 'providers/**/Cargo.toml', '*.md', '**/*.md', '.github/scripts/check_doc_links.py', '.github/scripts/test_check_doc_links.py', '.github/scripts/check_contract_identifiers.py']
 
 permissions:
   contents: read

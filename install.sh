@@ -1423,10 +1423,7 @@ prepare_signed_component() {
       *) ic_ver=$ic_parsed_ver ;;
     esac
   fi
-  ic_gen="${ic_ver}-${ic_cmt8}"
-  case $ic_tag in
-    termux-shell-mcp|termux-codex-mcp|termux-chatgpt-mcp) ic_gen="$ic_gen-$ic_seq" ;;
-  esac
+  ic_gen="${ic_ver}-${ic_cmt8}-${ic_seq}"
   ic_root="$HOME/.local/lib/codex/$ic_comp"
   ic_source="$ic_work/candidate"
   mkdir -m 0700 "$ic_source" "$ic_source/signed"

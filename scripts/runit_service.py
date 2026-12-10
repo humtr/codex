@@ -421,7 +421,7 @@ def artifact_identity(home: Path, root: Path, component: str, binary: str) -> di
     if component == "transport/tunnel-client":
         build = json.loads((root / "build.json").read_text())
         version = validate_token(build.get("upstream_version", build.get("version", "")), VER_RE, "version")
-    generation = f"{version}-{commit[:8]}" + (f"-{seq}" if component.startswith("mcp/") else "")
+    generation = f"{version}-{commit[:8]}-{seq}"
     validate_token(generation, VER_RE, "generation")
     return {"sequence": seq, "generation": generation, "commit": commit,
             "manifest": manifest["manifest"], "signature": manifest["signature"],
