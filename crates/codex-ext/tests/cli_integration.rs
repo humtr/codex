@@ -429,6 +429,141 @@ fn queued_handoff_survives_the_tui_exiting_before_the_launcher_reads_it() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn switch_preserves_live_window_or_quits_without_guessing_source() {
+    const STARTED_SOURCE: &str = "01940000-0000-7000-8000-000000000001";
+    const OTHER_DESTINATION: &str = "01940000-0000-7000-8000-000000000002";
+    for early_target in [true, false] {
+        for late_source in [false, true] {
+            if early_target && late_source {
+                continue;
+            }
+            for (start, destination) in [
+                (None, OTHER_DESTINATION),
+                (Some(STARTED_SOURCE), OTHER_DESTINATION),
+                (Some(STARTED_SOURCE), STARTED_SOURCE),
+            ] {
+                let root = temp_root("cdx-switch-authority");
+                let fake = root.join("codex");
+                let trace = root.join("trace");
+                let ready = root.join("ready");
+                let finished = root.join("exit");
+                let terminated = root.join("terminated");
+                let unavailable = if late_source {
+                    // Simulate a source control directory unavailable only
+                    // after the fake TUI is retired; no daemon is contacted.
+                    let home = root.join(".codex");
+                    fs::create_dir(&home).unwrap();
+                    home.join("app-server-control")
+                } else {
+                    root.join(".local/share/codex/manager/profiles/fixture/profile.meta")
+                };
+                fs::write(
+                    &fake,
+                    format!(
+                        r#"#!/bin/sh
+printf '%s|%s\n' "${{CODEX_HOME:-DEFAULT}}" "$*" >> '{trace}'
+if [ -f '{ready}' ]; then exit 39; fi
+trap 'printf "fixture unavailable\n" > "{unavailable}"; : > "{terminated}"; exit 0' TERM
+: > '{ready}'
+for i in $(seq 120); do [ -f '{finished}' ] && exit 0; sleep 0.05; done
+exit 40
+"#,
+                        trace = trace.display(),
+                        ready = ready.display(),
+                        finished = finished.display(),
+                        terminated = terminated.display(),
+                        unavailable = unavailable.display(),
+                    ),
+                )
+                .unwrap();
+                fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+                let command = || {
+                    let mut cmd = Command::new(ext_bin());
+                    cmd.env("HOME", &root)
+                        .env("PREFIX", root.join("usr"))
+                        .env("TMPDIR", &root)
+                        .env("CODEX_EXT_CODEX_BIN", &fake)
+                        .env_remove("CODEX_HOME")
+                        .env_remove("CODEX_THREAD_ID")
+                        .current_dir(&root);
+                    cmd
+                };
+                assert!(command()
+                    .args(["profile", "create", "fixture"])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+                let args = match start {
+                    Some(id) => vec!["resume", id],
+                    None => vec!["ordinary one-shot fixture"],
+                };
+                let mut launcher = command()
+                    .args(&args)
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let pid = launcher.id();
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while !ready.exists() && std::time::Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(ready.exists(), "fixture launched");
+                if early_target {
+                    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) }, 0);
+                }
+                let request = command()
+                    .args(["use", "fixture", destination, "--session", &pid.to_string()])
+                    .output();
+                if early_target {
+                    let write_result = fs::write(&unavailable, "fixture unavailable\n");
+                    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) }, 0);
+                    write_result.unwrap();
+                }
+                let request = request.unwrap();
+                assert!(request.status.success(), "{request:?}");
+                if early_target {
+                    let handoff = root
+                        .join(".local/state/codex/ext/handoff")
+                        .join(format!("{pid}.json"));
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    while (handoff.exists() || handoff.with_extension("claimed").exists())
+                        && std::time::Instant::now() < deadline
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(launcher.try_wait().unwrap().is_none());
+                    fs::write(&finished, "").unwrap();
+                }
+                let result = launcher.wait_with_output().unwrap();
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                assert!(
+                    stderr.contains(if late_source {
+                        "cannot verify daemon state"
+                    } else {
+                        "unrecognized or mismatched profile metadata"
+                    }),
+                    "{stderr}"
+                );
+                assert_eq!(
+                    fs::read_to_string(trace).unwrap(),
+                    format!("DEFAULT|{}\n", args.join(" "))
+                );
+                if early_target {
+                    assert!(!terminated.exists());
+                    assert!(result.status.success(), "{stderr}");
+                } else {
+                    assert!(terminated.exists());
+                    assert_eq!(result.status.code(), Some(2), "{stderr}");
+                    assert!(stderr.contains("no session relaunched"), "{stderr}");
+                }
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+}
+
 fn exercise_deferred_handoff(args: &[&str], expected_codex_args: &str, expected_ack: &str) {
     let root = temp_root("cdx-busy");
     let work = root.join("work");
@@ -545,6 +680,16 @@ fn exercise_deferred_handoff(args: &[&str], expected_codex_args: &str, expected_
 
     let trace = root.join("trace.log");
     let fake_codex = make_fake_codex(&root, &trace);
+    let fake_body = fs::read_to_string(&fake_codex).unwrap();
+    let handoff_body = fake_body.replacen(
+        "if [ \"$1\" = 'app-server' ]; then",
+        "if [ \"$*\" = 'app-server daemon stop' ]; then \
+         rm -f \"$CODEX_HOME/app-server-control/app-server-control.sock\"; fi\n\
+         if [ \"$1\" = 'app-server' ]; then",
+        1,
+    );
+    assert_ne!(fake_body, handoff_body);
+    fs::write(&fake_codex, handoff_body).unwrap();
     fs::write(codex_home.join("chatgpt.config.toml"), "# fixture\n").unwrap();
     Command::new(ext_bin())
         .args(["profile", "create", "szob"])
@@ -639,6 +784,87 @@ fn exercise_deferred_handoff(args: &[&str], expected_codex_args: &str, expected_
         "{actual}"
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn chat_attach_refuses_a_newly_pending_binding_before_contacting_the_daemon() {
+    let root = temp_root("cdx-chat-pending");
+    let state = root.join("fixture-state");
+    fs::create_dir(&state).unwrap();
+    let token = state.join("control.token");
+    fs::write(&token, "synthetic-control-fixture-not-a-real-key").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let server = thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        for (limit, core, pending) in [
+            (5, Value::Null, Value::Null),
+            (1, json!("fixture-thread"), json!("fixture-pending")),
+        ] {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("fixture HTTP accept: {e}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(
+                line.trim_end(),
+                format!("GET /control/chats/test-chat?limit={limit} HTTP/1.1")
+            );
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line.trim_end().is_empty() {
+                    break;
+                }
+            }
+            let body = json!({
+                "state": "ok",
+                "binding": {"account":"fixture","core":core,"pending_lane":pending}
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        }
+    });
+
+    let trace = root.join("unexpected-codex-exec");
+    let fake = make_fake_codex(&root, &trace);
+    let output = Command::new(ext_bin())
+        .args(["chat", "test-chat", "--no-launch"])
+        .env("HOME", &root)
+        .env("PREFIX", root.join("usr"))
+        .env("TMPDIR", &root)
+        .env("CHATGPT_PROVIDER_URL", endpoint)
+        .env("CHATGPT_PROVIDER_STATE_DIR", state)
+        .env("CODEX_EXT_CODEX_BIN", fake)
+        .env_remove("CODEX_HOME")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unresolved pending lane"));
+    assert!(!trace.exists());
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

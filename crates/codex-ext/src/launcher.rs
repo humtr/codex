@@ -1,7 +1,5 @@
 use crate::paths::{now_millis, proc_start_ticks, ExtPaths};
-use crate::profiles::{
-    apply_profile_env, effective_current_profile, resolve_profile, ProfileTarget,
-};
+use crate::profiles::{apply_profile_env, resolve_current_target, resolve_profile, ProfileTarget};
 #[cfg(test)]
 use crate::session::SessionRecord;
 use crate::session::{
@@ -10,7 +8,8 @@ use crate::session::{
     remove_session_file, take_handoff_ticket, HandoffTicket, SessionMatch,
 };
 use codex_daemon_client::{
-    daemon_stop_via_cli, wait_writer_lock_released, DaemonClient, DaemonError, ThreadSummary,
+    daemon_stop_via_cli, discover_control_socket, wait_writer_lock_released, DaemonClient,
+    DaemonError, ThreadSummary,
 };
 use std::env;
 use std::ffi::OsString;
@@ -263,6 +262,40 @@ fn wait_until_daemon_idle(
     }
 }
 
+fn stop_switch_source(paths: &ExtPaths, source: &ProfileTarget) -> Result<(), String> {
+    let home = source.codex_home(paths);
+    let shared = source.shared_home_opt(paths);
+    daemon_stop_via_cli(&paths.codex_bin, &home, shared).map_err(|_| {
+        format!(
+            "source profile '{}' did not acknowledge daemon stop",
+            source.name()
+        )
+    })?;
+    // The official version RPC itself requires the control socket. After a
+    // successful stop, require absence of the exact source endpoint instead.
+    let stopped = match discover_control_socket(&home, &paths.tmpdir) {
+        Err(DaemonError::SocketNotFound(_)) => true,
+        Ok(socket) => matches!(
+            std::fs::metadata(socket.connect_path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound
+        ),
+        _ => false,
+    };
+    if !stopped {
+        return Err(format!(
+            "source profile '{}' control endpoint did not retire after daemon stop",
+            source.name()
+        ));
+    }
+    Ok(())
+}
+
+fn interrupted_switch_error(reason: &str) -> String {
+    format!(
+        "switch aborted after the original window closed: {reason}; no session relaunched. After resolving the error, reopen the original profile and select its saved conversation explicitly"
+    )
+}
+
 fn terminate_child_gracefully(child: &mut Child, timeout: Duration) {
     let pid = child.id() as libc::pid_t;
     unsafe {
@@ -378,7 +411,8 @@ pub fn run_launcher(
             paths,
             current_provider.as_deref(),
         );
-        cmd.args(&next_args);
+        // Launch arguments are one-shot; a failed handoff cannot resend them.
+        cmd.args(next_args);
         // SAFETY: signal() with SIG_DFL is async-signal-safe in pre_exec.
         unsafe {
             cmd.pre_exec(|| {
@@ -408,7 +442,9 @@ pub fn run_launcher(
                     take_valid_handoff_ticket(paths, my_pid, my_start_ticks, generation)
                 {
                     handoff = Some((ticket, now + Duration::from_secs(600)));
-                    check_at = now;
+                    // Let the switching command return before the last
+                    // non-effecting checks, not after those checks pass.
+                    check_at = now + Duration::from_millis(30);
                 } else if let Some(status) = exited {
                     remove_session_file(paths, my_pid)?;
                     return Ok(exit_status_to_code(status));
@@ -435,12 +471,10 @@ pub fn run_launcher(
                         Some(format!("cannot verify source daemon state: {err}"))
                     }
                 };
-                let blocked = blocked.or_else(|| {
-                    if ticket.kind == "provider" {
-                        validate_provider_name(paths, &ticket.target).err()
-                    } else {
-                        None
-                    }
+                let blocked = blocked.or_else(|| match ticket.kind.as_str() {
+                    "provider" => validate_provider_name(paths, &ticket.target).err(),
+                    "switch" => resolve_profile(paths, &ticket.target).err(),
+                    _ => Some("unrecognized handoff request".to_owned()),
                 });
                 if let Some(reason) = blocked {
                     eprintln!("codex-ext: switch aborted: {reason}");
@@ -456,8 +490,6 @@ pub fn run_launcher(
 
         let (ticket, _) = handoff.expect("handoff admitted by the launcher loop");
 
-        // Brief grace so the daemon-spawned `!cdx` child finishes returning exit 0 cleanly.
-        std::thread::sleep(Duration::from_millis(30));
         if exited.is_none() {
             terminate_child_gracefully(&mut child, Duration::from_secs(3));
         }
@@ -465,77 +497,60 @@ pub fn run_launcher(
 
         match ticket.kind.as_str() {
             "switch" => {
-                let new_target = match resolve_profile(paths, &ticket.target) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        eprintln!("codex-ext: switch aborted: {err}");
-                        next_args = Vec::new();
-                        continue;
-                    }
-                };
+                let new_target = resolve_profile(paths, &ticket.target)
+                    .map_err(|err| interrupted_switch_error(&err))?;
                 let old_home = current_target.codex_home(paths);
-                let (daemon_running, busy, auto_tid, auto_prov) = match inspect_daemon_for_switch(
-                    paths, &old_home, &cwd, None,
-                ) {
-                    DaemonProbe::NotRunning => (false, Vec::new(), None, None),
-                    DaemonProbe::Ready {
-                        busy,
-                        auto_thread_id,
-                        auto_thread_provider,
-                    } => (true, busy, auto_thread_id, auto_thread_provider),
-                    DaemonProbe::Error(err) => {
-                        eprintln!(
-                                "codex-ext: switch aborted: cannot verify daemon state ({err}). Reopening profile '{}'.",
-                                current_target.name()
-                            );
-                        next_args = Vec::new();
-                        continue;
-                    }
-                };
+                let (daemon_running, busy, auto_tid, auto_prov) =
+                    match inspect_daemon_for_switch(paths, &old_home, &cwd, None) {
+                        DaemonProbe::NotRunning => (false, Vec::new(), None, None),
+                        DaemonProbe::Ready {
+                            busy,
+                            auto_thread_id,
+                            auto_thread_provider,
+                        } => (true, busy, auto_thread_id, auto_thread_provider),
+                        DaemonProbe::Error(err) => {
+                            return Err(interrupted_switch_error(&format!(
+                                "cannot verify daemon state ({err})"
+                            )));
+                        }
+                    };
                 let allow_auto_tid = current_provider.is_none()
                     && is_openai_compatible_provider(auto_prov.as_deref());
-                let tid = ticket
-                    .thread_id
-                    .or(if allow_auto_tid { auto_tid } else { None });
+                let tid = ticket.thread_id.as_deref().or(if allow_auto_tid {
+                    auto_tid.as_deref()
+                } else {
+                    None
+                });
                 if !busy.is_empty() {
-                    eprintln!(
-                        "codex-ext: switch aborted: {} active conversations on '{}'. Reopening the original profile.",
+                    return Err(interrupted_switch_error(&format!(
+                        "{} active conversations on '{}'",
                         busy.len(),
-                        current_target.name(),
-                    );
-                    next_args = match tid {
-                        Some(ref id) => vec![OsString::from("resume"), OsString::from(id)],
-                        None => Vec::new(),
-                    };
-                    continue;
+                        current_target.name()
+                    )));
                 }
 
                 if daemon_running && current_target != new_target {
-                    let _ = daemon_stop_via_cli(
-                        &paths.codex_bin,
-                        &old_home,
-                        current_target.shared_home_opt(paths),
-                    );
+                    if let Err(err) = stop_switch_source(paths, &current_target) {
+                        // Outcome is uncertain; never start a destination or
+                        // restart the source to infer whether stop took effect.
+                        return Err(format!(
+                            "switch stopped before launching the destination: {err}; no session relaunched. Verify the source daemon state before retrying"
+                        ));
+                    }
                 }
-                if let Some(ref id) = tid {
+                if let Some(id) = tid {
                     match wait_writer_lock_released(&paths.shared_home, id, Duration::from_secs(3))
                     {
                         Ok(true) => {}
                         Ok(false) => {
-                            eprintln!(
-                                "codex-ext: switch aborted: writer lock for {id} is still held after 3s. Trying to resume {id} on '{}'.",
-                                current_target.name()
-                            );
-                            next_args = vec![OsString::from("resume"), OsString::from(id)];
-                            continue;
+                            return Err(interrupted_switch_error(&format!(
+                                "writer lock for {id} is still held after 3s"
+                            )));
                         }
                         Err(err) => {
-                            eprintln!(
-                                "codex-ext: switch aborted: cannot verify writer lock for {id}: {err}. Trying to resume {id} on '{}'.",
-                                current_target.name()
-                            );
-                            next_args = vec![OsString::from("resume"), OsString::from(id)];
-                            continue;
+                            return Err(interrupted_switch_error(&format!(
+                                "cannot verify writer lock for {id}: {err}"
+                            )));
                         }
                     }
                 }
@@ -680,8 +695,7 @@ pub fn run_switch_command(
     }
 
     // Standalone shell `cdx use <acct> [<tid>]`: check old daemon before launching.
-    let current_name = effective_current_profile(paths)?;
-    let current_target = resolve_profile(paths, &current_name).unwrap_or(ProfileTarget::Default);
+    let current_target = resolve_current_target(paths)?;
     let old_home = current_target.codex_home(paths);
     let (daemon_running, busy, auto_tid, auto_prov) =
         match inspect_daemon_for_switch(paths, &old_home, &cwd, None) {
@@ -759,11 +773,7 @@ pub fn run_switch_command(
     }
 
     if daemon_running && current_target != target {
-        let _ = daemon_stop_via_cli(
-            &paths.codex_bin,
-            &old_home,
-            current_target.shared_home_opt(paths),
-        );
+        stop_switch_source(paths, &current_target)?;
     }
     if let Some(ref id) = resolved_tid {
         match wait_writer_lock_released(&paths.shared_home, id, Duration::from_secs(3)) {
