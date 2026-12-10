@@ -632,8 +632,10 @@ recover_install_lock() {
       recovered_component=$(record_value component "$install_lock/transaction")
       case $recovered_component in ''|*[!a-z0-9-]*) fail 'invalid component transaction target' ;; esac
       case " $ALL_COMPONENTS " in *" $recovered_component "*) ;; *) fail 'unknown component transaction target' ;; esac
-      [ "$(cat "$install_lock/transaction")" = "$(printf 'format=codex-install\nphase=%s\ncomponent=%s\n' "$recovered_phase" "$recovered_component")" ] &&
-        [ "$(wc -l < "$install_lock/transaction")" -eq 3 ] || fail 'invalid component transaction receipt'
+      if ! [ "$(cat "$install_lock/transaction")" = "$(printf 'format=codex-install\nphase=%s\ncomponent=%s\n' "$recovered_phase" "$recovered_component")" ] ||
+         ! [ "$(wc -l < "$install_lock/transaction")" -eq 3 ]; then
+        fail 'invalid component transaction receipt'
+      fi
       if [ "$recovered_phase" = component-admitting ]; then
         updater_is_quiescent
       elif [ -e "$install_lock/updater" ] || [ -L "$install_lock/updater" ] ||
@@ -1397,8 +1399,10 @@ prepare_signed_component() {
   verify_sha256_file "$ic_tb" "$ic_sums" "$ic_asset"
   fetch_https "$ic_url/$ic_asset.sha256" "$ic_tb_sha" "$MAX_SHA256_BYTES"
   verify_sha256_file "$ic_tb" "$ic_tb_sha" "$ic_asset"
-  [ "$(wc -l < "$ic_tb_sha")" -eq 1 ] &&
-    [ "$(cat "$ic_tb_sha")" = "$(sha256_hex "$ic_tb")  $ic_asset" ] || fail 'noncanonical component archive sidecar'
+  if ! [ "$(wc -l < "$ic_tb_sha")" -eq 1 ] ||
+     ! [ "$(cat "$ic_tb_sha")" = "$(sha256_hex "$ic_tb")  $ic_asset" ]; then
+    fail 'noncanonical component archive sidecar'
+  fi
 
   unpack_release_archive "$ic_tb" "$ic_work/extract" "$ic_tar"
   require_regular_file "$ic_work/extract/bin/$ic_bin" "$ic_tag bin/$ic_bin"
