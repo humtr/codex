@@ -71,7 +71,7 @@ fn static_tools() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "codex_turn",
-            "Drive a Codex turn via official app-server daemon JSON-RPC: start (1-shot new thread + first turn when thread_id is omitted, or resume existing thread), steer an active turn, or interrupt an active turn. wait observes an exact original thread_id and turn_id until completion, approval/user input, or wait_ms; zero requests one snapshot. No call_id or intent. Use intent=fresh only for newly authorized effects. For uncertain delivery use intent=recovery with the exact original call_id and effect arguments; absence is UNKNOWN, never execution.",
+            "Drive a Codex turn via official app-server daemon JSON-RPC: start (1-shot new thread + first turn when thread_id is omitted, or resume existing thread), steer an active turn, or interrupt an active turn. wait observes an exact original thread_id and turn_id until completion, approval/user input, or wait_ms; zero requests one snapshot. Set status_only=true to omit all message reads. No call_id or intent. Use intent=fresh only for newly authorized effects. For uncertain delivery use intent=recovery with the exact original call_id and effect arguments; absence is UNKNOWN, never execution.",
             json!({
                 "type": "object",
                 "properties": {
@@ -88,13 +88,14 @@ fn static_tools() -> Vec<ToolDef> {
                     "approval_policy": { "type": "string", "enum": ["untrusted", "on-failure", "on-request", "never"] },
                     "expected_turn_id": { "type": "string", "description": "Optional active turn ID for steer (auto-resolved if omitted)" },
                     "turn_id": { "type": "string", "description": "Optional active turn ID for interrupt (auto-resolved if omitted)" },
-                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 120000, "description": "Bounded wait for turn settlement on start/steer (default 15000ms)" }
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 120000, "description": "Bounded wait for turn settlement on start/steer (default 15000ms)" },
+                    "status_only": { "type": "boolean", "description": "Wait only. Observe exact turn status and thread flags without requesting or returning message content." }
                 },
                 "required": ["action"],
                 "allOf": [{
                     "if":{"properties":{"action":{"const":"wait"}}},
                     "then":{"required":["thread_id","turn_id"],"not":{"anyOf":[{"required":["call_id"]},{"required":["intent"]}]}},
-                    "else":{"required":["call_id","intent"]}
+                    "else":{"required":["call_id","intent"],"not":{"required":["status_only"]}}
                 }],
                 "additionalProperties": false
             }),
@@ -1107,7 +1108,14 @@ impl CodexMcpServer {
         };
         if let Err(e) = check_allowed_keys(
             obj,
-            &["action", "profile", "thread_id", "turn_id", "wait_ms"],
+            &[
+                "action",
+                "profile",
+                "thread_id",
+                "turn_id",
+                "wait_ms",
+                "status_only",
+            ],
         ) {
             return reject_payload("codex_wait_arguments_invalid", e);
         }
@@ -1136,6 +1144,10 @@ impl CodexMcpServer {
         let wait_ms = match optional_bounded_u64(obj, "wait_ms", 0, MAX_WAIT_MS) {
             Ok(v) => v.unwrap_or(DEFAULT_WAIT_MS),
             Err(e) => return reject_payload("codex_wait_ms_invalid", e),
+        };
+        let status_only = match optional_bool(obj, "status_only") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => return reject_payload("codex_wait_arguments_invalid", e),
         };
         let started = Instant::now();
         let budget = Duration::from_millis(wait_ms);
@@ -1169,9 +1181,9 @@ impl CodexMcpServer {
             Err(e) => return err_payload("codex_daemon_unreachable", e.to_string()),
         };
         let result = if wait_ms == 0 {
-            observe::snapshot(&mut client, thread_id, turn_id)
+            observe::snapshot(&mut client, thread_id, turn_id, status_only)
         } else {
-            observe::wait(&mut client, thread_id, turn_id, deadline)
+            observe::wait(&mut client, thread_id, turn_id, deadline, status_only)
         };
         if wait_ms == 0 {
             client.close();
