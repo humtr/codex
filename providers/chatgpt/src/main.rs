@@ -14,6 +14,7 @@ mod control;
 mod driver;
 mod error;
 mod host;
+mod maintenance;
 mod presentation;
 mod responses;
 mod server;
@@ -428,6 +429,7 @@ mod tests {
         project_list_calls: std::sync::atomic::AtomicUsize,
         project_create_calls: std::sync::atomic::AtomicUsize,
         native_fixture_calls: std::sync::atomic::AtomicUsize,
+        test_hold: Option<Arc<tokio::sync::Semaphore>>,
     }
 
     impl MockDriver {
@@ -442,6 +444,7 @@ mod tests {
                 project_list_calls: std::sync::atomic::AtomicUsize::new(0),
                 project_create_calls: std::sync::atomic::AtomicUsize::new(0),
                 native_fixture_calls: std::sync::atomic::AtomicUsize::new(0),
+                test_hold: None,
             })
         }
 
@@ -456,6 +459,7 @@ mod tests {
                 project_list_calls: std::sync::atomic::AtomicUsize::new(0),
                 project_create_calls: std::sync::atomic::AtomicUsize::new(0),
                 native_fixture_calls: std::sync::atomic::AtomicUsize::new(0),
+                test_hold: None,
             })
         }
     }
@@ -614,6 +618,9 @@ mod tests {
             *self.last_send.lock().unwrap() = Some(p.clone());
             let reply = self.reply.clone();
             Box::pin(async move {
+                if let Some(hold) = &self.test_hold {
+                    hold.acquire().await.unwrap().forget();
+                }
                 if reply["test_deadline_identity"] == true {
                     return crate::driver::fixture_identity_at_delivery_deadline(
                         &p,
@@ -3356,6 +3363,7 @@ stream_max_retries = 0
             project_list_calls: std::sync::atomic::AtomicUsize::new(0),
             project_create_calls: std::sync::atomic::AtomicUsize::new(0),
             native_fixture_calls: std::sync::atomic::AtomicUsize::new(0),
+            test_hold: None,
         });
         let router = build_router(
             driver,
@@ -6279,12 +6287,328 @@ stream_max_retries = 0
         assert_eq!(err.status, StatusCode::CONFLICT);
     }
 
+    async fn maintenance_http(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let resp = oneshot(
+            app.clone(),
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 512 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn maintenance_profiles_fence_new_work_without_retroactive_cancellation() {
+        let mut owner = MockDriver::new(json!({"state":"settled","assistant_text":"owned-final",
+            "test_observation":{"state":"settled","lane_id":"exact-old","chat_id":"chat-old",
+                "project_id":null,"account_id":"acct-old","user_message_id":"user-old",
+                "parent_message_id":"parent-old","assistant_text":"original-not-replayed"}}));
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        Arc::get_mut(&mut owner).unwrap().test_hold = Some(hold.clone());
+        let driver_b = MockDriver::new(json!({"state":"settled","assistant_text":"B"}));
+        let driver_c = MockDriver::new(json!({"state":"settled","assistant_text":"C"}));
+        let make = |driver, tok: &str| {
+            build_router(
+                driver,
+                ProviderConfig::default().model,
+                ProviderConfig::default().history,
+                tok.into(),
+                Arc::new(RwLock::new(None)),
+            )
+        };
+        let a = make(owner.clone(), "a");
+        let b = make(driver_b.clone(), "b");
+        let c = make(driver_c.clone(), "c");
+        let status = "/control/admission";
+        let (http, opening) = maintenance_http(&a, "GET", status, "a", Value::Null).await;
+        assert_eq!(http, StatusCode::OK);
+        assert_eq!(opening["scope"], "this_provider_http");
+        assert_eq!(opening["apphost_external_quiescence"], "unverified");
+        assert_eq!(
+            maintenance_http(&a, "GET", status, "b", Value::Null)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let original = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                maintenance_http(
+                    &a,
+                    "POST",
+                    "/v1/responses",
+                    "a",
+                    json!({"input":"hello", "stream":false}),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while owner.last_send.lock().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let change = json!({"epoch":opening["admission"]["epoch"],"paused":true});
+        let (http, frozen) = maintenance_http(&a, "POST", status, "a", change.clone()).await;
+        assert_eq!(http, StatusCode::OK);
+        assert_eq!(frozen["admission"]["paused"], true);
+        assert_eq!(frozen["admission"]["active"], 1);
+        assert_eq!(frozen["bindings"]["pending_sends"], 1);
+        assert_eq!(
+            maintenance_http(&b, "POST", status, "b", change.clone())
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            maintenance_http(&a, "POST", status, "a", change).await.0,
+            StatusCode::CONFLICT
+        );
+        let (http, declined) = maintenance_http(
+            &a,
+            "POST",
+            "/control/send",
+            "a",
+            json!({"prompt":"never-dispatched","lane_id":"blocked-lane"}),
+        )
+        .await;
+        assert_eq!(http, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(declined["lane_id"], "blocked-lane");
+        assert_eq!(
+            crate::driver::parse_turn_outcome(&declined).unwrap(),
+            crate::driver::TurnOutcome::Rejected
+        );
+        assert_eq!(
+            maintenance_http(
+                &a,
+                "POST",
+                "/v1/responses",
+                "a",
+                json!({"input":"too late", "stream":false})
+            )
+            .await
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            maintenance_http(&a, "POST", "/control/host/restart", "a", Value::Null)
+                .await
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            maintenance_http(
+                &b,
+                "POST",
+                "/v1/responses",
+                "b",
+                json!({"input":"other profile", "stream":false})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            maintenance_http(&c, "GET", status, "c", Value::Null)
+                .await
+                .1["admission"]["paused"],
+            false
+        );
+        assert!(driver_b.last_send.lock().unwrap().is_some());
+        assert!(driver_c.last_send.lock().unwrap().is_none());
+        let (http, recovered) = maintenance_http(
+            &a,
+            "POST",
+            "/control/observe",
+            "a",
+            json!({"lane_id":"exact-old","chat_id":"chat-old","local_only":true,
+                "project_id":null,"account_id":"acct-old","user_message_id":"user-old",
+                "parent_message_id":"parent-old"}),
+        )
+        .await;
+        assert_eq!(http, StatusCode::OK);
+        assert_eq!(recovered["assistant_text"], "original-not-replayed");
+        assert_eq!(
+            owner.last_observe.lock().unwrap().as_ref().unwrap()["lane_id"],
+            "exact-old"
+        );
+        assert_ne!(
+            owner.last_send.lock().unwrap().as_ref().unwrap()["lane_id"],
+            "blocked-lane"
+        );
+
+        // Drop the original TCP client before its terminal delivery. The owner
+        // task (and its durable lease) must still be active until settlement.
+        original.abort();
+        assert!(original.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            maintenance_http(&a, "GET", status, "a", Value::Null)
+                .await
+                .1["admission"]["active"],
+            1
+        );
+        hold.add_permits(1);
+        let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = maintenance_http(&a, "GET", status, "a", Value::Null)
+                    .await
+                    .1;
+                if s["admission"]["active"] == 0 {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(terminal["admission"]["unproved_completion"], false);
+        assert_eq!(terminal["bindings"]["pending_sends"], 0);
+        let (http, reopened) = maintenance_http(
+            &a,
+            "POST",
+            status,
+            "a",
+            json!({"epoch":terminal["admission"]["epoch"],"paused":false}),
+        )
+        .await;
+        assert_eq!(http, StatusCode::OK);
+        assert_eq!(reopened["admission"]["paused"], false);
+        assert_ne!(
+            reopened["admission"]["epoch"],
+            terminal["admission"]["epoch"]
+        );
+    }
+
+    #[tokio::test]
+    async fn maintenance_unproved_native_outcome_preserves_reopened_binding() {
+        use crate::session::{PendingSend, ResponseThreadMap};
+        let dir =
+            env::temp_dir().join(format!("provship-state-{}", config::random_hex(8).unwrap()));
+        crate::config::ensure_private_dir(&dir).unwrap();
+        let first = Arc::new(ResponseThreadMap::open(&dir).unwrap());
+        let lease = first.lease("session:synthetic-original").unwrap();
+        lease
+            .mark_sending(PendingSend {
+                lane_id: "original".into(),
+                user_message_id: Some("user-first".into()),
+                ..PendingSend::default()
+            })
+            .unwrap();
+        drop(lease);
+        drop(first);
+        let bytes_path = std::fs::read_dir(dir.join("bindings"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let bytes = std::fs::read(&bytes_path).unwrap();
+        let mk = |store| {
+            let driver = MockDriver::new(json!({"state":"unknown","error":"synthetic_lost",
+                "test_observation":{"state":"unknown","lane_id":"original","executed":"unknown"}}));
+            let cfg = ProviderConfig::default();
+            build_router_with_threads(
+                driver,
+                cfg.model,
+                cfg.history,
+                cfg.mcp,
+                "test-local".into(),
+                Arc::new(RwLock::new(None)),
+                store,
+                None,
+                crate::stream::SSE_IDLE,
+            )
+        };
+        let operator = "/control/admission";
+        let app = mk(ResponseThreadMap::open(&dir).unwrap());
+        assert!(ResponseThreadMap::open(&dir).is_err());
+        let status = maintenance_http(&app, "GET", operator, "test-local", Value::Null)
+            .await
+            .1;
+        let held = maintenance_http(
+            &app,
+            "POST",
+            operator,
+            "test-local",
+            json!({"epoch":status["admission"]["epoch"],"paused":true}),
+        )
+        .await
+        .1;
+        assert_eq!(held["bindings"]["pending_sends"], 1);
+        assert_eq!(held["admission"]["active"], 0);
+        assert_eq!(held["mcp_receipt_quiescence"], "unverified");
+        let (_, unknown) = maintenance_http(
+            &app,
+            "POST",
+            "/control/observe",
+            "test-local",
+            json!({"lane_id":"original","local_only":true}),
+        )
+        .await;
+        assert_eq!(unknown["state"], "unknown");
+        assert_eq!(std::fs::read(&bytes_path).unwrap(), bytes);
+        // Simulate reopening the old persisted row under a replacement process.
+        drop(app);
+        let recovered_store = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match ResponseThreadMap::open(&dir) {
+                    Ok(threads) => break threads,
+                    Err(err)
+                        if err.code == "response_thread_map_open"
+                            && err.detail.contains("os error 11") =>
+                    {
+                        // Accepted HTTP connections release their original Router
+                        // clones asynchronously after the harness closes.
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Err(err) => panic!("unqualified persisted state: {err}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let second = mk(recovered_store);
+        let stale = maintenance_http(
+            &second,
+            "POST",
+            operator,
+            "test-local",
+            json!({"epoch":held["admission"]["epoch"],"paused":false}),
+        )
+        .await;
+        assert_eq!(stale.0, StatusCode::CONFLICT);
+        let current = maintenance_http(&second, "GET", operator, "test-local", Value::Null)
+            .await
+            .1;
+        assert_eq!(current["bindings"]["pending_sends"], 1);
+        assert_eq!(std::fs::read(&bytes_path).unwrap(), bytes);
+        drop(second);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     const CONTROL_LANE: &str = "fixture-control-lane";
     const CONTROL_ANCHOR: &str = "2d801d13-93e9-429a-8923-d8ee9a8295f1";
     const FOREIGN_ANCHOR: &str = "11111111-2222-4333-8444-555555555555";
 
     fn control_fixture_router(driver: Arc<MockDriver>) -> axum::Router {
         crate::control::control_router(crate::control::ControlState {
+            admission: Arc::new(crate::maintenance::Admission::default()),
             driver,
             token: Arc::from("tok-123"),
             threads: Arc::new(crate::responses::ResponseThreadMap::default()),
@@ -6370,6 +6694,7 @@ stream_max_retries = 0
     #[tokio::test]
     async fn control_send_validation_errors_report_executed_false() {
         let state = crate::control::ControlState {
+            admission: Arc::new(crate::maintenance::Admission::default()),
             driver: MockDriver::new(json!({"state": "ok"})),
             token: Arc::from("tok-123"),
             threads: Arc::new(crate::responses::ResponseThreadMap::default()),

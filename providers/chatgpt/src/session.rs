@@ -1001,6 +1001,33 @@ impl ResponseThreadMap {
         Ok(next)
     }
 
+    /// This owner's current persisted binding projection, not the MCP receipt
+    /// store, remote AppHost, or native generation inventory.
+    pub(crate) fn pending_counts(&self) -> Result<Value> {
+        let lock_error = || {
+            ProviderError::internal(
+                "response_thread_map_lock",
+                "binding snapshot is unavailable",
+            )
+        };
+        let entries = self.entries.lock().map_err(|_| lock_error())?;
+        let mut sending = 0;
+        let mut admitted = 0;
+        let mut project_creation = 0;
+        for (_, entry) in entries.iter() {
+            if let Some(pending) = &entry.sending {
+                sending += 1;
+                admitted += usize::from(pending.admitted);
+            }
+            project_creation += usize::from(entry.project_creation.is_some());
+        }
+        let corrupt = self.corrupt_hashes.lock().map_err(|_| lock_error())?.len();
+        Ok(
+            json!({"pending_sends":sending,"admitted_pending_sends":admitted,
+            "pending_project_creations":project_creation,"unclassified_rows":corrupt}),
+        )
+    }
+
     pub fn open(state_dir: &Path) -> Result<Self> {
         let open = || -> io::Result<Self> {
             let lock = OpenOptions::new()
