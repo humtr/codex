@@ -228,36 +228,29 @@ fn toml_val_to_json(val: &toml_edit::Value) -> Option<Value> {
     }
 }
 
-/// Extract `model_providers.chatgpt_desktop` and `model_catalog_json` from
-/// `$CODEX_HOME/chatgpt.config.toml` so `ThreadStartParams.config` can supply
-/// the provider definition when the running daemon's `modelProvider/list` does
-/// not include `chatgpt_desktop`.
-pub fn load_chatgpt_desktop_thread_config(codex_home: &Path) -> Result<Value, String> {
+fn read_chatgpt_profile(codex_home: &Path) -> Result<toml_edit::DocumentMut, String> {
     let cfg_path = codex_home.join("chatgpt.config.toml");
     let raw = fs::read_to_string(&cfg_path).map_err(|e| {
         format!(
-            "chatgpt_desktop provider not configured in daemon and {} could not be read: {e}",
+            "cannot read chatgpt launch/dispatch profile {}: {e}",
             cfg_path.display()
         )
     })?;
-    let doc: toml_edit::DocumentMut = raw
-        .parse()
-        .map_err(|e| format!("invalid TOML in {}: {e}", cfg_path.display()))?;
+    raw.parse()
+        .map_err(|e| format!("invalid TOML in {}: {e}", cfg_path.display()))
+}
+
+// When the daemon does not register this provider in its native config,
+// ThreadStartParams.config needs the standalone profile's provider definition.
+fn thread_config_from_profile(doc: &toml_edit::DocumentMut) -> Result<Value, String> {
     let provider_item = doc
         .get("model_providers")
         .and_then(|mp| mp.get("chatgpt_desktop"))
         .ok_or_else(|| {
-            format!(
-                "missing [model_providers.chatgpt_desktop] in {}",
-                cfg_path.display()
-            )
+            "missing [model_providers.chatgpt_desktop] in chatgpt.config.toml".to_owned()
         })?;
-    let provider_json = toml_item_to_json(provider_item).ok_or_else(|| {
-        format!(
-            "cannot serialize [model_providers.chatgpt_desktop] from {}",
-            cfg_path.display()
-        )
-    })?;
+    let provider_json = toml_item_to_json(provider_item)
+        .ok_or_else(|| "cannot serialize [model_providers.chatgpt_desktop]".to_owned())?;
     let mut cfg = Map::new();
     cfg.insert(
         "model_providers".to_owned(),
@@ -287,14 +280,54 @@ fn verify_response_route(url: Option<&str>, endpoint: &LoopbackEndpoint) -> Resu
     Ok(())
 }
 
+fn verify_launch_route(
+    doc: &toml_edit::DocumentMut,
+    native_default: Option<&str>,
+    native_default_locked: bool,
+    native_url: Option<&str>,
+    endpoint: &LoopbackEndpoint,
+) -> Result<(), String> {
+    // Only explicit profile leaves override the daemon's native base values.
+    // Do not parse config.toml or reconstruct Codex's configuration stack.
+    let selected = match doc.get("model_provider") {
+        Some(value) => value.as_str(),
+        None => native_default,
+    };
+    // A required native selection takes precedence even over an otherwise
+    // valid user overlay; a non-user-editable default cannot attest a switch.
+    if selected != Some("chatgpt_desktop") || (native_default_locked && native_default != selected)
+    {
+        return Err("cannot verify model_provider in the chatgpt launch profile".to_owned());
+    }
+    let mut item = doc.as_item();
+    for key in ["model_providers", "chatgpt_desktop", "base_url"] {
+        match item.get(key) {
+            Some(next) => item = next,
+            None if item.is_table_like() => return verify_response_route(native_url, endpoint),
+            None => return verify_response_route(None, endpoint),
+        }
+    }
+    verify_response_route(item.as_str(), endpoint)
+}
+
 fn resolve_dispatch_route(
     client: &mut DaemonClient,
     codex_home: &Path,
     endpoint: &LoopbackEndpoint,
+    for_launch: bool,
 ) -> Result<Option<Value>, String> {
     let listed = client
         .list_model_providers()
         .map_err(|_| "cannot verify model providers on the selected daemon".to_owned())?;
+    resolve_listed_route(&listed, codex_home, endpoint, for_launch)
+}
+
+fn resolve_listed_route(
+    listed: &Value,
+    codex_home: &Path,
+    endpoint: &LoopbackEndpoint,
+    for_launch: bool,
+) -> Result<Option<Value>, String> {
     let rows = listed
         .get("data")
         .or_else(|| listed.get("providers"))
@@ -305,14 +338,31 @@ fn resolve_dispatch_route(
             .or_else(|| row.get("id").and_then(Value::as_str))
             == Some("chatgpt_desktop")
     });
-    if let Some(provider) = providers.next() {
+    let listed_provider = providers.next();
+    let native_url = listed_provider.and_then(|row| row.get("baseUrl").and_then(Value::as_str));
+    if listed_provider.is_some() {
         if providers.next().is_some() {
             return Err("selected daemon reports ambiguous chatgpt_desktop providers".to_owned());
         }
-        verify_response_route(provider.get("baseUrl").and_then(Value::as_str), endpoint)?;
+        verify_response_route(native_url, endpoint)?;
+        if !for_launch {
+            return Ok(None);
+        }
+    }
+    let doc = read_chatgpt_profile(codex_home)?;
+    if for_launch {
+        verify_launch_route(
+            &doc,
+            listed.get("defaultProviderId").and_then(Value::as_str),
+            listed.get("canChangeDefault").and_then(Value::as_bool) == Some(false),
+            native_url,
+            endpoint,
+        )?;
+    }
+    if listed_provider.is_some() {
         return Ok(None);
     }
-    let config = load_chatgpt_desktop_thread_config(codex_home)?;
+    let config = thread_config_from_profile(&doc)?;
     verify_response_route(
         config["model_providers"]["chatgpt_desktop"]["base_url"].as_str(),
         endpoint,
@@ -356,23 +406,29 @@ fn verify_core_thread(
             codex_home.display()
         )
     })?;
-    let thread = raw.get("thread").unwrap_or(&raw);
+    verify_readback(&raw, thread_id)
+}
+
+fn verify_readback(raw: &Value, thread_id: &str) -> Result<(), String> {
+    let thread = raw.get("thread").unwrap_or(raw);
+    if thread.get("id").and_then(Value::as_str) != Some(thread_id) {
+        return Err("bound Core thread identity could not be confirmed".to_owned());
+    }
     let mp = thread
         .get("modelProvider")
         .or_else(|| thread.get("model_provider"))
         .and_then(Value::as_str);
-    if let Some(provider) = mp {
-        if provider != "chatgpt_desktop" {
-            return Err(format!(
-                "Core thread {thread_id} uses modelProvider '{provider}', not 'chatgpt_desktop'"
-            ));
-        }
+    if mp != Some("chatgpt_desktop") {
+        return Err(
+            "bound Core thread provider could not be confirmed as chatgpt_desktop".to_owned(),
+        );
     }
     Ok(())
 }
 
 fn resume_bound_chat(
     paths: &ExtPaths,
+    endpoint: &LoopbackEndpoint,
     chat_id: &str,
     core_thread_id: &str,
     binding: &Value,
@@ -380,6 +436,9 @@ fn resume_bound_chat(
 ) -> Result<i32, String> {
     let mut client = connect_daemon(&paths.shared_home, &paths.tmpdir)?;
     verify_core_thread(&mut client, core_thread_id, &paths.shared_home)?;
+    if !no_launch {
+        resolve_dispatch_route(&mut client, &paths.shared_home, endpoint, true)?;
+    }
     client.close();
     if no_launch {
         println!(
@@ -460,7 +519,7 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     verify_binding_attachable(binding, chat_id)?;
 
     if let Some(existing_core) = binding["core"].as_str().filter(|s| !s.is_empty()) {
-        return resume_bound_chat(paths, chat_id, existing_core, binding, no_launch);
+        return resume_bound_chat(paths, &endpoint, chat_id, existing_core, binding, no_launch);
     }
 
     let account = binding["account"].as_str().unwrap_or("default");
@@ -474,7 +533,7 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
         return Err(format!("chat {chat_id} account changed during attach"));
     }
     if let Some(existing_core) = binding["core"].as_str().filter(|s| !s.is_empty()) {
-        return resume_bound_chat(paths, chat_id, existing_core, binding, no_launch);
+        return resume_bound_chat(paths, &endpoint, chat_id, existing_core, binding, no_launch);
     }
 
     let first_prompt = prompt
@@ -487,7 +546,7 @@ pub fn run_chat_cli(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
         })?;
 
     let mut client = connect_daemon(&codex_home, &paths.tmpdir)?;
-    let extra_config = resolve_dispatch_route(&mut client, &codex_home, &endpoint)?;
+    let extra_config = resolve_dispatch_route(&mut client, &codex_home, &endpoint, !no_launch)?;
     let cwd = env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| codex_home.display().to_string());
@@ -597,6 +656,107 @@ mod tests {
     }
 
     #[test]
+    fn launch_checks_the_selected_profile_even_when_the_daemon_lists_the_provider() {
+        let dir = env::temp_dir().join(format!("cdx-attach-profile-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let endpoint = parse_loopback_base_url("http://127.0.0.1:4319").unwrap();
+        let listed =
+            json!({"data":[{"id":"chatgpt_desktop","baseUrl":"http://127.0.0.1:4319/v1"}]});
+        let absent = json!({"data":[]});
+        for (id, port, allowed) in [
+            ("chatgpt_desktop", 4319, true),
+            ("chatgpt_desktop", 4320, false),
+            ("other_fixture", 4319, false),
+        ] {
+            fs::write(dir.join("chatgpt.config.toml"),format!(
+                "model_provider='{id}'\n[model_providers.chatgpt_desktop]\nbase_url='http://127.0.0.1:{port}/v1'\n")).unwrap();
+            for (catalog, fallback) in [(&listed, false), (&absent, true)] {
+                let actual = resolve_listed_route(catalog, &dir, &endpoint, true);
+                assert_eq!(actual.is_ok(), allowed);
+                if let Ok(config) = actual {
+                    assert_eq!(config.is_some(), fallback);
+                }
+            }
+            // The CLI-only overlay is irrelevant when no TUI will be launched.
+            assert!(resolve_listed_route(&listed, &dir, &endpoint, false)
+                .unwrap()
+                .is_none());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn omitted_profile_leaves_inherit_the_native_daemon_route() {
+        let origin = "http://127.0.0.1:4319";
+        let endpoint = parse_loopback_base_url(origin).unwrap();
+        for (overlay, native_default, locked, allowed) in [
+            ("model='fixture'", Some("chatgpt_desktop"), false, true),
+            (
+                "model_provider='chatgpt_desktop'",
+                Some("openai"),
+                false,
+                true,
+            ),
+            (
+                "model_provider='chatgpt_desktop'",
+                Some("openai"),
+                true,
+                false,
+            ),
+            ("model='fixture'", Some("openai"), false, false),
+            (
+                "model_provider=false",
+                Some("chatgpt_desktop"),
+                false,
+                false,
+            ),
+            (
+                "model_providers=false",
+                Some("chatgpt_desktop"),
+                false,
+                false,
+            ),
+            (
+                "model_providers.chatgpt_desktop.base_url=false",
+                Some("chatgpt_desktop"),
+                false,
+                false,
+            ),
+        ] {
+            let doc: toml_edit::DocumentMut = overlay.parse().unwrap();
+            assert_eq!(
+                verify_launch_route(
+                    &doc,
+                    native_default,
+                    locked,
+                    Some("http://127.0.0.1:4319/v1"),
+                    &endpoint
+                )
+                .is_ok(),
+                allowed,
+                "{overlay}"
+            );
+            assert!(
+                verify_launch_route(&doc, native_default, locked, None, &endpoint).is_err(),
+                "{overlay}"
+            );
+        }
+    }
+
+    #[test]
+    fn bound_readback_requires_the_original_thread_and_its_provider() {
+        let original = json!({"thread":{"id":"fixture-a","modelProvider":"chatgpt_desktop"}});
+        assert!(verify_readback(&original, "fixture-a").is_ok());
+        assert!(verify_readback(&original, "fixture-b").is_err());
+        assert!(verify_readback(&json!({"thread":{"id":"fixture-a"}}), "fixture-a").is_err());
+        assert!(verify_readback(
+            &json!({"thread":{"id":"fixture-a","modelProvider":"other"}}),
+            "fixture-a"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn loads_chatgpt_desktop_config_from_chatgpt_config_toml() {
         let dir = env::temp_dir().join(format!("cdx-chat-cfg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -614,7 +774,7 @@ wire_api = "responses"
 "#,
         )
         .unwrap();
-        let cfg = load_chatgpt_desktop_thread_config(&dir).unwrap();
+        let cfg = thread_config_from_profile(&read_chatgpt_profile(&dir).unwrap()).unwrap();
         assert_eq!(
             cfg["model_providers"]["chatgpt_desktop"]["base_url"],
             "http://127.0.0.1:4319/v1"
