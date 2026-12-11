@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,7 +15,7 @@ import zipfile
 import verify_provider_candidate as v
 
 SHA = '1' * 40
-R, A, J = 373, 459, 602
+R, A, J, AT = 373, 459, 602, 597
 SUBJECT = b'synthetic bytes, not a release'
 INNER = v.digest(SUBJECT)
 INV = f'{v.URL}/actions/runs/{R}/attempts/1'
@@ -44,11 +45,19 @@ class Readback(unittest.TestCase):
                 ('Publish signed chatgpt-provider GitHub Release', 'skipped')])])
         self.raw = zip_bytes()
         self.outer = v.digest(self.raw)
-        self.log = f'2026-12-11T00:00:00.1234567Z PROVIDER-CANDIDATE/v1 run={R} artifact={A} zip={self.outer} tar={INNER}\n'.encode()
+        self.check = dict(id=J, head_sha=SHA, status='completed', conclusion='success', name=v.ATTESTER,
+                          details_url=f'{v.URL}/actions/runs/{R}/job/{J}', app=dict(id=15368,slug='github-actions'),
+                          output=dict(annotations_count=1))
+        self.notes = [dict(message='Unrelated runner warning; never rendered')]
         self.art = dict(id=A, name='chatgpt-provider-android', expired=False,
                         expires_at='2999-01-01T00:00:00Z', digest='sha256:'+self.outer, size_in_bytes=len(self.raw),
                         workflow_run=dict(id=R, head_sha=SHA, head_branch='main', repository_id=v.REPO_ID,
                                           head_repository_id=v.REPO_ID))
+        self.listing = dict(total_count=1, artifacts=[self.art.copy()])
+        self.bundle = {'mediaType': 'test', 'dsseEnvelope': {'payload':'synthetic'}}
+        self.record = dict(repository_id=v.REPO_ID, bundle=copy.deepcopy(self.bundle),
+                           bundle_url=f'https://tmaproduction.blob.core.windows.net/attestations/{v.REPO_ID}/2026/12/11/{AT}.json.sn?not-real')
+        self.records = dict(attestations=[self.record])
         self.cert = dict(issuer=v.ISSUER, buildSignerURI=v.BUILDER, buildSignerDigest=SHA, sourceRepositoryURI=v.URL,
                          sourceRepositoryIdentifier=str(v.REPO_ID), sourceRepositoryRef=v.REF,
                          sourceRepositoryDigest=SHA, runnerEnvironment='github-hosted', runInvocationURI=INV)
@@ -60,18 +69,19 @@ class Readback(unittest.TestCase):
                               internalParameters=dict(github=dict(repository_id=str(v.REPO_ID),
                                   event_name='workflow_dispatch', runner_environment='github-hosted'))),
                               runDetails=dict(builder=dict(id=v.BUILDER), metadata=dict(invocationId=INV)))}
-        self.results = [dict(verificationResult=dict(signature=dict(certificate=self.cert), statement=self.statement))]
+        self.results = [dict(attestation=dict(bundle=self.bundle), verificationResult=dict(signature=dict(certificate=self.cert), statement=self.statement))]
         self.denied = None
 
     def fake_api(self, route, limit=2*1024*1024):
         if route == self.denied:
             raise ValueError('HTTP 404')
-        if route == f'jobs/{J}/logs':
-            return self.log
-        if route == f'artifacts/{A}/zip':
+        self.assertNotIn('/logs', route)
+        if route == f'actions/artifacts/{A}/zip':
             return self.raw
-        return json.dumps({f'runs/{R}': self.run, f'runs/{R}/attempts/1/jobs?per_page=100': self.jobs,
-                           f'artifacts/{A}': self.art}[route]).encode()
+        return json.dumps({f'actions/runs/{R}': self.run, f'actions/runs/{R}/attempts/1/jobs?per_page=100': self.jobs,
+                           f'check-runs/{J}': self.check, f'check-runs/{J}/annotations?per_page=100': self.notes,
+                           f'actions/runs/{R}/artifacts?per_page=100': self.listing,
+                           f'actions/artifacts/{A}': self.art, f'attestations/sha256:{INNER}': self.records}[route]).encode()
 
     def fake_gh(self, args, limit=None):
         self.assertEqual(args[:2], ['attestation', 'verify'])
@@ -86,10 +96,14 @@ class Readback(unittest.TestCase):
 
     def run_readback(self):
         with patch.object(v, 'api', self.fake_api), patch.object(v, 'gh', self.fake_gh):
-            return v.verify(SHA, R)
+            return v.verify(SHA, R, A, self.outer, AT)
 
     def test_fixture_verified_path_not_crypto(self):
-        self.assertEqual(self.run_readback()['invocation'], INV)
+        result = self.run_readback()
+        self.assertEqual(result['invocation'], INV)
+        self.assertEqual(result['attestation_id'], AT)
+        self.assertEqual(result['tar_sha256'], INNER)
+        self.assertNotIn('not-real', json.dumps(result))
 
     def test_tampered_zip_members(self):
         for entries in [[(v.TAR, SUBJECT+b'x'), (v.SIDECAR, f'{INNER}  {v.TAR}\n')],
@@ -97,12 +111,12 @@ class Readback(unittest.TestCase):
                         [(v.TAR, SUBJECT), ('../elsewhere', b'no')]]:
             raw = zip_bytes(entries)
             with self.subTest(entries=[n for n, _ in entries]), self.assertRaises(ValueError):
-                v.verified_tar(raw, len(raw), v.digest(raw), INNER)
+                v.verified_tar(raw, len(raw), v.digest(raw))
         sym = zipfile.ZipInfo(v.TAR)
         sym.external_attr = 0o120777 << 16
         raw = zip_bytes([(sym, SUBJECT), (v.SIDECAR, 'sidecar')])
         with self.assertRaisesRegex(ValueError, 'ZIP type'):
-            v.verified_tar(raw, len(raw), v.digest(raw), INNER)
+            v.verified_tar(raw, len(raw), v.digest(raw))
 
 
 def negative(label, edit):
@@ -127,20 +141,48 @@ for name, target, key, new in [
     ('subject', 'statement', 'subject', [dict(name=v.TAR, digest=dict(sha256='f'*64))]),
 ]:
     negative(name, lambda self, t=target, k=key, val=new: getattr(self, t).__setitem__(k, val))
-negative('warned_download', lambda s: setattr(s, 'log', s.log + b"##[warning]Artifact 'chatgpt-provider-android' digest validation failed."))
+negative('warned_download', lambda s: s.notes[0].update(message="Artifact 'chatgpt-provider-android' digest validation failed."))
+negative('warned_artifact_ids', lambda s: s.notes[0].update(message="Could not find the following artifact IDs: 459"))
+negative('control_annotation', lambda s: s.notes[0].update(message="\x1b[31mbad"))
+negative('missing_annotations', lambda s: s.notes.clear())
+negative('other_checks_app', lambda s: s.check['app'].update(id=42))
 negative('raw_zip', lambda s: setattr(s, 'raw', s.raw+b'x'))
-negative('replayed_receipt', lambda s: setattr(s, 'log', s.log+s.log))
-negative('missing_receipt', lambda s: setattr(s, 'log', b''))
+negative('ambiguous_run_listing', lambda s: s.listing['artifacts'].append(s.art.copy()))
+negative('empty_run_listing', lambda s: s.listing['artifacts'].clear())
+negative('wrong_listing_id', lambda s: s.listing['artifacts'][0].update(id=A+1))
+negative('wrong_listing_digest', lambda s: s.listing['artifacts'][0].update(digest='sha256:'+'f'*64))
+negative('other_attestation_record', lambda s: s.record.update(bundle_url=s.record['bundle_url'].replace(f'/{AT}.', f'/{AT+1}.')))
+negative('other_attestation_repository', lambda s: s.record.update(repository_id=42))
+negative('other_attestation_bundle', lambda s: s.record['bundle']['dsseEnvelope'].update(payload='other'))
+negative('ambiguous_attestation_record', lambda s: s.records['attestations'].append(s.record.copy()))
+negative('untrusted_locator_host', lambda s: s.record.update(bundle_url=s.record['bundle_url'].replace('tmaproduction.blob.core.windows.net', 'example.invalid')))
+negative('control_locator', lambda s: s.record.update(bundle_url='\x1b[31m'+s.record['bundle_url']))
+negative('record_404', lambda s: setattr(s, 'denied', f'attestations/sha256:{INNER}'))
 negative('absent_signed_invocation', lambda s: s.statement['predicate']['runDetails']['metadata'].clear())
 negative('wrong_predicate_run', lambda s: s.statement['predicate']['runDetails']['metadata'].update(invocationId=INV+'1'))
 negative('wrong_signed_commit', lambda s: s.statement['predicate']['buildDefinition']['resolvedDependencies'].clear())
 negative('signed_repository', lambda s: s.statement['predicate']['buildDefinition']['internalParameters']['github'].update(repository_id='123'))
 negative('other_artifact_run', lambda s: s.art['workflow_run'].update(id=R+1))
-negative('missing_artifact', lambda s: setattr(s, 'denied', f'artifacts/{A}'))
+negative('missing_artifact', lambda s: setattr(s, 'denied', f'actions/artifacts/{A}'))
 negative('missing_attestation', lambda s: setattr(s, 'denied', 'attestation'))
 negative('unsigned_json', lambda s: setattr(s, 'results', [s.statement]))
 negative('ambiguous_statement', lambda s: s.results.append(copy.deepcopy(s.results[0])))
 negative('publish_ran', lambda s: s.jobs['jobs'][-1].update(conclusion='success'))
+
+
+class TerminalSafety(unittest.TestCase):
+    def test_gh_error_never_renders_received_terminal_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp, 'gh')
+            fake.write_text(f'#!{sys.executable}\nimport sys\nsys.stderr.write("\\x1b[31mDO_NOT_PRINT")\nraise SystemExit(1)\n')
+            fake.chmod(0o700)
+            code = 'import verify_provider_candidate as v; v.gh(["api", "unused"])'
+            p = subprocess.run([sys.executable, '-B', '-c', code], cwd=Path(__file__).resolve().parent,
+                               env={**os.environ, 'PATH':tmp+os.pathsep+os.environ['PATH']}, capture_output=True)
+            self.assertNotIn(b'DO_NOT_PRINT', p.stdout+p.stderr)
+            self.assertNotIn(b'\x1b', p.stdout+p.stderr)
+            self.assertIn(b'GitHub verification or lookup failed: api', p.stderr)
+            self.assertNotEqual(p.returncode, 0)
 
 
 def shell_block(step):
