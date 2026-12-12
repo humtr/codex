@@ -1,4 +1,4 @@
-//! The official 0.175.0 native surface. Selection is an operator startup choice,
+//! Selected native RPCs verified on Codex 0.177.1. Selection is an operator startup choice,
 //! not a caller entitlement. A build without a qualified authority is closed.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod pinned_read;
