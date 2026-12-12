@@ -6,7 +6,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -29,8 +29,8 @@ struct OwnerState {
 /// No OS permissions are implied by owning a connection. The caller must supply
 /// the bound, qualified local authority separately.
 pub struct OwnedCommandChannel {
-    jobs: SyncSender<Request>,
-    controls: SyncSender<Request>,
+    jobs: Mutex<SyncSender<Request>>,
+    controls: Mutex<SyncSender<Request>>,
     state: Arc<OwnerState>,
     runner: Option<JoinHandle<()>>,
 }
@@ -47,8 +47,8 @@ impl OwnedCommandChannel {
             .name("codex-command-owner".into())
             .spawn(move || drive(client, jobs_rx, controls_rx, &worker))?;
         Ok(Self {
-            jobs,
-            controls,
+            jobs: Mutex::new(jobs),
+            controls: Mutex::new(controls),
             state,
             runner: Some(runner),
         })
@@ -80,17 +80,20 @@ impl Drop for OwnedCommandChannel {
     }
 }
 
-fn submit(tx: &SyncSender<Request>, params: Value, patience: Duration) -> Result<Value> {
+fn submit(tx: &Mutex<SyncSender<Request>>, params: Value, patience: Duration) -> Result<Value> {
     let expires = Instant::now()
         .checked_add(patience)
         .ok_or_else(|| DaemonError::Protocol("invalid command observation deadline".into()))?;
     let (reply, result) = mpsc::sync_channel(1);
-    tx.try_send(Request {
-        params,
-        expires,
-        reply,
-    })
-    .map_err(|err| match err {
+    let send_res = tx
+        .lock()
+        .map_err(|_| DaemonError::Protocol("command owner lock poisoned; not dispatched".into()))?
+        .try_send(Request {
+            params,
+            expires,
+            reply,
+        });
+    send_res.map_err(|err| match err {
         TrySendError::Full(_) => {
             DaemonError::Protocol("command owner queue is full; not dispatched".into())
         }

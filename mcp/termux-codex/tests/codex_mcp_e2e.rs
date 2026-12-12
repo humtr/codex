@@ -312,8 +312,12 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
         4
     );
 
-    // 5 static tools
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
+    // 5 static tools + codex_mutate (all uniform readOnlyHint=true)
+    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 6);
+    assert!(tools
+        .iter()
+        .all(|t| t["annotations"]["readOnlyHint"] == true));
 
     // codex_status redacted secrets
     let status_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
@@ -389,11 +393,33 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
 
     let desc = Command::new(bin())
         .arg("--describe-tools")
+        .env_remove("TERMUX_CODEX_NATIVE_MODE")
+        .env_remove("TERMUX_CODEX_SCOPED_READ_ROOT")
+        .env_remove("TERMUX_CODEX_PINNED_READ_ROOT")
+        .env_remove("TERMUX_CODEX_PINNED_READ_NAME")
+        .env_remove("TERMUX_CODEX_PINNED_READ_REFERENCE")
         .output()
         .unwrap();
     assert!(desc.status.success());
     let desc_val: Value = serde_json::from_slice(&desc.stdout).unwrap();
-    assert_eq!(desc_val["tools"].as_array().unwrap().len(), 5);
+    let desc_tools = desc_val["tools"].as_array().unwrap();
+    assert_eq!(desc_tools.len(), 6);
+    assert!(desc_tools
+        .iter()
+        .all(|t| t["annotations"]["readOnlyHint"] == true));
+
+    let desc_curated = Command::new(bin())
+        .arg("--describe-tools")
+        .env("TERMUX_CODEX_NATIVE_MODE", "prod-curated")
+        .env_remove("TERMUX_CODEX_SCOPED_READ_ROOT")
+        .env_remove("TERMUX_CODEX_PINNED_READ_ROOT")
+        .env_remove("TERMUX_CODEX_PINNED_READ_NAME")
+        .env_remove("TERMUX_CODEX_PINNED_READ_REFERENCE")
+        .output()
+        .unwrap();
+    assert!(desc_curated.status.success());
+    let desc_curated_val: Value = serde_json::from_slice(&desc_curated.stdout).unwrap();
+    assert_eq!(desc_curated_val["tools"].as_array().unwrap().len(), 5);
 
     let bad_flag = Command::new(bin()).arg("--bogus").output().unwrap();
     assert_eq!(bad_flag.status.code(), Some(2));
@@ -871,48 +897,346 @@ fn b64(input: &[u8]) -> String {
 }
 
 #[test]
-fn no_standalone_native_authority_or_receipt_is_created_by_mode_selection() {
-    let root = temp_dir("c175");
+fn native_mode_selection_keeps_curated_closed_and_daemon_native_non_poisoning_when_stopped() {
+    let root = temp_dir("c1773");
     let home = root.join("home");
     let tmp = root.join("tmp");
     let receipt = root.join("receipt");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&tmp).unwrap();
-    for mode in ["prod-curated", "candidate-full"] {
-        let child = Command::new(bin())
-            .env("HOME", &home)
+
+    // 1) Explicit prod-curated without pinned/scoped env stays closed (5 tools, 10 actions).
+    let child = Command::new(bin())
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp)
+        .env("TERMUX_CODEX_RECEIPT_DIR", &receipt)
+        .env("TERMUX_CODEX_NATIVE_MODE", "prod-curated")
+        .env_remove("CODEX_HOME")
+        .env_remove("TERMUX_CODEX_SCOPED_READ_ROOT")
+        .env_remove("TERMUX_CODEX_PINNED_READ_ROOT")
+        .env_remove("TERMUX_CODEX_PINNED_READ_NAME")
+        .env_remove("TERMUX_CODEX_PINNED_READ_REFERENCE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"codex_catalog","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"codex_mutate","arguments":{
+            "action":"fs/writeFile","call_id":"x","intent":"fresh","arguments":{"path":"/fixture/x","dataBase64":"eA=="}}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"codex_call","arguments":{
+            "action":"fs/readFile","arguments":{"path":"/fixture/x"}}}}),
+    ];
+    let replies = ordered_replies(child, &requests);
+    let tool_defs = replies[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tool_defs.len(), 5);
+    assert!(tool_defs
+        .iter()
+        .all(|t| t["annotations"]["readOnlyHint"] == true));
+    let parse = |replies: &[Value], n: usize| -> Value {
+        serde_json::from_str(replies[n]["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(parse(&replies, 2)["count"], 10);
+    assert_eq!(parse(&replies, 3)["error"], "codex_native_not_qualified");
+    assert_eq!(parse(&replies, 4)["error"], "codex_native_not_qualified");
+    assert!(!receipt.exists());
+
+    // 2) Default (unset) and candidate-full expose 6 uniform readOnlyHint=true tools and all 9 native RPCs,
+    //    and fail closed without poisoning receipts when the Codex daemon is stopped.
+    for mode in [None, Some("candidate-full")] {
+        let mut cmd = Command::new(bin());
+        cmd.env("HOME", &home)
             .env("TMPDIR", &tmp)
             .env("TERMUX_CODEX_RECEIPT_DIR", &receipt)
-            .env("TERMUX_CODEX_NATIVE_MODE", mode)
             .env_remove("CODEX_HOME")
+            .env_remove("TERMUX_CODEX_SCOPED_READ_ROOT")
+            .env_remove("TERMUX_CODEX_PINNED_READ_ROOT")
+            .env_remove("TERMUX_CODEX_PINNED_READ_NAME")
+            .env_remove("TERMUX_CODEX_PINNED_READ_REFERENCE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let requests = [
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"codex_catalog","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"codex_mutate","arguments":{
-                "action":"fs/writeFile","call_id":"x","intent":"fresh","arguments":{"path":"/fixture/x","dataBase64":"eA=="}}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"codex_call","arguments":{
-                "action":"fs/readFile","mode":"candidate-full","arguments":{"path":"/fixture/x"}}}}),
-        ];
-        let replies = ordered_replies(child, &requests);
+            .stderr(Stdio::piped());
+        match mode {
+            Some(m) => {
+                cmd.env("TERMUX_CODEX_NATIVE_MODE", m);
+            }
+            None => {
+                cmd.env_remove("TERMUX_CODEX_NATIVE_MODE");
+            }
+        }
+        let replies = ordered_replies(cmd.spawn().unwrap(), &requests);
         let tool_defs = replies[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tool_defs.len(), 5);
+        assert_eq!(tool_defs.len(), 6);
         assert!(tool_defs
             .iter()
             .all(|t| t["annotations"]["readOnlyHint"] == true));
-        let parse = |n: usize| -> Value {
-            serde_json::from_str(replies[n]["result"]["content"][0]["text"].as_str().unwrap())
+        assert!(tool_defs.iter().any(|t| t["name"] == "codex_mutate"));
+        let catalog = parse(&replies, 2);
+        assert_eq!(catalog["count"], 19);
+        assert_eq!(
+            catalog["actions"]
+                .as_array()
                 .unwrap()
-        };
-        assert_eq!(parse(2)["count"], 10);
-        assert_eq!(parse(3)["error"], "codex_native_not_qualified");
-        assert_eq!(parse(4)["error"], "codex_native_not_qualified");
+                .iter()
+                .filter(|a| a["kind"] == "native")
+                .count(),
+            9
+        );
+        assert_eq!(parse(&replies, 3)["error"], "codex_native_authority_denied");
+        assert_eq!(parse(&replies, 4)["error"], "codex_native_authority_denied");
         assert!(!receipt.exists());
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn daemon_native_nine_rpcs_end_to_end_over_mock_daemon() {
+    let root = temp_dir("cn9");
+    let home = root.join("home");
+    let tmp = root.join("tmp");
+    let rcpt = root.join("rcpt");
+    let codex_home = home.join(".codex");
+    fs::create_dir_all(codex_home.join("app-server-control")).unwrap();
+    fs::create_dir_all(&tmp).unwrap();
+    DirBuilder::new().mode(0o700).create(&rcpt).unwrap();
+
+    let sock_path = tmp.join("mock-native.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    std::os::unix::fs::symlink(
+        "/proc/self/fd/35/mock-native.sock",
+        codex_home.join("app-server-control/app-server-control.sock"),
+    )
+    .unwrap();
+
+    let exec_started = Arc::new(AtomicUsize::new(0));
+    let exec_started_srv = Arc::clone(&exec_started);
+    let server = thread::spawn(move || {
+        // 8 fs/* connections (7 distinct + 1 format=text read) + 1 shared command/exec+terminate connection = 9
+        for conn in listener.incoming().take(9) {
+            let stream = conn.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut key = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix("Sec-WebSocket-Key:") {
+                    key = rest.trim().to_owned();
+                }
+            }
+            let accept = ws_accept(&key);
+            write!(
+                writer,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            .unwrap();
+            writer.flush().unwrap();
+
+            let mut pending_exec_id: Option<Value> = None;
+            while let Some(msg) = read_ws_json(&mut reader) {
+                let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(id) = msg.get("id").cloned() else {
+                    continue;
+                };
+                match method {
+                    "initialize" => {
+                        let resp =
+                            json!({"jsonrpc":"2.0","id":id,"result":{"userAgent":"mock-0.177.3"}});
+                        send_ws_unmasked(&mut writer, resp.to_string().as_bytes());
+                    }
+                    "fs/createDirectory" | "fs/writeFile" | "fs/copy" | "fs/remove" => {
+                        let resp = json!({"jsonrpc":"2.0","id":id,"result":{}});
+                        send_ws_unmasked(&mut writer, resp.to_string().as_bytes());
+                    }
+                    "fs/getMetadata" => {
+                        let resp = json!({"jsonrpc":"2.0","id":id,"result":{"isFile":true,"isDirectory":false,"sizeBytes":5}});
+                        send_ws_unmasked(&mut writer, resp.to_string().as_bytes());
+                    }
+                    "fs/readDirectory" => {
+                        let resp = json!({"jsonrpc":"2.0","id":id,"result":{"entries":[{"fileName":"a.txt","isFile":true,"isDirectory":false}]}});
+                        send_ws_unmasked(&mut writer, resp.to_string().as_bytes());
+                    }
+                    "fs/readFile" => {
+                        let resp =
+                            json!({"jsonrpc":"2.0","id":id,"result":{"dataBase64":"aGVsbG8="}});
+                        send_ws_unmasked(&mut writer, resp.to_string().as_bytes());
+                    }
+                    "command/exec" => {
+                        exec_started_srv.fetch_add(1, Ordering::SeqCst);
+                        pending_exec_id = Some(id);
+                    }
+                    "command/exec/terminate" => {
+                        let resp = json!({"jsonrpc":"2.0","id":id,"result":{}});
+                        send_ws_unmasked(&mut writer, resp.to_string().as_bytes());
+                        if let Some(eid) = pending_exec_id.take() {
+                            let exec_resp = json!({"jsonrpc":"2.0","id":eid,"result":{"exitCode":137,"stdout":"","stderr":"killed"}});
+                            send_ws_unmasked(&mut writer, exec_resp.to_string().as_bytes());
+                        }
+                    }
+                    other => panic!("unexpected mock daemon RPC: {other}"),
+                }
+            }
+        }
+    });
+
+    let mcp_sock = tmp.join("mcp.sock");
+    let mut child = Command::new(bin())
+        .arg("--unix-socket")
+        .arg(&mcp_sock)
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp)
+        .env("TERMUX_CODEX_RECEIPT_DIR", &rcpt)
+        .env_remove("CODEX_HOME")
+        .env_remove("TERMUX_CODEX_NATIVE_MODE")
+        .env_remove("TERMUX_CODEX_SCOPED_READ_ROOT")
+        .env_remove("TERMUX_CODEX_PINNED_READ_ROOT")
+        .env_remove("TERMUX_CODEX_PINNED_READ_NAME")
+        .env_remove("TERMUX_CODEX_PINNED_READ_REFERENCE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    for _ in 0..100 {
+        if mcp_sock.exists() {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(mcp_sock.exists());
+
+    let http_call = |req: &Value| -> Value {
+        let body = req.to_string();
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut s = UnixStream::connect(&mcp_sock).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (_, json_body) = resp.split_once("\r\n\r\n").unwrap();
+        let rpc: Value = serde_json::from_str(json_body).unwrap();
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    // Exercise all 7 fs/* RPCs + format=text + recovery replay (no re-dispatch)
+    for (id, tool, args) in [
+        (
+            1,
+            "codex_mutate",
+            json!({"action":"fs/createDirectory","call_id":"m1","intent":"fresh","arguments":{"path":"/work/dir"}}),
+        ),
+        (
+            2,
+            "codex_mutate",
+            json!({"action":"fs/writeFile","call_id":"m2","intent":"fresh","arguments":{"path":"/work/dir/a.txt","dataBase64":"aGVsbG8="}}),
+        ),
+        (
+            3,
+            "codex_call",
+            json!({"action":"fs/getMetadata","arguments":{"path":"/work/dir/a.txt"}}),
+        ),
+        (
+            4,
+            "codex_call",
+            json!({"action":"fs/readDirectory","arguments":{"path":"/work/dir"}}),
+        ),
+        (
+            5,
+            "codex_call",
+            json!({"action":"fs/readFile","arguments":{"path":"/work/dir/a.txt"}}),
+        ),
+        (
+            6,
+            "codex_call",
+            json!({"action":"fs/readFile","format":"text","arguments":{"path":"/work/dir/a.txt"}}),
+        ),
+        (
+            7,
+            "codex_mutate",
+            json!({"action":"fs/copy","call_id":"m3","intent":"fresh","arguments":{"sourcePath":"/work/dir/a.txt","destinationPath":"/work/dir/b.txt"}}),
+        ),
+        (
+            8,
+            "codex_mutate",
+            json!({"action":"fs/remove","call_id":"m4","intent":"fresh","arguments":{"path":"/work/dir/b.txt"}}),
+        ),
+    ] {
+        let out = http_call(
+            &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}),
+        );
+        assert_eq!(out["state"], "ok", "{out}");
+        if id == 6 {
+            assert_eq!(out["data"]["text"], "hello");
+        }
+    }
+    let replay = http_call(
+        &json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"codex_mutate","arguments":{
+        "action":"fs/writeFile","call_id":"m2","intent":"recovery","arguments":{"path":"/work/dir/a.txt","dataBase64":"aGVsbG8="}}}}),
+    );
+    assert_eq!(replay["replayed_from_receipt"], true);
+
+    // Exercise command/exec concurrently with command/exec/terminate on the exact owning connection
+    let exec_sock = mcp_sock.clone();
+    let exec_thread = thread::spawn(move || {
+        let body = json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"codex_mutate","arguments":{
+            "action":"command/exec","call_id":"exec-1","intent":"fresh",
+            "arguments":{"command":["sleep","30"],"processId":"proc-1","cwd":"/work","timeoutMs":15000,"outputBytesCap":1024}}}}).to_string();
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut s = UnixStream::connect(&exec_sock).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (_, json_body) = resp.split_once("\r\n\r\n").unwrap();
+        let rpc: Value = serde_json::from_str(json_body).unwrap();
+        serde_json::from_str::<Value>(rpc["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    });
+
+    for _ in 0..100 {
+        if exec_started.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(exec_started.load(Ordering::SeqCst), 1);
+
+    // Wrong original_call_id must be denied before dispatch
+    let wrong_orig = http_call(
+        &json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"codex_mutate","arguments":{
+        "action":"command/exec/terminate","call_id":"term-bad","original_call_id":"wrong-exec","intent":"fresh",
+        "arguments":{"processId":"proc-1"}}}}),
+    );
+    assert_eq!(wrong_orig["error"], "codex_native_authority_denied");
+
+    // Matching original_call_id terminates on the same WebSocket connection
+    let term_ok = http_call(
+        &json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"codex_mutate","arguments":{
+        "action":"command/exec/terminate","call_id":"term-1","original_call_id":"exec-1","intent":"fresh",
+        "arguments":{"processId":"proc-1"}}}}),
+    );
+    assert_eq!(term_ok["state"], "ok", "{term_ok}");
+    assert_eq!(term_ok["quiescence"], "unverified");
+
+    let exec_out = exec_thread.join().unwrap();
+    assert_eq!(exec_out["state"], "ok", "{exec_out}");
+    assert_eq!(exec_out["data"]["exitCode"], 137);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(root);
 }

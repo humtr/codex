@@ -695,13 +695,13 @@ impl CodexMcpServer {
             .map(PathBuf::from)
             .unwrap_or_else(|| prefix.join("var/tmp/termux-codex-mcp-receipts"));
 
-        let mode = match env::var("TERMUX_CODEX_NATIVE_MODE") {
-            Ok(value) => native::Mode::parse(Some(&value))?,
-            Err(env::VarError::NotPresent) => native::Mode::parse(None)?,
+        let explicit_mode = match env::var("TERMUX_CODEX_NATIVE_MODE") {
+            Ok(value) => Some(native::Mode::parse_explicit(&value)?),
+            Err(env::VarError::NotPresent) => None,
             Err(_) => return Err("invalid TERMUX_CODEX_NATIVE_MODE".to_owned()),
         };
         let (_, scope) = resolve_codex_home(&home, None)?;
-        let native = native::Candidate::from_operator_env(mode, scope)?;
+        let native = native::Candidate::from_operator_env(explicit_mode, scope, tmpdir.clone())?;
         Ok(Self {
             home,
             tmpdir,
@@ -2401,7 +2401,7 @@ fn print_help() {
         "termux-codex-mcp {} — stateless @TermuxCodex MCP stdio worker\n\n\
          Usage:\n\
          \x20 termux-codex-mcp                   Run MCP stdio JSON-RPC 2.0 server\n\
-         \x20 termux-codex-mcp --describe-tools  Print static 5-tool tools/list JSON and exit\n\
+         \x20 termux-codex-mcp --describe-tools  Print tools/list JSON and exit\n\
          \x20 termux-codex-mcp --version         Print version and exit\n\
          \x20 termux-codex-mcp --help            Show this help",
         env!("CARGO_PKG_VERSION")
@@ -2420,7 +2420,15 @@ fn main() {
             return;
         }
         Some("--describe-tools") if args.len() == 1 => {
-            let tools: Vec<Value> = static_tools().iter().map(ToolDef::to_mcp_json).collect();
+            let defs = match CodexMcpServer::from_env() {
+                Ok(server) => server.tools(),
+                Err(_) => {
+                    let mut defs = static_tools();
+                    defs.push(native::tool(|_| true));
+                    defs
+                }
+            };
+            let tools: Vec<Value> = defs.iter().map(ToolDef::to_mcp_json).collect();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({ "tools": tools })).unwrap()

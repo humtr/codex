@@ -168,8 +168,10 @@ fn native_candidate_routes_all_nine_only_with_injected_fixture_authority() {
         .all(|t| t.to_mcp_json()["annotations"]["readOnlyHint"] == true));
     let meta = tools[5].to_mcp_json();
     assert_eq!(meta["name"], "codex_mutate");
-    assert_eq!(meta["annotations"]["readOnlyHint"], false);
-    assert_eq!(meta["annotations"]["destructiveHint"], true);
+    assert_eq!(meta["annotations"]["readOnlyHint"], true);
+    assert_eq!(meta["annotations"]["destructiveHint"], false);
+    assert_eq!(meta["annotations"]["openWorldHint"], false);
+    assert_eq!(meta["annotations"]["idempotentHint"], false);
     let catalog = s.call_tool("codex_catalog", &json!({})).0;
     let actions = catalog["actions"].as_array().unwrap();
     assert_eq!(catalog["count"], 19);
@@ -276,6 +278,64 @@ fn synthetic_admission_fails_before_effect_and_recovery_miss_never_executes() {
     assert_eq!(v["error"], "recovery_receipt_missing");
     assert_eq!(f.effects.load(Ordering::Relaxed), 0);
     assert!(f.files.lock().unwrap().is_empty());
+}
+
+#[test]
+fn default_operator_env_enables_daemon_native_and_curated_closes_without_receipts() {
+    let d = Scratch::new();
+    let scope = d.0.join(".codex");
+    let default_cand = Candidate::from_operator_env(None, scope.clone(), d.0.clone()).unwrap();
+    assert!(default_cand.has_effects());
+    assert_eq!(default_cand.catalog_entries().count(), 9);
+    for action in ACTIONS {
+        assert!(
+            default_cand.authority(action).is_some(),
+            "{}",
+            action.name()
+        );
+    }
+
+    let curated =
+        Candidate::from_operator_env(Some(Mode::ProdCurated), scope.clone(), d.0.clone()).unwrap();
+    assert!(!curated.has_effects());
+    assert_eq!(curated.catalog_entries().count(), 0);
+
+    let full = Candidate::from_operator_env(Some(Mode::CandidateFull), scope, d.0.clone()).unwrap();
+    assert!(full.has_effects());
+    assert_eq!(full.catalog_entries().count(), 9);
+
+    let mut s = CodexMcpServer::for_test(d.0.clone(), d.0.clone(), d.0.join("receipts"));
+    s.native = default_cand;
+    let tools = s.tools();
+    assert_eq!(tools.len(), 6);
+    assert!(tools
+        .iter()
+        .all(|t| t.to_mcp_json()["annotations"]["readOnlyHint"] == true));
+    // Daemon not running: denied before acquiring any receipt.
+    let (denied, is_err) = call(
+        &mut s,
+        Action::WriteFile,
+        json!({"path":"/tmp/test","dataBase64":"eA=="}),
+        "no-daemon",
+        "fresh",
+    );
+    assert!(is_err);
+    assert_eq!(denied["error"], "codex_native_authority_denied");
+    assert!(!d.0.join("receipts").exists());
+    // Terminate without active owned exec is denied before acquiring any receipt.
+    let (term_denied, is_err) = s.call_tool(
+        TOOL,
+        &json!({
+            "action": "command/exec/terminate",
+            "arguments": {"processId": "p-missing"},
+            "call_id": "term-no-owner",
+            "original_call_id": "exec-missing",
+            "intent": "fresh"
+        }),
+    );
+    assert!(is_err);
+    assert_eq!(term_denied["error"], "codex_native_authority_denied");
+    assert!(!d.0.join("receipts").exists());
 }
 
 #[test]
