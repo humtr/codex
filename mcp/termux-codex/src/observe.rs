@@ -1,4 +1,4 @@
-//! Bounded 0.175.0 observation of the exact original turn.
+//! Bounded observation via Codex 0.177.1 RPCs of the exact original turn.
 use codex_daemon_client::{DaemonClient, Result as DaemonResult};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
