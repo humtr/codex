@@ -75,6 +75,15 @@ pub trait DriverBackend: Send + Sync {
     fn list_connectors(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn register_connector(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
     fn refresh_connector(&self, params: Value) -> BoxFuture<'_, Result<Value>>;
+    fn control_op(&self, op: &str, _params: Value) -> BoxFuture<'_, Result<Value>> {
+        let op = op.to_owned();
+        Box::pin(async move {
+            Err(ProviderError::unavailable(
+                "control_op_unsupported",
+                format!("driver does not implement control_op '{op}'"),
+            ))
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -597,6 +606,69 @@ impl DriverBackend for CdpDriver {
             self.ensure_ready_and_call("refreshConnector", params, Duration::from_secs(90))
                 .await
         })
+    }
+
+    fn control_op(&self, op: &str, params: Value) -> BoxFuture<'_, Result<Value>> {
+        let timeout = match op {
+            "deleteConnector"
+            | "updateConnector"
+            | "connectorActions"
+            | "dotRuntime"
+            | "dotStartThread"
+            | "dotDm"
+            | "dotRoomSend"
+            | "dotAutomationManage"
+            | "manageAutomation"
+            | "libraryWriteInline"
+            | "updateProject"
+            | "deleteProject"
+            | "branchChat" => Duration::from_secs(45),
+            "searchChats"
+            | "updateChat"
+            | "deleteChat"
+            | "listChatFiles"
+            | "lockChat"
+            | "projectMemberships"
+            | "listProjectFiles"
+            | "dotPrimary"
+            | "dotGet"
+            | "dotThreads"
+            | "dotActivity"
+            | "dotRoomMessages"
+            | "dotAutomationsList"
+            | "listMemories"
+            | "deleteMemory"
+            | "updateMemoryStatus"
+            | "getInstructions"
+            | "updateInstructions"
+            | "listAutomations"
+            | "getUserSettings"
+            | "setDefaultModel"
+            | "libraryList"
+            | "libraryRecents"
+            | "librarySearch"
+            | "libraryGetFile"
+            | "libraryStorage"
+            | "libraryMkdir"
+            | "libraryRename"
+            | "libraryMove"
+            | "libraryTrash"
+            | "libraryRestore"
+            | "libraryFavorites"
+            | "libraryFavoriteAdd"
+            | "libraryFavoriteRemove" => Duration::from_secs(30),
+            other => {
+                let bad = other.to_owned();
+                return Box::pin(async move {
+                    Err(ProviderError::bad_request(
+                        "unknown_control_op",
+                        format!("unsupported control operation '{bad}'"),
+                    ))
+                });
+            }
+        };
+        let method = op.to_owned();
+        Box::pin(async move { self.ensure_ready_and_call(&method, params, timeout).await })
     }
 }
 

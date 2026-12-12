@@ -3330,6 +3330,1322 @@
     };
   }
 
+  function encodeQuery(params) {
+    const parts = [];
+    for (const [k, v] of Object.entries(params)) {
+      if (v === undefined || v === null || v === "") continue;
+      parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+    }
+    return parts.join("&");
+  }
+
+  function sanitizeControlPayload(value, depth = 0) {
+    if (depth > 8 || value === null || value === undefined) return value;
+    if (Array.isArray(value)) {
+      return value.slice(0, 200).map((item) => sanitizeControlPayload(item, depth + 1));
+    }
+    if (typeof value !== "object") return value;
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (
+        /^(download_url|content_url|thumbnail_url|presigned_url|signed_url|access_token|refresh_token|id_token|session_token|password|passwords|secret|api_key|cookie|cookies)$/i.test(
+          k
+        )
+      ) {
+        continue;
+      }
+      out[k] = sanitizeControlPayload(v, depth + 1);
+    }
+    return out;
+  }
+
+  async function resolveScopedAccountHeaders(preferredAccountId) {
+    const native = await nativeAccountIdentity();
+    if (preferredAccountId) {
+      if (!validAccountId(preferredAccountId)) {
+        return { error: { state: "error", error: "invalid_account_id", detail: "invalid account_id" } };
+      }
+      return {
+        accountId: preferredAccountId,
+        headers: { "ChatGPT-Account-ID": preferredAccountId },
+      };
+    }
+    if (native && native.id) {
+      return {
+        accountId: native.id,
+        headers: { "ChatGPT-Account-ID": native.id },
+      };
+    }
+    return { accountId: null, headers: {} };
+  }
+
+  async function deleteConnector(opts = {}) {
+    const connectorId = typeof opts.connector_id === "string" ? opts.connector_id.trim() : "";
+    if (!connectorId) {
+      return { state: "error", error: "connector_id_required", detail: "connector_id is required" };
+    }
+    const { accountId, error } = await resolveChatGptAccounts(opts.account_id);
+    if (error) return { state: "error", ...error };
+    const sku = typeof opts.sku === "string" && opts.sku.trim() ? opts.sku.trim() : "CONNECTOR_SETTING";
+    const headers = connectorHeaders(accountId, sku);
+    const unlinkOnly = opts.unlink_only === true;
+
+    if (unlinkOnly) {
+      let linkId = typeof opts.link_id === "string" && opts.link_id.trim() ? opts.link_id.trim() : null;
+      if (!linkId) {
+        const linkRes = await apiFetch(
+          `/aip/connectors/${encodeURIComponent(connectorId)}/link`,
+          { method: "GET", headers },
+          15000
+        );
+        if (linkRes.ok && linkRes.json && linkRes.json.link && linkRes.json.link.id) {
+          linkId = linkRes.json.link.id;
+        }
+      }
+      const delRes = linkId
+        ? await apiFetch(
+            `/aip/connectors/links/${encodeURIComponent(linkId)}`,
+            { method: "DELETE", headers },
+            20000
+          )
+        : await apiFetch(
+            "/aip/connectors/links",
+            {
+              method: "DELETE",
+              headers,
+              body: JSON.stringify({ connector_id: connectorId }),
+            },
+            20000
+          );
+      if (!delRes.ok) return backendFailure(delRes);
+      const cacheInvalidated = await invalidateConnectorQueries();
+      return {
+        state: "ok",
+        account_id: accountId,
+        connector_id: connectorId,
+        link_id: linkId,
+        mode: "unlink",
+        unlinked: true,
+        deleted: false,
+        cache_invalidated: cacheInvalidated,
+      };
+    }
+
+    const delRes = await apiFetch(
+      `/aip/connectors/${encodeURIComponent(connectorId)}`,
+      { method: "DELETE", headers },
+      25000
+    );
+    if (!delRes.ok) return backendFailure(delRes);
+    const cacheInvalidated = await invalidateConnectorQueries();
+    return {
+      state: "ok",
+      account_id: accountId,
+      connector_id: connectorId,
+      mode: "delete",
+      unlinked: true,
+      deleted: true,
+      cache_invalidated: cacheInvalidated,
+    };
+  }
+
+  async function updateConnector(opts = {}) {
+    const connectorId = typeof opts.connector_id === "string" ? opts.connector_id.trim() : "";
+    if (!connectorId) {
+      return { state: "error", error: "connector_id_required", detail: "connector_id is required" };
+    }
+    const { accountId, error } = await resolveChatGptAccounts(opts.account_id);
+    if (error) return { state: "error", ...error };
+    const sku = typeof opts.sku === "string" && opts.sku.trim() ? opts.sku.trim() : "CONNECTOR_SETTING";
+    const headers = connectorHeaders(accountId, sku);
+    const updated = [];
+
+    if (typeof opts.name === "string") {
+      const name = opts.name.trim();
+      if (!name || name.length > 120) {
+        return { state: "error", error: "invalid_connector_name", detail: "name must be 1..=120 chars" };
+      }
+      const res = await apiFetch(
+        `/aip/connectors/${encodeURIComponent(connectorId)}/name`,
+        { method: "PATCH", headers, body: JSON.stringify({ name }) },
+        20000
+      );
+      if (!res.ok) return backendFailure(res);
+      updated.push("name");
+    }
+
+    if (typeof opts.description === "string") {
+      const res = await apiFetch(
+        `/aip/connectors/${encodeURIComponent(connectorId)}/description`,
+        { method: "PATCH", headers, body: JSON.stringify({ description: opts.description }) },
+        20000
+      );
+      if (!res.ok) return backendFailure(res);
+      updated.push("description");
+    }
+
+    if (opts.apps_privacy_control !== undefined) {
+      let linkId = typeof opts.link_id === "string" && opts.link_id.trim() ? opts.link_id.trim() : null;
+      if (!linkId) {
+        const linkRes = await apiFetch(
+          `/aip/connectors/${encodeURIComponent(connectorId)}/link`,
+          { method: "GET", headers },
+          15000
+        );
+        if (linkRes.ok && linkRes.json && linkRes.json.link && linkRes.json.link.id) {
+          linkId = linkRes.json.link.id;
+        }
+      }
+      if (!linkId) {
+        return { state: "error", error: "connector_not_linked", detail: "connector has no active link" };
+      }
+      const res = await apiFetch(
+        `/aip/connectors/links/${encodeURIComponent(linkId)}`,
+        {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ apps_privacy_control: opts.apps_privacy_control }),
+        },
+        20000
+      );
+      if (!res.ok) return backendFailure(res);
+      updated.push("apps_privacy_control");
+    }
+
+    if (updated.length === 0) {
+      return {
+        state: "error",
+        error: "invalid_arguments",
+        detail: "at least one of name, description, or apps_privacy_control is required",
+      };
+    }
+    const cacheInvalidated = await invalidateConnectorQueries();
+    return {
+      state: "ok",
+      account_id: accountId,
+      connector_id: connectorId,
+      updated,
+      cache_invalidated: cacheInvalidated,
+    };
+  }
+
+  async function connectorActions(opts = {}) {
+    const connectorId = typeof opts.connector_id === "string" ? opts.connector_id.trim() : "";
+    if (!connectorId) {
+      return { state: "error", error: "connector_id_required", detail: "connector_id is required" };
+    }
+    const { accountId, error } = await resolveChatGptAccounts(opts.account_id);
+    if (error) return { state: "error", ...error };
+    const sku = typeof opts.sku === "string" && opts.sku.trim() ? opts.sku.trim() : "CONNECTOR_SETTING";
+    const headers = connectorHeaders(accountId, sku);
+
+    let linkId = typeof opts.link_id === "string" && opts.link_id.trim() ? opts.link_id.trim() : null;
+    if (!linkId) {
+      const linkRes = await apiFetch(
+        `/aip/connectors/${encodeURIComponent(connectorId)}/link`,
+        { method: "GET", headers },
+        15000
+      );
+      if (linkRes.ok && linkRes.json && linkRes.json.link && linkRes.json.link.id) {
+        linkId = linkRes.json.link.id;
+      }
+    }
+    const qs = encodeQuery({ discover_tools: "true", ...(linkId ? { link_id: linkId } : {}) });
+    const res = await apiFetch(
+      `/aip/connectors/${encodeURIComponent(connectorId)}/actions?${qs}`,
+      { method: "GET", headers },
+      25000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      account_id: accountId,
+      connector_id: connectorId,
+      link_id: linkId,
+      dynamic_tools: Boolean(res.json.dynamic_tools),
+      actions: Array.isArray(res.json.actions) ? sanitizeControlPayload(res.json.actions) : [],
+    };
+  }
+
+  async function searchChats(opts = {}) {
+    const query = typeof opts.query === "string" ? opts.query.trim() : "";
+    if (!query) {
+      return { state: "error", error: "invalid_arguments", detail: "query is required" };
+    }
+    const qs = encodeQuery({
+      query,
+      cursor: typeof opts.cursor === "string" ? opts.cursor.trim() : "",
+    });
+    const res = await apiFetch(`/conversations/search?${qs}`, undefined, 20000);
+    if (!res.ok || !res.json) return backendFailure(res);
+    const items = Array.isArray(res.json.items) ? res.json.items : [];
+    return {
+      state: "ok",
+      query,
+      items: items.map((c) => ({
+        conversation_id: c.conversation_id || c.id || null,
+        title: c.title || "",
+        update_time: c.update_time || null,
+        is_archived: Boolean(c.is_archived),
+        payload: sanitizeControlPayload(c.payload || null),
+      })),
+      next_cursor: res.json.cursor || null,
+    };
+  }
+
+  async function updateChat(opts = {}) {
+    const chatId = typeof opts.chat_id === "string" ? opts.chat_id.trim() : "";
+    if (!chatId) {
+      return { state: "error", error: "invalid_arguments", detail: "chat_id is required" };
+    }
+    const body = {};
+    if (typeof opts.archived === "boolean") body.is_archived = opts.archived;
+    if (typeof opts.starred === "boolean") body.is_starred = opts.starred;
+    if (Object.hasOwn(opts, "project_id")) {
+      body.gizmo_id = opts.project_id === null ? "" : String(opts.project_id);
+    }
+    if (Object.keys(body).length === 0) {
+      return {
+        state: "error",
+        error: "invalid_arguments",
+        detail: "at least one of archived, starred, or project_id is required",
+      };
+    }
+    const qs = encodeQuery({
+      expected_project_id:
+        typeof opts.expected_project_id === "string" ? opts.expected_project_id.trim() : "",
+    });
+    const suffix = qs ? `?${qs}` : "";
+    const res = await apiFetch(
+      `/conversation/${encodeURIComponent(chatId)}${suffix}`,
+      { method: "PATCH", body: JSON.stringify(body) },
+      20000
+    );
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", chat_id: chatId, updated: body };
+  }
+
+  async function deleteChat(opts = {}) {
+    const chatId = typeof opts.chat_id === "string" ? opts.chat_id.trim() : "";
+    if (!chatId) {
+      return { state: "error", error: "invalid_arguments", detail: "chat_id is required" };
+    }
+    const qs = opts.delete_artifacts
+      ? "?delete_generated_artifacts=true&delete_uploaded_artifacts=true"
+      : "";
+    const res = await apiFetch(
+      `/conversation/id/${encodeURIComponent(chatId)}${qs}`,
+      { method: "DELETE" },
+      20000
+    );
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", chat_id: chatId, deleted: true };
+  }
+
+  async function branchChat(opts = {}) {
+    const chatId = typeof opts.chat_id === "string" ? opts.chat_id.trim() : "";
+    const messageId = typeof opts.message_id === "string" ? opts.message_id.trim() : "";
+    if (!chatId || !messageId) {
+      return {
+        state: "error",
+        error: "invalid_arguments",
+        detail: "chat_id and message_id are required",
+      };
+    }
+    const res = await apiFetch(
+      "/conversation/new_branch",
+      {
+        method: "POST",
+        body: JSON.stringify({ conversation_id: chatId, message_id: messageId }),
+      },
+      25000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    const conv = res.json.conversation || res.json;
+    return {
+      state: "ok",
+      source_chat_id: chatId,
+      message_id: messageId,
+      new_chat_id: conv.conversation_id || conv.id || null,
+      title: conv.title || null,
+    };
+  }
+
+  async function listChatFiles(opts = {}) {
+    const chatId = typeof opts.chat_id === "string" ? opts.chat_id.trim() : "";
+    if (!chatId) {
+      return { state: "error", error: "invalid_arguments", detail: "chat_id is required" };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const limit = Math.max(1, Math.min(200, Number(opts.limit) || 50));
+    const qs = encodeQuery({
+      limit,
+      cursor: typeof opts.cursor === "string" ? opts.cursor.trim() : "",
+    });
+    const res = await apiFetch(
+      `/conversations/${encodeURIComponent(chatId)}/files?${qs}`,
+      { method: "GET", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      chat_id: chatId,
+      items: Array.isArray(res.json.items) ? sanitizeControlPayload(res.json.items) : [],
+      next_cursor: res.json.cursor || null,
+    };
+  }
+
+  async function lockChat(opts = {}) {
+    const chatId = typeof opts.chat_id === "string" ? opts.chat_id.trim() : "";
+    if (!chatId || typeof opts.locked !== "boolean") {
+      return {
+        state: "error",
+        error: "invalid_arguments",
+        detail: "chat_id and boolean locked are required",
+      };
+    }
+    const path = opts.locked
+      ? `/conversation/${encodeURIComponent(chatId)}/lock`
+      : `/conversation/${encodeURIComponent(chatId)}/unlock_permanently`;
+    const res = await apiFetch(path, { method: "POST", body: JSON.stringify({}) }, 20000);
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", chat_id: chatId, locked: opts.locked };
+  }
+
+  async function updateProject(opts = {}) {
+    const projectId = typeof opts.project_id === "string" ? opts.project_id.trim() : "";
+    if (!validProjectId(projectId)) {
+      return { state: "error", error: "invalid_project_id", detail: "invalid project_id" };
+    }
+    const body = {};
+    for (const key of ["name", "instructions", "emoji", "theme", "memory_scope"]) {
+      if (opts[key] !== undefined) body[key] = opts[key];
+    }
+    if (Object.keys(body).length === 0) {
+      return {
+        state: "error",
+        error: "invalid_arguments",
+        detail: "at least one project field is required",
+      };
+    }
+    const res = await apiFetch(
+      `/projects/${encodeURIComponent(projectId)}`,
+      { method: "PATCH", body: JSON.stringify(body) },
+      25000
+    );
+    if (!res.ok) return backendFailure(res);
+    if (res.json && res.json.error) {
+      return { state: "error", error: "project_update_failed", detail: String(res.json.error) };
+    }
+    return {
+      state: "ok",
+      project_id: projectId,
+      updated: Object.keys(body),
+      project: sanitizeControlPayload(res.json || null),
+    };
+  }
+
+  async function deleteProject(opts = {}) {
+    const projectId = typeof opts.project_id === "string" ? opts.project_id.trim() : "";
+    if (!validProjectId(projectId)) {
+      return { state: "error", error: "invalid_project_id", detail: "invalid project_id" };
+    }
+    const res = await apiFetch(`/gizmos/${encodeURIComponent(projectId)}`, { method: "DELETE" }, 25000);
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", project_id: projectId, deleted: true };
+  }
+
+  async function projectMemberships(opts = {}) {
+    const ids = Array.isArray(opts.chat_ids)
+      ? opts.chat_ids.filter((x) => typeof x === "string" && x.trim()).slice(0, 100)
+      : [];
+    if (ids.length === 0) {
+      return { state: "error", error: "invalid_arguments", detail: "chat_ids array is required" };
+    }
+    const res = await apiFetch(
+      "/projects/conversation-memberships",
+      { method: "POST", body: JSON.stringify({ conversation_ids: ids }) },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      project_ids: sanitizeControlPayload(res.json.project_ids || {}),
+    };
+  }
+
+  async function listProjectFiles(opts = {}) {
+    const projectId = typeof opts.project_id === "string" ? opts.project_id.trim() : "";
+    if (!validProjectId(projectId)) {
+      return { state: "error", error: "invalid_project_id", detail: "invalid project_id" };
+    }
+    const res = await apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/files`,
+      { method: "GET" },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      project_id: projectId,
+      files: sanitizeControlPayload(res.json.files || res.json.items || res.json),
+    };
+  }
+
+  async function dotPrimary(opts = {}) {
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const res = await apiFetch("/tbo/primary", { method: "GET", headers: scoped.headers }, 20000);
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      account_id: scoped.accountId,
+      primary: sanitizeControlPayload(res.json),
+    };
+  }
+
+  async function dotGet(opts = {}) {
+    const dotId = typeof opts.dot_id === "string" ? opts.dot_id.trim() : "";
+    if (!dotId) return { state: "error", error: "invalid_arguments", detail: "dot_id is required" };
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const enc = encodeURIComponent(dotId);
+    const res = await apiFetch(`/tbo/${enc}`, { method: "GET", headers: scoped.headers }, 20000);
+    if (!res.ok || !res.json) return backendFailure(res);
+    const out = {
+      state: "ok",
+      dot_id: dotId,
+      dot: sanitizeControlPayload(res.json),
+    };
+    if (opts.include_status === true) {
+      const [envRes, compRes, rootRes] = await Promise.all([
+        apiFetch(`/tbo/${enc}/environment/status`, { method: "GET", headers: scoped.headers }, 15000),
+        apiFetch(`/tbo/${enc}/computers?include_cloud=false`, { method: "GET", headers: scoped.headers }, 15000),
+        apiFetch(`/tbo/${enc}/root-thread`, { method: "GET", headers: scoped.headers }, 15000),
+      ]);
+      out.environment_status = envRes.ok ? sanitizeControlPayload(envRes.json) : { error: envRes.status };
+      out.computers = compRes.ok ? sanitizeControlPayload(compRes.json) : { error: compRes.status };
+      out.root_thread = rootRes.ok ? sanitizeControlPayload(rootRes.json) : { error: rootRes.status };
+    }
+    return out;
+  }
+
+  async function dotThreads(opts = {}) {
+    const dotId = typeof opts.dot_id === "string" ? opts.dot_id.trim() : "";
+    if (!dotId) return { state: "error", error: "invalid_arguments", detail: "dot_id is required" };
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const limit = Math.max(1, Math.min(100, Number(opts.limit) || 50));
+    const qs = encodeQuery({
+      limit,
+      include_hidden: "false",
+      cursor: typeof opts.cursor === "string" ? opts.cursor.trim() : "",
+    });
+    const enc = encodeURIComponent(dotId);
+    const [threadsRes, rootRes] = await Promise.all([
+      apiFetch(`/tbo/${enc}/threads?${qs}`, { method: "GET", headers: scoped.headers }, 20000),
+      apiFetch(`/tbo/${enc}/root-thread`, { method: "GET", headers: scoped.headers }, 15000),
+    ]);
+    if (!threadsRes.ok || !threadsRes.json) return backendFailure(threadsRes);
+    return {
+      state: "ok",
+      dot_id: dotId,
+      root_thread_id: rootRes.ok && rootRes.json ? rootRes.json.root_thread_id || null : null,
+      items: Array.isArray(threadsRes.json.items) ? sanitizeControlPayload(threadsRes.json.items) : [],
+      next_cursor: threadsRes.json.cursor || null,
+    };
+  }
+
+  async function dotActivity(opts = {}) {
+    const dotId = typeof opts.dot_id === "string" ? opts.dot_id.trim() : "";
+    if (!dotId) return { state: "error", error: "invalid_arguments", detail: "dot_id is required" };
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const limit = Math.max(1, Math.min(100, Number(opts.limit) || 25));
+    const enc = encodeURIComponent(dotId);
+    const topicId = typeof opts.topic_id === "string" && opts.topic_id.trim() ? opts.topic_id.trim() : null;
+    const cursorStr = typeof opts.cursor === "string" ? opts.cursor.trim() : "";
+    if (topicId) {
+      const qs = encodeQuery({ limit, cursor: cursorStr });
+      const res = await apiFetch(
+        `/tbo/${enc}/activity/topics/${encodeURIComponent(topicId)}/items?${qs}`,
+        { method: "GET", headers: scoped.headers },
+        20000
+      );
+      if (!res.ok || !res.json) return backendFailure(res);
+      return {
+        state: "ok",
+        dot_id: dotId,
+        topic_id: topicId,
+        items: sanitizeControlPayload(res.json.items || res.json.data || []),
+        next_cursor: res.json.cursor || null,
+      };
+    }
+    const qs = encodeQuery({ limit, cursor: cursorStr, include_computer_use: "true" });
+    const res = await apiFetch(
+      `/tbo/${enc}/activity/topics?${qs}`,
+      { method: "GET", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      dot_id: dotId,
+      topics: sanitizeControlPayload(res.json.data || res.json.items || []),
+      next_cursor: res.json.cursor || null,
+    };
+  }
+
+  async function dotRuntime(opts = {}) {
+    const dotId = typeof opts.dot_id === "string" ? opts.dot_id.trim() : "";
+    const action = typeof opts.action === "string" ? opts.action.trim() : "";
+    if (!dotId || !["wake", "pause", "resume"].includes(action)) {
+      return {
+        state: "error",
+        error: "invalid_arguments",
+        detail: "dot_id and action (wake|pause|resume) are required",
+      };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const enc = encodeURIComponent(dotId);
+    let path;
+    let body;
+    if (action === "wake") {
+      path = `/tbo/${enc}/environment/wake`;
+      body = undefined;
+    } else if (action === "pause") {
+      path = `/tbo/${enc}/runtime/pause`;
+      body = undefined;
+    } else {
+      path = `/tbo/${enc}/runtime/resume`;
+      body = opts.clear_safety_flag === true ? JSON.stringify({ clear_safety_flag: true }) : undefined;
+    }
+    const res = await apiFetch(
+      path,
+      { method: "POST", headers: scoped.headers, ...(body ? { body } : {}) },
+      30000
+    );
+    if (!res.ok) return backendFailure(res);
+    return {
+      state: "ok",
+      dot_id: dotId,
+      action,
+      result: sanitizeControlPayload(res.json || {}),
+    };
+  }
+
+  async function dotStartThread(opts = {}) {
+    const dotId = typeof opts.dot_id === "string" ? opts.dot_id.trim() : "";
+    if (!dotId) return { state: "error", error: "invalid_arguments", detail: "dot_id is required" };
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const res = await apiFetch(
+      `/tbo/start_dot_thread/${encodeURIComponent(dotId)}`,
+      { method: "POST", headers: scoped.headers },
+      30000
+    );
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", dot_id: dotId, result: sanitizeControlPayload(res.json || {}) };
+  }
+
+  async function dotDm(opts = {}) {
+    const dotId = typeof opts.dot_id === "string" ? opts.dot_id.trim() : "";
+    if (!dotId) return { state: "error", error: "invalid_arguments", detail: "dot_id is required" };
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const dmRes = await apiFetch(
+      `/messaging/dots/${encodeURIComponent(dotId)}/dm`,
+      { method: "POST", headers: scoped.headers },
+      25000
+    );
+    if (!dmRes.ok || !dmRes.json) return backendFailure(dmRes);
+    const roomId = dmRes.json.id || dmRes.json.room_id || null;
+    if (typeof opts.text === "string" && opts.text.trim() && roomId) {
+      const sent = await dotRoomSend({
+        room_id: roomId,
+        text: opts.text,
+        account_id: opts.account_id,
+      });
+      if (sent.state !== "ok") return sent;
+      return { state: "ok", dot_id: dotId, room_id: roomId, message: sent.message };
+    }
+    return { state: "ok", dot_id: dotId, room_id: roomId, room: sanitizeControlPayload(dmRes.json) };
+  }
+
+  async function dotRoomMessages(opts = {}) {
+    const roomId = typeof opts.room_id === "string" ? opts.room_id.trim() : "";
+    if (!roomId) return { state: "error", error: "invalid_arguments", detail: "room_id is required" };
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const limit = Math.max(1, Math.min(100, Number(opts.limit) || 25));
+    const qs = encodeQuery({
+      limit,
+      before: typeof opts.before === "string" ? opts.before.trim() : "",
+      after: typeof opts.after === "string" ? opts.after.trim() : "",
+    });
+    const res = await apiFetch(
+      `/messaging/rooms/${encodeURIComponent(roomId)}/messages?${qs}`,
+      { method: "GET", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      room_id: roomId,
+      items: Array.isArray(res.json.items) ? sanitizeControlPayload(res.json.items) : [],
+    };
+  }
+
+  async function dotRoomSend(opts = {}) {
+    const roomId = typeof opts.room_id === "string" ? opts.room_id.trim() : "";
+    const text = typeof opts.text === "string" ? opts.text.trim() : "";
+    if (!roomId || !text) {
+      return { state: "error", error: "invalid_arguments", detail: "room_id and text are required" };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const headers = {
+      ...scoped.headers,
+      "x-openai-client-time-zone": Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+    };
+    const res = await apiFetch(
+      `/messaging/rooms/${encodeURIComponent(roomId)}/messages`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content: { text, attachments: [] } }),
+      },
+      25000
+    );
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", room_id: roomId, message: sanitizeControlPayload(res.json || {}) };
+  }
+
+  async function dotAutomationsList(opts = {}) {
+    const dotId = typeof opts.dot_id === "string" ? opts.dot_id.trim() : "";
+    if (!dotId) return { state: "error", error: "invalid_arguments", detail: "dot_id is required" };
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const limit = Math.max(1, Math.min(100, Number(opts.limit) || 50));
+    const qs = encodeQuery({
+      limit,
+      cursor: typeof opts.cursor === "string" ? opts.cursor.trim() : "",
+    });
+    const res = await apiFetch(
+      `/tbo/${encodeURIComponent(dotId)}/automations?${qs}`,
+      { method: "GET", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      dot_id: dotId,
+      items: Array.isArray(res.json.items) ? sanitizeControlPayload(res.json.items) : [],
+      next_cursor: res.json.cursor || null,
+    };
+  }
+
+  async function dotAutomationManage(opts = {}) {
+    const dotId = typeof opts.dot_id === "string" ? opts.dot_id.trim() : "";
+    const action = typeof opts.action === "string" ? opts.action.trim() : "";
+    if (!dotId || !["create", "set_status", "remove"].includes(action)) {
+      return {
+        state: "error",
+        error: "invalid_arguments",
+        detail: "dot_id and action (create|set_status|remove) are required",
+      };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const enc = encodeURIComponent(dotId);
+    let path;
+    let body;
+    if (action === "create") {
+      const prompt = typeof opts.prompt === "string" ? opts.prompt.trim() : "";
+      if (!prompt) {
+        return { state: "error", error: "invalid_arguments", detail: "prompt is required for create" };
+      }
+      const title =
+        typeof opts.title === "string" && opts.title.trim()
+          ? opts.title.trim().slice(0, 80)
+          : prompt.replace(/\s+/g, " ").slice(0, 80);
+      path = `/tbo/${enc}/automations`;
+      body = {
+        title,
+        prompt,
+        is_enabled: opts.is_enabled !== false,
+        notifications_enabled: opts.notifications_enabled !== false,
+        email_enabled: Boolean(opts.email_enabled),
+        default_timezone:
+          (typeof opts.timezone === "string" && opts.timezone.trim()) ||
+          Intl.DateTimeFormat().resolvedOptions().timeZone ||
+          "UTC",
+        ...(typeof opts.schedule === "string" && opts.schedule.trim()
+          ? { schedule: opts.schedule.trim() }
+          : {}),
+      };
+    } else if (action === "set_status") {
+      const automationId = typeof opts.automation_id === "string" ? opts.automation_id.trim() : "";
+      if (!automationId || typeof opts.is_enabled !== "boolean") {
+        return {
+          state: "error",
+          error: "invalid_arguments",
+          detail: "automation_id and boolean is_enabled are required",
+        };
+      }
+      path = `/tbo/${enc}/automations/set_status`;
+      body = { jawbone_id: automationId, is_enabled: opts.is_enabled };
+    } else {
+      const automationId = typeof opts.automation_id === "string" ? opts.automation_id.trim() : "";
+      if (!automationId) {
+        return { state: "error", error: "invalid_arguments", detail: "automation_id is required" };
+      }
+      path = `/tbo/${enc}/automations/remove`;
+      body = { automation_id: automationId };
+    }
+    const res = await apiFetch(
+      path,
+      { method: "POST", headers: scoped.headers, body: JSON.stringify(body) },
+      25000
+    );
+    if (!res.ok) return backendFailure(res);
+    return {
+      state: "ok",
+      dot_id: dotId,
+      action,
+      result: sanitizeControlPayload(res.json || {}),
+    };
+  }
+
+  async function listMemories(opts = {}) {
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const res = await apiFetch(
+      "/memories?include_memory_entries=true",
+      { method: "GET", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      account_id: scoped.accountId,
+      memories: sanitizeControlPayload(res.json.memories || res.json.items || res.json),
+    };
+  }
+
+  async function deleteMemory(opts = {}) {
+    const memoryId = typeof opts.memory_id === "string" ? opts.memory_id.trim() : "";
+    if (!memoryId) {
+      return { state: "error", error: "invalid_arguments", detail: "memory_id is required" };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const res = await apiFetch(
+      `/memories/${encodeURIComponent(memoryId)}`,
+      { method: "DELETE", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", memory_id: memoryId, deleted: true };
+  }
+
+  async function updateMemoryStatus(opts = {}) {
+    const memoryId = typeof opts.memory_id === "string" ? opts.memory_id.trim() : "";
+    const statusVal = typeof opts.status === "string" ? opts.status.trim() : "";
+    if (!memoryId || !statusVal) {
+      return {
+        state: "error",
+        error: "invalid_arguments",
+        detail: "memory_id and status are required",
+      };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const res = await apiFetch(
+      `/memories/${encodeURIComponent(memoryId)}/status`,
+      { method: "PATCH", headers: scoped.headers, body: JSON.stringify({ status: statusVal }) },
+      20000
+    );
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", memory_id: memoryId, status: statusVal };
+  }
+
+  async function getInstructions(opts = {}) {
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const res = await apiFetch(
+      "/user_system_messages",
+      { method: "GET", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      account_id: scoped.accountId,
+      instructions: sanitizeControlPayload(res.json),
+    };
+  }
+
+  async function updateInstructions(opts = {}) {
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const allowed = [
+      "about_user_message",
+      "about_model_message",
+      "enabled",
+      "name_user_message",
+      "role_user_message",
+      "traits_model_message",
+      "other_user_message",
+    ];
+    const body = {};
+    for (const key of allowed) {
+      if (opts[key] !== undefined) body[key] = opts[key];
+    }
+    if (Object.keys(body).length === 0) {
+      return {
+        state: "error",
+        error: "invalid_arguments",
+        detail: "at least one instruction field is required",
+      };
+    }
+    const res = await apiFetch(
+      "/user_system_messages",
+      { method: "PATCH", headers: scoped.headers, body: JSON.stringify(body) },
+      20000
+    );
+    if (!res.ok) return backendFailure(res);
+    return {
+      state: "ok",
+      account_id: scoped.accountId,
+      instructions: sanitizeControlPayload(res.json || body),
+    };
+  }
+
+  async function listAutomations(opts = {}) {
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const limit = Math.max(1, Math.min(100, Number(opts.limit) || 25));
+    const qs = encodeQuery({
+      limit,
+      cursor: typeof opts.cursor === "string" ? opts.cursor.trim() : "",
+      filter: typeof opts.filter === "string" ? opts.filter.trim() : "",
+    });
+    const res = await apiFetch(
+      `/automations?${qs}`,
+      { method: "GET", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      items: Array.isArray(res.json.items) ? sanitizeControlPayload(res.json.items) : [],
+      next_cursor: res.json.cursor || null,
+    };
+  }
+
+  async function manageAutomation(opts = {}) {
+    const action = typeof opts.action === "string" ? opts.action.trim() : "";
+    if (!["save", "set_status", "remove"].includes(action)) {
+      return {
+        state: "error",
+        error: "invalid_arguments",
+        detail: "action (save|set_status|remove) is required",
+      };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    let path;
+    let body;
+    if (action === "save") {
+      const prompt = typeof opts.prompt === "string" ? opts.prompt.trim() : "";
+      if (!prompt) {
+        return { state: "error", error: "invalid_arguments", detail: "prompt is required for save" };
+      }
+      path = "/automations/save";
+      body = {
+        prompt,
+        ...(typeof opts.title === "string" && opts.title.trim() ? { title: opts.title.trim() } : {}),
+        ...(typeof opts.automation_id === "string" && opts.automation_id.trim()
+          ? { jawbone_id: opts.automation_id.trim() }
+          : {}),
+        ...(typeof opts.schedule === "string" && opts.schedule.trim()
+          ? { schedule: opts.schedule.trim() }
+          : {}),
+        ...(typeof opts.is_enabled === "boolean" ? { is_enabled: opts.is_enabled } : {}),
+      };
+    } else if (action === "set_status") {
+      const automationId = typeof opts.automation_id === "string" ? opts.automation_id.trim() : "";
+      if (!automationId || typeof opts.is_enabled !== "boolean") {
+        return {
+          state: "error",
+          error: "invalid_arguments",
+          detail: "automation_id and boolean is_enabled are required",
+        };
+      }
+      path = "/automations/set_status";
+      body = { jawbone_id: automationId, is_enabled: opts.is_enabled };
+    } else {
+      const automationId = typeof opts.automation_id === "string" ? opts.automation_id.trim() : "";
+      if (!automationId) {
+        return { state: "error", error: "invalid_arguments", detail: "automation_id is required" };
+      }
+      path = "/automations/remove";
+      body = { automation_id: automationId };
+    }
+    const res = await apiFetch(
+      path,
+      { method: "POST", headers: scoped.headers, body: JSON.stringify(body) },
+      25000
+    );
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", action, result: sanitizeControlPayload(res.json || {}) };
+  }
+
+  async function getUserSettings(opts = {}) {
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const res = await apiFetch("/settings/user", { method: "GET", headers: scoped.headers }, 20000);
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      account_id: scoped.accountId,
+      settings: sanitizeControlPayload(res.json),
+    };
+  }
+
+  async function setDefaultModel(opts = {}) {
+    const modelSlug = typeof opts.model_slug === "string" ? opts.model_slug.trim() : "";
+    if (!modelSlug) {
+      return { state: "error", error: "invalid_arguments", detail: "model_slug is required" };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const qs = encodeQuery({
+      model_slug: modelSlug,
+      thinking_effort: typeof opts.thinking_effort === "string" ? opts.thinking_effort.trim() : "",
+    });
+    const res = await apiFetch(
+      `/settings/user_last_used_model_config?${qs}`,
+      { method: "PATCH", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok) return backendFailure(res);
+    return {
+      state: "ok",
+      model_slug: modelSlug,
+      thinking_effort: opts.thinking_effort || null,
+      result: sanitizeControlPayload(res.json || { success: true }),
+    };
+  }
+
+  async function libraryList(opts = {}) {
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const qs = encodeQuery({
+      parent_directory_id:
+        typeof opts.parent_directory_id === "string" ? opts.parent_directory_id.trim() : "",
+      cursor: typeof opts.cursor === "string" ? opts.cursor.trim() : "",
+      include_files: opts.include_files === false ? "false" : "true",
+    });
+    const res = await apiFetch(
+      `/files/library/nodes?${qs}`,
+      { method: "GET", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      items: Array.isArray(res.json.items) ? sanitizeControlPayload(res.json.items) : [],
+      next_cursor: res.json.cursor || null,
+    };
+  }
+
+  async function libraryRecents(opts = {}) {
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const limit = Math.max(1, Math.min(100, Number(opts.limit) || 25));
+    const qs = encodeQuery({ limit });
+    const res = await apiFetch(
+      `/files/library/recents?${qs}`,
+      { method: "GET", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      items: Array.isArray(res.json.items) ? sanitizeControlPayload(res.json.items) : [],
+      next_cursor: res.json.cursor || null,
+    };
+  }
+
+  async function librarySearch(opts = {}) {
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const limit = Math.max(1, Math.min(100, Number(opts.limit) || 25));
+    const query = typeof opts.query === "string" ? opts.query.trim() : "";
+    if (opts.shared_only === true && query) {
+      const qs = encodeQuery({ q: query, limit });
+      const res = await apiFetch(
+        `/files/library/shared/search?${qs}`,
+        { method: "GET", headers: scoped.headers },
+        20000
+      );
+      if (!res.ok || !res.json) return backendFailure(res);
+      return {
+        state: "ok",
+        items: Array.isArray(res.json.items) ? sanitizeControlPayload(res.json.items) : [],
+        next_cursor: res.json.cursor || null,
+      };
+    }
+    const body = {
+      limit,
+      cursor: typeof opts.cursor === "string" && opts.cursor.trim() ? opts.cursor.trim() : null,
+      include_hidden_files: false,
+      include_saved_entities: true,
+      ...(query ? { query } : {}),
+    };
+    const res = await apiFetch(
+      "/files/library",
+      { method: "POST", headers: scoped.headers, body: JSON.stringify(body) },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      items: Array.isArray(res.json.items) ? sanitizeControlPayload(res.json.items) : [],
+      next_cursor: res.json.cursor || null,
+    };
+  }
+
+  async function libraryGetFile(opts = {}) {
+    const fileId = typeof opts.file_id === "string" ? opts.file_id.trim() : "";
+    if (!fileId) return { state: "error", error: "invalid_arguments", detail: "file_id is required" };
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const enc = encodeURIComponent(fileId);
+    let res = await apiFetch(`/files/library/files/${enc}`, { method: "GET", headers: scoped.headers }, 20000);
+    if (!res.ok && (res.status === 403 || res.status === 404)) {
+      res = await apiFetch(`/files/library/files/${enc}/node`, { method: "GET", headers: scoped.headers }, 20000);
+    }
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      file_id: fileId,
+      file: sanitizeControlPayload(res.json),
+    };
+  }
+
+  async function libraryStorage(opts = {}) {
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const res = await apiFetch("/files/library/storage/usage", { method: "GET", headers: scoped.headers }, 20000);
+    if (!res.ok || !res.json) return backendFailure(res);
+    return { state: "ok", usage: sanitizeControlPayload(res.json) };
+  }
+
+  async function libraryMkdir(opts = {}) {
+    const name = typeof opts.name === "string" ? opts.name.trim() : "";
+    if (!name || name.length > 200) {
+      return { state: "error", error: "invalid_arguments", detail: "name must be 1..=200 chars" };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const body = {
+      name,
+      parent_directory_id:
+        typeof opts.parent_directory_id === "string" && opts.parent_directory_id.trim()
+          ? opts.parent_directory_id.trim()
+          : null,
+    };
+    const res = await apiFetch(
+      "/files/library/directories",
+      { method: "POST", headers: scoped.headers, body: JSON.stringify(body) },
+      20000
+    );
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", directory: sanitizeControlPayload(res.json || {}) };
+  }
+
+  async function libraryWriteInline(opts = {}) {
+    const fileName = typeof opts.file_name === "string" ? opts.file_name.trim() : "";
+    const content = typeof opts.content === "string" ? opts.content : "";
+    if (!fileName || fileName.length > 200) {
+      return { state: "error", error: "invalid_arguments", detail: "file_name must be 1..=200 chars" };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const createKey =
+      typeof opts.create_key === "string" && opts.create_key.trim()
+        ? opts.create_key.trim()
+        : (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function"
+            ? globalThis.crypto.randomUUID()
+            : `inline-${Date.now()}`);
+    const body = {
+      content: content || "\n",
+      file_name: fileName,
+      create_key: createKey,
+      directory_id:
+        typeof opts.directory_id === "string" && opts.directory_id.trim()
+          ? opts.directory_id.trim()
+          : null,
+      library_file_info: { library_artifact_type: "writing_block" },
+    };
+    const res = await apiFetch(
+      "/files/library/files/inline-content",
+      { method: "POST", headers: scoped.headers, body: JSON.stringify(body) },
+      25000
+    );
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", file: sanitizeControlPayload(res.json || {}) };
+  }
+
+  async function libraryRename(opts = {}) {
+    const itemId = typeof opts.item_id === "string" ? opts.item_id.trim() : "";
+    const kind = typeof opts.kind === "string" ? opts.kind.trim() : "";
+    const name = typeof opts.name === "string" ? opts.name.trim() : "";
+    if (!itemId || !["file", "directory"].includes(kind) || !name || name.length > 200) {
+      return {
+        state: "error",
+        error: "invalid_arguments",
+        detail: "item_id, kind (file|directory), and name are required",
+      };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const enc = encodeURIComponent(itemId);
+    const path =
+      kind === "directory" ? `/files/library/directories/${enc}` : `/files/library/files/${enc}`;
+    const body = kind === "directory" ? { name } : { file_name: name };
+    const res = await apiFetch(
+      path,
+      { method: "PATCH", headers: scoped.headers, body: JSON.stringify(body) },
+      20000
+    );
+    if (!res.ok) return backendFailure(res);
+    return {
+      state: "ok",
+      item_id: itemId,
+      kind,
+      name,
+      item: sanitizeControlPayload(res.json || {}),
+    };
+  }
+
+  async function libraryMove(opts = {}) {
+    const fileId = typeof opts.file_id === "string" ? opts.file_id.trim() : "";
+    if (!fileId) return { state: "error", error: "invalid_arguments", detail: "file_id is required" };
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const directoryId =
+      typeof opts.directory_id === "string" && opts.directory_id.trim()
+        ? opts.directory_id.trim()
+        : null;
+    const res = await apiFetch(
+      `/files/library/files/${encodeURIComponent(fileId)}/move`,
+      { method: "PATCH", headers: scoped.headers, body: JSON.stringify({ directory_id: directoryId }) },
+      20000
+    );
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", file_id: fileId, directory_id: directoryId };
+  }
+
+  async function libraryTrash(opts = {}) {
+    const itemId = typeof opts.item_id === "string" ? opts.item_id.trim() : "";
+    const kind = typeof opts.kind === "string" ? opts.kind.trim() : "";
+    if (!itemId || !["file", "directory"].includes(kind)) {
+      return {
+        state: "error",
+        error: "invalid_arguments",
+        detail: "item_id and kind (file|directory) are required",
+      };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const enc = encodeURIComponent(itemId);
+    const path =
+      kind === "directory" ? `/files/library/directories/${enc}` : `/files/library/files/${enc}`;
+    const res = await apiFetch(path, { method: "DELETE", headers: scoped.headers }, 20000);
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", item_id: itemId, kind, trashed: true };
+  }
+
+  async function libraryRestore(opts = {}) {
+    const fileId = typeof opts.file_id === "string" ? opts.file_id.trim() : "";
+    if (!fileId) return { state: "error", error: "invalid_arguments", detail: "file_id is required" };
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const res = await apiFetch(
+      `/files/library/files/${encodeURIComponent(fileId)}/restore`,
+      { method: "POST", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", file_id: fileId, restored: true };
+  }
+
+  async function libraryFavorites(opts = {}) {
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const limit = Math.max(1, Math.min(100, Number(opts.limit) || 25));
+    const qs = encodeQuery({
+      limit,
+      cursor: typeof opts.cursor === "string" ? opts.cursor.trim() : "",
+    });
+    const res = await apiFetch(
+      `/files/library/favorites?${qs}`,
+      { method: "GET", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok || !res.json) return backendFailure(res);
+    return {
+      state: "ok",
+      items: Array.isArray(res.json.items) ? sanitizeControlPayload(res.json.items) : [],
+      next_cursor: res.json.cursor || null,
+    };
+  }
+
+  async function libraryFavoriteAdd(opts = {}) {
+    const fileId = typeof opts.file_id === "string" ? opts.file_id.trim() : "";
+    if (!fileId) return { state: "error", error: "invalid_arguments", detail: "file_id is required" };
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const res = await apiFetch(
+      "/files/library/favorites",
+      {
+        method: "POST",
+        headers: scoped.headers,
+        body: JSON.stringify({ target_ref: { type: "library_file", library_file_id: fileId } }),
+      },
+      20000
+    );
+    if (!res.ok) return backendFailure(res);
+    return {
+      state: "ok",
+      file_id: fileId,
+      favorite_id: res.json && res.json.favorite_id ? res.json.favorite_id : null,
+    };
+  }
+
+  async function libraryFavoriteRemove(opts = {}) {
+    const favoriteId = typeof opts.favorite_id === "string" ? opts.favorite_id.trim() : "";
+    if (!favoriteId) {
+      return { state: "error", error: "invalid_arguments", detail: "favorite_id is required" };
+    }
+    const scoped = await resolveScopedAccountHeaders(opts.account_id);
+    if (scoped.error) return scoped.error;
+    const res = await apiFetch(
+      `/files/library/favorites/${encodeURIComponent(favoriteId)}`,
+      { method: "DELETE", headers: scoped.headers },
+      20000
+    );
+    if (!res.ok) return backendFailure(res);
+    return { state: "ok", favorite_id: favoriteId, removed: true };
+  }
+
   function acknowledgeAdmission(lane, token) {
     const turn = activeTurns.get(lane);
     if (!turn || turn.admissionToken !== token || turn.state !== "in_progress" ||
@@ -3343,15 +4659,62 @@
     listChats,
     readChat,
     renameChat,
+    searchChats,
+    updateChat,
+    deleteChat,
+    branchChat,
+    listChatFiles,
+    lockChat,
     listProjects: (opts = {}, expiresAt) => projectOperation(listProjects, opts, expiresAt),
     readProject: (opts = {}, expiresAt) => projectOperation(readProject, opts, expiresAt),
     createProject: (opts = {}, expiresAt) => projectOperation(createProject, opts, expiresAt, true),
+    updateProject,
+    deleteProject,
+    projectMemberships,
+    listProjectFiles,
     sendMessage,
     observeChat,
     stopGeneration,
     listConnectors,
     registerConnector,
     refreshConnector,
+    deleteConnector,
+    updateConnector,
+    connectorActions,
+    dotPrimary,
+    dotGet,
+    dotThreads,
+    dotActivity,
+    dotRuntime,
+    dotStartThread,
+    dotDm,
+    dotRoomMessages,
+    dotRoomSend,
+    dotAutomationsList,
+    dotAutomationManage,
+    listMemories,
+    deleteMemory,
+    updateMemoryStatus,
+    getInstructions,
+    updateInstructions,
+    listAutomations,
+    manageAutomation,
+    getUserSettings,
+    setDefaultModel,
+    libraryList,
+    libraryRecents,
+    librarySearch,
+    libraryGetFile,
+    libraryStorage,
+    libraryMkdir,
+    libraryWriteInline,
+    libraryRename,
+    libraryMove,
+    libraryTrash,
+    libraryRestore,
+    libraryFavorites,
+    libraryFavoriteAdd,
+    libraryFavoriteRemove,
   };
   return { installed: true };
 })();

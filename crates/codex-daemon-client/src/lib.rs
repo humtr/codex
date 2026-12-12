@@ -1278,14 +1278,41 @@ pub fn daemon_stop_via_cli(
     codex_home: &Path,
     shared_home: Option<&Path>,
 ) -> Result<()> {
+    run_daemon_lifecycle_cli(codex_bin, codex_home, shared_home, "stop")
+}
+
+/// Start the managed daemon for a specific `$CODEX_HOME` via official upstream CLI.
+pub fn daemon_start_via_cli(
+    codex_bin: &Path,
+    codex_home: &Path,
+    shared_home: Option<&Path>,
+) -> Result<()> {
+    run_daemon_lifecycle_cli(codex_bin, codex_home, shared_home, "start")
+}
+
+/// Restart the managed daemon for a specific `$CODEX_HOME` via official upstream CLI.
+pub fn daemon_restart_via_cli(
+    codex_bin: &Path,
+    codex_home: &Path,
+    shared_home: Option<&Path>,
+) -> Result<()> {
+    run_daemon_lifecycle_cli(codex_bin, codex_home, shared_home, "restart")
+}
+
+fn run_daemon_lifecycle_cli(
+    codex_bin: &Path,
+    codex_home: &Path,
+    shared_home: Option<&Path>,
+    action: &str,
+) -> Result<()> {
     let mut cmd = Command::new(codex_bin);
-    cmd.args(["app-server", "daemon", "stop"]);
+    cmd.args(["app-server", "daemon", action]);
     configure_daemon_cli_env(&mut cmd, codex_home, shared_home);
     let out = cmd.output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(DaemonError::Cli(format!(
-            "codex app-server daemon stop exited {}: {}",
+            "codex app-server daemon {action} exited {}: {}",
             out.status,
             stderr.trim()
         )));
