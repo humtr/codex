@@ -898,14 +898,13 @@ fn b64(input: &[u8]) -> String {
 
 #[test]
 fn native_mode_selection_keeps_curated_closed_and_daemon_native_non_poisoning_when_stopped() {
-    let root = temp_dir("c1773");
+    let root = temp_dir("native-mode");
     let home = root.join("home");
     let tmp = root.join("tmp");
     let receipt = root.join("receipt");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&tmp).unwrap();
 
-    // 1) Explicit prod-curated without pinned/scoped env stays closed (5 tools, 10 actions).
     let child = Command::new(bin())
         .env("HOME", &home)
         .env("TMPDIR", &tmp)
@@ -944,8 +943,6 @@ fn native_mode_selection_keeps_curated_closed_and_daemon_native_non_poisoning_wh
     assert_eq!(parse(&replies, 4)["error"], "codex_native_not_qualified");
     assert!(!receipt.exists());
 
-    // 2) Default (unset) and candidate-full expose 6 uniform readOnlyHint=true tools and all 9 native RPCs,
-    //    and fail closed without poisoning receipts when the Codex daemon is stopped.
     for mode in [None, Some("candidate-full")] {
         let mut cmd = Command::new(bin());
         cmd.env("HOME", &home)
@@ -993,8 +990,8 @@ fn native_mode_selection_keeps_curated_closed_and_daemon_native_non_poisoning_wh
 }
 
 #[test]
-fn daemon_native_nine_rpcs_end_to_end_over_mock_daemon() {
-    let root = temp_dir("cn9");
+fn daemon_native_fs_and_command_rpcs_over_mock_daemon() {
+    let root = temp_dir("native-daemon");
     let home = root.join("home");
     let tmp = root.join("tmp");
     let rcpt = root.join("rcpt");
@@ -1014,7 +1011,6 @@ fn daemon_native_nine_rpcs_end_to_end_over_mock_daemon() {
     let exec_started = Arc::new(AtomicUsize::new(0));
     let exec_started_srv = Arc::clone(&exec_started);
     let server = thread::spawn(move || {
-        // 8 fs/* connections (7 distinct + 1 format=text read) + 1 shared command/exec+terminate connection = 9
         for conn in listener.incoming().take(9) {
             let stream = conn.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -1048,7 +1044,7 @@ fn daemon_native_nine_rpcs_end_to_end_over_mock_daemon() {
                 match method {
                     "initialize" => {
                         let resp =
-                            json!({"jsonrpc":"2.0","id":id,"result":{"userAgent":"mock-0.177.3"}});
+                            json!({"jsonrpc":"2.0","id":id,"result":{"userAgent":"mock-daemon"}});
                         send_ws_unmasked(&mut writer, resp.to_string().as_bytes());
                     }
                     "fs/createDirectory" | "fs/writeFile" | "fs/copy" | "fs/remove" => {
@@ -1128,7 +1124,6 @@ fn daemon_native_nine_rpcs_end_to_end_over_mock_daemon() {
         serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
 
-    // Exercise all 7 fs/* RPCs + format=text + recovery replay (no re-dispatch)
     for (id, tool, args) in [
         (
             1,
@@ -1185,7 +1180,6 @@ fn daemon_native_nine_rpcs_end_to_end_over_mock_daemon() {
     );
     assert_eq!(replay["replayed_from_receipt"], true);
 
-    // Exercise command/exec concurrently with command/exec/terminate on the exact owning connection
     let exec_sock = mcp_sock.clone();
     let exec_thread = thread::spawn(move || {
         let body = json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"codex_mutate","arguments":{
@@ -1214,7 +1208,6 @@ fn daemon_native_nine_rpcs_end_to_end_over_mock_daemon() {
     }
     assert_eq!(exec_started.load(Ordering::SeqCst), 1);
 
-    // Wrong original_call_id must be denied before dispatch
     let wrong_orig = http_call(
         &json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"codex_mutate","arguments":{
         "action":"command/exec/terminate","call_id":"term-bad","original_call_id":"wrong-exec","intent":"fresh",
@@ -1222,7 +1215,6 @@ fn daemon_native_nine_rpcs_end_to_end_over_mock_daemon() {
     );
     assert_eq!(wrong_orig["error"], "codex_native_authority_denied");
 
-    // Matching original_call_id terminates on the same WebSocket connection
     let term_ok = http_call(
         &json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"codex_mutate","arguments":{
         "action":"command/exec/terminate","call_id":"term-1","original_call_id":"exec-1","intent":"fresh",

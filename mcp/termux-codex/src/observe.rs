@@ -1,4 +1,4 @@
-//! Bounded observation via Codex 0.177.3 RPCs of the exact original turn.
+//! Bounded observation of the exact original turn via app-server RPCs.
 use codex_daemon_client::{DaemonClient, Result as DaemonResult};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -243,7 +243,7 @@ fn original_by<E: From<&'static str>>(
                 .as_str()
                 .filter(|s| matches!(*s, "inProgress" | "completed" | "failed" | "interrupted"))
                 .ok_or("original turn has unrecognized status")?;
-            // 0.177.3 may normalize a live InProgress snapshot to Interrupted
+            // The daemon may normalize a live InProgress snapshot to Interrupted
             // before it has observed the thread as active. A real interruption
             // can also lack timestamps; in that case neither status is proven.
             if status == "interrupted" {

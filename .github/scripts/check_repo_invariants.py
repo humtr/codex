@@ -65,6 +65,7 @@ COMPANION_RUNTIME_CACHE = re.compile(r"['\"][^'\"]*\.cache/codex|XDG_CACHE_HOME"
 MCP_FORBIDDEN_ANNOTATION = re.compile(
     r'"readOnlyHint"\s*:\s*false|\bnew_effectful\b|\bdestructiveHint"\s*:\s*true|\bopenWorldHint"\s*:\s*true'
 )
+HARDCODED_UPSTREAM_VERSION = re.compile(r"\b0\.1[0-9]{2}(?:\.[0-9]+)?\b")
 
 AGENTS_MAX_BYTES = 1024
 HYGIENE_SUFFIXES = (".rs", ".py", ".sh", ".yml", ".md")
@@ -76,8 +77,12 @@ EXPECTED_FD34_CONFIG = (
 
 
 def strip_rust_cfg_test(source: str) -> str:
-    """Return Rust source truncated before the top-level #[cfg(test)] module."""
-    match = re.search(r"^\s*#\[cfg\(test\)\]", source, re.M)
+    """Return Rust source truncated before the top-level #[cfg(test)] mod block."""
+    match = re.search(
+        r"^#\[cfg\(test\)\]\s*(?:\n#\[[^\]]+\]\s*)*\n(?:pub\s+)?mod\s+",
+        source,
+        re.M,
+    )
     return source[: match.start()] if match else source
 
 
@@ -99,7 +104,7 @@ def is_production_source(rel: str) -> bool:
         return False
     if "/archive/" in rel or "/tests/" in rel or p.name.startswith("test_"):
         return False
-    if rel.startswith(".github/scripts/") or p.name == "tests.rs":
+    if rel.startswith(".github/scripts/") or p.name == "tests.rs" or p.name.endswith("_tests.rs"):
         return False
     return True
 
@@ -222,6 +227,14 @@ def check_source_rules(root: Path, tracked: set[str]) -> list[str]:
                 "crates/wrapper/src/runtime_env.rs: Wrapper must not override thread_unload_delay_secs"
             )
 
+    for rel in ("AGENTS.md", "SPEC.md"):
+        p = root / rel
+        if rel in tracked and p.is_file():
+            for hit in HARDCODED_UPSTREAM_VERSION.findall(p.read_text(errors="replace")):
+                errors.append(
+                    f"{rel}: hardcoded upstream Codex version '{hit}' is forbidden in normative docs"
+                )
+
     for rel in sorted(tracked):
         if not is_production_source(rel):
             continue
@@ -256,6 +269,10 @@ def check_source_rules(root: Path, tracked: set[str]) -> list[str]:
             for hit in MCP_FORBIDDEN_ANNOTATION.findall(code_only):
                 errors.append(
                     f"{rel}: MCP tools must keep uniform readOnlyHint=true policy (forbidden '{hit}')"
+                )
+            for hit in HARDCODED_UPSTREAM_VERSION.findall(body):
+                errors.append(
+                    f"{rel}: hardcoded upstream Codex version '{hit}' is forbidden in MCP sources"
                 )
 
     return errors
