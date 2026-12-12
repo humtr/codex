@@ -986,10 +986,29 @@ pub trait McpHandler {
     fn server_version(&self) -> &str;
     fn tools(&self) -> Vec<ToolDef>;
     fn call_tool(&mut self, name: &str, arguments: &Value) -> (Value, bool);
+
+    /// An observer may stop future samples after a confirmed HTTP peer hangup.
+    /// Never use this advisory probe to cancel effects or infer delivery.
+    fn call_tool_with_peer(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        _peer_gone: &dyn Fn() -> bool,
+    ) -> (Value, bool) {
+        self.call_tool(name, arguments)
+    }
 }
 
 /// Process a single parsed MCP JSON-RPC message. Returns `None` for notifications.
 pub fn handle_message<H: McpHandler>(handler: &mut H, msg: &Value) -> Option<Value> {
+    dispatch(handler, msg, None)
+}
+
+fn dispatch<H: McpHandler>(
+    handler: &mut H,
+    msg: &Value,
+    peer: Option<&UnixStream>,
+) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str);
     // Cancellation is a notification: acknowledge recognition without emitting a JSON-RPC reply.
     if method == Some("notifications/cancelled") {
@@ -1051,7 +1070,10 @@ pub fn handle_message<H: McpHandler>(handler: &mut H, msg: &Value) -> Option<Val
                 None | Some(Value::Null) => &default_args,
                 Some(v) => v,
             };
-            let (payload, is_error) = handler.call_tool(name, args);
+            let (payload, is_error) = match peer {
+                Some(stream) => handler.call_tool_with_peer(name, args, &|| peer_gone(stream)),
+                None => handler.call_tool(name, args),
+            };
             Some(tool_result_response(id, &payload, is_error))
         }
         _ => Some(jsonrpc_error(
@@ -1554,6 +1576,31 @@ fn write_http_response(
     writer.flush()
 }
 
+// On Linux/Android a client may half-close its request side and still read
+// our reply. Do not read the stream, request RDHUP or guess on probe errors.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_gone(peer: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: peer.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: peer stays borrowed and exactly one writable pollfd is passed.
+    let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+    confirmed_hangup(ready, fd.revents)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn confirmed_hangup(ready: libc::c_int, events: libc::c_short) -> bool {
+    ready == 1 && events == libc::POLLHUP
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn peer_gone(_: &UnixStream) -> bool {
+    false
+}
+
 fn handle_unix_http_conn<H: McpHandler + Clone>(
     stream: UnixStream,
     mut handler: H,
@@ -1612,7 +1659,7 @@ fn handle_unix_http_conn<H: McpHandler + Clone>(
                             && msg.get("id").is_some();
                         if is_tool_call {
                             if let Some(_permit) = call_sem.try_acquire() {
-                                handle_message(&mut handler, &msg)
+                                dispatch(&mut handler, &msg, Some(&writer))
                             } else {
                                 Some(jsonrpc_error(
                                     msg["id"].clone(),
@@ -2418,6 +2465,25 @@ mod tests {
             }
             (json!({"tool": name, "ok": true}), false)
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn only_a_full_peer_hangup_ends_observation() {
+        assert!(!confirmed_hangup(-1, libc::POLLHUP));
+        assert!(!confirmed_hangup(0, libc::POLLHUP));
+        assert!(!confirmed_hangup(1, libc::POLLHUP | libc::POLLERR));
+        assert!(!confirmed_hangup(1, libc::POLLNVAL));
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        assert!(!peer_gone(&server));
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!peer_gone(&server));
+        server.write_all(b"reply").unwrap();
+        let mut reply = [0u8; 5];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"reply");
+        drop(client);
+        assert!(peer_gone(&server));
     }
 
     fn raw_unix_http(sock: &Path, request: &[u8]) -> String {

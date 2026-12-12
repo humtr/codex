@@ -59,7 +59,7 @@ fn static_tools() -> Vec<ToolDef> {
                     "thread_id": { "type": "string", "description": "Required for action=read or action=items" },
                     "turn_id": { "type": "string", "description": "Optional turn filter for action=items" },
                     "include_turns": { "type": "boolean", "description": "Include turn details on action=read (default false)" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_ITEMS_LIMIT },
                     "cursor": { "type": "string" },
                     "source_kinds": { "type": "array", "maxItems": ThreadSourceKind::ALL.len(), "items": { "type": "string", "enum": ThreadSourceKind::ALL }, "description": "List only. Repeat the filter on every page. Omission uses the daemon's interactive default." },
                     "all_model_providers": { "type": "boolean", "description": "List only. Include threads from every model provider. Repeat on every page." }
@@ -296,6 +296,7 @@ fn build_extension_registry() -> ExtensionRegistry {
 
 const MAX_READ_RESPONSE_BYTES: usize = 512 * 1024;
 const DEFAULT_ITEMS_LIMIT: u64 = 20;
+const MAX_ITEMS_LIMIT: u64 = 100;
 
 fn check_allowed_keys(obj: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
     for key in obj.keys() {
@@ -459,11 +460,9 @@ fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
     (out, false)
 }
 
-fn extract_turn_assistant_text(turn: &Value) -> String {
-    turn["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
+fn extract_turn_assistant_text(items: &[Value]) -> String {
+    items
+        .iter()
         .filter(|item| {
             matches!(
                 item["type"].as_str(),
@@ -487,7 +486,7 @@ fn assistant_text_retains_chronological_and_empty_direct_policy() {
         {"type":"message","text":"third"}
     ]});
     assert_eq!(
-        extract_turn_assistant_text(&turn),
+        extract_turn_assistant_text(turn["items"].as_array().unwrap()),
         "first\n \nsecond\nthird"
     );
 }
@@ -512,14 +511,6 @@ fn find_active_turn_id(
         }
     }
     Ok(None)
-}
-
-fn find_turn_by_id<'a>(thread_val: &'a Value, turn_id: &str) -> Option<&'a Value> {
-    let turns = thread_val.get("turns").and_then(Value::as_array)?;
-    turns
-        .iter()
-        .rev()
-        .find(|t| t.get("id").and_then(Value::as_str) == Some(turn_id))
 }
 
 fn redact_config_summary(cfg_resp: &Value) -> Value {
@@ -889,7 +880,7 @@ impl CodexMcpServer {
             Ok(v) => v.unwrap_or(false),
             Err(e) => return reject_payload("codex_threads_arguments_invalid", e),
         };
-        let limit = match optional_bounded_u64(obj, "limit", 1, 100) {
+        let limit = match optional_bounded_u64(obj, "limit", 1, MAX_ITEMS_LIMIT) {
             Ok(v) => v,
             Err(e) => return reject_payload("codex_threads_arguments_invalid", e),
         };
@@ -1014,63 +1005,59 @@ impl CodexMcpServer {
     ) -> Value {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(wait_ms);
-        let mut last_status = "inProgress".to_owned();
+        let mut last_status = None;
         let mut last_text = String::new();
         let mut settled = false;
         let mut poll_error: Option<String> = None;
 
+        // An ACK always gets one sample, even at zero. wait_ms controls
+        // further polling, not the ability to identify the accepted turn.
+        let mut sample_deadline = started + DAEMON_RPC_TIMEOUT;
         loop {
-            match client.read_thread_raw(thread_id, true) {
-                Ok(raw) => {
-                    if let Err((payload, _)) = check_bounded_response(&raw, "turn polling") {
-                        poll_error = Some(
-                            payload["detail"]
-                                .as_str()
-                                .unwrap_or("turn polling response too large")
-                                .to_owned(),
-                        );
+            match observe::acknowledged_by(
+                |method, params| client.call(method, params),
+                thread_id,
+                turn_id,
+                sample_deadline,
+            ) {
+                Ok((status, text)) => {
+                    poll_error = None;
+                    settled = status != "inProgress";
+                    last_status = Some(status);
+                    last_text = text;
+                    if settled {
                         break;
                     }
-                    let thread = raw.get("thread").unwrap_or(&raw);
-                    if thread.get("id").and_then(Value::as_str) != Some(thread_id) {
-                        poll_error = Some(
-                            "turn polling response did not identify the requested thread"
-                                .to_owned(),
-                        );
-                    } else if let Some(turn) = find_turn_by_id(thread, turn_id) {
-                        match turn.get("status").and_then(Value::as_str) {
-                            Some(st @ ("inProgress" | "completed" | "failed" | "interrupted")) => {
-                                poll_error = None;
-                                last_status = st.to_owned();
-                                last_text = extract_turn_assistant_text(turn);
-                                if st != "inProgress" {
-                                    settled = true;
-                                    break;
-                                }
-                            }
-                            _ => poll_error = Some(
-                                "turn polling response did not provide a recognized turn status"
-                                    .to_owned(),
-                            ),
-                        }
-                    } else {
+                }
+                Err(observe::PollError::Deadline) => {
+                    if last_status.is_none() {
                         poll_error.get_or_insert_with(|| {
-                            "turn polling response did not identify the original turn".to_owned()
+                            "turn polling deadline expired before a complete sample".to_owned()
                         });
                     }
-                }
-                Err(err) if is_fatal_daemon_transport(&err) => {
-                    poll_error = Some(err.to_string());
                     break;
                 }
-                Err(err) => {
+                Err(observe::PollError::Limit(detail)) => {
+                    poll_error = Some(detail);
+                    break;
+                }
+                Err(observe::PollError::Daemon(err)) => {
                     poll_error = Some(err.to_string());
+                    if is_fatal_daemon_transport(&err) {
+                        break;
+                    }
+                }
+                Err(observe::PollError::Invalid(reason)) => {
+                    poll_error.get_or_insert_with(|| reason.to_owned());
                 }
             }
             if wait_ms == 0 || Instant::now() >= deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(
+                Duration::from_millis(120).min(deadline.saturating_duration_since(Instant::now())),
+            );
+            sample_deadline = deadline.min(Instant::now() + DAEMON_RPC_TIMEOUT);
         }
 
         let (text, truncated) = truncate_chars(&last_text, MAX_ASSISTANT_TEXT_CHARS);
@@ -1086,7 +1073,7 @@ impl CodexMcpServer {
             "executed": true,
             "thread_id": thread_id,
             "turn_id": turn_id,
-            "turn_status": if poll_error.is_some() && !settled { "unknown" } else { last_status.as_str() },
+            "turn_status": if poll_error.is_some() && !settled { "unknown" } else { last_status.as_deref().unwrap_or("unknown") },
             "assistant_text": text,
             "assistant_text_truncated": truncated,
             "waited_ms": started.elapsed().as_millis() as u64
@@ -1099,7 +1086,7 @@ impl CodexMcpServer {
 
     /// Non-effecting observation: no turn admission, no receipt creation,
     /// and never a substitute for the original mutation recovery endpoint.
-    fn handle_turn_wait(&self, args: &Value) -> (Value, bool) {
+    fn handle_turn_wait(&self, args: &Value, peer_gone: &dyn Fn() -> bool) -> (Value, bool) {
         let Some(obj) = args.as_object() else {
             return reject_payload(
                 "codex_wait_arguments_invalid",
@@ -1183,7 +1170,14 @@ impl CodexMcpServer {
         let result = if wait_ms == 0 {
             observe::snapshot(&mut client, thread_id, turn_id, status_only)
         } else {
-            observe::wait(&mut client, thread_id, turn_id, deadline, status_only)
+            observe::wait(
+                &mut client,
+                thread_id,
+                turn_id,
+                deadline,
+                status_only,
+                peer_gone,
+            )
         };
         if wait_ms == 0 {
             client.close();
@@ -1204,9 +1198,9 @@ impl CodexMcpServer {
         }
     }
 
-    fn handle_turn(&self, args: &Value) -> (Value, bool) {
+    fn handle_turn(&self, args: &Value, peer_gone: &dyn Fn() -> bool) -> (Value, bool) {
         if args["action"] == "wait" {
-            return self.handle_turn_wait(args);
+            return self.handle_turn_wait(args, peer_gone);
         }
         let Some(obj) = args.as_object() else {
             return reject_payload(
@@ -2381,10 +2375,19 @@ impl McpHandler for CodexMcpServer {
     }
 
     fn call_tool(&mut self, name: &str, arguments: &Value) -> (Value, bool) {
+        self.call_tool_with_peer(name, arguments, &|| false)
+    }
+
+    fn call_tool_with_peer(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        peer_gone: &dyn Fn() -> bool,
+    ) -> (Value, bool) {
         match name {
             "codex_status" => self.handle_status(arguments),
             "codex_threads" => self.handle_threads(arguments),
-            "codex_turn" => self.handle_turn(arguments),
+            "codex_turn" => self.handle_turn(arguments, peer_gone),
             "codex_catalog" => self.handle_catalog(arguments),
             "codex_call" => self.handle_call_extension(arguments),
             native::TOOL => self.handle_native(native::TOOL, arguments),

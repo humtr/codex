@@ -1852,9 +1852,19 @@ case $source_mode in
       fail '--build must be run from the codex repository root'
     fi
     cargo_bin=$(find_tool cargo) || fail 'cargo is required for --build'
-    note 'building codex wrapper in release mode'
-    "$cargo_bin" build --release --locked --manifest-path "$script_dir/Cargo.toml" -p codex
-    binary_path="$script_dir/target/release/codex"
+    build_target_dir=${CARGO_TARGET_DIR:-"$script_dir/target"}
+    # A local install builds for the Cargo host and reads only that target's output.
+    cargo_version=$("$cargo_bin" -vV) || fail 'cannot determine Cargo host target'
+    build_host=$(printf '%s\n' "$cargo_version" | sed -n 's/^host: //p')
+    case $build_host in '' | *[!A-Za-z0-9_-]*) fail 'invalid Cargo host target' ;; esac
+    if [ -n "${CARGO_BUILD_TARGET:-}" ] &&
+       [ "$CARGO_BUILD_TARGET" != "$build_host" ] && [ "$CARGO_BUILD_TARGET" != host-tuple ]; then
+      fail "--build requires the native Cargo host target ($build_host)"
+    fi
+    note "building codex wrapper in release mode for native Cargo host $build_host"
+    "$cargo_bin" build --release --locked --manifest-path "$script_dir/Cargo.toml" \
+      --target-dir "$build_target_dir" --target "$build_host" -p codex
+    binary_path="$build_target_dir/$build_host/release/codex"
     require_regular_file "$binary_path" 'cargo build output'
     ;;
   release)
