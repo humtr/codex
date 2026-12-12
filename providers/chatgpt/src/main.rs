@@ -2382,6 +2382,26 @@ mod tests {
 
     async fn native_codex_fixture(modes: &[&str]) {
         use std::time::Duration;
+        let version = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new("codex")
+                .arg("--version")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("native fixture Codex version deadline")
+        .expect("read native fixture Codex version");
+        assert!(
+            version.status.success(),
+            "native fixture Codex version failed"
+        );
+        let version = String::from_utf8(version.stdout).expect("native fixture Codex version");
+        let version = version.trim();
+        assert!(
+            version.starts_with("codex-cli "),
+            "unexpected fixture CLI: {version}"
+        );
         let root = std::env::temp_dir().join(format!(
             "provider-native-{}",
             config::random_hex(8).unwrap()
@@ -2643,7 +2663,7 @@ stream_max_retries = 0
                     .is_ok_and(|log| log.contains("VISIBLE_FIXTURE_ANSWER")
                         && log.contains("VISIBLE_FIXTURE_SUMMARY"))));
             }
-            eprintln!("official 0.174 local fixture mode={mode}: status={} Native sends=1 agent_messages={} terminal={}",output.status,agent_messages.len(),if success{"completed"}else{"failed"});
+            eprintln!("{version} local fixture mode={mode}: status={} Native sends=1 agent_messages={} terminal={}",output.status,agent_messages.len(),if success{"completed"}else{"failed"});
             std::fs::remove_dir_all(&root).unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
