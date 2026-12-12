@@ -180,8 +180,17 @@ def run(codex, shell, owner):
                         bad(read(c, p, kind), {"codex_native_authority_denied"})
                 assert good(read(c, "data", "fs/readDirectory"))["entries"] == [
                     {"fileName": "b.txt", "isDirectory": False, "isFile": True}]
-                assert good(read(c, "a.txt", "fs/getMetadata"))["sizeBytes"] == a.stat().st_size
-                assert good(read(c, "data", "fs/getMetadata"))["isDirectory"]
+                file_meta = good(read(c, "a.txt", "fs/getMetadata"))
+                dir_meta = good(read(c, "data", "fs/getMetadata"))
+                assert file_meta["isFile"] and not file_meta["isDirectory"]
+                assert file_meta["sizeBytes"] == a.stat().st_size
+                assert dir_meta["isDirectory"] and not dir_meta["isFile"]
+                assert dir_meta["sizeBytes"] is None
+                for meta in (file_meta, dir_meta):
+                    assert set(meta) == {"sizeBytes", "isFile", "isDirectory", "isSymlink",
+                                         "createdAtMs", "modifiedAtMs"}
+                    assert meta["isSymlink"] is False
+                    assert type(meta["createdAtMs"]) is int and type(meta["modifiedAtMs"]) is int
                 for p in ("a.txt", "data/b.txt"):
                     raw = (root / p).read_bytes()
                     assert good(read(c, p, sha=digest(raw), fmt="text")) == {"text":raw.decode()}

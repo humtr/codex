@@ -387,8 +387,10 @@ impl Authority for ScopedRead {
                         .and_then(|d| u64::try_from(d.as_millis()).ok())
                         .unwrap_or(0)
                 };
+                // The native response reports byte size only for regular files.
+                let size_bytes = info.is_file().then_some(info.len());
                 Ok(json!({"createdAtMs":millis(info.created()),
-                    "modifiedAtMs":millis(info.modified()),"sizeBytes":info.len(),
+                    "modifiedAtMs":millis(info.modified()),"sizeBytes":size_bytes,
                     "isDirectory":info.is_dir(),"isFile":info.is_file(),"isSymlink":false}))
             }
             _ => Err("no scoped mutation authority"),
