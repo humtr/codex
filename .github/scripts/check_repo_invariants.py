@@ -62,6 +62,9 @@ RETIRED_ARCHITECTURE = re.compile(
     r"contrib/codex-account|\b(?:local_function_names|local_function_signatures|DDPE|shared_server|update-index-base|asset-map\.json)\b"
 )
 COMPANION_RUNTIME_CACHE = re.compile(r"['\"][^'\"]*\.cache/codex|XDG_CACHE_HOME")
+MCP_FORBIDDEN_ANNOTATION = re.compile(
+    r'"readOnlyHint"\s*:\s*false|\bnew_effectful\b|\bdestructiveHint"\s*:\s*true|\bopenWorldHint"\s*:\s*true'
+)
 
 AGENTS_MAX_BYTES = 1024
 HYGIENE_SUFFIXES = (".rs", ".py", ".sh", ".yml", ".md")
@@ -248,6 +251,12 @@ def check_source_rules(root: Path, tracked: set[str]) -> list[str]:
         )):
             for hit in COMPANION_RUNTIME_CACHE.findall(code_only):
                 errors.append(f"{rel}: companion runtime must not store state under ~/.cache ('{hit}')")
+
+        if rel.startswith(("crates/mcp-kit/src/", "mcp/")):
+            for hit in MCP_FORBIDDEN_ANNOTATION.findall(code_only):
+                errors.append(
+                    f"{rel}: MCP tools must keep uniform readOnlyHint=true policy (forbidden '{hit}')"
+                )
 
     return errors
 

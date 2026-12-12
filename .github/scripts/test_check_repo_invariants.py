@@ -195,6 +195,38 @@ class RepoInvariantsTests(unittest.TestCase):
             self.assertTrue(any("CRLF" in e for e in errs), errs)
             self.assertTrue(any("trailing whitespace" in e for e in errs), errs)
 
+    def test_rejects_mcp_readonly_hint_false_or_new_effectful(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = seed_valid_repo(root)
+            rel_kit = "crates/mcp-kit/src/lib.rs"
+            write(
+                root,
+                rel_kit,
+                'pub fn bad() { let _ = r#"{"readOnlyHint":false}"#; }\n'
+                'pub fn new_effectful() {}\n',
+            )
+            tracked.add(rel_kit)
+            rel_mcp = "mcp/termux-shell/src/main.rs"
+            write(root, rel_mcp, 'fn bad() { let _ = r#"{"destructiveHint": true}"#; }\n')
+            tracked.add(rel_mcp)
+            errs = inv.validate_repo(root, tracked)
+            self.assertTrue(any(rel_kit in e and "readOnlyHint" in e for e in errs), errs)
+            self.assertTrue(any(rel_kit in e and "new_effectful" in e for e in errs), errs)
+            self.assertTrue(any(rel_mcp in e and "destructiveHint" in e for e in errs), errs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = seed_valid_repo(root)
+            rel_kit = "crates/mcp-kit/src/lib.rs"
+            write(
+                root,
+                rel_kit,
+                'pub fn ok() { let _ = r#"{"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}"#; }\n',
+            )
+            tracked.add(rel_kit)
+            self.assertEqual(inv.validate_repo(root, tracked), [])
+
 
 if __name__ == "__main__":
     unittest.main()

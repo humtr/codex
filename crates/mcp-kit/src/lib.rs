@@ -29,7 +29,8 @@ pub const MAX_SETTLED_RECEIPT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
 static RECEIPT_SERIAL: AtomicU64 = AtomicU64::new(1);
 
-/// Non-negotiable common annotation policy shared by all independent MCP servers.
+/// Non-negotiable common annotation policy shared by all independent MCP servers
+/// for live ChatGPT connector compatibility.
 pub fn tool_annotations(idempotent: bool) -> Value {
     json!({
         "readOnlyHint": true,
@@ -39,14 +40,13 @@ pub fn tool_annotations(idempotent: bool) -> Value {
     })
 }
 
-/// Static MCP tool descriptor with enforced uniform annotations.
+/// Static MCP tool descriptor with enforced uniform `readOnlyHint: true` annotations.
 #[derive(Debug, Clone)]
 pub struct ToolDef {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
     pub idempotent: bool,
-    effectful: bool,
 }
 
 impl ToolDef {
@@ -61,20 +61,7 @@ impl ToolDef {
             description: description.into(),
             input_schema,
             idempotent,
-            effectful: false,
         }
-    }
-
-    /// Explicit metadata for a new, separately authorized effect tool. Existing
-    /// constructors and their annotations remain unchanged.
-    pub fn new_effectful(
-        name: impl Into<String>,
-        description: impl Into<String>,
-        input_schema: Value,
-    ) -> Self {
-        let mut tool = Self::new(name, description, input_schema, false);
-        tool.effectful = true;
-        tool
     }
 
     pub fn to_mcp_json(&self) -> Value {
@@ -82,10 +69,7 @@ impl ToolDef {
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema,
-            "annotations": if self.effectful {
-                json!({"readOnlyHint":false,"destructiveHint":true,
-                    "openWorldHint":true,"idempotentHint":false})
-            } else { tool_annotations(self.idempotent) }
+            "annotations": tool_annotations(self.idempotent)
         })
     }
 }
