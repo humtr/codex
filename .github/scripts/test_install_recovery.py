@@ -414,6 +414,84 @@ exit 22
         self.assertTrue(self.old_bytes())
         self.assertFalse(self.has_lock())
 
+    def test_build_installs_the_selected_cargo_target_not_stale_default(self):
+        checkout = self.root / "build checkout"
+        default = checkout / "target/release"
+        default.mkdir(parents=True)
+        (checkout / "Cargo.toml").write_text("[workspace]\n")
+        installer = checkout / "install.sh"
+        shutil.copy2(INSTALL, installer)
+        stale = default / "codex"
+        stale.write_bytes(self.new.read_bytes() + b"\n# unrelated prior build\n")
+        stale.chmod(0o755)
+        cargo = self.shims / "cargo"
+        cargo.write_text("""#!/bin/sh
+set -eu
+if [ "$1" = -vV ]; then
+  printf 'cargo fixture\nhost: aarch64-linux-android\n'
+  exit 0
+fi
+[ "$1" = build ]
+out=${CARGO_TARGET_DIR:-target}
+selected=${CARGO_BUILD_TARGET:-}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --target-dir) shift; out=$1 ;;
+    --target) shift; selected=$1 ;;
+  esac
+  shift
+done
+if [ -n "$selected" ]; then out="$out/$selected"; fi
+mkdir -p "$out/release"
+cp -p "$TEST_BUILD_BINARY" "$out/release/codex"
+""")
+        cargo.chmod(0o755)
+        for foreign in ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
+                        "host-tuple ", "./host-tuple", " "):
+            with self.subTest(denied=foreign):
+                denied = subprocess.run(
+                    ["sh", str(installer), "--prefix", str(self.prefix), "--build",
+                     "--skip-upstream", "--wrapper-only", "--no-services", "--no-setup"],
+                    cwd=checkout,
+                    env=dict(self.env, CARGO_TARGET_DIR=str(checkout / "refused"),
+                             CARGO_BUILD_TARGET=foreign, TEST_BUILD_BINARY=str(self.new)),
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertIn("--build requires the native Cargo host target", denied.stderr)
+                self.assertTrue(self.old_bytes())
+                self.assertFalse((checkout / "refused").exists())
+        for target, triple in (
+            ("", None),
+            (str(checkout / "absolute cargo target"), ""),
+            ("relative cargo target", None),
+            ("explicit host target", "aarch64-linux-android"),
+            (str(checkout / "absolute alias output"), "host-tuple"),
+            ("relative alias output", "host-tuple"),
+        ):
+            with self.subTest(target=target, triple=triple):
+                env = dict(self.env, TEST_BUILD_BINARY=str(self.new))
+                env.pop("CARGO_TARGET_DIR", None)
+                env.pop("CARGO_BUILD_TARGET", None)
+                if target:
+                    env["CARGO_TARGET_DIR"] = target
+                if triple is not None:
+                    env["CARGO_BUILD_TARGET"] = triple
+                non_target = checkout / (target or "target") / "release/codex"
+                non_target.parent.mkdir(parents=True, exist_ok=True)
+                non_target.write_bytes(stale.read_bytes())
+                non_target.chmod(0o755)
+                r = subprocess.run(
+                    ["sh", str(installer), "--prefix", str(self.prefix), "--build",
+                     "--skip-upstream", "--wrapper-only", "--no-services", "--no-setup"],
+                    cwd=checkout, env=env, capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((self.prefix / "bin/codex").read_bytes(), self.new.read_bytes())
+                self.assertEqual(stale.read_bytes(), self.new.read_bytes() + b"\n# unrelated prior build\n")
+                self.assertFalse((self.home / "update-started").exists())
+                self.assertFalse(self.has_lock())
+
     def test_version_with_slash_is_rejected_before_install(self):
         r = self.run_install("--version", "0.170.0/bad")
         self.assertNotEqual(r.returncode, 0)

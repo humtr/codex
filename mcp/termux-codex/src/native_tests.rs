@@ -279,16 +279,16 @@ fn synthetic_admission_fails_before_effect_and_recovery_miss_never_executes() {
 }
 
 #[test]
-#[ignore = "needs the verified private 0.177.1 FD35 daemon and exact benign fixture"]
-fn native_mcp_fixture_to_real_01771_fd35_daemon() {
+#[ignore = "needs the verified private 0.177.3 FD35 daemon and exact benign fixture"]
+fn native_mcp_fixture_to_real_01773_fd35_daemon() {
     use codex_daemon_client::{DaemonClient, OwnedCommandChannel};
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;
     use std::time::{Duration, Instant};
 
-    const EXEC: &str = "fixed-group-01771";
-    const PROCESS: &str = "termuxcodex-fixed-group-01771";
-    const CANCEL: &str = "fixed-cancel-01771";
+    const EXEC: &str = "fixed-group-01773";
+    const PROCESS: &str = "termuxcodex-fixed-group-01773";
+    const CANCEL: &str = "fixed-cancel-01773";
     const B64: &str = "QVNUUkExNzUARlP/Cg==";
 
     struct RealFixture {
@@ -360,7 +360,7 @@ fn native_mcp_fixture_to_real_01771_fd35_daemon() {
                     let result = c.call(a.name(), params);
                     c.close();
                     result.map_err(|e| {
-                        eprintln!("actual_01771_daemon_fixture_fs_rejected {}: {e}", a.name());
+                        eprintln!("actual_01773_daemon_fixture_fs_rejected {}: {e}", a.name());
                         "fixture filesystem action failed"
                     })
                 }
@@ -373,7 +373,7 @@ fn native_mcp_fixture_to_real_01771_fd35_daemon() {
         assert!(!err, "{}: {value}", action.name());
         assert_eq!(value["state"], "ok");
         println!(
-            "actual_01771_mcp {} {}ms {}",
+            "actual_01773_mcp {} {}ms {}",
             action.name(),
             began.elapsed().as_millis(),
             value
@@ -410,7 +410,7 @@ fn native_mcp_fixture_to_real_01771_fd35_daemon() {
     let fixed_sleep = fixture.join("work/mcp-integrated/sleep");
     assert_eq!(scoped, fixture.join("ch"));
     assert_eq!(tmp, fixture.join("tmp"));
-    // Bind the fixture to a real 0.177.1 process, not to a version in a directory name.
+    // Bind the fixture to a real 0.177.3 process, not to a version in a directory name.
     // Connect only after the fixture owner, runtime and socket directory are verified.
     let process: u32 = std::env::var("TERMUX_CODEX_TEST_DAEMON_PID")
         .expect("TERMUX_CODEX_TEST_DAEMON_PID")
@@ -436,7 +436,10 @@ fn native_mcp_fixture_to_real_01771_fd35_daemon() {
     );
     let expected =
         std::env::var("TERMUX_CODEX_TEST_DAEMON_SHA256").expect("TERMUX_CODEX_TEST_DAEMON_SHA256");
-    assert_eq!(expected.len(), 64);
+    assert_eq!(
+        expected,
+        "22aad68fd7702ab9da14f33d0f816bdab223794a744e8fab1a06637a660bbb6b"
+    );
     assert!(expected.bytes().all(|c| c.is_ascii_hexdigit()));
     let sha256 = String::from_utf8(sum.stdout).unwrap();
     assert_eq!(sha256.split_whitespace().next(), Some(expected.as_str()));
@@ -444,7 +447,7 @@ fn native_mcp_fixture_to_real_01771_fd35_daemon() {
         .expect("the private FD35 control socket");
     assert!(rendezvous.connect_path.starts_with("/proc/self/fd/"));
     println!(
-        "actual_01771_binding pid={process} runtime_sha256={expected} FD35={}",
+        "actual_01773_binding pid={process} runtime_sha256={expected} FD35={}",
         tmp.display()
     );
     assert_eq!(shell, fixture.join("prefix/bin/sh"));
@@ -497,15 +500,15 @@ wait "$child"
     let file_steps = [
         (
             Action::CreateDirectory,
-            Some("mkdir-01771"),
+            Some("mkdir-01773"),
             json!({"path":sub}),
         ),
-        (Action::WriteFile, Some("write-01771"), w.clone()),
+        (Action::WriteFile, Some("write-01773"), w.clone()),
         (Action::GetMetadata, None, json!({"path":file})),
         (Action::ReadDirectory, None, json!({"path":sub})),
         (Action::ReadFile, None, json!({"path":file})),
-        (Action::Copy, Some("copy-01771"), cp.clone()),
-        (Action::Remove, Some("remove-01771"), json!({"path":copy})),
+        (Action::Copy, Some("copy-01773"), cp.clone()),
+        (Action::Remove, Some("remove-01773"), json!({"path":copy})),
     ];
     let mut allowed: Vec<_> = file_steps
         .iter()
@@ -515,7 +518,7 @@ wait "$child"
         (Action::ReadFile, None, json!({"path":large})),
         (
             Action::Remove,
-            Some("deny-nonempty-01771"),
+            Some("deny-nonempty-01773"),
             remove_nonempty.clone(),
         ),
         (Action::Exec, Some(EXEC), long.clone()),
@@ -570,7 +573,7 @@ wait "$child"
         json!({"sourcePath":file,"destinationPath":unadmitted}),
         json!({"sourcePath":unadmitted,"destinationPath":copy}),
     ] {
-        let result = call(&mut server, Action::Copy, pairs, "copy-01771", "fresh");
+        let result = call(&mut server, Action::Copy, pairs, "copy-01773", "fresh");
         assert!(result.1);
         assert_eq!(result.0["error"], "codex_native_authority_denied");
     }
@@ -579,7 +582,7 @@ wait "$child"
         &mut server,
         Action::WriteFile,
         json!({"path":file,"dataBase64":big}),
-        "write-01771",
+        "write-01773",
         "fresh",
     );
     assert!(blocked.1);
@@ -594,7 +597,7 @@ wait "$child"
     assert!(backend.calls.lock().unwrap().is_empty());
     assert!(!store.0.join("receipts").exists());
     println!(
-        "actual_01771_pre_upstream blocked_checks=6 calls=0 receipts=0 large_bytes={LARGE_SIZE}"
+        "actual_01773_pre_upstream blocked_checks=6 calls=0 receipts=0 large_bytes={LARGE_SIZE}"
     );
 
     for (op, id, arguments) in file_steps {
@@ -605,14 +608,14 @@ wait "$child"
                 &mut server,
                 Action::Remove,
                 remove_nonempty.clone(),
-                "deny-nonempty-01771",
+                "deny-nonempty-01773",
                 "fresh",
             );
             assert!(rc.1);
             assert_eq!(rc.0["error"], "codex_native_delivery_unknown");
             assert!(file.is_file() && copy.is_file());
             println!(
-                "actual_01771_remove_default nonempty_directory_unchanged=true response={}",
+                "actual_01773_remove_default nonempty_directory_unchanged=true response={}",
                 rc.0
             );
         }
@@ -644,7 +647,7 @@ wait "$child"
                     copied,
                     "638223eb6eabcdad04dc30ee198d06f6305233af8a655b9b0c8e3ed95832ed27"
                 );
-                println!("actual_01771_copy sha256={copied}");
+                println!("actual_01773_copy sha256={copied}");
             }
             Action::Remove => assert!(!copy.exists() && file.is_file()),
             _ => {}
@@ -655,7 +658,7 @@ wait "$child"
             assert!(!replay.1);
             assert_eq!(replay.0["replayed_from_receipt"], true);
             assert_eq!(backend.calls.lock().unwrap().len(), before);
-            println!("actual_01771_recovery {} forwarded_delta=0", op.name());
+            println!("actual_01773_recovery {} forwarded_delta=0", op.name());
         }
     }
 
@@ -708,7 +711,7 @@ wait "$child"
             .expect_err("a different daemon connection must not own the active process ID");
         other.close();
         assert!(task_stat(leader).is_some() && task_stat(child).is_some());
-        println!("actual_01771_nonowner_termination_rejected {wrong_owner}");
+        println!("actual_01773_nonowner_termination_rejected {wrong_owner}");
 
         let began = Instant::now();
         let ack = response(
@@ -730,7 +733,7 @@ wait "$child"
         assert_eq!(recovered.0["replayed_from_receipt"], true);
         assert_eq!(recovered.0["data"], exit["data"]);
         assert_eq!(backend.calls.lock().unwrap().len(), before_recovery);
-        println!("actual_01771_command_receipt starts=1 re_exec=0 original_data_equal=true");
+        println!("actual_01773_command_receipt starts=1 re_exec=0 original_data_equal=true");
         let check = Instant::now() + Duration::from_secs(2);
         loop {
             let residual = [leader, child]
@@ -738,7 +741,7 @@ wait "$child"
                 .filter(|&pid| task_stat(pid).is_some())
                 .count();
             if residual == 0 {
-                println!("actual_01771_group_termination origin_ack_then_exit=137 fixture_group_residual=0 including_zombies=true after_ack_ms={}", began.elapsed().as_millis());
+                println!("actual_01773_group_termination origin_ack_then_exit=137 fixture_group_residual=0 including_zombies=true after_ack_ms={}", began.elapsed().as_millis());
                 break;
             }
             assert!(
@@ -761,5 +764,5 @@ wait "$child"
     drop(forwarded);
     drop(work_cleanup);
     assert!(!work.exists());
-    println!("actual_01771_mcp distinct_native_methods=9 forwarded=10 recovery_reissued=0 model_turns=0 data_workspace_removed=true");
+    println!("actual_01773_mcp distinct_native_methods=9 forwarded=10 recovery_reissued=0 model_turns=0 data_workspace_removed=true");
 }

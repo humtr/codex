@@ -110,6 +110,7 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
             .unwrap();
             writer.flush().unwrap();
 
+            let mut started = false;
             while let Some(msg) = read_ws_json(&mut reader) {
                 let method = msg["method"].as_str().unwrap_or("");
                 let id = msg.get("id").and_then(Value::as_u64);
@@ -145,15 +146,21 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                     "turn/start" => {
                         checkpoint("c-start-1", "tid-new-1", None, json!("unknown"));
                         turn_count_srv.fetch_add(1, Ordering::SeqCst);
+                        started = true;
                         Some(json!({"id": id, "result": {"turn": {"id": "turn-1"}}}))
                     }
                     "thread/read" => {
                         let tid = msg["params"]["threadId"].as_str().unwrap_or("");
-                        if tid == "tid-new-1" && msg["params"]["includeTurns"] == true {
+                        if started {
+                            assert_eq!(
+                                msg["params"],
+                                json!({"threadId":"tid-new-1","includeTurns":false})
+                            );
                             checkpoint("c-start-1", tid, Some("turn-1"), json!(true));
                         }
                         if tid == "tid-steer" {
                             if active_steer_phase {
+                                assert_eq!(msg["params"]["includeTurns"], false);
                                 checkpoint("c-steer-1", tid, Some("turn-live-9"), json!(true));
                             }
                             let status = if active_steer_phase {
@@ -181,26 +188,47 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
                                         "cwd": "/tmp",
                                         "name": "Demo",
                                         "modelProvider": "openai",
-                                        "turns": [{"id": "turn-1", "status": "completed", "items": [{"type": "agentMessage", "text": "Hello from Codex 0.171.0"}]}]
+                                        "turns": []
                                     }
                                 }
                             }))
                         }
                     }
                     "thread/turns/list" => {
-                        assert_eq!(msg["params"]["threadId"], "tid-new-1");
-                        assert_eq!(msg["params"]["itemsView"], "notLoaded");
-                        Some(
-                            json!({"id":id,"result":{"data":[{"id":"turn-1","status":"completed"}]}}),
-                        )
+                        let p = &msg["params"];
+                        let turn = match p["threadId"].as_str() {
+                            Some("tid-new-1") => "turn-1",
+                            Some("tid-steer") if active_steer_phase => "turn-live-9",
+                            _ => panic!("not the requested thread"),
+                        };
+                        assert_eq!(p["itemsView"], "notLoaded");
+                        Some(json!({"id":id,"result":{"data":[{"id":turn,"status":"completed"}]}}))
                     }
                     "thread/items/list" => {
-                        assert_eq!(msg["params"]["threadId"], "tid-new-1");
-                        assert_eq!(msg["params"]["turnId"], "turn-1");
-                        Some(json!({"id":id,"result":{"data":[
-                            {"turnId":"turn-1","item":{"type":"agentMessage","phase":"commentary","text":"progress"}},
-                            {"turnId":"turn-1","item":{"type":"agentMessage","phase":"final_answer","text":"original final"}}
-                        ]}}))
+                        let p = &msg["params"];
+                        if started || p["threadId"] == "tid-steer" {
+                            let (tid, turn, text) = if started {
+                                ("tid-new-1", "turn-1", "Hello from Codex 0.177.3")
+                            } else {
+                                assert!(active_steer_phase);
+                                ("tid-steer", "turn-live-9", "steered ok")
+                            };
+                            assert_eq!(
+                                p,
+                                &json!({"threadId":tid,"turnId":turn,"sortDirection":"asc","limit":100,"cursor":null})
+                            );
+                            Some(
+                                json!({"id":id,"result":{"data":[{"turnId":turn,"item":{"id":"a1","type":"agentMessage","text":text}}]}}),
+                            )
+                        } else {
+                            assert_eq!(p["threadId"], "tid-new-1");
+                            assert_eq!(p["turnId"], "turn-1");
+                            assert_eq!(p["sortDirection"], "desc");
+                            Some(json!({"id":id,"result":{"data":[
+                                {"turnId":"turn-1","item":{"type":"agentMessage","phase":"commentary","text":"progress"}},
+                                {"turnId":"turn-1","item":{"type":"agentMessage","phase":"final_answer","text":"original final"}}
+                            ]}}))
+                        }
                     }
                     "turn/steer" => {
                         checkpoint(
@@ -298,7 +326,8 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
     let t1: Value =
         serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(t1["thread_id"], "tid-new-1");
-    assert_eq!(t1["assistant_text"], "Hello from Codex 0.171.0");
+    assert_eq!(t1["assistant_text"], "Hello from Codex 0.177.3");
+    assert_eq!(t1["turn_id"], "turn-1");
     assert_eq!(t1["replay_safe"], true);
 
     let t1_replay: Value =
@@ -331,6 +360,8 @@ fn end_to_end_stdio_bridge_one_shot_turn_replay_steer_interrupt_and_extensions()
     let steer: Value =
         serde_json::from_str(lines[5]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(steer["state"], "settled");
+    assert_eq!(steer["turn_id"], "turn-live-9");
+    assert_eq!(steer["assistant_text"], "steered ok");
     let intr: Value =
         serde_json::from_str(lines[6]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(intr["state"], "interrupted");
@@ -440,7 +471,7 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
     .unwrap();
 
     let srv = thread::spawn(move || {
-        for (conn_idx, conn) in listener.incoming().take(5).enumerate() {
+        for (conn_idx, conn) in listener.incoming().take(17).enumerate() {
             let stream = conn.unwrap();
             let mut writer = stream.try_clone().unwrap();
             let mut reader = BufReader::new(stream);
@@ -478,12 +509,28 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
                     }
                     "turn/start" => Some(json!({"id": id, "result": {"turn": {"id": "turn-rec"}}})),
                     "thread/read" => {
+                        if conn_idx >= 5 {
+                            thread::sleep(std::time::Duration::from_millis(8));
+                        }
+                        assert_eq!(
+                            msg["params"],
+                            json!({"threadId":"tid-rec","includeTurns":false})
+                        );
+                        Some(
+                            json!({"id":id,"result":{"thread":{"id":"tid-rec","status":{"type":"idle","activeFlags":[]}}}}),
+                        )
+                    }
+                    "thread/turns/list" => {
+                        assert_eq!(
+                            msg["params"],
+                            json!({"threadId":"tid-rec","itemsView":"notLoaded","limit":16,"sortDirection":"desc","cursor":null})
+                        );
                         if conn_idx == 4 {
                             // Abrupt daemon disconnect after turn admission.
                             break;
                         }
                         polls += 1;
-                        if polls == 1 {
+                        if polls == 1 && conn_idx < 5 {
                             send_ws_unmasked(
                                 &mut writer,
                                 json!({
@@ -495,23 +542,49 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
                             continue;
                         }
                         let turns = match conn_idx {
-                            0 => {
-                                json!([{"id":"turn-rec","status":"completed","items":[{"type":"agentMessage","text":"recovered!"}]}])
+                            12 if polls >= 2 => json!([{"id":"turn-rec","status":"completed"}]),
+                            13 => {
+                                json!([{"id":"turn-rec","status":"interrupted","startedAt":100,"completedAt":101}])
                             }
-                            1 => json!([{"id":"turn-rec","status":"inProgress"}]),
+                            14 if polls >= 2 => break,
+                            9..=16 => {
+                                json!([{"id":"next","status":"completed","completedAt":115},{"id":"turn-rec","status":"interrupted","completedAt":null}])
+                            }
+                            0 => {
+                                json!([{"id":"turn-rec","status":"completed"}])
+                            }
+                            1 | 5..=7 => json!([{"id":"turn-rec","status":"inProgress"}]),
+                            8 => json!([{"id":"turn-rec","status":"completed"}]),
                             2 => json!([{"id":"turn-rec","status":"failed"}]),
                             _ => json!([{"id":"different-turn","status":"completed"}]),
                         };
-                        Some(json!({
-                            "id": id,
-                            "result": {
-                                "thread": {
-                                    "id": "tid-rec",
-                                    "status": {"type": "idle", "activeFlags": []},
-                                    "turns": turns
-                                }
-                            }
-                        }))
+                        Some(json!({"id":id,"result":{"data":turns}}))
+                    }
+                    "thread/items/list" => {
+                        let p = &msg["params"];
+                        assert_eq!(p["threadId"], "tid-rec");
+                        assert_eq!(p["turnId"], "turn-rec");
+                        assert_eq!(p["limit"], 100);
+                        assert_eq!(p["sortDirection"], "asc");
+                        if conn_idx == 8 {
+                            let n = p["cursor"]
+                                .as_str()
+                                .unwrap_or("0")
+                                .parse::<usize>()
+                                .unwrap();
+                            assert!(n < 5);
+                            let entries:Vec<_>=(0..100).map(|j|json!({"turnId":"turn-rec","item":{"type":"agentMessage","id":format!("{n}-{j}"),"text":"not complete"}})).collect();
+                            send_ws_unmasked(&mut writer,json!({"id":id,"result":{"data":entries,"nextCursor":(n+1).to_string()}}).to_string().as_bytes());
+                            continue;
+                        }
+                        assert!(matches!(conn_idx,0..=2|5..=7|12|13));
+                        assert_eq!(p["cursor"], Value::Null);
+                        let items = if conn_idx == 0 {
+                            json!([{"turnId":"turn-rec","item":{"id":"r1","type":"agentMessage","text":"recovered!"}}])
+                        } else {
+                            json!([])
+                        };
+                        Some(json!({"id":id,"result":{"data":items}}))
                     }
                     _ => Some(json!({"id": id, "result": {}})),
                 };
@@ -522,6 +595,12 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
         }
     });
 
+    let interrupted_start = |id: u64, call: &str, wait: u64, intent: &str| {
+        json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"codex_turn",
+            "arguments":{"intent":intent,"action":"start","call_id":call,"prompt":"local fixture","wait_ms":wait}}
+        })
+    };
     let up_res = run_stdio(&[
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
         // Same call_id that failed when daemon was down now succeeds!
@@ -532,6 +611,20 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
         json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"failed-after-error","prompt":"fail","wait_ms":500}}}),
         json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"different-after-error","prompt":"different","wait_ms":500}}}),
         json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"crash-mid-poll","prompt":"crash","wait_ms":60000}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"wait0","prompt":"short","wait_ms":0}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"wait1","prompt":"short","wait_ms":1}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"wait40","prompt":"short","wait_ms":40}}}),
+        json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"fresh","action":"start","call_id":"exhausted","prompt":"long","wait_ms":3000}}}),
+        json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"codex_turn","arguments":{"intent":"recovery","action":"start","call_id":"exhausted","prompt":"long","wait_ms":3000}}}),
+        interrupted_start(13, "uncertain-0", 0, "fresh"),
+        interrupted_start(14, "uncertain-1", 1, "fresh"),
+        interrupted_start(15, "uncertain-repeat", 310, "fresh"),
+        interrupted_start(16, "verified-later", 2000, "fresh"),
+        interrupted_start(17, "verified-stop", 0, "fresh"),
+        interrupted_start(18, "drop-after-uncertain", 2000, "fresh"),
+        json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"wait","thread_id":"tid-rec","turn_id":"turn-rec","wait_ms":0}}}),
+        json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"codex_turn","arguments":{"action":"wait","thread_id":"tid-rec","turn_id":"turn-rec","wait_ms":1000,"status_only":true}}}),
+        interrupted_start(21, "uncertain-0", 0, "recovery"),
     ]);
     srv.join().unwrap();
 
@@ -578,6 +671,70 @@ fn cli_flags_and_negative_validation_and_daemon_down_non_poisoning_retry() {
         "must break immediately on disconnect, got {r_crash}"
     );
 
+    for index in 7..=9 {
+        let r = read_reply(index);
+        assert_eq!(r["state"], "in_progress");
+        assert_eq!(r["turn_status"], "inProgress");
+        assert!(r.get("poll_error").is_none());
+    }
+    for index in 10..=11 {
+        let r = read_reply(index);
+        assert_eq!(r["state"], "delivery_unknown");
+        assert_eq!(r["executed"], true);
+        assert_eq!(r["thread_id"], "tid-rec");
+        assert_eq!(r["turn_id"], "turn-rec");
+        assert_eq!(r["assistant_text"], "");
+        assert!(r["poll_error"]
+            .as_str()
+            .unwrap()
+            .contains("RPC budget exhausted"));
+    }
+    assert_eq!(read_reply(11)["replayed_from_receipt"], true);
+
+    for i in [12, 13, 14, 17, 20] {
+        let r = read_reply(i);
+        assert_eq!(r["state"], "delivery_unknown");
+        assert_eq!(r["turn_status"], "unknown");
+        assert_eq!(r["thread_id"], "tid-rec");
+        assert_eq!(r["turn_id"], "turn-rec");
+        assert_eq!(r["executed"], true);
+        assert!(r["poll_error"].as_str().is_some_and(|v| if i == 17 {
+            !v.contains("interruption unconfirmed")
+        } else {
+            v.contains("interruption unconfirmed")
+        }));
+    }
+    assert_eq!(read_reply(20)["replayed_from_receipt"], true);
+    let ledger = |name: &str| -> Value {
+        let file = rcpt.join(format!("{}.json", mcp_kit::sha256_hex(name.as_bytes())));
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    };
+    for key in [
+        "uncertain-0",
+        "uncertain-1",
+        "uncertain-repeat",
+        "drop-after-uncertain",
+    ] {
+        assert_eq!(ledger(key)["state"], "started");
+    }
+    for (index, call, status) in [
+        (15, "verified-later", "completed"),
+        (16, "verified-stop", "interrupted"),
+    ] {
+        assert_eq!(read_reply(index)["turn_status"], status);
+        assert_eq!(ledger(call)["state"], "settled");
+    }
+    for i in [18, 19] {
+        let r = read_reply(i);
+        assert_eq!(r["state"], "delivery_unknown");
+        assert_eq!(r["executed"], false);
+        assert_eq!(r["error"], "codex_turn_observation_incomplete");
+        assert_eq!(r["turn_id"], "turn-rec");
+        assert!(r["detail"]
+            .as_str()
+            .unwrap()
+            .contains("interruption unconfirmed"));
+    }
     let _ = fs::remove_dir_all(&root);
 }
 
