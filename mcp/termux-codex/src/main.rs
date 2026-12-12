@@ -2140,7 +2140,38 @@ impl CodexMcpServer {
             Ok(profile) => profile,
             Err(e) => return reject_payload("codex_profile_invalid", e),
         };
-        let params = match action.check(&args["arguments"]) {
+        // Only the separately admitted scoped backend accepts the optional
+        // MCP digest. Keep normal official argument validation unchanged.
+        let mut scoped_args = None;
+        let expected_sha256 = if action == native::Action::ReadFile
+            && authority.supports_expected_sha256()
+            && args["arguments"].get("expected_sha256").is_some()
+        {
+            let mut original = args["arguments"].clone();
+            let opt = original
+                .as_object_mut()
+                .and_then(|o| o.remove("expected_sha256"));
+            match opt {
+                Some(Value::String(digest))
+                    if digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+                {
+                    scoped_args = Some(original);
+                    Some(digest)
+                }
+                _ => {
+                    return reject_payload(
+                        "codex_native_arguments_invalid",
+                        "expected_sha256 must be exactly 64 lowercase hex characters",
+                    )
+                }
+            }
+        } else {
+            None
+        };
+        let params = match action.check(scoped_args.as_ref().unwrap_or(&args["arguments"])) {
             Ok(params) => params,
             Err(e) => return reject_payload("codex_native_arguments_invalid", e),
         };
@@ -2197,11 +2228,15 @@ impl CodexMcpServer {
             if let Err(e) = authority.admit(action, &params, &caller) {
                 return reject_payload("codex_native_authority_denied", e);
             }
-            let data = if text {
-                authority.invoke_text(action, params, &caller)
-            } else {
-                authority.invoke(action, params, &caller)
-            };
+            let data = authority.invoke_read(
+                action,
+                params,
+                &caller,
+                native::ReadOptions {
+                    text,
+                    expected_sha256: expected_sha256.as_deref(),
+                },
+            );
             return match data {
                 Ok(data) => {
                     if !text {

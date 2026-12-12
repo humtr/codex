@@ -2,6 +2,8 @@
 //! not a caller entitlement. A build without a qualified authority is closed.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod pinned_read;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod scoped_read;
 use serde_json::{json, Map, Value};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -215,6 +217,12 @@ impl Action {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ReadOptions<'a> {
+    pub(crate) text: bool,
+    pub(crate) expected_sha256: Option<&'a str>,
+}
+
 /// This is the execution authority, not an annotation or filesystem preflight.
 /// A qualified implementation must bind the actual I/O boundary and session,
 /// including both copy endpoints and origin-scoped process control.
@@ -225,6 +233,25 @@ pub(crate) trait Authority: Send + Sync {
     }
     fn catalog_reference(&self) -> Option<&str> {
         None
+    }
+    fn supports_expected_sha256(&self) -> bool {
+        false
+    }
+    fn invoke_read(
+        &self,
+        action: Action,
+        params: Map<String, Value>,
+        caller: &Caller<'_>,
+        options: ReadOptions<'_>,
+    ) -> Result<Value, &'static str> {
+        if options.expected_sha256.is_some() {
+            return Err("this authority does not support expected_sha256");
+        }
+        if options.text {
+            self.invoke_text(action, params, caller)
+        } else {
+            self.invoke(action, params, caller)
+        }
     }
     fn invoke_text(
         &self,
@@ -268,19 +295,38 @@ impl Candidate {
         }
     }
 
-    /// Operator-only startup provisioning. An unset pair leaves both modes
-    /// closed; the curated mode may provision only the single pinned read.
+    /// Operator-only provisioning: no authority by default. Curated startup
+    /// can select a pinned file or a separate scoped read root, never both.
     pub(crate) fn from_operator_env(mode: Mode, scope: PathBuf) -> Result<Self, String> {
         match (
+            std::env::var_os("TERMUX_CODEX_SCOPED_READ_ROOT"),
             std::env::var_os("TERMUX_CODEX_PINNED_READ_ROOT"),
             std::env::var_os("TERMUX_CODEX_PINNED_READ_NAME"),
             std::env::var_os("TERMUX_CODEX_PINNED_READ_REFERENCE"),
         ) {
-            (None, None, None) => Ok(Self::closed(mode)),
-            (Some(root), Some(name), reference) if mode == Mode::ProdCurated => {
+            (None, None, None, None) => Ok(Self::closed(mode)),
+            (Some(root), None, None, None) if mode == Mode::ProdCurated => {
+                Self::scoped(mode, scope, Path::new(&root))
+            }
+            (None, Some(root), Some(name), reference) if mode == Mode::ProdCurated => {
                 Self::pinned(mode, scope, Path::new(&root), Path::new(&name), reference.as_deref())
             }
-            _ => Err("configure both pinned-read settings in prod-curated mode, or neither; a reference alone never approves a file".into()),
+            _ => Err("configure both pinned-read settings in prod-curated mode, or neither; a reference alone never approves a file; scoped-read root is a separate prod-curated option".into()),
+        }
+    }
+
+    fn scoped(mode: Mode, scope: PathBuf, root: &Path) -> Result<Self, String> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            Ok(Self {
+                mode,
+                authority: Some(Arc::new(scoped_read::ScopedRead::open(scope, root)?)),
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = (mode, scope, root);
+            Err("scoped read requires Linux or Android openat2".into())
         }
     }
 
@@ -308,7 +354,7 @@ impl Candidate {
     }
 
     pub(crate) fn authority(&self, action: Action) -> Option<&dyn Authority> {
-        if self.mode == Mode::ProdCurated && action != Action::ReadFile {
+        if self.mode == Mode::ProdCurated && action.mutates() {
             return None;
         }
         self.authority
@@ -326,6 +372,13 @@ impl Candidate {
             }
             if let Some(reference) = authority.catalog_reference() {
                 entry["reference"] = json!({"path":reference});
+            }
+            if action == Action::ReadFile && authority.supports_expected_sha256() {
+                entry["inputSchema"]["properties"]["expected_sha256"] = json!({
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "Optional lowercase SHA-256 of the exact returned bytes. Without it, approved file content may change between requests."
+                });
             }
             Some(entry)
         })

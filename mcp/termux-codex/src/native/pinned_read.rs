@@ -15,10 +15,10 @@ pub(crate) const MAX_BYTES: u64 = 64 * 1024;
 
 // Linux UAPI linux/openat2.h. Do not fall back to pathname validation followed
 // by an unrestricted open if the kernel cannot enforce this resolution.
-const NO_XDEV: u64 = 0x01;
-const NO_MAGICLINKS: u64 = 0x02;
-const NO_SYMLINKS: u64 = 0x04;
-const BENEATH: u64 = 0x08;
+pub(super) const NO_XDEV: u64 = 0x01;
+pub(super) const NO_MAGICLINKS: u64 = 0x02;
+pub(super) const NO_SYMLINKS: u64 = 0x04;
+pub(super) const BENEATH: u64 = 0x08;
 
 #[repr(C)]
 struct OpenHow {
@@ -27,7 +27,12 @@ struct OpenHow {
     resolve: u64,
 }
 
-fn openat2(dir: RawFd, path: &Path, flags: libc::c_int, resolve: u64) -> io::Result<File> {
+pub(super) fn openat2(
+    dir: RawFd,
+    path: &Path,
+    flags: libc::c_int,
+    resolve: u64,
+) -> io::Result<File> {
     let path = CString::new(path.as_os_str().as_bytes())?;
     let how = OpenHow {
         flags: flags as u64,
