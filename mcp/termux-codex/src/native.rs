@@ -1,5 +1,6 @@
-//! Selected native RPCs verified on Codex 0.177.1. Selection is an operator startup choice,
-//! not a caller entitlement. A build without a qualified authority is closed.
+//! Selected native RPCs verified on Codex 0.177.3. Selection is an operator startup choice,
+//! not a caller entitlement.
+mod daemon;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod pinned_read;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -21,13 +22,11 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
-    pub(crate) fn parse(value: Option<&str>) -> Result<Self, String> {
+    pub(crate) fn parse_explicit(value: &str) -> Result<Self, String> {
         match value {
-            None | Some("prod-curated") => Ok(Self::ProdCurated),
-            Some("candidate-full") => Ok(Self::CandidateFull),
-            Some(_) => {
-                Err("TERMUX_CODEX_NATIVE_MODE must be prod-curated or candidate-full".into())
-            }
+            "prod-curated" => Ok(Self::ProdCurated),
+            "candidate-full" => Ok(Self::CandidateFull),
+            _ => Err("TERMUX_CODEX_NATIVE_MODE must be prod-curated or candidate-full".into()),
         }
     }
 }
@@ -295,15 +294,32 @@ impl Candidate {
         }
     }
 
-    /// Operator-only provisioning: no authority by default. Curated startup
-    /// can select a pinned file or a separate scoped read root, never both.
-    pub(crate) fn from_operator_env(mode: Mode, scope: PathBuf) -> Result<Self, String> {
-        match (
-            std::env::var_os("TERMUX_CODEX_SCOPED_READ_ROOT"),
-            std::env::var_os("TERMUX_CODEX_PINNED_READ_ROOT"),
-            std::env::var_os("TERMUX_CODEX_PINNED_READ_NAME"),
-            std::env::var_os("TERMUX_CODEX_PINNED_READ_REFERENCE"),
-        ) {
+    /// Operator-only provisioning. Defaults to the Codex 0.177.3 daemon-backed
+    /// 9-RPC native authority when no curated read-only setting or explicit
+    /// `TERMUX_CODEX_NATIVE_MODE=prod-curated` override is present.
+    pub(crate) fn from_operator_env(
+        explicit_mode: Option<Mode>,
+        scope: PathBuf,
+        tmpdir: PathBuf,
+    ) -> Result<Self, String> {
+        let scoped = std::env::var_os("TERMUX_CODEX_SCOPED_READ_ROOT");
+        let pinned_root = std::env::var_os("TERMUX_CODEX_PINNED_READ_ROOT");
+        let pinned_name = std::env::var_os("TERMUX_CODEX_PINNED_READ_NAME");
+        let pinned_ref = std::env::var_os("TERMUX_CODEX_PINNED_READ_REFERENCE");
+        let has_curated_env = scoped.is_some()
+            || pinned_root.is_some()
+            || pinned_name.is_some()
+            || pinned_ref.is_some();
+        let mode = match explicit_mode {
+            Some(m) => m,
+            None if has_curated_env => Mode::ProdCurated,
+            None => Mode::CandidateFull,
+        };
+        match (scoped, pinned_root, pinned_name, pinned_ref) {
+            (None, None, None, None) if mode == Mode::CandidateFull => Ok(Self {
+                mode,
+                authority: Some(Arc::new(daemon::DaemonNative::new(tmpdir))),
+            }),
             (None, None, None, None) => Ok(Self::closed(mode)),
             (Some(root), None, None, None) if mode == Mode::ProdCurated => {
                 Self::scoped(mode, scope, Path::new(&root))
@@ -405,12 +421,16 @@ pub(crate) fn tool(eligible: impl Fn(Action) -> bool) -> mcp_kit::ToolDef {
         .filter(|a| a.mutates() && eligible(*a))
         .map(Action::name)
         .collect();
-    mcp_kit::ToolDef::new_effectful(TOOL, "Invoke a qualified local native RPC. Requires an authorized original effect ID; use recovery only to read the original receipt. Terminate also requires the original exec call ID.",
+    mcp_kit::ToolDef::new(
+        TOOL,
+        "Invoke a qualified Codex 0.177.3 native mutation RPC (command/exec, command/exec/terminate, fs/writeFile, fs/createDirectory, fs/copy, fs/remove). Requires call_id and intent=fresh or recovery; recovery never dispatches. command/exec/terminate also requires original_call_id.",
         json!({"type":"object","properties":{"action":{"type":"string","enum":actions},"arguments":{"type":"object"},"profile":{"type":"string"},
             "call_id":{"type":"string","minLength":1,"maxLength":160},
             "original_call_id":{"type":"string","minLength":1,"maxLength":160},
             "intent":{"type":"string","enum":["fresh","recovery"]}},
-            "required":["action","arguments","call_id","intent"],"additionalProperties":false}))
+            "required":["action","arguments","call_id","intent"],"additionalProperties":false}),
+        false,
+    )
 }
 
 #[cfg(test)]
