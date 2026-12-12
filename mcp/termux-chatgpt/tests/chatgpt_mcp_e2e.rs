@@ -243,6 +243,32 @@ fn start_mock_provider(
                     "chat_id": "c1",
                     "title": body_json["title"]
                 }),
+                ("PATCH", "/control/chats/c1") => json!({
+                    "state": "ok",
+                    "chat_id": "c1",
+                    "updated": body_json
+                }),
+                ("GET", p) if p.starts_with("/control/connectors") => json!({
+                    "state": "ok",
+                    "connectors": [{"id": "asdk_1", "name": "TermuxShell"}]
+                }),
+                ("DELETE", p) if p.starts_with("/control/connectors/asdk_1") => json!({
+                    "state": "ok",
+                    "connector_id": "asdk_1",
+                    "mode": if p.contains("unlink_only=true") { "unlink" } else { "delete" }
+                }),
+                ("GET", p) if p.starts_with("/control/dots/primary") => json!({
+                    "state": "ok",
+                    "primary": {"profile": {"id": "dot-1"}}
+                }),
+                ("GET", p) if p.starts_with("/control/memories") => json!({
+                    "state": "ok",
+                    "memories": [{"id": "mem-1"}]
+                }),
+                ("POST", "/control/library/files/inline") => json!({
+                    "state": "ok",
+                    "file": {"id": "lf-1", "file_name": body_json["file_name"]}
+                }),
                 ("GET", p) if p.starts_with("/control/projects") && p.contains("cursor=") => {
                     let pinned = p.contains("expected_account_id=fixture-account")
                         && p.contains(&format!("cursor={}", "B".repeat(300)));
@@ -585,6 +611,12 @@ fn end_to_end_stdio_bridge_covers_all_six_tools_and_all_five_extensions() {
             json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"viewer_url","arguments":{}}}}),
             json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"viewer_open","arguments":{}}}}),
             json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"host_restart","arguments":{}}}}),
+            json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"connectors_list","arguments":{}}}}),
+            json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"connector_delete","arguments":{"connector_id":"asdk_1","unlink_only":true}}}}),
+            json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"chat_update","arguments":{"chat_id":"c1","archived":true}}}}),
+            json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"dot_primary","arguments":{}}}}),
+            json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"memories_list","arguments":{}}}}),
+            json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"library_write_inline","arguments":{"file_name":"note.md","content":"hello"}}}}),
         ],
     );
     stop_mock_provider(&url, h);
@@ -597,12 +629,21 @@ fn end_to_end_stdio_bridge_covers_all_six_tools_and_all_five_extensions() {
     assert_eq!(tool_payload(&resps[5]).0["chats"][0]["id"], "c1");
     assert_eq!(tool_payload(&resps[6]).0["state"], "ready");
     assert_eq!(tool_payload(&resps[7]).0["error"], "invalid_arguments");
-    assert_eq!(tool_payload(&resps[8]).0["count"], 5);
+    assert_eq!(tool_payload(&resps[8]).0["count"], 49);
     assert_eq!(tool_payload(&resps[9]).0["project_id"], "p-new");
     assert_eq!(tool_payload(&resps[10]).0["title"], "Renamed");
     assert_eq!(tool_payload(&resps[11]).0["available"], true);
     assert_eq!(tool_payload(&resps[12]).0["viewer_open_requested"], true);
     assert_eq!(tool_payload(&resps[13]).0["restarted"], true);
+    assert_eq!(tool_payload(&resps[14]).0["connectors"][0]["id"], "asdk_1");
+    assert_eq!(tool_payload(&resps[15]).0["mode"], "unlink");
+    assert_eq!(tool_payload(&resps[16]).0["updated"]["archived"], true);
+    assert_eq!(
+        tool_payload(&resps[17]).0["primary"]["profile"]["id"],
+        "dot-1"
+    );
+    assert_eq!(tool_payload(&resps[18]).0["memories"][0]["id"], "mem-1");
+    assert_eq!(tool_payload(&resps[19]).0["file"]["file_name"], "note.md");
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -11,7 +11,7 @@ use crate::session::ThreadEntry;
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
-    routing::{get, post, put},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use serde::Deserialize;
@@ -63,11 +63,25 @@ pub fn control_router(state: ControlState) -> Router {
             get(admission_status).post(change_admission),
         )
         .route("/control/chats", get(list_chats))
-        .route("/control/chats/{id}", get(read_chat))
+        .route("/control/chats/search", get(search_chats))
+        .route(
+            "/control/chats/{id}",
+            get(read_chat).patch(update_chat).delete(delete_chat),
+        )
         .route("/control/chats/{id}/binding", put(put_chat_binding))
         .route("/control/chats/{id}/rename", post(rename_chat))
+        .route("/control/chats/{id}/branch", post(branch_chat))
+        .route("/control/chats/{id}/files", get(list_chat_files))
+        .route("/control/chats/{id}/lock", post(lock_chat))
         .route("/control/projects", get(list_projects).post(create_project))
-        .route("/control/projects/{id}", get(read_project))
+        .route("/control/projects/memberships", post(project_memberships))
+        .route(
+            "/control/projects/{id}",
+            get(read_project)
+                .patch(update_project)
+                .delete(delete_project),
+        )
+        .route("/control/projects/{id}/files", get(list_project_files))
         .route("/control/send", post(send_message))
         .route("/control/handoff", post(handoff))
         .route("/control/observe", post(observe_chat))
@@ -79,7 +93,61 @@ pub fn control_router(state: ControlState) -> Router {
             "/control/connectors",
             get(list_connectors).post(register_connector),
         )
+        .route(
+            "/control/connectors/{id}",
+            patch(update_connector).delete(delete_connector),
+        )
         .route("/control/connectors/{id}/refresh", post(refresh_connector))
+        .route("/control/connectors/{id}/actions", get(connector_actions))
+        .route("/control/dots/primary", get(dot_primary))
+        .route("/control/dots/{id}", get(dot_get))
+        .route("/control/dots/{id}/threads", get(dot_threads))
+        .route("/control/dots/{id}/activity", get(dot_activity))
+        .route("/control/dots/{id}/runtime", post(dot_runtime))
+        .route("/control/dots/{id}/thread", post(dot_start_thread))
+        .route("/control/dots/{id}/dm", post(dot_dm))
+        .route(
+            "/control/dots/rooms/{room_id}/messages",
+            get(dot_room_messages).post(dot_room_send),
+        )
+        .route(
+            "/control/dots/{id}/automations",
+            get(dot_automations_list).post(dot_automation_manage),
+        )
+        .route("/control/memories", get(list_memories))
+        .route("/control/memories/{id}", delete(delete_memory))
+        .route("/control/memories/{id}/status", patch(update_memory_status))
+        .route(
+            "/control/instructions",
+            get(get_instructions).patch(update_instructions),
+        )
+        .route(
+            "/control/automations",
+            get(list_automations).post(manage_automation),
+        )
+        .route("/control/settings", get(get_user_settings))
+        .route("/control/settings/model", patch(set_default_model))
+        .route("/control/library/nodes", get(library_list))
+        .route("/control/library/recents", get(library_recents))
+        .route("/control/library/search", post(library_search))
+        .route("/control/library/files/{id}", get(library_get_file))
+        .route("/control/library/storage", get(library_storage))
+        .route("/control/library/directories", post(library_mkdir))
+        .route("/control/library/files/inline", post(library_write_inline))
+        .route(
+            "/control/library/items/{id}",
+            patch(library_rename).delete(library_trash),
+        )
+        .route("/control/library/files/{id}/move", patch(library_move))
+        .route("/control/library/files/{id}/restore", post(library_restore))
+        .route(
+            "/control/library/favorites",
+            get(library_favorites).post(library_favorite_add),
+        )
+        .route(
+            "/control/library/favorites/{id}",
+            delete(library_favorite_remove),
+        )
         .with_state(state)
 }
 
@@ -915,6 +983,1527 @@ async fn refresh_connector(
             "sku": body.sku,
             "link_if_missing": body.link_if_missing.unwrap_or(false),
         })),
+    )
+    .await
+}
+
+fn validate_opt_id(val: Option<&str>, code: &'static str, label: &str) -> Result<()> {
+    if let Some(id) = val {
+        if !is_safe_control_id(id) {
+            return Err(ProviderError::bad_request(code, format!("invalid {label}")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_req_id(val: &str, code: &'static str, label: &str) -> Result<()> {
+    if !is_safe_control_id(val) {
+        return Err(ProviderError::bad_request(code, format!("invalid {label}")));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+struct AccountOnlyQuery {
+    account_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteConnectorQuery {
+    unlink_only: Option<bool>,
+    account_id: Option<String>,
+    sku: Option<String>,
+    link_id: Option<String>,
+}
+
+async fn delete_connector(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteConnectorQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_connector_id", "connector_id")?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    validate_opt_id(q.link_id.as_deref(), "invalid_link_id", "link_id")?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "deleteConnector",
+            json!({
+                "connector_id": id,
+                "unlink_only": q.unlink_only.unwrap_or(false),
+                "account_id": q.account_id,
+                "sku": q.sku,
+                "link_id": q.link_id,
+            }),
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct UpdateConnectorBody {
+    name: Option<String>,
+    description: Option<String>,
+    apps_privacy_control: Option<Value>,
+    account_id: Option<String>,
+    sku: Option<String>,
+    link_id: Option<String>,
+}
+
+async fn update_connector(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateConnectorBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_connector_id", "connector_id")?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    validate_opt_id(body.link_id.as_deref(), "invalid_link_id", "link_id")?;
+    if body.name.is_none() && body.description.is_none() && body.apps_privacy_control.is_none() {
+        return Err(ProviderError::bad_request(
+            "invalid_arguments",
+            "at least one of name, description, or apps_privacy_control is required",
+        ));
+    }
+    if let Some(ref name) = body.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 120 {
+            return Err(ProviderError::bad_request(
+                "invalid_connector_name",
+                "name must be 1..=120 bytes",
+            ));
+        }
+    }
+    if let Some(ref desc) = body.description {
+        if desc.len() > 500 {
+            return Err(ProviderError::bad_request(
+                "invalid_connector_description",
+                "description must be <= 500 bytes",
+            ));
+        }
+    }
+    let mut params = json!({
+        "connector_id": id,
+        "account_id": body.account_id,
+        "sku": body.sku,
+        "link_id": body.link_id,
+    });
+    if let Some(name) = body.name {
+        params["name"] = json!(name);
+    }
+    if let Some(description) = body.description {
+        params["description"] = json!(description);
+    }
+    if let Some(privacy) = body.apps_privacy_control {
+        params["apps_privacy_control"] = privacy;
+    }
+    guarded_value(&st, st.driver.control_op("updateConnector", params)).await
+}
+
+#[derive(Deserialize, Default)]
+struct ConnectorActionsQuery {
+    account_id: Option<String>,
+    sku: Option<String>,
+    link_id: Option<String>,
+}
+
+async fn connector_actions(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<ConnectorActionsQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_connector_id", "connector_id")?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    validate_opt_id(q.link_id.as_deref(), "invalid_link_id", "link_id")?;
+    Ok(Json(
+        st.driver
+            .control_op(
+                "connectorActions",
+                json!({
+                    "connector_id": id,
+                    "account_id": q.account_id,
+                    "sku": q.sku,
+                    "link_id": q.link_id,
+                }),
+            )
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct SearchChatsQuery {
+    query: String,
+    cursor: Option<String>,
+}
+
+async fn search_chats(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<SearchChatsQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    let query = q.query.trim();
+    if query.is_empty() || query.len() > 256 {
+        return Err(ProviderError::bad_request(
+            "invalid_query",
+            "query must be 1..=256 bytes",
+        ));
+    }
+    Ok(Json(
+        st.driver
+            .control_op("searchChats", json!({ "query": query, "cursor": q.cursor }))
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateChatBody {
+    archived: Option<bool>,
+    starred: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    project_id: Option<Option<String>>,
+    expected_project_id: Option<String>,
+}
+
+fn deserialize_double_option<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+async fn update_chat(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateChatBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_chat_id", "chat_id")?;
+    validate_opt_id(
+        body.expected_project_id.as_deref(),
+        "invalid_project_id",
+        "expected_project_id",
+    )?;
+    if body.archived.is_none() && body.starred.is_none() && body.project_id.is_none() {
+        return Err(ProviderError::bad_request(
+            "invalid_arguments",
+            "at least one of archived, starred, or project_id is required",
+        ));
+    }
+    let mut params = json!({
+        "chat_id": id,
+        "expected_project_id": body.expected_project_id,
+    });
+    if let Some(archived) = body.archived {
+        params["archived"] = json!(archived);
+    }
+    if let Some(starred) = body.starred {
+        params["starred"] = json!(starred);
+    }
+    if let Some(project_opt) = body.project_id {
+        if let Some(ref pid) = project_opt {
+            validate_req_id(pid, "invalid_project_id", "project_id")?;
+        }
+        params["project_id"] = json!(project_opt);
+    }
+    guarded_value(&st, st.driver.control_op("updateChat", params)).await
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteChatQuery {
+    delete_artifacts: Option<bool>,
+}
+
+async fn delete_chat(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteChatQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_chat_id", "chat_id")?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "deleteChat",
+            json!({
+                "chat_id": id,
+                "delete_artifacts": q.delete_artifacts.unwrap_or(false),
+            }),
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct BranchChatBody {
+    message_id: String,
+}
+
+async fn branch_chat(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<BranchChatBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_chat_id", "chat_id")?;
+    validate_req_id(&body.message_id, "invalid_message_id", "message_id")?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "branchChat",
+            json!({ "chat_id": id, "message_id": body.message_id }),
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct PagedAccountQuery {
+    limit: Option<u64>,
+    cursor: Option<String>,
+    account_id: Option<String>,
+}
+
+async fn list_chat_files(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<PagedAccountQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_chat_id", "chat_id")?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op(
+                "listChatFiles",
+                json!({
+                    "chat_id": id,
+                    "limit": q.limit.unwrap_or(50).clamp(1, 200),
+                    "cursor": q.cursor,
+                    "account_id": q.account_id,
+                }),
+            )
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct LockChatBody {
+    locked: bool,
+}
+
+async fn lock_chat(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<LockChatBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_chat_id", "chat_id")?;
+    guarded_value(
+        &st,
+        st.driver
+            .control_op("lockChat", json!({ "chat_id": id, "locked": body.locked })),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct UpdateProjectBody {
+    name: Option<String>,
+    instructions: Option<String>,
+    emoji: Option<String>,
+    theme: Option<String>,
+    memory_scope: Option<String>,
+}
+
+async fn update_project(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateProjectBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_project_id", "project_id")?;
+    if body.name.is_none()
+        && body.instructions.is_none()
+        && body.emoji.is_none()
+        && body.theme.is_none()
+        && body.memory_scope.is_none()
+    {
+        return Err(ProviderError::bad_request(
+            "invalid_arguments",
+            "at least one project field is required",
+        ));
+    }
+    let mut params = json!({ "project_id": id });
+    if let Some(name) = body.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 120 {
+            return Err(ProviderError::bad_request(
+                "invalid_project_name",
+                "name must be 1..=120 bytes",
+            ));
+        }
+        params["name"] = json!(trimmed);
+    }
+    if let Some(instructions) = body.instructions {
+        if instructions.len() > 16384 {
+            return Err(ProviderError::bad_request(
+                "invalid_instructions",
+                "instructions must be <= 16384 bytes",
+            ));
+        }
+        params["instructions"] = json!(instructions);
+    }
+    if let Some(emoji) = body.emoji {
+        params["emoji"] = json!(emoji);
+    }
+    if let Some(theme) = body.theme {
+        params["theme"] = json!(theme);
+    }
+    if let Some(memory_scope) = body.memory_scope {
+        params["memory_scope"] = json!(memory_scope);
+    }
+    guarded_value(&st, st.driver.control_op("updateProject", params)).await
+}
+
+async fn delete_project(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_project_id", "project_id")?;
+    guarded_value(
+        &st,
+        st.driver
+            .control_op("deleteProject", json!({ "project_id": id })),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct ProjectMembershipsBody {
+    chat_ids: Vec<String>,
+}
+
+async fn project_memberships(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Json(body): Json<ProjectMembershipsBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    if body.chat_ids.is_empty() || body.chat_ids.len() > 100 {
+        return Err(ProviderError::bad_request(
+            "invalid_chat_ids",
+            "chat_ids must contain 1..=100 IDs",
+        ));
+    }
+    for cid in &body.chat_ids {
+        validate_req_id(cid, "invalid_chat_id", "chat_id")?;
+    }
+    Ok(Json(
+        st.driver
+            .control_op("projectMemberships", json!({ "chat_ids": body.chat_ids }))
+            .await?,
+    ))
+}
+
+async fn list_project_files(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_project_id", "project_id")?;
+    Ok(Json(
+        st.driver
+            .control_op("listProjectFiles", json!({ "project_id": id }))
+            .await?,
+    ))
+}
+
+async fn dot_primary(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<AccountOnlyQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op("dotPrimary", json!({ "account_id": q.account_id }))
+            .await?,
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct DotGetQuery {
+    include_status: Option<bool>,
+    account_id: Option<String>,
+}
+
+async fn dot_get(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<DotGetQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_dot_id", "dot_id")?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op(
+                "dotGet",
+                json!({
+                    "dot_id": id,
+                    "include_status": q.include_status.unwrap_or(false),
+                    "account_id": q.account_id,
+                }),
+            )
+            .await?,
+    ))
+}
+
+async fn dot_threads(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<PagedAccountQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_dot_id", "dot_id")?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op(
+                "dotThreads",
+                json!({
+                    "dot_id": id,
+                    "limit": q.limit.unwrap_or(50).clamp(1, 100),
+                    "cursor": q.cursor,
+                    "account_id": q.account_id,
+                }),
+            )
+            .await?,
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct DotActivityQuery {
+    topic_id: Option<String>,
+    limit: Option<u64>,
+    cursor: Option<String>,
+    account_id: Option<String>,
+}
+
+async fn dot_activity(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<DotActivityQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_dot_id", "dot_id")?;
+    validate_opt_id(q.topic_id.as_deref(), "invalid_topic_id", "topic_id")?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op(
+                "dotActivity",
+                json!({
+                    "dot_id": id,
+                    "topic_id": q.topic_id,
+                    "limit": q.limit.unwrap_or(25).clamp(1, 100),
+                    "cursor": q.cursor,
+                    "account_id": q.account_id,
+                }),
+            )
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct DotRuntimeBody {
+    action: String,
+    clear_safety_flag: Option<bool>,
+    account_id: Option<String>,
+}
+
+async fn dot_runtime(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<DotRuntimeBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_dot_id", "dot_id")?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    if !matches!(body.action.as_str(), "wake" | "pause" | "resume") {
+        return Err(ProviderError::bad_request(
+            "invalid_action",
+            "action must be wake, pause, or resume",
+        ));
+    }
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "dotRuntime",
+            json!({
+                "dot_id": id,
+                "action": body.action,
+                "clear_safety_flag": body.clear_safety_flag.unwrap_or(false),
+                "account_id": body.account_id,
+            }),
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct AccountOnlyBody {
+    account_id: Option<String>,
+}
+
+async fn dot_start_thread(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<AccountOnlyBody>>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_dot_id", "dot_id")?;
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "dotStartThread",
+            json!({ "dot_id": id, "account_id": body.account_id }),
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct DotDmBody {
+    text: Option<String>,
+    account_id: Option<String>,
+}
+
+async fn dot_dm(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<DotDmBody>>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_dot_id", "dot_id")?;
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    if let Some(ref text) = body.text {
+        if text.len() > 32768 {
+            return Err(ProviderError::bad_request(
+                "invalid_text",
+                "text must be <= 32768 bytes",
+            ));
+        }
+    }
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "dotDm",
+            json!({
+                "dot_id": id,
+                "text": body.text,
+                "account_id": body.account_id,
+            }),
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct RoomMessagesQuery {
+    limit: Option<u64>,
+    before: Option<String>,
+    after: Option<String>,
+    account_id: Option<String>,
+}
+
+async fn dot_room_messages(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+    Query(q): Query<RoomMessagesQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&room_id, "invalid_room_id", "room_id")?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op(
+                "dotRoomMessages",
+                json!({
+                    "room_id": room_id,
+                    "limit": q.limit.unwrap_or(25).clamp(1, 100),
+                    "before": q.before,
+                    "after": q.after,
+                    "account_id": q.account_id,
+                }),
+            )
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct RoomSendBody {
+    text: String,
+    account_id: Option<String>,
+}
+
+async fn dot_room_send(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+    Json(body): Json<RoomSendBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&room_id, "invalid_room_id", "room_id")?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    if body.text.trim().is_empty() || body.text.len() > 32768 {
+        return Err(ProviderError::bad_request(
+            "invalid_text",
+            "text must be 1..=32768 bytes",
+        ));
+    }
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "dotRoomSend",
+            json!({
+                "room_id": room_id,
+                "text": body.text,
+                "account_id": body.account_id,
+            }),
+        ),
+    )
+    .await
+}
+
+async fn dot_automations_list(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<PagedAccountQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_dot_id", "dot_id")?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op(
+                "dotAutomationsList",
+                json!({
+                    "dot_id": id,
+                    "limit": q.limit.unwrap_or(50).clamp(1, 100),
+                    "cursor": q.cursor,
+                    "account_id": q.account_id,
+                }),
+            )
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct AutomationManageBody {
+    action: String,
+    automation_id: Option<String>,
+    title: Option<String>,
+    prompt: Option<String>,
+    schedule: Option<String>,
+    timezone: Option<String>,
+    is_enabled: Option<bool>,
+    notifications_enabled: Option<bool>,
+    email_enabled: Option<bool>,
+    account_id: Option<String>,
+}
+
+async fn dot_automation_manage(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<AutomationManageBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_dot_id", "dot_id")?;
+    validate_opt_id(
+        body.automation_id.as_deref(),
+        "invalid_automation_id",
+        "automation_id",
+    )?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    if !matches!(body.action.as_str(), "create" | "set_status" | "remove") {
+        return Err(ProviderError::bad_request(
+            "invalid_action",
+            "action must be create, set_status, or remove",
+        ));
+    }
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "dotAutomationManage",
+            json!({
+                "dot_id": id,
+                "action": body.action,
+                "automation_id": body.automation_id,
+                "title": body.title,
+                "prompt": body.prompt,
+                "schedule": body.schedule,
+                "timezone": body.timezone,
+                "is_enabled": body.is_enabled,
+                "notifications_enabled": body.notifications_enabled,
+                "email_enabled": body.email_enabled,
+                "account_id": body.account_id,
+            }),
+        ),
+    )
+    .await
+}
+
+async fn list_memories(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<AccountOnlyQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op("listMemories", json!({ "account_id": q.account_id }))
+            .await?,
+    ))
+}
+
+async fn delete_memory(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<AccountOnlyQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_memory_id", "memory_id")?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "deleteMemory",
+            json!({ "memory_id": id, "account_id": q.account_id }),
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct UpdateMemoryStatusBody {
+    status: String,
+    account_id: Option<String>,
+}
+
+async fn update_memory_status(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateMemoryStatusBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_memory_id", "memory_id")?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    if body.status.trim().is_empty() || body.status.len() > 64 {
+        return Err(ProviderError::bad_request(
+            "invalid_status",
+            "status must be 1..=64 bytes",
+        ));
+    }
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "updateMemoryStatus",
+            json!({
+                "memory_id": id,
+                "status": body.status,
+                "account_id": body.account_id,
+            }),
+        ),
+    )
+    .await
+}
+
+async fn get_instructions(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<AccountOnlyQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op("getInstructions", json!({ "account_id": q.account_id }))
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateInstructionsBody {
+    about_user_message: Option<String>,
+    about_model_message: Option<String>,
+    enabled: Option<bool>,
+    name_user_message: Option<String>,
+    role_user_message: Option<String>,
+    traits_model_message: Option<String>,
+    other_user_message: Option<String>,
+    account_id: Option<String>,
+}
+
+async fn update_instructions(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateInstructionsBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    let mut params = json!({ "account_id": body.account_id });
+    let mut count = 0;
+    for (k, v) in [
+        ("about_user_message", body.about_user_message),
+        ("about_model_message", body.about_model_message),
+        ("name_user_message", body.name_user_message),
+        ("role_user_message", body.role_user_message),
+        ("traits_model_message", body.traits_model_message),
+        ("other_user_message", body.other_user_message),
+    ] {
+        if let Some(s) = v {
+            if s.len() > 8192 {
+                return Err(ProviderError::bad_request(
+                    "invalid_instructions",
+                    format!("{k} must be <= 8192 bytes"),
+                ));
+            }
+            params[k] = json!(s);
+            count += 1;
+        }
+    }
+    if let Some(enabled) = body.enabled {
+        params["enabled"] = json!(enabled);
+        count += 1;
+    }
+    if count == 0 {
+        return Err(ProviderError::bad_request(
+            "invalid_arguments",
+            "at least one instruction field is required",
+        ));
+    }
+    guarded_value(&st, st.driver.control_op("updateInstructions", params)).await
+}
+
+#[derive(Deserialize, Default)]
+struct ListAutomationsQuery {
+    limit: Option<u64>,
+    cursor: Option<String>,
+    filter: Option<String>,
+    account_id: Option<String>,
+}
+
+async fn list_automations(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<ListAutomationsQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op(
+                "listAutomations",
+                json!({
+                    "limit": q.limit.unwrap_or(25).clamp(1, 100),
+                    "cursor": q.cursor,
+                    "filter": q.filter,
+                    "account_id": q.account_id,
+                }),
+            )
+            .await?,
+    ))
+}
+
+async fn manage_automation(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Json(body): Json<AutomationManageBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_opt_id(
+        body.automation_id.as_deref(),
+        "invalid_automation_id",
+        "automation_id",
+    )?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    if !matches!(body.action.as_str(), "save" | "set_status" | "remove") {
+        return Err(ProviderError::bad_request(
+            "invalid_action",
+            "action must be save, set_status, or remove",
+        ));
+    }
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "manageAutomation",
+            json!({
+                "action": body.action,
+                "automation_id": body.automation_id,
+                "title": body.title,
+                "prompt": body.prompt,
+                "schedule": body.schedule,
+                "is_enabled": body.is_enabled,
+                "account_id": body.account_id,
+            }),
+        ),
+    )
+    .await
+}
+
+async fn get_user_settings(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<AccountOnlyQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op("getUserSettings", json!({ "account_id": q.account_id }))
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct SetDefaultModelBody {
+    model_slug: String,
+    thinking_effort: Option<String>,
+    account_id: Option<String>,
+}
+
+async fn set_default_model(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Json(body): Json<SetDefaultModelBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&body.model_slug, "invalid_model_slug", "model_slug")?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "setDefaultModel",
+            json!({
+                "model_slug": body.model_slug,
+                "thinking_effort": body.thinking_effort,
+                "account_id": body.account_id,
+            }),
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct LibraryListQuery {
+    parent_directory_id: Option<String>,
+    cursor: Option<String>,
+    include_files: Option<bool>,
+    account_id: Option<String>,
+}
+
+async fn library_list(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<LibraryListQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_opt_id(
+        q.parent_directory_id.as_deref(),
+        "invalid_directory_id",
+        "parent_directory_id",
+    )?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op(
+                "libraryList",
+                json!({
+                    "parent_directory_id": q.parent_directory_id,
+                    "cursor": q.cursor,
+                    "include_files": q.include_files.unwrap_or(true),
+                    "account_id": q.account_id,
+                }),
+            )
+            .await?,
+    ))
+}
+
+async fn library_recents(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<PagedAccountQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op(
+                "libraryRecents",
+                json!({
+                    "limit": q.limit.unwrap_or(25).clamp(1, 100),
+                    "account_id": q.account_id,
+                }),
+            )
+            .await?,
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct LibrarySearchBody {
+    query: Option<String>,
+    cursor: Option<String>,
+    limit: Option<u64>,
+    shared_only: Option<bool>,
+    account_id: Option<String>,
+}
+
+async fn library_search(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Json(body): Json<LibrarySearchBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    if let Some(ref query) = body.query {
+        if query.len() > 256 {
+            return Err(ProviderError::bad_request(
+                "invalid_query",
+                "query must be <= 256 bytes",
+            ));
+        }
+    }
+    Ok(Json(
+        st.driver
+            .control_op(
+                "librarySearch",
+                json!({
+                    "query": body.query,
+                    "cursor": body.cursor,
+                    "limit": body.limit.unwrap_or(25).clamp(1, 100),
+                    "shared_only": body.shared_only.unwrap_or(false),
+                    "account_id": body.account_id,
+                }),
+            )
+            .await?,
+    ))
+}
+
+async fn library_get_file(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<AccountOnlyQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_file_id", "file_id")?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op(
+                "libraryGetFile",
+                json!({ "file_id": id, "account_id": q.account_id }),
+            )
+            .await?,
+    ))
+}
+
+async fn library_storage(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<AccountOnlyQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op("libraryStorage", json!({ "account_id": q.account_id }))
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct LibraryMkdirBody {
+    name: String,
+    parent_directory_id: Option<String>,
+    account_id: Option<String>,
+}
+
+async fn library_mkdir(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Json(body): Json<LibraryMkdirBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    if body.name.trim().is_empty() || body.name.len() > 200 {
+        return Err(ProviderError::bad_request(
+            "invalid_name",
+            "name must be 1..=200 bytes",
+        ));
+    }
+    validate_opt_id(
+        body.parent_directory_id.as_deref(),
+        "invalid_directory_id",
+        "parent_directory_id",
+    )?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "libraryMkdir",
+            json!({
+                "name": body.name,
+                "parent_directory_id": body.parent_directory_id,
+                "account_id": body.account_id,
+            }),
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct LibraryWriteInlineBody {
+    file_name: String,
+    content: String,
+    directory_id: Option<String>,
+    create_key: Option<String>,
+    account_id: Option<String>,
+}
+
+async fn library_write_inline(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Json(body): Json<LibraryWriteInlineBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    if body.file_name.trim().is_empty() || body.file_name.len() > 200 {
+        return Err(ProviderError::bad_request(
+            "invalid_file_name",
+            "file_name must be 1..=200 bytes",
+        ));
+    }
+    if body.content.len() > 131_072 {
+        return Err(ProviderError::bad_request(
+            "content_too_large",
+            "content must be <= 128 KiB",
+        ));
+    }
+    validate_opt_id(
+        body.directory_id.as_deref(),
+        "invalid_directory_id",
+        "directory_id",
+    )?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "libraryWriteInline",
+            json!({
+                "file_name": body.file_name,
+                "content": body.content,
+                "directory_id": body.directory_id,
+                "create_key": body.create_key,
+                "account_id": body.account_id,
+            }),
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct LibraryRenameBody {
+    kind: String,
+    name: String,
+    account_id: Option<String>,
+}
+
+async fn library_rename(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<LibraryRenameBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_item_id", "item_id")?;
+    if !matches!(body.kind.as_str(), "file" | "directory") {
+        return Err(ProviderError::bad_request(
+            "invalid_kind",
+            "kind must be file or directory",
+        ));
+    }
+    if body.name.trim().is_empty() || body.name.len() > 200 {
+        return Err(ProviderError::bad_request(
+            "invalid_name",
+            "name must be 1..=200 bytes",
+        ));
+    }
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "libraryRename",
+            json!({
+                "item_id": id,
+                "kind": body.kind,
+                "name": body.name,
+                "account_id": body.account_id,
+            }),
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct LibraryMoveBody {
+    directory_id: Option<String>,
+    account_id: Option<String>,
+}
+
+async fn library_move(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<LibraryMoveBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_file_id", "file_id")?;
+    validate_opt_id(
+        body.directory_id.as_deref(),
+        "invalid_directory_id",
+        "directory_id",
+    )?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "libraryMove",
+            json!({
+                "file_id": id,
+                "directory_id": body.directory_id,
+                "account_id": body.account_id,
+            }),
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct LibraryTrashQuery {
+    kind: String,
+    account_id: Option<String>,
+}
+
+async fn library_trash(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<LibraryTrashQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_item_id", "item_id")?;
+    if !matches!(q.kind.as_str(), "file" | "directory") {
+        return Err(ProviderError::bad_request(
+            "invalid_kind",
+            "kind must be file or directory",
+        ));
+    }
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "libraryTrash",
+            json!({
+                "item_id": id,
+                "kind": q.kind,
+                "account_id": q.account_id,
+            }),
+        ),
+    )
+    .await
+}
+
+async fn library_restore(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<AccountOnlyBody>>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_file_id", "file_id")?;
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "libraryRestore",
+            json!({ "file_id": id, "account_id": body.account_id }),
+        ),
+    )
+    .await
+}
+
+async fn library_favorites(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<PagedAccountQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    Ok(Json(
+        st.driver
+            .control_op(
+                "libraryFavorites",
+                json!({
+                    "limit": q.limit.unwrap_or(25).clamp(1, 100),
+                    "cursor": q.cursor,
+                    "account_id": q.account_id,
+                }),
+            )
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct LibraryFavoriteAddBody {
+    file_id: String,
+    account_id: Option<String>,
+}
+
+async fn library_favorite_add(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Json(body): Json<LibraryFavoriteAddBody>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&body.file_id, "invalid_file_id", "file_id")?;
+    validate_opt_id(
+        body.account_id.as_deref(),
+        "invalid_account_id",
+        "account_id",
+    )?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "libraryFavoriteAdd",
+            json!({ "file_id": body.file_id, "account_id": body.account_id }),
+        ),
+    )
+    .await
+}
+
+async fn library_favorite_remove(
+    State(st): State<ControlState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<AccountOnlyQuery>,
+) -> Result<Json<Value>> {
+    require_bearer(&headers, &st.token)?;
+    validate_req_id(&id, "invalid_favorite_id", "favorite_id")?;
+    validate_opt_id(q.account_id.as_deref(), "invalid_account_id", "account_id")?;
+    guarded_value(
+        &st,
+        st.driver.control_op(
+            "libraryFavoriteRemove",
+            json!({ "favorite_id": id, "account_id": q.account_id }),
+        ),
     )
     .await
 }

@@ -1,4 +1,6 @@
 mod chat;
+mod connector;
+mod daemon;
 #[path = "../../../crates/loopback_http.rs"]
 mod http_client;
 mod launcher;
@@ -40,6 +42,10 @@ fn print_usage() {
          \x20                                           --no-launch skips the TUI. --prompt can bind and start a turn.\n\
          \x20 cdx profile <list|current|create|rename|delete|default> [...]\n\
          \x20                                           Manage OpenAI OAuth account profiles\n\
+         \x20 cdx connector <list|register|refresh|delete> [...]\n\
+         \x20                                           Manage ChatGPT MCP connectors via AppHost\n\
+         \x20 cdx daemon <status|start|stop|restart|interrupt|unload> [...]\n\
+         \x20                                           Inspect and manage Codex app-server daemons\n\
          \x20 cdx notify <show|set|test|emit> [...]     Configure/emit Termux:API notifications\n\
          \x20 cdx status [--json]                       Show profiles, daemons, sessions, and notify state\n\
          \x20 cdx --version | --help                    Show version or this help",
@@ -690,6 +696,8 @@ fn run_main(raw_args: Vec<OsString>) -> Result<i32, String> {
         Some("use") => parse_use_and_run(&paths, raw_args),
         Some("provider") => parse_provider_and_run(&paths, &str_args),
         Some("chat") => chat::run_chat_cli(&paths, &str_args),
+        Some("connector") => connector::run_connector_cli(&paths, &str_args),
+        Some("daemon") => daemon::run_daemon_cli(&paths, &str_args),
         Some("profile") => run_profile_cli(&paths, &str_args),
         Some("notify") => run_notify_cli(&paths, &str_args),
         Some("status") => run_status_cli(&paths, &str_args),

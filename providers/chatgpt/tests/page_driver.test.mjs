@@ -7538,3 +7538,114 @@ test("Provider phase measurement on fixed synthetic cold/warm × fresh/resume do
   }
   console.log("PROVIDER_PHASE_SYNTHETIC",JSON.stringify(rows));
 });
+
+test("extended control operations cover connectors, chats, projects, dots, memories, automations, settings, and sanitized files library", async () => {
+  const calls = [];
+  let time = Date.now();
+  const env = createMockEnv({
+    now: () => time,
+    afterBackendCall: () => { time += 5000; },
+    electron: true,
+    nativeIdentity: () => ({ id: "acc-1", userId: "usr-1" }),
+    nativeGuard: () => "acc-1",
+    apiMap: {
+      "GET /backend-api/accounts/check/v4-2023-04-27": {
+        status: 200,
+        body: {
+          accounts: { "acc-1": { account: { account_id: "acc-1", name: "Personal", is_deactivated: false }, can_access_with_session: true } },
+          account_ordering: ["acc-1"],
+        },
+      },
+      "GET /backend-api/aip/connectors/asdk_1/link": { status: 200, body: { link: { id: "link_1", auth_status: "ACTIVE" } } },
+      "DELETE /backend-api/aip/connectors/links/link_1": { status: 200, body: () => { calls.push(["unlink", "link_1"]); return { ok: true }; } },
+      "DELETE /backend-api/aip/connectors/asdk_1": { status: 200, body: () => { calls.push(["delete", "asdk_1"]); return { ok: true }; } },
+      "PATCH /backend-api/aip/connectors/asdk_1/name": { status: 200, body: (opts) => { calls.push(["conn_name", JSON.parse(opts.body)]); return { ok: true }; } },
+      "PATCH /backend-api/aip/connectors/asdk_1/description": { status: 200, body: (opts) => { calls.push(["conn_desc", JSON.parse(opts.body)]); return { ok: true }; } },
+      "PATCH /backend-api/aip/connectors/links/link_1": { status: 200, body: (opts) => { calls.push(["conn_priv", JSON.parse(opts.body)]); return { ok: true }; } },
+      "GET /backend-api/aip/connectors/asdk_1/actions?discover_tools=true&link_id=link_1": { status: 200, body: { dynamic_tools: true, actions: [{ name: "ping" }] } },
+      "GET /backend-api/conversations/search?query=hello": { status: 200, body: { items: [{ conversation_id: "c-1", title: "Hello" }], cursor: null } },
+      "PATCH /backend-api/conversation/c-1": { status: 200, body: (opts) => { calls.push(["patch_chat", JSON.parse(opts.body)]); return { success: true }; } },
+      "DELETE /backend-api/conversation/id/c-1?delete_generated_artifacts=true&delete_uploaded_artifacts=true": { status: 200, body: { success: true } },
+      "POST /backend-api/conversation/new_branch": { status: 200, body: (opts) => { calls.push(["branch", JSON.parse(opts.body)]); return { conversation: { conversation_id: "c-branch", title: "Fork" } }; } },
+      "GET /backend-api/conversations/c-1/files?limit=50": { status: 200, body: { items: [{ file_id: "f-1", download_url: "https://secret.example/sig" }] } },
+      "POST /backend-api/conversation/c-1/lock": { status: 200, body: { success: true } },
+      "PATCH /backend-api/projects/g-p-1": { status: 200, body: (opts) => { calls.push(["patch_proj", JSON.parse(opts.body)]); return { id: "g-p-1" }; } },
+      "DELETE /backend-api/gizmos/g-p-1": { status: 200, body: { ok: true } },
+      "POST /backend-api/projects/conversation-memberships": { status: 200, body: { project_ids: { "c-1": "g-p-1" } } },
+      "GET /backend-api/projects/g-p-1/files": { status: 200, body: { files: [{ id: "pf-1", content_url: "https://secret.example/pf" }] } },
+      "GET /backend-api/tbo/primary": { status: 200, body: { profile: { id: "dot-1", display_name: "MyDot", password: "LEAK" } } },
+      "POST /backend-api/tbo/dot-1/runtime/pause": { status: 200, body: { status: "applied", thread_id: "t-1" } },
+      "POST /backend-api/messaging/dots/dot-1/dm": { status: 200, body: { id: "room-1" } },
+      "POST /backend-api/messaging/rooms/room-1/messages": { status: 200, body: (opts) => { calls.push(["room_send", JSON.parse(opts.body)]); return { id: "m-1" }; } },
+      "GET /backend-api/memories?include_memory_entries=true": { status: 200, body: { memories: [{ id: "mem-1", content: "likes rust" }] } },
+      "DELETE /backend-api/memories/mem-1": { status: 200, body: { success: true } },
+      "GET /backend-api/user_system_messages": { status: 200, body: { about_user_message: "dev", enabled: true } },
+      "PATCH /backend-api/user_system_messages": { status: 200, body: (opts) => { calls.push(["instr", JSON.parse(opts.body)]); return { about_user_message: "rust dev", enabled: true }; } },
+      "GET /backend-api/automations?limit=25": { status: 200, body: { items: [{ id: "auto-1" }], cursor: null } },
+      "POST /backend-api/automations/set_status": { status: 200, body: (opts) => { calls.push(["auto_status", JSON.parse(opts.body)]); return { id: "auto-1", is_enabled: false }; } },
+      "GET /backend-api/settings/user": { status: 200, body: { theme: "dark", access_token: "SHOULD_STRIP" } },
+      "PATCH /backend-api/settings/user_last_used_model_config?model_slug=auto&thinking_effort=high": { status: 200, body: { success: true } },
+      "GET /backend-api/files/library/nodes?include_files=true": { status: 200, body: { items: [{ id: "lf-1", kind: "file", download_url: "https://signed.example/1" }] } },
+      "POST /backend-api/files/library/files/inline-content": { status: 200, body: (opts) => { calls.push(["inline", JSON.parse(opts.body)]); return { id: "lf-new", content_url: "https://signed.example/new" }; } },
+      "GET /backend-api/files/library/storage/usage": { status: 200, body: { used_bytes: 1234 } },
+    },
+  });
+
+  const unlinkRes = await env.driver.deleteConnector({ connector_id: "asdk_1", unlink_only: true });
+  assert.equal(unlinkRes.state, "ok");
+  assert.equal(unlinkRes.mode, "unlink");
+  assert.equal(unlinkRes.deleted, false);
+
+  const delRes = await env.driver.deleteConnector({ connector_id: "asdk_1" });
+  assert.equal(delRes.state, "ok");
+  assert.equal(delRes.mode, "delete");
+  assert.equal(delRes.deleted, true);
+
+  const updConn = await env.driver.updateConnector({ connector_id: "asdk_1", name: "Renamed", description: "Desc", apps_privacy_control: { mode: "ask" } });
+  assert.equal(updConn.state, "ok");
+  assert.deepEqual([...updConn.updated], ["name", "description", "apps_privacy_control"]);
+
+  const acts = await env.driver.connectorActions({ connector_id: "asdk_1" });
+  assert.equal(acts.state, "ok");
+  assert.equal(acts.actions.length, 1);
+
+  assert.equal((await env.driver.searchChats({ query: "hello" })).items.length, 1);
+  assert.equal((await env.driver.updateChat({ chat_id: "c-1", archived: true, project_id: null })).state, "ok");
+  assert.equal((await env.driver.deleteChat({ chat_id: "c-1", delete_artifacts: true })).deleted, true);
+  assert.equal((await env.driver.branchChat({ chat_id: "c-1", message_id: "m-1" })).new_chat_id, "c-branch");
+  const cFiles = await env.driver.listChatFiles({ chat_id: "c-1" });
+  assert.equal(cFiles.items[0].download_url, undefined);
+  assert.equal((await env.driver.lockChat({ chat_id: "c-1", locked: true })).locked, true);
+
+  assert.equal((await env.driver.updateProject({ project_id: "g-p-1", name: "P2" })).state, "ok");
+  assert.equal((await env.driver.deleteProject({ project_id: "g-p-1" })).deleted, true);
+  assert.equal((await env.driver.projectMemberships({ chat_ids: ["c-1"] })).project_ids["c-1"], "g-p-1");
+  const pFiles = await env.driver.listProjectFiles({ project_id: "g-p-1" });
+  assert.equal(pFiles.files[0].content_url, undefined);
+
+  const dot = await env.driver.dotPrimary({});
+  assert.equal(dot.primary.profile.id, "dot-1");
+  assert.equal(dot.primary.profile.password, undefined);
+  assert.equal((await env.driver.dotRuntime({ dot_id: "dot-1", action: "pause" })).state, "ok");
+  assert.equal((await env.driver.dotDm({ dot_id: "dot-1", text: "hi dot" })).room_id, "room-1");
+
+  assert.equal((await env.driver.listMemories({})).memories.length, 1);
+  assert.equal((await env.driver.deleteMemory({ memory_id: "mem-1" })).deleted, true);
+  assert.equal((await env.driver.getInstructions({})).instructions.enabled, true);
+  assert.equal((await env.driver.updateInstructions({ about_user_message: "rust dev" })).state, "ok");
+  assert.equal((await env.driver.listAutomations({})).items.length, 1);
+  assert.equal((await env.driver.manageAutomation({ action: "set_status", automation_id: "auto-1", is_enabled: false })).state, "ok");
+
+  const settings = await env.driver.getUserSettings({});
+  assert.equal(settings.settings.theme, "dark");
+  assert.equal(settings.settings.access_token, undefined);
+  assert.equal((await env.driver.setDefaultModel({ model_slug: "auto", thinking_effort: "high" })).state, "ok");
+
+  const lib = await env.driver.libraryList({});
+  assert.equal(lib.items[0].download_url, undefined);
+  const created = await env.driver.libraryWriteInline({ file_name: "note.md", content: "# hi" });
+  assert.equal(created.file.id, "lf-new");
+  assert.equal(created.file.content_url, undefined);
+  assert.equal((await env.driver.libraryStorage({})).usage.used_bytes, 1234);
+  assert.ok(calls.some(([k, v]) => k === "patch_chat" && v.is_archived === true && v.gizmo_id === ""));
+});

@@ -654,7 +654,18 @@ pub fn run_switch_command(
                     busy.len(),
                     ids.join(", ")
                 );
-                eprintln!("Wait for those conversations to finish or re-run with --wait.");
+                for t in &busy {
+                    eprintln!("  - {}", crate::daemon::format_thread_summary_line(t));
+                }
+                eprintln!(
+                    "Wait for those conversations to finish, re-run with --wait, or manage them with:"
+                );
+                eprintln!("  cdx daemon status --profile {}", parent.account);
+                eprintln!(
+                    "  cdx daemon interrupt --all-active --profile {}",
+                    parent.account
+                );
+                eprintln!("  cdx daemon stop --profile {} --force", parent.account);
                 return Ok(1);
             }
             let allow_auto_tid =
@@ -735,6 +746,14 @@ pub fn run_switch_command(
                 current_target.name(),
                 busy.len()
             );
+            for t in &busy {
+                eprintln!("  - {}", crate::daemon::format_thread_summary_line(t));
+            }
+            eprintln!(
+                "Tip: inspect or clear stale daemon sessions with `cdx daemon status --profile {}` or `cdx daemon interrupt --all-active --profile {}`.",
+                current_target.name(),
+                current_target.name()
+            );
             eprint!(
                 "Choose action: [w] wait / [r] open profile '{}' / [q] cancel: ",
                 current_target.name()
@@ -764,10 +783,17 @@ pub fn run_switch_command(
                 }
             }
         } else {
+            let details: Vec<String> = busy
+                .iter()
+                .map(crate::daemon::format_thread_summary_line)
+                .collect();
             return Err(format!(
-                "'{}' has {} active conversations. Wait for them to finish or re-run with --wait.",
+                "'{}' has {} active conversations:\n  - {}\nWait for them to finish, re-run with --wait, or run `cdx daemon status --profile {}` / `cdx daemon interrupt --all-active --profile {}`.",
                 current_target.name(),
-                busy.len()
+                busy.len(),
+                details.join("\n  - "),
+                current_target.name(),
+                current_target.name(),
             ));
         }
     }

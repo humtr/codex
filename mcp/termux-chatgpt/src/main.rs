@@ -5,6 +5,8 @@
 //! slots). Owns zero local code execution privilege, zero shadow task DB, zero CDP connection,
 //! and zero `crates/wrapper` coupling.
 
+mod extensions;
+
 #[path = "../../../providers/chatgpt/src/chatgpt_control.rs"]
 mod chatgpt_control;
 
@@ -18,7 +20,7 @@ use http_client::{
 };
 use mcp_kit::{
     serve_concurrent_stdio, serve_unix_http, sha256_hex, validate_call_id, ExtensionRegistry,
-    ExtensionSpec, McpHandler, ReceiptClaim, ReceiptStore, ToolDef,
+    McpHandler, ReceiptClaim, ReceiptStore, ToolDef,
 };
 use serde_json::{json, Map, Value};
 use std::env;
@@ -155,67 +157,7 @@ fn static_tools() -> Vec<ToolDef> {
 
 fn build_extension_registry() -> ExtensionRegistry {
     let mut reg = ExtensionRegistry::new(STATIC_TOOL_NAMES.iter().copied());
-    let specs = [
-        ExtensionSpec::new(
-            "project_create",
-            "Create a new ChatGPT Project with a name and optional custom instructions.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "minLength": 1, "maxLength": 120 },
-                    "instructions": { "type": "string", "maxLength": 16384 }
-                },
-                "required": ["name"],
-                "additionalProperties": false
-            }),
-            false,
-        ),
-        ExtensionSpec::new(
-            "chat_rename",
-            "Rename an existing ChatGPT conversation.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "chat_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-                    "title": { "type": "string", "minLength": 1, "maxLength": 200 }
-                },
-                "required": ["chat_id", "title"],
-                "additionalProperties": false
-            }),
-            true,
-        ),
-        ExtensionSpec::new(
-            "viewer_url",
-            "Inspect whether the capability-scoped localhost noVNC viewer is active and return its URL if available.",
-            json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            true,
-        ),
-        ExtensionSpec::new(
-            "viewer_open",
-            "Request opening the capability-scoped noVNC viewer in the local Android browser (for interactive login or visual inspection).",
-            json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            false,
-        ),
-        ExtensionSpec::new(
-            "host_restart",
-            "Restart the provider-owned Linux ChatGPT Desktop AppHost (Xvnc + PRoot + Electron) while preserving the separated persistent login profile.",
-            json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            false,
-        ),
-    ];
-    for spec in specs {
+    for spec in extensions::extension_specs() {
         reg.register(spec)
             .expect("static and extension names must be disjoint");
     }
@@ -1447,99 +1389,7 @@ impl TermuxChatGptServer {
             }
         };
 
-        match action {
-            "project_create" => {
-                if check_allowed_keys(act_args, &["name", "instructions"]).is_err() {
-                    return self
-                        .registry
-                        .validation_error(action, "unsupported_argument_key");
-                }
-                let Ok(Some(name)) = optional_nonempty_str(act_args, "name", 120) else {
-                    return self.registry.validation_error(action, "name_invalid");
-                };
-                let instructions = match act_args.get("instructions") {
-                    None => None,
-                    Some(v) => match v.as_str() {
-                        Some(s) if s.len() <= 16_384 && !s.contains('\0') => Some(s),
-                        _ => {
-                            return self
-                                .registry
-                                .validation_error(action, "instructions_invalid")
-                        }
-                    },
-                };
-                let body = json!({ "name": name.trim(), "instructions": instructions });
-                self.finish_control(self.control_call(
-                    "POST",
-                    "/control/projects",
-                    Some(&body),
-                    CONTROL_READ_TIMEOUT,
-                ))
-            }
-            "chat_rename" => {
-                if check_allowed_keys(act_args, &["chat_id", "title"]).is_err() {
-                    return self
-                        .registry
-                        .validation_error(action, "unsupported_argument_key");
-                }
-                let Ok(Some(chat_id)) = validate_safe_id(act_args, "chat_id", true) else {
-                    return self.registry.validation_error(action, "chat_id_invalid");
-                };
-                let Ok(Some(title)) = optional_nonempty_str(act_args, "title", 200) else {
-                    return self.registry.validation_error(action, "title_invalid");
-                };
-                let path = format!("/control/chats/{}/rename", url_encode(chat_id));
-                let body = json!({ "title": title.trim() });
-                self.finish_control(self.control_call(
-                    "POST",
-                    &path,
-                    Some(&body),
-                    CONTROL_READ_TIMEOUT,
-                ))
-            }
-            "viewer_url" => {
-                if check_allowed_keys(act_args, &[]).is_err() {
-                    return self
-                        .registry
-                        .validation_error(action, "unsupported_argument_key");
-                }
-                self.finish_control(self.control_call(
-                    "GET",
-                    "/control/viewer",
-                    None,
-                    CONTROL_READ_TIMEOUT,
-                ))
-            }
-            "viewer_open" => {
-                if check_allowed_keys(act_args, &[]).is_err() {
-                    return self
-                        .registry
-                        .validation_error(action, "unsupported_argument_key");
-                }
-                self.finish_control(self.control_call(
-                    "POST",
-                    "/control/viewer/open",
-                    Some(&json!({})),
-                    CONTROL_READ_TIMEOUT,
-                ))
-            }
-            "host_restart" => {
-                if check_allowed_keys(act_args, &[]).is_err() {
-                    return self
-                        .registry
-                        .validation_error(action, "unsupported_argument_key");
-                }
-                self.finish_control(self.control_call(
-                    "POST",
-                    "/control/host/restart",
-                    Some(&json!({})),
-                    CONTROL_RESTART_TIMEOUT,
-                ))
-            }
-            _ => self
-                .registry
-                .validation_error(action, "unknown_extension_action"),
-        }
+        self.dispatch_extension(action, act_args)
     }
 
     fn finish_control(&self, res: Result<Value, HttpClientError>) -> Value {
@@ -1707,7 +1557,7 @@ mod tests {
         let (cat, is_err) = srv.call_tool("chatgpt_catalog", &json!({}));
         assert!(!is_err);
         let actions = cat["actions"].as_array().unwrap();
-        assert_eq!(actions.len(), 5);
+        assert_eq!(actions.len(), 49);
         for a in actions {
             let act_name = a["action"].as_str().unwrap();
             assert!(!static_names.contains(act_name));
