@@ -196,19 +196,32 @@ fn load_local_tunnels(paths: &ExtPaths) -> BTreeMap<String, String> {
     map
 }
 
-fn fetch_connectors(target: &ProviderTarget) -> Result<Value, String> {
+fn fetch_connectors(
+    target: &ProviderTarget,
+    tunnel_id: Option<&str>,
+    tunnel_only: bool,
+    include_actions: bool,
+) -> Result<Value, String> {
+    let mut query =
+        format!("/control/connectors?include_details=true&include_actions={include_actions}");
+    if let Some(tid) = tunnel_id {
+        query.push_str("&tunnel_id=");
+        query.push_str(&url_encode(tid));
+    } else if tunnel_only {
+        query.push_str("&tunnel_only=true");
+    }
     let resp = request_json(
         &target.endpoint,
         "GET",
-        "/control/connectors?include_details=true",
+        &query,
         Some(&target.token),
         None,
         CONNECTOR_READ_TIMEOUT,
     )
-    .map_err(|e| format!("GET /control/connectors failed: {}", e.detail()))?;
+    .map_err(|e| format!("GET {query} failed: {}", e.detail()))?;
     if resp.status != 200 {
         return Err(format!(
-            "GET /control/connectors returned HTTP {}: {}",
+            "GET {query} returned HTTP {}: {}",
             resp.status,
             resp.raw_text.chars().take(256).collect::<String>()
         ));
@@ -225,6 +238,53 @@ fn fetch_connectors(target: &ProviderTarget) -> Result<Value, String> {
         ));
     }
     Ok(doc)
+}
+
+fn looks_like_direct_connector_id(q: &str) -> bool {
+    is_safe_id(q) && (q.starts_with("asdk_app_") || q.starts_with("connector_"))
+}
+
+fn resolve_target_minimal(
+    provider: &ProviderTarget,
+    query: &str,
+    local_tunnels: &BTreeMap<String, String>,
+) -> Result<ResolvedConnector, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("connector target cannot be empty".to_owned());
+    }
+    // Fast-path: explicit connector_id requires zero connector-listing reads.
+    if looks_like_direct_connector_id(q) {
+        return Ok(ResolvedConnector {
+            connector_id: q.to_owned(),
+            name: q.to_owned(),
+            tunnel_id: None,
+            local_tunnel: None,
+        });
+    }
+    // Targeted lookup: resolve local tunnel stem or tunnel_id with early-exit filter.
+    let desired_tunnel_id = if is_valid_tunnel_id(q) {
+        Some((q.to_owned(), None))
+    } else {
+        local_tunnels
+            .get(q)
+            .map(|tid| (tid.clone(), Some(q.to_owned())))
+    };
+    if let Some((tid, stem)) = desired_tunnel_id {
+        let doc = fetch_connectors(provider, Some(&tid), false, false)?;
+        let connectors = doc["connectors"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut resolved = resolve_connector_target(&tid, connectors, local_tunnels)?;
+        if resolved.local_tunnel.is_none() {
+            resolved.local_tunnel = stem;
+        }
+        return Ok(resolved);
+    }
+    Err(format!(
+        "target '{q}' did not match any connector_id (asdk_app_*/connector_*), tunnel_id, or local tunnel config in ~/.config/codex/tunnels/"
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -303,7 +363,7 @@ fn resolve_connector_target(
 
 fn connector_usage() -> &'static str {
     "usage:\n  \
-     cdx connector list [--profile NAME] [--url URL] [--token-file PATH] [--json]\n  \
+     cdx connector list [--tunnels-only] [--profile NAME] [--url URL] [--token-file PATH] [--json]\n  \
      cdx connector register --name NAME (--tunnel CONFIG | --tunnel-id ID) [--description TEXT] [--no-refresh] [--profile NAME] [--json]\n  \
      cdx connector refresh (<TARGET> | --all) [--link-if-missing] [--profile NAME] [--json]\n  \
      cdx connector delete <TARGET> [--unlink-only] [--yes] [--profile NAME] [--json]"
@@ -371,14 +431,21 @@ fn parse_common_flag(
 
 fn run_list(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     let mut flags = ProviderFlags::default();
+    let mut tunnels_only = false;
     let mut i = 0;
     while i < args.len() {
-        if !parse_common_flag(args, &mut i, &mut flags)? {
-            return Err(format!("unknown option for connector list: {}", args[i]));
+        if parse_common_flag(args, &mut i, &mut flags)? {
+            continue;
         }
+        if args[i] == "--tunnels-only" {
+            tunnels_only = true;
+            i += 1;
+            continue;
+        }
+        return Err(format!("unknown option for connector list: {}", args[i]));
     }
     let target = resolve_provider_target(paths, &flags)?;
-    let doc = fetch_connectors(&target)?;
+    let doc = fetch_connectors(&target, None, tunnels_only, true)?;
     let local_tunnels = load_local_tunnels(paths);
 
     if flags.as_json {
@@ -597,14 +664,14 @@ fn run_refresh(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     }
 
     let provider = resolve_provider_target(paths, &flags)?;
-    let list_doc = fetch_connectors(&provider)?;
-    let connectors = list_doc["connectors"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
     let local_tunnels = load_local_tunnels(paths);
 
     let resolved: Vec<ResolvedConnector> = if all {
+        let list_doc = fetch_connectors(&provider, None, true, false)?;
+        let connectors = list_doc["connectors"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut items = Vec::new();
         for (stem, tid) in &local_tunnels {
             if let Ok(found) = resolve_connector_target(tid, connectors, &local_tunnels) {
@@ -624,7 +691,7 @@ fn run_refresh(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     } else {
         let mut items = Vec::new();
         for q in &targets_raw {
-            items.push(resolve_connector_target(q, connectors, &local_tunnels)?);
+            items.push(resolve_target_minimal(&provider, q, &local_tunnels)?);
         }
         items
     };
@@ -729,13 +796,8 @@ fn run_delete(paths: &ExtPaths, args: &[String]) -> Result<i32, String> {
     };
 
     let provider = resolve_provider_target(paths, &flags)?;
-    let list_doc = fetch_connectors(&provider)?;
-    let connectors = list_doc["connectors"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
     let local_tunnels = load_local_tunnels(paths);
-    let item = resolve_connector_target(&target_raw, connectors, &local_tunnels)?;
+    let item = resolve_target_minimal(&provider, &target_raw, &local_tunnels)?;
 
     if !yes {
         if !io::stdin().is_terminal() {
@@ -878,5 +940,19 @@ control_plane:
             "schema_agreement": true,
             "cache_invalidated": false
         })));
+    }
+
+    #[test]
+    fn identifies_direct_connector_ids_without_matching_tunnel_names() {
+        assert!(looks_like_direct_connector_id(
+            "asdk_app_6b03bd3144208191ad58446469b02bbf"
+        ));
+        assert!(looks_like_direct_connector_id(
+            "connector_openai_plugin_creator"
+        ));
+        assert!(!looks_like_direct_connector_id("termux-chatgpt"));
+        assert!(!looks_like_direct_connector_id(
+            "tunnel_6b03b79fb46c8191b907d4391d0a4f06"
+        ));
     }
 }

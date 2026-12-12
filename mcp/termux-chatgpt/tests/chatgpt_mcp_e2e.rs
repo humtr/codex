@@ -269,6 +269,11 @@ fn start_mock_provider(
                     "state": "ok",
                     "file": {"id": "lf-1", "file_name": body_json["file_name"]}
                 }),
+                ("GET", p) if p.starts_with("/control/library/nodes") => json!({
+                    "state": "ok",
+                    "items": [],
+                    "has_long_cursor": p.contains(&"L".repeat(700))
+                }),
                 ("GET", p) if p.starts_with("/control/projects") && p.contains("cursor=") => {
                     let pinned = p.contains("expected_account_id=fixture-account")
                         && p.contains(&format!("cursor={}", "B".repeat(300)));
@@ -617,6 +622,7 @@ fn end_to_end_stdio_bridge_covers_all_six_tools_and_all_five_extensions() {
             json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"dot_primary","arguments":{}}}}),
             json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"memories_list","arguments":{}}}}),
             json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"library_write_inline","arguments":{"file_name":"note.md","content":"hello"}}}}),
+            json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"chatgpt_call","arguments":{"action":"library_list","arguments":{"cursor":"L".repeat(700)}}}}),
         ],
     );
     stop_mock_provider(&url, h);
@@ -644,6 +650,7 @@ fn end_to_end_stdio_bridge_covers_all_six_tools_and_all_five_extensions() {
     );
     assert_eq!(tool_payload(&resps[18]).0["memories"][0]["id"], "mem-1");
     assert_eq!(tool_payload(&resps[19]).0["file"]["file_name"], "note.md");
+    assert_eq!(tool_payload(&resps[20]).0["has_long_cursor"], true);
 
     let _ = fs::remove_dir_all(&root);
 }

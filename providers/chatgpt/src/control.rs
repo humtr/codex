@@ -840,6 +840,9 @@ struct ListConnectorsQuery {
     account_id: Option<String>,
     sku: Option<String>,
     include_details: Option<bool>,
+    tunnel_id: Option<String>,
+    tunnel_only: Option<bool>,
+    include_actions: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -893,12 +896,23 @@ async fn list_connectors(
             ));
         }
     }
+    if let Some(tid) = q.tunnel_id.as_deref() {
+        if !is_valid_tunnel_id(tid) {
+            return Err(ProviderError::bad_request(
+                "invalid_tunnel_id",
+                "tunnel_id must match tunnel_[xxxx_]<32-lowercase-alnum>",
+            ));
+        }
+    }
     Ok(Json(
         st.driver
             .list_connectors(json!({
                 "account_id": q.account_id,
                 "sku": q.sku,
                 "include_details": q.include_details.unwrap_or(true),
+                "tunnel_id": q.tunnel_id,
+                "tunnel_only": q.tunnel_only.unwrap_or(false),
+                "include_actions": q.include_actions.unwrap_or(true),
             }))
             .await?,
     ))

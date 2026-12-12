@@ -7649,3 +7649,75 @@ test("extended control operations cover connectors, chats, projects, dots, memor
   assert.equal((await env.driver.libraryStorage({})).usage.used_bytes, 1234);
   assert.ok(calls.some(([k, v]) => k === "patch_chat" && v.is_archived === true && v.gizmo_id === ""));
 });
+
+test("listConnectors tunnel_id and tunnel_only filters minimize backend reads and stop early on match", async () => {
+  const fetched = [];
+  let time = Date.now();
+  const env = createMockEnv({
+    now: () => time,
+    afterBackendCall: () => { time += 5000; },
+    electron: true,
+    nativeIdentity: () => ({ id: "acc-1", userId: "usr-1" }),
+    nativeGuard: () => "acc-1",
+    apiMap: {
+      "GET /backend-api/accounts/check/v4-2023-04-27": {
+        status: 200,
+        body: {
+          accounts: { "acc-1": { account: { account_id: "acc-1", name: "Personal", is_deactivated: false }, can_access_with_session: true } },
+          account_ordering: ["acc-1"],
+        },
+      },
+      "POST /backend-api/aip/connectors/links/list_accessible": {
+        status: 200,
+        body: {
+          links: [
+            { id: "l-builtin", connector_id: "connector_openai_browser", name: "Browser", auth_type: "NONE", auth_status: "ACTIVE" },
+            { id: "l-oauth", connector_id: "asdk_app_oauth1", name: "OAuthApp", auth_type: "OAUTH", auth_status: "ACTIVE" },
+            { id: "l-target", connector_id: "asdk_app_target", name: "TermuxChatGPT", auth_type: "NONE", auth_status: "ACTIVE" },
+            { id: "l-other", connector_id: "asdk_app_other", name: "TermuxShell", auth_type: "NONE", auth_status: "ACTIVE" },
+          ],
+        },
+      },
+      "GET /backend-api/aip/connectors/asdk_app_target?include_actions=false": {
+        status: 200,
+        body: () => {
+          fetched.push("asdk_app_target");
+          return { id: "asdk_app_target", name: "TermuxChatGPT", tunnel_id: "tunnel_6b03b79fb46c8191b907d4391d0a4f06" };
+        },
+      },
+      "GET /backend-api/aip/connectors/asdk_app_other?include_actions=false": {
+        status: 200,
+        body: () => {
+          fetched.push("asdk_app_other");
+          return { id: "asdk_app_other", name: "TermuxShell", tunnel_id: "tunnel_6b03b77cf8bc8191b405430734cc50f7" };
+        },
+      },
+      "GET /backend-api/aip/connectors/asdk_app_oauth1?include_actions=false": {
+        status: 200,
+        body: () => {
+          fetched.push("asdk_app_oauth1");
+          return { id: "asdk_app_oauth1", name: "OAuthApp", tunnel_id: null };
+        },
+      },
+    },
+  });
+
+  const targeted = await env.driver.listConnectors({
+    tunnel_id: "tunnel_6b03b79fb46c8191b907d4391d0a4f06",
+    include_actions: false,
+  });
+  assert.equal(targeted.state, "ok");
+  assert.equal(targeted.connectors.length, 1);
+  assert.equal(targeted.connectors[0].id, "asdk_app_target");
+  // Stopped immediately after matching the first NONE-auth asdk_app_ without fetching others or built-ins.
+  assert.deepEqual(fetched, ["asdk_app_target"]);
+
+  fetched.length = 0;
+  const onlyTunnels = await env.driver.listConnectors({
+    tunnel_only: true,
+    include_actions: false,
+  });
+  assert.equal(onlyTunnels.state, "ok");
+  assert.equal(onlyTunnels.connectors.length, 2);
+  assert.ok(!fetched.includes("connector_openai_browser"));
+});
