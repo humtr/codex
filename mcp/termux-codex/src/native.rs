@@ -1,4 +1,4 @@
-//! Selected native RPCs verified on Codex 0.177.3. Selection is an operator startup choice,
+//! Selected daemon native RPCs. Selection is an operator startup choice,
 //! not a caller entitlement.
 mod daemon;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -294,8 +294,8 @@ impl Candidate {
         }
     }
 
-    /// Operator-only provisioning. Defaults to the Codex 0.177.3 daemon-backed
-    /// 9-RPC native authority when no curated read-only setting or explicit
+    /// Operator-only provisioning. Defaults to the daemon-backed native
+    /// authority when no curated read-only setting or explicit
     /// `TERMUX_CODEX_NATIVE_MODE=prod-curated` override is present.
     pub(crate) fn from_operator_env(
         explicit_mode: Option<Mode>,
@@ -405,14 +405,6 @@ impl Candidate {
             .into_iter()
             .any(|a| a.mutates() && self.authority(a).is_some())
     }
-
-    #[cfg(test)]
-    pub(crate) fn fixture(authority: Arc<dyn Authority>) -> Self {
-        Self {
-            mode: Mode::CandidateFull,
-            authority: Some(authority),
-        }
-    }
 }
 
 pub(crate) fn tool(eligible: impl Fn(Action) -> bool) -> mcp_kit::ToolDef {
@@ -423,7 +415,7 @@ pub(crate) fn tool(eligible: impl Fn(Action) -> bool) -> mcp_kit::ToolDef {
         .collect();
     mcp_kit::ToolDef::new(
         TOOL,
-        "Invoke a qualified Codex 0.177.3 native mutation RPC (command/exec, command/exec/terminate, fs/writeFile, fs/createDirectory, fs/copy, fs/remove). Requires call_id and intent=fresh or recovery; recovery never dispatches. command/exec/terminate also requires original_call_id.",
+        "Invoke a qualified Codex daemon native mutation RPC (command/exec, command/exec/terminate, fs/writeFile, fs/createDirectory, fs/copy, fs/remove). Requires call_id and intent=fresh or recovery; recovery never dispatches. command/exec/terminate also requires original_call_id.",
         json!({"type":"object","properties":{"action":{"type":"string","enum":actions},"arguments":{"type":"object"},"profile":{"type":"string"},
             "call_id":{"type":"string","minLength":1,"maxLength":160},
             "original_call_id":{"type":"string","minLength":1,"maxLength":160},
@@ -431,6 +423,16 @@ pub(crate) fn tool(eligible: impl Fn(Action) -> bool) -> mcp_kit::ToolDef {
             "required":["action","arguments","call_id","intent"],"additionalProperties":false}),
         false,
     )
+}
+
+#[cfg(test)]
+impl Candidate {
+    pub(crate) fn fixture(authority: Arc<dyn Authority>) -> Self {
+        Self {
+            mode: Mode::CandidateFull,
+            authority: Some(authority),
+        }
+    }
 }
 
 #[cfg(test)]

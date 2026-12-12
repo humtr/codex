@@ -311,7 +311,6 @@ fn default_operator_env_enables_daemon_native_and_curated_closes_without_receipt
     assert!(tools
         .iter()
         .all(|t| t.to_mcp_json()["annotations"]["readOnlyHint"] == true));
-    // Daemon not running: denied before acquiring any receipt.
     let (denied, is_err) = call(
         &mut s,
         Action::WriteFile,
@@ -322,7 +321,6 @@ fn default_operator_env_enables_daemon_native_and_curated_closes_without_receipt
     assert!(is_err);
     assert_eq!(denied["error"], "codex_native_authority_denied");
     assert!(!d.0.join("receipts").exists());
-    // Terminate without active owned exec is denied before acquiring any receipt.
     let (term_denied, is_err) = s.call_tool(
         TOOL,
         &json!({

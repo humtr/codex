@@ -1,5 +1,4 @@
-//! Codex 0.177.3 daemon-backed authority for the nine agreed native RPCs
-//! (`command/exec`, `command/exec/terminate`, and `fs/*` 7종).
+//! Daemon-backed authority for native command and filesystem RPCs.
 use super::{Action, Authority, Caller, MAX_NATIVE_BYTES};
 use codex_daemon_client::{DaemonClient, DaemonError, OwnedCommandChannel};
 use serde_json::{json, Map, Value};

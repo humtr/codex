@@ -227,6 +227,32 @@ class RepoInvariantsTests(unittest.TestCase):
             tracked.add(rel_kit)
             self.assertEqual(inv.validate_repo(root, tracked), [])
 
+    def test_rejects_hardcoded_upstream_version_and_inline_cfg_test_does_not_mask_prod(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracked = seed_valid_repo(root)
+            write(root, "SPEC.md", "# Spec\nSupports Codex 0.177.3.\n")
+            rel = "mcp/termux-codex/src/native.rs"
+            write(
+                root,
+                rel,
+                "impl X {\n"
+                "    #[cfg(test)]\n"
+                "    fn helper() {}\n"
+                "}\n"
+                'pub fn tool() -> &\'static str { "Codex 0.177.3 tool" }\n'
+                'pub fn bad() { let _ = r#"{"readOnlyHint":false}"#; }\n'
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                '    const OK: &str = "0.177.3";\n'
+                "}\n",
+            )
+            tracked.add(rel)
+            errs = inv.validate_repo(root, tracked)
+            self.assertTrue(any("SPEC.md" in e and "0.177.3" in e for e in errs), errs)
+            self.assertTrue(any(rel in e and "0.177.3" in e for e in errs), errs)
+            self.assertTrue(any(rel in e and "readOnlyHint" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()
