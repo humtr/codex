@@ -14,6 +14,7 @@ on:
       - '.github/scripts/qualify_wrapper.py'
       - '.github/scripts/verify_provider_candidate.py'
       - '.github/scripts/test_verify_provider_candidate.py'
+      - '!crates/codex-daemon-client/Cargo.lock'
   pull_request:
     branches:
       - main
@@ -27,6 +28,7 @@ on:
       - '.github/scripts/qualify_wrapper.py'
       - '.github/scripts/verify_provider_candidate.py'
       - '.github/scripts/test_verify_provider_candidate.py'
+      - '!crates/codex-daemon-client/Cargo.lock'
   workflow_dispatch:
     inputs:
       publish_release:

@@ -19,21 +19,31 @@ def paths_for(workflow, event):
     text = (WORKFLOWS / (workflow + ".yml")).read_text()
     match = re.search(rf"^  {event}:\n(.*?)(?=^  [a-z_]+:|^\S|\Z)", text, re.M | re.S)
     assert match, (workflow, event)
-    paths = re.search(r"^    paths:\n((?:      - '[^'\n]+'\n)+)", match[1], re.M)
-    assert paths, (workflow, event, "explicit paths required")
+    paths = re.search(r"^    paths:\n((?:      - '[^'\n]+'\n)+)(?=^    [a-z_]+:|\s*\Z)",
+                      match[1], re.M)
+    assert paths and match[1].count("    paths:") == 1, (workflow, event, "explicit paths required")
     values = re.findall(r"^      - '([^']+)'$", paths[1], re.M)
     assert len(values) == len(set(values))
+    excluded = None
+    if workflow == "chatgpt-provider":
+        # Provider uses the client as a path dependency, not its standalone lock.
+        assert "crates/codex-daemon-client/**" in values
+        assert values[-1] == "!crates/codex-daemon-client/Cargo.lock"
+        excluded = values.pop()[1:]
     for value in values:
         assert not any(c in value.removesuffix("/**") for c in "*?[]!"), value
-    return set(values)
+    return set(values), excluded
 
 
 FILTERS = {module: paths_for(workflow, "push") for module, workflow in MODULES.items()}
 
 
 def accepts(module, path):
+    included, excluded = FILTERS[module]
+    if path == excluded:
+        return False
     return any(path.startswith(p[:-2]) if p.endswith("/**") else path == p
-               for p in FILTERS[module])
+               for p in included)
 
 
 def assert_fanout(path, expected):
@@ -77,6 +87,9 @@ def main():
         "mcp/termux-codex/Cargo.lock": "codex",
         "mcp/termux-chatgpt/src/main.rs": "chatgpt",
         "crates/mcp-kit/src/lib.rs": "shell codex chatgpt",
+        "crates/codex-daemon-client/Cargo.lock": "ext codex",
+        "crates/codex-daemon-client/Cargo.toml": "ext provider codex",
+        "crates/codex-daemon-client/build.rs": "ext provider codex",
         "crates/codex-daemon-client/src/lib.rs": "ext provider codex",
         "crates/loopback_http.rs": "ext provider chatgpt",
         "providers/chatgpt/src/chatgpt_control.rs": "provider chatgpt",
