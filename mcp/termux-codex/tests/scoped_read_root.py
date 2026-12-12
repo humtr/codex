@@ -67,6 +67,8 @@ def run(codex, shell, owner):
     fd = os.open(byte_name, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
     os.close(fd)
     (root / "oversized").write_bytes(b"z" * 65_537)
+    (root / "unreadable").write_text("synthetic unreadable file")
+    (root / "unreadable").chmod(0o000)
     (root / "binary").write_bytes(b"\xff\x01")
     (root / "escaped").write_bytes(b"\x00" * 65_536)
     over = root / "too-many"
@@ -128,6 +130,7 @@ def run(codex, shell, owner):
         body, err = res
         assert err and body["error"] in allowed and "data" not in body, body
         assert detail in body.get("detail", ""), body
+        return body
 
     def catalog(c, count):
         res, err = c.tool("codex_catalog")
@@ -183,9 +186,12 @@ def run(codex, shell, owner):
                     raw = (root / p).read_bytes()
                     assert good(read(c, p, sha=digest(raw), fmt="text")) == {"text":raw.decode()}
                     assert good(read(c, p, sha=digest(raw))) == {"dataBase64":base64.b64encode(raw).decode()}
+                unavailable = bad(read(c, "missing"), {"codex_native_read_failed"})
+                assert unavailable["detail"] == "scoped object unavailable"
                 for p in ["link", "dirlink/outside.txt", "oversized", "missing", *special]:
                     for kind in ("fs/readFile", "fs/getMetadata", "fs/readDirectory"):
-                        bad(read(c, p, kind), {"codex_native_read_failed"})
+                        assert bad(read(c, p, kind), {"codex_native_read_failed"}) == unavailable
+                assert bad(read(c, "unreadable"), {"codex_native_read_failed"}) == unavailable
                 for p in ("../outside/outside.txt", "data/../a.txt", "data//b.txt", "data/./b.txt"):
                     bad(read(c, p), {"codex_native_authority_denied", "codex_native_arguments_invalid"})
                 for p in (str(a), str(outside), REFERENCE + "-other/a.txt"):

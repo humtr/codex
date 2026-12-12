@@ -17,6 +17,9 @@ const REFERENCE: &str = "/__termux_codex_read_root__";
 const RESOLUTION: u64 = BENEATH | NO_XDEV | NO_SYMLINKS | NO_MAGICLINKS;
 const MAX_ENTRIES: usize = 128;
 const MAX_PATH_BYTES: usize = 1024;
+// Keep denied lookup results independent of the existence, type or reason
+// for an object that has not passed the scoped file or directory checks.
+const OBJECT_UNAVAILABLE: &str = "scoped object unavailable";
 
 pub(super) struct ScopedRead {
     scope: PathBuf,
@@ -108,23 +111,20 @@ impl ScopedRead {
     }
 
     fn permitted(&self, info: &Metadata) -> Result<(), &'static str> {
-        if info.dev() != self.dev || info.uid() != self.uid {
-            return Err("scoped object is not owned on the approved device");
-        }
-        if info.is_dir() || (info.is_file() && info.nlink() == 1 && info.len() <= MAX_BYTES) {
+        let eligible =
+            info.is_dir() || (info.is_file() && info.nlink() == 1 && info.len() <= MAX_BYTES);
+        if info.dev() == self.dev && info.uid() == self.uid && eligible {
             Ok(())
         } else {
-            Err("scoped object is not an eligible directory or bounded single-link file")
+            Err(OBJECT_UNAVAILABLE)
         }
     }
 
     fn object(&self, request: &str) -> Result<(File, Metadata), &'static str> {
         self.check_root()?;
         let rel = relative_path(request)?;
-        let path_fd = self
-            .resolve(rel)
-            .map_err(|_| "scoped object cannot be opened within the approved root")?;
-        let info = metadata(&path_fd)?;
+        let path_fd = self.resolve(rel).map_err(|_| OBJECT_UNAVAILABLE)?;
+        let info = metadata(&path_fd).map_err(|_| OBJECT_UNAVAILABLE)?;
         self.permitted(&info)?;
         Ok((path_fd, info))
     }
@@ -144,11 +144,11 @@ impl ScopedRead {
             .read(true)
             .custom_flags(flags)
             .open(format!("/proc/self/fd/{}", path_fd.as_raw_fd()))
-            .map_err(|_| "scoped object descriptor cannot be reopened safely")?;
-        let found = metadata(&io_fd)?;
+            .map_err(|_| OBJECT_UNAVAILABLE)?;
+        let found = metadata(&io_fd).map_err(|_| OBJECT_UNAVAILABLE)?;
         self.permitted(&found)?;
         if !same_view(original, &found) || original.file_type() != found.file_type() {
-            return Err("scoped object changed before I/O");
+            return Err(OBJECT_UNAVAILABLE);
         }
         Ok(io_fd)
     }
