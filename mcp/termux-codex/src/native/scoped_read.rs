@@ -85,7 +85,7 @@ impl ScopedRead {
         }
         // Admission also requires the root to be independently reopenable for
         // actual I/O; advertise nothing if procfd or read access is unavailable.
-        this.reopen(&probe, &info)?;
+        this.reopen(&probe, &info).map_err(|_| OBJECT_UNAVAILABLE)?;
         Ok(this)
     }
 
@@ -125,14 +125,18 @@ impl ScopedRead {
         let rel = relative_path(request)?;
         let path_fd = self.resolve(rel).map_err(|_| OBJECT_UNAVAILABLE)?;
         let info = metadata(&path_fd).map_err(|_| OBJECT_UNAVAILABLE)?;
-        self.permitted(&info)?;
-        Ok((path_fd, info))
+        let io_fd = self
+            .reopen(&path_fd, &info)
+            .map_err(|_| OBJECT_UNAVAILABLE)?;
+        Ok((io_fd, info))
     }
 
     // O_PATH identifies regular files/directories without opening devices,
     // FIFOs or other special nodes for I/O. /proc resolves our live descriptor,
     // not the caller's pathname; the successful I/O FD is checked anew.
-    fn reopen(&self, path_fd: &File, original: &Metadata) -> Result<File, &'static str> {
+    fn reopen(&self, path_fd: &File, original: &Metadata) -> io::Result<File> {
+        self.permitted(original)
+            .map_err(|_| io::ErrorKind::PermissionDenied)?;
         let flags = libc::O_CLOEXEC
             | libc::O_NONBLOCK
             | if original.is_dir() {
@@ -143,26 +147,26 @@ impl ScopedRead {
         let io_fd = OpenOptions::new()
             .read(true)
             .custom_flags(flags)
-            .open(format!("/proc/self/fd/{}", path_fd.as_raw_fd()))
-            .map_err(|_| OBJECT_UNAVAILABLE)?;
-        let found = metadata(&io_fd).map_err(|_| OBJECT_UNAVAILABLE)?;
-        self.permitted(&found)?;
-        if !same_view(original, &found) || original.file_type() != found.file_type() {
-            return Err(OBJECT_UNAVAILABLE);
+            .open(format!("/proc/self/fd/{}", path_fd.as_raw_fd()))?;
+        let found = io_fd.metadata()?;
+        if self.permitted(&found).is_err()
+            || !same_view(original, &found)
+            || original.file_type() != found.file_type()
+        {
+            return Err(io::Error::other(OBJECT_UNAVAILABLE));
         }
         Ok(io_fd)
     }
 
-    fn read_bytes(&self, path_fd: &File, before: &Metadata) -> Result<Vec<u8>, &'static str> {
+    fn read_bytes(&self, io_fd: &File, before: &Metadata) -> Result<Vec<u8>, &'static str> {
         if !before.is_file() {
             return Err("scoped file read requires a regular file");
         }
-        let io_fd = self.reopen(path_fd, before)?;
         let mut bytes = vec![0; before.len() as usize];
         io_fd
             .read_exact_at(&mut bytes, 0)
             .map_err(|_| "scoped file read incomplete")?;
-        let after = metadata(&io_fd)?;
+        let after = metadata(io_fd)?;
         self.permitted(&after)?;
         self.check_root()?;
         if !same_view(before, &after) {
@@ -171,11 +175,10 @@ impl ScopedRead {
         Ok(bytes)
     }
 
-    fn list(&self, path_fd: &File, before: &Metadata) -> Result<Value, &'static str> {
+    fn list(&self, io_fd: File, before: &Metadata) -> Result<Value, &'static str> {
         if !before.is_dir() {
             return Err("scoped listing requires a directory");
         }
-        let io_fd = self.reopen(path_fd, before)?;
         let after_fd = io_fd
             .try_clone()
             .map_err(|_| "scoped directory descriptor unavailable")?;
@@ -214,8 +217,12 @@ impl ScopedRead {
                 Err(_) => return Err("scoped directory entry could not be checked safely"),
             };
             let child = metadata(&fd)?;
-            if self.permitted(&child).is_ok() {
-                entries.push((name.to_owned(), child.is_dir()));
+            // Name and metadata require the same kernel read authorization as
+            // content. Never I/O-open an object that failed O_PATH admission.
+            match self.reopen(&fd, &child) {
+                Ok(_) => entries.push((name.to_owned(), child.is_dir())),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => continue,
+                Err(_) => return Err("scoped directory entry could not be checked safely"),
             }
         }
         let after = metadata(&after_fd)?;
@@ -361,10 +368,10 @@ impl Authority for ScopedRead {
         if action != Action::ReadFile && (options.text || options.expected_sha256.is_some()) {
             return Err("content options require a scoped file read");
         }
-        let (path_fd, info) = self.object(params["path"].as_str().unwrap_or_default())?;
+        let (io_fd, info) = self.object(params["path"].as_str().unwrap_or_default())?;
         match action {
             Action::ReadFile => {
-                let bytes = self.read_bytes(&path_fd, &info)?;
+                let bytes = self.read_bytes(&io_fd, &info)?;
                 if options
                     .expected_sha256
                     .is_some_and(|expected| mcp_kit::sha256_hex(&bytes) != expected)
@@ -379,7 +386,7 @@ impl Authority for ScopedRead {
                     Ok(json!({"dataBase64":mcp_kit::base64_encode(&bytes)}))
                 }
             }
-            Action::ReadDirectory => self.list(&path_fd, &info),
+            Action::ReadDirectory => self.list(io_fd, &info),
             Action::GetMetadata => {
                 let millis = |time: io::Result<std::time::SystemTime>| {
                     time.ok()

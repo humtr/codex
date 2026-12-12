@@ -69,6 +69,23 @@ def run(codex, shell, owner):
     (root / "oversized").write_bytes(b"z" * 65_537)
     (root / "unreadable").write_text("synthetic unreadable file")
     (root / "unreadable").chmod(0o000)
+    for name, mode in (("file0400", 0o400), ("file0600", 0o600)):
+        path = root / name
+        path.write_bytes(name.encode())
+        path.chmod(mode)
+    for name, mode in (("dir000", 0), ("dir0100", 0o100), ("dir0500", 0o500), ("dir0700", 0o700)):
+        path = root / name
+        path.mkdir(mode=0o700)
+        (path / "known.txt").write_bytes(name.encode())
+        path.chmod(mode)
+    for attempt in (lambda: (root / "unreadable").read_bytes(),
+                    lambda: os.listdir(root / "dir000"), lambda: os.listdir(root / "dir0100")):
+        try:
+            attempt()
+        except PermissionError as error:
+            assert error.errno == errno.EACCES
+        else:
+            raise AssertionError("the OS must deny reading this fixture")
     (root / "binary").write_bytes(b"\xff\x01")
     (root / "escaped").write_bytes(b"\x00" * 65_536)
     over = root / "too-many"
@@ -197,10 +214,29 @@ def run(codex, shell, owner):
                     assert good(read(c, p, sha=digest(raw))) == {"dataBase64":base64.b64encode(raw).decode()}
                 unavailable = bad(read(c, "missing"), {"codex_native_read_failed"})
                 assert unavailable["detail"] == "scoped object unavailable"
+                for p in ("unreadable", "dir000", "dir0100"):
+                    for kind in ("fs/readFile", "fs/getMetadata", "fs/readDirectory"):
+                        assert bad(read(c, p, kind), {"codex_native_read_failed"}) == unavailable
+                    assert p not in root_names
+                for p in ("file0400", "file0600"):
+                    assert p in root_names
+                    assert good(read(c, p, sha=digest(p.encode()), fmt="text")) == {"text": p}
+                    assert good(read(c, p, "fs/getMetadata"))["sizeBytes"] == len(p)
+                for p in ("dir0500", "dir0700"):
+                    assert p in root_names
+                    assert good(read(c, p, "fs/getMetadata"))["sizeBytes"] is None
+                    assert good(read(c, p, "fs/readDirectory"))["entries"] == [
+                        {"fileName": "known.txt", "isDirectory": False, "isFile": True}]
+                # Listing/stat of the unreadable directory is denied. Traversal
+                # to an already known readable child still uses the OS search
+                # permission; this is not a new ancestor-read policy.
+                assert bad(read(c, "dir000/known.txt"), {"codex_native_read_failed"}) == unavailable
+                assert good(read(c, "dir0100/known.txt", fmt="text")) == {"text": "dir0100"}
+                print(f"{transport.__name__}: mode/read-authorization matrix and separate search PASS",
+                      flush=True)
                 for p in ["link", "dirlink/outside.txt", "oversized", "missing", *special]:
                     for kind in ("fs/readFile", "fs/getMetadata", "fs/readDirectory"):
                         assert bad(read(c, p, kind), {"codex_native_read_failed"}) == unavailable
-                assert bad(read(c, "unreadable"), {"codex_native_read_failed"}) == unavailable
                 for p in ("../outside/outside.txt", "data/../a.txt", "data//b.txt", "data/./b.txt"):
                     bad(read(c, p), {"codex_native_authority_denied", "codex_native_arguments_invalid"})
                 for p in (str(a), str(outside), REFERENCE + "-other/a.txt"):
