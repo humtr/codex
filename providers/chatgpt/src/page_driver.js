@@ -2915,7 +2915,11 @@
     );
   }
 
-  async function fetchAccessibleConnectorDetails(headers, includeDetails) {
+  async function fetchAccessibleConnectorDetails(
+    headers,
+    includeDetails,
+    { tunnelId = null, tunnelOnly = false, includeActions = true } = {}
+  ) {
     const linksRes = await apiFetch(
       "/aip/connectors/links/list_accessible",
       {
@@ -2931,19 +2935,33 @@
     const connectors = [];
     let lookupError = linksRes.ok ? null : linksRes;
     if (includeDetails) {
+      const targetTunnel = typeof tunnelId === "string" && tunnelId.trim() ? tunnelId.trim() : null;
+      let candidates = visibleLinks;
+      if (targetTunnel || tunnelOnly) {
+        const custom = visibleLinks.filter(
+          (l) => typeof l.connector_id === "string" && l.connector_id.startsWith("asdk_app_")
+        );
+        const nonCustom = visibleLinks.filter(
+          (l) => !(typeof l.connector_id === "string" && l.connector_id.startsWith("asdk_app_"))
+        );
+        // Prioritize no-auth custom MCP apps first so tunnel resolution stops in 1..3 reads.
+        custom.sort((a, b) => (a.auth_type === "NONE" ? 0 : 1) - (b.auth_type === "NONE" ? 0 : 1));
+        candidates = tunnelOnly ? custom : [...custom, ...nonCustom];
+      }
+      const actionsFlag = includeActions ? "true" : "false";
       const seen = new Set();
-      for (const link of visibleLinks.slice(0, 40)) {
+      for (const link of candidates.slice(0, 40)) {
         const cid = link.connector_id;
         if (!cid || seen.has(cid)) continue;
         seen.add(cid);
         const det = await apiFetch(
-          `/aip/connectors/${encodeURIComponent(cid)}?include_actions=true`,
+          `/aip/connectors/${encodeURIComponent(cid)}?include_actions=${actionsFlag}`,
           { method: "GET", headers },
           15000
         );
         if (det.ok && det.json) {
           const c = det.json;
-          connectors.push({
+          const item = {
             id: c.id || cid,
             name: c.name || link.name || "",
             description: c.description || "",
@@ -2955,16 +2973,26 @@
             actions: Array.isArray(c.actions)
               ? c.actions.map((a) => ({ name: a.name, params: a.params || null }))
               : [],
-          });
+          };
+          if (targetTunnel) {
+            if (item.tunnel_id === targetTunnel) {
+              connectors.push(item);
+              break;
+            }
+          } else if (!tunnelOnly || item.tunnel_id) {
+            connectors.push(item);
+          }
         } else {
           lookupError ??= det;
-          connectors.push({
-            id: cid,
-            name: link.name || "",
-            link_id: link.id || null,
-            auth_status: link.auth_status || null,
-            detail_status: det.status,
-          });
+          if (!targetTunnel && !tunnelOnly) {
+            connectors.push({
+              id: cid,
+              name: link.name || "",
+              link_id: link.id || null,
+              auth_status: link.auth_status || null,
+              detail_status: det.status,
+            });
+          }
           if (det.error === "local_rate_limit" || det.status === 429) break;
         }
       }
@@ -2990,14 +3018,25 @@
     if (error) return {state: "error", ...error};
     const sku = typeof opts.sku === "string" && opts.sku.trim() ? opts.sku.trim() : "CONNECTOR_SETTING";
     const headers = connectorHeaders(accountId, sku);
+    const targetTunnel = typeof opts.tunnel_id === "string" && opts.tunnel_id.trim() ? opts.tunnel_id.trim() : null;
+    const tunnelOnly = opts.tunnel_only === true;
+    const includeActions = opts.include_actions !== false;
 
-    const tunnelsRes = await apiFetch("/aip/connectors/mcp/tunnels", { method: "GET", headers }, 15000);
-    const tunnels =
-      tunnelsRes.ok && tunnelsRes.json && Array.isArray(tunnelsRes.json.tunnels)
-        ? tunnelsRes.json.tunnels
-        : [];
+    let tunnelsRes = { ok: true, status: 200, text: "" };
+    let tunnels = [];
+    if (!targetTunnel && !tunnelOnly) {
+      tunnelsRes = await apiFetch("/aip/connectors/mcp/tunnels", { method: "GET", headers }, 15000);
+      tunnels =
+        tunnelsRes.ok && tunnelsRes.json && Array.isArray(tunnelsRes.json.tunnels)
+          ? tunnelsRes.json.tunnels
+          : [];
+    }
     const includeDetails = opts.include_details !== false;
-    const accessible = await fetchAccessibleConnectorDetails(headers, includeDetails);
+    const accessible = await fetchAccessibleConnectorDetails(headers, includeDetails, {
+      tunnelId: targetTunnel,
+      tunnelOnly,
+      includeActions,
+    });
 
     return {
       state: "ok",

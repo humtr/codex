@@ -104,7 +104,10 @@ pub(crate) fn extension_specs() -> Vec<ExtensionSpec> {
                 "properties": {
                     "account_id": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "sku": { "type": "string", "minLength": 1, "maxLength": 64 },
-                    "include_details": { "type": "boolean" }
+                    "include_details": { "type": "boolean" },
+                    "tunnel_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "tunnel_only": { "type": "boolean" },
+                    "include_actions": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }),
@@ -203,7 +206,7 @@ pub(crate) fn extension_specs() -> Vec<ExtensionSpec> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "minLength": 1, "maxLength": 256 },
-                    "cursor": { "type": "string", "minLength": 1, "maxLength": 256 }
+                    "cursor": { "type": "string", "minLength": 1, "maxLength": 4096 }
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -263,7 +266,7 @@ pub(crate) fn extension_specs() -> Vec<ExtensionSpec> {
                 "properties": {
                     "chat_id": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
-                    "cursor": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "cursor": { "type": "string", "minLength": 1, "maxLength": 4096 },
                     "account_id": { "type": "string", "minLength": 1, "maxLength": 128 }
                 },
                 "required": ["chat_id"],
@@ -382,7 +385,7 @@ pub(crate) fn extension_specs() -> Vec<ExtensionSpec> {
                 "properties": {
                     "dot_id": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "cursor": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "cursor": { "type": "string", "minLength": 1, "maxLength": 4096 },
                     "account_id": { "type": "string", "minLength": 1, "maxLength": 128 }
                 },
                 "required": ["dot_id"],
@@ -399,7 +402,7 @@ pub(crate) fn extension_specs() -> Vec<ExtensionSpec> {
                     "dot_id": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "topic_id": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "cursor": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "cursor": { "type": "string", "minLength": 1, "maxLength": 4096 },
                     "account_id": { "type": "string", "minLength": 1, "maxLength": 128 }
                 },
                 "required": ["dot_id"],
@@ -488,7 +491,7 @@ pub(crate) fn extension_specs() -> Vec<ExtensionSpec> {
                     "notifications_enabled": { "type": "boolean" },
                     "email_enabled": { "type": "boolean" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "cursor": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "cursor": { "type": "string", "minLength": 1, "maxLength": 4096 },
                     "account_id": { "type": "string", "minLength": 1, "maxLength": 128 }
                 },
                 "required": ["action", "dot_id"],
@@ -562,7 +565,7 @@ pub(crate) fn extension_specs() -> Vec<ExtensionSpec> {
                 "type": "object",
                 "properties": {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "cursor": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "cursor": { "type": "string", "minLength": 1, "maxLength": 4096 },
                     "filter": { "type": "string", "minLength": 1, "maxLength": 64 },
                     "account_id": { "type": "string", "minLength": 1, "maxLength": 128 }
                 },
@@ -623,7 +626,7 @@ pub(crate) fn extension_specs() -> Vec<ExtensionSpec> {
                 "type": "object",
                 "properties": {
                     "parent_directory_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-                    "cursor": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "cursor": { "type": "string", "minLength": 1, "maxLength": 4096 },
                     "include_files": { "type": "boolean" },
                     "account_id": { "type": "string", "minLength": 1, "maxLength": 128 }
                 },
@@ -651,7 +654,7 @@ pub(crate) fn extension_specs() -> Vec<ExtensionSpec> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "maxLength": 256 },
-                    "cursor": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "cursor": { "type": "string", "minLength": 1, "maxLength": 4096 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
                     "shared_only": { "type": "boolean" },
                     "account_id": { "type": "string", "minLength": 1, "maxLength": 128 }
@@ -775,7 +778,7 @@ pub(crate) fn extension_specs() -> Vec<ExtensionSpec> {
                     "file_id": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "favorite_id": { "type": "string", "minLength": 1, "maxLength": 128 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "cursor": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "cursor": { "type": "string", "minLength": 1, "maxLength": 4096 },
                     "account_id": { "type": "string", "minLength": 1, "maxLength": 128 }
                 },
                 "required": ["action"],
@@ -861,7 +864,18 @@ impl TermuxChatGptServer {
                 ))
             }
             "connectors_list" => {
-                if check_allowed_keys(act_args, &["account_id", "sku", "include_details"]).is_err()
+                if check_allowed_keys(
+                    act_args,
+                    &[
+                        "account_id",
+                        "sku",
+                        "include_details",
+                        "tunnel_id",
+                        "tunnel_only",
+                        "include_actions",
+                    ],
+                )
+                .is_err()
                 {
                     return invalid("unsupported_argument_key");
                 }
@@ -874,10 +888,22 @@ impl TermuxChatGptServer {
                 let Ok(include_details) = optional_bool(act_args, "include_details") else {
                     return invalid("include_details_invalid");
                 };
+                let Ok(tunnel_id) = validate_safe_id(act_args, "tunnel_id", false) else {
+                    return invalid("tunnel_id_invalid");
+                };
+                let Ok(tunnel_only) = optional_bool(act_args, "tunnel_only") else {
+                    return invalid("tunnel_only_invalid");
+                };
+                let Ok(include_actions) = optional_bool(act_args, "include_actions") else {
+                    return invalid("include_actions_invalid");
+                };
                 let q = build_query(&[
                     ("account_id", account_id.map(ToOwned::to_owned)),
                     ("sku", sku.map(ToOwned::to_owned)),
                     ("include_details", include_details.map(|b| b.to_string())),
+                    ("tunnel_id", tunnel_id.map(ToOwned::to_owned)),
+                    ("tunnel_only", tunnel_only.map(|b| b.to_string())),
+                    ("include_actions", include_actions.map(|b| b.to_string())),
                 ]);
                 self.finish_control(self.control_call(
                     "GET",
@@ -1096,7 +1122,7 @@ impl TermuxChatGptServer {
                 let Ok(Some(query)) = optional_nonempty_str(act_args, "query", 256) else {
                     return invalid("query_invalid");
                 };
-                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 256) else {
+                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 4096) else {
                     return invalid("cursor_invalid");
                 };
                 let q = build_query(&[
@@ -1218,7 +1244,7 @@ impl TermuxChatGptServer {
                 let Ok(limit) = optional_bounded_u64(act_args, "limit", 1, 200) else {
                     return invalid("limit_invalid");
                 };
-                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 256) else {
+                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 4096) else {
                     return invalid("cursor_invalid");
                 };
                 let Ok(account_id) = validate_safe_id(act_args, "account_id", false) else {
@@ -1410,7 +1436,7 @@ impl TermuxChatGptServer {
                 let Ok(limit) = optional_bounded_u64(act_args, "limit", 1, 100) else {
                     return invalid("limit_invalid");
                 };
-                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 256) else {
+                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 4096) else {
                     return invalid("cursor_invalid");
                 };
                 let Ok(account_id) = validate_safe_id(act_args, "account_id", false) else {
@@ -1442,7 +1468,7 @@ impl TermuxChatGptServer {
                 let Ok(limit) = optional_bounded_u64(act_args, "limit", 1, 100) else {
                     return invalid("limit_invalid");
                 };
-                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 256) else {
+                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 4096) else {
                     return invalid("cursor_invalid");
                 };
                 let Ok(account_id) = validate_safe_id(act_args, "account_id", false) else {
@@ -1636,7 +1662,7 @@ impl TermuxChatGptServer {
                     let Ok(limit) = optional_bounded_u64(act_args, "limit", 1, 100) else {
                         return invalid("limit_invalid");
                     };
-                    let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 256) else {
+                    let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 4096) else {
                         return invalid("cursor_invalid");
                     };
                     let q = build_query(&[
@@ -1839,7 +1865,7 @@ impl TermuxChatGptServer {
                 let Ok(limit) = optional_bounded_u64(act_args, "limit", 1, 100) else {
                     return invalid("limit_invalid");
                 };
-                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 256) else {
+                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 4096) else {
                     return invalid("cursor_invalid");
                 };
                 let Ok(filter) = optional_nonempty_str(act_args, "filter", 64) else {
@@ -1979,7 +2005,7 @@ impl TermuxChatGptServer {
                 else {
                     return invalid("parent_directory_id_invalid");
                 };
-                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 256) else {
+                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 4096) else {
                     return invalid("cursor_invalid");
                 };
                 let Ok(include_files) = optional_bool(act_args, "include_files") else {
@@ -2037,7 +2063,7 @@ impl TermuxChatGptServer {
                 let Ok(query) = opt_str_allow_empty(act_args, "query", 256) else {
                     return invalid("query_invalid");
                 };
-                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 256) else {
+                let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 4096) else {
                     return invalid("cursor_invalid");
                 };
                 let Ok(limit) = optional_bounded_u64(act_args, "limit", 1, 100) else {
@@ -2289,7 +2315,7 @@ impl TermuxChatGptServer {
                         let Ok(limit) = optional_bounded_u64(act_args, "limit", 1, 100) else {
                             return invalid("limit_invalid");
                         };
-                        let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 256) else {
+                        let Ok(cursor) = optional_nonempty_str(act_args, "cursor", 4096) else {
                             return invalid("cursor_invalid");
                         };
                         let q = build_query(&[
